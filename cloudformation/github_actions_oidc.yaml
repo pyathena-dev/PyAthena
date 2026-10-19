@@ -3,6 +3,12 @@ Parameters:
     Type: String
   RepositoryName:
     Type: String
+  AdditionalSubjectPrefix:
+    Type: String
+    Default: ""
+    Description: >-
+      Optional OIDC subject claim prefix of a second repository that may assume the GitHub Actions role,
+      such as repo:OWNER@OWNER-ID/REPO@REPO-ID for a repository using immutable subject claims.
   RoleName:
     Type: String
     Default: "github-actions-oidc-pyathena"
@@ -33,6 +39,10 @@ Conditions:
   CreateOIDCProvider: !Equals
     - !Ref OIDCProviderArn
     - ""
+  HasAdditionalSubjectPrefix: !Not
+    - !Equals
+      - !Ref AdditionalSubjectPrefix
+      - ""
 
 Resources:
   Role:
@@ -50,7 +60,11 @@ Resources:
                 - !Ref OIDCProviderArn
             Condition:
               StringLike:
-                token.actions.githubusercontent.com:sub: !Sub "repo:${GitHubOrg}/${RepositoryName}:*"
+                token.actions.githubusercontent.com:sub: !If
+                  - HasAdditionalSubjectPrefix
+                  - - !Sub "repo:${GitHubOrg}/${RepositoryName}:*"
+                    - !Sub "${AdditionalSubjectPrefix}:*"
+                  - !Sub "repo:${GitHubOrg}/${RepositoryName}:*"
       Policies:
         - PolicyName: athena-access
           PolicyDocument:
