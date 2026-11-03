@@ -16,7 +16,10 @@ Delete it before any of this work is merged into `pyathena-dev/PyAthena`.
 ## Athena service model
 
 `botocore-data/athena/2017-05-18/` holds the Athena service model of the pre-release AWS CLI v2 (2.39.4) from the beta guide's "AWS CLI v2 Source distribution" artifact, at `awscli/botocore/data/athena/2017-05-18/`.
-Compared with botocore 1.43.102 it only adds definitions, among them `GetQueryResultStream` and the `EngineVersion` parameter of `StartQueryExecution`.
+Compared with botocore 1.43.102 it adds definitions, among them `GetQueryResultStream` and the `EngineVersion` parameter of `StartQueryExecution`.
+It also changes the protocol of the whole Athena API from `json` to `rest-json`: every operation gets an HTTP method and path, such as `GET /query-executions/{QueryExecutionId}/results` for `GetQueryResults`.
+So with this model, **every** Athena call in the tests uses `rest-json`, while users of a botocore release still use `json`.
+The other existing definitions are unchanged, apart from a regrouped `KmsKey` pattern.
 
 botocore loads a model from the directories in `AWS_DATA_PATH` before its own data.
 The test suite adds this directory to `AWS_DATA_PATH` in `tests/__init__.py`, so local runs and CI use the beta model.
