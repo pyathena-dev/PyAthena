@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import contextlib
+import functools
 import logging
 import math
 import traceback
@@ -500,7 +501,9 @@ class S3Core:
     :class:`~pyathena.filesystem.s3_errors.S3ClientError`): a missing bucket
     or multipart upload, or a missing object or version that an operation
     reads, raises ``FileNotFoundError``, and a denied request
-    ``PermissionError``.
+    ``PermissionError``. :meth:`copy_object` and :meth:`upload_part_copy`
+    with a source version that is a delete marker raise ``OSError`` with
+    ``EINVAL``.
     As in S3, deleting a missing key is not an error. Nothing is cached.
 
     Example:
@@ -620,7 +623,11 @@ class S3Core:
         """Send a request with the retry policy and translate its errors.
 
         ``request_kwargs`` that the operation accepts are added; a parameter
-        of the request takes precedence.
+        of the request takes precedence. The operation is identified by the
+        name of the method; a ``functools.partial`` is identified by the
+        method it wraps, and its bound keywords are parameters of the request.
+        A callable whose ``__name__`` is not that of a client method is sent
+        without them.
 
         Args:
             method: The name of the client method, or the method itself.
@@ -641,7 +648,12 @@ class S3Core:
         """
         func = getattr(self._client, method) if isinstance(method, str) else method
         if self._request_kwargs:
-            request = {**self.operation_params(func.__name__, self._request_kwargs), **request}
+            target, bound = func, set(request)
+            while isinstance(target, functools.partial):
+                bound.update(target.keywords)
+                target = target.func
+            params = self.operation_params(getattr(target, "__name__", ""), self._request_kwargs)
+            request.update({k: v for k, v in params.items() if k not in bound})
         try:
             response = retry_api_call(func, config=self._retry_config, logger=_logger, **request)
         except BaseException as e:
@@ -1009,6 +1021,10 @@ class S3Core:
         Raises:
             ValueError: If the upload has no bucket, key, or upload ID, or the
                 source has no key.
+            FileNotFoundError: If the upload, or the source object or version,
+                does not exist.
+            OSError: With ``EINVAL`` for an invalid request, such as a source
+                version that is a delete marker.
         """
         request = self._multipart_upload_request(upload)
         if not source.key:
@@ -1115,8 +1131,10 @@ class S3Core:
 
         Returns:
             The ``(start, end)`` byte ranges, with an exclusive end, that
-            cover the whole object in order.
+            cover the whole object in order; empty for an empty object.
         """
+        if size == 0:
+            return []
         block_size = max(block_size, math.ceil(size / self.MULTIPART_UPLOAD_MAX_PARTS))
         starts = list(range(0, size, block_size))
         if len(starts) > 1 and size - starts[-1] < self.MULTIPART_UPLOAD_MIN_PART_SIZE:
@@ -1164,6 +1182,10 @@ class S3Core:
         Raises:
             ValueError: If the source or the destination has no key, or the
                 destination has a version ID, which a write cannot replace.
+            FileNotFoundError: If a bucket, or the source object or version,
+                does not exist.
+            OSError: With ``EINVAL`` for an invalid request, such as a source
+                version that is a delete marker.
         """
         if not source.key:
             raise ValueError(f"The source has no key: {source.uri}.")

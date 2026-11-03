@@ -59,7 +59,10 @@ QUIESCE_RETRIES = 10
 QUIESCE_ROUNDS = 3
 # Virtual environments that a job can name, each synced with the dependency group of
 # the same name beside the default environment, which has the polars1 group.
-ENVIRONMENTS = ("polars2",)
+ENVIRONMENTS = ("polars2", "s3fs")
+# APIs whose cases run only in a named environment, which their jobs get without a
+# suffix to their IDs, as the API already names it.
+API_ENVIRONMENTS = {"s3fs": "s3fs"}
 
 
 @dataclass(frozen=True)
@@ -166,8 +169,9 @@ def expand_jobs(
     GetQueryResults are marked with the number of simultaneous paging queries
     so workers can bound the fleet's request rate. When one trial of such a job
     needs at least ``split_pages`` pages, each measured repetition becomes a
-    separate single-trial job without a warmup. Jobs of the filesystem suite,
-    which do not query Athena, are weighed by the size of their object.
+    separate single-trial job without a warmup. Jobs of the filesystem and
+    objects suites, which do not query Athena, are weighed by the size of
+    their object and by their object count.
 
     Args:
         settings: Configuration that defines the matrix and repetitions.
@@ -180,13 +184,15 @@ def expand_jobs(
             repetitions of ``settings`` as arguments, so a queue can mix trial
             counts under one stored configuration.
         environment: One of ``ENVIRONMENTS`` that runs the jobs, which their IDs
-            name, or None for the default environment.
+            name, or None for the default environment. Jobs of an API in
+            ``API_ENVIRONMENTS`` run in that API's environment instead.
 
     Returns:
         Job dictionaries ordered with API-heavy jobs first and longer jobs earlier.
 
     Raises:
-        ValueError: If no case matches the selection.
+        ValueError: If no case matches the selection, or ``environment`` differs
+            from the environment of a selected API.
     """
     jobs: list[dict[str, Any]] = []
     for suite in suites:
@@ -218,6 +224,12 @@ def expand_jobs(
                         chunks = [str(c) for c in sorted({c.chunksize or 0 for c in cases})]
                         base += "-c" + "_".join(chunks)
                         args += ["--chunksize", *chunks]
+                    api_environment = API_ENVIRONMENTS.get(api)
+                    if api_environment and environment not in (None, api_environment):
+                        raise ValueError(
+                            f"The {api} API runs in the {api_environment} environment, "
+                            f"not {environment}"
+                        )
                     runnable = [c for c in cases if c.unsupported_reason(settings, scale) is None]
                     pages = max((api_pages(c, rows) for c in runnable), default=0)
                     api_weight = max(
@@ -233,6 +245,7 @@ def expand_jobs(
                                 "api_weight": api_weight,
                                 "pages": pages * len(runnable),
                                 "weight": weight,
+                                **({"environment": api_environment} if api_environment else {}),
                             }
                             for repetition in range(1, settings.repetitions + 1)
                         )
@@ -251,12 +264,15 @@ def expand_jobs(
                                 "api_weight": api_weight,
                                 "pages": pages * len(runnable) * trials,
                                 "weight": weight * trials,
+                                **({"environment": api_environment} if api_environment else {}),
                             }
                         )
     if not jobs:
         raise ValueError("No cases match the selected filters")
     if environment:
         for job in jobs:
+            if "environment" in job:
+                continue
             job["id"] += f"-{environment}"
             job["environment"] = environment
     return sorted(jobs, key=job_order)
