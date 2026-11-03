@@ -103,6 +103,7 @@ jobs:
             core: &core
               - pyathena/*.py
               - pyathena/aio/*.py
+              - beta/**
               - tests/__init__.py
               - tests/pyathena/__init__.py
               - tests/pyathena/conftest.py
