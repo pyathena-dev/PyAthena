@@ -19,7 +19,7 @@ Delete it before any of this work is merged into `pyathena-dev/PyAthena`.
 Compared with botocore 1.43.102 it adds definitions, among them `GetQueryResultStream` and the `EngineVersion` parameter of `StartQueryExecution`.
 It also changes the protocol of the whole Athena API from `json` to `rest-json`: every operation gets an HTTP method and path, such as `GET /query-executions/{QueryExecutionId}/results` for `GetQueryResults`.
 So with this model, **every** Athena call in the tests uses `rest-json`, while users of a botocore release still use `json`.
-The other existing definitions are unchanged, apart from a regrouped `KmsKey` pattern.
+Apart from these bindings and a regrouped `KmsKey` pattern, the existing definitions differ only in their documentation, such as the note that `StartQueryExecution` uses only the `Classifications` of `EngineConfiguration`.
 
 botocore loads a model from the directories in `AWS_DATA_PATH` before its own data.
 The test suite adds this directory to `AWS_DATA_PATH` in `tests/__init__.py`, so local runs and CI use the beta model.

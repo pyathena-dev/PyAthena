@@ -133,6 +133,7 @@ jobs:
             pyathena:
               - *shared
               - setup.cfg
+              - beta/**
               - pyathena/**
               - tests/**
       - id: versions
