@@ -670,10 +670,11 @@ class TestEngineResolution:
         assert calls == (["wg"] if cached else ["wg", "wg"])
         assert "engine_version" in caplog.text
 
-    @pytest.mark.parametrize(
-        ("engine_version", "expected"), [(None, None), (ATHENA_DUCKDB, ATHENA_DUCKDB)]
-    )
-    def test_start_query_execution_engine_version(self, engine_version, expected):
-        conn = _connection(engine_version=engine_version)
+    def test_start_query_execution_engine_version(self):
+        conn = _connection(engine_version=ATHENA_DUCKDB)
         request = conn.cursor()._build_start_query_execution_request("SELECT 1")
-        assert request.get("EngineVersion") == expected
+        assert request["EngineVersion"] == ATHENA_DUCKDB
+
+    def test_start_query_execution_without_engine_version(self):
+        request = _connection().cursor()._build_start_query_execution_request("SELECT 1")
+        assert "EngineVersion" not in request

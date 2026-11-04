@@ -30,7 +30,7 @@ from pyathena import (
 )
 from pyathena.async_cursor import AsyncCursor
 from pyathena.cursor import Cursor, DictCursor
-from pyathena.engine import ATHENA_ENGINE_VERSION_3, ENGINE_VERSION_3
+from pyathena.engine import ATHENA_DUCKDB, ATHENA_ENGINE_VERSION_3, ENGINE_VERSION_3
 from pyathena.error import (
     DatabaseError,
     DataError,
@@ -144,18 +144,28 @@ class TestCursor:
             assert cursor.fetchall() == [(1,)]
         client.assert_not_called()
 
-    @pytest.mark.parametrize(
-        "cursor", [{"engine_version": ATHENA_ENGINE_VERSION_3}], indirect=["cursor"]
-    )
-    def test_engine_version(self, cursor):
-        # Athena runs the query on the engine that the EngineVersion override names.
-        cursor.execute("SELECT 1")
-        assert cursor.fetchall() == [(1,)]
-        assert cursor.effective_engine_version == ATHENA_ENGINE_VERSION_3
+    @pytest.mark.skipif(not ENV.managed_work_group, reason="No managed result workgroup")
+    def test_engine_version(self):
+        # The managed result workgroup runs on version 3; the EngineVersion override
+        # runs the query on DuckDB, which needs no ResultConfiguration there.
+        with (
+            contextlib.closing(
+                connect(
+                    work_group=ENV.managed_work_group,
+                    s3_staging_dir="",
+                    engine_version=ATHENA_DUCKDB,
+                )
+            ) as conn,
+            conn.cursor() as cursor,
+        ):
+            cursor.execute("SELECT 1")
+            assert cursor.effective_engine_version == ATHENA_DUCKDB
 
-    def test_work_group_engine_profile(self, cursor):
-        # The test workgroup runs on Athena engine version 3, which GetWorkGroup reports.
+    def test_work_group_engine_profile(self, cursor, caplog):
+        # The test workgroup runs on Athena engine version 3, which GetWorkGroup
+        # reports; without the fallback warning, the version is not assumed.
         assert cursor.connection._resolve_engine_profile() is ENGINE_VERSION_3
+        assert "engine_version" not in caplog.text
 
     def test_fetchone(self, cursor):
         cursor.execute("SELECT * FROM one_row")
@@ -354,6 +364,7 @@ class TestCursor:
             )
 
         cursor = Cursor.__new__(Cursor)  # bypass __init__ to avoid AWS calls
+        cursor._connection = MagicMock(engine_version=None)
         cursor._catalog_name = None
 
         with patch.object(
@@ -401,6 +412,7 @@ class TestCursor:
             )
 
         cursor = Cursor.__new__(Cursor)
+        cursor._connection = MagicMock(engine_version=None)
         cursor._schema_name = schema
 
         with patch.object(
@@ -414,6 +426,51 @@ class TestCursor:
             assert (
                 cursor._find_previous_query_id(query, None, cache_size=100)
                 == "query_id_awsdatacatalog"
+            )
+
+    def test_cache_size_different_engine(self):
+        query = "SELECT * FROM one_row"
+
+        def execution(engine):
+            return AthenaQueryExecution(
+                {
+                    "QueryExecution": {
+                        "QueryExecutionId": f"query_id_{engine}",
+                        "Query": query,
+                        "StatementType": AthenaQueryExecution.STATEMENT_TYPE_DML,
+                        "QueryExecutionContext": {"Database": "default"},
+                        "Status": {
+                            "State": AthenaQueryExecution.STATE_SUCCEEDED,
+                            "CompletionDateTime": datetime.now(UTC),
+                        },
+                        "EngineVersion": {"EffectiveEngineVersion": engine},
+                    }
+                }
+            )
+
+        cursor = Cursor.__new__(Cursor)
+        cursor._connection = MagicMock(engine_version=None)
+        cursor._schema_name = "default"
+        cursor._catalog_name = None
+        cursor._connection = MagicMock()
+        with patch.object(
+            Cursor,
+            "_list_query_executions",
+            return_value=(None, [execution(ATHENA_ENGINE_VERSION_3)]),
+        ):
+            # An execution on another engine than the engine_version override is no hit.
+            cursor._connection.engine_version = ATHENA_DUCKDB
+            assert cursor._find_previous_query_id(query, None, cache_size=100) is None
+            cursor._connection.engine_version = ATHENA_ENGINE_VERSION_3
+            assert (
+                cursor._find_previous_query_id(query, None, cache_size=100)
+                == f"query_id_{ATHENA_ENGINE_VERSION_3}"
+            )
+            # Without the override, the workgroup's executions are reused as before.
+            cursor._connection.engine_version = None
+            assert (
+                cursor._find_previous_query_id(query, None, cache_size=100)
+                == f"query_id_{ATHENA_ENGINE_VERSION_3}"
             )
 
     def test_cache_search_stops_at_expired_execution(self):
@@ -465,6 +522,7 @@ class TestCursor:
         query = "SELECT * FROM one_row"
         now = datetime.now(UTC)
         cursor = Cursor.__new__(Cursor)
+        cursor._connection = MagicMock(engine_version=None)
         cursor._schema_name = "this_schema"
         cursor._catalog_name = None
         page = [

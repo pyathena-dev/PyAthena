@@ -1189,7 +1189,8 @@ class BaseCursor(metaclass=ABCMeta):
         """Find the latest reusable execution of a query in one page. No I/O.
 
         Reusable executions are succeeded DML queries with the same query
-        string, schema, and catalog (case-insensitive). Executions are checked
+        string, schema, and catalog (case-insensitive), and, when the connection
+        sets ``engine_version``, that effective engine. Executions are checked
         from the latest completion; the check stops at the first one completed
         before ``expiration_time``.
 
@@ -1224,6 +1225,10 @@ class BaseCursor(metaclass=ABCMeta):
                 execution.query == query
                 and execution.database == self._schema_name
                 and (execution.catalog or "").lower() == (self._catalog_name or "").lower()
+                and (
+                    not self._connection.engine_version
+                    or execution.effective_engine_version == self._connection.engine_version
+                )
             ):
                 return execution.query_id, False
         return None, False

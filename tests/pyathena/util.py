@@ -443,7 +443,8 @@ def cache_search_cursor(cursor_class, client):
         The cursor, for the schema ``this_schema``.
     """
     cursor = cursor_class.__new__(cursor_class)  # bypass __init__ to avoid AWS calls
-    cursor._connection = MagicMock(_client=client)
+    # Without engine_version, the search does not compare engines.
+    cursor._connection = MagicMock(_client=client, engine_version=None)
     cursor._retry_config = RetryConfig(attempt=1)
     cursor._work_group = None
     cursor._schema_name = "this_schema"
