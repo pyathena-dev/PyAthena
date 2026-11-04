@@ -10,6 +10,7 @@ from typing import Any, cast
 from pyathena import ProgrammingError
 from pyathena.async_cursor import AsyncCursor
 from pyathena.common import CursorIterator
+from pyathena.engine import EngineProfile
 from pyathena.model import AthenaQueryExecution
 from pyathena.options import ExecuteOptions
 from pyathena.polars.converter import (
@@ -245,6 +246,7 @@ class AsyncPolarsCursor(AsyncCursor):
     def _collect_result_set(
         self,
         query_id: str,
+        engine: EngineProfile | None = None,
         result_set_type_hints: dict[str | int, str] | None = None,
         unload_location: str | None = None,
         kwargs: dict[str, Any] | None = None,
@@ -253,6 +255,8 @@ class AsyncPolarsCursor(AsyncCursor):
 
         Args:
             query_id: The Athena query execution ID.
+            engine: The engine that the query's request was built for, as
+                ``_execute()`` returned it; the finished query is compared with it.
             result_set_type_hints: Athena type signatures for complex-type columns,
                 keyed by column name (case-insensitive) or zero-based column index.
             unload_location: The S3 location of the ``UNLOAD`` output.
@@ -265,7 +269,7 @@ class AsyncPolarsCursor(AsyncCursor):
             ProgrammingError: If the cursor closes before the query finishes.
             OperationalError: If a status request or reading the result fails.
         """
-        query_execution = cast(AthenaQueryExecution, self._poll(query_id))
+        query_execution = cast(AthenaQueryExecution, self._poll(query_id, engine=engine))
         return self._result_set_class(
             **self._result_set_arguments(
                 query_execution, result_set_type_hints, unload_location, kwargs
@@ -341,7 +345,7 @@ class AsyncPolarsCursor(AsyncCursor):
             result_set_type_hints=result_set_type_hints,
         )
         operation, unload_location = self._prepare_unload(operation, options.s3_staging_dir)
-        query_id = self._execute(
+        query_id, engine = self._execute(
             operation,
             parameters=parameters,
             options=options,
@@ -351,6 +355,7 @@ class AsyncPolarsCursor(AsyncCursor):
             self._submit_result_set(
                 self._collect_result_set,
                 query_id,
+                engine,
                 options.result_set_type_hints,
                 unload_location,
                 kwargs,

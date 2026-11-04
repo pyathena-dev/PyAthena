@@ -11,7 +11,7 @@ from typing import Any, NoReturn, TypeVar, cast
 from botocore.exceptions import BotoCoreError, ClientError
 
 from pyathena.aio.util import async_retry_api_call, close_in_thread, run_in_thread_or_close
-from pyathena.common import BaseCursor, CursorIterator
+from pyathena.common import BaseCursor, CursorIterator, _report_engine_mismatch, _StartedQuery
 from pyathena.engine import ENGINE_VERSION_3, EngineProfile
 from pyathena.error import DatabaseError, OperationalError, ProgrammingError
 from pyathena.glue import GlueMetadataClient
@@ -56,7 +56,7 @@ class AioBaseCursor(BaseCursor):
         parameters: dict[str, Any] | list[str] | None = None,
         *,
         options: ExecuteOptions | None = None,
-    ) -> str:
+    ) -> _StartedQuery:
         """Start a query execution, or find a previous one to reuse.
 
         A query with execution parameters (``qmark``) always starts a new
@@ -68,7 +68,7 @@ class AioBaseCursor(BaseCursor):
             options: The execution options.
 
         Returns:
-            The query execution ID.
+            The query execution ID, and the engine that its request was built for.
 
         Raises:
             asyncio.CancelledError: If the task is cancelled while starting the
@@ -94,9 +94,10 @@ class AioBaseCursor(BaseCursor):
                 engine=engine,
             )
         if query_id is None:
-            query_id = await self._start_execution(lambda: self._start_query_execution(request))
-        self._connection._remember_query_engine(query_id, engine)
-        return query_id
+            query_id = await self._start_execution(
+                lambda: self._start_query_execution(request), engine
+            )
+        return _StartedQuery(query_id, engine)
 
     @override
     async def _start_query_execution(self, request: dict[str, Any]) -> str:  # type: ignore[override]
@@ -125,7 +126,9 @@ class AioBaseCursor(BaseCursor):
 
     @override
     async def _start_execution(  # type: ignore[override]
-        self, start: Callable[[], Coroutine[Any, Any, str]]
+        self,
+        start: Callable[[], Coroutine[Any, Any, str]],
+        engine: EngineProfile | None = None,
     ) -> str:
         """Send a start request so that task cancellation stops the execution it starts.
 
@@ -141,6 +144,8 @@ class AioBaseCursor(BaseCursor):
         Args:
             start: Returns a coroutine that sends the start request and returns the
                 execution ID.
+            engine: The engine that the request was built for; an execution that
+                a cancellation stops too late is compared with it.
 
         Returns:
             The execution ID.
@@ -174,7 +179,7 @@ class AioBaseCursor(BaseCursor):
                     raise cancellation
                 _logger.warning("Query canceled by user.")
                 self._set_interrupted_execution_id(execution_id)
-                await self._cancel_and_wait(execution_id)
+                _report_engine_mismatch(await self._cancel_and_wait(execution_id), engine)
             except Exception as e:
                 raise cancellation from e
             raise
@@ -211,9 +216,7 @@ class AioBaseCursor(BaseCursor):
         """Poll a query execution until it reaches a terminal state.
 
         Calls ``on_poll`` with every status and awaits ``poll_interval`` seconds
-        between requests. As the synchronous cursors do, a finished query is
-        compared with its recorded engine, which is forgotten however the polling
-        ends.
+        between requests.
 
         Args:
             query_id: The query execution ID.
@@ -224,20 +227,18 @@ class AioBaseCursor(BaseCursor):
         Raises:
             OperationalError: If a status request fails.
         """
-        try:
-            while True:
-                query_execution = await self._get_query_execution(query_id)
-                if self._on_poll:
-                    self._on_poll(query_execution)
-                if query_execution.state in AthenaQueryExecution.TERMINAL_STATES:
-                    self._connection._report_engine_mismatch(query_id, query_execution)
-                    return query_execution
-                await asyncio.sleep(self._poll_interval)
-        finally:
-            self._connection._forget_query_engine(query_id)
+        while True:
+            query_execution = await self._get_query_execution(query_id)
+            if self._on_poll:
+                self._on_poll(query_execution)
+            if query_execution.state in AthenaQueryExecution.TERMINAL_STATES:
+                return query_execution
+            await asyncio.sleep(self._poll_interval)
 
     @override
-    async def _poll(self, query_id: str) -> AthenaQueryExecution:  # type: ignore[override]
+    async def _poll(  # type: ignore[override]
+        self, query_id: str, engine: EngineProfile | None = None
+    ) -> AthenaQueryExecution:
         """Wait for a query execution to reach a terminal state.
 
         On task cancellation with ``kill_on_interrupt`` enabled, requests
@@ -247,6 +248,8 @@ class AioBaseCursor(BaseCursor):
 
         Args:
             query_id: The query execution ID.
+            engine: The engine that the query's request was built for, as
+                ``_execute()`` returned it; the finished query is compared with it.
 
         Returns:
             The query execution in a terminal state.
@@ -257,29 +260,35 @@ class AioBaseCursor(BaseCursor):
             OperationalError: If a status request fails.
         """
         try:
-            return await self._poll_until_terminal(query_id)
+            execution = await self._poll_until_terminal(query_id)
         except asyncio.CancelledError as cancellation:
             if not self._kill_on_interrupt:
                 raise
             _logger.warning("Query canceled by user.")
             try:
-                await self._cancel_and_wait(query_id)
+                # A cancellation that comes too late leaves the query finished.
+                _report_engine_mismatch(await self._cancel_and_wait(query_id), engine)
             except Exception as e:
                 raise cancellation from e
             raise
+        _report_engine_mismatch(execution, engine)
+        return execution
 
     @override
-    async def _cancel_and_wait(self, query_id: str) -> None:  # type: ignore[override]
+    async def _cancel_and_wait(self, query_id: str) -> AthenaQueryExecution:  # type: ignore[override]
         """Request cancellation of a query and wait for a terminal state.
 
         Args:
             query_id: The query execution ID.
 
+        Returns:
+            The query execution in a terminal state.
+
         Raises:
             OperationalError: If the cancellation or a status request fails.
         """
         await self._cancel(query_id)
-        await self._poll_until_terminal(query_id)
+        return await self._poll_until_terminal(query_id)
 
     @override
     async def _cancel(self, query_id: str) -> None:  # type: ignore[override]

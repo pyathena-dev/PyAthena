@@ -206,7 +206,7 @@ class AioPandasCursor(WithAsyncFetch):
             result_set_type_hints=result_set_type_hints,
         )
         operation, unload_location = self._prepare_unload(operation, options.s3_staging_dir)
-        self.query_id = await self._execute(
+        self.query_id, engine = await self._execute(
             operation,
             parameters=parameters,
             options=options,
@@ -215,7 +215,7 @@ class AioPandasCursor(WithAsyncFetch):
         # Call user callbacks immediately after start_query_execution
         self._call_on_start_query_execution(self.query_id, options)
 
-        query_execution = await self._poll(self.query_id)
+        query_execution = await self._poll(self.query_id, engine)
         if query_execution.state == AthenaQueryExecution.STATE_SUCCEEDED:
             self.result_set = await create_in_thread(
                 functools.partial(

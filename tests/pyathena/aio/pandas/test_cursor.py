@@ -104,7 +104,7 @@ class TestAioPandasCursor:
         )
         query_execution = MagicMock(state=AthenaQueryExecution.STATE_SUCCEEDED)
         with (
-            patch.object(AioPandasCursor, "_execute", return_value="query_id"),
+            patch.object(AioPandasCursor, "_execute", return_value=("query_id", None)),
             patch.object(AioPandasCursor, "_poll", return_value=query_execution),
             patch("pyathena.aio.pandas.cursor.AthenaPandasResultSet") as result_set_class,
         ):

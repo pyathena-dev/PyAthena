@@ -365,7 +365,7 @@ class TestS3FSCursor:
             **cursor_kwargs,
         )
         with (
-            patch.object(S3FSCursor, "_execute", return_value="query_id"),
+            patch.object(S3FSCursor, "_execute", return_value=("query_id", None)),
             patch.object(S3FSCursor, "_poll", return_value=query_execution),
             patch("pyathena.s3fs.cursor.AthenaS3FSResultSet") as result_set_class,
         ):

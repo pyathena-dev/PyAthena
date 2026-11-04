@@ -1411,7 +1411,7 @@ class TestCursor:
             ) as request_mock,
             patch.object(Cursor, "_find_previous_query_id", return_value=None) as cache_mock,
         ):
-            query_id = cursor._execute(
+            query_id, started_engine = cursor._execute(
                 "SELECT 1",
                 parameters=None,
                 options=ExecuteOptions(
@@ -1426,6 +1426,7 @@ class TestCursor:
             )
 
         assert query_id == "test_query_id"
+        assert started_engine is engine
         request_mock.assert_called_once_with(
             query="SELECT 1",
             work_group="test_work_group",

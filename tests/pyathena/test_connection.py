@@ -32,6 +32,7 @@ from pyathena.aio.spark.cursor import AioSparkCursor
 from pyathena.arrow.async_cursor import AsyncArrowCursor
 from pyathena.arrow.cursor import ArrowCursor
 from pyathena.async_cursor import AsyncCursor, AsyncDictCursor
+from pyathena.common import _report_engine_mismatch
 from pyathena.connection import Connection
 from pyathena.converter import DefaultTypeConverter
 from pyathena.cursor import Cursor, DictCursor
@@ -681,12 +682,14 @@ class TestEngineResolution:
         assert "EngineVersion" not in request
 
 
-def _query_execution_data(engine: str, work_group: str = "primary") -> dict[str, Any]:
+def _query_execution_data(
+    engine: str, work_group: str = "primary", state: str = AthenaQueryExecution.STATE_SUCCEEDED
+) -> dict[str, Any]:
     return {
         "QueryExecutionId": "query_id",
         "Query": "SELECT 1",
         "WorkGroup": work_group,
-        "Status": {"State": AthenaQueryExecution.STATE_SUCCEEDED},
+        "Status": {"State": state},
         "EngineVersion": {"EffectiveEngineVersion": engine},
     }
 
@@ -762,37 +765,77 @@ class TestEngineAwareRequests:
                     "WorkGroup": "wg",
                 },
             )
-            assert conn.cursor()._execute("SELECT 1") == "query_id"
+            assert conn.cursor()._execute("SELECT 1") == ("query_id", ENGINE_DUCKDB)
             stubber.assert_no_pending_responses()
 
     def test_report_engine_mismatch(self, caplog):
-        # The report compares the engine that the query's request was built for.
-        conn = _connection()
-        conn._remember_query_engine("query_id", ENGINE_VERSION_3)
-        conn._report_engine_mismatch("query_id", _query_execution(ATHENA_ENGINE_VERSION_3))
+        _report_engine_mismatch(_query_execution(ATHENA_ENGINE_VERSION_3), ENGINE_VERSION_3)
         assert "ran on" not in caplog.text
-        conn._remember_query_engine("query_id", ENGINE_VERSION_3)
-        conn._report_engine_mismatch("query_id", _query_execution(ATHENA_DUCKDB))
+        # Without the engine of the request, as for a query ID that the user gave,
+        # nothing is compared.
+        _report_engine_mismatch(_query_execution(ATHENA_DUCKDB), None)
+        assert "ran on" not in caplog.text
+        _report_engine_mismatch(_query_execution(ATHENA_DUCKDB), ENGINE_VERSION_3)
         assert f"ran on '{ATHENA_DUCKDB}'" in caplog.text
-        # The engine is forgotten once reported, and an unknown query is not reported.
-        caplog.clear()
-        conn._report_engine_mismatch("query_id", _query_execution(ATHENA_DUCKDB))
-        assert "ran on" not in caplog.text
 
     def test_execute_reports_engine_after_failed_lookup(self, caplog):
-        # A transient lookup failure is not cached, but the query still remembers the
-        # version 3 request it sent, so a run on DuckDB is reported.
+        # A transient lookup failure is not cached, but the query keeps the version 3
+        # engine that its request was built for, so a run on DuckDB is reported.
         conn = _connection(work_group="wg", retry_config=RetryConfig(attempt=1))
         with Stubber(conn.client) as stubber:
             stubber.add_client_error("get_work_group", service_error_code="ThrottlingException")
             stubber.add_response("start_query_execution", {"QueryExecutionId": "query_id"})
             stubber.add_response(
                 "get_query_execution",
+                {"QueryExecution": _query_execution_data(ATHENA_DUCKDB, "wg", "FAILED")},
+            )
+            with pytest.raises(OperationalError):
+                conn.cursor().execute("SELECT 1")
+            stubber.assert_no_pending_responses()
+        assert f"ran on '{ATHENA_DUCKDB}'" in caplog.text
+
+    def test_async_cursor_reports_engine_after_failed_lookup(self, caplog):
+        # The worker of an AsyncCursor polls with the engine of the request too.
+        conn = _connection(work_group="wg", retry_config=RetryConfig(attempt=1))
+        with Stubber(conn.client) as stubber:
+            stubber.add_client_error("get_work_group", service_error_code="ThrottlingException")
+            stubber.add_response("start_query_execution", {"QueryExecutionId": "query_id"})
+            stubber.add_response(
+                "get_query_execution",
+                {"QueryExecution": _query_execution_data(ATHENA_DUCKDB, "wg", "FAILED")},
+            )
+            with conn.cursor(AsyncCursor) as cursor:
+                _, future = cursor.execute("SELECT 1")
+                future.result()
+            stubber.assert_no_pending_responses()
+        assert f"ran on '{ATHENA_DUCKDB}'" in caplog.text
+
+    def test_execute_reports_engine_after_late_cancellation(self, caplog):
+        # An interrupt cancels the query, but the query finishes first, on another
+        # engine than its request was built for; that is still reported.
+        def interrupt_once(execution):
+            if execution.state == AthenaQueryExecution.STATE_RUNNING:
+                raise KeyboardInterrupt
+
+        conn = _connection(work_group="wg", on_poll=interrupt_once)
+        with Stubber(conn.client) as stubber:
+            stubber.add_response(
+                "get_work_group",
+                _work_group_response(ATHENA_ENGINE_VERSION_3),
+                {"WorkGroup": "wg"},
+            )
+            stubber.add_response("start_query_execution", {"QueryExecutionId": "query_id"})
+            stubber.add_response(
+                "get_query_execution",
+                {"QueryExecution": _query_execution_data(ATHENA_DUCKDB, "wg", "RUNNING")},
+            )
+            stubber.add_response("stop_query_execution", {})
+            stubber.add_response(
+                "get_query_execution",
                 {"QueryExecution": _query_execution_data(ATHENA_DUCKDB, "wg")},
             )
-            cursor = conn.cursor()
-            query_id = cursor._execute("SELECT 1")
-            cursor._poll(query_id)
+            with pytest.raises(KeyboardInterrupt):
+                conn.cursor().execute("SELECT 1")
             stubber.assert_no_pending_responses()
         assert f"ran on '{ATHENA_DUCKDB}'" in caplog.text
 
@@ -861,29 +904,3 @@ class TestEngineAwareRequests:
         assert calls == ["primary"]
         assert len(queries) == 1
         assert queries[0].startswith("UNLOAD")
-
-    def test_engine_record_forgotten_when_poll_ends(self):
-        # A poll that fails still forgets the engine of the query, so failed queries
-        # do not accumulate on a long-lived connection.
-        conn = _connection(retry_config=RetryConfig(attempt=1))
-        with Stubber(conn.client) as stubber:
-            stubber.add_response(
-                "get_work_group",
-                _work_group_response(ATHENA_ENGINE_VERSION_3),
-                {"WorkGroup": "primary"},
-            )
-            stubber.add_response("start_query_execution", {"QueryExecutionId": "query_id"})
-            stubber.add_client_error(
-                "get_query_execution", service_error_code="InvalidRequestException"
-            )
-            with pytest.raises(OperationalError):
-                conn.cursor().execute("SELECT 1")
-            stubber.assert_no_pending_responses()
-        assert conn._query_engines == {}
-
-    def test_engine_records_bounded(self, monkeypatch):
-        conn = _connection()
-        monkeypatch.setattr(Connection, "_MAX_QUERY_ENGINES", 2)
-        for query_id in ("a", "b", "c"):
-            conn._remember_query_engine(query_id, ENGINE_VERSION_3)
-        assert list(conn._query_engines) == ["b", "c"]
