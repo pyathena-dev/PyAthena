@@ -825,49 +825,61 @@ class TestEngineAwareRequests:
             cursor.execute(operation, parameters)
 
     def test_unload_rejected_after_one_lookup(self):
-        # The engine that _execute() looks up after wrapping the query in UNLOAD
-        # rejects it, so a wrapped query is never sent to DuckDB.
-        cursor = _connection().cursor(ArrowCursor, unload=True)
-        with (
-            patch.object(
-                Connection, "_resolve_engine_profile", return_value=ENGINE_DUCKDB
-            ) as resolve,
-            patch.object(ArrowCursor, "_start_query_execution") as start,
-            pytest.raises(NotSupportedError, match="unload"),
-        ):
-            cursor.execute("SELECT 1")
-        assert resolve.call_count == 1
-        start.assert_not_called()
+        # On a DuckDB workgroup the query wrapped in UNLOAD is rejected after the
+        # one lookup and never started.
+        conn = _connection()
+        calls = _count_get_work_group(conn)
+        with Stubber(conn.client) as stubber:
+            stubber.add_response(
+                "get_work_group", _work_group_response(ATHENA_DUCKDB), {"WorkGroup": "primary"}
+            )
+            with pytest.raises(NotSupportedError, match="unload"):
+                conn.cursor(ArrowCursor, unload=True).execute("SELECT 1")
+            stubber.assert_no_pending_responses()
+        assert calls == ["primary"]
 
     def test_unload_engine_looked_up_once(self):
-        # A second lookup would answer DuckDB; the query is wrapped for, and sent to,
-        # the version 3 engine of the one lookup.
-        cursor = _connection().cursor(ArrowCursor, unload=True)
-        with (
-            patch.object(
-                Connection,
-                "_resolve_engine_profile",
-                side_effect=[ENGINE_VERSION_3, ENGINE_DUCKDB],
-            ) as resolve,
-            patch.object(ArrowCursor, "_start_query_execution", return_value="query_id") as start,
-            patch.object(ArrowCursor, "_poll", side_effect=RuntimeError("polled")),
-            pytest.raises(RuntimeError, match="polled"),
-        ):
-            cursor.execute("SELECT 1")
-        assert resolve.call_count == 1
-        assert start.call_args.args[0]["QueryString"].startswith("UNLOAD")
+        # The lookup is throttled and falls back to version 3, which is not cached,
+        # so a second lookup would ask again. The query is wrapped for, and sent to,
+        # the engine of the one lookup.
+        conn = _connection(retry_config=RetryConfig(attempt=1))
+        calls = _count_get_work_group(conn)
+        queries: list[str] = []
+        conn.client.meta.events.register(
+            "provide-client-params.athena.StartQueryExecution",
+            lambda params, **_: queries.append(params["QueryString"]),
+        )
+        with Stubber(conn.client) as stubber:
+            stubber.add_client_error("get_work_group", service_error_code="ThrottlingException")
+            stubber.add_response("start_query_execution", {"QueryExecutionId": "query_id"})
+            stubber.add_client_error(
+                "get_query_execution", service_error_code="InvalidRequestException"
+            )
+            with pytest.raises(OperationalError):
+                conn.cursor(ArrowCursor, unload=True).execute("SELECT 1")
+            stubber.assert_no_pending_responses()
+        assert calls == ["primary"]
+        assert len(queries) == 1
+        assert queries[0].startswith("UNLOAD")
 
     def test_engine_record_forgotten_when_poll_ends(self):
-        # A poll that fails, as one that is cancelled, still forgets the record.
-        conn = _connection()
-        cursor = conn.cursor()
-        conn._remember_query_engine("query_id", ENGINE_VERSION_3)
-        with (
-            patch.object(Cursor, "_poll_until_terminal", side_effect=OperationalError("failed")),
-            pytest.raises(OperationalError),
-        ):
-            cursor._poll("query_id")
-        assert "query_id" not in conn._query_engines
+        # A poll that fails still forgets the engine of the query, so failed queries
+        # do not accumulate on a long-lived connection.
+        conn = _connection(retry_config=RetryConfig(attempt=1))
+        with Stubber(conn.client) as stubber:
+            stubber.add_response(
+                "get_work_group",
+                _work_group_response(ATHENA_ENGINE_VERSION_3),
+                {"WorkGroup": "primary"},
+            )
+            stubber.add_response("start_query_execution", {"QueryExecutionId": "query_id"})
+            stubber.add_client_error(
+                "get_query_execution", service_error_code="InvalidRequestException"
+            )
+            with pytest.raises(OperationalError):
+                conn.cursor().execute("SELECT 1")
+            stubber.assert_no_pending_responses()
+        assert conn._query_engines == {}
 
     def test_engine_records_bounded(self, monkeypatch):
         conn = _connection()

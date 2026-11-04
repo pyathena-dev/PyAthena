@@ -14,7 +14,7 @@ from pyathena.aio.arrow.cursor import AioArrowCursor
 from pyathena.aio.connection import AioConnection
 from pyathena.aio.cursor import AioCursor, AioDictCursor
 from pyathena.aio.result_set import AthenaAioDictResultSet
-from pyathena.engine import ATHENA_DUCKDB, ENGINE_VERSION_3
+from pyathena.engine import ATHENA_DUCKDB
 from pyathena.error import DatabaseError, OperationalError, ProgrammingError
 from pyathena.model import AthenaQueryExecution
 from pyathena.util import RetryConfig
@@ -793,11 +793,33 @@ async def test_aio_invalid_query_fails_before_lookup(operation, parameters, erro
 
 
 async def test_aio_engine_record_forgotten_when_poll_ends():
-    # A poll that fails, as one that is cancelled, still forgets the record.
-    conn = _offline_aio_connection()
-    cursor = conn.cursor()
-    conn._remember_query_engine("query_id", ENGINE_VERSION_3)
-    cursor._poll_until_terminal = AsyncMock(side_effect=OperationalError("failed"))
-    with pytest.raises(OperationalError):
-        await cursor._poll("query_id")
-    assert "query_id" not in conn._query_engines
+    # A poll that fails still forgets the engine of the query, so failed queries
+    # do not accumulate on a long-lived connection.
+    conn = AioConnection(
+        region_name="us-east-1",
+        s3_staging_dir="s3://bucket/path/",
+        aws_access_key_id="access_key",
+        aws_secret_access_key="secret_key",
+        retry_config=RetryConfig(attempt=1),
+    )
+    with Stubber(conn.client) as stubber:
+        stubber.add_response(
+            "get_work_group",
+            {
+                "WorkGroup": {
+                    "Name": "primary",
+                    "Configuration": {
+                        "EngineVersion": {"EffectiveEngineVersion": "Athena engine version 3"}
+                    },
+                }
+            },
+            {"WorkGroup": "primary"},
+        )
+        stubber.add_response("start_query_execution", {"QueryExecutionId": "query_id"})
+        stubber.add_client_error(
+            "get_query_execution", service_error_code="InvalidRequestException"
+        )
+        with pytest.raises(OperationalError):
+            await conn.cursor().execute("SELECT 1")
+        stubber.assert_no_pending_responses()
+    assert conn._query_engines == {}
