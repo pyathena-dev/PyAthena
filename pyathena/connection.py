@@ -474,26 +474,29 @@ class Connection(Generic[ConnectionCursor]):
         with self._query_engines_lock:
             self._query_engines.pop(query_id, None)
 
-    def _report_engine_mismatch(self, query_execution: AthenaQueryExecution) -> None:
+    def _report_engine_mismatch(self, query_id: str, query_execution: AthenaQueryExecution) -> None:
         """Warn when a finished query ran on another engine than its request was built for.
 
         The engine is the one that ``_remember_query_engine()`` recorded for the
-        query, which is then forgotten. Nothing is reported for a query that this
-        connection did not start, or when Athena reports no effective engine. No
-        I/O, and only a lock that is never held over I/O, so an aio cursor can
-        call it on the event loop.
+        query, which is then forgotten. A query without a record, which this
+        connection did not start, is not read; nothing is reported either when
+        Athena reports no effective engine. No I/O, and only a lock that is never
+        held over I/O, so an aio cursor can call it on the event loop.
 
         Args:
+            query_id: The query execution ID.
             query_execution: The query execution in a terminal state.
         """
         with self._query_engines_lock:
-            expected = self._query_engines.pop(query_execution.query_id or "", None)
+            expected = self._query_engines.pop(query_id, None)
+        if expected is None:
+            return
         effective = query_execution.effective_engine_version
-        if expected and effective and effective != expected.name:
+        if effective and effective != expected.name:
             _logger.warning(
                 "Query %s ran on %r, but PyAthena built its request for %r. "
                 "Pass engine_version to connect() to choose the engine.",
-                query_execution.query_id,
+                query_id,
                 effective,
                 expected.name,
             )

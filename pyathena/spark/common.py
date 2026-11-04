@@ -15,7 +15,7 @@ import time
 import uuid
 from abc import ABCMeta, abstractmethod
 from datetime import datetime
-from typing import Any, ClassVar, cast
+from typing import Any, cast
 
 import botocore
 
@@ -56,9 +56,6 @@ class SparkBaseCursor(BaseCursor, metaclass=ABCMeta):
         This is an abstract base class used by concrete Spark cursor implementations
         like SparkCursor and AsyncSparkCursor. It should not be instantiated directly.
     """
-
-    # Calculations are not query executions, so no engine is recorded for them.
-    _RECORDS_QUERY_ENGINES: ClassVar[bool] = False
 
     def __init__(
         self,

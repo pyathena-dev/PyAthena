@@ -211,7 +211,9 @@ class AioBaseCursor(BaseCursor):
         """Poll a query execution until it reaches a terminal state.
 
         Calls ``on_poll`` with every status and awaits ``poll_interval`` seconds
-        between requests.
+        between requests. As the synchronous cursors do, a finished query is
+        compared with its recorded engine, which is forgotten however the polling
+        ends.
 
         Args:
             query_id: The query execution ID.
@@ -222,13 +224,17 @@ class AioBaseCursor(BaseCursor):
         Raises:
             OperationalError: If a status request fails.
         """
-        while True:
-            query_execution = await self._get_query_execution(query_id)
-            if self._on_poll:
-                self._on_poll(query_execution)
-            if query_execution.state in AthenaQueryExecution.TERMINAL_STATES:
-                return query_execution
-            await asyncio.sleep(self._poll_interval)
+        try:
+            while True:
+                query_execution = await self._get_query_execution(query_id)
+                if self._on_poll:
+                    self._on_poll(query_execution)
+                if query_execution.state in AthenaQueryExecution.TERMINAL_STATES:
+                    self._connection._report_engine_mismatch(query_id, query_execution)
+                    return query_execution
+                await asyncio.sleep(self._poll_interval)
+        finally:
+            self._connection._forget_query_engine(query_id)
 
     @override
     async def _poll(self, query_id: str) -> AthenaQueryExecution:  # type: ignore[override]
@@ -251,9 +257,7 @@ class AioBaseCursor(BaseCursor):
             OperationalError: If a status request fails.
         """
         try:
-            execution = await self._poll_until_terminal(query_id)
-            self._connection._report_engine_mismatch(execution)
-            return execution
+            return await self._poll_until_terminal(query_id)
         except asyncio.CancelledError as cancellation:
             if not self._kill_on_interrupt:
                 raise
@@ -263,8 +267,6 @@ class AioBaseCursor(BaseCursor):
             except Exception as e:
                 raise cancellation from e
             raise
-        finally:
-            self._connection._forget_query_engine(query_id)
 
     @override
     async def _cancel_and_wait(self, query_id: str) -> None:  # type: ignore[override]

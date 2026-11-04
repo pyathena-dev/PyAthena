@@ -769,14 +769,14 @@ class TestEngineAwareRequests:
         # The report compares the engine that the query's request was built for.
         conn = _connection()
         conn._remember_query_engine("query_id", ENGINE_VERSION_3)
-        conn._report_engine_mismatch(_query_execution(ATHENA_ENGINE_VERSION_3))
+        conn._report_engine_mismatch("query_id", _query_execution(ATHENA_ENGINE_VERSION_3))
         assert "ran on" not in caplog.text
         conn._remember_query_engine("query_id", ENGINE_VERSION_3)
-        conn._report_engine_mismatch(_query_execution(ATHENA_DUCKDB))
+        conn._report_engine_mismatch("query_id", _query_execution(ATHENA_DUCKDB))
         assert f"ran on '{ATHENA_DUCKDB}'" in caplog.text
         # The engine is forgotten once reported, and an unknown query is not reported.
         caplog.clear()
-        conn._report_engine_mismatch(_query_execution(ATHENA_DUCKDB))
+        conn._report_engine_mismatch("query_id", _query_execution(ATHENA_DUCKDB))
         assert "ran on" not in caplog.text
 
     def test_execute_reports_engine_after_failed_lookup(self, caplog):

@@ -12,7 +12,7 @@ from concurrent.futures import Future, wait
 from contextvars import copy_context
 from datetime import UTC, datetime, timedelta
 from inspect import Parameter, signature
-from typing import TYPE_CHECKING, Any, ClassVar, TypeVar, cast
+from typing import TYPE_CHECKING, Any, TypeVar, cast
 
 from botocore.exceptions import BotoCoreError, ClientError
 
@@ -196,10 +196,6 @@ class BaseCursor(metaclass=ABCMeta):
     # https://docs.aws.amazon.com/athena/latest/APIReference/API_ListDatabases.html
     # Valid Range: Minimum value of 1. Maximum value of 50.
     LIST_DATABASES_MAX_RESULTS = 50
-
-    # Whether _execute() records the engine of each query for the connection, which
-    # _poll() then forgets; False for the cursors that run calculations instead.
-    _RECORDS_QUERY_ENGINES: ClassVar[bool] = True
 
     def __init__(
         self,
@@ -1061,7 +1057,9 @@ class BaseCursor(metaclass=ABCMeta):
         """Poll a query execution until it reaches a terminal state.
 
         Calls ``on_poll`` with every status and waits between requests (see
-        ``_wait_poll_interval()``).
+        ``_wait_poll_interval()``). A finished query is compared with the engine
+        that ``_execute()`` recorded for it, which is forgotten however the polling
+        ends; the Spark cursors poll calculations with their own implementation.
 
         Args:
             query_id: The query execution ID.
@@ -1072,13 +1070,17 @@ class BaseCursor(metaclass=ABCMeta):
         Raises:
             OperationalError: If a status request fails.
         """
-        while True:
-            query_execution = self._get_query_execution(query_id)
-            if self._on_poll:
-                self._on_poll(query_execution)
-            if query_execution.state in AthenaQueryExecution.TERMINAL_STATES:
-                return query_execution
-            self._wait_poll_interval()
+        try:
+            while True:
+                query_execution = self._get_query_execution(query_id)
+                if self._on_poll:
+                    self._on_poll(query_execution)
+                if query_execution.state in AthenaQueryExecution.TERMINAL_STATES:
+                    self._connection._report_engine_mismatch(query_id, query_execution)
+                    return query_execution
+                self._wait_poll_interval()
+        finally:
+            self._connection._forget_query_engine(query_id)
 
     def _wait_poll_interval(self) -> None:
         """Wait ``poll_interval`` seconds between two status requests."""
@@ -1112,10 +1114,7 @@ class BaseCursor(metaclass=ABCMeta):
         try:
             if options is not None:
                 self._call_on_start_query_execution(query_id, options)
-            execution = self._poll_until_terminal(query_id)
-            if isinstance(execution, AthenaQueryExecution):
-                self._connection._report_engine_mismatch(execution)
-            return execution
+            return self._poll_until_terminal(query_id)
         except KeyboardInterrupt as interrupt:
             if not self._kill_on_interrupt:
                 raise
@@ -1125,9 +1124,6 @@ class BaseCursor(metaclass=ABCMeta):
             except Exception as e:
                 raise interrupt from e
             raise
-        finally:
-            if self._RECORDS_QUERY_ENGINES:
-                self._connection._forget_query_engine(query_id)
 
     def _cancel_and_wait(self, query_id: str) -> None:
         """Request cancellation of an execution and wait for a terminal state.
