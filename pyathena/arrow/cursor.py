@@ -200,13 +200,13 @@ class ArrowCursor(WithFetch):
             on_start_query_execution=on_start_query_execution,
             result_set_type_hints=result_set_type_hints,
         )
-        operation, unload_location = self._prepare_unload(
-            operation, options.s3_staging_dir, self._unload_engine(options.work_group)
-        )
+        engine = self._unload_engine(options.work_group)
+        operation, unload_location = self._prepare_unload(operation, options.s3_staging_dir, engine)
         self.query_id = self._execute(
             operation,
             parameters=parameters,
             options=options,
+            engine=engine,
         )
 
         query_execution = cast(AthenaQueryExecution, self._poll(self.query_id, options))

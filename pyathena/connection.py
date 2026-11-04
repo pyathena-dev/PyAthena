@@ -328,6 +328,9 @@ class Connection(Generic[ConnectionCursor]):
         # looked up, keyed by workgroup name.
         self._engine_profiles: dict[str, EngineProfile] = {}
         self._engine_profiles_lock = threading.Lock()
+        # The engine that the request of each started query was built for, until
+        # the query is reported finished; see _report_engine_mismatch().
+        self._query_engines: dict[str, EngineProfile] = {}
 
         if self.s3_staging_dir and not self.s3_staging_dir.endswith("/"):
             self.s3_staging_dir = f"{self.s3_staging_dir}/"
@@ -443,33 +446,35 @@ class Connection(Generic[ConnectionCursor]):
                     self._engine_profiles[name] = profile
         return profile
 
-    def _report_engine_mismatch(self, query_execution: AthenaQueryExecution) -> None:
-        """Warn when a query ran on another engine than the connection expected. No I/O.
+    def _remember_query_engine(self, query_id: str, engine: EngineProfile) -> None:
+        """Remember the engine that the request of a started query was built for. No I/O.
 
-        The expected engine is ``engine_version``, or the engine that
-        ``_resolve_engine_profile()`` found for the query's workgroup. Nothing is
-        reported before a lookup or when Athena reports no effective engine.
+        Args:
+            query_id: The query execution ID.
+            engine: The engine profile of its request.
+        """
+        self._query_engines[query_id] = engine
+
+    def _report_engine_mismatch(self, query_execution: AthenaQueryExecution) -> None:
+        """Warn when a finished query ran on another engine than its request was built for.
+
+        The engine is the one that ``_remember_query_engine()`` recorded for the
+        query, which is then forgotten. Nothing is reported for a query that this
+        connection did not start, or when Athena reports no effective engine. No
+        I/O and no lock, so an aio cursor can call it on the event loop.
 
         Args:
             query_execution: The query execution in a terminal state.
         """
+        expected = self._query_engines.pop(query_execution.query_id or "", None)
         effective = query_execution.effective_engine_version
-        if not effective:
-            return
-        if self.engine_version:
-            expected: str | None = self.engine_version
-        else:
-            name = query_execution.work_group or self.work_group or "primary"
-            with self._engine_profiles_lock:
-                profile = self._engine_profiles.get(name)
-            expected = profile.name if profile else None
-        if expected and effective != expected:
+        if expected and effective and effective != expected.name:
             _logger.warning(
                 "Query %s ran on %r, but PyAthena built its request for %r. "
                 "Pass engine_version to connect() to choose the engine.",
                 query_execution.query_id,
                 effective,
-                expected,
+                expected.name,
             )
 
     def _get_work_group_engine_profile(self, work_group: str) -> tuple[EngineProfile, bool]:

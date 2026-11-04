@@ -681,18 +681,18 @@ class TestEngineResolution:
         assert "EngineVersion" not in request
 
 
+def _query_execution_data(engine: str, work_group: str = "primary") -> dict[str, Any]:
+    return {
+        "QueryExecutionId": "query_id",
+        "Query": "SELECT 1",
+        "WorkGroup": work_group,
+        "Status": {"State": AthenaQueryExecution.STATE_SUCCEEDED},
+        "EngineVersion": {"EffectiveEngineVersion": engine},
+    }
+
+
 def _query_execution(engine: str, work_group: str = "primary") -> AthenaQueryExecution:
-    return AthenaQueryExecution(
-        {
-            "QueryExecution": {
-                "QueryExecutionId": "query_id",
-                "Query": "SELECT 1",
-                "WorkGroup": work_group,
-                "Status": {"State": AthenaQueryExecution.STATE_SUCCEEDED},
-                "EngineVersion": {"EffectiveEngineVersion": engine},
-            }
-        }
-    )
+    return AthenaQueryExecution({"QueryExecution": _query_execution_data(engine, work_group)})
 
 
 class TestEngineAwareRequests:
@@ -727,14 +727,16 @@ class TestEngineAwareRequests:
 
     def test_qmark_parameters(self):
         cursor = _connection().cursor()
-        assert cursor._prepare_query("SELECT ?", ["1"], "qmark", ENGINE_VERSION_3) == (
-            "SELECT ?",
-            ["1"],
+        request = cursor._build_start_query_execution_request(
+            "SELECT ?", execution_parameters=["1"], engine=ENGINE_VERSION_3
         )
+        assert request["ExecutionParameters"] == ["1"]
         # A qmark query without parameters sends no ExecutionParameters.
-        assert cursor._prepare_query("SELECT 1", None, "qmark", ENGINE_DUCKDB) == ("SELECT 1", None)
+        cursor._build_start_query_execution_request("SELECT 1", engine=ENGINE_DUCKDB)
         with pytest.raises(NotSupportedError, match="execution parameters"):
-            cursor._prepare_query("SELECT ?", ["1"], "qmark", ENGINE_DUCKDB)
+            cursor._build_start_query_execution_request(
+                "SELECT ?", execution_parameters=["1"], engine=ENGINE_DUCKDB
+            )
 
     def test_unload_rejected_on_duckdb(self):
         cursor = _connection().cursor(ArrowCursor, unload=True)
@@ -762,15 +764,75 @@ class TestEngineAwareRequests:
             stubber.assert_no_pending_responses()
 
     def test_report_engine_mismatch(self, caplog):
+        # The report compares the engine that the query's request was built for.
         conn = _connection()
+        conn._remember_query_engine("query_id", ENGINE_VERSION_3)
+        conn._report_engine_mismatch(_query_execution(ATHENA_ENGINE_VERSION_3))
+        assert "ran on" not in caplog.text
+        conn._remember_query_engine("query_id", ENGINE_VERSION_3)
+        conn._report_engine_mismatch(_query_execution(ATHENA_DUCKDB))
+        assert f"ran on '{ATHENA_DUCKDB}'" in caplog.text
+        # The engine is forgotten once reported, and an unknown query is not reported.
+        caplog.clear()
+        conn._report_engine_mismatch(_query_execution(ATHENA_DUCKDB))
+        assert "ran on" not in caplog.text
+
+    def test_execute_reports_engine_after_failed_lookup(self, caplog):
+        # A transient lookup failure is not cached, but the query still remembers the
+        # version 3 request it sent, so a run on DuckDB is reported.
+        conn = _connection(work_group="wg", retry_config=RetryConfig(attempt=1))
+        with Stubber(conn.client) as stubber:
+            stubber.add_client_error("get_work_group", service_error_code="ThrottlingException")
+            stubber.add_response("start_query_execution", {"QueryExecutionId": "query_id"})
+            stubber.add_response(
+                "get_query_execution",
+                {"QueryExecution": _query_execution_data(ATHENA_DUCKDB, "wg")},
+            )
+            cursor = conn.cursor()
+            query_id = cursor._execute("SELECT 1")
+            cursor._poll(query_id)
+            stubber.assert_no_pending_responses()
+        assert f"ran on '{ATHENA_DUCKDB}'" in caplog.text
+
+    def test_cursor_without_work_group_uses_primary(self):
+        # A cursor that clears the connection's workgroup sends no WorkGroup, which
+        # Athena runs on primary, so the engine of primary is looked up.
+        conn = _connection(work_group="wg")
+        calls = _count_get_work_group(conn)
         with Stubber(conn.client) as stubber:
             stubber.add_response(
                 "get_work_group",
                 _work_group_response(ATHENA_ENGINE_VERSION_3),
                 {"WorkGroup": "primary"},
             )
-            conn._resolve_engine_profile()
-        conn._report_engine_mismatch(_query_execution(ATHENA_ENGINE_VERSION_3))
-        assert "ran on" not in caplog.text
-        conn._report_engine_mismatch(_query_execution(ATHENA_DUCKDB))
-        assert f"ran on '{ATHENA_DUCKDB}'" in caplog.text
+            assert conn.cursor(work_group=None)._resolve_engine_profile() is ENGINE_VERSION_3
+        assert calls == ["primary"]
+
+    @pytest.mark.parametrize(
+        ("operation", "parameters", "error"),
+        [("", None, ProgrammingError), ("SELECT %(a)s", {"b": 1}, KeyError)],
+    )
+    def test_invalid_query_fails_before_lookup(
+        self, offline_connection, operation, parameters, error
+    ):
+        # A formatting error needs no GetWorkGroup request; offline_connection
+        # fails the test on any request.
+        with pytest.raises(error):
+            offline_connection.cursor()._execute(operation, parameters)
+
+    def test_unload_engine_looked_up_once(self):
+        # The engine that decides the unload option is also the one the request is
+        # built for, even when a second lookup would answer differently.
+        conn = _connection()
+        cursor = conn.cursor(ArrowCursor, unload=True)
+        with (
+            patch.object(
+                Connection, "_resolve_engine_profile", side_effect=[ENGINE_VERSION_3, ENGINE_DUCKDB]
+            ) as resolve,
+            patch.object(ArrowCursor, "_start_query_execution", return_value="query_id") as start,
+            patch.object(ArrowCursor, "_poll", side_effect=RuntimeError("polled")),
+            pytest.raises(RuntimeError, match="polled"),
+        ):
+            cursor.execute("SELECT 1")
+        assert resolve.call_count == 1
+        assert start.call_args.args[0]["QueryString"].startswith("UNLOAD")

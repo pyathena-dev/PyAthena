@@ -49,8 +49,8 @@ class AioBaseCursor(BaseCursor):
         """
         return await asyncio.to_thread(self._resolve_engine_profile, work_group)
 
-    async def _async_unload_engine(self, work_group: str | None = None) -> EngineProfile:
-        """Return the engine for ``_prepare_unload()`` without blocking.
+    async def _async_unload_engine(self, work_group: str | None = None) -> EngineProfile | None:
+        """Look up the engine of a query for the unload option without blocking.
 
         See ``_unload_engine()``; the lookup runs in a thread.
 
@@ -58,10 +58,10 @@ class AioBaseCursor(BaseCursor):
             work_group: The workgroup given for the query; the cursor's if None.
 
         Returns:
-            The engine profile.
+            The engine profile, or None without the unload option.
         """
         if not getattr(self, "_unload", False):
-            return ENGINE_VERSION_3
+            return None
         return await self._async_resolve_engine_profile(work_group)
 
     @override
@@ -71,6 +71,7 @@ class AioBaseCursor(BaseCursor):
         parameters: dict[str, Any] | list[str] | None = None,
         *,
         options: ExecuteOptions | None = None,
+        engine: EngineProfile | None = None,
     ) -> str:
         """Start a query execution, or find a previous one to reuse.
 
@@ -81,6 +82,8 @@ class AioBaseCursor(BaseCursor):
             operation: SQL query string.
             parameters: Query parameters.
             options: The execution options.
+            engine: The engine that the query runs on, as the cursor already
+                looked it up for the query; looked up here if None.
 
         Returns:
             The query execution ID.
@@ -92,8 +95,11 @@ class AioBaseCursor(BaseCursor):
             DatabaseError: If the ``StartQueryExecution`` request fails.
         """
         options = ExecuteOptions.resolve(options)
-        engine = await self._async_resolve_engine_profile(options.work_group)
-        query, request = self._build_execute_request(operation, parameters, options, engine)
+        # Engine-independent errors come before the engine lookup's request.
+        query, execution_parameters = self._prepare_query(operation, parameters, options.paramstyle)
+        if engine is None:
+            engine = await self._async_resolve_engine_profile(options.work_group)
+        request = self._build_execute_request(query, execution_parameters, options, engine)
         query_id = None
         # Athena does not return the ExecutionParameters of earlier executions,
         # so the cache cannot tell which parameters an execution ran with (#941).
@@ -107,6 +113,7 @@ class AioBaseCursor(BaseCursor):
             )
         if query_id is None:
             query_id = await self._start_execution(lambda: self._start_query_execution(request))
+        self._connection._remember_query_engine(query_id, engine)
         return query_id
 
     @override

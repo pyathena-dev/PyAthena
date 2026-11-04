@@ -319,26 +319,32 @@ class BaseCursor(metaclass=ABCMeta):
         See ``Connection._resolve_engine_profile()``; it may send a
         ``GetWorkGroup`` request the first time for a workgroup.
 
+        The workgroup is the one that the request targets: the query's, the
+        cursor's, or ``primary``, which Athena uses without one.
+
         Args:
             work_group: The workgroup given for the query; the cursor's if None.
 
         Returns:
             The engine profile.
         """
-        return self._connection._resolve_engine_profile(work_group or self._work_group)
+        return self._connection._resolve_engine_profile(work_group or self._work_group or "primary")
 
-    def _unload_engine(self, work_group: str | None = None) -> EngineProfile:
-        """Return the engine for ``_prepare_unload()``, looked up only for the unload option.
+    def _unload_engine(self, work_group: str | None = None) -> EngineProfile | None:
+        """Look up the engine of a query for the unload option, before preparing it.
+
+        The cursor passes the result to both ``_prepare_unload()`` and
+        ``_execute()``, so that one lookup decides both.
 
         Args:
             work_group: The workgroup given for the query; the cursor's if None.
 
         Returns:
-            The engine profile, or Athena engine version 3 without the unload
-            option, which ``_prepare_unload()`` then ignores.
+            The engine profile, or None without the unload option, in which case
+            ``_execute()`` looks it up.
         """
         if not getattr(self, "_unload", False):
-            return ENGINE_VERSION_3
+            return None
         return self._resolve_engine_profile(work_group)
 
     def _validate_execute_kwargs(
@@ -391,10 +397,17 @@ class BaseCursor(metaclass=ABCMeta):
             The request parameters.
 
         Raises:
+            NotSupportedError: If ``execution_parameters`` are given for an engine
+                without them, such as Athena DuckDB.
             ProgrammingError: If ``s3_staging_dir`` is given, or the cursor sets an
                 encryption option, for an engine that rejects a
                 ``ResultConfiguration``. The encryption is not dropped silently.
         """
+        if execution_parameters and not engine.accepts_execution_parameters:
+            raise NotSupportedError(
+                f"{engine.name} does not support execution parameters (paramstyle "
+                "'qmark'); use the default 'pyformat' paramstyle."
+            )
         if not engine.accepts_result_configuration:
             if s3_staging_dir:
                 raise ProgrammingError(
@@ -1299,7 +1312,7 @@ class BaseCursor(metaclass=ABCMeta):
                 execution.query == query
                 and execution.database == self._schema_name
                 and (execution.catalog or "").lower() == (self._catalog_name or "").lower()
-                and execution.effective_engine_version in (None, engine.name)
+                and execution.effective_engine_version == engine.name
             ):
                 return execution.query_id, False
         return None, False
@@ -1352,7 +1365,6 @@ class BaseCursor(metaclass=ABCMeta):
         operation: str,
         parameters: dict[str, Any] | list[str] | None = None,
         paramstyle: str | None = None,
-        engine: EngineProfile = ENGINE_VERSION_3,
     ) -> tuple[str, list[str] | None]:
         """Format query and build execution parameters. No I/O.
 
@@ -1360,21 +1372,11 @@ class BaseCursor(metaclass=ABCMeta):
             operation: SQL query string.
             parameters: Query parameters.
             paramstyle: Parameter style override.
-            engine: The engine that the query runs on.
 
         Returns:
             Tuple of (formatted_query, execution_parameters).
-
-        Raises:
-            NotSupportedError: If ``qmark`` parameters are given for an engine
-                without execution parameters, such as Athena DuckDB.
         """
         if pyathena.paramstyle == "qmark" or paramstyle == "qmark":
-            if parameters and not engine.accepts_execution_parameters:
-                raise NotSupportedError(
-                    f"{engine.name} does not support execution parameters (paramstyle "
-                    "'qmark'); use the default 'pyformat' paramstyle."
-                )
             query = operation
             execution_parameters = cast(list[str] | None, parameters)
         else:
@@ -1387,14 +1389,14 @@ class BaseCursor(metaclass=ABCMeta):
         self,
         operation: str,
         s3_staging_dir: str | None,
-        engine: EngineProfile = ENGINE_VERSION_3,
+        engine: EngineProfile | None = None,
     ) -> tuple[str, str | None]:
         """Wrap operation with UNLOAD if enabled. No I/O.
 
         Args:
             operation: SQL query string.
             s3_staging_dir: S3 location for query results.
-            engine: The engine that the query runs on.
+            engine: The engine that the query runs on; Athena engine version 3 if None.
 
         Returns:
             Tuple of (possibly-wrapped operation, unload_location or None).
@@ -1407,6 +1409,7 @@ class BaseCursor(metaclass=ABCMeta):
         """
         if not getattr(self, "_unload", False):
             return operation, None
+        engine = engine or ENGINE_VERSION_3
         if not engine.supports_unload:
             raise NotSupportedError(f"{engine.name} does not support the unload option.")
         s3_staging_dir = s3_staging_dir if s3_staging_dir else self._s3_staging_dir
@@ -1439,29 +1442,28 @@ class BaseCursor(metaclass=ABCMeta):
 
     def _build_execute_request(
         self,
-        operation: str,
-        parameters: dict[str, Any] | list[str] | None,
+        query: str,
+        execution_parameters: list[str] | None,
         options: ExecuteOptions,
-        engine: EngineProfile = ENGINE_VERSION_3,
-    ) -> tuple[str, dict[str, Any]]:
-        """Format a query and build its ``StartQueryExecution`` request. No I/O.
+        engine: EngineProfile,
+    ) -> dict[str, Any]:
+        """Build the ``StartQueryExecution`` request of a prepared query. No I/O.
 
         Args:
-            operation: SQL query string.
-            parameters: Query parameters.
+            query: The query that ``_prepare_query()`` formatted.
+            execution_parameters: Its ``ExecutionParameters``, for ``qmark``.
             options: The resolved execution options.
             engine: The engine that the query runs on.
 
         Returns:
-            Tuple of (formatted_query, request).
+            The request.
 
         Raises:
-            ProgrammingError: If the formatter rejects the query or its parameters.
+            ProgrammingError: If the engine rejects a request option; see
+                ``_build_start_query_execution_request()``.
+            NotSupportedError: If the engine has no execution parameters.
         """
-        query, execution_parameters = self._prepare_query(
-            operation, parameters, options.paramstyle, engine
-        )
-        request = self._build_start_query_execution_request(
+        return self._build_start_query_execution_request(
             query=query,
             work_group=options.work_group,
             s3_staging_dir=options.s3_staging_dir,
@@ -1470,7 +1472,6 @@ class BaseCursor(metaclass=ABCMeta):
             execution_parameters=execution_parameters,
             engine=engine,
         )
-        return query, request
 
     def _execute(
         self,
@@ -1478,6 +1479,7 @@ class BaseCursor(metaclass=ABCMeta):
         parameters: dict[str, Any] | list[str] | None = None,
         *,
         options: ExecuteOptions | None = None,
+        engine: EngineProfile | None = None,
     ) -> str:
         """Start a query execution, or find a previous one to reuse.
 
@@ -1488,6 +1490,8 @@ class BaseCursor(metaclass=ABCMeta):
             operation: SQL query string.
             parameters: Query parameters.
             options: The execution options.
+            engine: The engine that the query runs on, as the cursor already
+                looked it up for the query; looked up here if None.
 
         Returns:
             The query execution ID.
@@ -1499,8 +1503,11 @@ class BaseCursor(metaclass=ABCMeta):
             DatabaseError: If the ``StartQueryExecution`` request fails.
         """
         options = ExecuteOptions.resolve(options)
-        engine = self._resolve_engine_profile(options.work_group)
-        query, request = self._build_execute_request(operation, parameters, options, engine)
+        # Engine-independent errors come before the engine lookup's request.
+        query, execution_parameters = self._prepare_query(operation, parameters, options.paramstyle)
+        if engine is None:
+            engine = self._resolve_engine_profile(options.work_group)
+        request = self._build_execute_request(query, execution_parameters, options, engine)
         query_id = None
         # Athena does not return the ExecutionParameters of earlier executions,
         # so the cache cannot tell which parameters an execution ran with (#941).
@@ -1514,6 +1521,7 @@ class BaseCursor(metaclass=ABCMeta):
             )
         if query_id is None:
             query_id = self._start_execution(lambda: self._start_query_execution(request))
+        self._connection._remember_query_engine(query_id, engine)
         return query_id
 
     def _start_query_execution(self, request: dict[str, Any]) -> str:

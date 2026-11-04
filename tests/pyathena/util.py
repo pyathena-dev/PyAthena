@@ -404,6 +404,7 @@ def succeeded_query_execution_data(query_id, query, completion_date_time, schema
         "Query": query,
         "StatementType": AthenaQueryExecution.STATEMENT_TYPE_DML,
         "QueryExecutionContext": {"Database": schema},
+        "EngineVersion": {"EffectiveEngineVersion": "Athena engine version 3"},
         "Status": {
             "State": AthenaQueryExecution.STATE_SUCCEEDED,
             "CompletionDateTime": completion_date_time,

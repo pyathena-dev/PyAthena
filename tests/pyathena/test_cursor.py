@@ -358,6 +358,7 @@ class TestCursor:
                         "Query": query,
                         "StatementType": AthenaQueryExecution.STATEMENT_TYPE_DML,
                         "QueryExecutionContext": {"Database": schema},
+                        "EngineVersion": {"EffectiveEngineVersion": ATHENA_ENGINE_VERSION_3},
                         "Status": {
                             "State": AthenaQueryExecution.STATE_SUCCEEDED,
                             "CompletionDateTime": datetime.now(UTC),
@@ -406,6 +407,7 @@ class TestCursor:
                         "Query": query,
                         "StatementType": AthenaQueryExecution.STATEMENT_TYPE_DML,
                         "QueryExecutionContext": {"Database": schema, "Catalog": catalog},
+                        "EngineVersion": {"EffectiveEngineVersion": ATHENA_ENGINE_VERSION_3},
                         "Status": {
                             "State": AthenaQueryExecution.STATE_SUCCEEDED,
                             "CompletionDateTime": datetime.now(UTC),
@@ -467,6 +469,12 @@ class TestCursor:
             assert (
                 cursor._find_previous_query_id(query, None, cache_size=100, engine=ENGINE_VERSION_3)
                 == f"query_id_{ATHENA_ENGINE_VERSION_3}"
+            )
+        # Nor is an execution that does not report its engine.
+        with patch.object(Cursor, "_list_query_executions", return_value=(None, [execution(None)])):
+            assert (
+                cursor._find_previous_query_id(query, None, cache_size=100, engine=ENGINE_VERSION_3)
+                is None
             )
 
     def test_cache_search_stops_at_expired_execution(self):
