@@ -12,7 +12,7 @@ from concurrent.futures import Future, wait
 from contextvars import copy_context
 from datetime import UTC, datetime, timedelta
 from inspect import Parameter, signature
-from typing import TYPE_CHECKING, Any, TypeVar, cast
+from typing import TYPE_CHECKING, Any, ClassVar, TypeVar, cast
 
 from botocore.exceptions import BotoCoreError, ClientError
 
@@ -196,6 +196,10 @@ class BaseCursor(metaclass=ABCMeta):
     # https://docs.aws.amazon.com/athena/latest/APIReference/API_ListDatabases.html
     # Valid Range: Minimum value of 1. Maximum value of 50.
     LIST_DATABASES_MAX_RESULTS = 50
+
+    # Whether _execute() records the engine of each query for the connection, which
+    # _poll() then forgets; False for the cursors that run calculations instead.
+    _RECORDS_QUERY_ENGINES: ClassVar[bool] = True
 
     def __init__(
         self,
@@ -1122,7 +1126,8 @@ class BaseCursor(metaclass=ABCMeta):
                 raise interrupt from e
             raise
         finally:
-            self._connection._forget_query_engine(query_id)
+            if self._RECORDS_QUERY_ENGINES:
+                self._connection._forget_query_engine(query_id)
 
     def _cancel_and_wait(self, query_id: str) -> None:
         """Request cancellation of an execution and wait for a terminal state.
