@@ -224,7 +224,9 @@ class PolarsCursor(WithFetch):
             on_start_query_execution=on_start_query_execution,
             result_set_type_hints=result_set_type_hints,
         )
-        operation, unload_location = self._prepare_unload(operation, options.s3_staging_dir)
+        operation, unload_location = self._prepare_unload(
+            operation, options.s3_staging_dir, self._unload_engine(options.work_group)
+        )
         self.query_id = self._execute(
             operation,
             parameters=parameters,

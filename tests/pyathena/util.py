@@ -455,6 +455,15 @@ def cache_search_cursor(cursor_class, client):
 # Athena's answers to a query or calculation that fails at its first status request,
 # after a search that finds no earlier executions.
 FAILED_EXECUTION_RESPONSES = {
+    # The workgroup runs on Athena engine version 3.
+    "GetWorkGroup": {
+        "WorkGroup": {
+            "Name": "primary",
+            "Configuration": {
+                "EngineVersion": {"EffectiveEngineVersion": "Athena engine version 3"}
+            },
+        }
+    },
     "ListQueryExecutions": {"QueryExecutionIds": []},
     "StartQueryExecution": {"QueryExecutionId": "query-id"},
     "GetQueryExecution": {

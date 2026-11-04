@@ -43,6 +43,7 @@ from pyathena.engine import (
 )
 from pyathena.error import NotSupportedError, OperationalError, ProgrammingError
 from pyathena.filesystem.s3 import S3FileSystem
+from pyathena.model import AthenaQueryExecution
 from pyathena.pandas.async_cursor import AsyncPandasCursor
 from pyathena.pandas.cursor import PandasCursor
 from pyathena.polars.async_cursor import AsyncPolarsCursor
@@ -678,3 +679,84 @@ class TestEngineResolution:
     def test_start_query_execution_without_engine_version(self):
         request = _connection().cursor()._build_start_query_execution_request("SELECT 1")
         assert "EngineVersion" not in request
+
+
+def _query_execution(engine: str, work_group: str = "primary") -> AthenaQueryExecution:
+    return AthenaQueryExecution(
+        {
+            "QueryExecution": {
+                "QueryExecutionId": "query_id",
+                "Query": "SELECT 1",
+                "WorkGroup": work_group,
+                "Status": {"State": AthenaQueryExecution.STATE_SUCCEEDED},
+                "EngineVersion": {"EffectiveEngineVersion": engine},
+            }
+        }
+    )
+
+
+class TestEngineAwareRequests:
+    @pytest.mark.parametrize(
+        ("engine", "expected"), [(ENGINE_VERSION_3, True), (ENGINE_DUCKDB, False)]
+    )
+    def test_result_configuration(self, engine, expected):
+        conn = _connection(encryption_option="SSE_S3")
+        request = conn.cursor()._build_start_query_execution_request("SELECT 1", engine=engine)
+        assert ("ResultConfiguration" in request) is expected
+
+    def test_result_location_rejected_on_duckdb(self):
+        cursor = _connection().cursor()
+        with pytest.raises(ProgrammingError, match="result location"):
+            cursor._build_start_query_execution_request(
+                "SELECT 1", s3_staging_dir="s3://bucket/other/", engine=ENGINE_DUCKDB
+            )
+
+    def test_qmark_parameters(self):
+        cursor = _connection().cursor()
+        assert cursor._prepare_query("SELECT ?", ["1"], "qmark", ENGINE_VERSION_3) == (
+            "SELECT ?",
+            ["1"],
+        )
+        # A qmark query without parameters sends no ExecutionParameters.
+        assert cursor._prepare_query("SELECT 1", None, "qmark", ENGINE_DUCKDB) == ("SELECT 1", None)
+        with pytest.raises(NotSupportedError, match="execution parameters"):
+            cursor._prepare_query("SELECT ?", ["1"], "qmark", ENGINE_DUCKDB)
+
+    def test_unload_rejected_on_duckdb(self):
+        cursor = _connection().cursor(ArrowCursor, unload=True)
+        assert cursor._prepare_unload("SELECT 1", None, ENGINE_VERSION_3)[1] is not None
+        with pytest.raises(NotSupportedError, match="unload"):
+            cursor._prepare_unload("SELECT 1", None, ENGINE_DUCKDB)
+
+    def test_execute_uses_work_group_engine(self):
+        # The connection's result location is left out for the DuckDB workgroup.
+        conn = _connection(work_group="wg")
+        with Stubber(conn.client) as stubber:
+            stubber.add_response(
+                "get_work_group", _work_group_response(ATHENA_DUCKDB), {"WorkGroup": "wg"}
+            )
+            stubber.add_response(
+                "start_query_execution",
+                {"QueryExecutionId": "query_id"},
+                {
+                    "QueryString": "SELECT 1",
+                    "QueryExecutionContext": {"Database": "default", "Catalog": "awsdatacatalog"},
+                    "WorkGroup": "wg",
+                },
+            )
+            assert conn.cursor()._execute("SELECT 1") == "query_id"
+            stubber.assert_no_pending_responses()
+
+    def test_report_engine_mismatch(self, caplog):
+        conn = _connection()
+        with Stubber(conn.client) as stubber:
+            stubber.add_response(
+                "get_work_group",
+                _work_group_response(ATHENA_ENGINE_VERSION_3),
+                {"WorkGroup": "primary"},
+            )
+            conn._resolve_engine_profile()
+        conn._report_engine_mismatch(_query_execution(ATHENA_ENGINE_VERSION_3))
+        assert "ran on" not in caplog.text
+        conn._report_engine_mismatch(_query_execution(ATHENA_DUCKDB))
+        assert f"ran on '{ATHENA_DUCKDB}'" in caplog.text

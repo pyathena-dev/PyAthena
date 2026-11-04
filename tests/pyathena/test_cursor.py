@@ -30,7 +30,12 @@ from pyathena import (
 )
 from pyathena.async_cursor import AsyncCursor
 from pyathena.cursor import Cursor, DictCursor
-from pyathena.engine import ATHENA_DUCKDB, ATHENA_ENGINE_VERSION_3, ENGINE_VERSION_3
+from pyathena.engine import (
+    ATHENA_DUCKDB,
+    ATHENA_ENGINE_VERSION_3,
+    ENGINE_DUCKDB,
+    ENGINE_VERSION_3,
+)
 from pyathena.error import (
     DatabaseError,
     DataError,
@@ -83,6 +88,7 @@ def _offline_cursor(kill_on_interrupt, cursor_class=Cursor):
     cursor._prepare_query = MagicMock(return_value=("SELECT 1", None))
     cursor._build_start_query_execution_request = MagicMock(return_value={})
     cursor._find_previous_query_id = MagicMock(return_value=None)
+    cursor._work_group = None
     cursor._connection = MagicMock()
     cursor._connection.client.start_query_execution.return_value = {"QueryExecutionId": "query_id"}
     cursor._retry_config = RetryConfig(attempt=2, multiplier=0)
@@ -147,14 +153,11 @@ class TestCursor:
     @pytest.mark.skipif(not ENV.managed_work_group, reason="No managed result workgroup")
     def test_engine_version(self):
         # The managed result workgroup runs on version 3; the EngineVersion override
-        # runs the query on DuckDB, which needs no ResultConfiguration there.
+        # runs the query on DuckDB. The connection's result location from
+        # AWS_ATHENA_S3_STAGING_DIR is left out, which DuckDB would reject.
         with (
             contextlib.closing(
-                connect(
-                    work_group=ENV.managed_work_group,
-                    s3_staging_dir="",
-                    engine_version=ATHENA_DUCKDB,
-                )
+                connect(work_group=ENV.managed_work_group, engine_version=ATHENA_DUCKDB)
             ) as conn,
             conn.cursor() as cursor,
         ):
@@ -449,27 +452,20 @@ class TestCursor:
             )
 
         cursor = Cursor.__new__(Cursor)
-        cursor._connection = MagicMock(engine_version=None)
         cursor._schema_name = "default"
         cursor._catalog_name = None
-        cursor._connection = MagicMock()
         with patch.object(
             Cursor,
             "_list_query_executions",
             return_value=(None, [execution(ATHENA_ENGINE_VERSION_3)]),
         ):
-            # An execution on another engine than the engine_version override is no hit.
-            cursor._connection.engine_version = ATHENA_DUCKDB
-            assert cursor._find_previous_query_id(query, None, cache_size=100) is None
-            cursor._connection.engine_version = ATHENA_ENGINE_VERSION_3
+            # An execution on another engine than the query's is no hit.
             assert (
-                cursor._find_previous_query_id(query, None, cache_size=100)
-                == f"query_id_{ATHENA_ENGINE_VERSION_3}"
+                cursor._find_previous_query_id(query, None, cache_size=100, engine=ENGINE_DUCKDB)
+                is None
             )
-            # Without the override, the workgroup's executions are reused as before.
-            cursor._connection.engine_version = None
             assert (
-                cursor._find_previous_query_id(query, None, cache_size=100)
+                cursor._find_previous_query_id(query, None, cache_size=100, engine=ENGINE_VERSION_3)
                 == f"query_id_{ATHENA_ENGINE_VERSION_3}"
             )
 
@@ -1398,6 +1394,8 @@ class TestCursor:
         }
         cursor._retry_config = RetryConfig()
         cursor._kill_on_interrupt = True
+        cursor._work_group = None
+        engine = cursor._connection._resolve_engine_profile.return_value
 
         with (
             patch.object(
@@ -1427,13 +1425,17 @@ class TestCursor:
             result_reuse_enable=True,
             result_reuse_minutes=5,
             execution_parameters=None,
+            engine=engine,
         )
         cache_mock.assert_called_once_with(
             "SELECT 1",
             "test_work_group",
             cache_size=10,
             cache_expiration_time=100,
+            engine=engine,
         )
+        # The engine is looked up for the query's workgroup.
+        cursor._connection._resolve_engine_profile.assert_called_once_with("test_work_group")
 
     def test_connection_level_callback(self):
         """Test connection-level default callback."""

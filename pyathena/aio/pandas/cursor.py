@@ -205,7 +205,11 @@ class AioPandasCursor(WithAsyncFetch):
             on_start_query_execution=on_start_query_execution,
             result_set_type_hints=result_set_type_hints,
         )
-        operation, unload_location = self._prepare_unload(operation, options.s3_staging_dir)
+        operation, unload_location = self._prepare_unload(
+            operation,
+            options.s3_staging_dir,
+            await self._async_unload_engine(options.work_group),
+        )
         self.query_id = await self._execute(
             operation,
             parameters=parameters,

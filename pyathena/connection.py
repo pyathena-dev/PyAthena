@@ -34,6 +34,7 @@ from pyathena.engine import (
 from pyathena.error import NotSupportedError, ProgrammingError
 from pyathena.formatter import DefaultParameterFormatter, Formatter
 from pyathena.glue import GlueMetadataClient
+from pyathena.model import AthenaQueryExecution
 from pyathena.util import RetryConfig, _is_throttling_error, retry_api_call
 
 if TYPE_CHECKING:
@@ -441,6 +442,35 @@ class Connection(Generic[ConnectionCursor]):
                 if cacheable:
                     self._engine_profiles[name] = profile
         return profile
+
+    def _report_engine_mismatch(self, query_execution: AthenaQueryExecution) -> None:
+        """Warn when a query ran on another engine than the connection expected. No I/O.
+
+        The expected engine is ``engine_version``, or the engine that
+        ``_resolve_engine_profile()`` found for the query's workgroup. Nothing is
+        reported before a lookup or when Athena reports no effective engine.
+
+        Args:
+            query_execution: The query execution in a terminal state.
+        """
+        effective = query_execution.effective_engine_version
+        if not effective:
+            return
+        if self.engine_version:
+            expected: str | None = self.engine_version
+        else:
+            name = query_execution.work_group or self.work_group or "primary"
+            with self._engine_profiles_lock:
+                profile = self._engine_profiles.get(name)
+            expected = profile.name if profile else None
+        if expected and effective != expected:
+            _logger.warning(
+                "Query %s ran on %r, but PyAthena built its request for %r. "
+                "Pass engine_version to connect() to choose the engine.",
+                query_execution.query_id,
+                effective,
+                expected,
+            )
 
     def _get_work_group_engine_profile(self, work_group: str) -> tuple[EngineProfile, bool]:
         """Look up the effective engine of a workgroup with ``GetWorkGroup``.
