@@ -2,6 +2,17 @@ import os
 import random
 import string
 
+# Athena DuckDB beta: botocore loads the Athena service model of the pre-release
+# AWS CLI v2 from beta/botocore-data, which no boto3/botocore release has yet.
+# It is set before any boto3 session is created. Remove it with beta/ once a
+# release ships the model (pyathena-dev/PyAthena-private#6).
+_BETA_DATA_PATH = os.path.join(
+    os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "beta", "botocore-data"
+)
+os.environ["AWS_DATA_PATH"] = os.pathsep.join(
+    p for p in (_BETA_DATA_PATH, os.getenv("AWS_DATA_PATH")) if p
+)
+
 SQLALCHEMY_CONNECTION_STRING = (
     "awsathena+rest://athena.{region_name}.amazonaws.com:443/"
     "{schema_name}?s3_staging_dir={s3_staging_dir}&location={location}"
