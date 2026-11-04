@@ -306,13 +306,11 @@ class AsyncArrowCursor(AsyncCursor):
             paramstyle=paramstyle,
             result_set_type_hints=result_set_type_hints,
         )
-        engine = self._unload_engine(options.work_group)
-        operation, unload_location = self._prepare_unload(operation, options.s3_staging_dir, engine)
+        operation, unload_location = self._prepare_unload(operation, options.s3_staging_dir)
         query_id = self._execute(
             operation,
             parameters=parameters,
             options=options,
-            engine=engine,
         )
         return (
             query_id,

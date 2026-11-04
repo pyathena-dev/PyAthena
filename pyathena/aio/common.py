@@ -49,21 +49,6 @@ class AioBaseCursor(BaseCursor):
         """
         return await asyncio.to_thread(self._resolve_engine_profile, work_group)
 
-    async def _async_unload_engine(self, work_group: str | None = None) -> EngineProfile | None:
-        """Look up the engine of a query for the unload option without blocking.
-
-        See ``_unload_engine()``; the lookup runs in a thread.
-
-        Args:
-            work_group: The workgroup given for the query; the cursor's if None.
-
-        Returns:
-            The engine profile, or None without the unload option.
-        """
-        if not getattr(self, "_unload", False):
-            return None
-        return await self._async_resolve_engine_profile(work_group)
-
     @override
     async def _execute(  # type: ignore[override]
         self,
@@ -71,7 +56,6 @@ class AioBaseCursor(BaseCursor):
         parameters: dict[str, Any] | list[str] | None = None,
         *,
         options: ExecuteOptions | None = None,
-        engine: EngineProfile | None = None,
     ) -> str:
         """Start a query execution, or find a previous one to reuse.
 
@@ -82,8 +66,6 @@ class AioBaseCursor(BaseCursor):
             operation: SQL query string.
             parameters: Query parameters.
             options: The execution options.
-            engine: The engine that the query runs on, as the cursor already
-                looked it up for the query; looked up here if None.
 
         Returns:
             The query execution ID.
@@ -97,8 +79,8 @@ class AioBaseCursor(BaseCursor):
         options = ExecuteOptions.resolve(options)
         # Engine-independent errors come before the engine lookup's request.
         query, execution_parameters = self._prepare_query(operation, parameters, options.paramstyle)
-        if engine is None:
-            engine = await self._async_resolve_engine_profile(options.work_group)
+        engine = await self._async_resolve_engine_profile(options.work_group)
+        self._check_unload(engine)
         request = self._build_execute_request(query, execution_parameters, options, engine)
         query_id = None
         # Athena does not return the ExecutionParameters of earlier executions,
@@ -281,6 +263,8 @@ class AioBaseCursor(BaseCursor):
             except Exception as e:
                 raise cancellation from e
             raise
+        finally:
+            self._connection._forget_query_engine(query_id)
 
     @override
     async def _cancel_and_wait(self, query_id: str) -> None:  # type: ignore[override]

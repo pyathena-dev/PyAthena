@@ -740,9 +740,11 @@ class TestEngineAwareRequests:
 
     def test_unload_rejected_on_duckdb(self):
         cursor = _connection().cursor(ArrowCursor, unload=True)
-        assert cursor._prepare_unload("SELECT 1", None, ENGINE_VERSION_3)[1] is not None
+        cursor._check_unload(ENGINE_VERSION_3)
         with pytest.raises(NotSupportedError, match="unload"):
-            cursor._prepare_unload("SELECT 1", None, ENGINE_DUCKDB)
+            cursor._check_unload(ENGINE_DUCKDB)
+        # Without the unload option, any engine is accepted.
+        _connection().cursor(ArrowCursor)._check_unload(ENGINE_DUCKDB)
 
     def test_execute_uses_work_group_engine(self):
         # The connection's result location is left out for the DuckDB workgroup.
@@ -812,27 +814,46 @@ class TestEngineAwareRequests:
         ("operation", "parameters", "error"),
         [("", None, ProgrammingError), ("SELECT %(a)s", {"b": 1}, KeyError)],
     )
+    @pytest.mark.parametrize("unload", [False, True])
     def test_invalid_query_fails_before_lookup(
-        self, offline_connection, operation, parameters, error
+        self, offline_connection, operation, parameters, error, unload
     ):
-        # A formatting error needs no GetWorkGroup request; offline_connection
-        # fails the test on any request.
-        with pytest.raises(error):
-            offline_connection.cursor()._execute(operation, parameters)
+        # A formatting error needs no GetWorkGroup request, with or without the
+        # unload option; offline_connection fails the test on any request.
+        cursor = offline_connection.cursor(ArrowCursor, unload=unload)
+        with cursor, pytest.raises(error):
+            cursor.execute(operation, parameters)
 
-    def test_unload_engine_looked_up_once(self):
-        # The engine that decides the unload option is also the one the request is
-        # built for, even when a second lookup would answer differently.
-        conn = _connection()
-        cursor = conn.cursor(ArrowCursor, unload=True)
+    def test_unload_rejected_after_one_lookup(self):
+        # The engine that _execute() looks up after wrapping the query in UNLOAD
+        # rejects it, so a wrapped query is never sent to DuckDB.
+        cursor = _connection().cursor(ArrowCursor, unload=True)
         with (
             patch.object(
-                Connection, "_resolve_engine_profile", side_effect=[ENGINE_VERSION_3, ENGINE_DUCKDB]
+                Connection, "_resolve_engine_profile", return_value=ENGINE_DUCKDB
             ) as resolve,
-            patch.object(ArrowCursor, "_start_query_execution", return_value="query_id") as start,
-            patch.object(ArrowCursor, "_poll", side_effect=RuntimeError("polled")),
-            pytest.raises(RuntimeError, match="polled"),
+            patch.object(ArrowCursor, "_start_query_execution") as start,
+            pytest.raises(NotSupportedError, match="unload"),
         ):
             cursor.execute("SELECT 1")
         assert resolve.call_count == 1
-        assert start.call_args.args[0]["QueryString"].startswith("UNLOAD")
+        start.assert_not_called()
+
+    def test_engine_record_forgotten_when_poll_ends(self):
+        # A poll that fails, as one that is cancelled, still forgets the record.
+        conn = _connection()
+        cursor = conn.cursor()
+        conn._remember_query_engine("query_id", ENGINE_VERSION_3)
+        with (
+            patch.object(Cursor, "_poll_until_terminal", side_effect=OperationalError("failed")),
+            pytest.raises(OperationalError),
+        ):
+            cursor._poll("query_id")
+        assert "query_id" not in conn._query_engines
+
+    def test_engine_records_bounded(self, monkeypatch):
+        conn = _connection()
+        monkeypatch.setattr(Connection, "_MAX_QUERY_ENGINES", 2)
+        for query_id in ("a", "b", "c"):
+            conn._remember_query_engine(query_id, ENGINE_VERSION_3)
+        assert list(conn._query_engines) == ["b", "c"]

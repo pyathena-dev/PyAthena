@@ -330,22 +330,18 @@ class BaseCursor(metaclass=ABCMeta):
         """
         return self._connection._resolve_engine_profile(work_group or self._work_group or "primary")
 
-    def _unload_engine(self, work_group: str | None = None) -> EngineProfile | None:
-        """Look up the engine of a query for the unload option, before preparing it.
-
-        The cursor passes the result to both ``_prepare_unload()`` and
-        ``_execute()``, so that one lookup decides both.
+    def _check_unload(self, engine: EngineProfile) -> None:
+        """Reject the unload option on an engine without ``UNLOAD``. No I/O.
 
         Args:
-            work_group: The workgroup given for the query; the cursor's if None.
+            engine: The engine that the query runs on.
 
-        Returns:
-            The engine profile, or None without the unload option, in which case
-            ``_execute()`` looks it up.
+        Raises:
+            NotSupportedError: If the cursor has the unload option and the engine,
+                such as Athena DuckDB, has no ``UNLOAD``.
         """
-        if not getattr(self, "_unload", False):
-            return None
-        return self._resolve_engine_profile(work_group)
+        if getattr(self, "_unload", False) and not engine.supports_unload:
+            raise NotSupportedError(f"{engine.name} does not support the unload option.")
 
     def _validate_execute_kwargs(
         self, kwargs: dict[str, Any], allowed: Collection[str] = ()
@@ -1125,6 +1121,8 @@ class BaseCursor(metaclass=ABCMeta):
             except Exception as e:
                 raise interrupt from e
             raise
+        finally:
+            self._connection._forget_query_engine(query_id)
 
     def _cancel_and_wait(self, query_id: str) -> None:
         """Request cancellation of an execution and wait for a terminal state.
@@ -1389,29 +1387,21 @@ class BaseCursor(metaclass=ABCMeta):
         self,
         operation: str,
         s3_staging_dir: str | None,
-        engine: EngineProfile | None = None,
     ) -> tuple[str, str | None]:
         """Wrap operation with UNLOAD if enabled. No I/O.
+
+        ``_execute()`` rejects the wrapped query on an engine without ``UNLOAD``,
+        once it knows the engine.
 
         Args:
             operation: SQL query string.
             s3_staging_dir: S3 location for query results.
-            engine: The engine that the query runs on; Athena engine version 3 if None.
 
         Returns:
             Tuple of (possibly-wrapped operation, unload_location or None).
-
-        Raises:
-            NotSupportedError: If the unload option is enabled for an engine
-                without ``UNLOAD``, such as Athena DuckDB.
-            ProgrammingError: If the unload option is enabled without a result
-                location.
         """
         if not getattr(self, "_unload", False):
             return operation, None
-        engine = engine or ENGINE_VERSION_3
-        if not engine.supports_unload:
-            raise NotSupportedError(f"{engine.name} does not support the unload option.")
         s3_staging_dir = s3_staging_dir if s3_staging_dir else self._s3_staging_dir
         if not s3_staging_dir:
             raise ProgrammingError("If the unload option is used, s3_staging_dir is required.")
@@ -1479,7 +1469,6 @@ class BaseCursor(metaclass=ABCMeta):
         parameters: dict[str, Any] | list[str] | None = None,
         *,
         options: ExecuteOptions | None = None,
-        engine: EngineProfile | None = None,
     ) -> str:
         """Start a query execution, or find a previous one to reuse.
 
@@ -1490,8 +1479,6 @@ class BaseCursor(metaclass=ABCMeta):
             operation: SQL query string.
             parameters: Query parameters.
             options: The execution options.
-            engine: The engine that the query runs on, as the cursor already
-                looked it up for the query; looked up here if None.
 
         Returns:
             The query execution ID.
@@ -1505,8 +1492,8 @@ class BaseCursor(metaclass=ABCMeta):
         options = ExecuteOptions.resolve(options)
         # Engine-independent errors come before the engine lookup's request.
         query, execution_parameters = self._prepare_query(operation, parameters, options.paramstyle)
-        if engine is None:
-            engine = self._resolve_engine_profile(options.work_group)
+        engine = self._resolve_engine_profile(options.work_group)
+        self._check_unload(engine)
         request = self._build_execute_request(query, execution_parameters, options, engine)
         query_id = None
         # Athena does not return the ExecutionParameters of earlier executions,

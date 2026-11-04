@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import collections
 import logging
 import os
 import threading
@@ -90,6 +91,8 @@ class Connection(Generic[ConnectionCursor]):
     """
 
     _ENV_S3_STAGING_DIR: str = "AWS_ATHENA_S3_STAGING_DIR"
+    # The number of started queries whose engine the connection remembers.
+    _MAX_QUERY_ENGINES: int = 1000
     _ENV_WORK_GROUP: str = "AWS_ATHENA_WORK_GROUP"
     _SESSION_PASSING_ARGS: ClassVar[list[str]] = [
         "aws_access_key_id",
@@ -329,8 +332,11 @@ class Connection(Generic[ConnectionCursor]):
         self._engine_profiles: dict[str, EngineProfile] = {}
         self._engine_profiles_lock = threading.Lock()
         # The engine that the request of each started query was built for, until
-        # the query is reported finished; see _report_engine_mismatch().
-        self._query_engines: dict[str, EngineProfile] = {}
+        # its poll ends; see _report_engine_mismatch(). The oldest records are
+        # dropped beyond _MAX_QUERY_ENGINES, such as those of queries that an
+        # AsyncCursor closed before polling them. The lock is never held over I/O.
+        self._query_engines: collections.OrderedDict[str, EngineProfile] = collections.OrderedDict()
+        self._query_engines_lock = threading.Lock()
 
         if self.s3_staging_dir and not self.s3_staging_dir.endswith("/"):
             self.s3_staging_dir = f"{self.s3_staging_dir}/"
@@ -453,7 +459,20 @@ class Connection(Generic[ConnectionCursor]):
             query_id: The query execution ID.
             engine: The engine profile of its request.
         """
-        self._query_engines[query_id] = engine
+        with self._query_engines_lock:
+            self._query_engines[query_id] = engine
+            self._query_engines.move_to_end(query_id)
+            while len(self._query_engines) > self._MAX_QUERY_ENGINES:
+                self._query_engines.popitem(last=False)
+
+    def _forget_query_engine(self, query_id: str) -> None:
+        """Forget the engine of a query whose poll ended, reported or not. No I/O.
+
+        Args:
+            query_id: The query execution ID.
+        """
+        with self._query_engines_lock:
+            self._query_engines.pop(query_id, None)
 
     def _report_engine_mismatch(self, query_execution: AthenaQueryExecution) -> None:
         """Warn when a finished query ran on another engine than its request was built for.
@@ -461,12 +480,14 @@ class Connection(Generic[ConnectionCursor]):
         The engine is the one that ``_remember_query_engine()`` recorded for the
         query, which is then forgotten. Nothing is reported for a query that this
         connection did not start, or when Athena reports no effective engine. No
-        I/O and no lock, so an aio cursor can call it on the event loop.
+        I/O, and only a lock that is never held over I/O, so an aio cursor can
+        call it on the event loop.
 
         Args:
             query_execution: The query execution in a terminal state.
         """
-        expected = self._query_engines.pop(query_execution.query_id or "", None)
+        with self._query_engines_lock:
+            expected = self._query_engines.pop(query_execution.query_id or "", None)
         effective = query_execution.effective_engine_version
         if expected and effective and effective != expected.name:
             _logger.warning(
