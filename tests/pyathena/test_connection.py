@@ -700,9 +700,23 @@ class TestEngineAwareRequests:
         ("engine", "expected"), [(ENGINE_VERSION_3, True), (ENGINE_DUCKDB, False)]
     )
     def test_result_configuration(self, engine, expected):
-        conn = _connection(encryption_option="SSE_S3")
-        request = conn.cursor()._build_start_query_execution_request("SELECT 1", engine=engine)
+        # The connection's result location is sent only to an engine that accepts it.
+        request = (
+            _connection().cursor()._build_start_query_execution_request("SELECT 1", engine=engine)
+        )
         assert ("ResultConfiguration" in request) is expected
+
+    @pytest.mark.parametrize(
+        "kwargs",
+        [{"encryption_option": "SSE_S3"}, {"encryption_option": "SSE_KMS", "kms_key": "key"}],
+    )
+    def test_encryption_rejected_on_duckdb(self, kwargs):
+        # An encryption option is not dropped silently where it cannot be sent.
+        cursor = _connection(**kwargs).cursor()
+        request = cursor._build_start_query_execution_request("SELECT 1", engine=ENGINE_VERSION_3)
+        assert "EncryptionConfiguration" in request["ResultConfiguration"]
+        with pytest.raises(ProgrammingError, match="encryption"):
+            cursor._build_start_query_execution_request("SELECT 1", engine=ENGINE_DUCKDB)
 
     def test_result_location_rejected_on_duckdb(self):
         cursor = _connection().cursor()

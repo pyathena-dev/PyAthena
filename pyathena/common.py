@@ -372,8 +372,9 @@ class BaseCursor(metaclass=ABCMeta):
         """Build a ``StartQueryExecution`` request. No I/O.
 
         On an engine that rejects a ``ResultConfiguration``, such as Athena DuckDB,
-        the connection's result location and encryption are left out; the
-        results then go where the workgroup sends them.
+        the connection's result location is left out; the results then go
+        where the workgroup sends them, encrypted as the workgroup's managed
+        results are.
 
         Args:
             query: The query string.
@@ -390,14 +391,22 @@ class BaseCursor(metaclass=ABCMeta):
             The request parameters.
 
         Raises:
-            ProgrammingError: If ``s3_staging_dir`` is given for an engine that
-                rejects a ``ResultConfiguration``.
+            ProgrammingError: If ``s3_staging_dir`` is given, or the cursor sets an
+                encryption option, for an engine that rejects a
+                ``ResultConfiguration``. The encryption is not dropped silently.
         """
-        if s3_staging_dir and not engine.accepts_result_configuration:
-            raise ProgrammingError(
-                f"{engine.name} does not accept a result location for a query; "
-                "it writes the results where the workgroup sends them."
-            )
+        if not engine.accepts_result_configuration:
+            if s3_staging_dir:
+                raise ProgrammingError(
+                    f"{engine.name} does not accept a result location for a query; "
+                    "it writes the results where the workgroup sends them."
+                )
+            if self._encryption_option or self._kms_key:
+                raise ProgrammingError(
+                    f"{engine.name} does not accept the encryption of a query's results; "
+                    "the workgroup's managed query results are encrypted. Remove "
+                    "encryption_option and kms_key, or set the encryption on the workgroup."
+                )
         request: dict[str, Any] = {
             "QueryString": query,
             "QueryExecutionContext": {},
