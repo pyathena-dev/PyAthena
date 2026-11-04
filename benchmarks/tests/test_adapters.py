@@ -468,8 +468,8 @@ class TestAdapter:
         )
         with adapter.connection() as connection:
             cursor = adapter.cursor(connection)
-            monkeypatch.setattr(cursor, "_execute", lambda *args, **kwargs: "q")
-            monkeypatch.setattr(cursor, "_poll", lambda *args: None)
+            monkeypatch.setattr(cursor, "_execute", lambda *args, **kwargs: ("q", None))
+            monkeypatch.setattr(cursor, "_poll", lambda *args, **kwargs: None)
 
             def resultset(**kwargs):
                 captured.append(kwargs["max_workers"])

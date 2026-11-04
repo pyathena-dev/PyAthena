@@ -806,7 +806,7 @@ class TestEngineAwareRequests:
             )
             with conn.cursor(AsyncCursor) as cursor:
                 _, future = cursor.execute("SELECT 1")
-                future.result()
+                future.result(timeout=EVENT_TIMEOUT)
             stubber.assert_no_pending_responses()
         assert f"ran on '{ATHENA_DUCKDB}'" in caplog.text
 

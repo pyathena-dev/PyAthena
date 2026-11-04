@@ -1601,6 +1601,30 @@ class TestCursor:
         assert cursor.query_id == "query_id"
         assert cursor.result_set is None
 
+    def test_execute_interrupted_while_starting_reports_engine(self, caplog):
+        """A query that an interrupted start cancels too late is compared (no AWS)."""
+        cursor, _ = _offline_cursor(kill_on_interrupt=True)
+        cursor._connection._resolve_engine_profile.return_value = ENGINE_VERSION_3
+        cursor._get_query_execution = MagicMock(
+            return_value=AthenaQueryExecution(
+                {
+                    "QueryExecution": {
+                        "QueryExecutionId": "query_id",
+                        "Query": "SELECT 1",
+                        "Status": {"State": AthenaQueryExecution.STATE_SUCCEEDED},
+                        "EngineVersion": {"EffectiveEngineVersion": ATHENA_DUCKDB},
+                    }
+                }
+            )
+        )
+        started, release = _block_start(cursor)
+        waits, _ = interrupt_start_waits(started, release)
+
+        with waits, pytest.raises(KeyboardInterrupt):
+            cursor.execute("SELECT 1")
+
+        assert caplog.text.count(f"ran on '{ATHENA_DUCKDB}'") == 1
+
     @pytest.mark.parametrize("failing", ["start", "cancel"])
     def test_execute_interrupted_while_starting_failure(self, failing):
         """A failure to start or cancel becomes the cause of the interrupt (no AWS)."""
