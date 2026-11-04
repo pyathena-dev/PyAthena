@@ -12,7 +12,7 @@ from concurrent.futures import Future, wait
 from contextvars import copy_context
 from datetime import UTC, datetime, timedelta
 from inspect import Parameter, signature
-from typing import TYPE_CHECKING, Any, NamedTuple, TypeVar, cast
+from typing import TYPE_CHECKING, Any, TypeVar, cast
 
 from botocore.exceptions import BotoCoreError, ClientError
 
@@ -44,45 +44,6 @@ if TYPE_CHECKING:
     from pyathena.connection import Connection
 
 _logger = logging.getLogger(__name__)
-
-
-class _StartedQuery(NamedTuple):
-    """A query execution that ``_execute()`` started, or found to reuse.
-
-    Attributes:
-        query_id: The query execution ID.
-        engine: The engine that the request was built for; None where the caller
-            has none, as for a query ID given by the user.
-    """
-
-    query_id: str
-    engine: EngineProfile | None
-
-
-def _report_engine_mismatch(
-    execution: AthenaQueryExecution | AthenaCalculationExecution | None,
-    engine: EngineProfile | None,
-) -> None:
-    """Warn when a finished query ran on another engine than its request was built for.
-
-    No I/O and no state: the engine travels with the query from ``_execute()`` to
-    the poll, so that an aio cursor can call this on the event loop.
-
-    Args:
-        execution: The execution in a terminal state.
-        engine: The engine of the query's request; nothing is reported if None.
-    """
-    if engine is None or not isinstance(execution, AthenaQueryExecution):
-        return
-    effective = execution.effective_engine_version
-    if effective and effective != engine.name:
-        _logger.warning(
-            "Query %s ran on %r, but its request was built for %r. "
-            "Pass engine_version to connect() to choose the engine.",
-            execution.query_id,
-            effective,
-            engine.name,
-        )
 
 
 _T = TypeVar("_T")
@@ -1121,10 +1082,7 @@ class BaseCursor(metaclass=ABCMeta):
         time.sleep(self._poll_interval)
 
     def _poll(
-        self,
-        query_id: str,
-        options: ExecuteOptions | None = None,
-        engine: EngineProfile | None = None,
+        self, query_id: str, options: ExecuteOptions | None = None
     ) -> AthenaQueryExecution | AthenaCalculationExecution:
         """Wait for an execution to reach a terminal state.
 
@@ -1139,8 +1097,6 @@ class BaseCursor(metaclass=ABCMeta):
                 given, the query-start callbacks run first (see
                 ``_call_on_start_query_execution()``), so that an interrupt in
                 them also cancels the query.
-            engine: The engine that the query's request was built for, as
-                ``_execute()`` returned it; the finished query is compared with it.
 
         Returns:
             The execution in a terminal state.
@@ -1153,38 +1109,30 @@ class BaseCursor(metaclass=ABCMeta):
         try:
             if options is not None:
                 self._call_on_start_query_execution(query_id, options)
-            execution = self._poll_until_terminal(query_id)
+            return self._poll_until_terminal(query_id)
         except KeyboardInterrupt as interrupt:
             if not self._kill_on_interrupt:
                 raise
             _logger.warning("Query canceled by user.")
             try:
-                # A cancellation that comes too late leaves the query finished.
-                _report_engine_mismatch(self._cancel_and_wait(query_id), engine)
+                self._cancel_and_wait(query_id)
             except Exception as e:
                 raise interrupt from e
             raise
-        _report_engine_mismatch(execution, engine)
-        return execution
 
-    def _cancel_and_wait(self, query_id: str) -> AthenaQueryExecution | AthenaCalculationExecution:
+    def _cancel_and_wait(self, query_id: str) -> None:
         """Request cancellation of an execution and wait for a terminal state.
 
         Args:
             query_id: The execution ID.
 
-        Returns:
-            The execution in a terminal state.
-
         Raises:
             OperationalError: If the cancellation or a status request fails.
         """
         self._cancel(query_id)
-        return self._poll_until_terminal(query_id)
+        self._poll_until_terminal(query_id)
 
-    def _start_execution(
-        self, start: Callable[[], str], engine: EngineProfile | None = None
-    ) -> str:
+    def _start_execution(self, start: Callable[[], str]) -> str:
         """Send a start request so that an interrupt stops the execution it starts.
 
         With ``kill_on_interrupt`` enabled, the request is sent with
@@ -1194,8 +1142,6 @@ class BaseCursor(metaclass=ABCMeta):
 
         Args:
             start: Sends the start request and returns the execution ID.
-            engine: The engine that the request was built for; an execution that
-                an interrupt cancels too late is compared with it.
 
         Returns:
             The execution ID.
@@ -1211,7 +1157,7 @@ class BaseCursor(metaclass=ABCMeta):
         def stop(execution_id: str) -> None:
             _logger.warning("Query canceled by user.")
             self._set_interrupted_execution_id(execution_id)
-            _report_engine_mismatch(self._cancel_and_wait(execution_id), engine)
+            self._cancel_and_wait(execution_id)
 
         return self._start_in_thread(start, stop)
 
@@ -1519,7 +1465,7 @@ class BaseCursor(metaclass=ABCMeta):
         parameters: dict[str, Any] | list[str] | None = None,
         *,
         options: ExecuteOptions | None = None,
-    ) -> _StartedQuery:
+    ) -> str:
         """Start a query execution, or find a previous one to reuse.
 
         A query with execution parameters (``qmark``) always starts a new
@@ -1531,7 +1477,7 @@ class BaseCursor(metaclass=ABCMeta):
             options: The execution options.
 
         Returns:
-            The query execution ID, and the engine that its request was built for.
+            The query execution ID.
 
         Raises:
             KeyboardInterrupt: If interrupted while starting the query; see
@@ -1557,8 +1503,8 @@ class BaseCursor(metaclass=ABCMeta):
                 engine=engine,
             )
         if query_id is None:
-            query_id = self._start_execution(lambda: self._start_query_execution(request), engine)
-        return _StartedQuery(query_id, engine)
+            query_id = self._start_execution(lambda: self._start_query_execution(request))
+        return query_id
 
     def _start_query_execution(self, request: dict[str, Any]) -> str:
         """Send a ``StartQueryExecution`` request.

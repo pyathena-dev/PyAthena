@@ -1010,7 +1010,7 @@ class TestArrowCursor:
             **cursor_kwargs,
         )
         with (
-            patch.object(ArrowCursor, "_execute", return_value=("query_id", None)),
+            patch.object(ArrowCursor, "_execute", return_value="query_id"),
             patch.object(ArrowCursor, "_poll", return_value=query_execution),
             patch("pyathena.arrow.cursor.AthenaArrowResultSet") as result_set_class,
         ):

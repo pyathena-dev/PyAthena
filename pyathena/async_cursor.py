@@ -11,7 +11,6 @@ from multiprocessing import cpu_count
 from typing import Any, TypeVar, cast
 
 from pyathena.common import BaseCursor, CursorIterator
-from pyathena.engine import EngineProfile
 from pyathena.error import NotSupportedError, ProgrammingError
 from pyathena.model import AthenaQueryExecution
 from pyathena.options import ExecuteOptions
@@ -372,15 +371,12 @@ class AsyncCursor(BaseCursor):
     def _collect_result_set(
         self,
         query_id: str,
-        engine: EngineProfile | None = None,
         result_set_type_hints: dict[str | int, str] | None = None,
     ) -> AthenaResultSet:
         """Wait for the query, then create its result set.
 
         Args:
             query_id: The Athena query execution ID.
-            engine: The engine that the query's request was built for, as
-                ``_execute()`` returned it; the finished query is compared with it.
             result_set_type_hints: Athena type signatures for complex-type columns,
                 keyed by column name (case-insensitive) or zero-based column index.
 
@@ -391,7 +387,7 @@ class AsyncCursor(BaseCursor):
             ProgrammingError: If the cursor closes before the query finishes.
             OperationalError: If a status request or reading the result fails.
         """
-        query_execution = cast(AthenaQueryExecution, self._poll(query_id, engine=engine))
+        query_execution = cast(AthenaQueryExecution, self._poll(query_id))
         return self._result_set_class(
             **self._result_set_arguments(query_execution, result_set_type_hints)
         )
@@ -465,13 +461,13 @@ class AsyncCursor(BaseCursor):
             paramstyle=paramstyle,
             result_set_type_hints=result_set_type_hints,
         )
-        query_id, engine = self._execute(
+        query_id = self._execute(
             operation,
             parameters=parameters,
             options=options,
         )
         return query_id, self._submit_result_set(
-            self._collect_result_set, query_id, engine, options.result_set_type_hints
+            self._collect_result_set, query_id, options.result_set_type_hints
         )
 
     @override

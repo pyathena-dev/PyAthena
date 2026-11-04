@@ -176,7 +176,7 @@ class AioS3FSCursor(WithAsyncFetch):
             on_start_query_execution=on_start_query_execution,
             result_set_type_hints=result_set_type_hints,
         )
-        self.query_id, engine = await self._execute(
+        self.query_id = await self._execute(
             operation,
             parameters=parameters,
             options=options,
@@ -185,7 +185,7 @@ class AioS3FSCursor(WithAsyncFetch):
         # Call user callbacks immediately after start_query_execution
         self._call_on_start_query_execution(self.query_id, options)
 
-        query_execution = await self._poll(self.query_id, engine)
+        query_execution = await self._poll(self.query_id)
         if query_execution.state == AthenaQueryExecution.STATE_SUCCEEDED:
             self.result_set = await create_in_thread(
                 functools.partial(

@@ -92,7 +92,7 @@ class TestAsyncS3FSCursor:
                 retry_config=RetryConfig(),
                 **cursor_kwargs,
             ) as cursor,
-            patch.object(AsyncS3FSCursor, "_execute", return_value=("query_id", None)),
+            patch.object(AsyncS3FSCursor, "_execute", return_value="query_id"),
             patch.object(AsyncS3FSCursor, "_poll", return_value=query_execution),
             patch.object(cursor, "_result_set_class") as result_set_class,
         ):

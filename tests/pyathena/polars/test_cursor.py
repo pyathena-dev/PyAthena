@@ -1100,7 +1100,7 @@ class TestPolarsCursor:
         )
         query_execution = MagicMock(state=AthenaQueryExecution.STATE_SUCCEEDED)
         with (
-            patch.object(PolarsCursor, "_execute", return_value=("query_id", None)),
+            patch.object(PolarsCursor, "_execute", return_value="query_id"),
             patch.object(PolarsCursor, "_poll", return_value=query_execution),
             patch("pyathena.polars.cursor.AthenaPolarsResultSet") as result_set_class,
         ):

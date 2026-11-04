@@ -14,7 +14,7 @@ from pyathena.aio.arrow.cursor import AioArrowCursor
 from pyathena.aio.connection import AioConnection
 from pyathena.aio.cursor import AioCursor, AioDictCursor
 from pyathena.aio.result_set import AthenaAioDictResultSet
-from pyathena.engine import ATHENA_DUCKDB, ENGINE_DUCKDB, ENGINE_VERSION_3
+from pyathena.engine import ATHENA_DUCKDB
 from pyathena.error import DatabaseError, OperationalError, ProgrammingError
 from pyathena.model import AthenaQueryExecution
 from pyathena.util import RetryConfig
@@ -63,7 +63,7 @@ def _offline_cursor(kill_on_interrupt, final_state):
     cursor._kill_on_interrupt = kill_on_interrupt
     cursor._on_poll = None
     cursor._on_start_query_execution = None
-    cursor._execute = AsyncMock(return_value=("query_id", None))
+    cursor._execute = AsyncMock(return_value="query_id")
     cursor._work_group = None
     cursor._get_query_execution = get_query_execution
     # A successful query builds a result set from these.
@@ -314,33 +314,6 @@ class TestAioCursor:
         ]
         assert cursor.query_id == "query_id"
         assert cursor.result_set is None
-
-    async def test_execute_cancelled_while_starting_reports_engine(self, caplog):
-        """A query that a cancelled start stops too late is compared with its engine (no AWS)."""
-        cursor, _, started, release = _starting_cursor()
-        cursor._connection._resolve_engine_profile.return_value = ENGINE_VERSION_3
-        cursor._get_query_execution = AsyncMock(
-            return_value=AthenaQueryExecution(
-                {
-                    "QueryExecution": {
-                        "QueryExecutionId": "query_id",
-                        "Query": "SELECT 1",
-                        "Status": {"State": AthenaQueryExecution.STATE_SUCCEEDED},
-                        "EngineVersion": {"EffectiveEngineVersion": ATHENA_DUCKDB},
-                    }
-                }
-            )
-        )
-        task = asyncio.create_task(cursor.execute("SELECT 1"))
-        assert await asyncio.to_thread(started.wait, EVENT_TIMEOUT)
-        task.cancel()
-        for _ in range(5):
-            await asyncio.sleep(0)
-        release.set()
-        with pytest.raises(asyncio.CancelledError):
-            await task
-
-        assert caplog.text.count(f"ran on '{ATHENA_DUCKDB}'") == 1
 
     async def test_execute_cancelled_while_start_is_retried(self):
         """GH-1202: a cancellation does not stop the retries of the shielded start (no AWS).
@@ -790,7 +763,7 @@ async def test_aio_execute_uses_work_group_engine():
                 "WorkGroup": "wg",
             },
         )
-        assert await conn.cursor()._execute("SELECT 1") == ("query_id", ENGINE_DUCKDB)
+        assert await conn.cursor()._execute("SELECT 1") == "query_id"
         stubber.assert_no_pending_responses()
 
 
@@ -817,85 +790,3 @@ async def test_aio_invalid_query_fails_before_lookup(operation, parameters, erro
     with pytest.raises(error):
         await cursor.execute(operation, parameters)
     conn.client._make_api_call.assert_not_called()
-
-
-async def test_aio_execute_reports_engine_after_late_cancellation(caplog):
-    # As with the synchronous cursor, a query that finishes before its cancellation
-    # takes effect is compared with the engine that its request was built for.
-    def cancel_once(execution):
-        if execution.state == AthenaQueryExecution.STATE_RUNNING:
-            raise asyncio.CancelledError
-
-    conn = AioConnection(
-        region_name="us-east-1",
-        s3_staging_dir="s3://bucket/path/",
-        work_group="wg",
-        aws_access_key_id="access_key",
-        aws_secret_access_key="secret_key",
-        on_poll=cancel_once,
-    )
-
-    def execution(state):
-        return {
-            "QueryExecution": {
-                "QueryExecutionId": "query_id",
-                "Query": "SELECT 1",
-                "WorkGroup": "wg",
-                "Status": {"State": state},
-                "EngineVersion": {"EffectiveEngineVersion": ATHENA_DUCKDB},
-            }
-        }
-
-    with Stubber(conn.client) as stubber:
-        stubber.add_response(
-            "get_work_group",
-            {
-                "WorkGroup": {
-                    "Name": "wg",
-                    "Configuration": {
-                        "EngineVersion": {"EffectiveEngineVersion": "Athena engine version 3"}
-                    },
-                }
-            },
-            {"WorkGroup": "wg"},
-        )
-        stubber.add_response("start_query_execution", {"QueryExecutionId": "query_id"})
-        stubber.add_response("get_query_execution", execution("RUNNING"))
-        stubber.add_response("stop_query_execution", {})
-        stubber.add_response("get_query_execution", execution("SUCCEEDED"))
-        with pytest.raises(asyncio.CancelledError):
-            await conn.cursor().execute("SELECT 1")
-        stubber.assert_no_pending_responses()
-    assert f"ran on '{ATHENA_DUCKDB}'" in caplog.text
-
-
-async def test_aio_execute_reports_engine_after_failed_lookup(caplog):
-    # A transient lookup failure is not cached, but the finished query is compared
-    # with the version 3 engine that its request was built for.
-    conn = AioConnection(
-        region_name="us-east-1",
-        s3_staging_dir="s3://bucket/path/",
-        work_group="wg",
-        aws_access_key_id="access_key",
-        aws_secret_access_key="secret_key",
-        retry_config=RetryConfig(attempt=1),
-    )
-    with Stubber(conn.client) as stubber:
-        stubber.add_client_error("get_work_group", service_error_code="ThrottlingException")
-        stubber.add_response("start_query_execution", {"QueryExecutionId": "query_id"})
-        stubber.add_response(
-            "get_query_execution",
-            {
-                "QueryExecution": {
-                    "QueryExecutionId": "query_id",
-                    "Query": "SELECT 1",
-                    "WorkGroup": "wg",
-                    "Status": {"State": "FAILED", "StateChangeReason": "failed"},
-                    "EngineVersion": {"EffectiveEngineVersion": ATHENA_DUCKDB},
-                }
-            },
-        )
-        with pytest.raises(OperationalError):
-            await conn.cursor().execute("SELECT 1")
-        stubber.assert_no_pending_responses()
-    assert caplog.text.count(f"ran on '{ATHENA_DUCKDB}'") == 1

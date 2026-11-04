@@ -356,14 +356,11 @@ class SparkBaseCursor(BaseCursor, metaclass=ABCMeta):
             time.sleep(self._poll_interval)
 
     @override
-    def _cancel_and_wait(self, calculation_id: str) -> AthenaCalculationExecution:
+    def _cancel_and_wait(self, calculation_id: str) -> None:
         """Request cancellation and store the calculation's terminal state.
 
         Args:
             calculation_id: The calculation execution ID.
-
-        Returns:
-            The calculation execution in a terminal state.
 
         Raises:
             OperationalError: If the cancellation or a status request fails.
@@ -372,7 +369,6 @@ class SparkBaseCursor(BaseCursor, metaclass=ABCMeta):
         self._calculation_execution = cast(
             AthenaCalculationExecution, self._poll_until_terminal(calculation_id)
         )
-        return self._calculation_execution
 
     def _calculate(
         self,

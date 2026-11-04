@@ -197,13 +197,13 @@ class S3FSCursor(WithFetch):
             on_start_query_execution=on_start_query_execution,
             result_set_type_hints=result_set_type_hints,
         )
-        self.query_id, engine = self._execute(
+        self.query_id = self._execute(
             operation,
             parameters=parameters,
             options=options,
         )
 
-        query_execution = cast(AthenaQueryExecution, self._poll(self.query_id, options, engine))
+        query_execution = cast(AthenaQueryExecution, self._poll(self.query_id, options))
         if query_execution.state == AthenaQueryExecution.STATE_SUCCEEDED:
             self.result_set = AthenaS3FSResultSet(
                 connection=self._connection,
