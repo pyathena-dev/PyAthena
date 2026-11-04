@@ -14,8 +14,12 @@ from inspect import signature
 from typing import Any
 from unittest.mock import MagicMock, patch
 
+import boto3
+import botocore.loaders
+import botocore.session
 import pytest
 from botocore.config import Config
+from botocore.stub import Stubber
 
 import pyathena
 from pyathena.aio.arrow.cursor import AioArrowCursor
@@ -31,7 +35,13 @@ from pyathena.async_cursor import AsyncCursor, AsyncDictCursor
 from pyathena.connection import Connection
 from pyathena.converter import DefaultTypeConverter
 from pyathena.cursor import Cursor, DictCursor
-from pyathena.error import OperationalError, ProgrammingError
+from pyathena.engine import (
+    ATHENA_DUCKDB,
+    ATHENA_ENGINE_VERSION_3,
+    ENGINE_DUCKDB,
+    ENGINE_VERSION_3,
+)
+from pyathena.error import NotSupportedError, OperationalError, ProgrammingError
 from pyathena.filesystem.s3 import S3FileSystem
 from pyathena.pandas.async_cursor import AsyncPandasCursor
 from pyathena.pandas.cursor import PandasCursor
@@ -533,3 +543,137 @@ class TestConnection:
         conn = _connection(cursor_class=CustomCursor, cursor_kwargs={"cursor": "x"})
 
         assert conn.cursor().custom_cursor == "x"
+
+
+def _work_group_response(engine: str | None) -> dict[str, Any]:
+    configuration: dict[str, Any] = {}
+    if engine is not None:
+        configuration["EngineVersion"] = {
+            "SelectedEngineVersion": engine,
+            "EffectiveEngineVersion": engine,
+        }
+    return {"WorkGroup": {"Name": "wg", "Configuration": configuration}}
+
+
+def _count_get_work_group(conn: Connection[Any]) -> list[str]:
+    """Record the workgroup of each GetWorkGroup request that the client sends.
+
+    The lookup turns any error into the version 3 profile, so a request that
+    the Stubber has no response for would otherwise go unnoticed.
+    """
+    calls: list[str] = []
+    conn.client.meta.events.register(
+        "provide-client-params.athena.GetWorkGroup",
+        lambda params, **_: calls.append(params["WorkGroup"]),
+    )
+    return calls
+
+
+class TestEngineResolution:
+    @pytest.mark.parametrize("engine_version", ["athena duckdb", "AUTO", "Athena engine version 2"])
+    def test_unknown_engine_version(self, engine_version):
+        with pytest.raises(ProgrammingError, match="Unknown engine_version"):
+            _connection(engine_version=engine_version)
+
+    def test_engine_version_needs_botocore_model(self):
+        # A loader without AWS_DATA_PATH reads only botocore's own Athena model,
+        # which does not define EngineVersion.
+        botocore_session = botocore.session.Session()
+        botocore_session.register_component("data_loader", botocore.loaders.Loader())
+        session = boto3.session.Session(
+            botocore_session=botocore_session,
+            region_name="us-east-1",
+            aws_access_key_id="access_key",
+            aws_secret_access_key="secret_key",
+        )
+        with pytest.raises(NotSupportedError, match="EngineVersion"):
+            Connection(
+                s3_staging_dir="s3://bucket/path/", session=session, engine_version=ATHENA_DUCKDB
+            )
+
+    def test_engine_version_without_request(self):
+        conn = _connection(engine_version=ATHENA_DUCKDB)
+        calls = _count_get_work_group(conn)
+        with Stubber(conn.client):
+            assert conn._resolve_engine_profile("wg") is ENGINE_DUCKDB
+        assert calls == []
+
+    @pytest.mark.parametrize(
+        ("engine", "expected"),
+        [(ATHENA_DUCKDB, ENGINE_DUCKDB), (ATHENA_ENGINE_VERSION_3, ENGINE_VERSION_3)],
+    )
+    def test_work_group_engine_cached(self, engine, expected):
+        conn = _connection(work_group="wg")
+        calls = _count_get_work_group(conn)
+        with Stubber(conn.client) as stubber:
+            stubber.add_response(
+                "get_work_group", _work_group_response(engine), {"WorkGroup": "wg"}
+            )
+            assert conn._resolve_engine_profile() is expected
+            assert conn._resolve_engine_profile("wg") is expected
+            stubber.assert_no_pending_responses()
+        assert calls == ["wg"]
+
+    def test_each_work_group_looked_up(self):
+        conn = _connection()
+        calls = _count_get_work_group(conn)
+        with Stubber(conn.client) as stubber:
+            stubber.add_response(
+                "get_work_group", _work_group_response(ATHENA_DUCKDB), {"WorkGroup": "primary"}
+            )
+            stubber.add_response(
+                "get_work_group",
+                _work_group_response(ATHENA_ENGINE_VERSION_3),
+                {"WorkGroup": "other"},
+            )
+            assert conn._resolve_engine_profile() is ENGINE_DUCKDB
+            assert conn._resolve_engine_profile("other") is ENGINE_VERSION_3
+            stubber.assert_no_pending_responses()
+        assert calls == ["primary", "other"]
+
+    @pytest.mark.parametrize("engine", [None, "AUTO", "Athena engine version 9"])
+    def test_unknown_work_group_engine_assumes_version_3(self, engine, caplog):
+        conn = _connection(work_group="wg")
+        calls = _count_get_work_group(conn)
+        with Stubber(conn.client) as stubber:
+            stubber.add_response(
+                "get_work_group", _work_group_response(engine), {"WorkGroup": "wg"}
+            )
+            assert conn._resolve_engine_profile() is ENGINE_VERSION_3
+            assert conn._resolve_engine_profile() is ENGINE_VERSION_3
+            stubber.assert_no_pending_responses()
+        assert calls == ["wg"]
+        assert "engine_version" in caplog.text
+
+    @pytest.mark.parametrize(
+        ("code", "cached"),
+        [
+            ("AccessDeniedException", True),
+            ("InvalidRequestException", True),
+            ("ThrottlingException", False),
+        ],
+    )
+    def test_failed_lookup_assumes_version_3(self, code, cached, caplog):
+        conn = _connection(work_group="wg", retry_config=RetryConfig(attempt=1))
+        calls = _count_get_work_group(conn)
+        with Stubber(conn.client) as stubber:
+            stubber.add_client_error("get_work_group", service_error_code=code)
+            if not cached:
+                stubber.add_response(
+                    "get_work_group", _work_group_response(ATHENA_DUCKDB), {"WorkGroup": "wg"}
+                )
+            assert conn._resolve_engine_profile() is ENGINE_VERSION_3
+            # A cached failure is not asked again; a throttled one is.
+            expected = ENGINE_VERSION_3 if cached else ENGINE_DUCKDB
+            assert conn._resolve_engine_profile() is expected
+            stubber.assert_no_pending_responses()
+        assert calls == (["wg"] if cached else ["wg", "wg"])
+        assert "engine_version" in caplog.text
+
+    @pytest.mark.parametrize(
+        ("engine_version", "expected"), [(None, None), (ATHENA_DUCKDB, ATHENA_DUCKDB)]
+    )
+    def test_start_query_execution_engine_version(self, engine_version, expected):
+        conn = _connection(engine_version=engine_version)
+        request = conn.cursor()._build_start_query_execution_request("SELECT 1")
+        assert request.get("EngineVersion") == expected

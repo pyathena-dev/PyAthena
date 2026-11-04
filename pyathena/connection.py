@@ -19,15 +19,22 @@ from typing import (
 
 from boto3.session import Session
 from botocore.config import Config
+from botocore.exceptions import ClientError
 
 import pyathena
 from pyathena.common import BaseCursor, CursorIterator, OnPollCallback
 from pyathena.converter import Converter
 from pyathena.cursor import Cursor
+from pyathena.engine import (
+    ENGINE_VERSION_3,
+    KNOWN_ENGINE_NAMES,
+    EngineProfile,
+    get_engine_profile,
+)
 from pyathena.error import NotSupportedError, ProgrammingError
 from pyathena.formatter import DefaultParameterFormatter, Formatter
 from pyathena.glue import GlueMetadataClient
-from pyathena.util import RetryConfig
+from pyathena.util import RetryConfig, _is_throttling_error, retry_api_call
 
 if TYPE_CHECKING:
     from botocore.client import BaseClient
@@ -135,6 +142,7 @@ class Connection(Generic[ConnectionCursor]):
         on_poll: OnPollCallback | None = ...,
         glue_metadata_fallback: bool = ...,
         s3_config: Config | None = ...,
+        engine_version: str | None = ...,
         **kwargs,
     ) -> None: ...
 
@@ -170,6 +178,7 @@ class Connection(Generic[ConnectionCursor]):
         on_poll: OnPollCallback | None = ...,
         glue_metadata_fallback: bool = ...,
         s3_config: Config | None = ...,
+        engine_version: str | None = ...,
         **kwargs,
     ) -> None: ...
 
@@ -204,6 +213,7 @@ class Connection(Generic[ConnectionCursor]):
         on_poll: OnPollCallback | None = None,
         glue_metadata_fallback: bool = True,
         s3_config: Config | None = None,
+        engine_version: str | None = None,
         **kwargs,
     ) -> None:
         """Initialize a new Athena database connection.
@@ -256,10 +266,18 @@ class Connection(Generic[ConnectionCursor]):
                 retrying it. Defaults to True.
             s3_config: Botocore Config options for the S3 client only, such as
                 ``max_pool_connections``. They are merged over ``config``.
+            engine_version: The Athena engine to run the queries on, such as
+                ``"Athena DuckDB"``, sent as the ``EngineVersion`` of each
+                ``StartQueryExecution`` request; the workgroup's engine if None.
+                With it, the connection needs no ``GetWorkGroup`` call to know
+                the engine.
             **kwargs: Additional arguments passed to boto3 Session and client.
 
         Raises:
-            ProgrammingError: If neither s3_staging_dir nor work_group is provided.
+            ProgrammingError: If neither s3_staging_dir nor work_group is provided,
+                or ``engine_version`` is not an engine that PyAthena knows.
+            NotSupportedError: If ``engine_version`` is given and the installed
+                botocore does not define the ``EngineVersion`` request parameter.
 
         Note:
             Either s3_staging_dir or work_group must be specified. Environment
@@ -299,6 +317,16 @@ class Connection(Generic[ConnectionCursor]):
 
         if not self.s3_staging_dir and not self.work_group:
             raise ProgrammingError("Required argument `s3_staging_dir` or `work_group` not found.")
+        if engine_version is not None and get_engine_profile(engine_version) is None:
+            raise ProgrammingError(
+                f"Unknown engine_version {engine_version!r}; "
+                f"expected one of {', '.join(repr(n) for n in KNOWN_ENGINE_NAMES)}."
+            )
+        self.engine_version = engine_version
+        # The engine profile of each workgroup that _resolve_engine_profile()
+        # looked up, keyed by workgroup name.
+        self._engine_profiles: dict[str, EngineProfile] = {}
+        self._engine_profiles_lock = threading.Lock()
 
         if self.s3_staging_dir and not self.s3_staging_dir.endswith("/"):
             self.s3_staging_dir = f"{self.s3_staging_dir}/"
@@ -354,6 +382,15 @@ class Connection(Generic[ConnectionCursor]):
         self._client = self._session.client(
             "athena", region_name=self.region_name, config=self.config, **self._client_kwargs
         )
+        if engine_version and "EngineVersion" not in (
+            self._client.meta.service_model.operation_model(
+                "StartQueryExecution"
+            ).input_shape.members
+        ):
+            raise NotSupportedError(
+                "engine_version requires a botocore whose Athena model defines the "
+                "EngineVersion parameter of StartQueryExecution."
+            )
         # Built on first use, once per connection even when several threads
         # need it at the same time.
         self._s3_client_lock = threading.Lock()
@@ -372,6 +409,83 @@ class Connection(Generic[ConnectionCursor]):
         self._glue = GlueMetadataClient(
             self._session, self.region_name, self.config, self._client_kwargs
         )
+
+    def _resolve_engine_profile(self, work_group: str | None = None) -> EngineProfile:
+        """Return the profile of the engine that a query on a workgroup runs on.
+
+        With ``engine_version``, that engine is returned without a request.
+        Otherwise ``GetWorkGroup`` reports the workgroup's effective engine, once
+        per workgroup for the connection; an execution can override the
+        connection's workgroup, so each one is looked up by name.
+
+        When the engine cannot be determined, Athena engine version 3 is assumed
+        with a warning, so that callers without ``athena:GetWorkGroup`` keep the
+        requests of PyAthena 4.x. This applies when the request is denied, the
+        workgroup does not exist, or the engine name is unknown. Throttling or a
+        network failure is not cached, so a later call asks again.
+
+        Args:
+            work_group: The workgroup of the query; the connection's workgroup,
+                or ``primary``, if None.
+
+        Returns:
+            The engine profile.
+        """
+        if self.engine_version:
+            return cast(EngineProfile, get_engine_profile(self.engine_version))
+        name = work_group or self.work_group or "primary"
+        with self._engine_profiles_lock:
+            profile = self._engine_profiles.get(name)
+            if profile is None:
+                profile, cacheable = self._get_work_group_engine_profile(name)
+                if cacheable:
+                    self._engine_profiles[name] = profile
+        return profile
+
+    def _get_work_group_engine_profile(self, work_group: str) -> tuple[EngineProfile, bool]:
+        """Look up the effective engine of a workgroup with ``GetWorkGroup``.
+
+        Args:
+            work_group: The workgroup name.
+
+        Returns:
+            The engine profile, Athena engine version 3 if the engine cannot be
+            determined, and whether the result can be cached.
+        """
+        try:
+            response = retry_api_call(
+                self._client.get_work_group,
+                config=self._retry_config,
+                logger=_logger,
+                WorkGroup=work_group,
+            )
+        except Exception as e:
+            _logger.warning(
+                "Failed to get the engine of workgroup %r (%s); assuming %r. "
+                "Pass engine_version to connect() to choose the engine without "
+                "GetWorkGroup.",
+                work_group,
+                e,
+                ENGINE_VERSION_3.name,
+            )
+            return ENGINE_VERSION_3, isinstance(e, ClientError) and not _is_throttling_error(e)
+        name = (
+            response.get("WorkGroup", {})
+            .get("Configuration", {})
+            .get("EngineVersion", {})
+            .get("EffectiveEngineVersion")
+        )
+        profile = get_engine_profile(name)
+        if profile is None:
+            _logger.warning(
+                "Workgroup %r runs on an engine that PyAthena does not know (%r); "
+                "assuming %r. Pass engine_version to connect() to choose the engine.",
+                work_group,
+                name,
+                ENGINE_VERSION_3.name,
+            )
+            return ENGINE_VERSION_3, True
+        return profile, True
 
     @staticmethod
     def _add_user_agent(config: Config) -> None:

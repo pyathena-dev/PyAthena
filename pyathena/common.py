@@ -375,6 +375,8 @@ class BaseCursor(metaclass=ABCMeta):
             request["ResultReuseConfiguration"] = {"ResultReuseByAgeConfiguration": reuse_conf}
         if execution_parameters:
             request["ExecutionParameters"] = execution_parameters
+        if self._connection.engine_version:
+            request["EngineVersion"] = self._connection.engine_version
         return request
 
     def _build_start_calculation_execution_request(

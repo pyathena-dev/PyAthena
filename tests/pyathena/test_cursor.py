@@ -30,6 +30,7 @@ from pyathena import (
 )
 from pyathena.async_cursor import AsyncCursor
 from pyathena.cursor import Cursor, DictCursor
+from pyathena.engine import ATHENA_ENGINE_VERSION_3, ENGINE_VERSION_3
 from pyathena.error import (
     DatabaseError,
     DataError,
@@ -142,6 +143,19 @@ class TestCursor:
             cursor.execute("SELECT * FROM one_row")
             assert cursor.fetchall() == [(1,)]
         client.assert_not_called()
+
+    @pytest.mark.parametrize(
+        "cursor", [{"engine_version": ATHENA_ENGINE_VERSION_3}], indirect=["cursor"]
+    )
+    def test_engine_version(self, cursor):
+        # Athena runs the query on the engine that the EngineVersion override names.
+        cursor.execute("SELECT 1")
+        assert cursor.fetchall() == [(1,)]
+        assert cursor.effective_engine_version == ATHENA_ENGINE_VERSION_3
+
+    def test_work_group_engine_profile(self, cursor):
+        # The test workgroup runs on Athena engine version 3, which GetWorkGroup reports.
+        assert cursor.connection._resolve_engine_profile() is ENGINE_VERSION_3
 
     def test_fetchone(self, cursor):
         cursor.execute("SELECT * FROM one_row")
