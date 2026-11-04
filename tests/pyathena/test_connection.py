@@ -839,6 +839,24 @@ class TestEngineAwareRequests:
         assert resolve.call_count == 1
         start.assert_not_called()
 
+    def test_unload_engine_looked_up_once(self):
+        # A second lookup would answer DuckDB; the query is wrapped for, and sent to,
+        # the version 3 engine of the one lookup.
+        cursor = _connection().cursor(ArrowCursor, unload=True)
+        with (
+            patch.object(
+                Connection,
+                "_resolve_engine_profile",
+                side_effect=[ENGINE_VERSION_3, ENGINE_DUCKDB],
+            ) as resolve,
+            patch.object(ArrowCursor, "_start_query_execution", return_value="query_id") as start,
+            patch.object(ArrowCursor, "_poll", side_effect=RuntimeError("polled")),
+            pytest.raises(RuntimeError, match="polled"),
+        ):
+            cursor.execute("SELECT 1")
+        assert resolve.call_count == 1
+        assert start.call_args.args[0]["QueryString"].startswith("UNLOAD")
+
     def test_engine_record_forgotten_when_poll_ends(self):
         # A poll that fails, as one that is cancelled, still forgets the record.
         conn = _connection()

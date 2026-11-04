@@ -10,10 +10,11 @@ from botocore.exceptions import ClientError
 from botocore.stub import Stubber
 
 from pyathena import ExecuteOptions
+from pyathena.aio.arrow.cursor import AioArrowCursor
 from pyathena.aio.connection import AioConnection
 from pyathena.aio.cursor import AioCursor, AioDictCursor
 from pyathena.aio.result_set import AthenaAioDictResultSet
-from pyathena.engine import ATHENA_DUCKDB
+from pyathena.engine import ATHENA_DUCKDB, ENGINE_VERSION_3
 from pyathena.error import DatabaseError, OperationalError, ProgrammingError
 from pyathena.model import AthenaQueryExecution
 from pyathena.util import RetryConfig
@@ -764,3 +765,39 @@ async def test_aio_execute_uses_work_group_engine():
         )
         assert await conn.cursor()._execute("SELECT 1") == "query_id"
         stubber.assert_no_pending_responses()
+
+
+def _offline_aio_connection() -> AioConnection:
+    conn = AioConnection(
+        region_name="us-east-1",
+        s3_staging_dir="s3://bucket/path/",
+        aws_access_key_id="access_key",
+        aws_secret_access_key="secret_key",
+    )
+    conn.client._make_api_call = MagicMock(side_effect=AssertionError("unexpected AWS request"))
+    return conn
+
+
+@pytest.mark.parametrize(
+    ("operation", "parameters", "error"),
+    [("", None, ProgrammingError), ("SELECT %(a)s", {"b": 1}, KeyError)],
+)
+@pytest.mark.parametrize("unload", [False, True])
+async def test_aio_invalid_query_fails_before_lookup(operation, parameters, error, unload):
+    # As with the synchronous cursors, a formatting error needs no GetWorkGroup request.
+    conn = _offline_aio_connection()
+    cursor = conn.cursor(AioArrowCursor, unload=unload)
+    with pytest.raises(error):
+        await cursor.execute(operation, parameters)
+    conn.client._make_api_call.assert_not_called()
+
+
+async def test_aio_engine_record_forgotten_when_poll_ends():
+    # A poll that fails, as one that is cancelled, still forgets the record.
+    conn = _offline_aio_connection()
+    cursor = conn.cursor()
+    conn._remember_query_engine("query_id", ENGINE_VERSION_3)
+    cursor._poll_until_terminal = AsyncMock(side_effect=OperationalError("failed"))
+    with pytest.raises(OperationalError):
+        await cursor._poll("query_id")
+    assert "query_id" not in conn._query_engines
