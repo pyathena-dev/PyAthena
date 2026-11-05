@@ -400,9 +400,6 @@ class Connection(Generic[ConnectionCursor]):
         self._s3_client: BaseClient | None = None
         self._converter = converter
         self._formatter = formatter
-        # The formatter of each engine that a cursor without a formatter of its
-        # own used, keyed by engine name.
-        self._engine_formatters: dict[str, Formatter] = {}
         self._retry_config = retry_config if retry_config else RetryConfig()
         self.cursor_class = cursor_class if cursor_class else cast(type[ConnectionCursor], Cursor)
         self.cursor_kwargs = cursor_kwargs if cursor_kwargs else {}
@@ -447,23 +444,6 @@ class Connection(Generic[ConnectionCursor]):
                 if cacheable:
                     self._engine_profiles[name] = profile
         return profile
-
-    def _get_engine_formatter(self, engine: EngineProfile) -> Formatter:
-        """Return the connection's formatter for the queries on an engine.
-
-        The connection keeps one formatter per engine. Concurrent first calls
-        may each create one, but all of them return the instance kept.
-
-        Args:
-            engine: The engine that the query runs on.
-
-        Returns:
-            The formatter that the engine's ``formatter_factory`` created.
-        """
-        formatter = self._engine_formatters.get(engine.name)
-        if formatter is None:
-            formatter = self._engine_formatters.setdefault(engine.name, engine.formatter_factory())
-        return formatter
 
     def _get_work_group_engine_profile(self, work_group: str) -> tuple[EngineProfile, bool]:
         """Look up the effective engine of a workgroup with ``GetWorkGroup``.

@@ -228,7 +228,7 @@ class BaseCursor(metaclass=ABCMeta):
             connection: The connection that created the cursor.
             converter: Converter for result values.
             formatter: Formatter for query parameters on every engine. If None,
-                the connection's formatter for the engine of each query.
+                the formatter of the engine profile of each query.
             retry_config: Retry configuration for API calls.
             s3_staging_dir: S3 location for query results.
             schema_name: Default schema name.
@@ -1382,11 +1382,7 @@ class BaseCursor(metaclass=ABCMeta):
             query = operation
             execution_parameters = cast(list[str] | None, parameters)
         else:
-            formatter = (
-                self._formatter
-                if self._formatter is not None
-                else self._connection._get_engine_formatter(engine)
-            )
+            formatter = self._formatter if self._formatter is not None else engine.formatter
             query = formatter.format(operation, cast(dict[str, Any] | None, parameters))
             execution_parameters = None
         _logger.debug(query)
