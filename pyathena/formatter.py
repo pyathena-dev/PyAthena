@@ -475,8 +475,9 @@ class DefaultParameterFormatter(Formatter):
 
 
 def _format_duckdb_float(formatter: Formatter, escaper: Callable[[str], str], val: float) -> str:
-    # repr() keeps every significant digit, including in exponent notation,
-    # which DuckDB reads as a DOUBLE. NaN and the infinities have no literal.
+    # repr() keeps every significant digit. As on engine version 3, DuckDB
+    # reads a literal without an exponent as a DECIMAL and one with an exponent
+    # as a DOUBLE. NaN and the infinities have no literal.
     if math.isfinite(val):
         return repr(val)
     return f"CAST('{val}' AS DOUBLE)"
@@ -541,8 +542,9 @@ class DuckDBParameterFormatter(Formatter):
     - ``Decimal``: a ``CAST`` to the precision and scale of the value, for
       example ``CAST('1.2345' AS DECIMAL(5,4))``. Non-finite values are
       rejected.
-    - ``float``: its ``repr()``; NaN and the infinities are a ``CAST`` to
-      ``DOUBLE``.
+    - ``float``: its ``repr()``, also inside a sequence, which DuckDB reads as
+      a DECIMAL without an exponent and as a DOUBLE with one; NaN and the
+      infinities are a ``CAST`` to ``DOUBLE``.
     - ``datetime``: a ``TIMESTAMP`` literal, or a ``TIMESTAMPTZ`` literal with
       the offset of an aware value.
     - ``time``: a ``TIME`` literal, or a ``TIMETZ`` literal for an aware value.
