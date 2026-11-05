@@ -43,7 +43,6 @@ from pyathena.engine import (
 )
 from pyathena.error import NotSupportedError, OperationalError, ProgrammingError
 from pyathena.filesystem.s3 import S3FileSystem
-from pyathena.model import AthenaQueryExecution
 from pyathena.pandas.async_cursor import AsyncPandasCursor
 from pyathena.pandas.cursor import PandasCursor
 from pyathena.polars.async_cursor import AsyncPolarsCursor
@@ -679,22 +678,6 @@ class TestEngineResolution:
     def test_start_query_execution_without_engine_version(self):
         request = _connection().cursor()._build_start_query_execution_request("SELECT 1")
         assert "EngineVersion" not in request
-
-
-def _query_execution_data(
-    engine: str, work_group: str = "primary", state: str = AthenaQueryExecution.STATE_SUCCEEDED
-) -> dict[str, Any]:
-    return {
-        "QueryExecutionId": "query_id",
-        "Query": "SELECT 1",
-        "WorkGroup": work_group,
-        "Status": {"State": state},
-        "EngineVersion": {"EffectiveEngineVersion": engine},
-    }
-
-
-def _query_execution(engine: str, work_group: str = "primary") -> AthenaQueryExecution:
-    return AthenaQueryExecution({"QueryExecution": _query_execution_data(engine, work_group)})
 
 
 class TestEngineAwareRequests:
