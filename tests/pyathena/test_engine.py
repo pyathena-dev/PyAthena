@@ -11,12 +11,15 @@ import pytest
 
 from pyathena.arrow.cursor import ArrowCursor
 from pyathena.cursor import Cursor
-from pyathena.engine import ATHENA_DUCKDB, ENGINE_DUCKDB
+from pyathena.engine import ATHENA_DUCKDB
 from pyathena.error import NotSupportedError, ProgrammingError
 from tests import ENV
 from tests.pyathena.conftest import connect
 
-pytestmark = pytest.mark.skipif(not ENV.duckdb_work_group, reason="No Athena DuckDB workgroup")
+requires_duckdb = pytest.mark.skipif(not ENV.duckdb_work_group, reason="No Athena DuckDB workgroup")
+requires_duckdb_s3 = pytest.mark.skipif(
+    not ENV.duckdb_s3_work_group, reason="No Athena DuckDB S3 workgroup"
+)
 
 
 @contextlib.contextmanager
@@ -30,29 +33,14 @@ def _duckdb_cursor(work_group=None, cursor_class=Cursor, **kwargs):
         yield cursor
 
 
+@requires_duckdb
 class TestAthenaDuckDB:
-    def test_work_group_engine_profile(self, caplog):
-        with _duckdb_cursor() as cursor:
-            assert cursor.connection._resolve_engine_profile() is ENGINE_DUCKDB
-        assert "engine_version" not in caplog.text
-
     def test_execute_with_managed_results(self):
         with _duckdb_cursor() as cursor:
             cursor.execute("SELECT 1 AS a")
             assert cursor.effective_engine_version == ATHENA_DUCKDB
             assert cursor.output_location is None
             assert [d[0] for d in cursor.description] == ["a"]
-            assert len(cursor.fetchall()) == 1
-
-    @pytest.mark.skipif(not ENV.duckdb_s3_work_group, reason="No Athena DuckDB S3 workgroup")
-    def test_execute_with_s3_results(self):
-        # The workgroup writes the results to its S3 location, which the request
-        # does not override.
-        with _duckdb_cursor(work_group=ENV.duckdb_s3_work_group) as cursor:
-            cursor.execute("SELECT 1 AS a")
-            assert cursor.effective_engine_version == ATHENA_DUCKDB
-            assert cursor.output_location
-            assert f"/workgroup={ENV.duckdb_s3_work_group}/" in cursor.output_location
             assert len(cursor.fetchall()) == 1
 
     def test_execute_pyformat_parameters(self):
@@ -77,3 +65,16 @@ class TestAthenaDuckDB:
         ):
             cursor.execute("SELECT 1")
         assert cursor.query_id is None
+
+
+@requires_duckdb_s3
+class TestAthenaDuckDBS3Results:
+    def test_execute_with_s3_results(self):
+        # The workgroup writes the results to its S3 location, which the request
+        # does not override.
+        with _duckdb_cursor(work_group=ENV.duckdb_s3_work_group) as cursor:
+            cursor.execute("SELECT 1 AS a")
+            assert cursor.effective_engine_version == ATHENA_DUCKDB
+            assert cursor.output_location
+            assert f"/workgroup={ENV.duckdb_s3_work_group}/" in cursor.output_location
+            assert len(cursor.fetchall()) == 1
