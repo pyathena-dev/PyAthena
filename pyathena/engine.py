@@ -30,9 +30,10 @@ class EngineProfile:
             ``ResultConfiguration`` in the request.
         supports_unload: Whether the engine runs ``UNLOAD`` statements.
         formatter: The formatter of the ``pyformat`` parameters of a query on
-            the engine, unless the connection or cursor is given one. Every
-            connection shares the formatter of a built-in profile, so changing
-            its mappings affects them all.
+            the engine, unless the deprecated ``formatter`` argument of the
+            connection or cursor is given. Every connection shares the
+            formatter of a built-in profile; to change it for one connection,
+            pass a copy with another formatter to ``connect(engine_profiles=...)``.
     """
 
     name: str
