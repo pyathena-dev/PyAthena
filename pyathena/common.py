@@ -18,7 +18,8 @@ from botocore.exceptions import BotoCoreError, ClientError
 
 import pyathena
 from pyathena.converter import Converter, DefaultTypeConverter
-from pyathena.error import DatabaseError, OperationalError, ProgrammingError
+from pyathena.engine import ENGINE_VERSION_3, EngineProfile
+from pyathena.error import DatabaseError, NotSupportedError, OperationalError, ProgrammingError
 from pyathena.formatter import Formatter
 from pyathena.glue import GlueMetadataClient
 from pyathena.model import (
@@ -43,6 +44,7 @@ if TYPE_CHECKING:
     from pyathena.connection import Connection
 
 _logger = logging.getLogger(__name__)
+
 
 _T = TypeVar("_T")
 
@@ -312,6 +314,36 @@ class BaseCursor(metaclass=ABCMeta):
         if self._closed:
             raise ProgrammingError("Cursor is closed.")
 
+    def _resolve_engine_profile(self, work_group: str | None = None) -> EngineProfile:
+        """Return the engine that a query of the cursor runs on.
+
+        See ``Connection._resolve_engine_profile()``; it may send a
+        ``GetWorkGroup`` request the first time for a workgroup.
+
+        The workgroup is the one that the request targets: the query's, the
+        cursor's, or ``primary``, which Athena uses without one.
+
+        Args:
+            work_group: The workgroup given for the query; the cursor's if None.
+
+        Returns:
+            The engine profile.
+        """
+        return self._connection._resolve_engine_profile(work_group or self._work_group or "primary")
+
+    def _check_unload(self, engine: EngineProfile) -> None:
+        """Reject the unload option on an engine without ``UNLOAD``. No I/O.
+
+        Args:
+            engine: The engine that the query runs on.
+
+        Raises:
+            NotSupportedError: If the cursor has the unload option and the engine,
+                such as Athena DuckDB, has no ``UNLOAD``.
+        """
+        if getattr(self, "_unload", False) and not engine.supports_unload:
+            raise NotSupportedError(f"{engine.name} does not support the unload option.")
+
     def _validate_execute_kwargs(
         self, kwargs: dict[str, Any], allowed: Collection[str] = ()
     ) -> None:
@@ -338,7 +370,53 @@ class BaseCursor(metaclass=ABCMeta):
         result_reuse_enable: bool | None = None,
         result_reuse_minutes: int | None = None,
         execution_parameters: list[str] | None = None,
+        engine: EngineProfile = ENGINE_VERSION_3,
     ) -> dict[str, Any]:
+        """Build a ``StartQueryExecution`` request. No I/O.
+
+        On an engine that rejects a ``ResultConfiguration``, such as Athena DuckDB,
+        the connection's result location is left out; the results then go
+        where the workgroup sends them, encrypted as the workgroup's managed
+        results are.
+
+        Args:
+            query: The query string.
+            work_group: The workgroup; the cursor's if None.
+            s3_staging_dir: The result location given for this query; the
+                cursor's if None.
+            result_reuse_enable: Whether Athena reuses results; the cursor's if None.
+            result_reuse_minutes: The maximum age of a reused result; the
+                cursor's if None.
+            execution_parameters: The ``ExecutionParameters`` of a ``qmark`` query.
+            engine: The engine that the query runs on.
+
+        Returns:
+            The request parameters.
+
+        Raises:
+            NotSupportedError: If ``execution_parameters`` are given for an engine
+                without them, such as Athena DuckDB.
+            ProgrammingError: If ``s3_staging_dir`` is given, or the cursor sets an
+                encryption option, for an engine that rejects a
+                ``ResultConfiguration``. The encryption is not dropped silently.
+        """
+        if execution_parameters and not engine.accepts_execution_parameters:
+            raise NotSupportedError(
+                f"{engine.name} does not support execution parameters (paramstyle "
+                "'qmark'); use the default 'pyformat' paramstyle."
+            )
+        if not engine.accepts_result_configuration:
+            if s3_staging_dir:
+                raise ProgrammingError(
+                    f"{engine.name} does not accept a result location for a query; "
+                    "it writes the results where the workgroup sends them."
+                )
+            if self._encryption_option or self._kms_key:
+                raise ProgrammingError(
+                    f"{engine.name} does not accept the encryption of a query's results; "
+                    "the workgroup's managed query results are encrypted. Remove "
+                    "encryption_option and kms_key, or set the encryption on the workgroup."
+                )
         request: dict[str, Any] = {
             "QueryString": query,
             "QueryExecutionContext": {},
@@ -361,7 +439,7 @@ class BaseCursor(metaclass=ABCMeta):
             if self._kms_key:
                 enc_conf.update({"KmsKey": self._kms_key})
             result_configuration["EncryptionConfiguration"] = enc_conf
-        if result_configuration:
+        if result_configuration and engine.accepts_result_configuration:
             request["ResultConfiguration"] = result_configuration
         if self._result_reuse_enable or result_reuse_enable:
             reuse_conf = {
@@ -1185,12 +1263,14 @@ class BaseCursor(metaclass=ABCMeta):
         query: str,
         query_executions: list[AthenaQueryExecution],
         expiration_time: datetime | None,
+        engine: EngineProfile = ENGINE_VERSION_3,
     ) -> tuple[str | None, bool]:
         """Find the latest reusable execution of a query in one page. No I/O.
 
         Reusable executions are succeeded DML queries with the same query
-        string, schema, and catalog (case-insensitive), and, when the connection
-        sets ``engine_version``, that effective engine. Executions are checked
+        string, schema, and catalog (case-insensitive) that ran on the same
+        engine. An execution without a ``StatementType``, as on Athena DuckDB,
+        is not reused, because a DDL statement would then not run again. Executions are checked
         from the latest completion; the check stops at the first one completed
         before ``expiration_time``.
 
@@ -1199,6 +1279,7 @@ class BaseCursor(metaclass=ABCMeta):
             query_executions: One page of the work group's executions.
             expiration_time: The oldest completion time to accept, or None for
                 no limit.
+            engine: The engine that the query runs on.
 
         Returns:
             The matching query ID or None, and whether the check reached an
@@ -1225,10 +1306,7 @@ class BaseCursor(metaclass=ABCMeta):
                 execution.query == query
                 and execution.database == self._schema_name
                 and (execution.catalog or "").lower() == (self._catalog_name or "").lower()
-                and (
-                    not self._connection.engine_version
-                    or execution.effective_engine_version == self._connection.engine_version
-                )
+                and execution.effective_engine_version == engine.name
             ):
                 return execution.query_id, False
         return None, False
@@ -1239,6 +1317,7 @@ class BaseCursor(metaclass=ABCMeta):
         work_group: str | None,
         cache_size: int = 0,
         cache_expiration_time: int = 0,
+        engine: EngineProfile = ENGINE_VERSION_3,
     ) -> str | None:
         """Find a previous execution of a query whose result can be reused.
 
@@ -1251,6 +1330,7 @@ class BaseCursor(metaclass=ABCMeta):
             cache_size: The number of recent executions to search, or 0.
             cache_expiration_time: The maximum age of a reused result in
                 seconds, or 0 for no limit.
+            engine: The engine that the query runs on.
 
         Returns:
             The query ID of the latest reusable execution, or None.
@@ -1266,7 +1346,7 @@ class BaseCursor(metaclass=ABCMeta):
                     work_group, next_token=next_token, max_results=max_results
                 )
                 query_id, expired = self._match_previous_query(
-                    query, query_executions, expiration_time
+                    query, query_executions, expiration_time, engine
                 )
                 if query_id or expired or next_token is None:
                     break
@@ -1304,7 +1384,10 @@ class BaseCursor(metaclass=ABCMeta):
         operation: str,
         s3_staging_dir: str | None,
     ) -> tuple[str, str | None]:
-        """Wrap operation with UNLOAD if enabled.
+        """Wrap operation with UNLOAD if enabled. No I/O.
+
+        ``_execute()`` rejects the wrapped query on an engine without ``UNLOAD``,
+        once it knows the engine.
 
         Args:
             operation: SQL query string.
@@ -1345,33 +1428,36 @@ class BaseCursor(metaclass=ABCMeta):
 
     def _build_execute_request(
         self,
-        operation: str,
-        parameters: dict[str, Any] | list[str] | None,
+        query: str,
+        execution_parameters: list[str] | None,
         options: ExecuteOptions,
-    ) -> tuple[str, dict[str, Any]]:
-        """Format a query and build its ``StartQueryExecution`` request. No I/O.
+        engine: EngineProfile,
+    ) -> dict[str, Any]:
+        """Build the ``StartQueryExecution`` request of a prepared query. No I/O.
 
         Args:
-            operation: SQL query string.
-            parameters: Query parameters.
+            query: The query that ``_prepare_query()`` formatted.
+            execution_parameters: Its ``ExecutionParameters``, for ``qmark``.
             options: The resolved execution options.
+            engine: The engine that the query runs on.
 
         Returns:
-            Tuple of (formatted_query, request).
+            The request.
 
         Raises:
-            ProgrammingError: If the formatter rejects the query or its parameters.
+            ProgrammingError: If the engine rejects a request option; see
+                ``_build_start_query_execution_request()``.
+            NotSupportedError: If the engine has no execution parameters.
         """
-        query, execution_parameters = self._prepare_query(operation, parameters, options.paramstyle)
-        request = self._build_start_query_execution_request(
+        return self._build_start_query_execution_request(
             query=query,
             work_group=options.work_group,
             s3_staging_dir=options.s3_staging_dir,
             result_reuse_enable=options.result_reuse_enable,
             result_reuse_minutes=options.result_reuse_minutes,
             execution_parameters=execution_parameters,
+            engine=engine,
         )
-        return query, request
 
     def _execute(
         self,
@@ -1400,7 +1486,11 @@ class BaseCursor(metaclass=ABCMeta):
             DatabaseError: If the ``StartQueryExecution`` request fails.
         """
         options = ExecuteOptions.resolve(options)
-        query, request = self._build_execute_request(operation, parameters, options)
+        # Engine-independent errors come before the engine lookup's request.
+        query, execution_parameters = self._prepare_query(operation, parameters, options.paramstyle)
+        engine = self._resolve_engine_profile(options.work_group)
+        self._check_unload(engine)
+        request = self._build_execute_request(query, execution_parameters, options, engine)
         query_id = None
         # Athena does not return the ExecutionParameters of earlier executions,
         # so the cache cannot tell which parameters an execution ran with (#941).
@@ -1410,6 +1500,7 @@ class BaseCursor(metaclass=ABCMeta):
                 options.work_group,
                 cache_size=options.cache_size,
                 cache_expiration_time=options.cache_expiration_time,
+                engine=engine,
             )
         if query_id is None:
             query_id = self._start_execution(lambda: self._start_query_execution(request))

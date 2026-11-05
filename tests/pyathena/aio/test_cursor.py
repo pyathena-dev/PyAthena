@@ -7,11 +7,14 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from botocore.exceptions import ClientError
+from botocore.stub import Stubber
 
 from pyathena import ExecuteOptions
+from pyathena.aio.arrow.cursor import AioArrowCursor
 from pyathena.aio.connection import AioConnection
 from pyathena.aio.cursor import AioCursor, AioDictCursor
 from pyathena.aio.result_set import AthenaAioDictResultSet
+from pyathena.engine import ATHENA_DUCKDB
 from pyathena.error import DatabaseError, OperationalError, ProgrammingError
 from pyathena.model import AthenaQueryExecution
 from pyathena.util import RetryConfig
@@ -61,6 +64,7 @@ def _offline_cursor(kill_on_interrupt, final_state):
     cursor._on_poll = None
     cursor._on_start_query_execution = None
     cursor._execute = AsyncMock(return_value="query_id")
+    cursor._work_group = None
     cursor._get_query_execution = get_query_execution
     # A successful query builds a result set from these.
     cursor._connection = MagicMock()
@@ -222,10 +226,11 @@ class TestAioCursor:
             await cursor.execute("SELECT ?", ["'1'"], paramstyle="qmark", cache_size=10)
 
         assert [operation for operation, _ in requests] == [
+            "GetWorkGroup",
             "StartQueryExecution",
             "GetQueryExecution",
         ]
-        assert requests[0][1]["ExecutionParameters"] == ["'1'"]
+        assert requests[1][1]["ExecutionParameters"] == ["'1'"]
 
     @pytest.mark.parametrize(
         "final_state",
@@ -726,3 +731,62 @@ class TestAioDictCursor:
         # dict_type of another cursor does not change the row type of this one.
         await aio_dict_cursor.execute("SELECT * FROM one_row")
         assert type(await aio_dict_cursor.fetchone()) is dict
+
+
+async def test_aio_execute_uses_work_group_engine():
+    # As the synchronous cursor does, the aio cursor looks up the workgroup's engine
+    # (in a thread) and leaves out the connection's result location on DuckDB.
+    conn = AioConnection(
+        region_name="us-east-1",
+        s3_staging_dir="s3://bucket/path/",
+        work_group="wg",
+        aws_access_key_id="access_key",
+        aws_secret_access_key="secret_key",
+    )
+    with Stubber(conn.client) as stubber:
+        stubber.add_response(
+            "get_work_group",
+            {
+                "WorkGroup": {
+                    "Name": "wg",
+                    "Configuration": {"EngineVersion": {"EffectiveEngineVersion": ATHENA_DUCKDB}},
+                }
+            },
+            {"WorkGroup": "wg"},
+        )
+        stubber.add_response(
+            "start_query_execution",
+            {"QueryExecutionId": "query_id"},
+            {
+                "QueryString": "SELECT 1",
+                "QueryExecutionContext": {"Database": "default", "Catalog": "awsdatacatalog"},
+                "WorkGroup": "wg",
+            },
+        )
+        assert await conn.cursor()._execute("SELECT 1") == "query_id"
+        stubber.assert_no_pending_responses()
+
+
+def _offline_aio_connection() -> AioConnection:
+    conn = AioConnection(
+        region_name="us-east-1",
+        s3_staging_dir="s3://bucket/path/",
+        aws_access_key_id="access_key",
+        aws_secret_access_key="secret_key",
+    )
+    conn.client._make_api_call = MagicMock(side_effect=AssertionError("unexpected AWS request"))
+    return conn
+
+
+@pytest.mark.parametrize(
+    ("operation", "parameters", "error"),
+    [("", None, ProgrammingError), ("SELECT %(a)s", {"b": 1}, KeyError)],
+)
+@pytest.mark.parametrize("unload", [False, True])
+async def test_aio_invalid_query_fails_before_lookup(operation, parameters, error, unload):
+    # As with the synchronous cursors, a formatting error needs no GetWorkGroup request.
+    conn = _offline_aio_connection()
+    cursor = conn.cursor(AioArrowCursor, unload=unload)
+    with pytest.raises(error):
+        await cursor.execute(operation, parameters)
+    conn.client._make_api_call.assert_not_called()

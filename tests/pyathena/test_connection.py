@@ -678,3 +678,140 @@ class TestEngineResolution:
     def test_start_query_execution_without_engine_version(self):
         request = _connection().cursor()._build_start_query_execution_request("SELECT 1")
         assert "EngineVersion" not in request
+
+
+class TestEngineAwareRequests:
+    @pytest.mark.parametrize(
+        ("engine", "expected"), [(ENGINE_VERSION_3, True), (ENGINE_DUCKDB, False)]
+    )
+    def test_result_configuration(self, engine, expected):
+        # The connection's result location is sent only to an engine that accepts it.
+        request = (
+            _connection().cursor()._build_start_query_execution_request("SELECT 1", engine=engine)
+        )
+        assert ("ResultConfiguration" in request) is expected
+
+    @pytest.mark.parametrize(
+        "kwargs",
+        [{"encryption_option": "SSE_S3"}, {"encryption_option": "SSE_KMS", "kms_key": "key"}],
+    )
+    def test_encryption_rejected_on_duckdb(self, kwargs):
+        # An encryption option is not dropped silently where it cannot be sent.
+        cursor = _connection(**kwargs).cursor()
+        request = cursor._build_start_query_execution_request("SELECT 1", engine=ENGINE_VERSION_3)
+        assert "EncryptionConfiguration" in request["ResultConfiguration"]
+        with pytest.raises(ProgrammingError, match="encryption"):
+            cursor._build_start_query_execution_request("SELECT 1", engine=ENGINE_DUCKDB)
+
+    def test_result_location_rejected_on_duckdb(self):
+        cursor = _connection().cursor()
+        with pytest.raises(ProgrammingError, match="result location"):
+            cursor._build_start_query_execution_request(
+                "SELECT 1", s3_staging_dir="s3://bucket/other/", engine=ENGINE_DUCKDB
+            )
+
+    def test_qmark_parameters(self):
+        cursor = _connection().cursor()
+        request = cursor._build_start_query_execution_request(
+            "SELECT ?", execution_parameters=["1"], engine=ENGINE_VERSION_3
+        )
+        assert request["ExecutionParameters"] == ["1"]
+        # A qmark query without parameters sends no ExecutionParameters.
+        cursor._build_start_query_execution_request("SELECT 1", engine=ENGINE_DUCKDB)
+        with pytest.raises(NotSupportedError, match="execution parameters"):
+            cursor._build_start_query_execution_request(
+                "SELECT ?", execution_parameters=["1"], engine=ENGINE_DUCKDB
+            )
+
+    def test_unload_rejected_on_duckdb(self):
+        cursor = _connection().cursor(ArrowCursor, unload=True)
+        cursor._check_unload(ENGINE_VERSION_3)
+        with pytest.raises(NotSupportedError, match="unload"):
+            cursor._check_unload(ENGINE_DUCKDB)
+        # Without the unload option, any engine is accepted.
+        _connection().cursor(ArrowCursor)._check_unload(ENGINE_DUCKDB)
+
+    def test_execute_uses_work_group_engine(self):
+        # The connection's result location is left out for the DuckDB workgroup.
+        conn = _connection(work_group="wg")
+        with Stubber(conn.client) as stubber:
+            stubber.add_response(
+                "get_work_group", _work_group_response(ATHENA_DUCKDB), {"WorkGroup": "wg"}
+            )
+            stubber.add_response(
+                "start_query_execution",
+                {"QueryExecutionId": "query_id"},
+                {
+                    "QueryString": "SELECT 1",
+                    "QueryExecutionContext": {"Database": "default", "Catalog": "awsdatacatalog"},
+                    "WorkGroup": "wg",
+                },
+            )
+            assert conn.cursor()._execute("SELECT 1") == "query_id"
+            stubber.assert_no_pending_responses()
+
+    def test_cursor_without_work_group_uses_primary(self):
+        # A cursor that clears the connection's workgroup sends no WorkGroup, which
+        # Athena runs on primary, so the engine of primary is looked up.
+        conn = _connection(work_group="wg")
+        calls = _count_get_work_group(conn)
+        with Stubber(conn.client) as stubber:
+            stubber.add_response(
+                "get_work_group",
+                _work_group_response(ATHENA_ENGINE_VERSION_3),
+                {"WorkGroup": "primary"},
+            )
+            assert conn.cursor(work_group=None)._resolve_engine_profile() is ENGINE_VERSION_3
+        assert calls == ["primary"]
+
+    @pytest.mark.parametrize(
+        ("operation", "parameters", "error"),
+        [("", None, ProgrammingError), ("SELECT %(a)s", {"b": 1}, KeyError)],
+    )
+    @pytest.mark.parametrize("unload", [False, True])
+    def test_invalid_query_fails_before_lookup(
+        self, offline_connection, operation, parameters, error, unload
+    ):
+        # A formatting error needs no GetWorkGroup request, with or without the
+        # unload option; offline_connection fails the test on any request.
+        cursor = offline_connection.cursor(ArrowCursor, unload=unload)
+        with cursor, pytest.raises(error):
+            cursor.execute(operation, parameters)
+
+    def test_unload_rejected_after_one_lookup(self):
+        # On a DuckDB workgroup the query wrapped in UNLOAD is rejected after the
+        # one lookup and never started.
+        conn = _connection()
+        calls = _count_get_work_group(conn)
+        with Stubber(conn.client) as stubber:
+            stubber.add_response(
+                "get_work_group", _work_group_response(ATHENA_DUCKDB), {"WorkGroup": "primary"}
+            )
+            with pytest.raises(NotSupportedError, match="unload"):
+                conn.cursor(ArrowCursor, unload=True).execute("SELECT 1")
+            stubber.assert_no_pending_responses()
+        assert calls == ["primary"]
+
+    def test_unload_engine_looked_up_once(self):
+        # The lookup is throttled and falls back to version 3, which is not cached,
+        # so a second lookup would ask again. The query is wrapped for, and sent to,
+        # the engine of the one lookup.
+        conn = _connection(retry_config=RetryConfig(attempt=1))
+        calls = _count_get_work_group(conn)
+        queries: list[str] = []
+        conn.client.meta.events.register(
+            "provide-client-params.athena.StartQueryExecution",
+            lambda params, **_: queries.append(params["QueryString"]),
+        )
+        with Stubber(conn.client) as stubber:
+            stubber.add_client_error("get_work_group", service_error_code="ThrottlingException")
+            stubber.add_response("start_query_execution", {"QueryExecutionId": "query_id"})
+            stubber.add_client_error(
+                "get_query_execution", service_error_code="InvalidRequestException"
+            )
+            with pytest.raises(OperationalError):
+                conn.cursor(ArrowCursor, unload=True).execute("SELECT 1")
+            stubber.assert_no_pending_responses()
+        assert calls == ["primary"]
+        assert len(queries) == 1
+        assert queries[0].startswith("UNLOAD")

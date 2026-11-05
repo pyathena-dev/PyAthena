@@ -12,6 +12,7 @@ from botocore.exceptions import BotoCoreError, ClientError
 
 from pyathena.aio.util import async_retry_api_call, close_in_thread, run_in_thread_or_close
 from pyathena.common import BaseCursor, CursorIterator
+from pyathena.engine import ENGINE_VERSION_3, EngineProfile
 from pyathena.error import DatabaseError, OperationalError, ProgrammingError
 from pyathena.glue import GlueMetadataClient
 from pyathena.model import AthenaDatabase, AthenaQueryExecution, AthenaTableMetadata
@@ -34,6 +35,19 @@ class AioBaseCursor(BaseCursor):
     Only the methods that perform network I/O or blocking sleep are overridden
     to use ``asyncio.to_thread`` / ``asyncio.sleep``.
     """
+
+    async def _async_resolve_engine_profile(self, work_group: str | None = None) -> EngineProfile:
+        """Return the engine that a query of the cursor runs on, without blocking.
+
+        The lookup may send a ``GetWorkGroup`` request, so it runs in a thread.
+
+        Args:
+            work_group: The workgroup given for the query; the cursor's if None.
+
+        Returns:
+            The engine profile.
+        """
+        return await asyncio.to_thread(self._resolve_engine_profile, work_group)
 
     @override
     async def _execute(  # type: ignore[override]
@@ -63,7 +77,11 @@ class AioBaseCursor(BaseCursor):
             DatabaseError: If the ``StartQueryExecution`` request fails.
         """
         options = ExecuteOptions.resolve(options)
-        query, request = self._build_execute_request(operation, parameters, options)
+        # Engine-independent errors come before the engine lookup's request.
+        query, execution_parameters = self._prepare_query(operation, parameters, options.paramstyle)
+        engine = await self._async_resolve_engine_profile(options.work_group)
+        self._check_unload(engine)
+        request = self._build_execute_request(query, execution_parameters, options, engine)
         query_id = None
         # Athena does not return the ExecutionParameters of earlier executions,
         # so the cache cannot tell which parameters an execution ran with (#941).
@@ -73,6 +91,7 @@ class AioBaseCursor(BaseCursor):
                 options.work_group,
                 cache_size=options.cache_size,
                 cache_expiration_time=options.cache_expiration_time,
+                engine=engine,
             )
         if query_id is None:
             query_id = await self._start_execution(lambda: self._start_query_execution(request))
@@ -332,6 +351,7 @@ class AioBaseCursor(BaseCursor):
         work_group: str | None,
         cache_size: int = 0,
         cache_expiration_time: int = 0,
+        engine: EngineProfile = ENGINE_VERSION_3,
     ) -> str | None:
         """Find a previous execution of a query whose result can be reused.
 
@@ -344,6 +364,7 @@ class AioBaseCursor(BaseCursor):
             cache_size: The number of recent executions to search, or 0.
             cache_expiration_time: The maximum age of a reused result in
                 seconds, or 0 for no limit.
+            engine: The engine that the query runs on.
 
         Returns:
             The query ID of the latest reusable execution, or None.
@@ -359,7 +380,7 @@ class AioBaseCursor(BaseCursor):
                     work_group, next_token=next_token, max_results=max_results
                 )
                 query_id, expired = self._match_previous_query(
-                    query, query_executions, expiration_time
+                    query, query_executions, expiration_time, engine
                 )
                 if query_id or expired or next_token is None:
                     break
