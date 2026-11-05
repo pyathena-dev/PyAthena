@@ -26,6 +26,16 @@ Parameters:
   ManagedWorkGroupName:
     Type: String
     Default: "pyathena-managed"
+  # Athena DuckDB beta (private repository only; remove before merging into the
+  # public repository).
+  DuckDBWorkGroupName:
+    Type: String
+    Default: "pyathena-duckdb"
+    Description: Workgroup on Athena DuckDB with managed query results.
+  DuckDBS3WorkGroupName:
+    Type: String
+    Default: "pyathena-duckdb-s3"
+    Description: Workgroup on Athena DuckDB that writes query results to S3.
   S3TablesBucketName:
     Type: String
     Default: "laughingman7743-pyathena-s3-tables"
@@ -314,6 +324,36 @@ Resources:
           SelectedEngineVersion: "Athena engine version 3"
         ManagedQueryResultsConfiguration:
           Enabled: true
+
+  # Athena DuckDB beta (private repository only; remove before merging into the
+  # public repository).
+  DuckDBWorkGroup:
+    Type: AWS::Athena::WorkGroup
+    Properties:
+      Name: !Sub "${DuckDBWorkGroupName}"
+      State: ENABLED
+      WorkGroupConfiguration:
+        EnforceWorkGroupConfiguration: false
+        PublishCloudWatchMetricsEnabled: false
+        RequesterPaysEnabled: false
+        EngineVersion:
+          SelectedEngineVersion: "Athena DuckDB"
+        ManagedQueryResultsConfiguration:
+          Enabled: true
+
+  DuckDBS3WorkGroup:
+    Type: AWS::Athena::WorkGroup
+    Properties:
+      Name: !Sub "${DuckDBS3WorkGroupName}"
+      State: ENABLED
+      WorkGroupConfiguration:
+        EnforceWorkGroupConfiguration: false
+        PublishCloudWatchMetricsEnabled: false
+        RequesterPaysEnabled: false
+        EngineVersion:
+          SelectedEngineVersion: "Athena DuckDB"
+        ResultConfiguration:
+          OutputLocation: !Sub "s3://${BucketName}/workgroup=${DuckDBS3WorkGroupName}/"
 
   # S3 staging bucket for Athena query results and test data. Created outside
   # CloudFormation and imported into the stack. Retain on delete/replace so the
