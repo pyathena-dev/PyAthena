@@ -47,7 +47,8 @@ _logger = logging.getLogger(__name__)
 _FORMATTER_DEPRECATION = (
     "The formatter argument is deprecated and will be removed in a future major "
     "version. It is used on every engine; to change the formatter of one engine, "
-    "pass connect(engine_profiles=[dataclasses.replace(ENGINE_DUCKDB, formatter=...)])."
+    "pass engine_profiles to connect(), such as "
+    "[dataclasses.replace(pyathena.engine.ENGINE_DUCKDB, formatter=...)]."
 )
 
 
