@@ -198,6 +198,10 @@ class BaseCursor(metaclass=ABCMeta):
     # Valid Range: Minimum value of 1. Maximum value of 50.
     LIST_DATABASES_MAX_RESULTS = 50
 
+    # Whether the cursor runs its queries as UNLOAD; the Arrow, pandas, and Polars
+    # cursors set it from their ``unload`` option.
+    _unload: bool = False
+
     def __init__(
         self,
         *,
@@ -341,7 +345,7 @@ class BaseCursor(metaclass=ABCMeta):
             NotSupportedError: If the cursor has the unload option and the engine,
                 such as Athena DuckDB, has no ``UNLOAD``.
         """
-        if getattr(self, "_unload", False) and not engine.supports_unload:
+        if self._unload and not engine.supports_unload:
             raise NotSupportedError(f"{engine.name} does not support the unload option.")
 
     def _validate_execute_kwargs(
@@ -1396,7 +1400,7 @@ class BaseCursor(metaclass=ABCMeta):
         Returns:
             Tuple of (possibly-wrapped operation, unload_location or None).
         """
-        if not getattr(self, "_unload", False):
+        if not self._unload:
             return operation, None
         s3_staging_dir = s3_staging_dir if s3_staging_dir else self._s3_staging_dir
         if not s3_staging_dir:
