@@ -648,6 +648,10 @@ class TestDuckDBParameterFormatter:
         actual = DuckDBParameterFormatter().format("SELECT %(v)s", {"v": value})
         assert actual == f"SELECT {expected}"
 
+    def test_format_numeric_placeholders(self):
+        actual = DuckDBParameterFormatter().format("SELECT %(f).1f, %(i)d", {"f": 0.123, "i": 1})
+        assert actual == "SELECT 0.1, 1"
+
     @pytest.mark.parametrize("operation", HIVE_STATEMENTS + TRINO_STATEMENTS)
     def test_quote_doubled_in_every_statement(self, operation):
         # DuckDB parses every statement, including those that engine version 3

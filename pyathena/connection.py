@@ -451,7 +451,8 @@ class Connection(Generic[ConnectionCursor]):
     def _get_engine_formatter(self, engine: EngineProfile) -> Formatter:
         """Return the connection's formatter for the queries on an engine.
 
-        Each engine's formatter is created once per connection.
+        The connection keeps one formatter per engine. Concurrent first calls
+        may each create one, but all of them return the instance kept.
 
         Args:
             engine: The engine that the query runs on.

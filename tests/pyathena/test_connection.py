@@ -790,6 +790,14 @@ class TestEngineAwareRequests:
             assert conn.cursor(work_group=None)._resolve_engine_profile() is ENGINE_VERSION_3
         assert calls == ["primary"]
 
+    @pytest.mark.parametrize("unload", [False, True])
+    def test_empty_query_fails_before_lookup(self, offline_connection, unload):
+        # An empty query needs no GetWorkGroup request, with or without the
+        # unload option; offline_connection fails the test on any request.
+        cursor = offline_connection.cursor(ArrowCursor, unload=unload)
+        with cursor, pytest.raises(ProgrammingError):
+            cursor.execute("")
+
     def test_unload_rejected_after_one_lookup(self):
         # On a DuckDB workgroup the query wrapped in UNLOAD is rejected after the
         # one lookup and never started.

@@ -474,13 +474,26 @@ class DefaultParameterFormatter(Formatter):
         return _format_operation(self, operation, parameters, _get_escaper)
 
 
-def _format_duckdb_float(formatter: Formatter, escaper: Callable[[str], str], val: float) -> str:
-    # repr() keeps every significant digit. As on engine version 3, DuckDB
-    # reads a literal without an exponent as a DECIMAL and one with an exponent
-    # as a DOUBLE. NaN and the infinities have no literal.
+def _format_duckdb_float(formatter: Formatter, escaper: Callable[[str], str], val: float) -> Any:
+    # A finite float stays a float, so that numeric placeholders such as %(v).1f
+    # keep working; %s renders its repr(). As on engine version 3, DuckDB reads
+    # a literal without an exponent as a DECIMAL and one with an exponent as a
+    # DOUBLE. NaN and the infinities have no literal.
     if math.isfinite(val):
-        return repr(val)
+        return val
     return f"CAST('{val}' AS DOUBLE)"
+
+
+def _format_duckdb_seq(formatter: Formatter, escaper: Callable[[str], str], val: Any) -> str:
+    # Unlike _format_seq(), each element is rendered with str(), so a float
+    # keeps all its digits instead of six fractional ones.
+    results = []
+    for v in val:
+        func = formatter.get(v)
+        if not func:
+            raise TypeError(f"{type(v)} is not defined formatter.")
+        results.append(str(func(formatter, escaper, v)))
+    return f"({', '.join(results)})"
 
 
 def _format_duckdb_decimal(
@@ -521,6 +534,9 @@ _DUCKDB_FORMATTERS: dict[type[Any], Callable[[Formatter, Callable[[str], str], A
     time: _format_duckdb_time,
     float: _format_duckdb_float,
     Decimal: _format_duckdb_decimal,
+    list: _format_duckdb_seq,
+    set: _format_duckdb_seq,
+    tuple: _format_duckdb_seq,
 }
 
 
@@ -542,9 +558,9 @@ class DuckDBParameterFormatter(Formatter):
     - ``Decimal``: a ``CAST`` to the precision and scale of the value, for
       example ``CAST('1.2345' AS DECIMAL(5,4))``. Non-finite values are
       rejected.
-    - ``float``: its ``repr()``, also inside a sequence, which DuckDB reads as
-      a DECIMAL without an exponent and as a DOUBLE with one; NaN and the
-      infinities are a ``CAST`` to ``DOUBLE``.
+    - ``float``: its ``repr()`` for ``%s``, also inside a sequence, which
+      DuckDB reads as a DECIMAL without an exponent and as a DOUBLE with one;
+      NaN and the infinities are a ``CAST`` to ``DOUBLE``.
     - ``datetime``: a ``TIMESTAMP`` literal, or a ``TIMESTAMPTZ`` literal with
       the offset of an aware value.
     - ``time``: a ``TIME`` literal, or a ``TIMETZ`` literal for an aware value.

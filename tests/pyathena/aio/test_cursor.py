@@ -11,6 +11,7 @@ from botocore.exceptions import ClientError
 from botocore.stub import Stubber
 
 from pyathena import ExecuteOptions
+from pyathena.aio.arrow.cursor import AioArrowCursor
 from pyathena.aio.connection import AioConnection
 from pyathena.aio.cursor import AioCursor, AioDictCursor
 from pyathena.aio.result_set import AthenaAioDictResultSet
@@ -767,3 +768,19 @@ async def test_aio_execute_uses_work_group_engine():
         query_id = await conn.cursor()._execute("SELECT %(d)s", {"d": Decimal("1.2345")})
         assert query_id == "query_id"
         stubber.assert_no_pending_responses()
+
+
+@pytest.mark.parametrize("unload", [False, True])
+async def test_aio_empty_query_fails_before_lookup(unload):
+    # As with the synchronous cursors, an empty query needs no GetWorkGroup request.
+    conn = AioConnection(
+        region_name="us-east-1",
+        s3_staging_dir="s3://bucket/path/",
+        aws_access_key_id="access_key",
+        aws_secret_access_key="secret_key",
+    )
+    conn.client._make_api_call = MagicMock(side_effect=AssertionError("unexpected AWS request"))
+    cursor = conn.cursor(AioArrowCursor, unload=unload)
+    with pytest.raises(ProgrammingError):
+        await cursor.execute("")
+    conn.client._make_api_call.assert_not_called()
