@@ -418,8 +418,8 @@ class AthenaArrowResultSet(AthenaResultSet):
         # value without its fraction.
         timestamp_types = {
             i: dtype
-            for i, (name, d) in enumerate(zip(column_names, description, strict=True))
-            if d[1] == "timestamp" and isinstance(dtype := column_types.get(name), pa.TimestampType)
+            for i, (name, _) in enumerate(zip(column_names, description, strict=True))
+            if isinstance(dtype := column_types.get(name), pa.TimestampType)
         }
         binary_columns = {i for i, d in enumerate(description) if d[1] == "varbinary"}
         # Athena never writes an empty string for these types, so an empty string in

@@ -711,9 +711,8 @@ class AthenaPolarsResultSet(AthenaResultSet):
             return dtypes, {}
         timestamp_dtypes = {
             name: dtype
-            for name, d in zip(self._get_column_names(), self.description or [], strict=True)
-            if d[1] == "timestamp"
-            and ((dtype := dtypes.get(name)) is pl.Datetime or isinstance(dtype, pl.Datetime))
+            for name, _ in zip(self._get_column_names(), self.description or [], strict=True)
+            if ((dtype := dtypes.get(name)) is pl.Datetime or isinstance(dtype, pl.Datetime))
         }
         return {**dtypes, **dict.fromkeys(timestamp_dtypes, pl.String)}, timestamp_dtypes
 

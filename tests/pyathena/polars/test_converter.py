@@ -6,11 +6,16 @@
 # SPDX-License-Identifier: MIT
 
 from datetime import datetime
+from decimal import Decimal
 
 import polars as pl
 import pytest
 
-from pyathena.polars.converter import DefaultPolarsUnloadTypeConverter, _to_datetimes
+from pyathena.polars.converter import (
+    DefaultPolarsTypeConverter,
+    DefaultPolarsUnloadTypeConverter,
+    _to_datetimes,
+)
 
 
 class TestDefaultPolarsUnloadTypeConverter:
@@ -61,3 +66,23 @@ def test_to_datetimes(dtype, microseconds, lazy):
         None,
         None,
     ]
+
+
+@pytest.mark.parametrize(
+    ("type_", "dtype"),
+    [
+        ("utinyint", pl.UInt8),
+        ("usmallint", pl.UInt16),
+        ("uinteger", pl.UInt32),
+        ("ubigint", pl.UInt64),
+        ("hugeint", pl.Decimal(38, 0)),
+        ("timestamp_ns", pl.Datetime("ns")),
+    ],
+)
+def test_duckdb_dtypes(type_, dtype):
+    assert DefaultPolarsTypeConverter().get_dtype(type_) == dtype
+
+
+def test_duckdb_hugeint_converter():
+    value = "99999999999999999999999999999999999999"
+    assert DefaultPolarsTypeConverter().convert("hugeint", value) == Decimal(value)

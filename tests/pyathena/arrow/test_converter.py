@@ -6,11 +6,17 @@
 # SPDX-License-Identifier: MIT
 
 from datetime import datetime
+from decimal import Decimal
 
 import pyarrow as pa
 import pytest
 
-from pyathena.arrow.converter import DefaultArrowUnloadTypeConverter, _to_null, _to_timestamp
+from pyathena.arrow.converter import (
+    DefaultArrowTypeConverter,
+    DefaultArrowUnloadTypeConverter,
+    _to_null,
+    _to_timestamp,
+)
 
 
 class TestDefaultArrowUnloadTypeConverter:
@@ -80,3 +86,23 @@ def test_to_timestamp(unit, microseconds):
         None,
         None,
     ]
+
+
+@pytest.mark.parametrize(
+    ("type_", "dtype"),
+    [
+        ("utinyint", pa.uint8()),
+        ("usmallint", pa.uint16()),
+        ("uinteger", pa.uint32()),
+        ("ubigint", pa.uint64()),
+        ("hugeint", pa.decimal128(38, 0)),
+        ("timestamp_ns", pa.timestamp("ns")),
+    ],
+)
+def test_duckdb_dtypes(type_, dtype):
+    assert DefaultArrowTypeConverter().get_dtype(type_) == dtype
+
+
+def test_duckdb_hugeint_converter():
+    value = "99999999999999999999999999999999999999"
+    assert DefaultArrowTypeConverter().convert("hugeint", value) == Decimal(value)

@@ -38,7 +38,7 @@ from pyathena.cursor import Cursor
 from pyathena.error import DatabaseError, OperationalError
 from pyathena.formatter import DefaultParameterFormatter
 from pyathena.pandas.cursor import PandasCursor
-from pyathena.sqlalchemy.base import AthenaDialect
+from pyathena.sqlalchemy.base import AthenaDialect, ischema_names
 from pyathena.sqlalchemy.rest import AthenaRestDialect
 from pyathena.sqlalchemy.types import (
     TINYINT,
@@ -83,6 +83,28 @@ def unique_s3tables_table_name(base: str) -> str:
 
 
 class TestAthenaDialect:
+    @pytest.mark.parametrize(
+        ("name", "type_"),
+        [
+            ("blob", types.BINARY),
+            ("hugeint", types.DECIMAL),
+            ("uhugeint", types.DECIMAL),
+            ("utinyint", TINYINT),
+            ("usmallint", types.SMALLINT),
+            ("uinteger", types.INTEGER),
+            ("ubigint", types.BIGINT),
+            ("timestamp_s", types.TIMESTAMP),
+            ("timestamp_ms", types.TIMESTAMP),
+            ("timestamp_ns", types.TIMESTAMP),
+            ("uuid", types.String),
+            ("interval", types.String),
+            ("enum", types.String),
+            ("bit", types.String),
+        ],
+    )
+    def test_duckdb_schema_types(self, name, type_):
+        assert ischema_names[name] is type_
+
     def test_bare_scheme_uses_rest_driver(self):
         # The bare awsathena entry point resolves to the REST dialect, like
         # awsathena+rest. Requires the package to be reinstalled (uv sync) so the

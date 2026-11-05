@@ -160,7 +160,7 @@ def _to_time(varchar_value: str | None) -> time | None:
     return time.fromisoformat(varchar_value)
 
 
-def _to_time_with_tz(varchar_value: str | None) -> time | None:
+def _to_time_with_tz(varchar_value: str | None) -> time | str | None:
     """Convert an Athena TIME WITH TIME ZONE value to an aware time.
 
     Args:
@@ -169,12 +169,15 @@ def _to_time_with_tz(varchar_value: str | None) -> time | None:
             None.
 
     Returns:
-        The time with a fixed-offset ``tzinfo``, or None. Digits beyond microseconds
-        are truncated.
+        The time with a fixed-offset ``tzinfo``. If Athena omits the offset, as
+        Athena DuckDB currently does, the original text is returned losslessly.
+        None is returned for an empty value.
     """
     if not varchar_value:
         return None
     index = max(varchar_value.rfind("+"), varchar_value.rfind("-"))
+    if index < 0:
+        return varchar_value
     return time.fromisoformat(varchar_value[:index]).replace(
         tzinfo=_parse_utc_offset(varchar_value[index:])
     )
@@ -583,25 +586,18 @@ _DEFAULT_CONVERTERS: dict[str, Callable[[str | None], Any | None]] = {
     "array": _to_array,
     "map": _to_map,
     "row": _to_struct,
+    "struct": _to_struct,
     "decimal": _to_decimal,
+    "hugeint": _to_decimal,
+    "uhugeint": _to_decimal,
+    "utinyint": _to_int,
+    "usmallint": _to_int,
+    "uinteger": _to_int,
+    "ubigint": _to_int,
+    "timestamp_s": _to_datetime,
+    "timestamp_ms": _to_datetime,
     "json": _to_json,
     "blob": _to_binary,
-}
-
-# Athena DuckDB type names whose lower-case form is not a v3 converter key.
-# Any other name lower-cases unchanged, so a v3 name round-trips and an unknown
-# DuckDB name (``uuid``, ``interval``, ``enum``) uses the default converter.
-_TYPE_ALIASES: dict[str, str] = {
-    "struct": "row",
-    "hugeint": "bigint",
-    "uhugeint": "bigint",
-    "utinyint": "bigint",
-    "usmallint": "bigint",
-    "uinteger": "bigint",
-    "ubigint": "bigint",
-    "timestamp_s": "timestamp",
-    "timestamp_ms": "timestamp",
-    "timestamp_ns": "timestamp",
 }
 
 
@@ -610,11 +606,8 @@ def canonicalize_column_info(column_info: Iterable[dict[str, Any]]) -> tuple[dic
 
     This is already true for Athena engine version v3, but Athena DuckDB reports upper case names.
     """
-    result = []
-    for column in column_info:
-        lower = str(column.get("Type", "")).lower()
-        result.append({**column, "Type": _TYPE_ALIASES.get(lower, lower)})
-    return tuple(result)
+
+    return tuple({**column, "Type": str(column.get("Type", "")).lower()} for column in column_info)
 
 
 class Converter(metaclass=ABCMeta):

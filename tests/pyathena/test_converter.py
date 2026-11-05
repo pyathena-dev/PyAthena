@@ -694,19 +694,37 @@ def test_typed_json_array_starting_with_non_string():
     [
         ("timestamp with time zone", "timestamp with time zone"),
         ("TIMESTAMP WITH TIME ZONE", "timestamp with time zone"),
-        ("STRUCT", "row"),
-        ("HUGEINT", "bigint"),
-        ("UHUGEINT", "bigint"),
-        ("UTINYINT", "bigint"),
-        ("USMALLINT", "bigint"),
-        ("UINTEGER", "bigint"),
-        ("UBIGINT", "bigint"),
-        ("TIMESTAMP_S", "timestamp"),
-        ("TIMESTAMP_MS", "timestamp"),
-        ("TIMESTAMP_NS", "timestamp"),
+        ("STRUCT", "struct"),
+        ("HUGEINT", "hugeint"),
+        ("UHUGEINT", "uhugeint"),
+        ("UTINYINT", "utinyint"),
+        ("USMALLINT", "usmallint"),
+        ("UINTEGER", "uinteger"),
+        ("UBIGINT", "ubigint"),
+        ("TIMESTAMP_S", "timestamp_s"),
+        ("TIMESTAMP_MS", "timestamp_ms"),
+        ("TIMESTAMP_NS", "timestamp_ns"),
         ("UUID", "uuid"),
     ],
 )
 def test_canonicalize_column_info(type_, expected):
     (column,) = canonicalize_column_info([{"Name": "c", "Type": type_, "Precision": 3}])
     assert (column["Type"], column["Precision"]) == (expected, 3)
+
+
+def test_duckdb_converters_do_not_narrow_values():
+    converter = DefaultTypeConverter()
+    hugeint = "99999999999999999999999999999999999999"
+    ubigint = "18446744073709551615"
+    timestamp_ns = "2024-01-02 03:04:05.123456789"
+
+    assert converter.convert("hugeint", hugeint) == Decimal(hugeint)
+    assert converter.convert("ubigint", ubigint) == int(ubigint)
+    # datetime cannot hold nanoseconds; keep the lossless text in the default cursor.
+    assert converter.convert("timestamp_ns", timestamp_ns) == timestamp_ns
+
+
+def test_time_with_time_zone_without_offset_is_not_corrupted():
+    # Athena DuckDB currently omits the offset from this type's GetQueryResults text.
+    value = "03:04:05.123456"
+    assert _to_time_with_tz(value) == value
