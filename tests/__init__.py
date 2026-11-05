@@ -42,6 +42,10 @@ class Env:
         )
         self.default_work_group = os.getenv("AWS_ATHENA_DEFAULT_WORKGROUP", "primary")
         self.managed_work_group = os.getenv("AWS_ATHENA_MANAGED_WORKGROUP")
+        # Athena DuckDB workgroups, with managed query results and with an S3
+        # result location; the DuckDB tests skip when they are unset.
+        self.duckdb_work_group = os.getenv("AWS_ATHENA_DUCKDB_WORKGROUP")
+        self.duckdb_s3_work_group = os.getenv("AWS_ATHENA_DUCKDB_S3_WORKGROUP")
         self.schema = "pyathena_test_" + "".join(
             random.choices(string.ascii_lowercase + string.digits, k=10)
         )
