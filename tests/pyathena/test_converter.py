@@ -16,6 +16,7 @@ from pyathena.converter import (
     _to_struct,
     _to_time,
     _to_time_with_tz,
+    canonicalize_column_info,
 )
 from pyathena.error import DataError
 
@@ -686,3 +687,26 @@ def test_typed_json_array_starting_with_non_string():
         "a,b",
     ]
     assert converter.convert("array", "[1, 2.5, true]", type_hint="array(json)") == [1, 2.5, True]
+
+
+@pytest.mark.parametrize(
+    ("type_", "expected"),
+    [
+        ("timestamp with time zone", "timestamp with time zone"),
+        ("TIMESTAMP WITH TIME ZONE", "timestamp with time zone"),
+        ("STRUCT", "row"),
+        ("HUGEINT", "bigint"),
+        ("UHUGEINT", "bigint"),
+        ("UTINYINT", "bigint"),
+        ("USMALLINT", "bigint"),
+        ("UINTEGER", "bigint"),
+        ("UBIGINT", "bigint"),
+        ("TIMESTAMP_S", "timestamp"),
+        ("TIMESTAMP_MS", "timestamp"),
+        ("TIMESTAMP_NS", "timestamp"),
+        ("UUID", "uuid"),
+    ],
+)
+def test_canonicalize_column_info(type_, expected):
+    (column,) = canonicalize_column_info([{"Name": "c", "Type": type_, "Precision": 3}])
+    assert (column["Type"], column["Precision"]) == (expected, 3)

@@ -26,6 +26,7 @@ _DEFAULT_PANDAS_CONVERTERS: dict[str, Callable[[str | None], Any | None]] = {
     "boolean": _to_boolean,
     "decimal": _to_decimal,
     "varbinary": _to_binary,
+    "blob": _to_binary,
     "json": _to_json,
     "time with time zone": _to_time_with_tz,
     "timestamp with time zone": _to_datetime_with_tz,

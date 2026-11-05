@@ -8,7 +8,7 @@ import json
 import logging
 import re
 from abc import ABCMeta, abstractmethod
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from copy import deepcopy
 from datetime import date, datetime, time, timedelta, timezone, tzinfo
 from decimal import Decimal
@@ -585,7 +585,36 @@ _DEFAULT_CONVERTERS: dict[str, Callable[[str | None], Any | None]] = {
     "row": _to_struct,
     "decimal": _to_decimal,
     "json": _to_json,
+    "blob": _to_binary,
 }
+
+# Athena DuckDB type names whose lower-case form is not a v3 converter key.
+# Any other name lower-cases unchanged, so a v3 name round-trips and an unknown
+# DuckDB name (``uuid``, ``interval``, ``enum``) uses the default converter.
+_TYPE_ALIASES: dict[str, str] = {
+    "struct": "row",
+    "hugeint": "bigint",
+    "uhugeint": "bigint",
+    "utinyint": "bigint",
+    "usmallint": "bigint",
+    "uinteger": "bigint",
+    "ubigint": "bigint",
+    "timestamp_s": "timestamp",
+    "timestamp_ms": "timestamp",
+    "timestamp_ns": "timestamp",
+}
+
+
+def canonicalize_column_info(column_info: Iterable[dict[str, Any]]) -> tuple[dict[str, Any], ...]:
+    """Normalizes type names to be lowercase.
+
+    This is already true for Athena engine version v3, but Athena DuckDB reports upper case names.
+    """
+    result = []
+    for column in column_info:
+        lower = str(column.get("Type", "")).lower()
+        result.append({**column, "Type": _TYPE_ALIASES.get(lower, lower)})
+    return tuple(result)
 
 
 class Converter(metaclass=ABCMeta):

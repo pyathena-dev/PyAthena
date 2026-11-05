@@ -164,6 +164,121 @@ class TestCursor:
             cursor.execute("SELECT 1")
             assert cursor.effective_engine_version == ATHENA_DUCKDB
 
+    @pytest.mark.skipif(not ENV.managed_work_group, reason="No managed result workgroup")
+    def test_duckdb_converters(self):
+        with (
+            contextlib.closing(
+                connect(work_group=ENV.managed_work_group, engine_version=ATHENA_DUCKDB)
+            ) as conn,
+            conn.cursor() as cursor,
+        ):
+            cursor.execute(
+                """
+                SELECT
+                    true AS bo,
+                    1::TINYINT AS ti,
+                    1::SMALLINT AS si,
+                    1::INTEGER AS i,
+                    1::BIGINT AS bi,
+                    1::HUGEINT AS hi,
+                    1::UHUGEINT AS uhi,
+                    1::UTINYINT AS uti,
+                    1::USMALLINT AS usi,
+                    1::UINTEGER AS ui,
+                    1::UBIGINT AS ubi,
+                    1.5::FLOAT AS f,
+                    1.5::DOUBLE AS d,
+                    12.3456::DECIMAL(10,4) AS dec,
+                    'x' AS s,
+                    '\\x01\\x02'::BLOB AS bin,
+                    DATE '2024-01-02' AS dt,
+                    TIMESTAMP '2024-01-02 03:04:05.123456' AS ts,
+                    TIMESTAMP_S '2024-01-02 03:04:05' AS ts_s,
+                    TIMESTAMP_MS '2024-01-02 03:04:05.123' AS ts_ms,
+                    TIMESTAMP_NS '2024-01-02 03:04:05.123456789' AS ts_ns,
+                    TIMESTAMPTZ '2024-01-02 03:04:05.123+00' AS tstz,
+                    TIME '03:04:05.123456' AS t,
+                    [1, 2, 3] AS arr,
+                    MAP(['k'], [1]) AS m,
+                    {'x': 1, 'y': 'y'} AS st,
+                    uuid() AS u,
+                    INTERVAL 1 DAY AS iv,
+                    'a'::ENUM('a', 'b') AS en,
+                    '101'::BIT AS bit,
+                    NULL AS n
+                """
+            )
+            names = [d[0] for d in cursor.description]
+            types = [d[1] for d in cursor.description]
+            row = dict(zip(names, cursor.fetchone(), strict=True))
+
+        assert types == [
+            "boolean",
+            "tinyint",
+            "smallint",
+            "integer",
+            "bigint",
+            "bigint",
+            "bigint",
+            "bigint",
+            "bigint",
+            "bigint",
+            "bigint",
+            "float",
+            "double",
+            "decimal",
+            "varchar",
+            "blob",
+            "date",
+            "timestamp",
+            "timestamp",
+            "timestamp",
+            "timestamp",
+            "timestamp with time zone",
+            "time",
+            "array",
+            "map",
+            "row",
+            "uuid",
+            "interval",
+            "enum",
+            "bit",
+            "null",
+        ]
+        assert uuid.UUID(row.pop("u"))
+        assert row == {
+            "bo": True,
+            "ti": 1,
+            "si": 1,
+            "i": 1,
+            "bi": 1,
+            "hi": 1,
+            "uhi": 1,
+            "uti": 1,
+            "usi": 1,
+            "ui": 1,
+            "ubi": 1,
+            "f": 1.5,
+            "d": 1.5,
+            "dec": Decimal("12.3456"),
+            "s": "x",
+            "bin": b"\x01\x02",
+            "dt": date(2024, 1, 2),
+            "ts": datetime(2024, 1, 2, 3, 4, 5, 123456),
+            "ts_s": datetime(2024, 1, 2, 3, 4, 5),
+            "ts_ms": datetime(2024, 1, 2, 3, 4, 5, 123000),
+            "ts_ns": datetime(2024, 1, 2, 3, 4, 5, 123456),
+            "tstz": datetime(2024, 1, 2, 3, 4, 5, 123000, tzinfo=UTC),
+            "t": datetime(2024, 1, 1, 3, 4, 5, 123456).time(),
+            "arr": [1, 2, 3],
+            "m": {"k": 1},
+            "st": {"x": 1, "y": "y"},
+            "iv": "1 00:00:00.000000",
+            "en": "a",
+            "bit": "101",
+            "n": None,
+        }
+
     def test_work_group_engine_profile(self, cursor, caplog):
         # The test workgroup runs on Athena engine version 3, which GetWorkGroup
         # reports; without the fallback warning, the version is not assumed.

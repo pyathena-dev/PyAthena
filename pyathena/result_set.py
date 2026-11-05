@@ -16,7 +16,7 @@ from typing import (
 )
 
 from pyathena.common import BaseCursor, CursorIterator
-from pyathena.converter import Converter, DefaultTypeConverter
+from pyathena.converter import Converter, DefaultTypeConverter, canonicalize_column_info
 from pyathena.error import DataError, OperationalError, ProgrammingError
 from pyathena.model import AthenaQueryExecution
 from pyathena.util import RetryConfig, override, parse_output_location, retry_api_call
@@ -168,7 +168,7 @@ class AthenaResultSetMetadataReader:
         column_info = metadata.get("ColumnInfo")
         if column_info is None:
             raise DataError("KeyError `ColumnInfo`")
-        return tuple(column_info)
+        return canonicalize_column_info(column_info)
 
     def read(self) -> None:
         """Read the metadata and the update count from a ``GetQueryResults`` page of one row.
