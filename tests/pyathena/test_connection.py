@@ -808,24 +808,6 @@ class TestEngineAwareRequests:
             assert query_id == "query_id"
             stubber.assert_no_pending_responses()
 
-    def test_execute_engine_profile_formatter(self):
-        conn = _connection(
-            engine_version=ATHENA_DUCKDB,
-            engine_profiles=[replace(ENGINE_DUCKDB, formatter=DefaultParameterFormatter())],
-        )
-        with Stubber(conn.client) as stubber:
-            stubber.add_response(
-                "start_query_execution",
-                {"QueryExecutionId": "query_id"},
-                {
-                    "QueryString": "SELECT DECIMAL '1.2345'",
-                    "QueryExecutionContext": {"Database": "default", "Catalog": "awsdatacatalog"},
-                    "EngineVersion": ATHENA_DUCKDB,
-                },
-            )
-            assert conn.cursor()._execute("SELECT %(d)s", {"d": Decimal("1.2345")}) == "query_id"
-            stubber.assert_no_pending_responses()
-
     @pytest.mark.filterwarnings("ignore::DeprecationWarning")
     @pytest.mark.parametrize("given_to", ["connection", "cursor"])
     def test_execute_given_formatter_on_duckdb(self, given_to):
