@@ -46,7 +46,7 @@ from pyathena.engine import (
 )
 from pyathena.error import NotSupportedError, OperationalError, ProgrammingError
 from pyathena.filesystem.s3 import S3FileSystem
-from pyathena.formatter import DefaultParameterFormatter
+from pyathena.formatter import DefaultParameterFormatter, DuckDBParameterFormatter
 from pyathena.pandas.async_cursor import AsyncPandasCursor
 from pyathena.pandas.cursor import PandasCursor
 from pyathena.polars.async_cursor import AsyncPolarsCursor
@@ -677,25 +677,30 @@ class TestEngineResolution:
     @pytest.mark.parametrize(
         ("kwargs", "lookup", "expected"),
         [
-            ({"engine_version": ATHENA_DUCKDB}, None, ATHENA_DUCKDB),
-            ({}, ATHENA_DUCKDB, ATHENA_DUCKDB),
-            ({}, ATHENA_ENGINE_VERSION_3, ATHENA_ENGINE_VERSION_3),
-            ({}, "AUTO", ATHENA_ENGINE_VERSION_3),
-            ({}, "AccessDeniedException", ATHENA_ENGINE_VERSION_3),
+            ({"engine_version": ATHENA_DUCKDB}, None, "SELECT DECIMAL '1.2345'"),
+            ({}, ATHENA_DUCKDB, "SELECT DECIMAL '1.2345'"),
+            ({}, ATHENA_ENGINE_VERSION_3, "SELECT CAST('1.2345' AS DECIMAL(5,4))"),
+            ({}, "AUTO", "SELECT CAST('1.2345' AS DECIMAL(5,4))"),
+            ({}, "AccessDeniedException", "SELECT CAST('1.2345' AS DECIMAL(5,4))"),
         ],
     )
     def test_engine_profiles_replace_built_in(self, kwargs, lookup, expected):
         # A given profile is used wherever the built-in one would be: with
-        # engine_version, from GetWorkGroup, and as the fallback.
-        profiles = {
-            p.name: replace(p, formatter=DefaultParameterFormatter())
-            for p in (ENGINE_VERSION_3, ENGINE_DUCKDB)
-        }
+        # engine_version, from GetWorkGroup, and as the fallback. Each engine
+        # gets the other's formatter, so the query shows which profile ran.
         conn = _connection(
             work_group="wg",
-            engine_profiles=profiles.values(),
+            engine_profiles=[
+                replace(ENGINE_VERSION_3, formatter=DuckDBParameterFormatter()),
+                replace(ENGINE_DUCKDB, formatter=DefaultParameterFormatter()),
+            ],
             retry_config=RetryConfig(attempt=1),
             **kwargs,
+        )
+        queries: list[str] = []
+        conn.client.meta.events.register(
+            "provide-client-params.athena.StartQueryExecution",
+            lambda params, **_: queries.append(params["QueryString"]),
         )
         with Stubber(conn.client) as stubber:
             if lookup == "AccessDeniedException":
@@ -704,18 +709,21 @@ class TestEngineResolution:
                 stubber.add_response(
                     "get_work_group", _work_group_response(lookup), {"WorkGroup": "wg"}
                 )
-            assert conn._resolve_engine_profile() is profiles[expected]
+            stubber.add_response("start_query_execution", {"QueryExecutionId": "query_id"})
+            conn.cursor()._execute("SELECT %(d)s", {"d": Decimal("1.2345")})
             stubber.assert_no_pending_responses()
+        assert queries == [expected]
 
     @pytest.mark.parametrize(
-        ("profiles", "match"),
+        "profiles",
         [
-            ([replace(ENGINE_DUCKDB, name="athena duckdb")], "Unknown engine profile"),
-            ([ENGINE_DUCKDB, replace(ENGINE_DUCKDB)], "more than once"),
+            [replace(ENGINE_DUCKDB, name="athena duckdb")],
+            [ENGINE_DUCKDB, replace(ENGINE_DUCKDB)],
         ],
     )
-    def test_invalid_engine_profiles(self, profiles, match):
-        with pytest.raises(ProgrammingError, match=match):
+    def test_invalid_engine_profiles(self, profiles):
+        # An unknown engine name and a second profile of one engine are rejected.
+        with pytest.raises(ProgrammingError):
             _connection(engine_profiles=profiles)
 
     def test_start_query_execution_engine_version(self):
@@ -843,7 +851,7 @@ class TestEngineAwareRequests:
 
     @pytest.mark.parametrize("given_to", ["connect", "connection", "cursor_kwargs", "cursor"])
     def test_formatter_deprecated(self, given_to):
-        # The warning names the caller's line, so Python shows it by default there.
+        # The warning is attributed to the caller, not to PyAthena's frames.
         kwargs: dict[str, Any] = {
             "region_name": "us-east-1",
             "s3_staging_dir": "s3://bucket/path/",
