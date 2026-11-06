@@ -6,12 +6,13 @@
 # SPDX-License-Identifier: MIT
 
 import textwrap
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, time, timedelta, timezone
 from decimal import Decimal
 
 import pytest
 
 from pyathena.error import ProgrammingError
+from pyathena.formatter import DuckDBParameterFormatter
 
 # A value whose single quote must not be allowed to terminate the string
 # literal. Trino and Athena do not treat a backslash as an escape character
@@ -601,3 +602,65 @@ class TestDefaultParameterFormatter:
 def test_backslash_before_quote_stays_literal_in_trino_statement(formatter):
     # A backslash is not an escape character in Trino/Presto; it stays literal.
     assert formatter.format("SELECT %(v)s", {"v": "a\\'b"}) == "SELECT 'a\\''b'"
+
+
+class TestDuckDBParameterFormatter:
+    @pytest.mark.parametrize(
+        ("value", "expected"),
+        [
+            (None, "null"),
+            (True, "True"),
+            (1, "1"),
+            ("a'b\\c\nd", "'a''b\\c\nd'"),
+            (b"\x00\xff", "X'00ff'"),
+            (date(5, 1, 2), "DATE '0005-01-02'"),
+            (datetime(2017, 1, 1, 12, 0, 0), "TIMESTAMP '2017-01-01 12:00:00'"),
+            (datetime(2017, 1, 1, 12, 0, 0, 789000), "TIMESTAMP '2017-01-01 12:00:00.789000'"),
+            (datetime(5, 1, 1, 0, 0, 0, 396), "TIMESTAMP '0005-01-01 00:00:00.000396'"),
+            (
+                datetime(2017, 1, 1, 12, 0, 0, 789012, tzinfo=timezone(timedelta(hours=9))),
+                "TIMESTAMPTZ '2017-01-01 12:00:00.789012+09:00'",
+            ),
+            (datetime(2017, 1, 1, 12, 0, 0, tzinfo=UTC), "TIMESTAMPTZ '2017-01-01 12:00:00+00:00'"),
+            (time(3, 4, 5), "TIME '03:04:05'"),
+            (time(3, 4, 5, 123456), "TIME '03:04:05.123456'"),
+            (
+                time(3, 4, 5, tzinfo=timezone(timedelta(hours=-5))),
+                "TIMETZ '03:04:05-05:00'",
+            ),
+            (Decimal("1.2345"), "CAST('1.2345' AS DECIMAL(5,4))"),
+            (Decimal("-0.0001"), "CAST('-0.0001' AS DECIMAL(4,4))"),
+            (Decimal("0"), "CAST('0' AS DECIMAL(1,0))"),
+            (Decimal("1.50"), "CAST('1.50' AS DECIMAL(3,2))"),
+            (Decimal("1E+3"), "CAST('1000' AS DECIMAL(4,0))"),
+            (
+                Decimal("12345678901234567890.123456789"),
+                "CAST('12345678901234567890.123456789' AS DECIMAL(29,9))",
+            ),
+            (0.1, "0.1"),
+            (1e-10, "1e-10"),
+            (float("nan"), "CAST('nan' AS DOUBLE)"),
+            (float("-inf"), "CAST('-inf' AS DOUBLE)"),
+            ([1e-10, Decimal("1.5"), "a"], "(1e-10, CAST('1.5' AS DECIMAL(2,1)), 'a')"),
+        ],
+    )
+    def test_format(self, value, expected):
+        actual = DuckDBParameterFormatter().format("SELECT %(v)s", {"v": value})
+        assert actual == f"SELECT {expected}"
+
+    def test_format_numeric_placeholders(self):
+        actual = DuckDBParameterFormatter().format("SELECT %(f).1f, %(i)d", {"f": 0.123, "i": 1})
+        assert actual == "SELECT 0.1, 1"
+
+    @pytest.mark.parametrize("operation", HIVE_STATEMENTS + TRINO_STATEMENTS)
+    def test_quote_doubled_in_every_statement(self, operation):
+        # DuckDB parses every statement, including those that engine version 3
+        # sends to Hive, and a backslash does not escape a quote in it.
+        result = DuckDBParameterFormatter().format(operation, {"v": HOSTILE})
+        assert "\\'" not in result
+        assert "'a'' OR 1=1 --'" in result
+
+    @pytest.mark.parametrize("value", [Decimal("NaN"), Decimal("Infinity")])
+    def test_non_finite_decimal_rejected(self, value):
+        with pytest.raises(ProgrammingError, match="finite"):
+            DuckDBParameterFormatter().format("SELECT %(v)s", {"v": value})

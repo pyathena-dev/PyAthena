@@ -32,7 +32,7 @@ from pyathena.engine import (
     get_engine_profile,
 )
 from pyathena.error import NotSupportedError, ProgrammingError
-from pyathena.formatter import DefaultParameterFormatter, Formatter
+from pyathena.formatter import Formatter
 from pyathena.glue import GlueMetadataClient
 from pyathena.util import RetryConfig, _is_throttling_error, retry_api_call
 
@@ -244,7 +244,10 @@ class Connection(Generic[ConnectionCursor]):
             serial_number: MFA device serial number for role assumption.
             duration_seconds: Role session duration in seconds. Defaults to 3600.
             converter: Custom type converter. Uses DefaultTypeConverter if None.
-            formatter: Custom parameter formatter. Uses DefaultParameterFormatter if None.
+            formatter: Custom parameter formatter, used on every engine. If None,
+                each query uses the formatter of the engine it runs on:
+                ``DefaultParameterFormatter`` on Athena engine version 3, and
+                ``DuckDBParameterFormatter`` on Athena DuckDB.
             retry_config: Retry configuration for API calls. Uses default if None.
             cursor_class: Default cursor class for this connection.
             cursor_kwargs: Default keyword arguments for cursor creation.
@@ -396,7 +399,7 @@ class Connection(Generic[ConnectionCursor]):
         self._s3_client_lock = threading.Lock()
         self._s3_client: BaseClient | None = None
         self._converter = converter
-        self._formatter = formatter if formatter else DefaultParameterFormatter()
+        self._formatter = formatter
         self._retry_config = retry_config if retry_config else RetryConfig()
         self.cursor_class = cursor_class if cursor_class else cast(type[ConnectionCursor], Cursor)
         self.cursor_kwargs = cursor_kwargs if cursor_kwargs else {}

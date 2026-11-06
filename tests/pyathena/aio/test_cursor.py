@@ -3,6 +3,7 @@ import threading
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -735,7 +736,8 @@ class TestAioDictCursor:
 
 async def test_aio_execute_uses_work_group_engine():
     # As the synchronous cursor does, the aio cursor looks up the workgroup's engine
-    # (in a thread) and leaves out the connection's result location on DuckDB.
+    # (in a thread), leaves out the connection's result location on DuckDB, and
+    # formats the parameters as DuckDB literals.
     conn = AioConnection(
         region_name="us-east-1",
         s3_staging_dir="s3://bucket/path/",
@@ -758,16 +760,19 @@ async def test_aio_execute_uses_work_group_engine():
             "start_query_execution",
             {"QueryExecutionId": "query_id"},
             {
-                "QueryString": "SELECT 1",
+                "QueryString": "SELECT CAST('1.2345' AS DECIMAL(5,4))",
                 "QueryExecutionContext": {"Database": "default", "Catalog": "awsdatacatalog"},
                 "WorkGroup": "wg",
             },
         )
-        assert await conn.cursor()._execute("SELECT 1") == "query_id"
+        query_id = await conn.cursor()._execute("SELECT %(d)s", {"d": Decimal("1.2345")})
+        assert query_id == "query_id"
         stubber.assert_no_pending_responses()
 
 
-def _offline_aio_connection() -> AioConnection:
+@pytest.mark.parametrize("unload", [False, True])
+async def test_aio_empty_query_fails_before_lookup(unload):
+    # As with the synchronous cursors, an empty query needs no GetWorkGroup request.
     conn = AioConnection(
         region_name="us-east-1",
         s3_staging_dir="s3://bucket/path/",
@@ -775,18 +780,7 @@ def _offline_aio_connection() -> AioConnection:
         aws_secret_access_key="secret_key",
     )
     conn.client._make_api_call = MagicMock(side_effect=AssertionError("unexpected AWS request"))
-    return conn
-
-
-@pytest.mark.parametrize(
-    ("operation", "parameters", "error"),
-    [("", None, ProgrammingError), ("SELECT %(a)s", {"b": 1}, KeyError)],
-)
-@pytest.mark.parametrize("unload", [False, True])
-async def test_aio_invalid_query_fails_before_lookup(operation, parameters, error, unload):
-    # As with the synchronous cursors, a formatting error needs no GetWorkGroup request.
-    conn = _offline_aio_connection()
     cursor = conn.cursor(AioArrowCursor, unload=unload)
-    with pytest.raises(error):
-        await cursor.execute(operation, parameters)
+    with pytest.raises(ProgrammingError):
+        await cursor.execute("")
     conn.client._make_api_call.assert_not_called()

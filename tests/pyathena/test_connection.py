@@ -10,6 +10,7 @@ import inspect
 import os
 import threading
 from concurrent.futures import ThreadPoolExecutor
+from decimal import Decimal
 from inspect import signature
 from typing import Any
 from unittest.mock import MagicMock, patch
@@ -43,6 +44,7 @@ from pyathena.engine import (
 )
 from pyathena.error import NotSupportedError, OperationalError, ProgrammingError
 from pyathena.filesystem.s3 import S3FileSystem
+from pyathena.formatter import DefaultParameterFormatter
 from pyathena.pandas.async_cursor import AsyncPandasCursor
 from pyathena.pandas.cursor import PandasCursor
 from pyathena.polars.async_cursor import AsyncPolarsCursor
@@ -732,7 +734,8 @@ class TestEngineAwareRequests:
         _connection().cursor(ArrowCursor)._check_unload(ENGINE_DUCKDB)
 
     def test_execute_uses_work_group_engine(self):
-        # The connection's result location is left out for the DuckDB workgroup.
+        # The connection's result location is left out for the DuckDB workgroup,
+        # and the parameters are formatted as DuckDB literals.
         conn = _connection(work_group="wg")
         with Stubber(conn.client) as stubber:
             stubber.add_response(
@@ -742,12 +745,35 @@ class TestEngineAwareRequests:
                 "start_query_execution",
                 {"QueryExecutionId": "query_id"},
                 {
-                    "QueryString": "SELECT 1",
+                    "QueryString": "SELECT CAST('1.2345' AS DECIMAL(5,4))",
                     "QueryExecutionContext": {"Database": "default", "Catalog": "awsdatacatalog"},
                     "WorkGroup": "wg",
                 },
             )
-            assert conn.cursor()._execute("SELECT 1") == "query_id"
+            query_id = conn.cursor()._execute("SELECT %(d)s", {"d": Decimal("1.2345")})
+            assert query_id == "query_id"
+            stubber.assert_no_pending_responses()
+
+    @pytest.mark.parametrize("given_to", ["connection", "cursor"])
+    def test_execute_given_formatter_on_duckdb(self, given_to):
+        # A formatter given to the connection or the cursor is used on every engine.
+        formatter = DefaultParameterFormatter()
+        conn = _connection(
+            engine_version=ATHENA_DUCKDB,
+            **({"formatter": formatter} if given_to == "connection" else {}),
+        )
+        cursor = conn.cursor(**({"formatter": formatter} if given_to == "cursor" else {}))
+        with Stubber(conn.client) as stubber:
+            stubber.add_response(
+                "start_query_execution",
+                {"QueryExecutionId": "query_id"},
+                {
+                    "QueryString": "SELECT DECIMAL '1.2345'",
+                    "QueryExecutionContext": {"Database": "default", "Catalog": "awsdatacatalog"},
+                    "EngineVersion": ATHENA_DUCKDB,
+                },
+            )
+            assert cursor._execute("SELECT %(d)s", {"d": Decimal("1.2345")}) == "query_id"
             stubber.assert_no_pending_responses()
 
     def test_cursor_without_work_group_uses_primary(self):
@@ -764,19 +790,13 @@ class TestEngineAwareRequests:
             assert conn.cursor(work_group=None)._resolve_engine_profile() is ENGINE_VERSION_3
         assert calls == ["primary"]
 
-    @pytest.mark.parametrize(
-        ("operation", "parameters", "error"),
-        [("", None, ProgrammingError), ("SELECT %(a)s", {"b": 1}, KeyError)],
-    )
     @pytest.mark.parametrize("unload", [False, True])
-    def test_invalid_query_fails_before_lookup(
-        self, offline_connection, operation, parameters, error, unload
-    ):
-        # A formatting error needs no GetWorkGroup request, with or without the
+    def test_empty_query_fails_before_lookup(self, offline_connection, unload):
+        # An empty query needs no GetWorkGroup request, with or without the
         # unload option; offline_connection fails the test on any request.
         cursor = offline_connection.cursor(ArrowCursor, unload=unload)
-        with cursor, pytest.raises(error):
-            cursor.execute(operation, parameters)
+        with cursor, pytest.raises(ProgrammingError):
+            cursor.execute("")
 
     def test_unload_rejected_after_one_lookup(self):
         # On a DuckDB workgroup the query wrapped in UNLOAD is rejected after the

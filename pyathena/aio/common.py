@@ -77,9 +77,15 @@ class AioBaseCursor(BaseCursor):
             DatabaseError: If the ``StartQueryExecution`` request fails.
         """
         options = ExecuteOptions.resolve(options)
-        # Engine-independent errors come before the engine lookup's request.
-        query, execution_parameters = self._prepare_query(operation, parameters, options.paramstyle)
+        # An empty query fails before the engine lookup's request. Other
+        # formatting errors come after it, because the parameters are formatted
+        # for the engine.
+        if not operation or not operation.strip():
+            raise ProgrammingError("Query is none or empty.")
         engine = await self._async_resolve_engine_profile(options.work_group)
+        query, execution_parameters = self._prepare_query(
+            operation, parameters, options.paramstyle, engine
+        )
         self._check_unload(engine)
         request = self._build_execute_request(query, execution_parameters, options, engine)
         query_id = None

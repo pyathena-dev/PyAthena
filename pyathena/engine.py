@@ -11,6 +11,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+from pyathena.formatter import DefaultParameterFormatter, DuckDBParameterFormatter, Formatter
+
 ATHENA_ENGINE_VERSION_3 = "Athena engine version 3"
 ATHENA_DUCKDB = "Athena DuckDB"
 
@@ -27,12 +29,17 @@ class EngineProfile:
         accepts_result_configuration: Whether the engine accepts a
             ``ResultConfiguration`` in the request.
         supports_unload: Whether the engine runs ``UNLOAD`` statements.
+        formatter: The formatter of the ``pyformat`` parameters of a query on
+            the engine, unless the connection or cursor is given one. Every
+            connection shares the formatter of a built-in profile, so changing
+            its mappings affects them all.
     """
 
     name: str
     accepts_execution_parameters: bool
     accepts_result_configuration: bool
     supports_unload: bool
+    formatter: Formatter
 
 
 ENGINE_VERSION_3 = EngineProfile(
@@ -40,12 +47,14 @@ ENGINE_VERSION_3 = EngineProfile(
     accepts_execution_parameters=True,
     accepts_result_configuration=True,
     supports_unload=True,
+    formatter=DefaultParameterFormatter(),
 )
 ENGINE_DUCKDB = EngineProfile(
     name=ATHENA_DUCKDB,
     accepts_execution_parameters=False,
     accepts_result_configuration=False,
     supports_unload=False,
+    formatter=DuckDBParameterFormatter(),
 )
 
 _PROFILES: dict[str, EngineProfile] = {p.name: p for p in (ENGINE_VERSION_3, ENGINE_DUCKDB)}

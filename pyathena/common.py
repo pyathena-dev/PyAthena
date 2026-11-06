@@ -207,7 +207,7 @@ class BaseCursor(metaclass=ABCMeta):
         *,
         connection: Connection[Any],
         converter: Converter,
-        formatter: Formatter,
+        formatter: Formatter | None,
         retry_config: RetryConfig,
         s3_staging_dir: str | None,
         schema_name: str | None,
@@ -227,7 +227,8 @@ class BaseCursor(metaclass=ABCMeta):
         Args:
             connection: The connection that created the cursor.
             converter: Converter for result values.
-            formatter: Formatter for query parameters.
+            formatter: Formatter for query parameters on every engine. If None,
+                the formatter of the engine profile of each query.
             retry_config: Retry configuration for API calls.
             s3_staging_dir: S3 location for query results.
             schema_name: Default schema name.
@@ -1361,8 +1362,9 @@ class BaseCursor(metaclass=ABCMeta):
     def _prepare_query(
         self,
         operation: str,
-        parameters: dict[str, Any] | list[str] | None = None,
-        paramstyle: str | None = None,
+        parameters: dict[str, Any] | list[str] | None,
+        paramstyle: str | None,
+        engine: EngineProfile,
     ) -> tuple[str, list[str] | None]:
         """Format query and build execution parameters. No I/O.
 
@@ -1370,6 +1372,8 @@ class BaseCursor(metaclass=ABCMeta):
             operation: SQL query string.
             parameters: Query parameters.
             paramstyle: Parameter style override.
+            engine: The engine that the query runs on, whose formatter is used
+                unless the cursor has one.
 
         Returns:
             Tuple of (formatted_query, execution_parameters).
@@ -1378,7 +1382,8 @@ class BaseCursor(metaclass=ABCMeta):
             query = operation
             execution_parameters = cast(list[str] | None, parameters)
         else:
-            query = self._formatter.format(operation, cast(dict[str, Any] | None, parameters))
+            formatter = self._formatter if self._formatter is not None else engine.formatter
+            query = formatter.format(operation, cast(dict[str, Any] | None, parameters))
             execution_parameters = None
         _logger.debug(query)
         return query, execution_parameters
@@ -1405,7 +1410,9 @@ class BaseCursor(metaclass=ABCMeta):
         s3_staging_dir = s3_staging_dir if s3_staging_dir else self._s3_staging_dir
         if not s3_staging_dir:
             raise ProgrammingError("If the unload option is used, s3_staging_dir is required.")
-        return self._formatter.wrap_unload(
+        # UNLOAD is wrapped before the engine is known; only engine version 3 runs it.
+        formatter = self._formatter if self._formatter is not None else Formatter
+        return formatter.wrap_unload(
             operation,
             s3_staging_dir=s3_staging_dir,
             format_=AthenaFileFormat.FILE_FORMAT_PARQUET,
@@ -1490,9 +1497,15 @@ class BaseCursor(metaclass=ABCMeta):
             DatabaseError: If the ``StartQueryExecution`` request fails.
         """
         options = ExecuteOptions.resolve(options)
-        # Engine-independent errors come before the engine lookup's request.
-        query, execution_parameters = self._prepare_query(operation, parameters, options.paramstyle)
+        # An empty query fails before the engine lookup's request. Other
+        # formatting errors come after it, because the parameters are formatted
+        # for the engine.
+        if not operation or not operation.strip():
+            raise ProgrammingError("Query is none or empty.")
         engine = self._resolve_engine_profile(options.work_group)
+        query, execution_parameters = self._prepare_query(
+            operation, parameters, options.paramstyle, engine
+        )
         self._check_unload(engine)
         request = self._build_execute_request(query, execution_parameters, options, engine)
         query_id = None
