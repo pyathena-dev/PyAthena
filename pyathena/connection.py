@@ -4,10 +4,8 @@ from __future__ import annotations
 
 import logging
 import os
-import sys
 import threading
 import time
-import warnings
 from collections.abc import Callable, Iterable
 from typing import (
     TYPE_CHECKING,
@@ -36,7 +34,7 @@ from pyathena.engine import (
 from pyathena.error import NotSupportedError, ProgrammingError
 from pyathena.formatter import Formatter
 from pyathena.glue import GlueMetadataClient
-from pyathena.util import RetryConfig, _is_throttling_error, retry_api_call
+from pyathena.util import RetryConfig, _is_throttling_error, retry_api_call, warn_deprecated
 
 if TYPE_CHECKING:
     from botocore.client import BaseClient
@@ -50,26 +48,6 @@ _FORMATTER_DEPRECATION = (
     "pass engine_profiles to connect(), such as "
     "[dataclasses.replace(pyathena.engine.ENGINE_DUCKDB, formatter=...)]."
 )
-
-
-def _warn_deprecated(message: str) -> None:
-    """Issue a ``DeprecationWarning`` attributed to the first caller outside PyAthena.
-
-    Python shows a ``DeprecationWarning`` by default only when it is attributed
-    to ``__main__``, so the warning skips the frames of ``connect()`` and other
-    PyAthena wrappers.
-
-    Args:
-        message: The warning message.
-    """
-    frame = sys._getframe(1)
-    stacklevel = 2
-    while frame.f_back is not None and (
-        frame.f_globals.get("__name__", "").partition(".")[0] == "pyathena"
-    ):
-        frame = frame.f_back
-        stacklevel += 1
-    warnings.warn(message, DeprecationWarning, stacklevel=stacklevel)
 
 
 ConnectionCursor = TypeVar("ConnectionCursor", bound=BaseCursor)
@@ -453,7 +431,7 @@ class Connection(Generic[ConnectionCursor]):
         self._s3_client: BaseClient | None = None
         self._converter = converter
         if formatter is not None or (cursor_kwargs or {}).get("formatter") is not None:
-            _warn_deprecated(_FORMATTER_DEPRECATION)
+            warn_deprecated(_FORMATTER_DEPRECATION)
         self._formatter = formatter
         self._retry_config = retry_config if retry_config else RetryConfig()
         self.cursor_class = cursor_class if cursor_class else cast(type[ConnectionCursor], Cursor)
@@ -816,7 +794,7 @@ class Connection(Generic[ConnectionCursor]):
             >>> df = pandas_cursor.execute("SELECT * FROM my_table").fetchall()
         """
         if kwargs.get("formatter") is not None:
-            _warn_deprecated(_FORMATTER_DEPRECATION)
+            warn_deprecated(_FORMATTER_DEPRECATION)
         return self._cursor(cursor, **{**self.cursor_kwargs, **kwargs})
 
     def _cursor(
