@@ -6,7 +6,7 @@ import logging
 import os
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -34,12 +34,20 @@ from pyathena.engine import (
 from pyathena.error import NotSupportedError, ProgrammingError
 from pyathena.formatter import Formatter
 from pyathena.glue import GlueMetadataClient
-from pyathena.util import RetryConfig, _is_throttling_error, retry_api_call
+from pyathena.util import RetryConfig, _is_throttling_error, retry_api_call, warn_deprecated
 
 if TYPE_CHECKING:
     from botocore.client import BaseClient
 
 _logger = logging.getLogger(__name__)
+
+
+_FORMATTER_DEPRECATION = (
+    "The formatter argument is deprecated and will be removed in a future major "
+    "version. It is used on every engine; to change the formatter of one engine, "
+    "pass engine_profiles to connect(), such as "
+    "[dataclasses.replace(pyathena.engine.ENGINE_DUCKDB, formatter=...)]."
+)
 
 
 ConnectionCursor = TypeVar("ConnectionCursor", bound=BaseCursor)
@@ -143,6 +151,7 @@ class Connection(Generic[ConnectionCursor]):
         glue_metadata_fallback: bool = ...,
         s3_config: Config | None = ...,
         engine_version: str | None = ...,
+        engine_profiles: Iterable[EngineProfile] | None = ...,
         **kwargs,
     ) -> None: ...
 
@@ -179,6 +188,7 @@ class Connection(Generic[ConnectionCursor]):
         glue_metadata_fallback: bool = ...,
         s3_config: Config | None = ...,
         engine_version: str | None = ...,
+        engine_profiles: Iterable[EngineProfile] | None = ...,
         **kwargs,
     ) -> None: ...
 
@@ -214,6 +224,7 @@ class Connection(Generic[ConnectionCursor]):
         glue_metadata_fallback: bool = True,
         s3_config: Config | None = None,
         engine_version: str | None = None,
+        engine_profiles: Iterable[EngineProfile] | None = None,
         **kwargs,
     ) -> None:
         """Initialize a new Athena database connection.
@@ -244,10 +255,12 @@ class Connection(Generic[ConnectionCursor]):
             serial_number: MFA device serial number for role assumption.
             duration_seconds: Role session duration in seconds. Defaults to 3600.
             converter: Custom type converter. Uses DefaultTypeConverter if None.
-            formatter: Custom parameter formatter, used on every engine. If None,
-                each query uses the formatter of the engine it runs on:
-                ``DefaultParameterFormatter`` on Athena engine version 3, and
-                ``DuckDBParameterFormatter`` on Athena DuckDB.
+            formatter: Deprecated. A parameter formatter used on every engine.
+                If None, each query uses the formatter of the profile of the
+                engine it runs on: ``DefaultParameterFormatter`` on Athena
+                engine version 3, and ``DuckDBParameterFormatter`` on Athena
+                DuckDB. Pass ``engine_profiles`` to change the formatter of
+                one engine.
             retry_config: Retry configuration for API calls. Uses default if None.
             cursor_class: Default cursor class for this connection.
             cursor_kwargs: Default keyword arguments for cursor creation.
@@ -274,11 +287,18 @@ class Connection(Generic[ConnectionCursor]):
                 ``StartQueryExecution`` request; the workgroup's engine if None.
                 With it, the connection needs no ``GetWorkGroup`` call to know
                 the engine.
+            engine_profiles: Profiles that replace the built-in profiles of the
+                same names, such as
+                ``dataclasses.replace(ENGINE_DUCKDB, formatter=MyFormatter())``.
+                The connection uses each one wherever it would use the built-in
+                profile of that engine.
             **kwargs: Additional arguments passed to boto3 Session and client.
 
         Raises:
             ProgrammingError: If neither s3_staging_dir nor work_group is provided,
-                or ``engine_version`` is not an engine that PyAthena knows.
+                ``engine_version`` is not an engine that PyAthena knows, or
+                ``engine_profiles`` has a profile of an unknown engine or two
+                profiles of one engine.
             NotSupportedError: If ``engine_version`` is given and the installed
                 botocore does not define the ``EngineVersion`` request parameter.
 
@@ -326,6 +346,17 @@ class Connection(Generic[ConnectionCursor]):
                 f"expected one of {', '.join(repr(n) for n in KNOWN_ENGINE_NAMES)}."
             )
         self.engine_version = engine_version
+        # The profiles that replace the built-in ones, keyed by engine name.
+        self._engine_profile_overrides: dict[str, EngineProfile] = {}
+        for profile in engine_profiles or ():
+            if get_engine_profile(profile.name) is None:
+                raise ProgrammingError(
+                    f"Unknown engine profile name {profile.name!r}; "
+                    f"expected one of {', '.join(repr(n) for n in KNOWN_ENGINE_NAMES)}."
+                )
+            if profile.name in self._engine_profile_overrides:
+                raise ProgrammingError(f"Engine profile {profile.name!r} is given more than once.")
+            self._engine_profile_overrides[profile.name] = profile
         # The engine profile of each workgroup that _resolve_engine_profile()
         # looked up, keyed by workgroup name.
         self._engine_profiles: dict[str, EngineProfile] = {}
@@ -399,6 +430,8 @@ class Connection(Generic[ConnectionCursor]):
         self._s3_client_lock = threading.Lock()
         self._s3_client: BaseClient | None = None
         self._converter = converter
+        if formatter is not None or (cursor_kwargs or {}).get("formatter") is not None:
+            warn_deprecated(_FORMATTER_DEPRECATION)
         self._formatter = formatter
         self._retry_config = retry_config if retry_config else RetryConfig()
         self.cursor_class = cursor_class if cursor_class else cast(type[ConnectionCursor], Cursor)
@@ -435,7 +468,7 @@ class Connection(Generic[ConnectionCursor]):
             The engine profile.
         """
         if self.engine_version:
-            return cast(EngineProfile, get_engine_profile(self.engine_version))
+            return cast(EngineProfile, self._get_engine_profile(self.engine_version))
         name = work_group or self.work_group or "primary"
         with self._engine_profiles_lock:
             profile = self._engine_profiles.get(name)
@@ -471,14 +504,17 @@ class Connection(Generic[ConnectionCursor]):
                 e,
                 ENGINE_VERSION_3.name,
             )
-            return ENGINE_VERSION_3, isinstance(e, ClientError) and not _is_throttling_error(e)
+            return (
+                self._fallback_engine_profile(),
+                isinstance(e, ClientError) and not _is_throttling_error(e),
+            )
         name = (
             response.get("WorkGroup", {})
             .get("Configuration", {})
             .get("EngineVersion", {})
             .get("EffectiveEngineVersion")
         )
-        profile = get_engine_profile(name)
+        profile = self._get_engine_profile(name)
         if profile is None:
             _logger.warning(
                 "Workgroup %r runs on an engine that PyAthena does not know (%r); "
@@ -487,8 +523,31 @@ class Connection(Generic[ConnectionCursor]):
                 name,
                 ENGINE_VERSION_3.name,
             )
-            return ENGINE_VERSION_3, True
+            return self._fallback_engine_profile(), True
         return profile, True
+
+    def _get_engine_profile(self, name: str | None) -> EngineProfile | None:
+        """Return the connection's profile of an engine name.
+
+        Args:
+            name: The engine name, matched exactly.
+
+        Returns:
+            The profile given in ``engine_profiles``, else the built-in one, or
+            None for an unknown name, ``AUTO``, or None.
+        """
+        profile = get_engine_profile(name)
+        if profile is None:
+            return None
+        return self._engine_profile_overrides.get(profile.name, profile)
+
+    def _fallback_engine_profile(self) -> EngineProfile:
+        """Return the connection's profile of Athena engine version 3.
+
+        Returns:
+            The profile assumed when the engine cannot be determined.
+        """
+        return self._engine_profile_overrides.get(ENGINE_VERSION_3.name, ENGINE_VERSION_3)
 
     @staticmethod
     def _add_user_agent(config: Config) -> None:
@@ -734,6 +793,8 @@ class Connection(Generic[ConnectionCursor]):
             >>> pandas_cursor = connection.cursor(PandasCursor)
             >>> df = pandas_cursor.execute("SELECT * FROM my_table").fetchall()
         """
+        if kwargs.get("formatter") is not None:
+            warn_deprecated(_FORMATTER_DEPRECATION)
         return self._cursor(cursor, **{**self.cursor_kwargs, **kwargs})
 
     def _cursor(

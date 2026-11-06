@@ -1,11 +1,13 @@
-"""Helpers for S3 output locations, truth-value parsing, and retrying AWS API calls."""
+"""Helpers for S3 output locations, truth-value parsing, deprecation warnings, and API retries."""
 
 from __future__ import annotations
 
 import logging
 import re
+import sys
 import threading
 import time
+import warnings
 from collections.abc import Callable, Iterable, Iterator
 from concurrent.futures import Future, wait
 from contextlib import contextmanager
@@ -125,6 +127,28 @@ def strtobool(val: str) -> bool:
     if val in ("n", "no", "f", "false", "off", "0"):
         return False
     raise ValueError(f"invalid truth value {val!r}")
+
+
+def warn_deprecated(message: str) -> None:
+    """Issue a ``DeprecationWarning`` attributed to the first caller outside PyAthena.
+
+    Python shows a ``DeprecationWarning`` by default only when it is attributed
+    to ``__main__``, so the warning skips the frames of PyAthena, such as
+    ``connect()`` and the method that calls this function. A caller in another
+    thread, such as the worker of ``AioConnection.create()``, gets the warning
+    attributed to that thread's first frame outside PyAthena.
+
+    Args:
+        message: The warning message, which should name the replacement.
+    """
+    frame = sys._getframe(1)
+    stacklevel = 2
+    while frame.f_back is not None and (
+        frame.f_globals.get("__name__", "").partition(".")[0] == "pyathena"
+    ):
+        frame = frame.f_back
+        stacklevel += 1
+    warnings.warn(message, DeprecationWarning, stacklevel=stacklevel)
 
 
 class RetryConfig:

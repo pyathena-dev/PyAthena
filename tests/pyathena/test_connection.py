@@ -9,7 +9,9 @@ import contextlib
 import inspect
 import os
 import threading
+import warnings
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from decimal import Decimal
 from inspect import signature
 from typing import Any
@@ -44,7 +46,7 @@ from pyathena.engine import (
 )
 from pyathena.error import NotSupportedError, OperationalError, ProgrammingError
 from pyathena.filesystem.s3 import S3FileSystem
-from pyathena.formatter import DefaultParameterFormatter
+from pyathena.formatter import DefaultParameterFormatter, DuckDBParameterFormatter
 from pyathena.pandas.async_cursor import AsyncPandasCursor
 from pyathena.pandas.cursor import PandasCursor
 from pyathena.polars.async_cursor import AsyncPolarsCursor
@@ -672,6 +674,58 @@ class TestEngineResolution:
         assert calls == (["wg"] if cached else ["wg", "wg"])
         assert "engine_version" in caplog.text
 
+    @pytest.mark.parametrize(
+        ("kwargs", "lookup", "expected"),
+        [
+            ({"engine_version": ATHENA_DUCKDB}, None, "SELECT DECIMAL '1.2345'"),
+            ({}, ATHENA_DUCKDB, "SELECT DECIMAL '1.2345'"),
+            ({}, ATHENA_ENGINE_VERSION_3, "SELECT CAST('1.2345' AS DECIMAL(5,4))"),
+            ({}, "AUTO", "SELECT CAST('1.2345' AS DECIMAL(5,4))"),
+            ({}, "AccessDeniedException", "SELECT CAST('1.2345' AS DECIMAL(5,4))"),
+        ],
+    )
+    def test_engine_profiles_replace_built_in(self, kwargs, lookup, expected):
+        # A given profile is used wherever the built-in one would be: with
+        # engine_version, from GetWorkGroup, and as the fallback. Each engine
+        # gets the other's formatter, so the query shows which profile ran.
+        conn = _connection(
+            work_group="wg",
+            engine_profiles=[
+                replace(ENGINE_VERSION_3, formatter=DuckDBParameterFormatter()),
+                replace(ENGINE_DUCKDB, formatter=DefaultParameterFormatter()),
+            ],
+            retry_config=RetryConfig(attempt=1),
+            **kwargs,
+        )
+        queries: list[str] = []
+        conn.client.meta.events.register(
+            "provide-client-params.athena.StartQueryExecution",
+            lambda params, **_: queries.append(params["QueryString"]),
+        )
+        with Stubber(conn.client) as stubber:
+            if lookup == "AccessDeniedException":
+                stubber.add_client_error("get_work_group", service_error_code=lookup)
+            elif lookup is not None:
+                stubber.add_response(
+                    "get_work_group", _work_group_response(lookup), {"WorkGroup": "wg"}
+                )
+            stubber.add_response("start_query_execution", {"QueryExecutionId": "query_id"})
+            conn.cursor()._execute("SELECT %(d)s", {"d": Decimal("1.2345")})
+            stubber.assert_no_pending_responses()
+        assert queries == [expected]
+
+    @pytest.mark.parametrize(
+        "profiles",
+        [
+            [replace(ENGINE_DUCKDB, name="athena duckdb")],
+            [ENGINE_DUCKDB, replace(ENGINE_DUCKDB)],
+        ],
+    )
+    def test_invalid_engine_profiles(self, profiles):
+        # An unknown engine name and a second profile of one engine are rejected.
+        with pytest.raises(ProgrammingError):
+            _connection(engine_profiles=profiles)
+
     def test_start_query_execution_engine_version(self):
         conn = _connection(engine_version=ATHENA_DUCKDB)
         request = conn.cursor()._build_start_query_execution_request("SELECT 1")
@@ -754,6 +808,7 @@ class TestEngineAwareRequests:
             assert query_id == "query_id"
             stubber.assert_no_pending_responses()
 
+    @pytest.mark.filterwarnings("ignore::DeprecationWarning")
     @pytest.mark.parametrize("given_to", ["connection", "cursor"])
     def test_execute_given_formatter_on_duckdb(self, given_to):
         # A formatter given to the connection or the cursor is used on every engine.
@@ -775,6 +830,36 @@ class TestEngineAwareRequests:
             )
             assert cursor._execute("SELECT %(d)s", {"d": Decimal("1.2345")}) == "query_id"
             stubber.assert_no_pending_responses()
+
+    @pytest.mark.parametrize("given_to", ["connect", "connection", "cursor_kwargs", "cursor"])
+    def test_formatter_deprecated(self, given_to):
+        # The warning is attributed to the caller, not to PyAthena's frames.
+        kwargs: dict[str, Any] = {
+            "region_name": "us-east-1",
+            "s3_staging_dir": "s3://bucket/path/",
+            "aws_access_key_id": "access_key",
+            "aws_secret_access_key": "secret_key",
+        }
+        formatter = DefaultParameterFormatter()
+        with warnings.catch_warnings(record=True) as record:
+            warnings.simplefilter("always")
+            if given_to == "connect":
+                pyathena.connect(formatter=formatter, **kwargs)
+            elif given_to == "connection":
+                Connection(formatter=formatter, **kwargs)
+            elif given_to == "cursor_kwargs":
+                Connection(cursor_kwargs={"formatter": formatter}, **kwargs)
+            else:
+                Connection(**kwargs).cursor(formatter=formatter)
+        deprecations = [w for w in record if issubclass(w.category, DeprecationWarning)]
+        assert [(w.filename, "engine_profiles" in str(w.message)) for w in deprecations] == [
+            (__file__, True)
+        ]
+
+    def test_formatter_none_not_deprecated(self):
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", DeprecationWarning)
+            _connection(formatter=None, cursor_kwargs={"formatter": None}).cursor(formatter=None)
 
     def test_cursor_without_work_group_uses_primary(self):
         # A cursor that clears the connection's workgroup sends no WorkGroup, which
