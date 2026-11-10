@@ -87,11 +87,14 @@ def _responses(output_location, query="SELECT 1"):
                         }
                     ]
                 },
-                # A DDL result has no row of column labels, and its result file is a .txt.
-                "Rows": [
-                    *([] if output_location and output_location.endswith(".txt") else [_LABELS]),
-                    {"Data": [{"VarCharValue": "1"}]},
-                ],
+                # A DDL result has no row of column labels, and its result file is a .txt;
+                # it has two rows, so that a lost first row is not restored from the
+                # page that S3FS reads with the metadata.
+                "Rows": (
+                    [{"Data": [{"VarCharValue": "1"}]}, {"Data": [{"VarCharValue": "2"}]}]
+                    if output_location and output_location.endswith(".txt")
+                    else [_LABELS, {"Data": [{"VarCharValue": "1"}]}]
+                ),
             }
         },
         "HeadObject": {"ContentLength": 0},
@@ -195,7 +198,7 @@ def test_get_query_results_reads_ddl_result_with_txt_output(cursor_class):
         cursor.execute("SHOW TABLES", result_fetcher="GetQueryResults")
         values = _fetched_values(cursor)
     assert _row_source(requests) == "GetQueryResults"
-    assert values == [(1,)]
+    assert values == [(1,), (2,)]
 
 
 @pytest.mark.parametrize("cursor_class", _FILE_CURSORS)
