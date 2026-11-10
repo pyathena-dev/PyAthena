@@ -821,6 +821,11 @@ class Connection(Generic[ConnectionCursor]):
         Returns:
             The created cursor.
         """
+        # Passed only when not "auto", the cursors' default, so that a custom cursor
+        # class with the earlier parameters still works without the option.
+        result_fetcher = kwargs.pop("result_fetcher", self.result_fetcher)
+        if result_fetcher != AUTO:
+            kwargs["result_fetcher"] = result_fetcher
         _cursor = cursor or self.cursor_class
         converter = kwargs.pop("converter", self._converter)
         if not converter:
@@ -844,7 +849,6 @@ class Connection(Generic[ConnectionCursor]):
                 "on_start_query_execution", self.on_start_query_execution
             ),
             on_poll=kwargs.pop("on_poll", self.on_poll),
-            result_fetcher=kwargs.pop("result_fetcher", self.result_fetcher),
             **kwargs,
         )
 

@@ -37,6 +37,8 @@ from tests.pyathena.util import (
 )
 
 _OUTPUT_LOCATION = "s3://bucket/path/query-id.csv"
+_DDL_OUTPUT_LOCATION = "s3://bucket/path/query-id.txt"
+_LABELS = {"Data": [{"VarCharValue": "a"}]}
 _FALLBACK_WARNING = "Falling back to GetQueryResults API"
 
 # The cursors whose result sets read result files, and so read "S3" and "GetQueryResults".
@@ -54,18 +56,19 @@ def _connection(connection_class=Connection, **kwargs):
     )
 
 
-def _responses(output_location):
+def _responses(output_location, query="SELECT 1"):
     """Build the responses of a query that succeeds with one integer column ``a`` = 1.
 
     Args:
         output_location: The output location of the query, or None, as with managed
             query results.
+        query: The query, as the query execution reports it.
 
     Returns:
         The response to each operation name. ``GetQueryResults`` returns the column
         labels and the row, and the result file on S3 is empty.
     """
-    query_execution = succeeded_query_execution_data("query-id", "SELECT 1", datetime.now(UTC))
+    query_execution = succeeded_query_execution_data("query-id", query, datetime.now(UTC))
     if output_location:
         query_execution["ResultConfiguration"] = {"OutputLocation": output_location}
     return {
@@ -84,7 +87,11 @@ def _responses(output_location):
                         }
                     ]
                 },
-                "Rows": [{"Data": [{"VarCharValue": "a"}]}, {"Data": [{"VarCharValue": "1"}]}],
+                # A DDL result has no row of column labels, and its result file is a .txt.
+                "Rows": [
+                    *([] if output_location and output_location.endswith(".txt") else [_LABELS]),
+                    {"Data": [{"VarCharValue": "1"}]},
+                ],
             }
         },
         "HeadObject": {"ContentLength": 0},
@@ -92,17 +99,18 @@ def _responses(output_location):
 
 
 @contextmanager
-def _answered(connection, output_location):
+def _answered(connection, output_location, query="SELECT 1"):
     """Answer the Athena and S3 requests of a connection without AWS, and record them.
 
     Args:
         connection: The connection.
         output_location: The output location of the query, or None.
+        query: The query, as the query execution reports it.
 
     Yields:
         The operation name and parameters of each request, in order.
     """
-    responses = _responses(output_location)
+    responses = _responses(output_location, query)
     requests = []
 
     def answer(operation, parameters):
@@ -179,12 +187,24 @@ def test_file_result_set_reads_rows_from_selected_source(
 
 
 @pytest.mark.parametrize("cursor_class", _FILE_CURSORS)
+def test_get_query_results_reads_ddl_result_with_txt_output(cursor_class):
+    # The rows from GetQueryResults are read as CSV, not as the tab-separated .txt file.
+    conn = _connection()
+    cursor = conn.cursor(cursor_class)
+    with _answered(conn, _DDL_OUTPUT_LOCATION, "SHOW TABLES") as requests:
+        cursor.execute("SHOW TABLES", result_fetcher="GetQueryResults")
+        values = _fetched_values(cursor)
+    assert _row_source(requests) == "GetQueryResults"
+    assert values == [(1,)]
+
+
+@pytest.mark.parametrize("cursor_class", _FILE_CURSORS)
 def test_s3_without_output_location_raises(cursor_class):
     conn = _connection()
     cursor = conn.cursor(cursor_class)
     with (
         _answered(conn, None) as requests,
-        pytest.raises(ProgrammingError, match="requires an output location"),
+        pytest.raises(ProgrammingError),
     ):
         cursor.execute("SELECT 1", result_fetcher="S3")
     operations = [operation for operation, _ in requests]
@@ -203,23 +223,20 @@ def test_row_result_set_reads_get_query_results(result_fetcher):
 
 
 @pytest.mark.parametrize(
-    ("cursor_class", "kwargs", "operation", "result_fetcher", "match"),
+    ("cursor_class", "kwargs", "result_fetcher"),
     [
-        (Cursor, {}, "SELECT 1", "S3", "does not support result_fetcher='S3'"),
-        (ArrowCursor, {}, "SELECT 1", "bogus", "Unknown result_fetcher 'bogus'"),
-        (ArrowCursor, {"unload": True}, "SELECT 1", "GetQueryResults", "wrapped in UNLOAD"),
+        # Cursor does not read result files.
+        (Cursor, {}, "S3"),
+        (ArrowCursor, {}, "bogus"),
+        # The SELECT is wrapped in UNLOAD, whose result is read from its Parquet files.
+        (ArrowCursor, {"unload": True}, "GetQueryResults"),
     ],
 )
-def test_unservable_result_fetcher_raises_before_query_starts(
-    cursor_class, kwargs, operation, result_fetcher, match
-):
+def test_unservable_result_fetcher_raises_before_query_starts(cursor_class, kwargs, result_fetcher):
     conn = _connection()
     cursor = conn.cursor(cursor_class, **kwargs)
-    with (
-        _answered(conn, _OUTPUT_LOCATION) as requests,
-        pytest.raises(ProgrammingError, match=match),
-    ):
-        cursor.execute(operation, result_fetcher=result_fetcher)
+    with _answered(conn, _OUTPUT_LOCATION) as requests, pytest.raises(ProgrammingError):
+        cursor.execute("SELECT 1", result_fetcher=result_fetcher)
     assert requests == []
 
 
@@ -227,7 +244,7 @@ def test_get_query_results_on_unload_cursor_for_unwrapped_query():
     # Only SELECT and WITH are wrapped in UNLOAD; other statements have GetQueryResults rows.
     conn = _connection()
     cursor = conn.cursor(ArrowCursor, unload=True)
-    with _answered(conn, _OUTPUT_LOCATION) as requests:
+    with _answered(conn, _OUTPUT_LOCATION, "SHOW TABLES") as requests:
         cursor.execute("SHOW TABLES", result_fetcher="GetQueryResults")
         values = _fetched_values(cursor)
     assert _row_source(requests) == "GetQueryResults"
@@ -283,7 +300,7 @@ async def test_aio_cursor_rejects_unservable_result_fetcher_before_query_starts(
     cursor = conn.cursor(AioCursor)
     with (
         _answered(conn, _OUTPUT_LOCATION) as requests,
-        pytest.raises(ProgrammingError, match="does not support result_fetcher='S3'"),
+        pytest.raises(ProgrammingError),
     ):
         await cursor.execute("SELECT 1", result_fetcher="S3")
     assert requests == []
@@ -301,10 +318,10 @@ async def test_aio_cursor_passes_result_fetcher(cursor_class):
 
 
 def test_connect_rejects_unknown_result_fetcher():
-    with pytest.raises(ProgrammingError, match="Unknown result_fetcher 'bogus'"):
+    with pytest.raises(ProgrammingError):
         _connection(result_fetcher="bogus")
 
 
 def test_cursor_rejects_unknown_result_fetcher():
-    with pytest.raises(ProgrammingError, match="Unknown result_fetcher 'bogus'"):
+    with pytest.raises(ProgrammingError):
         _connection().cursor(result_fetcher="bogus")

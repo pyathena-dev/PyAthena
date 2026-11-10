@@ -549,6 +549,54 @@ class TestConnection:
             cursor.execute("SELECT 1")
         assert cursor.fetchall() == []
 
+    def test_cursor_with_earlier_parameters(self):
+        # A custom cursor class with the constructor parameters before result_fetcher.
+        class EarlierCursor(Cursor):
+            def __init__(
+                self,
+                *,
+                connection,
+                converter,
+                formatter,
+                retry_config,
+                s3_staging_dir,
+                schema_name,
+                catalog_name,
+                work_group,
+                poll_interval,
+                encryption_option,
+                kms_key,
+                kill_on_interrupt,
+                result_reuse_enable,
+                result_reuse_minutes,
+                on_start_query_execution=None,
+                on_poll=None,
+            ):
+                super().__init__(
+                    connection=connection,
+                    converter=converter,
+                    formatter=formatter,
+                    retry_config=retry_config,
+                    s3_staging_dir=s3_staging_dir,
+                    schema_name=schema_name,
+                    catalog_name=catalog_name,
+                    work_group=work_group,
+                    poll_interval=poll_interval,
+                    encryption_option=encryption_option,
+                    kms_key=kms_key,
+                    kill_on_interrupt=kill_on_interrupt,
+                    result_reuse_enable=result_reuse_enable,
+                    result_reuse_minutes=result_reuse_minutes,
+                    on_start_query_execution=on_start_query_execution,
+                    on_poll=on_poll,
+                )
+
+        conn = _connection()
+        cursor = conn.cursor(EarlierCursor)
+        with answered_requests(conn.client, csv_result_responses()):
+            cursor.execute("SELECT 1")
+        assert cursor.fetchall() == []
+
     def test_cursor_kwargs_named_cursor(self):
         class CustomCursor(Cursor):
             def __init__(self, *, cursor: Any = None, **kwargs: Any) -> None:
