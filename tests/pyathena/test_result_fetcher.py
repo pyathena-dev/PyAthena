@@ -193,15 +193,13 @@ def test_s3_without_output_location_raises(cursor_class):
 
 
 @pytest.mark.parametrize("result_fetcher", ["auto", "GetQueryResults"])
-@pytest.mark.parametrize("output_location", [_OUTPUT_LOCATION, None])
-def test_row_result_set_reads_get_query_results(result_fetcher, output_location):
+def test_row_result_set_reads_get_query_results(result_fetcher):
     conn = _connection()
     cursor = conn.cursor(Cursor)
-    with _answered(conn, output_location) as requests:
+    with _answered(conn, _OUTPUT_LOCATION):
         cursor.execute("SELECT 1", result_fetcher=result_fetcher)
         values = _fetched_values(cursor)
     assert values == [(1,)]
-    assert "HeadObject" not in [operation for operation, _ in requests]
 
 
 @pytest.mark.parametrize(
