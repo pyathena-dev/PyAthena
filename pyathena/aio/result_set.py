@@ -15,6 +15,7 @@ from pyathena.aio.util import async_retry_api_call
 from pyathena.converter import Converter
 from pyathena.error import OperationalError, ProgrammingError
 from pyathena.model import AthenaQueryExecution
+from pyathena.result_fetcher import AUTO
 from pyathena.result_set import (
     _CLOSED_MESSAGE,
     _FETCH_FAILED_MESSAGE,
@@ -46,6 +47,7 @@ class AthenaAioResultSet(AthenaResultSet):
         arraysize: int,
         retry_config: RetryConfig,
         result_set_type_hints: dict[str | int, str] | None = None,
+        result_fetcher: str = AUTO,
     ) -> None:
         """Initialize the result set without fetching rows; ``create()`` fetches the first page.
 
@@ -58,9 +60,12 @@ class AthenaAioResultSet(AthenaResultSet):
             retry_config: The retry configuration for API calls.
             result_set_type_hints: Athena type signatures for complex-type columns,
                 keyed by column name (case-insensitive) or zero-based column index.
+            result_fetcher: Where to read the rows from; see
+                :mod:`pyathena.result_fetcher`.
 
         Raises:
-            ProgrammingError: If ``query_execution`` is not given.
+            ProgrammingError: If ``query_execution`` is not given, or the result
+                fetcher cannot serve the query.
         """
         super().__init__(
             connection=connection,
@@ -70,6 +75,7 @@ class AthenaAioResultSet(AthenaResultSet):
             retry_config=retry_config,
             _pre_fetch=False,
             result_set_type_hints=result_set_type_hints,
+            result_fetcher=result_fetcher,
         )
 
     @classmethod
@@ -96,7 +102,8 @@ class AthenaAioResultSet(AthenaResultSet):
             result_set_type_hints: Athena type signatures for complex-type columns,
                 keyed by column name (case-insensitive) or zero-based column index.
             **kwargs: Additional arguments passed to the constructor of ``cls``,
-                such as ``dict_type`` for ``AthenaAioDictResultSet``.
+                such as ``result_fetcher``, and ``dict_type`` for
+                ``AthenaAioDictResultSet``.
 
         Returns:
             A fully initialized ``AthenaAioResultSet``.

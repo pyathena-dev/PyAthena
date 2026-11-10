@@ -6,7 +6,7 @@ import logging
 from collections.abc import Iterable
 from concurrent.futures import Future
 from multiprocessing import cpu_count
-from typing import Any, cast
+from typing import Any, ClassVar, cast
 
 from pyathena import ProgrammingError
 from pyathena.async_cursor import AsyncCursor
@@ -63,6 +63,8 @@ class AsyncPandasCursor(AsyncCursor):
         Requires pandas to be installed. For large datasets, consider
         using chunksize or UNLOAD operations for better memory efficiency.
     """
+
+    _result_fetchers: ClassVar[frozenset[str]] = AthenaPandasResultSet._result_fetchers
 
     def __init__(
         self,
@@ -203,7 +205,7 @@ class AsyncPandasCursor(AsyncCursor):
     def _result_set_arguments(
         self,
         query_execution: AthenaQueryExecution,
-        result_set_type_hints: dict[str | int, str] | None = None,
+        options: ExecuteOptions,
         keep_default_na: bool = False,
         na_values: Iterable[str] | None = ("",),
         quoting: int = 1,
@@ -216,8 +218,7 @@ class AsyncPandasCursor(AsyncCursor):
 
         Args:
             query_execution: The query execution in a terminal state.
-            result_set_type_hints: Athena type signatures for complex-type columns,
-                keyed by column name (case-insensitive) or zero-based column index.
+            options: The execution options of the query.
             keep_default_na: pandas option for handling NA values.
             na_values: Additional values to recognize as NA.
             quoting: CSV quoting behavior.
@@ -237,7 +238,8 @@ class AsyncPandasCursor(AsyncCursor):
             **self._metadata_reader_arguments(query_execution, unload_location, kwargs),
             converter=self._converter,
             arraysize=self._arraysize,
-            result_set_type_hints=result_set_type_hints,
+            result_set_type_hints=options.result_set_type_hints,
+            **self._result_fetcher_arguments(options),
             keep_default_na=keep_default_na,
             na_values=na_values,
             quoting=quoting,
@@ -248,7 +250,7 @@ class AsyncPandasCursor(AsyncCursor):
     def _collect_result_set(
         self,
         query_id: str,
-        result_set_type_hints: dict[str | int, str] | None = None,
+        options: ExecuteOptions,
         keep_default_na: bool = False,
         na_values: Iterable[str] | None = ("",),
         quoting: int = 1,
@@ -259,8 +261,7 @@ class AsyncPandasCursor(AsyncCursor):
 
         Args:
             query_id: The Athena query execution ID.
-            result_set_type_hints: Athena type signatures for complex-type columns,
-                keyed by column name (case-insensitive) or zero-based column index.
+            options: The execution options of the query.
             keep_default_na: pandas option for handling NA values.
             na_values: Additional values to recognize as NA.
             quoting: CSV quoting behavior.
@@ -278,7 +279,7 @@ class AsyncPandasCursor(AsyncCursor):
         return self._result_set_class(
             **self._result_set_arguments(
                 query_execution,
-                result_set_type_hints,
+                options,
                 keep_default_na,
                 na_values,
                 quoting,
@@ -301,6 +302,7 @@ class AsyncPandasCursor(AsyncCursor):
         result_reuse_minutes: int | None = None,
         paramstyle: str | None = None,
         result_set_type_hints: dict[str | int, str] | None = None,
+        result_fetcher: str | None = None,
         keep_default_na: bool = False,
         na_values: Iterable[str] | None = ("",),
         quoting: int = 1,
@@ -321,6 +323,9 @@ class AsyncPandasCursor(AsyncCursor):
             paramstyle: Parameter style ('qmark' or 'pyformat').
             result_set_type_hints: Athena type signatures for complex-type columns,
                 keyed by column name (case-insensitive) or zero-based column index.
+            result_fetcher: Where to read the rows from: ``"auto"``,
+                ``"GetQueryResults"``, or ``"S3"`` (see :mod:`pyathena.result_fetcher`);
+                the cursor's setting if None.
             keep_default_na: Whether to keep default pandas NA values.
             na_values: Additional values to treat as NA.
             quoting: CSV quoting behavior (pandas csv.QUOTE_* constants).
@@ -352,6 +357,7 @@ class AsyncPandasCursor(AsyncCursor):
             result_reuse_minutes=result_reuse_minutes,
             paramstyle=paramstyle,
             result_set_type_hints=result_set_type_hints,
+            result_fetcher=result_fetcher,
         )
         operation, unload_location = self._prepare_unload(operation, options.s3_staging_dir)
         query_id = self._execute(
@@ -364,7 +370,7 @@ class AsyncPandasCursor(AsyncCursor):
             self._submit_result_set(
                 self._collect_result_set,
                 query_id,
-                options.result_set_type_hints,
+                options,
                 keep_default_na,
                 na_values,
                 quoting,

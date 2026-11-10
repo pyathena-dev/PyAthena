@@ -17,6 +17,7 @@ from pyathena.arrow.util import to_column_info
 from pyathena.converter import Converter, _to_default
 from pyathena.filesystem.reader import ReadAheadStream
 from pyathena.model import AthenaQueryExecution
+from pyathena.result_fetcher import AUTO, GET_QUERY_RESULTS, S3
 from pyathena.result_set import AthenaResultSet, AthenaUnloadResultSetMetadataReader
 from pyathena.util import RetryConfig, override, parse_output_location
 
@@ -181,6 +182,7 @@ class AthenaArrowResultSet(AthenaResultSet):
     _metadata_reader_class: ClassVar[type[AthenaArrowResultSetMetadataReader]] = (
         AthenaArrowResultSetMetadataReader
     )
+    _result_fetchers: ClassVar[frozenset[str]] = frozenset({GET_QUERY_RESULTS, S3})
 
     DEFAULT_BLOCK_SIZE = 1024 * 1024 * 128
 
@@ -213,6 +215,7 @@ class AthenaArrowResultSet(AthenaResultSet):
         connect_timeout: float | None = None,
         request_timeout: float | None = None,
         result_set_type_hints: dict[str | int, str] | None = None,
+        result_fetcher: str = AUTO,
         **kwargs,
     ) -> None:
         """Initialize the result set and load the query results into an Arrow Table.
@@ -234,10 +237,13 @@ class AthenaArrowResultSet(AthenaResultSet):
             request_timeout: The request timeout in seconds for the pyarrow S3 filesystem.
             result_set_type_hints: Athena type signatures for complex-type columns,
                 keyed by column name (case-insensitive) or zero-based column index.
+            result_fetcher: Where to read the rows from; see
+                :mod:`pyathena.result_fetcher`.
             **kwargs: Additional keyword arguments, which are ignored.
 
         Raises:
-            ProgrammingError: If ``query_execution`` is not given.
+            ProgrammingError: If ``query_execution`` is not given, or the result
+                fetcher cannot serve the query.
             OperationalError: If reading the query results fails.
         """
         super().__init__(
@@ -251,6 +257,7 @@ class AthenaArrowResultSet(AthenaResultSet):
             # The metadata reader of the result set reads the metadata.
             _pre_fetch=False,
             result_set_type_hints=result_set_type_hints,
+            result_fetcher=result_fetcher,
         )
         self._arraysize = arraysize
         self._block_size = block_size if block_size else self.DEFAULT_BLOCK_SIZE
@@ -269,11 +276,11 @@ class AthenaArrowResultSet(AthenaResultSet):
         succeeded = self.state == AthenaQueryExecution.STATE_SUCCEEDED
         # The UNLOAD output location that the reader found, given or derived.
         self._unload_location = reader.unload_location
-        if succeeded and self.output_location:
+        if succeeded and self._result_file_location:
             self._table = self._as_arrow()
         elif succeeded:
-            # Without a result file, as with managed query result storage, the rows from
-            # GetQueryResults are read as a CSV result file.
+            # Without a result file to read, as with managed query result storage, the
+            # rows from GetQueryResults are read as a CSV result file.
             self._table = self._read_csv()
         else:
             import pyarrow as pa
@@ -380,7 +387,8 @@ class AthenaArrowResultSet(AthenaResultSet):
         import pyarrow as pa
         from pyarrow import csv
 
-        if self.output_location and not self.output_location.endswith((".csv", ".txt")):
+        result_file = self._result_file_location
+        if result_file and not result_file.endswith((".csv", ".txt")):
             return pa.Table.from_pydict({})
         if self.substatement_type and self.substatement_type.upper() in (
             "UPDATE",
@@ -389,10 +397,10 @@ class AthenaArrowResultSet(AthenaResultSet):
             "VACUUM_TABLE",
         ):
             return pa.Table.from_pydict({})
-        if self.output_location:
+        if result_file:
             data = None
             length = self._get_content_length()
-            location = "/".join(parse_output_location(self.output_location))
+            location = "/".join(parse_output_location(result_file))
         else:
             data = self._fetch_all_rows_as_csv()
             length = len(data)
@@ -429,7 +437,7 @@ class AthenaArrowResultSet(AthenaResultSet):
             for i, d in enumerate(description)
             if d[1] in ("time", "time with time zone", "timestamp with time zone")
         }
-        if length and self.output_location and self.output_location.endswith(".txt"):
+        if length and result_file and result_file.endswith(".txt"):
             read_opts = csv.ReadOptions(
                 skip_rows=0,
                 column_names=column_names,

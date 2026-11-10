@@ -1479,6 +1479,8 @@ def _pyarrow_read_csv_kwargs(types, tab_separated=False, dtype_overrides=None, *
         The options for the PyArrow engine.
     """
     result_set = AthenaPandasResultSet.__new__(AthenaPandasResultSet)
+    # The rows are read from the result file on S3.
+    result_set._result_fetcher = "S3"
     result_set._converter = DefaultPandasTypeConverter()
     result_set._keep_default_na = False
     result_set._na_values = ("",)

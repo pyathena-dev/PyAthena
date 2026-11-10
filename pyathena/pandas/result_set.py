@@ -35,6 +35,7 @@ from pyathena.error import DataError, ProgrammingError
 from pyathena.filesystem.s3 import S3FileSystem
 from pyathena.model import AthenaQueryExecution
 from pyathena.pandas.reader import _BINARY_NULL, BinaryCSVReader
+from pyathena.result_fetcher import AUTO, GET_QUERY_RESULTS, S3
 from pyathena.result_set import (
     _CLOSED_MESSAGE,
     _FETCH_FAILED_MESSAGE,
@@ -1153,6 +1154,7 @@ class AthenaPandasResultSet(AthenaResultSet):
     _metadata_reader_class: ClassVar[type[AthenaPandasResultSetMetadataReader]] = (
         AthenaPandasResultSetMetadataReader
     )
+    _result_fetchers: ClassVar[frozenset[str]] = frozenset({GET_QUERY_RESULTS, S3})
 
     # File size thresholds and chunking configuration - Public for user customization
     PYARROW_MIN_FILE_SIZE_BYTES: int = 100
@@ -1219,6 +1221,7 @@ class AthenaPandasResultSet(AthenaResultSet):
         max_workers: int = (cpu_count() or 1) * 5,
         auto_optimize_chunksize: bool = False,
         result_set_type_hints: dict[str | int, str] | None = None,
+        result_fetcher: str = AUTO,
         **kwargs,
     ) -> None:
         """Initialize AthenaPandasResultSet with pandas-specific configurations.
@@ -1253,6 +1256,9 @@ class AthenaPandasResultSet(AthenaResultSet):
                                    for large files when chunksize is None.
             result_set_type_hints: Athena type signatures for complex-type columns,
                 keyed by column name (case-insensitive) or zero-based column index.
+            result_fetcher: Where to read the rows from; see
+                :mod:`pyathena.result_fetcher`. The rows from ``GetQueryResults`` are
+                not read in chunks.
             **kwargs: Additional arguments passed to pandas.read_csv/read_parquet.
                 ``coerce_int96_timestamp_unit=None`` is the same as no
                 ``coerce_int96_timestamp_unit`` for an UNLOAD result.
@@ -1274,6 +1280,7 @@ class AthenaPandasResultSet(AthenaResultSet):
             # The metadata reader of the result set reads the metadata.
             _pre_fetch=False,
             result_set_type_hints=result_set_type_hints,
+            result_fetcher=result_fetcher,
         )
         self._arraysize = arraysize
         self._keep_default_na = keep_default_na
@@ -1325,14 +1332,15 @@ class AthenaPandasResultSet(AthenaResultSet):
         # The whole result when it was not read in chunks.
         self._df: DataFrame | None = None
         if self.state == AthenaQueryExecution.STATE_SUCCEEDED:
-            if self.output_location:
+            if self._result_file_location:
                 result = self._as_pandas()
                 trunc_date = (
                     self._finish_parquet_frame if self.is_unload else self._finish_csv_frame
                 )
             else:
-                # Without a result file, as with managed query result storage, the rows
-                # from GetQueryResults are read as a CSV result file, but not in chunks.
+                # Without a result file to read, as with managed query result storage, the
+                # rows from GetQueryResults are read as a CSV result file, but not in
+                # chunks.
                 result = self._read_csv()
                 trunc_date = self._finish_csv_frame
             # The datetime columns that the fetch methods return as datetime or date.
@@ -1379,7 +1387,8 @@ class AthenaPandasResultSet(AthenaResultSet):
         if self._engine == "pyarrow":
             # Header-less DDL results lose numeric-looking strings and their padding
             # when PyArrow infers types before applying the string dtypes.
-            if self.output_location and self.output_location.endswith(".txt"):
+            result_file = self._result_file_location
+            if result_file and result_file.endswith(".txt"):
                 return "c"
             effective_chunksize = chunksize if chunksize is not None else self._chunksize
             is_compatible = (
@@ -1689,7 +1698,8 @@ class AthenaPandasResultSet(AthenaResultSet):
         """
         import pandas as pd
 
-        if self.output_location and not self.output_location.endswith((".csv", ".txt")):
+        result_file = self._result_file_location
+        if result_file and not result_file.endswith((".csv", ".txt")):
             return pd.DataFrame()
         if self.substatement_type and self.substatement_type.upper() in (
             "UPDATE",
@@ -1698,10 +1708,10 @@ class AthenaPandasResultSet(AthenaResultSet):
             "VACUUM_TABLE",
         ):
             return pd.DataFrame()
-        if self.output_location:
+        if result_file:
             data = None
             length = self._get_content_length()
-            location = self.output_location
+            location = result_file
         else:
             data = self._fetch_all_rows_as_csv()
             length = len(data)
@@ -1869,7 +1879,8 @@ class AthenaPandasResultSet(AthenaResultSet):
         Returns:
             The options for ``pandas.read_csv()``.
         """
-        if self.output_location and self.output_location.endswith(".txt"):
+        result_file = self._result_file_location
+        if result_file and result_file.endswith(".txt"):
             sep = "\t"
             header = None
             names = self._get_column_names()
@@ -1967,7 +1978,7 @@ class AthenaPandasResultSet(AthenaResultSet):
             True if pandas reads the header and quoted fields of the file as written.
         """
         return not (
-            (self.output_location and not self.output_location.endswith(".csv"))
+            ((result_file := self._result_file_location) and not result_file.endswith(".csv"))
             or read_csv_kwargs.get("header") != 0
             or read_csv_kwargs.get("skiprows") is not None
             or read_csv_kwargs.get("dialect") is not None

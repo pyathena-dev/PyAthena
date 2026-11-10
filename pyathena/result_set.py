@@ -19,6 +19,7 @@ from pyathena.common import BaseCursor, CursorIterator
 from pyathena.converter import Converter, DefaultTypeConverter
 from pyathena.error import DataError, OperationalError, ProgrammingError
 from pyathena.model import AthenaQueryExecution
+from pyathena.result_fetcher import AUTO, GET_QUERY_RESULTS, S3, select_result_fetcher
 from pyathena.util import RetryConfig, override, parse_output_location, retry_api_call
 
 if TYPE_CHECKING:
@@ -401,6 +402,9 @@ class AthenaResultSet(CursorIterator):
     _metadata_reader_class: ClassVar[type[AthenaResultSetMetadataReader]] = (
         AthenaResultSetMetadataReader
     )
+    # The result fetchers (see pyathena.result_fetcher) that the result set reads its
+    # rows with.
+    _result_fetchers: ClassVar[frozenset[str]] = frozenset({GET_QUERY_RESULTS})
 
     def __init__(
         self,
@@ -411,6 +415,7 @@ class AthenaResultSet(CursorIterator):
         retry_config: RetryConfig,
         _pre_fetch: bool = True,
         result_set_type_hints: dict[str | int, str] | None = None,
+        result_fetcher: str = AUTO,
     ) -> None:
         """Initialize the result set and fetch the first page if the query succeeded.
 
@@ -427,9 +432,12 @@ class AthenaResultSet(CursorIterator):
                 reader.
             result_set_type_hints: Athena type signatures for complex-type columns,
                 keyed by column name (case-insensitive) or zero-based column index.
+            result_fetcher: Where to read the rows from; see
+                :mod:`pyathena.result_fetcher`.
 
         Raises:
-            ProgrammingError: If ``query_execution`` is not given.
+            ProgrammingError: If ``query_execution`` is not given, or the result
+                fetcher cannot serve the query.
             OperationalError: If fetching the first page fails.
         """
         super().__init__(arraysize=arraysize)
@@ -462,8 +470,16 @@ class AthenaResultSet(CursorIterator):
         self._next_token: str | None = None
         # Whether a fetch raised, after which the position of the next row is unknown.
         self._fetch_failed = False
+        self._requested_result_fetcher = result_fetcher
+        # Where the rows are read from, selected once for a succeeded query; None
+        # otherwise. The metadata is read as before, from GetQueryResults or the
+        # Parquet files of UNLOAD, whatever is selected.
+        self._result_fetcher: str | None = None
 
         if self.state == AthenaQueryExecution.STATE_SUCCEEDED:
+            self._result_fetcher = select_result_fetcher(
+                self._query_execution, result_fetcher, self._result_fetchers
+            )
             self._rownumber = 0
             if _pre_fetch:
                 self._pre_fetch()
@@ -628,6 +644,16 @@ class AthenaResultSet(CursorIterator):
         if not self._query_execution:
             return None
         return self._query_execution.output_location
+
+    @property
+    def _result_file_location(self) -> str | None:
+        """The output location when the rows are read from the result files on S3.
+
+        None when they are read from ``GetQueryResults``. The result sets that read
+        result files decide where to read the rows from, and the format of the
+        result file, with this instead of ``output_location``.
+        """
+        return self.output_location if self._result_fetcher == S3 else None
 
     @property
     def data_manifest_location(self) -> str | None:
@@ -1165,11 +1191,12 @@ class AthenaResultSet(CursorIterator):
             ProgrammingError: If the result set is closed.
             OperationalError: If a request fails.
         """
-        _logger.warning(
-            "output_location is not available (e.g. managed query result storage). "
-            "Falling back to GetQueryResults API. "
-            "This may be slow for large result sets."
-        )
+        if self._requested_result_fetcher == AUTO:
+            _logger.warning(
+                "output_location is not available (e.g. managed query result storage). "
+                "Falling back to GetQueryResults API. "
+                "This may be slow for large result sets."
+            )
 
         next_token: str | None = None
         first_page = True

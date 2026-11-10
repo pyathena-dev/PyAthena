@@ -34,6 +34,7 @@ from pyathena.engine import (
 from pyathena.error import NotSupportedError, ProgrammingError
 from pyathena.formatter import Formatter
 from pyathena.glue import GlueMetadataClient
+from pyathena.result_fetcher import AUTO, ResultFetcher, validate_result_fetcher
 from pyathena.util import RetryConfig, _is_throttling_error, retry_api_call, warn_deprecated
 
 if TYPE_CHECKING:
@@ -152,6 +153,7 @@ class Connection(Generic[ConnectionCursor]):
         s3_config: Config | None = ...,
         engine_version: str | None = ...,
         engine_profiles: Iterable[EngineProfile] | None = ...,
+        result_fetcher: ResultFetcher = ...,
         **kwargs,
     ) -> None: ...
 
@@ -189,6 +191,7 @@ class Connection(Generic[ConnectionCursor]):
         s3_config: Config | None = ...,
         engine_version: str | None = ...,
         engine_profiles: Iterable[EngineProfile] | None = ...,
+        result_fetcher: ResultFetcher = ...,
         **kwargs,
     ) -> None: ...
 
@@ -225,6 +228,7 @@ class Connection(Generic[ConnectionCursor]):
         s3_config: Config | None = None,
         engine_version: str | None = None,
         engine_profiles: Iterable[EngineProfile] | None = None,
+        result_fetcher: ResultFetcher = AUTO,
         **kwargs,
     ) -> None:
         """Initialize a new Athena database connection.
@@ -292,13 +296,18 @@ class Connection(Generic[ConnectionCursor]):
                 ``dataclasses.replace(ENGINE_DUCKDB, formatter=MyFormatter())``.
                 The connection uses each one wherever it would use the built-in
                 profile of that engine.
+            result_fetcher: Where the result sets of the cursors read the rows of
+                the queries from: ``"auto"``, ``"GetQueryResults"``, or ``"S3"``
+                (see :mod:`pyathena.result_fetcher`). ``cursor()`` and
+                ``execute()`` can override it.
             **kwargs: Additional arguments passed to boto3 Session and client.
 
         Raises:
             ProgrammingError: If neither s3_staging_dir nor work_group is provided,
                 ``engine_version`` is not an engine that PyAthena knows, or
                 ``engine_profiles`` has a profile of an unknown engine or two
-                profiles of one engine.
+                profiles of one engine, or ``result_fetcher`` is not a result
+                fetcher.
             NotSupportedError: If ``engine_version`` is given and the installed
                 botocore does not define the ``EngineVersion`` request parameter.
 
@@ -346,6 +355,8 @@ class Connection(Generic[ConnectionCursor]):
                 f"expected one of {', '.join(repr(n) for n in KNOWN_ENGINE_NAMES)}."
             )
         self.engine_version = engine_version
+        validate_result_fetcher(result_fetcher)
+        self.result_fetcher = result_fetcher
         # The profiles that replace the built-in ones, keyed by engine name.
         self._engine_profile_overrides: dict[str, EngineProfile] = {}
         for profile in engine_profiles or ():
@@ -833,6 +844,7 @@ class Connection(Generic[ConnectionCursor]):
                 "on_start_query_execution", self.on_start_query_execution
             ),
             on_poll=kwargs.pop("on_poll", self.on_poll),
+            result_fetcher=kwargs.pop("result_fetcher", self.result_fetcher),
             **kwargs,
         )
 
@@ -843,7 +855,8 @@ class Connection(Generic[ConnectionCursor]):
         applied, leaving out options of the default cursor class such as ``unload``
         of a DataFrame cursor. ``arraysize`` is left out too, since a DataFrame
         cursor allows values above this cursor's page size limit. The cursor
-        class's default converter is used.
+        class's default converter is used, and the ``"auto"`` result fetcher, so that
+        a ``result_fetcher`` that the cursor cannot serve does not fail these queries.
 
         Args:
             cursor: The cursor class.
@@ -854,6 +867,8 @@ class Connection(Generic[ConnectionCursor]):
         accepted = cursor._constructor_keyword_names() - {"arraysize"}
         kwargs = {k: v for k, v in self.cursor_kwargs.items() if k in accepted}
         kwargs["converter"] = cursor.get_default_converter()
+        # PyAthena's own queries read their rows wherever they can be read.
+        kwargs["result_fetcher"] = AUTO
         return cast(FunctionalCursor, self._cursor(cursor, **kwargs))
 
     def close(self) -> None:

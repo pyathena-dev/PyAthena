@@ -12,7 +12,7 @@ from __future__ import annotations
 import functools
 import logging
 from collections.abc import Callable
-from typing import Any
+from typing import Any, ClassVar
 
 from pyathena.aio.common import WithAsyncFetch
 from pyathena.aio.util import create_in_thread
@@ -42,6 +42,8 @@ class AioS3FSCursor(WithAsyncFetch):
         ...     await cursor.execute("SELECT * FROM my_table")
         ...     row = await cursor.fetchone()
     """
+
+    _result_fetchers: ClassVar[frozenset[str]] = AthenaS3FSResultSet._result_fetchers
 
     def __init__(
         self,
@@ -127,6 +129,7 @@ class AioS3FSCursor(WithAsyncFetch):
         paramstyle: str | None = None,
         on_start_query_execution: Callable[[str], None] | None = None,
         result_set_type_hints: dict[str | int, str] | None = None,
+        result_fetcher: str | None = None,
         options: ExecuteOptions | None = None,
         **kwargs,
     ) -> AioS3FSCursor:
@@ -147,6 +150,9 @@ class AioS3FSCursor(WithAsyncFetch):
                 reusable query ID is found through ``cache_size``.
             result_set_type_hints: Athena type signatures for complex-type columns,
                 keyed by column name (case-insensitive) or zero-based column index.
+            result_fetcher: Where to read the rows from: ``"auto"``,
+                ``"GetQueryResults"``, or ``"S3"`` (see :mod:`pyathena.result_fetcher`);
+                the cursor's setting if None.
             options: Shared execution options as an
                 :class:`~pyathena.options.ExecuteOptions` instance. Individual
                 keyword arguments take precedence over ``options`` fields.
@@ -175,6 +181,7 @@ class AioS3FSCursor(WithAsyncFetch):
             paramstyle=paramstyle,
             on_start_query_execution=on_start_query_execution,
             result_set_type_hints=result_set_type_hints,
+            result_fetcher=result_fetcher,
         )
         self.query_id = await self._execute(
             operation,
@@ -198,6 +205,7 @@ class AioS3FSCursor(WithAsyncFetch):
                     csv_reader=kwargs.pop("csv_reader", self._csv_reader),
                     filesystem_class=AioS3FileSystem,
                     result_set_type_hints=options.result_set_type_hints,
+                    **self._result_fetcher_arguments(options),
                     **kwargs,
                 )
             )

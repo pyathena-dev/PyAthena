@@ -58,7 +58,7 @@ from pyathena.spark.async_cursor import AsyncSparkCursor
 from pyathena.spark.common import SparkBaseCursor
 from pyathena.spark.cursor import SparkCursor
 from pyathena.util import RetryConfig
-from tests.pyathena.util import EVENT_TIMEOUT, answered_requests
+from tests.pyathena.util import EVENT_TIMEOUT, answered_requests, csv_result_responses
 
 # Cursors whose arraysize is the GetQueryResults page size, capped at 1000.
 PAGED_CURSORS = [Cursor, DictCursor, AsyncCursor, AsyncDictCursor, AioCursor, AioDictCursor]
@@ -537,6 +537,17 @@ class TestConnection:
 
         assert conn.cursor().trace_id == "x"
         assert type(conn._internal_cursor(Cursor)) is Cursor
+
+    @pytest.mark.parametrize(
+        "kwargs", [{"result_fetcher": "S3"}, {"cursor_kwargs": {"result_fetcher": "S3"}}]
+    )
+    def test_internal_cursor_reads_with_auto_result_fetcher(self, kwargs):
+        # Cursor cannot read "S3"; PyAthena's own queries read wherever they can.
+        conn = _connection(**kwargs)
+        cursor = conn._internal_cursor(Cursor)
+        with answered_requests(conn.client, csv_result_responses()):
+            cursor.execute("SELECT 1")
+        assert cursor.fetchall() == []
 
     def test_cursor_kwargs_named_cursor(self):
         class CustomCursor(Cursor):
