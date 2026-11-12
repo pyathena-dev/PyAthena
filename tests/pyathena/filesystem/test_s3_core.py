@@ -39,7 +39,7 @@ from pyathena.filesystem.s3_core import (
     S3MultipartCopyPlan,
     S3ObjectSummary,
 )
-from pyathena.filesystem.s3_executor import S3ThreadPoolExecutor
+from pyathena.filesystem.s3_executor import S3ThreadPool
 from pyathena.filesystem.s3_object import S3Metadata, S3MultipartUpload, S3MultipartUploadPart
 from pyathena.filesystem.s3_path import S3Path
 from pyathena.util import RetryConfig, stop_retries_on
@@ -201,7 +201,7 @@ class TestS3Core:
         future: Future[dict[str, Any]] = Future()
         gc.disable()
         try:
-            with S3ThreadPoolExecutor(max_workers=1) as executor:
+            with S3ThreadPool(max_workers=1) as executor:
                 executor.submit_to(future, core.call, send, Body=body)
                 del body
             assert isinstance(future.exception(), PermissionError)
@@ -1373,6 +1373,28 @@ class TestS3Core:
         self._stub_head(stubber, {})
         with stubber, pytest.raises(ValueError, match="no size"):
             core.plan_multipart_copy(S3Path("bucket", "src"), S3Path("bucket", "dst"))
+
+    def test_plan_multipart_copy_request_kwargs_sse_c(self):
+        # GH-1372: a source whose customer-provided key comes from the
+        # request_kwargs has no annotations to list, as with one given to
+        # the copy, so ListObjectAnnotations is not sent.
+        core, stubber = _make_core(
+            request_kwargs={
+                "CopySourceSSECustomerAlgorithm": "AES256",
+                "CopySourceSSECustomerKey": "k" * 32,
+            }
+        )
+        stubber.add_response("head_object", {"ContentLength": MULTIPART_COPY_SIZE})
+        with stubber:
+            plan = core.plan_multipart_copy(
+                S3Path("bucket", "src"),
+                S3Path("bucket", "dst"),
+                MULTIPART_COPY_BLOCK_SIZE,
+                MetadataDirective="REPLACE",
+                TaggingDirective="REPLACE",
+            )
+        stubber.assert_no_pending_responses()
+        assert plan.annotations == ()
 
     def test_plan_multipart_copy_unknown_parameter(self):
         # A parameter that CopyObject does not accept is passed on to
