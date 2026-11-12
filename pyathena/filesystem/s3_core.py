@@ -490,6 +490,17 @@ class S3MultipartCopyPlan:
     fits_single_request: bool = False
 
 
+# The parameters of a copy that authorize the access to its source, and their
+# names in the requests that read the source.
+_COPY_SOURCE_PARAMS = {
+    "RequestPayer": "RequestPayer",
+    "ExpectedSourceBucketOwner": "ExpectedBucketOwner",
+    "CopySourceSSECustomerAlgorithm": "SSECustomerAlgorithm",
+    "CopySourceSSECustomerKey": "SSECustomerKey",
+    "CopySourceSSECustomerKeyMD5": "SSECustomerKeyMD5",
+}
+
+
 class S3Core:
     """Typed S3 operations on a boto3 S3 client.
 
@@ -1286,7 +1297,7 @@ class S3Core:
         if annotation_directive not in ("COPY", "EXCLUDE"):
             raise ValueError(f"Invalid AnnotationDirective: {annotation_directive}.")
 
-        source_params = self._copy_source_params(params)
+        source_params = self.copy_source_params(params)
         _logger.debug(f"Head object to copy: {source.uri}")
         head = self.head_object(source, **self.operation_params("head_object", source_params))
         if head.content_length is None:
@@ -1343,7 +1354,8 @@ class S3Core:
                 )
             )
             if annotation_directive == "COPY"
-            and "CopySourceSSECustomerAlgorithm" not in params
+            # The parameters of the copy, or the request_kwargs added to it.
+            and "CopySourceSSECustomerAlgorithm" not in {**self._request_kwargs, **params}
             and not source.is_directory_bucket
             else ()
         )
@@ -1440,7 +1452,7 @@ class S3Core:
         _logger.debug(f"Copy object annotation {name} from {source.uri} to {destination.uri}.")
         response = self.call(
             self._client.get_object_annotation,
-            **self.operation_params("get_object_annotation", self._copy_source_params(params)),
+            **self.operation_params("get_object_annotation", self.copy_source_params(params)),
             **get_request,
         )
         put_request: dict[str, Any] = {
@@ -1659,8 +1671,12 @@ class S3Core:
         )
 
     @staticmethod
-    def _copy_source_params(params: Mapping[str, Any]) -> dict[str, Any]:
+    def copy_source_params(params: Mapping[str, Any]) -> dict[str, Any]:
         """Map the parameters of a copy to those of the requests that read its source.
+
+        The source of a copy is looked up, read, or deleted (by a move) with
+        the parameters that authorize the access to it, which CopyObject
+        names apart from those of the destination.
 
         Args:
             params: The CopyObject parameters of the copy.
@@ -1670,14 +1686,33 @@ class S3Core:
             parameters under the names of the requests that read the source
             (``ExpectedBucketOwner`` and ``SSECustomer*``), where given.
         """
-        source_params = {
-            "RequestPayer": params.get("RequestPayer"),
-            "ExpectedBucketOwner": params.get("ExpectedSourceBucketOwner"),
-            "SSECustomerAlgorithm": params.get("CopySourceSSECustomerAlgorithm"),
-            "SSECustomerKey": params.get("CopySourceSSECustomerKey"),
-            "SSECustomerKeyMD5": params.get("CopySourceSSECustomerKeyMD5"),
+        return {
+            read: params[copy]
+            for copy, read in _COPY_SOURCE_PARAMS.items()
+            if params.get(copy) is not None
         }
-        return {k: v for k, v in source_params.items() if v is not None}
+
+    @staticmethod
+    def copy_from_source_params(params: Mapping[str, Any]) -> dict[str, Any]:
+        """Map the parameters of the requests that read an object to those of a copy from it.
+
+        The inverse of :meth:`copy_source_params`, for a copy whose source is
+        read with ``params``, such as the part copies of an append.
+
+        Args:
+            params: The parameters of the requests that read the object.
+
+        Returns:
+            ``RequestPayer``, and the expected bucket owner and SSE-C
+            parameters under the names of the copy source
+            (``ExpectedSourceBucketOwner`` and ``CopySourceSSECustomer*``),
+            where given.
+        """
+        return {
+            copy: params[read]
+            for copy, read in _COPY_SOURCE_PARAMS.items()
+            if params.get(read) is not None
+        }
 
     def list_objects_page(
         self,
