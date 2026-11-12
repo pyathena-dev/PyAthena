@@ -18,6 +18,8 @@ surface compatible with [s3fs](https://github.com/fsspec/s3fs) for users migrati
 The filesystem is used internally by the pandas, Polars, and S3FS result sets to read query results
 from S3, and can also be used independently for S3 file operations.
 
+(filesystem-fsspec-registration)=
+
 ## fsspec registration
 
 Importing `pyathena.pandas` or `pyathena.polars` registers `S3FileSystem` as the fsspec
@@ -25,6 +27,11 @@ Importing `pyathena.pandas` or `pyathena.polars` registers `S3FileSystem` as the
 fsspec's default lazy mapping of the `s3` protocol to s3fs, which means
 `fsspec.filesystem("s3")` returns PyAthena's implementation and s3fs-specific settings
 (such as the `S3FS_LOGGING_LEVEL` environment variable) have no effect.
+The registered class is the synchronous `S3FileSystem`, whose `async_impl` is `False`.
+Like fsspec's other synchronous filesystems, it accepts and ignores `asynchronous=True`,
+so `fsspec.filesystem("s3", asynchronous=True)` returns a synchronous filesystem; libraries
+such as zarr check `async_impl` and wrap it. For a native asynchronous filesystem, use
+{ref}`AioS3FileSystem <aio-s3-filesystem>`.
 
 A filesystem class that has already been registered explicitly is also overwritten,
 with a warning log, so that the replacement is diagnosable. To restore another
@@ -100,6 +107,37 @@ transaction commits, and the multipart upload is aborted.
 `max_workers` is an argument of `S3FileSystem`, `AioS3FileSystem`, `open`, `put`, and
 `pipe`.
 
+The requests that the files and operations of a filesystem run in parallel (range
+reads, parts, part copies, the ACLs of a recursive `chmod`, the DeleteObjects batches of
+`rm`, and the aborts of `clear_multipart_uploads`) share one request pool of the
+filesystem, with `max_workers` threads. Each file or operation runs at most its own
+`max_workers` requests at once in that pool. The `max_workers` of the filesystem
+defaults to the `max_pool_connections` of its S3 client: 10 unless configured, or that
+of the client of the connection given with `connection`. A client that the filesystem
+builds takes its `max_pool_connections` from `max_workers` unless `config_kwargs` sets
+it. For more parallel requests, raise `max_workers`, and with `connection`, also the
+`max_pool_connections` of its S3 client, such as with its `s3_config`. `close()`, or the end of a `with` block, releases the threads of the pool once they
+are idle, and the filesystem stays usable.
+
+In a forked child process, create a new filesystem. A file that the parent opened raises
+`RuntimeError` there from its reads, writes, and flushes, `commit()`, and `discard()`,
+and closing it only marks it closed, without uploading or aborting anything.
+
+An interrupt, such as Ctrl+C, or a failure while a file reads ranges in parallel
+cancels the range reads that have not started, and the running ones make no further
+attempt. The interrupt or the error is raised once they have ended, and their data is
+released. A second interrupt stops that wait, and the reads still finish. `rm` and
+`clear_multipart_uploads` send every request also after one fails; an interrupt cancels
+those that have not started and is raised once the running ones have ended. Closing
+the file waits for its running requests; an interrupt of that wait stops it, and the
+requests still finish. An interrupt while a
+request is being submitted can let one more request than `max_workers` run at once
+until the request pool is idle. These guarantees hold for one interrupt at a time. If another interrupt arrives while the cleanup of an interrupt or
+an error runs, the call still does not wait forever, but the cleanup may stop early:
+the data of finished requests can stay referenced until the garbage collector frees it,
+and a multipart upload can be left incomplete. `clear_multipart_uploads` removes such
+uploads.
+
 A file returned by `open` whose write or commit has failed, or which has been
 discarded, cannot be committed: its `commit()` raises `S3MultipartStateError`. Inside a
 transaction, a write error that the caller catches therefore makes the transaction fail
@@ -163,6 +201,11 @@ entry. `cat_file` uses the key as written. Without a `?versionId=` suffix, it re
 such an object without a range, with a non-empty range of non-negative offsets, or with
 a negative `start` and no `end`, and raises `FileNotFoundError` for other ranges.
 
+A directory is named after its key prefix without the last slash. A key with an empty
+segment, such as `dir//x`, therefore lies in the directory `dir/`, which `ls` of `dir`
+lists and `find` descends into. Since `ls` drops a trailing slash, `ls` of `dir/` lists
+`dir`, and `walk` does not descend into `dir/`.
+
 S3 request parameters, such as `ContentType`, `ServerSideEncryption`, or `RequestPayer`,
 can be given to `open`, `pipe`, and `put` as keyword arguments or in
 `s3_additional_kwargs`, and to all of them through the `s3_additional_kwargs` argument
@@ -172,6 +215,21 @@ accepts, so, for example, `ServerSideEncryption` for writes is not sent with rea
 `pipe` of data up to the block size sends its parameters with a single PutObject
 request as given. `put` sets `ContentType` from the file extension unless the call or
 the filesystem gives one.
+
+The parameters in the `s3_additional_kwargs` argument of `S3FileSystem` that authorize
+the access to the objects, `RequestPayer`, `ExpectedBucketOwner`, and the `SSECustomer*`
+parameters, are sent with every request of the filesystem whose operation accepts them,
+listings and copies included. A copy also sends them for its source, as
+`ExpectedSourceBucketOwner` and the `CopySourceSSECustomer*` parameters. The parameters
+of a call take precedence. With an `SSECustomerKey` there, every object that the
+filesystem reads or copies must be encrypted with that key, and every object that it
+writes is: a call that asks for another encryption with `ServerSideEncryption` sends both,
+which S3 rejects. `sign` signs only the parameters given to it.
+
+```python
+fs = S3FileSystem(s3_additional_kwargs={"RequestPayer": "requester", **sse_c})
+data = fs.cat_file("s3://YOUR_S3_BUCKET/path/to/encrypted.csv")
+```
 
 ```python
 fs = S3FileSystem(s3_additional_kwargs={"ServerSideEncryption": "AES256"})
@@ -191,6 +249,41 @@ sse_c = {"SSECustomerAlgorithm": "AES256", "SSECustomerKey": YOUR_32_BYTE_KEY}
 with fs.open("s3://YOUR_S3_BUCKET/path/to/encrypted.csv", "rb", **sse_c) as f:
     data = f.read()
 ```
+
+The lookups of the sources of `cp_file`, `copy`, and `mv`, and of the object of
+`setxattr`, send the source's parameters of the copy: `RequestPayer`,
+`ExpectedSourceBucketOwner` as `ExpectedBucketOwner`, and the `CopySourceSSECustomer*`
+parameters as `SSECustomer*`. `mv` deletes the copied sources with `RequestPayer` and
+that expected bucket owner. The requests that `copy` and `mv` send to expand and pair
+their paths, such as the listings and the directory checks of the sources and of the
+destination, do not send these parameters of the call, but those of the filesystem
+described above. `copy` and `mv` with lists of both sources and destinations pair the
+paths as given, without these requests.
+
+```python
+fs.cp_file(
+    "s3://YOUR_S3_BUCKET/path/to/encrypted.csv",
+    "s3://YOUR_S3_BUCKET/path/to/copy.csv",
+    CopySourceSSECustomerAlgorithm="AES256",
+    CopySourceSSECustomerKey=YOUR_32_BYTE_KEY,
+    **sse_c,
+)
+```
+
+A file opened for reading sends its reads on the condition of the ETag looked up when it
+was opened (`IfMatch`), so reading an object replaced since raises `OSError`; an
+`IfMatch` given to `open` is sent instead. A file that fsspec reopens, such as an
+unpickled file, keeps the request parameters of the file, including the
+`SSECustomerKey` of an SSE-C object, and this condition. `metadata()`, `getxattr()`,
+`url()`, and `setxattr()` of a file send its lookup parameters; `setxattr()` sends them
+also under the names of the copy source. In an append, the existing object is read when
+the file is opened, or copied as parts when its upload starts, on the condition of the
+ETag looked up when the file was opened. If the object was replaced before it is read or
+copied, the append raises `OSError`, and its multipart upload, if any, is aborted. The
+write of the appended object is not conditional, so it replaces an object written after
+the existing object was read or copied. A key that is only a prefix of other keys has no object: reading it raises
+`FileNotFoundError`, and appending, exclusive creation (`"xb"`), and `pipe`/`put` with
+`mode="create"` write a new object.
 
 (filesystem-read-caching)=
 
@@ -270,9 +363,10 @@ fs.chmod("s3://YOUR_S3_BUCKET/path/to/object", "bucket-owner-full-control")
 fs.chmod("s3://YOUR_S3_BUCKET/path/to/", "private", recursive=True)
 ```
 
-A recursive `chmod` updates the keys in parallel. Once an update fails, the updates
-that have not started are cancelled, the running ones make no further attempt, and the
-error is raised.
+A recursive `chmod` updates the object at the path, if any, and the objects below it in
+parallel. A path with a version ID updates that version only. Once an update fails, the
+updates that have not started are cancelled, the running ones make no further attempt,
+and the error is raised once they have ended.
 
 Note that `setxattr` rewrites the object by copying it onto itself (S3 does not allow
 updating the metadata of an existing object in place), which updates its last-modified
@@ -309,7 +403,11 @@ always be read with the `?versionId=` suffix or the `version_id` argument. Only 
 `?versionId=` (or `?versionID=`, `?versionid=`, `?version_id=`) query at the end of a
 path is a version; any other `?` is part of the key. A path with a version is not a
 glob pattern: `copy()`, `mv()` and `get()` copy that version to a destination named
-after its key.
+after its key. `ls()` and `find()` of a key path with a version return only that
+version, named as `ls(versions=True)` names it, without listing the keys under the
+path. They look the version up as `info()` does: if HeadObject reports it missing,
+`ls()` raises `FileNotFoundError` and `find()` returns nothing, and other errors, such
+as the `400 Bad Request` of a version ID that the bucket rejects, are raised.
 
 ```python
 fs = S3FileSystem(
@@ -642,6 +740,7 @@ for source, destination in pairing.copy_pairs(sources):
 ## Async filesystem
 
 `AioS3FileSystem` provides the same functionality on top of fsspec's
-`AsyncFileSystem`, running its blocking calls in thread pools sized by `max_workers`.
+`AsyncFileSystem`, running its blocking calls in a thread pool sized by `max_workers`,
+and its parallel requests in the request pool of its internal `S3FileSystem`.
 Its `open_async()` returns a file whose reads and writes are coroutines.
 See {ref}`aio-s3-filesystem` for details.

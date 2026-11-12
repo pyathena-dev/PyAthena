@@ -21,6 +21,7 @@ from typing import (
 from boto3 import Session
 
 from pyathena import OperationalError
+from pyathena.cursor import Cursor
 from pyathena.model import AthenaCompression
 from pyathena.util import RetryConfig, parse_output_location, retry_api_call
 
@@ -28,7 +29,6 @@ if TYPE_CHECKING:
     from pandas import DataFrame, Series
 
     from pyathena.connection import Connection
-    from pyathena.cursor import Cursor
 
 _logger = logging.getLogger(__name__)
 # The characters that pyarrow's Spark flavor replaces with "_" in column names, as
@@ -222,8 +222,16 @@ def to_sql(
 
     The S3 requests use the connection's ``s3_config`` and credentials. The
     upload workers resolve the credentials themselves, except for a connection
-    given a ``session`` and no explicit keys, whose session's credentials they
-    receive once, when the uploads start.
+    given a ``session`` and no explicit keys, or created with ``role_arn`` or
+    ``serial_number``, whose session's credentials they receive once, when the
+    uploads start. They are not refreshed during the uploads, so an upload
+    that runs past their expiry fails.
+
+    The SQL statements run on a ``pyathena.cursor.Cursor``, whatever the connection's
+    cursor class is, with the connection's query settings, such as ``work_group``,
+    except that the existence check never reuses a query result; the connection's
+    ``converter`` and the options of its cursor class, such as ``unload`` and
+    ``arraysize``, do not apply.
 
     Args:
         df: The DataFrame to write to Athena.
@@ -272,50 +280,54 @@ def to_sql(
     bucket = conn.session.resource(
         "s3", region_name=conn.region_name, config=conn.s3_config, **conn._s3_client_kwargs
     ).Bucket(bucket_name)
-    cursor = conn.cursor()
 
     # Athena stores identifiers in lowercase and information_schema reports them
     # that way, so compare lowercase literals.
     schema_literal = schema.lower().replace("'", "''")
     name_literal = name.lower().replace("'", "''")
-    table = cursor.execute(
-        textwrap.dedent(
-            f"""
-            SELECT table_name
-            FROM information_schema.tables
-            WHERE table_schema = '{schema_literal}'
-            AND table_name = '{name_literal}'
-            """
-        )
-    ).fetchall()
-    if if_exists == "fail":
-        if table:
-            raise OperationalError(f"Table `{schema}.{name}` already exists.")
-    elif if_exists == "replace" and table:
-        cursor.execute(
+    with conn._internal_cursor(Cursor) as cursor:
+        # The answer decides whether to drop the table, so it must reflect the
+        # catalog now and query result reuse is off.
+        table = cursor.execute(
             textwrap.dedent(
                 f"""
-                DROP TABLE `{schema}`.`{name}`
+                SELECT table_name
+                FROM information_schema.tables
+                WHERE table_schema = '{schema_literal}'
+                AND table_name = '{name_literal}'
                 """
+            ),
+            result_reuse_enable=False,
+        ).fetchall()
+        if if_exists == "fail":
+            if table:
+                raise OperationalError(f"Table `{schema}.{name}` already exists.")
+        elif if_exists == "replace" and table:
+            cursor.execute(
+                textwrap.dedent(
+                    f"""
+                    DROP TABLE `{schema}`.`{name}`
+                    """
+                )
             )
-        )
-        objects = bucket.objects.filter(Prefix=key_prefix)
-        if list(objects.limit(1)):
-            objects.delete()
+            objects = bucket.objects.filter(Prefix=key_prefix)
+            if list(objects.limit(1)):
+                objects.delete()
 
     if index:
         reset_index(df, index_label)
     with executor_class(max_workers=max_workers) as e:
         futures: list[concurrent.futures.Future[Any]] = []
         # The workers build their own sessions from these arguments, which
-        # resolve the connection's credentials again unless the connection was
-        # given its session. Then they get its credentials as of now, unless
-        # explicit keys or a botocore session, which boto3 would set them on,
-        # take precedence.
+        # resolve the connection's credentials again unless they come from its
+        # session alone: a given session, or refreshed STS credentials of
+        # role_arn or serial_number. Then they get its credentials as of now,
+        # unless explicit keys or a botocore session, which boto3 would set them
+        # on, take precedence.
         session_kwargs = deepcopy(conn._session_kwargs)
         session_kwargs.update({"profile_name": conn.profile_name})
         if (
-            conn._session_given
+            conn._credentials_from_session
             and not conn._s3_client_kwargs.get("aws_access_key_id")
             and not session_kwargs.get("botocore_session")
             and (credentials := conn.session.get_credentials())
@@ -391,17 +403,18 @@ def to_sql(
         flavor=flavor,
     )
     _logger.info(ddl)
-    cursor.execute(ddl)
-    if partitions and repair_table:
-        for partition in partition_prefixes:
-            add_partition = textwrap.dedent(
-                f"""
-                ALTER TABLE `{schema}`.`{name}`
-                ADD IF NOT EXISTS PARTITION ({partition[0]}) LOCATION '{partition[1]}'
-                """
-            )
-            _logger.info(add_partition)
-            cursor.execute(add_partition)
+    with conn._internal_cursor(Cursor) as cursor:
+        cursor.execute(ddl)
+        if partitions and repair_table:
+            for partition in partition_prefixes:
+                add_partition = textwrap.dedent(
+                    f"""
+                    ALTER TABLE `{schema}`.`{name}`
+                    ADD IF NOT EXISTS PARTITION ({partition[0]}) LOCATION '{partition[1]}'
+                    """
+                )
+                _logger.info(add_partition)
+                cursor.execute(add_partition)
 
 
 def get_column_names_and_types(df: DataFrame, type_mappings) -> OrderedDict[str, str]:

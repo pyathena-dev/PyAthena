@@ -2,7 +2,7 @@ import contextlib
 import textwrap
 import uuid
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
-from datetime import date, datetime
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from multiprocessing import get_context
 from unittest.mock import patch
@@ -14,7 +14,11 @@ from boto3.session import Session
 from botocore.config import Config
 
 from pyathena import OperationalError
+from pyathena.aio.connection import AioConnection
+from pyathena.async_cursor import AsyncCursor
+from pyathena.connection import Connection
 from pyathena.pandas import util
+from pyathena.pandas.cursor import PandasCursor
 from pyathena.pandas.util import (
     as_pandas,
     generate_ddl,
@@ -24,6 +28,11 @@ from pyathena.pandas.util import (
 )
 from tests import ENV
 from tests.pyathena.conftest import connect
+from tests.pyathena.util import (
+    answered_requests,
+    query_results_response,
+    succeeded_query_execution_data,
+)
 
 
 def test_get_chunks():
@@ -534,6 +543,9 @@ class SpawnProcessPoolExecutor(ProcessPoolExecutor):
         (SpawnProcessPoolExecutor, {}),
         # As SQLAlchemy passes them without credentials in the URL.
         (ThreadPoolExecutor, {"aws_access_key_id": None, "aws_secret_access_key": None}),
+        # GH-1343: the refreshed STS credentials of role_arn, which the arguments do
+        # not reproduce, instead of a given session.
+        (ThreadPoolExecutor, {"role_arn": "arn:aws:iam::123456789012:role/unused"}),
     ],
 )
 def test_to_sql_session_credentials_and_s3_config(monkeypatch, executor_class, connect_kwargs):
@@ -555,11 +567,19 @@ def test_to_sql_session_credentials_and_s3_config(monkeypatch, executor_class, c
     table_name = f"""to_sql_{str(uuid.uuid4()).replace("-", "")}"""
     location = f"{ENV.s3_staging_dir}{ENV.schema}/{table_name}/"
     resource = Session.resource
+    # The role's credentials, as AssumeRole would return them.
+    sts_credentials = {
+        "AccessKeyId": credentials.access_key,
+        "SecretAccessKey": credentials.secret_key,
+        "SessionToken": credentials.token,
+        "Expiration": datetime.now(UTC) + timedelta(hours=1),
+    }
     with (
+        patch.object(Connection, "_assume_role", return_value=sts_credentials),
         contextlib.closing(
             connect(
                 schema_name=ENV.schema,
-                session=session,
+                session=None if "role_arn" in connect_kwargs else session,
                 s3_config=Config(max_pool_connections=37),
                 **connect_kwargs,
             )
@@ -594,6 +614,64 @@ def test_to_sql_workers_resolve_credentials(cursor):
         to_sql(df, table_name, cursor._connection, location, schema=ENV.schema)
     session_kwargs = to_parquet.call_args.args[4]
     assert "aws_secret_access_key" not in session_kwargs
+
+
+@pytest.mark.parametrize(
+    ("connection_class", "connection_kwargs"),
+    [
+        (Connection, {"cursor_class": AsyncCursor}),
+        (AioConnection, {}),
+        (Connection, {"cursor_class": PandasCursor, "cursor_kwargs": {"unload": True}}),
+    ],
+    ids=["async_cursor", "aio_connection", "pandas_cursor_unload"],
+)
+def test_to_sql_queries_ignore_connection_cursor_class(connection_class, connection_kwargs):
+    # GH-1391: the lookup ran on the connection's cursor class, so it failed on
+    # an async cursor and an aio connection, and was wrapped in UNLOAD.
+    conn = connection_class(
+        region_name="us-east-1",
+        s3_staging_dir="s3://bucket/path/",
+        work_group="to-sql-work-group",
+        result_reuse_enable=True,
+        aws_access_key_id="access_key",
+        aws_secret_access_key="secret_key",
+        **connection_kwargs,
+    )
+    lookup = query_results_response([("table_name", "varchar")])
+    # The column labels, then the table that the lookup finds.
+    lookup["ResultSet"]["Rows"] = [
+        {"Data": [{"VarCharValue": "table_name"}]},
+        {"Data": [{"VarCharValue": "existing"}]},
+    ]
+    responses = {
+        "StartQueryExecution": {"QueryExecutionId": "query-id"},
+        "GetQueryExecution": {
+            "QueryExecution": {
+                **succeeded_query_execution_data(
+                    "query-id", "SELECT table_name", datetime.now(UTC)
+                ),
+                "ResultConfiguration": {"OutputLocation": "s3://bucket/path/query-id.csv"},
+            }
+        },
+        "GetQueryResults": lookup,
+    }
+    df = pd.DataFrame({"col_int": np.int32([1])})
+    try:
+        with (
+            answered_requests(conn.client, responses) as requests,
+            pytest.raises(OperationalError),
+        ):
+            to_sql(df, "existing", conn, "s3://bucket/existing/", if_exists="fail")
+    finally:
+        conn.close()
+    (parameters,) = [p for operation, p in requests if operation == "StartQueryExecution"]
+    assert parameters["QueryString"].lstrip().startswith("SELECT table_name")
+    # The answer decides whether to drop the table, so it is never a reused result,
+    # even when the connection enables result reuse.
+    assert (
+        parameters["ResultReuseConfiguration"]["ResultReuseByAgeConfiguration"]["Enabled"] is False
+    )
+    assert parameters["WorkGroup"] == "to-sql-work-group"
 
 
 def test_to_sql_with_partitions(cursor):

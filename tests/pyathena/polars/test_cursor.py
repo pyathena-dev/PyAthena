@@ -6,6 +6,7 @@
 # SPDX-License-Identifier: MIT
 
 import contextlib
+import inspect
 import logging
 import random
 import string
@@ -17,9 +18,13 @@ from unittest.mock import MagicMock, patch
 
 import polars as pl
 import pytest
+from fsspec import AbstractFileSystem
+from fsspec.registry import _registry
 
+from pyathena.aio.polars.cursor import AioPolarsCursor
 from pyathena.error import DatabaseError, DataError, OperationalError, ProgrammingError
 from pyathena.model import AthenaQueryExecution
+from pyathena.polars.async_cursor import AsyncPolarsCursor
 from pyathena.polars.converter import DefaultPolarsTypeConverter
 from pyathena.polars.cursor import PolarsCursor
 from pyathena.polars.result_set import AthenaPolarsResultSet
@@ -111,6 +116,22 @@ class TestPolarsCursor:
                     "skip_instance_cache": True,
                 },
             )
+
+    def test_csv_read_ignores_registered_filesystem(self, polars_cursor, monkeypatch):
+        """A whole CSV result file is read with PyAthena's filesystem and the connection.
+
+        GH-1339: it was opened through fsspec's registry, so another registered "s3"
+        filesystem, such as s3fs, received the connection as a storage option and
+        failed or read without it.
+        """
+
+        class _RegisteredFileSystem(AbstractFileSystem):
+            def __init__(self, *args, **kwargs):
+                raise AssertionError("The registered s3 filesystem was used.")
+
+        monkeypatch.setitem(_registry, "s3", _RegisteredFileSystem)
+        polars_cursor.execute("SELECT * FROM one_row")
+        assert polars_cursor.fetchall() == [(1,)]
 
     @pytest.mark.parametrize(
         "polars_cursor",
@@ -1109,3 +1130,12 @@ class TestPolarsCursor:
         expected = {**cursor_kwargs, **execute_kwargs}
         expected["max_workers"] = expected.pop("s3_max_workers")
         assert {key: kwargs[key] for key in expected} == expected
+
+
+@pytest.mark.parametrize("cursor_class", [PolarsCursor, AsyncPolarsCursor, AioPolarsCursor])
+def test_s3_max_workers_default(cursor_class):
+    # GH-1332: the Polars cursors default s3_max_workers to None, so that the
+    # filesystem that reads the result files takes the connection pool of the
+    # S3 client; they used to default to cpu_count() * 5.
+    default = inspect.signature(cursor_class.__init__).parameters["s3_max_workers"].default
+    assert default is None
