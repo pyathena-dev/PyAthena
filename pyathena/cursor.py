@@ -10,6 +10,7 @@ from pyathena.common import CursorIterator
 from pyathena.error import OperationalError, ProgrammingError
 from pyathena.model import AthenaQueryExecution
 from pyathena.options import ExecuteOptions
+from pyathena.result_fetcher import ResultFetcher
 from pyathena.result_set import AthenaDictResultSet, AthenaResultSet, WithFetch
 from pyathena.util import override
 
@@ -122,7 +123,7 @@ class Cursor(WithFetch):
         paramstyle: str | None = None,
         on_start_query_execution: Callable[[str], None] | None = None,
         result_set_type_hints: dict[str | int, str] | None = None,
-        result_fetcher: str | None = None,
+        result_fetcher: ResultFetcher | None = None,
         options: ExecuteOptions | None = None,
         **kwargs,
     ) -> Cursor:

@@ -17,7 +17,7 @@ from pyathena.arrow.util import to_column_info
 from pyathena.converter import Converter, _to_default
 from pyathena.filesystem.reader import ReadAheadStream
 from pyathena.model import AthenaQueryExecution
-from pyathena.result_fetcher import AUTO, GET_QUERY_RESULTS, S3
+from pyathena.result_fetcher import ResultFetcher
 from pyathena.result_set import AthenaResultSet, AthenaUnloadResultSetMetadataReader
 from pyathena.util import RetryConfig, override, parse_output_location
 
@@ -182,7 +182,7 @@ class AthenaArrowResultSet(AthenaResultSet):
     _metadata_reader_class: ClassVar[type[AthenaArrowResultSetMetadataReader]] = (
         AthenaArrowResultSetMetadataReader
     )
-    _result_fetchers: ClassVar[frozenset[str]] = frozenset({GET_QUERY_RESULTS, S3})
+    _result_fetchers: ClassVar[frozenset[ResultFetcher]] = frozenset({"GetQueryResults", "S3"})
 
     DEFAULT_BLOCK_SIZE = 1024 * 1024 * 128
 
@@ -215,7 +215,7 @@ class AthenaArrowResultSet(AthenaResultSet):
         connect_timeout: float | None = None,
         request_timeout: float | None = None,
         result_set_type_hints: dict[str | int, str] | None = None,
-        result_fetcher: str = AUTO,
+        result_fetcher: ResultFetcher = "auto",
         **kwargs,
     ) -> None:
         """Initialize the result set and load the query results into an Arrow Table.

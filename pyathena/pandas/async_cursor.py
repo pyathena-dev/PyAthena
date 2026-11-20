@@ -20,6 +20,7 @@ from pyathena.pandas.converter import (
 from pyathena.pandas.result_set import (
     AthenaPandasResultSet,
 )
+from pyathena.result_fetcher import ResultFetcher
 from pyathena.util import override
 
 _logger = logging.getLogger(__name__)
@@ -64,7 +65,7 @@ class AsyncPandasCursor(AsyncCursor):
         using chunksize or UNLOAD operations for better memory efficiency.
     """
 
-    _result_fetchers: ClassVar[frozenset[str]] = AthenaPandasResultSet._result_fetchers
+    _result_fetchers: ClassVar[frozenset[ResultFetcher]] = AthenaPandasResultSet._result_fetchers
 
     def __init__(
         self,
@@ -305,7 +306,7 @@ class AsyncPandasCursor(AsyncCursor):
         result_reuse_minutes: int | None = None,
         paramstyle: str | None = None,
         result_set_type_hints: dict[str | int, str] | None = None,
-        result_fetcher: str | None = None,
+        result_fetcher: ResultFetcher | None = None,
         keep_default_na: bool = False,
         na_values: Iterable[str] | None = ("",),
         quoting: int = 1,

@@ -13,6 +13,8 @@ from collections.abc import Callable
 from dataclasses import dataclass, replace
 from typing import Any
 
+from pyathena.result_fetcher import ResultFetcher
+
 
 @dataclass(frozen=True)
 class ExecuteOptions:
@@ -82,7 +84,7 @@ class ExecuteOptions:
     paramstyle: str | None = None
     on_start_query_execution: Callable[[str], None] | None = None
     result_set_type_hints: dict[str | int, str] | None = None
-    result_fetcher: str | None = None
+    result_fetcher: ResultFetcher | None = None
 
     @classmethod
     def resolve(cls, options: ExecuteOptions | None, **overrides: Any) -> ExecuteOptions:

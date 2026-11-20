@@ -15,7 +15,7 @@ from pyathena.aio.util import async_retry_api_call
 from pyathena.converter import Converter
 from pyathena.error import OperationalError, ProgrammingError
 from pyathena.model import AthenaQueryExecution
-from pyathena.result_fetcher import AUTO
+from pyathena.result_fetcher import ResultFetcher
 from pyathena.result_set import (
     _CLOSED_MESSAGE,
     _FETCH_FAILED_MESSAGE,
@@ -47,7 +47,7 @@ class AthenaAioResultSet(AthenaResultSet):
         arraysize: int,
         retry_config: RetryConfig,
         result_set_type_hints: dict[str | int, str] | None = None,
-        result_fetcher: str = AUTO,
+        result_fetcher: ResultFetcher = "auto",
     ) -> None:
         """Initialize the result set without fetching rows; ``create()`` fetches the first page.
 

@@ -37,7 +37,7 @@ from pyathena.engine import (
 from pyathena.error import NotSupportedError, ProgrammingError
 from pyathena.formatter import Formatter
 from pyathena.glue import GlueMetadataClient
-from pyathena.result_fetcher import AUTO, ResultFetcher, validate_result_fetcher
+from pyathena.result_fetcher import ResultFetcher, validate_result_fetcher
 from pyathena.util import RetryConfig, _is_throttling_error, retry_api_call, warn_deprecated
 
 if TYPE_CHECKING:
@@ -262,7 +262,7 @@ class Connection(Generic[ConnectionCursor]):
         s3_config: Config | None = None,
         engine_version: str | None = None,
         engine_profiles: Iterable[EngineProfile] | None = None,
-        result_fetcher: ResultFetcher = AUTO,
+        result_fetcher: ResultFetcher = "auto",
         **kwargs,
     ) -> None:
         """Initialize a new Athena database connection.
@@ -915,7 +915,7 @@ class Connection(Generic[ConnectionCursor]):
         # Passed only when not "auto", the cursors' default, so that a custom cursor
         # class with the earlier parameters still works without the option.
         result_fetcher = kwargs.pop("result_fetcher", self.result_fetcher)
-        if result_fetcher != AUTO:
+        if result_fetcher != "auto":
             kwargs["result_fetcher"] = result_fetcher
         _cursor = cursor or self.cursor_class
         converter = kwargs.pop("converter", self._converter)
@@ -963,7 +963,7 @@ class Connection(Generic[ConnectionCursor]):
         kwargs = {k: v for k, v in self.cursor_kwargs.items() if k in accepted}
         kwargs["converter"] = cursor.get_default_converter()
         # PyAthena's own queries read their rows wherever they can be read.
-        kwargs["result_fetcher"] = AUTO
+        kwargs["result_fetcher"] = "auto"
         return cast(FunctionalCursor, self._cursor(cursor, **kwargs))
 
     def close(self) -> None:

@@ -32,12 +32,7 @@ from pyathena.model import (
     AthenaTableMetadata,
 )
 from pyathena.options import ExecuteOptions
-from pyathena.result_fetcher import (
-    AUTO,
-    GET_QUERY_RESULTS,
-    check_result_fetcher,
-    validate_result_fetcher,
-)
+from pyathena.result_fetcher import ResultFetcher, check_result_fetcher, validate_result_fetcher
 from pyathena.util import (
     RetryConfig,
     _get_error_code,
@@ -209,9 +204,9 @@ class BaseCursor(metaclass=ABCMeta):
     _unload: bool = False
     # The result fetchers (see pyathena.result_fetcher) that the cursor's result set
     # reads its rows with; the cursors whose result sets read result files extend it.
-    _result_fetchers: ClassVar[frozenset[str]] = frozenset({GET_QUERY_RESULTS})
+    _result_fetchers: ClassVar[frozenset[ResultFetcher]] = frozenset({"GetQueryResults"})
     # The result fetcher of the queries of the cursor; execute() can override it.
-    _result_fetcher: str = AUTO
+    _result_fetcher: ResultFetcher = "auto"
 
     def __init__(
         self,
@@ -232,7 +227,7 @@ class BaseCursor(metaclass=ABCMeta):
         result_reuse_minutes: int,
         on_start_query_execution: Callable[[str], None] | None = None,
         on_poll: OnPollCallback | None = None,
-        result_fetcher: str = AUTO,
+        result_fetcher: ResultFetcher = "auto",
     ) -> None:
         """Initialize the cursor with the settings it uses to run queries.
 
@@ -368,7 +363,7 @@ class BaseCursor(metaclass=ABCMeta):
         if self._unload and not engine.supports_unload:
             raise NotSupportedError(f"{engine.name} does not support the unload option.")
 
-    def _get_result_fetcher(self, options: ExecuteOptions) -> str:
+    def _get_result_fetcher(self, options: ExecuteOptions) -> ResultFetcher:
         """Return the result fetcher of a query: that of ``options``, or the cursor's.
 
         Args:
@@ -395,7 +390,7 @@ class BaseCursor(metaclass=ABCMeta):
             The keyword arguments: ``result_fetcher``, or none.
         """
         result_fetcher = self._get_result_fetcher(options)
-        return {} if result_fetcher == AUTO else {"result_fetcher": result_fetcher}
+        return {} if result_fetcher == "auto" else {"result_fetcher": result_fetcher}
 
     def _check_result_fetcher(self, operation: str, options: ExecuteOptions) -> None:
         """Reject a result fetcher that cannot serve the query, before it starts. No I/O.

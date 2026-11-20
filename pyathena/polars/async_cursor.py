@@ -19,6 +19,7 @@ from pyathena.polars.converter import (
 from pyathena.polars.result_set import (
     AthenaPolarsResultSet,
 )
+from pyathena.result_fetcher import ResultFetcher
 from pyathena.util import override
 
 _logger = logging.getLogger(__name__)
@@ -61,7 +62,7 @@ class AsyncPolarsCursor(AsyncCursor):
         in S3 for optimal performance.
     """
 
-    _result_fetchers: ClassVar[frozenset[str]] = AthenaPolarsResultSet._result_fetchers
+    _result_fetchers: ClassVar[frozenset[ResultFetcher]] = AthenaPolarsResultSet._result_fetchers
 
     def __init__(
         self,
@@ -288,7 +289,7 @@ class AsyncPolarsCursor(AsyncCursor):
         result_reuse_minutes: int | None = None,
         paramstyle: str | None = None,
         result_set_type_hints: dict[str | int, str] | None = None,
-        result_fetcher: str | None = None,
+        result_fetcher: ResultFetcher | None = None,
         options: ExecuteOptions | None = None,
         **kwargs,
     ) -> tuple[str, Future[AthenaPolarsResultSet | Any]]:

@@ -19,6 +19,7 @@ from pyathena.common import CursorIterator
 from pyathena.error import OperationalError, ProgrammingError
 from pyathena.model import AthenaQueryExecution
 from pyathena.options import ExecuteOptions
+from pyathena.result_fetcher import ResultFetcher
 from pyathena.util import override
 
 if TYPE_CHECKING:
@@ -42,7 +43,7 @@ class AioArrowCursor(WithAsyncFetch):
         ...     table = await cursor.as_arrow()
     """
 
-    _result_fetchers: ClassVar[frozenset[str]] = AthenaArrowResultSet._result_fetchers
+    _result_fetchers: ClassVar[frozenset[ResultFetcher]] = AthenaArrowResultSet._result_fetchers
 
     def __init__(
         self,
@@ -126,7 +127,7 @@ class AioArrowCursor(WithAsyncFetch):
         paramstyle: str | None = None,
         on_start_query_execution: Callable[[str], None] | None = None,
         result_set_type_hints: dict[str | int, str] | None = None,
-        result_fetcher: str | None = None,
+        result_fetcher: ResultFetcher | None = None,
         options: ExecuteOptions | None = None,
         **kwargs,
     ) -> AioArrowCursor:

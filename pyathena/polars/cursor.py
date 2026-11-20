@@ -20,6 +20,7 @@ from pyathena.polars.converter import (
     DefaultPolarsUnloadTypeConverter,
 )
 from pyathena.polars.result_set import AthenaPolarsResultSet
+from pyathena.result_fetcher import ResultFetcher
 from pyathena.result_set import WithFetch
 from pyathena.util import override
 
@@ -65,7 +66,7 @@ class PolarsCursor(WithFetch):
         needed for as_arrow() functionality.
     """
 
-    _result_fetchers: ClassVar[frozenset[str]] = AthenaPolarsResultSet._result_fetchers
+    _result_fetchers: ClassVar[frozenset[ResultFetcher]] = AthenaPolarsResultSet._result_fetchers
 
     def __init__(
         self,
@@ -172,7 +173,7 @@ class PolarsCursor(WithFetch):
         paramstyle: str | None = None,
         on_start_query_execution: Callable[[str], None] | None = None,
         result_set_type_hints: dict[str | int, str] | None = None,
-        result_fetcher: str | None = None,
+        result_fetcher: ResultFetcher | None = None,
         options: ExecuteOptions | None = None,
         **kwargs,
     ) -> PolarsCursor:

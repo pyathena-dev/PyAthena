@@ -19,6 +19,7 @@ from pyathena.async_cursor import AsyncCursor
 from pyathena.common import CursorIterator
 from pyathena.model import AthenaQueryExecution
 from pyathena.options import ExecuteOptions
+from pyathena.result_fetcher import ResultFetcher
 from pyathena.util import override
 
 _logger = logging.getLogger(__name__)
@@ -64,7 +65,7 @@ class AsyncArrowCursor(AsyncCursor):
         interoperability, polars must be installed separately.
     """
 
-    _result_fetchers: ClassVar[frozenset[str]] = AthenaArrowResultSet._result_fetchers
+    _result_fetchers: ClassVar[frozenset[ResultFetcher]] = AthenaArrowResultSet._result_fetchers
 
     def __init__(
         self,
@@ -261,7 +262,7 @@ class AsyncArrowCursor(AsyncCursor):
         result_reuse_minutes: int | None = None,
         paramstyle: str | None = None,
         result_set_type_hints: dict[str | int, str] | None = None,
-        result_fetcher: str | None = None,
+        result_fetcher: ResultFetcher | None = None,
         options: ExecuteOptions | None = None,
         **kwargs,
     ) -> tuple[str, Future[AthenaArrowResultSet | Any]]:

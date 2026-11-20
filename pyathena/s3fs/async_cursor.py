@@ -12,6 +12,7 @@ from pyathena.common import CursorIterator
 from pyathena.error import ProgrammingError
 from pyathena.model import AthenaQueryExecution
 from pyathena.options import ExecuteOptions
+from pyathena.result_fetcher import ResultFetcher
 from pyathena.s3fs.converter import DefaultS3FSTypeConverter
 from pyathena.s3fs.result_set import AthenaS3FSResultSet, CSVReaderType
 from pyathena.util import override
@@ -50,7 +51,7 @@ class AsyncS3FSCursor(AsyncCursor):
         This cursor does not require pandas or pyarrow.
     """
 
-    _result_fetchers: ClassVar[frozenset[str]] = AthenaS3FSResultSet._result_fetchers
+    _result_fetchers: ClassVar[frozenset[ResultFetcher]] = AthenaS3FSResultSet._result_fetchers
 
     def __init__(
         self,
@@ -215,7 +216,7 @@ class AsyncS3FSCursor(AsyncCursor):
         result_reuse_minutes: int | None = None,
         paramstyle: str | None = None,
         result_set_type_hints: dict[str | int, str] | None = None,
-        result_fetcher: str | None = None,
+        result_fetcher: ResultFetcher | None = None,
         options: ExecuteOptions | None = None,
         **kwargs,
     ) -> tuple[str, Future[AthenaS3FSResultSet | Any]]:

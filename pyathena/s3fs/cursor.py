@@ -10,6 +10,7 @@ from pyathena.common import CursorIterator
 from pyathena.error import OperationalError
 from pyathena.model import AthenaQueryExecution
 from pyathena.options import ExecuteOptions
+from pyathena.result_fetcher import ResultFetcher
 from pyathena.result_set import WithFetch
 from pyathena.s3fs.converter import DefaultS3FSTypeConverter
 from pyathena.s3fs.result_set import AthenaS3FSResultSet, CSVReaderType
@@ -50,7 +51,7 @@ class S3FSCursor(WithFetch):
         >>> engine = create_engine("awsathena+s3fs://...")
     """
 
-    _result_fetchers: ClassVar[frozenset[str]] = AthenaS3FSResultSet._result_fetchers
+    _result_fetchers: ClassVar[frozenset[ResultFetcher]] = AthenaS3FSResultSet._result_fetchers
 
     def __init__(
         self,
@@ -142,7 +143,7 @@ class S3FSCursor(WithFetch):
         paramstyle: str | None = None,
         on_start_query_execution: Callable[[str], None] | None = None,
         result_set_type_hints: dict[str | int, str] | None = None,
-        result_fetcher: str | None = None,
+        result_fetcher: ResultFetcher | None = None,
         options: ExecuteOptions | None = None,
         **kwargs,
     ) -> S3FSCursor:

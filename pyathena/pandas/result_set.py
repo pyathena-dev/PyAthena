@@ -34,7 +34,7 @@ from pyathena.error import DataError, ProgrammingError
 from pyathena.filesystem.s3 import S3FileSystem
 from pyathena.model import AthenaQueryExecution
 from pyathena.pandas.reader import _BINARY_NULL, BinaryCSVReader
-from pyathena.result_fetcher import AUTO, GET_QUERY_RESULTS, S3
+from pyathena.result_fetcher import ResultFetcher
 from pyathena.result_set import (
     _CLOSED_MESSAGE,
     _FETCH_FAILED_MESSAGE,
@@ -1155,7 +1155,7 @@ class AthenaPandasResultSet(AthenaResultSet):
     _metadata_reader_class: ClassVar[type[AthenaPandasResultSetMetadataReader]] = (
         AthenaPandasResultSetMetadataReader
     )
-    _result_fetchers: ClassVar[frozenset[str]] = frozenset({GET_QUERY_RESULTS, S3})
+    _result_fetchers: ClassVar[frozenset[ResultFetcher]] = frozenset({"GetQueryResults", "S3"})
 
     # File size thresholds and chunking configuration - Public for user customization
     PYARROW_MIN_FILE_SIZE_BYTES: int = 100
@@ -1222,7 +1222,7 @@ class AthenaPandasResultSet(AthenaResultSet):
         max_workers: int | None = None,
         auto_optimize_chunksize: bool = False,
         result_set_type_hints: dict[str | int, str] | None = None,
-        result_fetcher: str = AUTO,
+        result_fetcher: ResultFetcher = "auto",
         **kwargs,
     ) -> None:
         """Initialize AthenaPandasResultSet with pandas-specific configurations.

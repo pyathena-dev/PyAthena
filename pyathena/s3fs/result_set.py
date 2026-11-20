@@ -21,7 +21,7 @@ from pyathena.error import OperationalError, ProgrammingError
 from pyathena.filesystem.s3 import S3FileSystem
 from pyathena.filesystem.s3_async import AioS3FileSystem
 from pyathena.model import AthenaQueryExecution
-from pyathena.result_fetcher import AUTO, GET_QUERY_RESULTS, S3
+from pyathena.result_fetcher import ResultFetcher
 from pyathena.result_set import AthenaResultSet
 from pyathena.s3fs.reader import AthenaCSVReader, CSVReader
 from pyathena.util import RetryConfig, override, parse_output_location
@@ -68,7 +68,7 @@ class AthenaS3FSResultSet(AthenaResultSet):
     # The block size of a CSV result file read with the background cache; see
     # _get_csv_open_options().
     CSV_BLOCK_SIZE: ClassVar[int] = 32 * 2**20
-    _result_fetchers: ClassVar[frozenset[str]] = frozenset({GET_QUERY_RESULTS, S3})
+    _result_fetchers: ClassVar[frozenset[ResultFetcher]] = frozenset({"GetQueryResults", "S3"})
 
     def __init__(
         self,
@@ -81,7 +81,7 @@ class AthenaS3FSResultSet(AthenaResultSet):
         csv_reader: CSVReaderType | None = None,
         filesystem_class: type[AbstractFileSystem] | None = None,
         result_set_type_hints: dict[str | int, str] | None = None,
-        result_fetcher: str = AUTO,
+        result_fetcher: ResultFetcher = "auto",
         **kwargs,
     ) -> None:
         """Initialize the result set and prepare to read the query results.

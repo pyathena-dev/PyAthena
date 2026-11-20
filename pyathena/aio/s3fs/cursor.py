@@ -21,6 +21,7 @@ from pyathena.error import OperationalError
 from pyathena.filesystem.s3_async import AioS3FileSystem
 from pyathena.model import AthenaQueryExecution
 from pyathena.options import ExecuteOptions
+from pyathena.result_fetcher import ResultFetcher
 from pyathena.s3fs.converter import DefaultS3FSTypeConverter
 from pyathena.s3fs.result_set import AthenaS3FSResultSet, CSVReaderType
 from pyathena.util import override
@@ -43,7 +44,7 @@ class AioS3FSCursor(WithAsyncFetch):
         ...     row = await cursor.fetchone()
     """
 
-    _result_fetchers: ClassVar[frozenset[str]] = AthenaS3FSResultSet._result_fetchers
+    _result_fetchers: ClassVar[frozenset[ResultFetcher]] = AthenaS3FSResultSet._result_fetchers
 
     def __init__(
         self,
@@ -129,7 +130,7 @@ class AioS3FSCursor(WithAsyncFetch):
         paramstyle: str | None = None,
         on_start_query_execution: Callable[[str], None] | None = None,
         result_set_type_hints: dict[str | int, str] | None = None,
-        result_fetcher: str | None = None,
+        result_fetcher: ResultFetcher | None = None,
         options: ExecuteOptions | None = None,
         **kwargs,
     ) -> AioS3FSCursor:

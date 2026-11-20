@@ -15,6 +15,7 @@ from pyathena.common import CursorIterator
 from pyathena.error import OperationalError, ProgrammingError
 from pyathena.model import AthenaQueryExecution
 from pyathena.options import ExecuteOptions
+from pyathena.result_fetcher import ResultFetcher
 from pyathena.result_set import WithFetch
 from pyathena.util import override
 
@@ -54,7 +55,7 @@ class ArrowCursor(WithFetch):
         >>> table = cursor.as_arrow()  # Faster Parquet-based result
     """
 
-    _result_fetchers: ClassVar[frozenset[str]] = AthenaArrowResultSet._result_fetchers
+    _result_fetchers: ClassVar[frozenset[ResultFetcher]] = AthenaArrowResultSet._result_fetchers
 
     def __init__(
         self,
@@ -145,7 +146,7 @@ class ArrowCursor(WithFetch):
         paramstyle: str | None = None,
         on_start_query_execution: Callable[[str], None] | None = None,
         result_set_type_hints: dict[str | int, str] | None = None,
-        result_fetcher: str | None = None,
+        result_fetcher: ResultFetcher | None = None,
         options: ExecuteOptions | None = None,
         **kwargs,
     ) -> ArrowCursor:

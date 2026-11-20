@@ -24,7 +24,7 @@ drivers.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Final, Literal
+from typing import TYPE_CHECKING, Literal, cast, get_args
 
 from pyathena.error import ProgrammingError
 
@@ -33,20 +33,20 @@ if TYPE_CHECKING:
 
     from pyathena.model import AthenaQueryExecution
 
-AUTO: Final = "auto"
-GET_QUERY_RESULTS: Final = "GetQueryResults"
-S3: Final = "S3"
-
 ResultFetcher = Literal["auto", "GetQueryResults", "S3"]
 
-RESULT_FETCHERS: frozenset[str] = frozenset({AUTO, GET_QUERY_RESULTS, S3})
+# The values of ResultFetcher, for the checks of values that arrive at run time.
+RESULT_FETCHERS: frozenset[str] = frozenset(get_args(ResultFetcher))
 
 
-def validate_result_fetcher(result_fetcher: str) -> None:
+def validate_result_fetcher(result_fetcher: str) -> ResultFetcher:
     """Reject a value that is not a result fetcher.
 
     Args:
         result_fetcher: The value given for the ``result_fetcher`` option.
+
+    Returns:
+        The value, as a result fetcher.
 
     Raises:
         ProgrammingError: If the value is not one of :data:`RESULT_FETCHERS`.
@@ -56,10 +56,11 @@ def validate_result_fetcher(result_fetcher: str) -> None:
             f"Unknown result_fetcher {result_fetcher!r}; "
             f"expected one of {', '.join(repr(v) for v in sorted(RESULT_FETCHERS))}."
         )
+    return cast(ResultFetcher, result_fetcher)
 
 
 def check_result_fetcher(
-    result_fetcher: str, supported: Collection[str], unload_query: bool
+    result_fetcher: str, supported: Collection[ResultFetcher], unload_query: bool
 ) -> None:
     """Reject a result fetcher that cannot serve a query, before the query starts.
 
@@ -73,12 +74,12 @@ def check_result_fetcher(
         ProgrammingError: If the value is unknown, the result set does not read it,
             or it is ``"GetQueryResults"`` for a query wrapped in ``UNLOAD``.
     """
-    validate_result_fetcher(result_fetcher)
-    if result_fetcher == AUTO:
+    fetcher = validate_result_fetcher(result_fetcher)
+    if fetcher == "auto":
         return
-    if result_fetcher not in supported:
-        raise ProgrammingError(f"This cursor does not support result_fetcher={result_fetcher!r}.")
-    if result_fetcher == GET_QUERY_RESULTS and unload_query:
+    if fetcher not in supported:
+        raise ProgrammingError(f"This cursor does not support result_fetcher={fetcher!r}.")
+    if fetcher == "GetQueryResults" and unload_query:
         raise ProgrammingError(
             "The result of a query wrapped in UNLOAD cannot be read with "
             "result_fetcher='GetQueryResults'."
@@ -86,8 +87,10 @@ def check_result_fetcher(
 
 
 def select_result_fetcher(
-    query_execution: AthenaQueryExecution, result_fetcher: str, supported: Collection[str]
-) -> str:
+    query_execution: AthenaQueryExecution,
+    result_fetcher: str,
+    supported: Collection[ResultFetcher],
+) -> ResultFetcher:
     """Select where a result set reads the rows of a succeeded query from.
 
     Args:
@@ -103,16 +106,14 @@ def select_result_fetcher(
             for a query without an output location.
     """
     output_location = query_execution.output_location
-    if result_fetcher == AUTO:
-        return S3 if output_location and S3 in supported else GET_QUERY_RESULTS
-    validate_result_fetcher(result_fetcher)
-    if result_fetcher not in supported:
-        raise ProgrammingError(
-            f"This result set does not support result_fetcher={result_fetcher!r}."
-        )
-    if result_fetcher == S3 and not output_location:
+    fetcher = validate_result_fetcher(result_fetcher)
+    if fetcher == "auto":
+        return "S3" if output_location and "S3" in supported else "GetQueryResults"
+    if fetcher not in supported:
+        raise ProgrammingError(f"This result set does not support result_fetcher={fetcher!r}.")
+    if fetcher == "S3" and not output_location:
         raise ProgrammingError(
             "result_fetcher='S3' requires an output location, and query "
             f"{query_execution.query_id} has none, as with managed query results."
         )
-    return result_fetcher
+    return fetcher

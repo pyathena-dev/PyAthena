@@ -24,6 +24,7 @@ from pyathena.pandas.converter import (
     DefaultPandasUnloadTypeConverter,
 )
 from pyathena.pandas.result_set import AthenaPandasResultSet, PandasDataFrameIterator
+from pyathena.result_fetcher import ResultFetcher
 from pyathena.result_set import AthenaResultSet
 from pyathena.util import override
 
@@ -49,7 +50,7 @@ class AioPandasCursor(WithAsyncFetch):
         ...     df = await cursor.as_pandas()
     """
 
-    _result_fetchers: ClassVar[frozenset[str]] = AthenaPandasResultSet._result_fetchers
+    _result_fetchers: ClassVar[frozenset[ResultFetcher]] = AthenaPandasResultSet._result_fetchers
 
     def __init__(
         self,
@@ -157,7 +158,7 @@ class AioPandasCursor(WithAsyncFetch):
         quoting: int = 1,
         on_start_query_execution: Callable[[str], None] | None = None,
         result_set_type_hints: dict[str | int, str] | None = None,
-        result_fetcher: str | None = None,
+        result_fetcher: ResultFetcher | None = None,
         options: ExecuteOptions | None = None,
         **kwargs,
     ) -> AioPandasCursor:

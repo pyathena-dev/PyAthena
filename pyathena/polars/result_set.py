@@ -38,7 +38,7 @@ from pyathena.filesystem.s3 import S3FileSystem
 from pyathena.model import AthenaQueryExecution
 from pyathena.polars.converter import _to_datetimes
 from pyathena.polars.util import to_column_info, to_microseconds
-from pyathena.result_fetcher import AUTO, GET_QUERY_RESULTS, S3
+from pyathena.result_fetcher import ResultFetcher
 from pyathena.result_set import (
     _CLOSED_MESSAGE,
     _FETCH_FAILED_MESSAGE,
@@ -462,7 +462,7 @@ class AthenaPolarsResultSet(AthenaResultSet):
     _metadata_reader_class: ClassVar[type[AthenaPolarsResultSetMetadataReader]] = (
         AthenaPolarsResultSetMetadataReader
     )
-    _result_fetchers: ClassVar[frozenset[str]] = frozenset({GET_QUERY_RESULTS, S3})
+    _result_fetchers: ClassVar[frozenset[ResultFetcher]] = frozenset({"GetQueryResults", "S3"})
 
     def __init__(
         self,
@@ -478,7 +478,7 @@ class AthenaPolarsResultSet(AthenaResultSet):
         max_workers: int | None = None,
         chunksize: int | None = None,
         result_set_type_hints: dict[str | int, str] | None = None,
-        result_fetcher: str = AUTO,
+        result_fetcher: ResultFetcher = "auto",
         **kwargs,
     ) -> None:
         """Initialize the Polars result set.

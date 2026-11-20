@@ -19,7 +19,7 @@ from pyathena.common import BaseCursor, CursorIterator
 from pyathena.converter import Converter, DefaultTypeConverter
 from pyathena.error import DataError, OperationalError, ProgrammingError
 from pyathena.model import AthenaQueryExecution
-from pyathena.result_fetcher import AUTO, GET_QUERY_RESULTS, S3, select_result_fetcher
+from pyathena.result_fetcher import ResultFetcher, select_result_fetcher
 from pyathena.util import RetryConfig, override, parse_output_location, retry_api_call
 
 if TYPE_CHECKING:
@@ -404,7 +404,7 @@ class AthenaResultSet(CursorIterator):
     )
     # The result fetchers (see pyathena.result_fetcher) that the result set reads its
     # rows with.
-    _result_fetchers: ClassVar[frozenset[str]] = frozenset({GET_QUERY_RESULTS})
+    _result_fetchers: ClassVar[frozenset[ResultFetcher]] = frozenset({"GetQueryResults"})
 
     def __init__(
         self,
@@ -415,7 +415,7 @@ class AthenaResultSet(CursorIterator):
         retry_config: RetryConfig,
         _pre_fetch: bool = True,
         result_set_type_hints: dict[str | int, str] | None = None,
-        result_fetcher: str = AUTO,
+        result_fetcher: ResultFetcher = "auto",
     ) -> None:
         """Initialize the result set and fetch the first page if the query succeeded.
 
@@ -474,7 +474,7 @@ class AthenaResultSet(CursorIterator):
         # Where the rows are read from, selected once for a succeeded query; None
         # otherwise. The metadata is read as before, from GetQueryResults or the
         # Parquet files of UNLOAD, whatever is selected.
-        self._result_fetcher: str | None = None
+        self._result_fetcher: ResultFetcher | None = None
 
         if self.state == AthenaQueryExecution.STATE_SUCCEEDED:
             self._result_fetcher = select_result_fetcher(
@@ -653,7 +653,7 @@ class AthenaResultSet(CursorIterator):
         result files decide where to read the rows from, and the format of the
         result file, with this instead of ``output_location``.
         """
-        return self.output_location if self._result_fetcher == S3 else None
+        return self.output_location if self._result_fetcher == "S3" else None
 
     @property
     def data_manifest_location(self) -> str | None:
@@ -1191,7 +1191,7 @@ class AthenaResultSet(CursorIterator):
             ProgrammingError: If the result set is closed.
             OperationalError: If a request fails.
         """
-        if self._requested_result_fetcher == AUTO:
+        if self._requested_result_fetcher == "auto":
             _logger.warning(
                 "output_location is not available (e.g. managed query result storage). "
                 "Falling back to GetQueryResults API. "
