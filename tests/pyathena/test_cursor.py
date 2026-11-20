@@ -47,7 +47,7 @@ from pyathena.model import AthenaQueryExecution
 from pyathena.result_set import AthenaDictResultSet
 from pyathena.util import RetryConfig, stop_retries_on
 from tests import ENV
-from tests.pyathena import temporal
+from tests.pyathena import DUCKDB_HUGEINT_MAX, DUCKDB_UHUGEINT_MAX, temporal
 from tests.pyathena.conftest import connect
 from tests.pyathena.tables import TABLES, VIEWS
 from tests.pyathena.util import (
@@ -173,15 +173,15 @@ class TestCursor:
             conn.cursor() as cursor,
         ):
             cursor.execute(
-                """
+                f"""
                 SELECT
                     true AS bo,
                     1::TINYINT AS ti,
                     1::SMALLINT AS si,
                     1::INTEGER AS i,
                     1::BIGINT AS bi,
-                    CAST('99999999999999999999999999999999999999' AS HUGEINT) AS hi,
-                    CAST('340282366920938463463374607431768211455' AS UHUGEINT) AS uhi,
+                    CAST('{DUCKDB_HUGEINT_MAX}' AS HUGEINT) AS hi,
+                    CAST('{DUCKDB_UHUGEINT_MAX}' AS UHUGEINT) AS uhi,
                     255::UTINYINT AS uti,
                     65535::USMALLINT AS usi,
                     4294967295::UINTEGER AS ui,
@@ -201,7 +201,7 @@ class TestCursor:
                     TIMETZ '03:04:05.123456+05:30' AS timetz,
                     [1, 2, 3] AS arr,
                     MAP(['k'], [1]) AS m,
-                    {'x': 1, 'y': 'y'} AS st,
+                    {{'x': 1, 'y': 'y'}} AS st,
                     uuid() AS u,
                     INTERVAL 1 DAY AS iv,
                     'a'::ENUM('a', 'b') AS en,
@@ -254,8 +254,8 @@ class TestCursor:
             "si": 1,
             "i": 1,
             "bi": 1,
-            "hi": Decimal("99999999999999999999999999999999999999"),
-            "uhi": Decimal("340282366920938463463374607431768211455"),
+            "hi": Decimal(DUCKDB_HUGEINT_MAX),
+            "uhi": Decimal(DUCKDB_UHUGEINT_MAX),
             "uti": 255,
             "usi": 65535,
             "ui": 4294967295,

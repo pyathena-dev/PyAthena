@@ -5,11 +5,13 @@
 #
 # SPDX-License-Identifier: MIT
 
+import io
 from datetime import datetime
 from decimal import Decimal
 
 import pyarrow as pa
 import pytest
+from pyarrow import csv
 
 from pyathena.arrow.converter import (
     DefaultArrowTypeConverter,
@@ -17,6 +19,7 @@ from pyathena.arrow.converter import (
     _to_null,
     _to_timestamp,
 )
+from tests.pyathena import DUCKDB_HUGEINT_MAX, DUCKDB_HUGEINT_MIN
 
 
 class TestDefaultArrowUnloadTypeConverter:
@@ -95,7 +98,7 @@ def test_to_timestamp(unit, microseconds):
         ("usmallint", pa.uint16()),
         ("uinteger", pa.uint32()),
         ("ubigint", pa.uint64()),
-        ("hugeint", pa.decimal128(38, 0)),
+        ("hugeint", pa.string()),
         ("timestamp_ns", pa.timestamp("ns")),
     ],
 )
@@ -103,6 +106,17 @@ def test_duckdb_dtypes(type_, dtype):
     assert DefaultArrowTypeConverter().get_dtype(type_) == dtype
 
 
-def test_duckdb_hugeint_converter():
-    value = "99999999999999999999999999999999999999"
-    assert DefaultArrowTypeConverter().convert("hugeint", value) == Decimal(value)
+@pytest.mark.parametrize(
+    "value",
+    [
+        str(DUCKDB_HUGEINT_MAX),
+        str(DUCKDB_HUGEINT_MIN),
+    ],
+)
+def test_duckdb_hugeint_full_range(value):
+    converter = DefaultArrowTypeConverter()
+    table = csv.read_csv(
+        io.BytesIO(f"v\n{value}\n".encode()),
+        convert_options=csv.ConvertOptions(column_types={"v": converter.get_dtype("hugeint")}),
+    )
+    assert converter.convert("hugeint", table.column("v")[0].as_py()) == Decimal(value)

@@ -11,6 +11,7 @@ import pandas as pd
 import pytest
 
 from pyathena.pandas.converter import DefaultPandasTypeConverter
+from tests.pyathena import DUCKDB_HUGEINT_MAX
 
 
 class TestDefaultPandasTypeConverter:
@@ -40,9 +41,11 @@ def test_duckdb_unsigned_dtypes(type_, dtype):
     assert DefaultPandasTypeConverter().get_dtype(type_) == dtype
 
 
-def test_duckdb_hugeint_and_timestamp_ns_converters():
-    converter = DefaultPandasTypeConverter()
-    hugeint = "99999999999999999999999999999999999999"
-    timestamp_ns = "2024-01-02 03:04:05.123456789"
-    assert converter.convert("hugeint", hugeint) == Decimal(hugeint)
-    assert converter.convert("timestamp_ns", timestamp_ns) == pd.Timestamp(timestamp_ns)
+def test_duckdb_hugeint_converter():
+    value = str(DUCKDB_HUGEINT_MAX)
+    assert DefaultPandasTypeConverter().convert("hugeint", value) == Decimal(value)
+
+
+def test_duckdb_timestamp_ns_converter():
+    value = "2024-01-02 03:04:05.123456789"
+    assert DefaultPandasTypeConverter().convert("timestamp_ns", value) == pd.Timestamp(value)

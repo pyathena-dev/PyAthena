@@ -5,6 +5,7 @@
 #
 # SPDX-License-Identifier: MIT
 
+import io
 from datetime import datetime
 from decimal import Decimal
 
@@ -16,6 +17,7 @@ from pyathena.polars.converter import (
     DefaultPolarsUnloadTypeConverter,
     _to_datetimes,
 )
+from tests.pyathena import DUCKDB_HUGEINT_MAX, DUCKDB_HUGEINT_MIN
 
 
 class TestDefaultPolarsUnloadTypeConverter:
@@ -75,7 +77,7 @@ def test_to_datetimes(dtype, microseconds, lazy):
         ("usmallint", pl.UInt16),
         ("uinteger", pl.UInt32),
         ("ubigint", pl.UInt64),
-        ("hugeint", pl.Decimal(38, 0)),
+        ("hugeint", pl.String),
         ("timestamp_ns", pl.Datetime("ns")),
     ],
 )
@@ -83,6 +85,17 @@ def test_duckdb_dtypes(type_, dtype):
     assert DefaultPolarsTypeConverter().get_dtype(type_) == dtype
 
 
-def test_duckdb_hugeint_converter():
-    value = "99999999999999999999999999999999999999"
-    assert DefaultPolarsTypeConverter().convert("hugeint", value) == Decimal(value)
+@pytest.mark.parametrize(
+    "value",
+    [
+        str(DUCKDB_HUGEINT_MAX),
+        str(DUCKDB_HUGEINT_MIN),
+    ],
+)
+def test_duckdb_hugeint_full_range(value):
+    converter = DefaultPolarsTypeConverter()
+    df = pl.read_csv(
+        io.BytesIO(f"v\n{value}\n".encode()),
+        schema_overrides={"v": converter.get_dtype("hugeint")},
+    )
+    assert converter.convert("hugeint", df["v"][0]) == Decimal(value)

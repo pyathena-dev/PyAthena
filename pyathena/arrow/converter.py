@@ -141,7 +141,7 @@ class DefaultArrowTypeConverter(Converter):
                 "usmallint": pa.uint16(),
                 "uinteger": pa.uint32(),
                 "ubigint": pa.uint64(),
-                "hugeint": pa.decimal128(38, 0),
+                "hugeint": pa.string(),
                 "uhugeint": pa.string(),
                 "float": pa.float32(),
                 "real": pa.float64(),

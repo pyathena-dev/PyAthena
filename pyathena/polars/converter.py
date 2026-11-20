@@ -132,7 +132,7 @@ class DefaultPolarsTypeConverter(Converter):
                 "usmallint": pl.UInt16,
                 "uinteger": pl.UInt32,
                 "ubigint": pl.UInt64,
-                "hugeint": pl.Decimal(38, 0),
+                "hugeint": pl.String,
                 "uhugeint": pl.String,
                 "float": pl.Float32,
                 "real": pl.Float64,

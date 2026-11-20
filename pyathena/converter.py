@@ -602,12 +602,21 @@ _DEFAULT_CONVERTERS: dict[str, Callable[[str | None], Any | None]] = {
 
 
 def canonicalize_column_info(column_info: Iterable[dict[str, Any]]) -> tuple[dict[str, Any], ...]:
-    """Normalizes type names to be lowercase.
+    """Lowercase the type names of the result columns.
 
-    This is already true for Athena engine version v3, but Athena DuckDB reports upper case names.
+    Athena engine version 3 reports lowercase type names; Athena DuckDB reports
+    uppercase ones.
+
+    Args:
+        column_info: The ``ColumnInfo`` of a ``GetQueryResults`` response.
+
+    Returns:
+        The column information with lowercase ``Type`` values.
     """
-
-    return tuple({**column, "Type": str(column.get("Type", "")).lower()} for column in column_info)
+    return tuple(
+        {**column, "Type": column["Type"].lower()} if "Type" in column else dict(column)
+        for column in column_info
+    )
 
 
 class Converter(metaclass=ABCMeta):
