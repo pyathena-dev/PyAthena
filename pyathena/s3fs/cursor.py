@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Callable
-from typing import Any, cast
+from typing import Any, ClassVar, cast
 
 from pyathena.common import CursorIterator
 from pyathena.error import OperationalError
 from pyathena.model import AthenaQueryExecution
 from pyathena.options import ExecuteOptions
+from pyathena.result_fetcher import ResultFetcher
 from pyathena.result_set import WithFetch
 from pyathena.s3fs.converter import DefaultS3FSTypeConverter
 from pyathena.s3fs.result_set import AthenaS3FSResultSet, CSVReaderType
@@ -49,6 +50,8 @@ class S3FSCursor(WithFetch):
         >>> from sqlalchemy import create_engine
         >>> engine = create_engine("awsathena+s3fs://...")
     """
+
+    _result_fetchers: ClassVar[frozenset[ResultFetcher]] = AthenaS3FSResultSet._result_fetchers
 
     def __init__(
         self,
@@ -140,6 +143,7 @@ class S3FSCursor(WithFetch):
         paramstyle: str | None = None,
         on_start_query_execution: Callable[[str], None] | None = None,
         result_set_type_hints: dict[str | int, str] | None = None,
+        result_fetcher: ResultFetcher | None = None,
         options: ExecuteOptions | None = None,
         **kwargs,
     ) -> S3FSCursor:
@@ -163,6 +167,9 @@ class S3FSCursor(WithFetch):
                 reusable query ID is found through ``cache_size``.
             result_set_type_hints: Athena type signatures for complex-type columns,
                 keyed by column name (case-insensitive) or zero-based column index.
+            result_fetcher: Where to read the rows from: ``"auto"``,
+                ``"GetQueryResults"``, or ``"S3"`` (see :mod:`pyathena.result_fetcher`);
+                the cursor's setting if None.
             options: Shared execution options as an
                 :class:`~pyathena.options.ExecuteOptions` instance. Individual
                 keyword arguments take precedence over ``options`` fields.
@@ -196,6 +203,7 @@ class S3FSCursor(WithFetch):
             paramstyle=paramstyle,
             on_start_query_execution=on_start_query_execution,
             result_set_type_hints=result_set_type_hints,
+            result_fetcher=result_fetcher,
         )
         self.query_id = self._execute(
             operation,
@@ -213,6 +221,7 @@ class S3FSCursor(WithFetch):
                 retry_config=self._retry_config,
                 csv_reader=kwargs.pop("csv_reader", self._csv_reader),
                 result_set_type_hints=options.result_set_type_hints,
+                **self._result_fetcher_arguments(options),
                 **kwargs,
             )
         else:

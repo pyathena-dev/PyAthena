@@ -38,6 +38,7 @@ from pyathena.filesystem.s3 import S3FileSystem
 from pyathena.model import AthenaQueryExecution
 from pyathena.polars.converter import _to_datetimes
 from pyathena.polars.util import to_column_info, to_microseconds
+from pyathena.result_fetcher import ResultFetcher
 from pyathena.result_set import (
     _CLOSED_MESSAGE,
     _FETCH_FAILED_MESSAGE,
@@ -461,6 +462,7 @@ class AthenaPolarsResultSet(AthenaResultSet):
     _metadata_reader_class: ClassVar[type[AthenaPolarsResultSetMetadataReader]] = (
         AthenaPolarsResultSetMetadataReader
     )
+    _result_fetchers: ClassVar[frozenset[ResultFetcher]] = frozenset({"GetQueryResults", "S3"})
 
     def __init__(
         self,
@@ -476,6 +478,7 @@ class AthenaPolarsResultSet(AthenaResultSet):
         max_workers: int | None = None,
         chunksize: int | None = None,
         result_set_type_hints: dict[str | int, str] | None = None,
+        result_fetcher: ResultFetcher = "auto",
         **kwargs,
     ) -> None:
         """Initialize the Polars result set.
@@ -502,6 +505,9 @@ class AthenaPolarsResultSet(AthenaResultSet):
                       access methods including fetchone(), fetchmany(), and iter_chunks().
             result_set_type_hints: Athena type signatures for complex-type columns,
                 keyed by column name (case-insensitive) or zero-based column index.
+            result_fetcher: Where to read the rows from; see
+                :mod:`pyathena.result_fetcher`. The rows from ``GetQueryResults`` are
+                not read in chunks.
             **kwargs: Additional arguments passed to Polars read functions.
                 They replace the arguments the result set chooses, such as ``separator``,
                 ``has_header``, ``schema_overrides``, and ``storage_options``. A given
@@ -524,6 +530,7 @@ class AthenaPolarsResultSet(AthenaResultSet):
             # The metadata reader of the result set reads the metadata.
             _pre_fetch=False,
             result_set_type_hints=result_set_type_hints,
+            result_fetcher=result_fetcher,
         )
         self._arraysize = arraysize
         self._block_size = block_size
@@ -555,7 +562,7 @@ class AthenaPolarsResultSet(AthenaResultSet):
         self._df: pl.DataFrame | None = None
         # Converters for the rows of self._df.
         self._df_converters: dict[str, Callable[[str | None], Any | None]] = {}
-        if succeeded and self.output_location:
+        if succeeded and self._result_file_location:
             if self._chunksize is None:
                 self._df = self._as_polars()
                 self._df_converters = self._get_converters(self._get_frame_column_names())
@@ -749,7 +756,7 @@ class AthenaPolarsResultSet(AthenaResultSet):
         """
         names = self._get_column_names()
         new_columns = self._kwargs.get("new_columns")
-        if not new_columns or (self.output_location and self.is_unload):
+        if not new_columns or (self._result_file_location and self.is_unload):
             return names
         return [*new_columns[: len(names)], *names[len(new_columns) :]]
 
@@ -820,7 +827,8 @@ class AthenaPolarsResultSet(AthenaResultSet):
         Returns:
             True if CSV data is available to read, False otherwise.
         """
-        if self.output_location and not self.output_location.endswith((".csv", ".txt")):
+        result_file = self._result_file_location
+        if result_file and not result_file.endswith((".csv", ".txt")):
             return False
         if self.substatement_type and self.substatement_type.upper() in (
             "UPDATE",
@@ -829,7 +837,7 @@ class AthenaPolarsResultSet(AthenaResultSet):
             "VACUUM_TABLE",
         ):
             return False
-        return not self.output_location or self._get_content_length() != 0
+        return not result_file or self._get_content_length() != 0
 
     def _read_csv(self) -> pl.DataFrame:
         """Read query results from CSV file in S3, or the GetQueryResults rows as one without it.
@@ -861,8 +869,9 @@ class AthenaPolarsResultSet(AthenaResultSet):
         # opens it, or with storage_options given to execute(), fsspec's registered
         # "s3" filesystem.
         storage_options = kwargs.pop("storage_options")
-        if self.output_location:
-            location = self.output_location
+        result_file = self._result_file_location
+        if result_file:
+            location = result_file
         else:
             source = self._fetch_all_rows_as_csv()
             if not source:
@@ -877,15 +886,13 @@ class AthenaPolarsResultSet(AthenaResultSet):
             # hold a second copy. It is created and called inside the try, so that
             # errors such as invalid storage options raise OperationalError.
             open_csv: Callable[[], AbstractContextManager[Any]]
-            if not self.output_location:
+            if not result_file:
                 open_csv = partial(nullcontext, source)
             elif "storage_options" in self._kwargs:
-                open_csv = partial(
-                    fsspec.open, self.output_location, "rb", **(storage_options or {})
-                )
+                open_csv = partial(fsspec.open, result_file, "rb", **(storage_options or {}))
             else:
                 filesystem = S3FileSystem(**storage_options)
-                open_csv = partial(filesystem.open, self.output_location, "rb")
+                open_csv = partial(filesystem.open, result_file, "rb")
             schema_overrides, timestamp_dtypes = self._get_csv_schema_overrides(has_header)
             strict = not kwargs.get("ignore_errors", False)
             df: pl.DataFrame | None = None
@@ -1127,7 +1134,8 @@ class AthenaPolarsResultSet(AthenaResultSet):
             given to ``execute()``, which replace the result set's types, Polars
             renames the columns of a CSV file itself.
         """
-        if self.output_location and self.output_location.endswith(".txt"):
+        result_file = self._result_file_location
+        if result_file and result_file.endswith(".txt"):
             separator = "\t"
             has_header = False
             new_columns: list[str] | None = self._get_frame_column_names()
@@ -1152,13 +1160,14 @@ class AthenaPolarsResultSet(AthenaResultSet):
         if not self._is_csv_readable():
             return iter(())
 
-        if self.output_location is None:
+        result_file = self._result_file_location
+        if result_file is None:
             raise ProgrammingError("output_location is not available.")
 
         separator, has_header, new_columns = self._get_csv_params()
         schema_overrides, timestamp_dtypes = self._get_csv_schema_overrides(has_header)
         return self._scan_csv_chunks(
-            self.output_location,
+            result_file,
             self.connection,
             {
                 "separator": separator,

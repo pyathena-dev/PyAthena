@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Callable
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, ClassVar, cast
 
 from pyathena.arrow.converter import (
     DefaultArrowTypeConverter,
@@ -15,6 +15,7 @@ from pyathena.common import CursorIterator
 from pyathena.error import OperationalError, ProgrammingError
 from pyathena.model import AthenaQueryExecution
 from pyathena.options import ExecuteOptions
+from pyathena.result_fetcher import ResultFetcher
 from pyathena.result_set import WithFetch
 from pyathena.util import override
 
@@ -53,6 +54,8 @@ class ArrowCursor(WithFetch):
         >>> cursor.execute("SELECT * FROM huge_table")
         >>> table = cursor.as_arrow()  # Faster Parquet-based result
     """
+
+    _result_fetchers: ClassVar[frozenset[ResultFetcher]] = AthenaArrowResultSet._result_fetchers
 
     def __init__(
         self,
@@ -143,6 +146,7 @@ class ArrowCursor(WithFetch):
         paramstyle: str | None = None,
         on_start_query_execution: Callable[[str], None] | None = None,
         result_set_type_hints: dict[str | int, str] | None = None,
+        result_fetcher: ResultFetcher | None = None,
         options: ExecuteOptions | None = None,
         **kwargs,
     ) -> ArrowCursor:
@@ -167,6 +171,9 @@ class ArrowCursor(WithFetch):
                 reusable query ID is found through ``cache_size``.
             result_set_type_hints: Athena type signatures for complex-type columns,
                 keyed by column name (case-insensitive) or zero-based column index.
+            result_fetcher: Where to read the rows from: ``"auto"``,
+                ``"GetQueryResults"``, or ``"S3"`` (see :mod:`pyathena.result_fetcher`);
+                the cursor's setting if None.
             options: Shared execution options as an
                 :class:`~pyathena.options.ExecuteOptions` instance. Individual
                 keyword arguments take precedence over ``options`` fields.
@@ -199,6 +206,7 @@ class ArrowCursor(WithFetch):
             paramstyle=paramstyle,
             on_start_query_execution=on_start_query_execution,
             result_set_type_hints=result_set_type_hints,
+            result_fetcher=result_fetcher,
         )
         operation, unload_location = self._prepare_unload(operation, options.s3_staging_dir)
         self.query_id = self._execute(
@@ -220,6 +228,7 @@ class ArrowCursor(WithFetch):
                 connect_timeout=kwargs.pop("connect_timeout", self._connect_timeout),
                 request_timeout=kwargs.pop("request_timeout", self._request_timeout),
                 result_set_type_hints=options.result_set_type_hints,
+                **self._result_fetcher_arguments(options),
                 **kwargs,
             )
         else:

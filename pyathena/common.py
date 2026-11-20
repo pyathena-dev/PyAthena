@@ -12,7 +12,7 @@ from concurrent.futures import Future, wait
 from contextvars import copy_context
 from datetime import UTC, datetime, timedelta
 from inspect import Parameter, signature
-from typing import TYPE_CHECKING, Any, TypeVar, cast
+from typing import TYPE_CHECKING, Any, ClassVar, TypeVar, cast
 
 from botocore.exceptions import BotoCoreError, ClientError
 
@@ -32,6 +32,7 @@ from pyathena.model import (
     AthenaTableMetadata,
 )
 from pyathena.options import ExecuteOptions
+from pyathena.result_fetcher import ResultFetcher, check_result_fetcher, validate_result_fetcher
 from pyathena.util import (
     RetryConfig,
     _get_error_code,
@@ -201,6 +202,11 @@ class BaseCursor(metaclass=ABCMeta):
     # Whether the cursor runs its queries as UNLOAD; the Arrow, pandas, and Polars
     # cursors set it from their ``unload`` option.
     _unload: bool = False
+    # The result fetchers (see pyathena.result_fetcher) that the cursor's result set
+    # reads its rows with; the cursors whose result sets read result files extend it.
+    _result_fetchers: ClassVar[frozenset[ResultFetcher]] = frozenset({"GetQueryResults"})
+    # The result fetcher of the queries of the cursor; execute() can override it.
+    _result_fetcher: ResultFetcher = "auto"
 
     def __init__(
         self,
@@ -221,6 +227,7 @@ class BaseCursor(metaclass=ABCMeta):
         result_reuse_minutes: int,
         on_start_query_execution: Callable[[str], None] | None = None,
         on_poll: OnPollCallback | None = None,
+        result_fetcher: ResultFetcher = "auto",
     ) -> None:
         """Initialize the cursor with the settings it uses to run queries.
 
@@ -245,7 +252,13 @@ class BaseCursor(metaclass=ABCMeta):
                 waits for the query, by cursors whose ``execute()`` supports it.
             on_poll: Callback invoked once per poll iteration with the current
                 execution object.
+            result_fetcher: Where the result sets read the rows of the queries from;
+                see :mod:`pyathena.result_fetcher`. ``execute()`` can override it.
+
+        Raises:
+            ProgrammingError: If ``result_fetcher`` is not a result fetcher.
         """
+        validate_result_fetcher(result_fetcher)
         super().__init__()
         self._connection = connection
         self._converter = converter
@@ -266,6 +279,7 @@ class BaseCursor(metaclass=ABCMeta):
         # the query id immediately through their execution model and do not invoke it.
         self._on_start_query_execution = on_start_query_execution
         self._on_poll = on_poll
+        self._result_fetcher = result_fetcher
         self._closed = False
 
     @staticmethod
@@ -348,6 +362,54 @@ class BaseCursor(metaclass=ABCMeta):
         """
         if self._unload and not engine.supports_unload:
             raise NotSupportedError(f"{engine.name} does not support the unload option.")
+
+    def _get_result_fetcher(self, options: ExecuteOptions) -> ResultFetcher:
+        """Return the result fetcher of a query: that of ``options``, or the cursor's.
+
+        Args:
+            options: The execution options of the query.
+
+        Returns:
+            The requested result fetcher.
+        """
+        return (
+            options.result_fetcher if options.result_fetcher is not None else self._result_fetcher
+        )
+
+    def _result_fetcher_arguments(self, options: ExecuteOptions) -> dict[str, Any]:
+        """Get the ``result_fetcher`` argument of the result set of a query.
+
+        It is left out for ``"auto"``, the default of the result sets, so that a
+        custom result set class with the earlier parameters still serves the
+        queries that do not choose a result fetcher.
+
+        Args:
+            options: The execution options of the query.
+
+        Returns:
+            The keyword arguments: ``result_fetcher``, or none.
+        """
+        result_fetcher = self._get_result_fetcher(options)
+        return {} if result_fetcher == "auto" else {"result_fetcher": result_fetcher}
+
+    def _check_result_fetcher(self, operation: str, options: ExecuteOptions) -> None:
+        """Reject a result fetcher that cannot serve the query, before it starts. No I/O.
+
+        Args:
+            operation: The query, wrapped in ``UNLOAD`` if the cursor wraps it.
+            options: The execution options of the query.
+
+        Raises:
+            ProgrammingError: If the result fetcher is unknown, the cursor's result set
+                does not read it, or it is ``"GetQueryResults"`` for a query wrapped in
+                ``UNLOAD``.
+        """
+        check_result_fetcher(
+            self._get_result_fetcher(options),
+            self._result_fetchers,
+            # As AthenaUnloadResultSetMetadataReader.is_unload tells an UNLOAD result.
+            unload_query=self._unload and operation.strip().upper().startswith("UNLOAD"),
+        )
 
     def _validate_execute_kwargs(
         self, kwargs: dict[str, Any], allowed: Collection[str] = ()
@@ -1493,7 +1555,8 @@ class BaseCursor(metaclass=ABCMeta):
         Raises:
             KeyboardInterrupt: If interrupted while starting the query; see
                 ``_start_execution()``.
-            ProgrammingError: If the formatter rejects the query or its parameters.
+            ProgrammingError: If the formatter rejects the query or its parameters, or
+                the result fetcher cannot serve the query.
             DatabaseError: If the ``StartQueryExecution`` request fails.
         """
         options = ExecuteOptions.resolve(options)
@@ -1502,6 +1565,7 @@ class BaseCursor(metaclass=ABCMeta):
         # for the engine.
         if not operation or not operation.strip():
             raise ProgrammingError("Query is none or empty.")
+        self._check_result_fetcher(operation, options)
         engine = self._resolve_engine_profile(options.work_group)
         query, execution_parameters = self._prepare_query(
             operation, parameters, options.paramstyle, engine

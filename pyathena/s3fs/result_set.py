@@ -21,6 +21,7 @@ from pyathena.error import OperationalError, ProgrammingError
 from pyathena.filesystem.s3 import S3FileSystem
 from pyathena.filesystem.s3_async import AioS3FileSystem
 from pyathena.model import AthenaQueryExecution
+from pyathena.result_fetcher import ResultFetcher
 from pyathena.result_set import AthenaResultSet
 from pyathena.s3fs.reader import AthenaCSVReader, CSVReader
 from pyathena.util import RetryConfig, override, parse_output_location
@@ -67,6 +68,7 @@ class AthenaS3FSResultSet(AthenaResultSet):
     # The block size of a CSV result file read with the background cache; see
     # _get_csv_open_options().
     CSV_BLOCK_SIZE: ClassVar[int] = 32 * 2**20
+    _result_fetchers: ClassVar[frozenset[ResultFetcher]] = frozenset({"GetQueryResults", "S3"})
 
     def __init__(
         self,
@@ -79,6 +81,7 @@ class AthenaS3FSResultSet(AthenaResultSet):
         csv_reader: CSVReaderType | None = None,
         filesystem_class: type[AbstractFileSystem] | None = None,
         result_set_type_hints: dict[str | int, str] | None = None,
+        result_fetcher: ResultFetcher = "auto",
         **kwargs,
     ) -> None:
         """Initialize the result set and prepare to read the query results.
@@ -101,10 +104,14 @@ class AthenaS3FSResultSet(AthenaResultSet):
                 PyAthena's ``S3FileSystem`` is used.
             result_set_type_hints: Athena type signatures for complex-type columns,
                 keyed by column name (case-insensitive) or zero-based column index.
+            result_fetcher: Where to read the rows from; see
+                :mod:`pyathena.result_fetcher`. The rows from ``GetQueryResults`` are
+                all read here.
             **kwargs: Additional keyword arguments, which are ignored.
 
         Raises:
-            ProgrammingError: If ``query_execution`` is not given.
+            ProgrammingError: If ``query_execution`` is not given, or the result
+                fetcher cannot serve the query.
             OperationalError: If reading the query results fails.
         """
         super().__init__(
@@ -114,6 +121,7 @@ class AthenaS3FSResultSet(AthenaResultSet):
             arraysize=1,  # Fetch one row to retrieve metadata
             retry_config=retry_config,
             result_set_type_hints=result_set_type_hints,
+            result_fetcher=result_fetcher,
         )
         # Save pre-fetched rows (from Athena API) in case CSV reading is not available
         pre_fetched_rows = list(self._rows)
@@ -125,10 +133,10 @@ class AthenaS3FSResultSet(AthenaResultSet):
         self._fs = self._create_s3_file_system()
         self._csv_reader: CSVReader | None = None
 
-        if self.state == AthenaQueryExecution.STATE_SUCCEEDED and self.output_location:
+        if self.state == AthenaQueryExecution.STATE_SUCCEEDED and self._result_file_location:
             self._init_csv_reader()
         elif self.state == AthenaQueryExecution.STATE_SUCCEEDED:
-            # Managed query result storage: no output_location, use API.
+            # No result file to read, as with managed query result storage: use the API.
             # The converter reads text values, as from the CSV result file.
             rows = self._fetch_all_rows(self._converter)
             self._rows.extend(rows)

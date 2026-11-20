@@ -9,6 +9,7 @@ from collections.abc import AsyncGenerator, Callable, Iterable
 from typing import (
     TYPE_CHECKING,
     Any,
+    ClassVar,
     cast,
 )
 
@@ -23,6 +24,7 @@ from pyathena.pandas.converter import (
     DefaultPandasUnloadTypeConverter,
 )
 from pyathena.pandas.result_set import AthenaPandasResultSet, PandasDataFrameIterator
+from pyathena.result_fetcher import ResultFetcher
 from pyathena.result_set import AthenaResultSet
 from pyathena.util import override
 
@@ -47,6 +49,8 @@ class AioPandasCursor(WithAsyncFetch):
         ...     await cursor.execute("SELECT * FROM my_table")
         ...     df = await cursor.as_pandas()
     """
+
+    _result_fetchers: ClassVar[frozenset[ResultFetcher]] = AthenaPandasResultSet._result_fetchers
 
     def __init__(
         self,
@@ -154,6 +158,7 @@ class AioPandasCursor(WithAsyncFetch):
         quoting: int = 1,
         on_start_query_execution: Callable[[str], None] | None = None,
         result_set_type_hints: dict[str | int, str] | None = None,
+        result_fetcher: ResultFetcher | None = None,
         options: ExecuteOptions | None = None,
         **kwargs,
     ) -> AioPandasCursor:
@@ -177,6 +182,9 @@ class AioPandasCursor(WithAsyncFetch):
                 reusable query ID is found through ``cache_size``.
             result_set_type_hints: Athena type signatures for complex-type columns,
                 keyed by column name (case-insensitive) or zero-based column index.
+            result_fetcher: Where to read the rows from: ``"auto"``,
+                ``"GetQueryResults"``, or ``"S3"`` (see :mod:`pyathena.result_fetcher`);
+                the cursor's setting if None.
             options: Shared execution options as an
                 :class:`~pyathena.options.ExecuteOptions` instance. Individual
                 keyword arguments take precedence over ``options`` fields.
@@ -206,6 +214,7 @@ class AioPandasCursor(WithAsyncFetch):
             paramstyle=paramstyle,
             on_start_query_execution=on_start_query_execution,
             result_set_type_hints=result_set_type_hints,
+            result_fetcher=result_fetcher,
         )
         operation, unload_location = self._prepare_unload(operation, options.s3_staging_dir)
         self.query_id = await self._execute(
@@ -241,6 +250,7 @@ class AioPandasCursor(WithAsyncFetch):
                         "auto_optimize_chunksize", self._auto_optimize_chunksize
                     ),
                     result_set_type_hints=options.result_set_type_hints,
+                    **self._result_fetcher_arguments(options),
                     **kwargs,
                 )
             )

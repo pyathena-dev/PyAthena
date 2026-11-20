@@ -1,0 +1,330 @@
+# Copyright 2026 The PyAthena authors
+#
+# Licensed under the MIT License.
+# See LICENSE or https://opensource.org/licenses/MIT.
+#
+# SPDX-License-Identifier: MIT
+
+import logging
+from contextlib import contextmanager
+from datetime import UTC, datetime
+from unittest.mock import patch
+
+import pytest
+
+from pyathena.aio.arrow.cursor import AioArrowCursor
+from pyathena.aio.connection import AioConnection
+from pyathena.aio.cursor import AioCursor
+from pyathena.aio.pandas.cursor import AioPandasCursor
+from pyathena.aio.polars.cursor import AioPolarsCursor
+from pyathena.aio.s3fs.cursor import AioS3FSCursor
+from pyathena.arrow.async_cursor import AsyncArrowCursor
+from pyathena.arrow.cursor import ArrowCursor
+from pyathena.connection import Connection
+from pyathena.cursor import Cursor
+from pyathena.error import ProgrammingError
+from pyathena.options import ExecuteOptions
+from pyathena.pandas.async_cursor import AsyncPandasCursor
+from pyathena.pandas.cursor import PandasCursor
+from pyathena.polars.async_cursor import AsyncPolarsCursor
+from pyathena.polars.cursor import PolarsCursor
+from pyathena.s3fs.async_cursor import AsyncS3FSCursor
+from pyathena.s3fs.cursor import S3FSCursor
+from tests.pyathena.util import (
+    EVENT_TIMEOUT,
+    FAILED_EXECUTION_RESPONSES,
+    succeeded_query_execution_data,
+)
+
+_OUTPUT_LOCATION = "s3://bucket/path/query-id.csv"
+_DDL_OUTPUT_LOCATION = "s3://bucket/path/query-id.txt"
+_LABELS = {"Data": [{"VarCharValue": "a"}]}
+_FALLBACK_WARNING = "Falling back to GetQueryResults API"
+
+# The cursors whose result sets read result files, and so read "S3" and "GetQueryResults".
+_FILE_CURSORS = [S3FSCursor, ArrowCursor, PandasCursor, PolarsCursor]
+
+
+def _connection(connection_class=Connection, **kwargs):
+    """Build a connection with placeholder settings; building it sends no request."""
+    return connection_class(
+        region_name="us-east-1",
+        s3_staging_dir="s3://bucket/path/",
+        aws_access_key_id="access_key",
+        aws_secret_access_key="secret_key",
+        **kwargs,
+    )
+
+
+def _responses(output_location, query="SELECT 1"):
+    """Build the responses of a query that succeeds with one integer column ``a`` = 1.
+
+    Args:
+        output_location: The output location of the query, or None, as with managed
+            query results.
+        query: The query, as the query execution reports it.
+
+    Returns:
+        The response to each operation name. ``GetQueryResults`` returns the column
+        labels and the row, and the result file on S3 is empty.
+    """
+    query_execution = succeeded_query_execution_data("query-id", query, datetime.now(UTC))
+    if output_location:
+        query_execution["ResultConfiguration"] = {"OutputLocation": output_location}
+    return {
+        **FAILED_EXECUTION_RESPONSES,
+        "GetQueryExecution": {"QueryExecution": query_execution},
+        "GetQueryResults": {
+            "ResultSet": {
+                "ResultSetMetadata": {
+                    "ColumnInfo": [
+                        {
+                            "Name": "a",
+                            "Type": "integer",
+                            "Precision": 10,
+                            "Scale": 0,
+                            "Nullable": "UNKNOWN",
+                        }
+                    ]
+                },
+                # A DDL result has no row of column labels, and its result file is a .txt;
+                # it has two rows, so that a lost first row is not restored from the
+                # page that S3FS reads with the metadata.
+                "Rows": (
+                    [{"Data": [{"VarCharValue": "1"}]}, {"Data": [{"VarCharValue": "2"}]}]
+                    if output_location and output_location.endswith(".txt")
+                    else [_LABELS, {"Data": [{"VarCharValue": "1"}]}]
+                ),
+            }
+        },
+        "HeadObject": {"ContentLength": 0},
+    }
+
+
+@contextmanager
+def _answered(connection, output_location, query="SELECT 1"):
+    """Answer the Athena and S3 requests of a connection without AWS, and record them.
+
+    Args:
+        connection: The connection.
+        output_location: The output location of the query, or None.
+        query: The query, as the query execution reports it.
+
+    Yields:
+        The operation name and parameters of each request, in order.
+    """
+    responses = _responses(output_location, query)
+    requests = []
+
+    def answer(operation, parameters):
+        requests.append((operation, parameters))
+        response = responses[operation]
+        if operation == "GetQueryResults":
+            # A page holds at most MaxResults rows, counting the column labels.
+            result_set = response["ResultSet"]
+            rows = result_set["Rows"][: parameters["MaxResults"]]
+            response = {**response, "ResultSet": {**result_set, "Rows": rows}}
+        return response
+
+    with (
+        patch.object(connection.client, "_make_api_call", side_effect=answer),
+        patch.object(connection.s3_client, "_make_api_call", side_effect=answer),
+    ):
+        yield requests
+
+
+def _row_source(requests):
+    """Tell where a result set read its rows from, from the requests that it sent.
+
+    Every result set reads its metadata with a ``GetQueryResults`` request of one row,
+    or with the first page of its rows. The rows are read from ``GetQueryResults``
+    with pages of 1,000 rows, and from S3 starting with ``HeadObject`` on the result
+    file.
+
+    Args:
+        requests: The recorded requests.
+
+    Returns:
+        ``"GetQueryResults"``, ``"S3"``, or None if it read from neither.
+    """
+    operations = [operation for operation, _ in requests]
+    pages = [
+        parameters
+        for operation, parameters in requests
+        if operation == "GetQueryResults" and parameters["MaxResults"] > 1
+    ]
+    if "HeadObject" in operations:
+        assert not pages
+        return "S3"
+    return "GetQueryResults" if pages else None
+
+
+def _fetched_values(cursor):
+    """Fetch the rows of a cursor as plain tuples."""
+    return [tuple(row) for row in cursor.fetchall()]
+
+
+@pytest.mark.parametrize("cursor_class", _FILE_CURSORS)
+@pytest.mark.parametrize(
+    ("result_fetcher", "output_location", "source", "warns"),
+    [
+        ("auto", _OUTPUT_LOCATION, "S3", False),
+        ("auto", None, "GetQueryResults", True),
+        ("GetQueryResults", _OUTPUT_LOCATION, "GetQueryResults", False),
+        ("GetQueryResults", None, "GetQueryResults", False),
+        ("S3", _OUTPUT_LOCATION, "S3", False),
+    ],
+)
+def test_file_result_set_reads_rows_from_selected_source(
+    cursor_class, result_fetcher, output_location, source, warns, caplog
+):
+    conn = _connection()
+    cursor = conn.cursor(cursor_class)
+    with caplog.at_level(logging.WARNING), _answered(conn, output_location) as requests:
+        cursor.execute("SELECT 1", result_fetcher=result_fetcher)
+        values = _fetched_values(cursor)
+    assert _row_source(requests) == source
+    # The result file is empty; GetQueryResults has the row.
+    assert values == ([(1,)] if source == "GetQueryResults" else [])
+    assert (_FALLBACK_WARNING in caplog.text) is warns
+
+
+@pytest.mark.parametrize("cursor_class", _FILE_CURSORS)
+def test_get_query_results_reads_ddl_result_with_txt_output(cursor_class):
+    # The rows from GetQueryResults are read as CSV, not as the tab-separated .txt file.
+    conn = _connection()
+    cursor = conn.cursor(cursor_class)
+    with _answered(conn, _DDL_OUTPUT_LOCATION, "SHOW TABLES") as requests:
+        cursor.execute("SHOW TABLES", result_fetcher="GetQueryResults")
+        values = _fetched_values(cursor)
+    assert _row_source(requests) == "GetQueryResults"
+    assert values == [(1,), (2,)]
+
+
+@pytest.mark.parametrize("cursor_class", _FILE_CURSORS)
+def test_s3_without_output_location_raises(cursor_class):
+    conn = _connection()
+    cursor = conn.cursor(cursor_class)
+    with (
+        _answered(conn, None) as requests,
+        pytest.raises(ProgrammingError),
+    ):
+        cursor.execute("SELECT 1", result_fetcher="S3")
+    operations = [operation for operation, _ in requests]
+    assert "StartQueryExecution" in operations
+    assert "GetQueryResults" not in operations
+
+
+@pytest.mark.parametrize("result_fetcher", ["auto", "GetQueryResults"])
+def test_row_result_set_reads_get_query_results(result_fetcher):
+    conn = _connection()
+    cursor = conn.cursor(Cursor)
+    with _answered(conn, _OUTPUT_LOCATION):
+        cursor.execute("SELECT 1", result_fetcher=result_fetcher)
+        values = _fetched_values(cursor)
+    assert values == [(1,)]
+
+
+@pytest.mark.parametrize(
+    ("cursor_class", "kwargs", "result_fetcher"),
+    [
+        # Cursor does not read result files.
+        (Cursor, {}, "S3"),
+        (ArrowCursor, {}, "bogus"),
+        # The SELECT is wrapped in UNLOAD, whose result is read from its Parquet files.
+        (ArrowCursor, {"unload": True}, "GetQueryResults"),
+    ],
+)
+def test_unservable_result_fetcher_raises_before_query_starts(cursor_class, kwargs, result_fetcher):
+    conn = _connection()
+    cursor = conn.cursor(cursor_class, **kwargs)
+    with _answered(conn, _OUTPUT_LOCATION) as requests, pytest.raises(ProgrammingError):
+        cursor.execute("SELECT 1", result_fetcher=result_fetcher)
+    assert requests == []
+
+
+def test_get_query_results_on_unload_cursor_for_unwrapped_query():
+    # Only SELECT and WITH are wrapped in UNLOAD; other statements have GetQueryResults rows.
+    conn = _connection()
+    cursor = conn.cursor(ArrowCursor, unload=True)
+    with _answered(conn, _OUTPUT_LOCATION, "SHOW TABLES") as requests:
+        cursor.execute("SHOW TABLES", result_fetcher="GetQueryResults")
+        values = _fetched_values(cursor)
+    assert _row_source(requests) == "GetQueryResults"
+    assert values == [(1,)]
+
+
+@pytest.mark.parametrize(
+    ("connect_value", "cursor_value", "execute_kwargs", "source"),
+    [
+        ("GetQueryResults", None, {}, "GetQueryResults"),
+        ("GetQueryResults", "S3", {}, "S3"),
+        ("S3", "S3", {"result_fetcher": "GetQueryResults"}, "GetQueryResults"),
+        (
+            "S3",
+            None,
+            {"options": ExecuteOptions(result_fetcher="GetQueryResults")},
+            "GetQueryResults",
+        ),
+        (
+            "S3",
+            None,
+            {"options": ExecuteOptions(result_fetcher="GetQueryResults"), "result_fetcher": "S3"},
+            "S3",
+        ),
+    ],
+)
+def test_result_fetcher_precedence(connect_value, cursor_value, execute_kwargs, source):
+    conn = _connection(result_fetcher=connect_value)
+    cursor_kwargs = {"result_fetcher": cursor_value} if cursor_value else {}
+    cursor = conn.cursor(ArrowCursor, **cursor_kwargs)
+    with _answered(conn, _OUTPUT_LOCATION) as requests:
+        cursor.execute("SELECT 1", **execute_kwargs)
+    assert _row_source(requests) == source
+
+
+@pytest.mark.parametrize(
+    "cursor_class", [AsyncArrowCursor, AsyncPandasCursor, AsyncPolarsCursor, AsyncS3FSCursor]
+)
+def test_async_cursor_passes_result_fetcher(cursor_class):
+    conn = _connection()
+    cursor = conn.cursor(cursor_class)
+    try:
+        with _answered(conn, _OUTPUT_LOCATION) as requests:
+            _, future = cursor.execute("SELECT 1", result_fetcher="GetQueryResults")
+            future.result(EVENT_TIMEOUT)
+    finally:
+        cursor.close(wait=True)
+    assert _row_source(requests) == "GetQueryResults"
+
+
+async def test_aio_cursor_rejects_unservable_result_fetcher_before_query_starts():
+    conn = _connection(AioConnection)
+    cursor = conn.cursor(AioCursor)
+    with (
+        _answered(conn, _OUTPUT_LOCATION) as requests,
+        pytest.raises(ProgrammingError),
+    ):
+        await cursor.execute("SELECT 1", result_fetcher="S3")
+    assert requests == []
+
+
+@pytest.mark.parametrize(
+    "cursor_class", [AioArrowCursor, AioPandasCursor, AioPolarsCursor, AioS3FSCursor]
+)
+async def test_aio_cursor_passes_result_fetcher(cursor_class):
+    conn = _connection(AioConnection)
+    cursor = conn.cursor(cursor_class)
+    with _answered(conn, _OUTPUT_LOCATION) as requests:
+        await cursor.execute("SELECT 1", result_fetcher="GetQueryResults")
+    assert _row_source(requests) == "GetQueryResults"
+
+
+def test_connect_rejects_unknown_result_fetcher():
+    with pytest.raises(ProgrammingError):
+        _connection(result_fetcher="bogus")
+
+
+def test_cursor_rejects_unknown_result_fetcher():
+    with pytest.raises(ProgrammingError):
+        _connection().cursor(result_fetcher="bogus")

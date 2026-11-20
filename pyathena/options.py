@@ -13,6 +13,8 @@ from collections.abc import Callable
 from dataclasses import dataclass, replace
 from typing import Any
 
+from pyathena.result_fetcher import ResultFetcher
+
 
 @dataclass(frozen=True)
 class ExecuteOptions:
@@ -68,6 +70,9 @@ class ExecuteOptions:
             keyed by column name (case-insensitive) or zero-based column index.
             For example:
             ``{"tags": "array(varchar)", "metadata": "map(varchar, integer)"}``
+        result_fetcher: Where to read the rows of the query from: ``"auto"``,
+            ``"GetQueryResults"``, or ``"S3"`` (see :mod:`pyathena.result_fetcher`).
+            None (default) falls back to the cursor's setting.
     """
 
     work_group: str | None = None
@@ -79,6 +84,7 @@ class ExecuteOptions:
     paramstyle: str | None = None
     on_start_query_execution: Callable[[str], None] | None = None
     result_set_type_hints: dict[str | int, str] | None = None
+    result_fetcher: ResultFetcher | None = None
 
     @classmethod
     def resolve(cls, options: ExecuteOptions | None, **overrides: Any) -> ExecuteOptions:
