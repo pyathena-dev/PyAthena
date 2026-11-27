@@ -14,7 +14,7 @@ from typing import (
 from pyathena import DataError, OperationalError
 from pyathena.arrow.converter import _to_null, _to_timestamp
 from pyathena.arrow.util import to_column_info
-from pyathena.converter import Converter, _to_default
+from pyathena.converter import _TIMESTAMP_TYPES, Converter, _to_default
 from pyathena.filesystem.reader import ReadAheadStream
 from pyathena.model import AthenaQueryExecution
 from pyathena.result_fetcher import ResultFetcher
@@ -427,15 +427,24 @@ class AthenaArrowResultSet(AthenaResultSet):
         timestamp_types = {
             i: dtype
             for i, (name, d) in enumerate(zip(column_names, description, strict=True))
-            if d[1] == "timestamp" and isinstance(dtype := column_types.get(name), pa.TimestampType)
+            if d[1] in _TIMESTAMP_TYPES
+            and isinstance(dtype := column_types.get(name), pa.TimestampType)
         }
-        binary_columns = {i for i, d in enumerate(description) if d[1] == "varbinary"}
+        binary_columns = {i for i, d in enumerate(description) if d[1] in ("varbinary", "blob")}
         # Athena never writes an empty string for these types, so an empty string in
         # their text columns is NULL.
         null_text_columns = {
             i
             for i, d in enumerate(description)
-            if d[1] in ("time", "time with time zone", "timestamp with time zone")
+            if d[1]
+            in (
+                "time",
+                "time with time zone",
+                "timestamp with time zone",
+                "hugeint",
+                "uhugeint",
+                "bit",
+            )
         }
         if length and result_file and result_file.endswith(".txt"):
             read_opts = csv.ReadOptions(

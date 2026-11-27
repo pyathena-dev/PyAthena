@@ -12,7 +12,7 @@ import random
 import string
 import time
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime
+from datetime import UTC, datetime
 from decimal import Decimal
 from unittest.mock import MagicMock, patch
 
@@ -42,6 +42,15 @@ from tests.pyathena.util import (
 
 # Polars 2.0 reads INT96 at the time unit of the read schema; Polars 1.x at nanoseconds.
 _POLARS_2 = int(pl.__version__.split(".")[0]) >= 2
+
+
+class _UTCTimestampTextConverter(DefaultPolarsTypeConverter):
+    """Read varchar columns as UTC timestamps."""
+
+    def get_dtype(self, type_, precision=0, scale=0):
+        if type_ == "varchar":
+            return pl.Datetime("us", "UTC")
+        return super().get_dtype(type_, precision, scale)
 
 
 class TestPolarsCursor:
@@ -174,6 +183,19 @@ class TestPolarsCursor:
         row = polars_cursor.fetchone()
         assert row == temporal.fetched_row(unload)
         assert temporal.zones(row) == temporal.zones(temporal.fetched_row(unload))
+
+    def test_timestamp_dtype_of_text_column_chunked(self):
+        # Only Athena timestamp columns are read as text and cut to their unit; a
+        # varchar column that a converter reads as a timestamp keeps its offset.
+        with (
+            contextlib.closing(connect()) as conn,
+            conn.cursor(
+                PolarsCursor, converter=_UTCTimestampTextConverter(), chunksize=1
+            ) as cursor,
+        ):
+            cursor.execute("SELECT '2024-01-02 03:04:05.123456+02:00' AS v")
+            values = [v for chunk in cursor.iter_chunks() for v in chunk["v"].to_list()]
+        assert values == [datetime(2024, 1, 2, 1, 4, 5, 123456, tzinfo=UTC)]
 
     @pytest.mark.parametrize("polars_cursor", [{"cursor_kwargs": {"chunksize": 1}}], indirect=True)
     def test_temporal_types_chunked(self, polars_cursor):

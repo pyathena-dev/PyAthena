@@ -58,6 +58,8 @@ _READ_FAILED_MESSAGE = "PandasDataFrameIterator cannot be read after a failed re
 # The Athena types whose CSV text AthenaPandasResultSet reads as text and converts after
 # reading; see _TemporalConverter.
 _CSV_TEMPORAL_TYPES = ("timestamp", "date", "timestamp with time zone", "time")
+# The Athena binary types whose NULL and empty values the CSV stream keeps apart.
+_BINARY_TYPES = frozenset({"varbinary", "blob"})
 # A timestamp's text up to its sixth fractional digit, for years of four digits.
 _TIMESTAMP_TEXT_LENGTH = len("2000-01-01 00:00:00.000000")
 
@@ -485,9 +487,10 @@ def _to_utc_timestamps(values: Series) -> Series:
     the other cursors, a local time that the zone repeats or skips is not converted.
 
     Args:
-        values: The text values, a local time followed by a zone name or a ``+HH:MM``
-            or ``-HH:MM`` offset, with missing values for NULL, or aware datetime
-            values.
+        values: The text values, a local time followed by a space and a zone name
+            or a ``+HH:MM`` or ``-HH:MM`` offset, as Athena engine version 3 writes
+            them, or directly by a ``+HH:MM`` or ``+HH`` offset, as Athena DuckDB
+            writes them, with missing values for NULL, or aware datetime values.
 
     Returns:
         The instants as ``datetime64[us, UTC]``, with NaT for NULL.
@@ -502,6 +505,9 @@ def _to_utc_timestamps(values: Series) -> Series:
     if values.dtype.kind == "M":
         return values.dt.tz_convert("UTC").dt.as_unit("us")
     text = values if isinstance(values.dtype, pd.StringDtype) else values.astype("string")
+    # Athena DuckDB writes the offset directly after the time; separate it as Athena
+    # engine version 3 does.
+    text = text.str.replace(r"(\d)([+-]\d{2}(?::\d{2})?)$", r"\1 \2", regex=True)
     # The local time before the last space, and the zone after it. pandas runs these
     # regular expressions in pyarrow for pyarrow-backed strings, without an object
     # per value.
@@ -1992,7 +1998,7 @@ class AthenaPandasResultSet(AthenaResultSet):
     def _can_preserve_binary_csv_nulls(self, read_csv_kwargs: dict[str, Any]) -> bool:
         """Whether CSV settings support distinguishing binary NULL from empty values."""
         return (
-            "varbinary" in self._converter.mappings
+            not _BINARY_TYPES.isdisjoint(self._converter.mappings)
             and "converters" not in self._kwargs
             and self._is_standard_csv_parsing(read_csv_kwargs)
         )
@@ -2142,7 +2148,9 @@ class AthenaPandasResultSet(AthenaResultSet):
 
         description = self.description or []
         binary_columns = {
-            i for i, d in enumerate(description) if d[1] == "varbinary" and labels[i] is not None
+            i
+            for i, d in enumerate(description)
+            if d[1] in _BINARY_TYPES and d[1] in self._converter.mappings and labels[i] is not None
         }
         if binary_columns:
             converters = read_csv_kwargs["converters"]

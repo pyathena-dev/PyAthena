@@ -13,6 +13,7 @@ from decimal import Decimal
 from random import randint
 from unittest.mock import MagicMock, patch
 
+import pandas as pd
 import pytest
 from botocore.exceptions import ClientError
 
@@ -45,10 +46,12 @@ from pyathena.error import (
     ProgrammingError,
 )
 from pyathena.model import AthenaQueryExecution
+from pyathena.pandas.cursor import PandasCursor
+from pyathena.polars.cursor import PolarsCursor
 from pyathena.result_set import AthenaDictResultSet
 from pyathena.util import RetryConfig, stop_retries_on
 from tests import ENV
-from tests.pyathena import temporal
+from tests.pyathena import DUCKDB_HUGEINT_MAX, DUCKDB_HUGEINT_MIN, DUCKDB_UHUGEINT_MAX, temporal
 from tests.pyathena.conftest import connect
 from tests.pyathena.tables import TABLES, VIEWS
 from tests.pyathena.util import (
@@ -2178,3 +2181,186 @@ class TestCursorAthenaDuckDB:
         ):
             cursor.execute("SELECT 1")
         assert cursor.query_id is None
+
+    @requires_duckdb
+    def test_converters(self):
+        with _duckdb_cursor(ENV.duckdb_work_group) as cursor:
+            cursor.execute(
+                f"""
+                SELECT
+                    true AS bo,
+                    1::TINYINT AS ti,
+                    1::SMALLINT AS si,
+                    1::INTEGER AS i,
+                    1::BIGINT AS bi,
+                    CAST('{DUCKDB_HUGEINT_MAX}' AS HUGEINT) AS hi,
+                    CAST('{DUCKDB_UHUGEINT_MAX}' AS UHUGEINT) AS uhi,
+                    255::UTINYINT AS uti,
+                    65535::USMALLINT AS usi,
+                    4294967295::UINTEGER AS ui,
+                    18446744073709551615::UBIGINT AS ubi,
+                    1.5::FLOAT AS f,
+                    1.5::DOUBLE AS d,
+                    12.3456::DECIMAL(10,4) AS dec,
+                    'x' AS s,
+                    '\\x01\\x02'::BLOB AS bin,
+                    DATE '2024-01-02' AS dt,
+                    TIMESTAMP '2024-01-02 03:04:05.123456' AS ts,
+                    TIMESTAMP_S '2024-01-02 03:04:05' AS ts_s,
+                    TIMESTAMP_MS '2024-01-02 03:04:05.123' AS ts_ms,
+                    TIMESTAMP_NS '2024-01-02 03:04:05.123456789' AS ts_ns,
+                    TIMESTAMPTZ '2024-01-02 03:04:05.123+00' AS tstz,
+                    TIME '03:04:05.123456' AS t,
+                    TIMETZ '03:04:05.123456+05:30' AS timetz,
+                    [1, 2, 3] AS arr,
+                    MAP(['k'], [1]) AS m,
+                    {{'x': 1, 'y': 'y'}} AS st,
+                    uuid() AS u,
+                    INTERVAL 1 DAY AS iv,
+                    '101'::BIT AS bit,
+                    NULL AS n
+                """
+            )
+            names = [d[0] for d in cursor.description]
+            types = [d[1] for d in cursor.description]
+            row = dict(zip(names, cursor.fetchone(), strict=True))
+
+        assert types == [
+            "boolean",
+            "tinyint",
+            "smallint",
+            "integer",
+            "bigint",
+            "hugeint",
+            "uhugeint",
+            "utinyint",
+            "usmallint",
+            "uinteger",
+            "ubigint",
+            "float",
+            "double",
+            "decimal",
+            "varchar",
+            "blob",
+            "date",
+            "timestamp",
+            "timestamp_s",
+            "timestamp_ms",
+            "timestamp_ns",
+            "timestamp with time zone",
+            "time",
+            "time with time zone",
+            "array",
+            "map",
+            "struct",
+            "uuid",
+            "interval",
+            "bit",
+            "null",
+        ]
+        # The new type codes compare equal to the DB API type objects.
+        assert [types[names.index(n)] for n in ("hi", "uhi", "uti", "usi", "ui", "ubi")] == [
+            NUMBER
+        ] * 6
+        assert [types[names.index(n)] for n in ("ts_s", "ts_ms", "ts_ns")] == [DATETIME] * 3
+        assert (types[names.index("bin")], types[names.index("st")]) == (BINARY, STRING)
+        assert [types[names.index(n)] for n in ("u", "iv", "bit")] == [STRING] * 3
+        assert uuid.UUID(row.pop("u"))
+        assert row == {
+            "bo": True,
+            "ti": 1,
+            "si": 1,
+            "i": 1,
+            "bi": 1,
+            "hi": Decimal(DUCKDB_HUGEINT_MAX),
+            "uhi": Decimal(DUCKDB_UHUGEINT_MAX),
+            "uti": 255,
+            "usi": 65535,
+            "ui": 4294967295,
+            "ubi": 18446744073709551615,
+            "f": 1.5,
+            "d": 1.5,
+            "dec": Decimal("12.3456"),
+            "s": "x",
+            "bin": b"\x01\x02",
+            "dt": date(2024, 1, 2),
+            "ts": datetime(2024, 1, 2, 3, 4, 5, 123456),
+            "ts_s": datetime(2024, 1, 2, 3, 4, 5),
+            "ts_ms": datetime(2024, 1, 2, 3, 4, 5, 123000),
+            "ts_ns": "2024-01-02 03:04:05.123456789",
+            "tstz": datetime(2024, 1, 2, 3, 4, 5, 123000, tzinfo=UTC),
+            "t": datetime(2024, 1, 1, 3, 4, 5, 123456).time(),
+            "timetz": datetime(
+                2024, 1, 1, 3, 4, 5, 123456, tzinfo=timezone(timedelta(hours=5, minutes=30))
+            ).timetz(),
+            "arr": [1, 2, 3],
+            # Untyped nested values are text, as on Athena engine version 3.
+            "m": {"k": "1"},
+            "st": {"x": "1", "y": "y"},
+            "iv": "1 day",
+            "bit": "101",
+            "n": None,
+        }
+
+    @pytest.mark.parametrize(
+        "work_group",
+        [
+            pytest.param(ENV.duckdb_work_group, id="managed", marks=requires_duckdb),
+            pytest.param(ENV.duckdb_s3_work_group, id="s3", marks=requires_duckdb_s3),
+        ],
+    )
+    @pytest.mark.parametrize("cursor_class", [ArrowCursor, PandasCursor, PolarsCursor])
+    def test_dataframe_cursor_converters(self, work_group, cursor_class):
+        # The DataFrame cursors read CSV: PyAthena writes it from GetQueryResults for
+        # managed results, and Athena writes the result file in the S3 workgroup.
+        with _duckdb_cursor(work_group, cursor_class=cursor_class) as cursor:
+            cursor.execute(
+                f"""
+                SELECT * FROM (
+                    VALUES
+                        (CAST('{DUCKDB_HUGEINT_MAX}' AS HUGEINT),
+                         CAST('{DUCKDB_UHUGEINT_MAX}' AS UHUGEINT),
+                         18446744073709551615::UBIGINT,
+                         '\\x01\\x02'::BLOB,
+                         TIMESTAMPTZ '2024-01-02 03:04:05.123456+00',
+                         TIMESTAMP_MS '2024-01-02 03:04:05.123',
+                         '00101'::BIT),
+                        (CAST('{DUCKDB_HUGEINT_MIN}' AS HUGEINT),
+                         0::UHUGEINT,
+                         0::UBIGINT,
+                         ''::BLOB,
+                         TIMESTAMPTZ '2024-01-02 03:04:05-03:30',
+                         TIMESTAMP_MS '2024-01-02 03:04:05',
+                         '1'::BIT),
+                        (NULL, NULL, NULL, NULL, NULL, NULL, NULL)
+                ) AS t(hi, uhi, ubi, bin, tstz, ts_ms, bit)
+                ORDER BY hi DESC NULLS LAST
+                """
+            )
+            rows = cursor.fetchall()
+
+        assert rows[:2] == [
+            (
+                Decimal(DUCKDB_HUGEINT_MAX),
+                Decimal(DUCKDB_UHUGEINT_MAX),
+                18446744073709551615,
+                b"\x01\x02",
+                datetime(2024, 1, 2, 3, 4, 5, 123456, tzinfo=UTC),
+                datetime(2024, 1, 2, 3, 4, 5, 123000),
+                "00101",
+            ),
+            (
+                Decimal(DUCKDB_HUGEINT_MIN),
+                Decimal(0),
+                0,
+                b"",
+                datetime(2024, 1, 2, 6, 34, 5, tzinfo=UTC),
+                datetime(2024, 1, 2, 3, 4, 5),
+                "1",
+            ),
+        ]
+        assert len(rows) == 3
+        # An empty BLOB and a NULL BLOB stay distinguishable, as for VARBINARY.
+        assert rows[2][3] is None
+        # pandas reports the other NULL values as NaN, NaT, or NA.
+        assert [None if pd.isna(v) else v for v in rows[2]] == [None] * 7

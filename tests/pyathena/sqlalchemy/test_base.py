@@ -83,6 +83,28 @@ def unique_s3tables_table_name(base: str) -> str:
 
 
 class TestAthenaDialect:
+    @pytest.mark.parametrize(
+        ("type_", "expected"),
+        [
+            ("BLOB", types.BINARY),
+            ("HUGEINT", types.DECIMAL),
+            ("UHUGEINT", types.DECIMAL),
+            ("UTINYINT", TINYINT),
+            ("USMALLINT", types.SMALLINT),
+            ("UINTEGER", types.INTEGER),
+            ("UBIGINT", types.BIGINT),
+            ("TIMESTAMP_S", types.TIMESTAMP),
+            ("TIMESTAMP_MS", types.TIMESTAMP),
+            ("TIMESTAMP_NS", types.TIMESTAMP),
+            ("UUID", types.String),
+            ("INTERVAL", types.String),
+            ("ENUM('a', 'b')", types.String),
+            ("BIT", types.String),
+        ],
+    )
+    def test_get_column_type_duckdb(self, type_, expected):
+        assert type(AthenaDialect()._get_column_type(type_)) is expected
+
     def test_bare_scheme_uses_rest_driver(self):
         # The bare awsathena entry point resolves to the REST dialect, like
         # awsathena+rest. Requires the package to be reinstalled (uv sync) so the

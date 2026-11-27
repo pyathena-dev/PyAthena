@@ -16,6 +16,9 @@ This section covers data type converters and parameter formatters.
 Type Converters
 ---------------
 
+Result type names in ``cursor.description`` are lowercase base names, such as
+``decimal`` for ``DECIMAL(10,2)`` and ``array`` for ``INTEGER[]`` on Athena DuckDB.
+
 .. autoclass:: pyathena.converter.Converter
    :members:
 

@@ -10,7 +10,9 @@ from typing import Any
 from pyathena.converter import (
     Converter,
     _to_binary,
+    _to_blob,
     _to_boolean,
+    _to_datetime,
     _to_datetime_with_tz,
     _to_decimal,
     _to_default,
@@ -22,10 +24,25 @@ from pyathena.util import override
 _logger = logging.getLogger(__name__)
 
 
+def _to_timestamp_ns(value: str | None) -> Any | None:
+    """Convert nanosecond timestamp text without reducing its precision."""
+    if value is None:
+        return None
+    import pandas as pd
+
+    return pd.Timestamp(value)
+
+
 _DEFAULT_PANDAS_CONVERTERS: dict[str, Callable[[str | None], Any | None]] = {
     "boolean": _to_boolean,
     "decimal": _to_decimal,
+    "hugeint": _to_decimal,
+    "uhugeint": _to_decimal,
+    "timestamp_s": _to_datetime,
+    "timestamp_ms": _to_datetime,
+    "timestamp_ns": _to_timestamp_ns,
     "varbinary": _to_binary,
+    "blob": _to_blob,
     "json": _to_json,
     "time with time zone": _to_time_with_tz,
     "timestamp with time zone": _to_datetime_with_tz,
@@ -76,6 +93,10 @@ class DefaultPandasTypeConverter(Converter):
                 "smallint": pd.Int64Dtype(),
                 "integer": pd.Int64Dtype(),
                 "bigint": pd.Int64Dtype(),
+                "utinyint": pd.UInt8Dtype(),
+                "usmallint": pd.UInt16Dtype(),
+                "uinteger": pd.UInt32Dtype(),
+                "ubigint": pd.UInt64Dtype(),
                 "float": float,
                 "real": float,
                 "double": float,
@@ -85,6 +106,8 @@ class DefaultPandasTypeConverter(Converter):
                 "array": str,
                 "map": str,
                 "row": str,
+                "struct": str,
+                "bit": str,
             }
         return self.__dtypes
 
