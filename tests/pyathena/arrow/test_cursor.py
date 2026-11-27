@@ -869,13 +869,16 @@ class TestArrowCursor:
 
     @pytest.mark.skipif(not ENV.duckdb_work_group, reason="No Athena DuckDB workgroup")
     def test_duckdb_null_hugeint(self):
-        # HUGEINT is read as text; NULL stays NULL in the Arrow table.
+        # HUGEINT and UHUGEINT are read as text; NULL stays NULL in the Arrow table.
         with (
             contextlib.closing(connect(work_group=ENV.duckdb_work_group)) as conn,
             conn.cursor(ArrowCursor) as cursor,
         ):
-            cursor.execute("SELECT * FROM (VALUES (1::HUGEINT), (NULL)) AS t(n)")
-            assert cursor.as_arrow().column("n").null_count == 1
+            cursor.execute(
+                "SELECT * FROM (VALUES (1::HUGEINT, 1::UHUGEINT), (NULL, NULL)) AS t(n, u)"
+            )
+            table = cursor.as_arrow()
+            assert (table.column("n").null_count, table.column("u").null_count) == (1, 1)
 
     @pytest.mark.parametrize(
         "arrow_cursor",

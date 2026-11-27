@@ -412,10 +412,6 @@ def _to_struct(varchar_value: str | None) -> dict[str, Any] | str | None:
         return {}
 
     try:
-        if inner.startswith("'") and (result := _parse_duckdb_struct(inner)) is not None:
-            # Athena DuckDB struct: {'a': 1, 'b': x}. Athena engine version 3 text that
-            # starts with a quote, such as {'a'=1}, falls through to its own formats.
-            return result
         if "=" in inner:
             # Named struct: {a=1, b=2}; if the helper had to give up
             # (or skip any pair), keep the original string
@@ -426,6 +422,26 @@ def _to_struct(varchar_value: str | None) -> dict[str, Any] | str | None:
     except Exception:
         # Keep the original string instead of silently dropping the value
         return varchar_value
+
+
+def _to_duckdb_struct(varchar_value: str | None) -> dict[str, Any] | str | None:
+    """Convert an Athena DuckDB STRUCT value to a dictionary.
+
+    Athena DuckDB reports ``struct`` and Athena engine version 3 reports ``row``, so
+    DuckDB's struct text, ``{'a': 1, 'b': x}``, is told apart from version 3 text by
+    the type. Other text, such as JSON from a cast, is converted as for ``row``.
+
+    Args:
+        varchar_value: The struct text, or None.
+
+    Returns:
+        The fields with text values, nested structs as dictionaries, the original
+        text if it cannot be parsed, or None.
+    """
+    if varchar_value is not None and varchar_value.startswith("{'") and varchar_value.endswith("}"):
+        result = _parse_duckdb_struct(varchar_value[1:-1].strip())
+        return result if result is not None else varchar_value
+    return _to_struct(varchar_value)
 
 
 _DUCKDB_STRUCT_FIELD_PATTERN: re.Pattern[str] = re.compile(
@@ -500,7 +516,7 @@ def _parse_duckdb_struct(inner: str) -> dict[str, Any] | None:
         if value == "NULL":
             result[key] = None
         elif value.startswith("{'") and value.endswith("}"):
-            result[key] = _to_struct(value)
+            result[key] = _to_duckdb_struct(value)
         else:
             result[key] = _unquote_duckdb(value)
     return result
@@ -700,7 +716,7 @@ _DEFAULT_CONVERTERS: dict[str, Callable[[str | None], Any | None]] = {
     "array": _to_array,
     "map": _to_map,
     "row": _to_struct,
-    "struct": _to_struct,
+    "struct": _to_duckdb_struct,
     "decimal": _to_decimal,
     "hugeint": _to_decimal,
     "uhugeint": _to_decimal,

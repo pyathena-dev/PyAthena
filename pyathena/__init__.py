@@ -55,9 +55,11 @@ class DBAPITypeObject(frozenset[str]):
 
 
 # https://docs.aws.amazon.com/athena/latest/ug/data-types.html
-# Athena DuckDB adds struct, blob, the unsigned and 128-bit integers, and the
-# timestamps of second, millisecond, and nanosecond precision.
-STRING: DBAPITypeObject = DBAPITypeObject(("char", "varchar", "map", "array", "row", "struct"))
+# Athena DuckDB adds struct, uuid, interval, bit, blob, the unsigned and 128-bit
+# integers, and the timestamps of second, millisecond, and nanosecond precision.
+STRING: DBAPITypeObject = DBAPITypeObject(
+    ("char", "varchar", "map", "array", "row", "struct", "uuid", "interval", "bit")
+)
 BINARY: DBAPITypeObject = DBAPITypeObject(("varbinary", "blob"))
 BOOLEAN: DBAPITypeObject = DBAPITypeObject(("boolean",))
 NUMBER: DBAPITypeObject = DBAPITypeObject(

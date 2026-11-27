@@ -1255,6 +1255,21 @@ class TestAthenaPandasResultSet:
         assert result_set.fetchone() == (expected,)
         assert type(result_set.as_pandas()["ts"].iloc[0]) is type(expected)
 
+    def test_time_zone_offsets_after_the_time(self, tmp_path):
+        """Athena DuckDB writes the offset directly after the time, as +HH or +HH:MM."""
+        data = (
+            '"tstz"\n'
+            '"2024-01-02 03:04:05.123456+00"\n'
+            '"2024-01-02 03:04:05-03:30"\n'
+            '"2024-01-02 03:04:05+05"\n'
+        )
+        result_set = _local_result_set(
+            LocalBucketFileSystem(tmp_path), [("tstz", "timestamp with time zone")], data
+        )
+        values = result_set.as_pandas()["tstz"].dt.tz_localize(None).to_numpy()
+        expected = ["2024-01-02T03:04:05.123456", "2024-01-02T06:34:05", "2024-01-01T22:04:05"]
+        np.testing.assert_array_equal(values, np.array(expected, dtype="datetime64[us]"))
+
     def test_time_zone_before_first_transition(self, tmp_path):
         """Local times before a zone's first transition convert by the zone's offset then.
 

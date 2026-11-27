@@ -2358,5 +2358,8 @@ class TestCursorAthenaDuckDB:
                 "1",
             ),
         ]
+        assert len(rows) == 3
         # An empty BLOB and a NULL BLOB stay distinguishable, as for VARBINARY.
+        assert rows[2][3] is None
+        # pandas reports the other NULL values as NaN, NaT, or NA.
         assert [None if pd.isna(v) else v for v in rows[2]] == [None] * 7

@@ -12,6 +12,7 @@ from pyathena.converter import (
     _to_blob,
     _to_datetime,
     _to_datetime_with_tz,
+    _to_duckdb_struct,
     _to_json,
     _to_map,
     _to_struct,
@@ -800,9 +801,19 @@ def test_to_datetime_with_tz_duckdb_offsets(value, expected):
             {"a": "x, y", "b": None, "c": "[1, 2]", "d": {"e": "it's"}},
         ),
         ("{'k': ''}", {"k": ""}),
-        # Athena engine version 3 text that starts with a quote keeps its own format.
-        ("{'a'=1}", {"'a'": "1"}),
     ],
 )
-def test_to_struct_duckdb(value, expected):
-    assert _to_struct(value) == expected
+def test_to_duckdb_struct(value, expected):
+    assert _to_duckdb_struct(value) == expected
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        ("{'a'=1}", {"'a'": "1"}),
+        ("{'a':x=1}", {"'a':x": "1"}),
+    ],
+)
+def test_to_struct_version_3_quoted_field_names(value, expected):
+    # Athena engine version 3 row text is not read as DuckDB struct text.
+    assert DefaultTypeConverter().convert("row", value) == expected

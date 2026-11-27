@@ -46,6 +46,12 @@ def test_duckdb_hugeint_converter():
     assert DefaultPandasTypeConverter().convert("hugeint", value) == Decimal(value)
 
 
+@pytest.mark.parametrize("type_", ["timestamp_s", "timestamp_ms"])
+def test_duckdb_timestamp_converters_read_empty_as_null(type_):
+    # pandas passes an empty string for a NULL field of a CSV column with a converter.
+    assert DefaultPandasTypeConverter().convert(type_, "") is None
+
+
 def test_duckdb_timestamp_ns_converter():
     value = "2024-01-02 03:04:05.123456789"
     assert DefaultPandasTypeConverter().convert("timestamp_ns", value) == pd.Timestamp(value)

@@ -78,13 +78,13 @@ def test_to_datetimes(dtype, microseconds, lazy):
         ("uinteger", pl.UInt32),
         ("ubigint", pl.UInt64),
         ("hugeint", pl.String),
+        ("timestamp_ms", pl.Datetime("ms")),
         ("timestamp_ns", pl.Datetime("ns")),
     ],
 )
 def test_duckdb_dtypes(type_, dtype):
-    # A bare pl.Datetime equals any Datetime, so the repr also checks the time unit.
-    result = DefaultPolarsTypeConverter().get_dtype(type_)
-    assert (result, repr(result)) == (dtype, repr(dtype))
+    # A bare pl.Datetime equals any Datetime, so is_() also checks the time unit.
+    assert dtype.is_(DefaultPolarsTypeConverter().get_dtype(type_))
 
 
 @pytest.mark.parametrize(
