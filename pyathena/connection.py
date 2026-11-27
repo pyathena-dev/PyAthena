@@ -329,7 +329,7 @@ class Connection(Generic[ConnectionCursor]):
             s3_config: Botocore Config options for the S3 client only, such as
                 ``max_pool_connections``. They are merged over ``config``.
             engine_version: The Athena engine to run the queries on, such as
-                ``"Athena DuckDB"``, sent as the ``EngineVersion`` of each
+                ``"DuckDB"``, sent as the ``EngineVersion`` of each
                 ``StartQueryExecution`` request; the workgroup's engine if None.
                 With it, the connection needs no ``GetWorkGroup`` call to know
                 the engine.
