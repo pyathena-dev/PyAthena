@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 from concurrent.futures import Future
 from multiprocessing import cpu_count
-from typing import Any, cast
+from typing import Any, ClassVar, cast
 
 from pyathena import ProgrammingError
 from pyathena.async_cursor import AsyncCursor
@@ -19,6 +19,7 @@ from pyathena.polars.converter import (
 from pyathena.polars.result_set import (
     AthenaPolarsResultSet,
 )
+from pyathena.result_fetcher import ResultFetcher
 from pyathena.util import override
 
 _logger = logging.getLogger(__name__)
@@ -61,6 +62,8 @@ class AsyncPolarsCursor(AsyncCursor):
         in S3 for optimal performance.
     """
 
+    _result_fetchers: ClassVar[frozenset[ResultFetcher]] = AthenaPolarsResultSet._result_fetchers
+
     def __init__(
         self,
         *,
@@ -80,7 +83,7 @@ class AsyncPolarsCursor(AsyncCursor):
         block_size: int | None = None,
         cache_type: str | None = None,
         chunksize: int | None = None,
-        s3_max_workers: int = (cpu_count() or 1) * 5,
+        s3_max_workers: int | None = None,
         **kwargs,
     ) -> None:
         """Initialize an AsyncPolarsCursor.
@@ -108,7 +111,10 @@ class AsyncPolarsCursor(AsyncCursor):
             chunksize: Number of rows per chunk for memory-efficient processing.
                       If specified, data is loaded lazily in chunks for all data
                       access methods including fetchone(), fetchmany(), and iter_chunks().
-            s3_max_workers: Maximum worker threads per S3 file reader.
+            s3_max_workers: The size of the request pool of the S3 filesystem
+                that reads the result files. If None, the
+                ``max_pool_connections`` of the connection's S3 client (10
+                unless set with ``s3_config``).
             **kwargs: Additional connection parameters.
 
         Example:
@@ -206,7 +212,7 @@ class AsyncPolarsCursor(AsyncCursor):
     def _result_set_arguments(
         self,
         query_execution: AthenaQueryExecution,
-        result_set_type_hints: dict[str | int, str] | None = None,
+        options: ExecuteOptions,
         unload_location: str | None = None,
         kwargs: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
@@ -216,8 +222,7 @@ class AsyncPolarsCursor(AsyncCursor):
 
         Args:
             query_execution: The query execution in a terminal state.
-            result_set_type_hints: Athena type signatures for complex-type columns,
-                keyed by column name (case-insensitive) or zero-based column index.
+            options: The execution options of the query.
             unload_location: The S3 location of the ``UNLOAD`` output.
             kwargs: Options of ``execute()`` for the result set and Polars.
 
@@ -237,7 +242,8 @@ class AsyncPolarsCursor(AsyncCursor):
             **self._metadata_reader_arguments(query_execution, unload_location, kwargs),
             converter=self._converter,
             arraysize=self._arraysize,
-            result_set_type_hints=result_set_type_hints,
+            result_set_type_hints=options.result_set_type_hints,
+            **self._result_fetcher_arguments(options),
             **rows,
         )
 
@@ -245,7 +251,7 @@ class AsyncPolarsCursor(AsyncCursor):
     def _collect_result_set(
         self,
         query_id: str,
-        result_set_type_hints: dict[str | int, str] | None = None,
+        options: ExecuteOptions,
         unload_location: str | None = None,
         kwargs: dict[str, Any] | None = None,
     ) -> AthenaPolarsResultSet:
@@ -253,8 +259,7 @@ class AsyncPolarsCursor(AsyncCursor):
 
         Args:
             query_id: The Athena query execution ID.
-            result_set_type_hints: Athena type signatures for complex-type columns,
-                keyed by column name (case-insensitive) or zero-based column index.
+            options: The execution options of the query.
             unload_location: The S3 location of the ``UNLOAD`` output.
             kwargs: Options of ``execute()`` for the result set and Polars.
 
@@ -267,9 +272,7 @@ class AsyncPolarsCursor(AsyncCursor):
         """
         query_execution = cast(AthenaQueryExecution, self._poll(query_id))
         return self._result_set_class(
-            **self._result_set_arguments(
-                query_execution, result_set_type_hints, unload_location, kwargs
-            )
+            **self._result_set_arguments(query_execution, options, unload_location, kwargs)
         )
 
     @override
@@ -286,6 +289,7 @@ class AsyncPolarsCursor(AsyncCursor):
         result_reuse_minutes: int | None = None,
         paramstyle: str | None = None,
         result_set_type_hints: dict[str | int, str] | None = None,
+        result_fetcher: ResultFetcher | None = None,
         options: ExecuteOptions | None = None,
         **kwargs,
     ) -> tuple[str, Future[AthenaPolarsResultSet | Any]]:
@@ -307,6 +311,9 @@ class AsyncPolarsCursor(AsyncCursor):
             paramstyle: Parameter style ('qmark' or 'pyformat').
             result_set_type_hints: Athena type signatures for complex-type columns,
                 keyed by column name (case-insensitive) or zero-based column index.
+            result_fetcher: Where to read the rows from: ``"auto"``,
+                ``"GetQueryResults"``, or ``"S3"`` (see :mod:`pyathena.result_fetcher`);
+                the cursor's setting if None.
             options: Shared execution options as an
                 :class:`~pyathena.options.ExecuteOptions` instance. Individual
                 keyword arguments take precedence over ``options`` fields.
@@ -339,6 +346,7 @@ class AsyncPolarsCursor(AsyncCursor):
             result_reuse_minutes=result_reuse_minutes,
             paramstyle=paramstyle,
             result_set_type_hints=result_set_type_hints,
+            result_fetcher=result_fetcher,
         )
         operation, unload_location = self._prepare_unload(operation, options.s3_staging_dir)
         query_id = self._execute(
@@ -351,7 +359,7 @@ class AsyncPolarsCursor(AsyncCursor):
             self._submit_result_set(
                 self._collect_result_set,
                 query_id,
-                options.result_set_type_hints,
+                options,
                 unload_location,
                 kwargs,
             ),

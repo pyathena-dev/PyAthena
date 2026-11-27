@@ -35,3 +35,6 @@ Callers of that helper can use ``pyathena.formatter._escape_trino`` instead.
 
 .. autoclass:: pyathena.formatter.DefaultParameterFormatter
    :members:
+
+.. autoclass:: pyathena.formatter.DuckDBParameterFormatter
+   :members:

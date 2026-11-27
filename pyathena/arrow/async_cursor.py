@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 from concurrent.futures import Future
 from multiprocessing import cpu_count
-from typing import Any, cast
+from typing import Any, ClassVar, cast
 
 from pyathena import ProgrammingError
 from pyathena.arrow.converter import (
@@ -19,6 +19,7 @@ from pyathena.async_cursor import AsyncCursor
 from pyathena.common import CursorIterator
 from pyathena.model import AthenaQueryExecution
 from pyathena.options import ExecuteOptions
+from pyathena.result_fetcher import ResultFetcher
 from pyathena.util import override
 
 _logger = logging.getLogger(__name__)
@@ -63,6 +64,8 @@ class AsyncArrowCursor(AsyncCursor):
         Parquet files in S3 for optimal Arrow compatibility. For Polars
         interoperability, polars must be installed separately.
     """
+
+    _result_fetchers: ClassVar[frozenset[ResultFetcher]] = AthenaArrowResultSet._result_fetchers
 
     def __init__(
         self,
@@ -188,7 +191,7 @@ class AsyncArrowCursor(AsyncCursor):
     def _result_set_arguments(
         self,
         query_execution: AthenaQueryExecution,
-        result_set_type_hints: dict[str | int, str] | None = None,
+        options: ExecuteOptions,
         unload_location: str | None = None,
         kwargs: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
@@ -198,8 +201,7 @@ class AsyncArrowCursor(AsyncCursor):
 
         Args:
             query_execution: The query execution in a terminal state.
-            result_set_type_hints: Athena type signatures for complex-type columns,
-                keyed by column name (case-insensitive) or zero-based column index.
+            options: The execution options of the query.
             unload_location: The S3 location of the ``UNLOAD`` output.
             kwargs: Options of ``execute()`` for the result set.
 
@@ -212,7 +214,8 @@ class AsyncArrowCursor(AsyncCursor):
             **self._metadata_reader_arguments(query_execution, unload_location, kwargs),
             converter=self._converter,
             arraysize=self._arraysize,
-            result_set_type_hints=result_set_type_hints,
+            result_set_type_hints=options.result_set_type_hints,
+            **self._result_fetcher_arguments(options),
             # The options that the reader did not take.
             **kwargs,
         )
@@ -221,7 +224,7 @@ class AsyncArrowCursor(AsyncCursor):
     def _collect_result_set(
         self,
         query_id: str,
-        result_set_type_hints: dict[str | int, str] | None = None,
+        options: ExecuteOptions,
         unload_location: str | None = None,
         kwargs: dict[str, Any] | None = None,
     ) -> AthenaArrowResultSet:
@@ -229,8 +232,7 @@ class AsyncArrowCursor(AsyncCursor):
 
         Args:
             query_id: The Athena query execution ID.
-            result_set_type_hints: Athena type signatures for complex-type columns,
-                keyed by column name (case-insensitive) or zero-based column index.
+            options: The execution options of the query.
             unload_location: The S3 location of the ``UNLOAD`` output.
             kwargs: Options of ``execute()`` for the result set.
 
@@ -243,9 +245,7 @@ class AsyncArrowCursor(AsyncCursor):
         """
         query_execution = cast(AthenaQueryExecution, self._poll(query_id))
         return self._result_set_class(
-            **self._result_set_arguments(
-                query_execution, result_set_type_hints, unload_location, kwargs
-            )
+            **self._result_set_arguments(query_execution, options, unload_location, kwargs)
         )
 
     @override
@@ -262,6 +262,7 @@ class AsyncArrowCursor(AsyncCursor):
         result_reuse_minutes: int | None = None,
         paramstyle: str | None = None,
         result_set_type_hints: dict[str | int, str] | None = None,
+        result_fetcher: ResultFetcher | None = None,
         options: ExecuteOptions | None = None,
         **kwargs,
     ) -> tuple[str, Future[AthenaArrowResultSet | Any]]:
@@ -279,6 +280,9 @@ class AsyncArrowCursor(AsyncCursor):
             paramstyle: Parameter style ('qmark' or 'pyformat').
             result_set_type_hints: Athena type signatures for complex-type columns,
                 keyed by column name (case-insensitive) or zero-based column index.
+            result_fetcher: Where to read the rows from: ``"auto"``,
+                ``"GetQueryResults"``, or ``"S3"`` (see :mod:`pyathena.result_fetcher`);
+                the cursor's setting if None.
             options: Shared execution options as an
                 :class:`~pyathena.options.ExecuteOptions` instance. Individual
                 keyword arguments take precedence over ``options`` fields.
@@ -305,6 +309,7 @@ class AsyncArrowCursor(AsyncCursor):
             result_reuse_minutes=result_reuse_minutes,
             paramstyle=paramstyle,
             result_set_type_hints=result_set_type_hints,
+            result_fetcher=result_fetcher,
         )
         operation, unload_location = self._prepare_unload(operation, options.s3_staging_dir)
         query_id = self._execute(
@@ -317,7 +322,7 @@ class AsyncArrowCursor(AsyncCursor):
             self._submit_result_set(
                 self._collect_result_set,
                 query_id,
-                options.result_set_type_hints,
+                options,
                 unload_location,
                 kwargs,
             ),

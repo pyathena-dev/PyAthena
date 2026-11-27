@@ -217,8 +217,8 @@ Native asyncio versions are available for all cursor types:
 | Cursor | Module | Result format |
 |--------|--------|---------------|
 | {ref}`AioPandasCursor <aio-pandas-cursor>` | `pyathena.aio.pandas.cursor` | pandas DataFrame |
-| {ref}`AioArrowCursor <aio-arrow-cursor>` | `pyathena.aio.arrow.cursor` | pyarrow Table |
-| {ref}`AioPolarsCursor <aio-polars-cursor>` | `pyathena.aio.polars.cursor` | polars DataFrame |
+| {ref}`AioArrowCursor <aio-arrow-cursor>` | `pyathena.aio.arrow.cursor` | PyArrow Table |
+| {ref}`AioPolarsCursor <aio-polars-cursor>` | `pyathena.aio.polars.cursor` | Polars DataFrame |
 | {ref}`AioS3FSCursor <aio-s3fs-cursor>` | `pyathena.aio.s3fs.cursor` | Row tuples (lightweight) |
 | {ref}`AioSparkCursor <aio-spark-cursor>` | `pyathena.aio.spark.cursor` | PySpark execution |
 
@@ -281,36 +281,42 @@ its coroutines run the blocking boto3 calls in threads that PyAthena owns, sized
 | | S3FileSystem | AioS3FileSystem |
 |---|---|---|
 | **Blocking calls** | Caller's thread | Thread pool of the filesystem |
-| **Parallelism** | `ThreadPoolExecutor` | `asyncio.gather` on a thread pool |
-| **File handles** | `S3File` with thread pool | `AioS3File` with `S3AioExecutor`; `AioS3StreamedFile` from `open_async()` |
-| **Bulk delete** | Thread pool per batch | `asyncio.gather` per batch |
-| **Multipart copy** | Thread pool per copy | Thread pool of the filesystem |
+| **Parallelism** | Request pool of the filesystem | `asyncio.gather` on a thread pool; requests in the request pool |
+| **File handles** | `S3File` with thread pool | `AioS3File` with thread pool; `AioS3StreamedFile` from `open_async()` |
+| **Bulk delete** | Request pool, `max_workers` requests at once | Request pool, `max_workers` requests at once |
+| **Multipart copy** | Request pool, `max_workers` requests per copy | Request pool, `max_workers` requests per copy |
 | **Best for** | Synchronous applications | Async frameworks (FastAPI, aiohttp, etc.) |
 
 ### Threads
 
-The threads of `AioS3FileSystem` belong to `S3AioThreadPool` instances, not to the
+The threads of `AioS3FileSystem` belong to `S3ThreadPool` instances, not to the
 default executor of the event loop, so `loop.set_default_executor()` neither limits nor
 blocks them:
 
 - The filesystem has a pool of `max_workers` threads for the blocking calls of its
-  coroutines, such as `_info()`, `_cat_file()`, the requests of `_rm()`, and the part
-  copies of multipart copies. A multipart copy runs at most the `max_workers` of the
-  call of its part copies at once, and the copies together run at most the
-  `max_workers` of the filesystem.
-- Each file opened with `open()` or `open_async()` has a pool of its own, sized by the
-  `max_workers` of the call.
+  coroutines, such as `_info()`, `_cat_file()`, `_put_file()`, and the completion and
+  cleanup of a multipart copy, and for the commit and abort of the files of
+  `open_async()`.
+- Its internal `S3FileSystem` has a request pool of `max_workers` threads for the
+  requests that these calls and the files run in parallel: the part copies of multipart
+  copies and their annotation copies, the DeleteObjects batches of `_rm()`, and the
+  range reads and parts of the files of `open()` and `open_async()`. A file or a copy
+  runs at most its own `max_workers` requests at once, and all of them together run at
+  most the `max_workers` of the filesystem.
+
+`max_workers` defaults to the `max_pool_connections` of the S3 client, 10 unless
+configured, as for `S3FileSystem`.
 
 The pools create threads as the calls need them, and each call runs with the caller's
 context variables, as with `asyncio.to_thread()`.
 In a forked child process, a pool creates new threads.
 
-`close()` releases the threads of the filesystem once no call runs or waits in them, and
+`close()` releases the threads of both pools once no call runs or waits in them, and
 so does the end of a `with` or `async with` block. Until then, calls, including those made
 after `close()`, run in those threads within `max_workers`, and the calls in progress,
 including the cleanup of a multipart copy, run to their end. The filesystem stays usable,
 also when other callers share it through fsspec's instance cache: a call after the release
-creates new threads. Files opened before keep their own threads. Without `close()`, the
+creates new threads. The requests of open files run to their end. Without `close()`, the
 threads are released when the filesystem is garbage collected, which a filesystem in
 fsspec's instance cache is not until `clear_instance_cache()`.
 
@@ -328,20 +334,34 @@ ends. A request that has already been sent still runs to its end in its thread. 
 requests that run to their end after a cancellation keep their retries: the commit of a
 file, the CompleteMultipartUpload request of a multipart copy, and the aborts of
 multipart uploads.
+The range reads of a file from `open_async()`, the DeleteObjects requests of `_rm()`, and the annotation
+copies of a multipart copy are waited for before the cancellation is raised, also when
+the shutdown of the event loop at the end of `asyncio.run()` cancels the coroutine; a
+second cancellation stops that wait.
 
 ### Executor strategy
 
 `S3FileSystem` and `S3File` use a pluggable executor abstraction (`S3Executor`) for
-parallel operations. Two implementations are provided:
+parallel operations. `S3ThreadPool` queues the calls in the order they were submitted
+and runs them in a pool of `max_workers` threads; in a forked child process, the pool
+creates new threads. `S3ThreadPoolExecutor` and `S3AioThreadPool` are aliases of `S3ThreadPool`.
+`S3AioExecutor` is kept for compatibility: it is an `S3ThreadPool` that ignores its
+`loop` argument, with a `DeprecationWarning` if one is given.
+`S3Executor.map()` and `S3Executor.map_async()` run a callable for each item in the
+executor and return the outcomes in the order of the items. With `stop_on_failure`,
+the default, the first failure cancels the calls that have not started, stops the
+retries of the running ones, and is raised once they have ended. A call that runs in an
+`S3ThreadPool` must not map on that pool, which would wait for the threads that the
+call holds; a scope of the filesystem runs such calls in the calling thread.
 
-- `S3ThreadPoolExecutor` — wraps `ThreadPoolExecutor` (default for sync usage)
-- `S3AioExecutor` — dispatches work via `asyncio.run_coroutine_threadsafe` to an
-  `S3AioThreadPool` of its own
+The file handles of `AioS3FileSystem.open()` run their multipart uploads and parallel
+range reads in the request pool of the filesystem, at most the `max_workers` of the
+file at once, as `S3File` does.
 
-`AioS3FileSystem` automatically uses `S3AioExecutor` for the file handles of `open()`,
-so multipart uploads and parallel range reads are dispatched through the event loop to
-a pool of `max_workers` threads of each file.
-An instance created with `asynchronous=True` has no event loop of its own, so its file handles use `S3ThreadPoolExecutor`.
+In a forked child process, create a new filesystem. A filesystem created in the parent
+keeps the parent's boto3 client, which is not meant to be shared across processes, and
+the event loop of the parent does not run in the child, so fsspec's synchronous methods
+of an `AioS3FileSystem` created in the parent, such as `ls()`, raise `RuntimeError` there.
 
 ### Async file handles
 
@@ -383,7 +403,10 @@ async with await fs.open_async("s3://my-bucket/data/file.bin", "rb") as f:
   upload; leaving the block with an exception after a cancelled final flush, while that
   abort runs, waits for it. An interrupt while the commit is being queued, such as a
   repeated Ctrl+C under `asyncio.run()`, closes the file without committing it and
-  aborts its multipart upload, if any.
+  aborts its multipart upload, if any. A further interrupt during that cleanup can leave
+  the multipart upload incomplete; the close still does not wait forever.
+- Closing a file, or leaving its `async with` block, waits for its range reads, commit,
+  and abort, also if the task is cancelled, and raises the cancellation after they end.
 - A file opened for writing must be closed with `await f.close()` or an `async with`
   block. A file that is garbage collected before it is closed or its commit has begun
   is not committed: it emits a `ResourceWarning`, and its multipart upload is aborted.

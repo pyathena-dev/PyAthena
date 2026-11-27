@@ -6,7 +6,8 @@ import logging
 import os
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
+from functools import partial
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -17,8 +18,10 @@ from typing import (
     overload,
 )
 
+import botocore.session
 from boto3.session import Session
 from botocore.config import Config
+from botocore.credentials import CredentialProvider, CredentialResolver, RefreshableCredentials
 from botocore.exceptions import ClientError
 
 import pyathena
@@ -32,9 +35,10 @@ from pyathena.engine import (
     get_engine_profile,
 )
 from pyathena.error import NotSupportedError, ProgrammingError
-from pyathena.formatter import DefaultParameterFormatter, Formatter
+from pyathena.formatter import Formatter
 from pyathena.glue import GlueMetadataClient
-from pyathena.util import RetryConfig, _is_throttling_error, retry_api_call
+from pyathena.result_fetcher import ResultFetcher, validate_result_fetcher
+from pyathena.util import RetryConfig, _is_throttling_error, retry_api_call, warn_deprecated
 
 if TYPE_CHECKING:
     from botocore.client import BaseClient
@@ -42,8 +46,39 @@ if TYPE_CHECKING:
 _logger = logging.getLogger(__name__)
 
 
+_FORMATTER_DEPRECATION = (
+    "The formatter argument is deprecated and will be removed in a future major "
+    "version. It is used on every engine; to change the formatter of one engine, "
+    "pass engine_profiles to connect(), such as "
+    "[dataclasses.replace(pyathena.engine.ENGINE_DUCKDB, formatter=...)]."
+)
+
+
 ConnectionCursor = TypeVar("ConnectionCursor", bound=BaseCursor)
 FunctionalCursor = TypeVar("FunctionalCursor", bound=BaseCursor)
+
+
+class _STSCredentialProvider(CredentialProvider):
+    """Provide a connection's STS credentials to its botocore session."""
+
+    METHOD = "pyathena-sts"
+
+    def __init__(self, credentials: RefreshableCredentials) -> None:
+        """Initialize the provider.
+
+        Args:
+            credentials: The credentials that STS returned, which refresh themselves.
+        """
+        super().__init__()
+        self._credentials = credentials
+
+    def load(self) -> RefreshableCredentials:
+        """Return the credentials.
+
+        Returns:
+            The refreshable credentials.
+        """
+        return self._credentials
 
 
 class Connection(Generic[ConnectionCursor]):
@@ -109,6 +144,14 @@ class Connection(Generic[ConnectionCursor]):
         "region_name",
         "config",
     ]
+    # The arguments that sign the STS requests of role_arn and serial_number, which the
+    # session of the connection replaces with the credentials that STS returns.
+    _STS_SOURCE_ARGS: ClassVar[tuple[str, ...]] = (
+        "aws_access_key_id",
+        "aws_secret_access_key",
+        "aws_session_token",
+        "botocore_session",
+    )
 
     @overload
     def __init__(
@@ -143,6 +186,8 @@ class Connection(Generic[ConnectionCursor]):
         glue_metadata_fallback: bool = ...,
         s3_config: Config | None = ...,
         engine_version: str | None = ...,
+        engine_profiles: Iterable[EngineProfile] | None = ...,
+        result_fetcher: ResultFetcher = ...,
         **kwargs,
     ) -> None: ...
 
@@ -179,6 +224,8 @@ class Connection(Generic[ConnectionCursor]):
         glue_metadata_fallback: bool = ...,
         s3_config: Config | None = ...,
         engine_version: str | None = ...,
+        engine_profiles: Iterable[EngineProfile] | None = ...,
+        result_fetcher: ResultFetcher = ...,
         **kwargs,
     ) -> None: ...
 
@@ -214,6 +261,8 @@ class Connection(Generic[ConnectionCursor]):
         glue_metadata_fallback: bool = True,
         s3_config: Config | None = None,
         engine_version: str | None = None,
+        engine_profiles: Iterable[EngineProfile] | None = None,
+        result_fetcher: ResultFetcher = "auto",
         **kwargs,
     ) -> None:
         """Initialize a new Athena database connection.
@@ -238,13 +287,26 @@ class Connection(Generic[ConnectionCursor]):
             encryption_option: S3 encryption for results ("SSE_S3", "SSE_KMS", "CSE_KMS").
             kms_key: KMS key ID when using SSE_KMS or CSE_KMS encryption.
             profile_name: AWS profile name for authentication.
-            role_arn: IAM role ARN to assume for authentication.
+            role_arn: IAM role ARN to assume for authentication. The session and
+                clients of the connection use the role's credentials, which are
+                requested again before they expire; the profile, credential and
+                ``botocore_session`` arguments sign only the AssumeRole requests.
             role_session_name: Session name when assuming IAM role.
             external_id: External ID for role assumption (if required by role).
-            serial_number: MFA device serial number for role assumption.
-            duration_seconds: Role session duration in seconds. Defaults to 3600.
+            serial_number: MFA device serial number, for role assumption with
+                ``role_arn`` or for GetSessionToken without it. Each request for
+                credentials, at connection and once they are about to expire,
+                prompts for an MFA code with ``input()``; the other threads that
+                need them wait.
+            duration_seconds: The duration in seconds of the credentials of
+                ``role_arn`` or ``serial_number``. Defaults to 3600.
             converter: Custom type converter. Uses DefaultTypeConverter if None.
-            formatter: Custom parameter formatter. Uses DefaultParameterFormatter if None.
+            formatter: Deprecated. A parameter formatter used on every engine.
+                If None, each query uses the formatter of the profile of the
+                engine it runs on: ``DefaultParameterFormatter`` on Athena
+                engine version 3, and ``DuckDBParameterFormatter`` on Athena
+                DuckDB. Pass ``engine_profiles`` to change the formatter of
+                one engine.
             retry_config: Retry configuration for API calls. Uses default if None.
             cursor_class: Default cursor class for this connection.
             cursor_kwargs: Default keyword arguments for cursor creation.
@@ -271,11 +333,23 @@ class Connection(Generic[ConnectionCursor]):
                 ``StartQueryExecution`` request; the workgroup's engine if None.
                 With it, the connection needs no ``GetWorkGroup`` call to know
                 the engine.
+            engine_profiles: Profiles that replace the built-in profiles of the
+                same names, such as
+                ``dataclasses.replace(ENGINE_DUCKDB, formatter=MyFormatter())``.
+                The connection uses each one wherever it would use the built-in
+                profile of that engine.
+            result_fetcher: Where the result sets of the cursors read the rows of
+                the queries from: ``"auto"``, ``"GetQueryResults"``, or ``"S3"``
+                (see :mod:`pyathena.result_fetcher`). ``cursor()`` and
+                ``execute()`` can override it.
             **kwargs: Additional arguments passed to boto3 Session and client.
 
         Raises:
             ProgrammingError: If neither s3_staging_dir nor work_group is provided,
-                or ``engine_version`` is not an engine that PyAthena knows.
+                ``engine_version`` is not an engine that PyAthena knows, or
+                ``engine_profiles`` has a profile of an unknown engine or two
+                profiles of one engine, or ``result_fetcher`` is not a result
+                fetcher.
             NotSupportedError: If ``engine_version`` is given and the installed
                 botocore does not define the ``EngineVersion`` request parameter.
 
@@ -323,6 +397,19 @@ class Connection(Generic[ConnectionCursor]):
                 f"expected one of {', '.join(repr(n) for n in KNOWN_ENGINE_NAMES)}."
             )
         self.engine_version = engine_version
+        validate_result_fetcher(result_fetcher)
+        self.result_fetcher = result_fetcher
+        # The profiles that replace the built-in ones, keyed by engine name.
+        self._engine_profile_overrides: dict[str, EngineProfile] = {}
+        for profile in engine_profiles or ():
+            if get_engine_profile(profile.name) is None:
+                raise ProgrammingError(
+                    f"Unknown engine profile name {profile.name!r}; "
+                    f"expected one of {', '.join(repr(n) for n in KNOWN_ENGINE_NAMES)}."
+                )
+            if profile.name in self._engine_profile_overrides:
+                raise ProgrammingError(f"Engine profile {profile.name!r} is given more than once.")
+            self._engine_profile_overrides[profile.name] = profile
         # The engine profile of each workgroup that _resolve_engine_profile()
         # looked up, keyed by workgroup name.
         self._engine_profiles: dict[str, EngineProfile] = {}
@@ -331,45 +418,30 @@ class Connection(Generic[ConnectionCursor]):
         if self.s3_staging_dir and not self.s3_staging_dir.endswith("/"):
             self.s3_staging_dir = f"{self.s3_staging_dir}/"
 
-        # Whether the session was given rather than built from the arguments,
-        # which then do not reproduce its credentials.
-        self._session_given = bool(session)
+        # Whether the credentials come from the session alone, because it was given or
+        # its STS credentials are refreshed, so that the arguments do not reproduce them.
+        self._credentials_from_session = bool(session or role_arn or serial_number)
+        # The client of the STS requests of role_arn or serial_number, closed with the
+        # connection.
+        self._sts_client: BaseClient | None = None
         if session:
             self._session = session
+        elif role_arn or serial_number:
+            # The profile, credential and botocore session arguments sign only the STS
+            # requests, which one client sends; the session and clients of the
+            # connection use the credentials that STS returns.
+            self._sts_client = Session(
+                region_name=self.region_name,
+                profile_name=self.profile_name,
+                **self._session_kwargs,
+            ).client("sts", region_name=self.region_name, config=self.config, **self._client_kwargs)
+            self.profile_name = None
+            for key in self._STS_SOURCE_ARGS:
+                self._kwargs.pop(key, None)
+            self._session = self._create_refreshable_session(
+                self._sts_client, duration_seconds, prompts=bool(serial_number)
+            )
         else:
-            if role_arn:
-                creds = self._assume_role(
-                    profile_name=self.profile_name,
-                    region_name=self.region_name,
-                    role_arn=role_arn,
-                    role_session_name=role_session_name,
-                    external_id=external_id,
-                    serial_number=serial_number,
-                    duration_seconds=duration_seconds,
-                )
-                self.profile_name = None
-                self._kwargs.update(
-                    {
-                        "aws_access_key_id": creds["AccessKeyId"],
-                        "aws_secret_access_key": creds["SecretAccessKey"],
-                        "aws_session_token": creds["SessionToken"],
-                    }
-                )
-            elif serial_number:
-                creds = self._get_session_token(
-                    profile_name=self.profile_name,
-                    region_name=self.region_name,
-                    serial_number=serial_number,
-                    duration_seconds=duration_seconds,
-                )
-                self.profile_name = None
-                self._kwargs.update(
-                    {
-                        "aws_access_key_id": creds["AccessKeyId"],
-                        "aws_secret_access_key": creds["SecretAccessKey"],
-                        "aws_session_token": creds["SessionToken"],
-                    }
-                )
             self._session = Session(
                 region_name=self.region_name,
                 profile_name=self.profile_name,
@@ -396,7 +468,9 @@ class Connection(Generic[ConnectionCursor]):
         self._s3_client_lock = threading.Lock()
         self._s3_client: BaseClient | None = None
         self._converter = converter
-        self._formatter = formatter if formatter else DefaultParameterFormatter()
+        if formatter is not None or (cursor_kwargs or {}).get("formatter") is not None:
+            warn_deprecated(_FORMATTER_DEPRECATION)
+        self._formatter = formatter
         self._retry_config = retry_config if retry_config else RetryConfig()
         self.cursor_class = cursor_class if cursor_class else cast(type[ConnectionCursor], Cursor)
         self.cursor_kwargs = cursor_kwargs if cursor_kwargs else {}
@@ -432,7 +506,7 @@ class Connection(Generic[ConnectionCursor]):
             The engine profile.
         """
         if self.engine_version:
-            return cast(EngineProfile, get_engine_profile(self.engine_version))
+            return cast(EngineProfile, self._get_engine_profile(self.engine_version))
         name = work_group or self.work_group or "primary"
         with self._engine_profiles_lock:
             profile = self._engine_profiles.get(name)
@@ -468,14 +542,17 @@ class Connection(Generic[ConnectionCursor]):
                 e,
                 ENGINE_VERSION_3.name,
             )
-            return ENGINE_VERSION_3, isinstance(e, ClientError) and not _is_throttling_error(e)
+            return (
+                self._fallback_engine_profile(),
+                isinstance(e, ClientError) and not _is_throttling_error(e),
+            )
         name = (
             response.get("WorkGroup", {})
             .get("Configuration", {})
             .get("EngineVersion", {})
             .get("EffectiveEngineVersion")
         )
-        profile = get_engine_profile(name)
+        profile = self._get_engine_profile(name)
         if profile is None:
             _logger.warning(
                 "Workgroup %r runs on an engine that PyAthena does not know (%r); "
@@ -484,8 +561,107 @@ class Connection(Generic[ConnectionCursor]):
                 name,
                 ENGINE_VERSION_3.name,
             )
-            return ENGINE_VERSION_3, True
+            return self._fallback_engine_profile(), True
         return profile, True
+
+    def _get_engine_profile(self, name: str | None) -> EngineProfile | None:
+        """Return the connection's profile of an engine name.
+
+        Args:
+            name: The engine name, matched exactly.
+
+        Returns:
+            The profile given in ``engine_profiles``, else the built-in one, or
+            None for an unknown name, ``AUTO``, or None.
+        """
+        profile = get_engine_profile(name)
+        if profile is None:
+            return None
+        return self._engine_profile_overrides.get(profile.name, profile)
+
+    def _fallback_engine_profile(self) -> EngineProfile:
+        """Return the connection's profile of Athena engine version 3.
+
+        Returns:
+            The profile assumed when the engine cannot be determined.
+        """
+        return self._engine_profile_overrides.get(ENGINE_VERSION_3.name, ENGINE_VERSION_3)
+
+    def _create_refreshable_session(
+        self, sts_client: BaseClient, duration_seconds: int, prompts: bool
+    ) -> Session:
+        """Create the session whose credentials STS returns and refreshes before they expire.
+
+        The credentials are requested now, and again once less than a quarter of
+        ``duration_seconds``, at most 15 minutes, is left before they expire; they
+        must be refreshed once less than a sixth, at most 10 minutes, is left.
+        botocore's defaults of 15 and 10 minutes would request new credentials on
+        every use with a ``duration_seconds`` of 15 minutes. A request that prompts
+        for an MFA code is made only once the refresh is mandatory, since botocore
+        retries a failed advisory refresh on every use of the credentials.
+
+        Args:
+            sts_client: The client that sends the STS requests.
+            duration_seconds: The duration of the credentials.
+            prompts: Whether each request prompts for an MFA code.
+
+        Returns:
+            A session whose clients sign their requests with the refreshed credentials.
+        """
+        request_credentials = partial(self._request_credentials, sts_client)
+        mandatory_timeout = min(10 * 60, duration_seconds // 6)
+        credentials = RefreshableCredentials.create_from_metadata(
+            metadata=request_credentials(),
+            refresh_using=request_credentials,
+            method=_STSCredentialProvider.METHOD,
+            advisory_timeout=mandatory_timeout if prompts else min(15 * 60, duration_seconds // 4),
+            mandatory_timeout=mandatory_timeout,
+        )
+        botocore_session = botocore.session.Session()
+        # The only credentials of the session: botocore's chain of providers is not used.
+        botocore_session.register_component(
+            "credential_provider", CredentialResolver([_STSCredentialProvider(credentials)])
+        )
+        return Session(
+            region_name=self.region_name,
+            botocore_session=botocore_session,
+            **self._session_kwargs,
+        )
+
+    def _request_credentials(self, sts_client: BaseClient) -> dict[str, str]:
+        """Request credentials from STS with the connection's ``role_arn`` or ``serial_number``.
+
+        With ``serial_number``, each request prompts for an MFA code (see
+        ``_assume_role()`` and ``_get_session_token()``).
+
+        Args:
+            sts_client: The client that sends the STS requests.
+
+        Returns:
+            The credentials as botocore's credential metadata: ``access_key``,
+            ``secret_key``, ``token``, and ``expiry_time``.
+        """
+        if self._kwargs["role_arn"]:
+            creds = self._assume_role(
+                client=sts_client,
+                role_arn=self._kwargs["role_arn"],
+                role_session_name=self._kwargs["role_session_name"],
+                external_id=self._kwargs["external_id"],
+                serial_number=self._kwargs["serial_number"],
+                duration_seconds=self._kwargs["duration_seconds"],
+            )
+        else:
+            creds = self._get_session_token(
+                client=sts_client,
+                serial_number=self._kwargs["serial_number"],
+                duration_seconds=self._kwargs["duration_seconds"],
+            )
+        return {
+            "access_key": creds["AccessKeyId"],
+            "secret_key": creds["SecretAccessKey"],
+            "token": creds["SessionToken"],
+            "expiry_time": creds["Expiration"].isoformat(),
+        }
 
     @staticmethod
     def _add_user_agent(config: Config) -> None:
@@ -502,8 +678,7 @@ class Connection(Generic[ConnectionCursor]):
 
     def _assume_role(
         self,
-        profile_name: str | None,
-        region_name: str | None,
+        client: BaseClient,
         role_arn: str,
         role_session_name: str,
         external_id: str | None,
@@ -517,8 +692,8 @@ class Connection(Generic[ConnectionCursor]):
         when a serial number is provided.
 
         Args:
-            profile_name: AWS profile name to use for the STS client.
-            region_name: AWS region for the STS client.
+            client: The STS client, with the connection's profile and credential
+                arguments.
             role_arn: ARN of the IAM role to assume.
             role_session_name: Name for the role session.
             external_id: External ID for additional security when assuming role.
@@ -533,12 +708,6 @@ class Connection(Generic[ConnectionCursor]):
             When MFA is required (serial_number provided), this method will
             prompt for an MFA token code via input().
         """
-        session = Session(
-            region_name=region_name, profile_name=profile_name, **self._session_kwargs
-        )
-        client = session.client(
-            "sts", region_name=region_name, config=self.config, **self._client_kwargs
-        )
         request = {
             "RoleArn": role_arn,
             "RoleSessionName": role_session_name,
@@ -564,8 +733,7 @@ class Connection(Generic[ConnectionCursor]):
 
     def _get_session_token(
         self,
-        profile_name: str | None,
-        region_name: str | None,
+        client: BaseClient,
         serial_number: str | None,
         duration_seconds: int,
     ) -> dict[str, Any]:
@@ -575,8 +743,8 @@ class Connection(Generic[ConnectionCursor]):
         This is used when MFA is required but role assumption is not needed.
 
         Args:
-            profile_name: AWS profile name to use for the STS client.
-            region_name: AWS region for the STS client.
+            client: The STS client, with the connection's profile and credential
+                arguments.
             serial_number: MFA device serial number.
             duration_seconds: Duration of the temporary credentials in seconds.
 
@@ -587,10 +755,6 @@ class Connection(Generic[ConnectionCursor]):
         Note:
             This method will prompt for an MFA token code via input().
         """
-        session = Session(profile_name=profile_name, **self._session_kwargs)
-        client = session.client(
-            "sts", region_name=region_name, config=self.config, **self._client_kwargs
-        )
         token_code = input("Enter the MFA code: ")
         request = {
             "DurationSeconds": duration_seconds,
@@ -731,6 +895,8 @@ class Connection(Generic[ConnectionCursor]):
             >>> pandas_cursor = connection.cursor(PandasCursor)
             >>> df = pandas_cursor.execute("SELECT * FROM my_table").fetchall()
         """
+        if kwargs.get("formatter") is not None:
+            warn_deprecated(_FORMATTER_DEPRECATION)
         return self._cursor(cursor, **{**self.cursor_kwargs, **kwargs})
 
     def _cursor(
@@ -746,6 +912,11 @@ class Connection(Generic[ConnectionCursor]):
         Returns:
             The created cursor.
         """
+        # Passed only when not "auto", the cursors' default, so that a custom cursor
+        # class with the earlier parameters still works without the option.
+        result_fetcher = kwargs.pop("result_fetcher", self.result_fetcher)
+        if result_fetcher != "auto":
+            kwargs["result_fetcher"] = result_fetcher
         _cursor = cursor or self.cursor_class
         converter = kwargs.pop("converter", self._converter)
         if not converter:
@@ -779,7 +950,8 @@ class Connection(Generic[ConnectionCursor]):
         applied, leaving out options of the default cursor class such as ``unload``
         of a DataFrame cursor. ``arraysize`` is left out too, since a DataFrame
         cursor allows values above this cursor's page size limit. The cursor
-        class's default converter is used.
+        class's default converter is used, and the ``"auto"`` result fetcher, so that
+        a ``result_fetcher`` that the cursor cannot serve does not fail these queries.
 
         Args:
             cursor: The cursor class.
@@ -790,20 +962,24 @@ class Connection(Generic[ConnectionCursor]):
         accepted = cursor._constructor_keyword_names() - {"arraysize"}
         kwargs = {k: v for k, v in self.cursor_kwargs.items() if k in accepted}
         kwargs["converter"] = cursor.get_default_converter()
+        # PyAthena's own queries read their rows wherever they can be read.
+        kwargs["result_fetcher"] = "auto"
         return cast(FunctionalCursor, self._cursor(cursor, **kwargs))
 
     def close(self) -> None:
         """Close the connection.
 
-        Closes the network connections of the Athena client and of the Glue and
-        S3 clients if they were built. A client used after this opens new
-        network connections.
+        Closes the network connections of the Athena client, of the STS client of
+        ``role_arn`` or ``serial_number``, and of the Glue and S3 clients if they
+        were built. A client used after this opens new network connections.
 
         Note:
             This method is called automatically when using the connection
             as a context manager (with statement).
         """
         self._client.close()
+        if self._sts_client is not None:
+            self._sts_client.close()
         self._glue.close()
         with self._s3_client_lock:
             if self._s3_client is not None:

@@ -4,10 +4,10 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Callable, Generator, Iterable
-from multiprocessing import cpu_count
 from typing import (
     TYPE_CHECKING,
     Any,
+    ClassVar,
     cast,
 )
 
@@ -20,6 +20,7 @@ from pyathena.pandas.converter import (
     DefaultPandasUnloadTypeConverter,
 )
 from pyathena.pandas.result_set import AthenaPandasResultSet, PandasDataFrameIterator
+from pyathena.result_fetcher import ResultFetcher
 from pyathena.result_set import WithFetch
 from pyathena.util import override
 
@@ -65,6 +66,8 @@ class PandasCursor(WithFetch):
         >>> df = cursor.as_pandas()  # Faster Parquet-based result
     """
 
+    _result_fetchers: ClassVar[frozenset[ResultFetcher]] = AthenaPandasResultSet._result_fetchers
+
     def __init__(
         self,
         *,
@@ -81,7 +84,7 @@ class PandasCursor(WithFetch):
         chunksize: int | None = None,
         block_size: int | None = None,
         cache_type: str | None = None,
-        s3_max_workers: int = (cpu_count() or 1) * 5,
+        s3_max_workers: int | None = None,
         result_reuse_enable: bool = False,
         result_reuse_minutes: int = CursorIterator.DEFAULT_RESULT_REUSE_MINUTES,
         auto_optimize_chunksize: bool = False,
@@ -110,7 +113,10 @@ class PandasCursor(WithFetch):
                 the next block while pandas parses the current one.
                 Without ``cache_type``, PyAthena's filesystem reads a Parquet file of a chunked
                 UNLOAD result that is larger than 32 MiB without a cache.
-            s3_max_workers: Maximum worker threads per S3 file reader.
+            s3_max_workers: The size of the request pool of the S3 filesystem
+                that reads the result files. If None, the
+                ``max_pool_connections`` of the connection's S3 client (10
+                unless set with ``s3_config``).
             result_reuse_enable: Enable query result reuse.
             result_reuse_minutes: Result reuse duration in minutes.
             auto_optimize_chunksize: Enable automatic chunksize determination for
@@ -169,6 +175,7 @@ class PandasCursor(WithFetch):
         quoting: int = 1,
         on_start_query_execution: Callable[[str], None] | None = None,
         result_set_type_hints: dict[str | int, str] | None = None,
+        result_fetcher: ResultFetcher | None = None,
         options: ExecuteOptions | None = None,
         **kwargs,
     ) -> PandasCursor:
@@ -196,6 +203,9 @@ class PandasCursor(WithFetch):
                 reusable query ID is found through ``cache_size``.
             result_set_type_hints: Athena type signatures for complex-type columns,
                 keyed by column name (case-insensitive) or zero-based column index.
+            result_fetcher: Where to read the rows from: ``"auto"``,
+                ``"GetQueryResults"``, or ``"S3"`` (see :mod:`pyathena.result_fetcher`);
+                the cursor's setting if None.
             options: Shared execution options as an
                 :class:`~pyathena.options.ExecuteOptions` instance. Individual
                 keyword arguments take precedence over ``options`` fields.
@@ -230,6 +240,7 @@ class PandasCursor(WithFetch):
             paramstyle=paramstyle,
             on_start_query_execution=on_start_query_execution,
             result_set_type_hints=result_set_type_hints,
+            result_fetcher=result_fetcher,
         )
         operation, unload_location = self._prepare_unload(operation, options.s3_staging_dir)
         self.query_id = self._execute(
@@ -260,6 +271,7 @@ class PandasCursor(WithFetch):
                     "auto_optimize_chunksize", self._auto_optimize_chunksize
                 ),
                 result_set_type_hints=options.result_set_type_hints,
+                **self._result_fetcher_arguments(options),
                 **kwargs,
             )
         else:

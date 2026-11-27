@@ -8,7 +8,7 @@ import uuid
 from collections import OrderedDict
 from concurrent import futures
 from concurrent.futures.thread import ThreadPoolExecutor
-from datetime import UTC, date, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta, timezone
 from decimal import Decimal
 from random import randint
 from unittest.mock import MagicMock, patch
@@ -28,6 +28,7 @@ from pyathena import (
     Binary,
     ExecuteOptions,
 )
+from pyathena.arrow.cursor import ArrowCursor
 from pyathena.async_cursor import AsyncCursor
 from pyathena.cursor import Cursor, DictCursor
 from pyathena.engine import (
@@ -2189,3 +2190,109 @@ class TestDictCursor:
 
         # Row 5: "NULL" string literal should be preserved as-is
         assert rows[4]["value"] == "NULL"
+
+
+@contextlib.contextmanager
+def _duckdb_cursor(work_group, cursor_class=Cursor, **kwargs):
+    # The connection keeps the test environment's AWS_ATHENA_S3_STAGING_DIR, which
+    # the requests to DuckDB leave out.
+    with (
+        contextlib.closing(connect(work_group=work_group)) as conn,
+        conn.cursor(cursor_class, **kwargs) as cursor,
+    ):
+        yield cursor
+
+
+requires_duckdb = pytest.mark.skipif(not ENV.duckdb_work_group, reason="No Athena DuckDB workgroup")
+requires_duckdb_s3 = pytest.mark.skipif(
+    not ENV.duckdb_s3_work_group, reason="No Athena DuckDB S3 workgroup"
+)
+
+
+class TestCursorAthenaDuckDB:
+    @requires_duckdb
+    def test_execute_with_managed_results(self):
+        with _duckdb_cursor(ENV.duckdb_work_group) as cursor:
+            cursor.execute("SELECT 1 AS a")
+            assert cursor.effective_engine_version == ATHENA_DUCKDB
+            assert cursor.output_location is None
+            assert [d[0] for d in cursor.description] == ["a"]
+            assert len(cursor.fetchall()) == 1
+
+    @requires_duckdb_s3
+    def test_execute_with_s3_results(self):
+        # The workgroup writes the results to its S3 location, which the request
+        # does not override.
+        with _duckdb_cursor(ENV.duckdb_s3_work_group) as cursor:
+            cursor.execute("SELECT 1 AS a")
+            assert cursor.effective_engine_version == ATHENA_DUCKDB
+            assert cursor.output_location
+            assert f"/workgroup={ENV.duckdb_s3_work_group}/" in cursor.output_location
+            assert len(cursor.fetchall()) == 1
+
+    @requires_duckdb
+    def test_execute_pyformat_parameters(self):
+        with _duckdb_cursor(ENV.duckdb_work_group) as cursor:
+            cursor.execute("SELECT %(s)s AS s", {"s": "it's"})
+            assert cursor.fetchall() == [("it's",)]
+
+    @requires_duckdb
+    @pytest.mark.parametrize(
+        ("value", "expected_type", "expected_text"),
+        [
+            (None, '"NULL"', None),
+            (True, "BOOLEAN", "true"),
+            (2**62, "BIGINT", "4611686018427387904"),
+            ("a'b\\c\nd\te 密林", "VARCHAR", "a'b\\c\nd\te 密林"),
+            (b"\x00\xff'", "BLOB", "\\x00\\xFF\\x27"),
+            (date(5, 1, 2), "DATE", "0005-01-02"),
+            (datetime(2017, 1, 1, 12, 0, 0, 789012), "TIMESTAMP", "2017-01-01 12:00:00.789012"),
+            (
+                datetime(2017, 1, 1, 12, 0, 0, 789012, tzinfo=timezone(timedelta(hours=9))),
+                "TIMESTAMP WITH TIME ZONE",
+                "2017-01-01 03:00:00.789012+00",
+            ),
+            (datetime(2017, 1, 1, 3, 4, 5, 123456).time(), "TIME", "03:04:05.123456"),
+            (Decimal("1.2345"), "DECIMAL(5,4)", "1.2345"),
+            (Decimal("-0.0001"), "DECIMAL(4,4)", "-.0001"),
+            (
+                Decimal("12345678901234567890.123456789"),
+                "DECIMAL(29,9)",
+                "12345678901234567890.123456789",
+            ),
+            (1e-10, "DOUBLE", "1e-10"),
+            (float("-inf"), "DOUBLE", "-inf"),
+        ],
+    )
+    def test_execute_parameter_literals(self, value, expected_type, expected_text):
+        # The default cursor returns DuckDB values as text, so the type and the
+        # text of each formatted parameter are read back from DuckDB.
+        with _duckdb_cursor(ENV.duckdb_work_group) as cursor:
+            cursor.execute(
+                "SELECT typeof(v), CAST(v AS VARCHAR) FROM (SELECT %(v)s AS v)", {"v": value}
+            )
+            assert cursor.fetchall() == [(expected_type, expected_text)]
+
+    @requires_duckdb
+    def test_execute_qmark_parameters_rejected(self):
+        with _duckdb_cursor(ENV.duckdb_work_group) as cursor, pytest.raises(NotSupportedError):
+            cursor.execute("SELECT ?", ["'1'"], paramstyle="qmark")
+        assert cursor.query_id is None
+
+    @requires_duckdb
+    def test_execute_result_location_rejected(self):
+        with (
+            _duckdb_cursor(ENV.duckdb_work_group) as cursor,
+            pytest.raises(ProgrammingError, match="result location"),
+        ):
+            cursor.execute("SELECT 1", s3_staging_dir=ENV.s3_staging_dir)
+        assert cursor.query_id is None
+
+    @requires_duckdb
+    def test_execute_unload_rejected(self):
+        with (
+            _duckdb_cursor(ENV.duckdb_work_group, cursor_class=ArrowCursor, unload=True) as cursor,
+            pytest.raises(NotSupportedError, match="unload"),
+        ):
+            cursor.execute("SELECT 1")
+        assert cursor.query_id is None

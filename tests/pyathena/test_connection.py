@@ -8,16 +8,24 @@
 import contextlib
 import inspect
 import os
+import re
 import threading
+import warnings
+from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
+from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 from inspect import signature
 from typing import Any
 from unittest.mock import MagicMock, patch
+from urllib.parse import parse_qsl
 
 import boto3
 import botocore.loaders
 import botocore.session
 import pytest
+from botocore.awsrequest import AWSResponse
 from botocore.config import Config
 from botocore.stub import Stubber
 
@@ -43,6 +51,7 @@ from pyathena.engine import (
 )
 from pyathena.error import NotSupportedError, OperationalError, ProgrammingError
 from pyathena.filesystem.s3 import S3FileSystem
+from pyathena.formatter import DefaultParameterFormatter, DuckDBParameterFormatter
 from pyathena.pandas.async_cursor import AsyncPandasCursor
 from pyathena.pandas.cursor import PandasCursor
 from pyathena.polars.async_cursor import AsyncPolarsCursor
@@ -54,7 +63,7 @@ from pyathena.spark.async_cursor import AsyncSparkCursor
 from pyathena.spark.common import SparkBaseCursor
 from pyathena.spark.cursor import SparkCursor
 from pyathena.util import RetryConfig
-from tests.pyathena.util import EVENT_TIMEOUT, answered_requests
+from tests.pyathena.util import EVENT_TIMEOUT, answered_requests, csv_result_responses
 
 # Cursors whose arraysize is the GetQueryResults page size, capped at 1000.
 PAGED_CURSORS = [Cursor, DictCursor, AsyncCursor, AsyncDictCursor, AioCursor, AioDictCursor]
@@ -152,6 +161,88 @@ class RecordingCursor(Cursor):
     def __init__(self, custom_option: Any = None, **kwargs: Any) -> None:
         self.kwargs = {**kwargs, "custom_option": custom_option}
         super().__init__(**kwargs)
+
+
+class _RawBody:
+    """The raw body of a botocore HTTP response."""
+
+    def __init__(self, body: bytes) -> None:
+        """Initialize the body.
+
+        Args:
+            body: The bytes of the response body.
+        """
+        self._body = body
+
+    def stream(self, **_: Any) -> Iterator[bytes]:
+        """Yield the body.
+
+        Args:
+            **_: The streaming options, which are ignored.
+
+        Yields:
+            The bytes of the body.
+        """
+        yield self._body
+
+
+def _sts_credentials(access_key_id: str, expiration: datetime) -> tuple[str, datetime]:
+    """Describe the credentials of an STS response.
+
+    Args:
+        access_key_id: The access key ID.
+        expiration: The expiration time.
+
+    Returns:
+        The access key ID and the expiration time.
+    """
+    return access_key_id, expiration
+
+
+class _STSResponder:
+    """Answer the STS requests of a botocore session with the given credentials, in order."""
+
+    def __init__(self, credentials: list[tuple[str, datetime]]) -> None:
+        """Register the responder on a new botocore session.
+
+        Args:
+            credentials: The access key ID and expiration of each response.
+        """
+        self._credentials = iter(credentials)
+        #: The parameters of each request, by name.
+        self.requests: list[dict[str, str]] = []
+        #: The access key ID that signed each request.
+        self.signed_with: list[str] = []
+        self.botocore_session = botocore.session.Session()
+        self.botocore_session.register("before-send.sts", self._send)
+
+    def _send(self, request: Any, **_: Any) -> AWSResponse:
+        """Record the request and answer it with the next credentials.
+
+        Args:
+            request: The prepared STS request.
+            **_: The other event arguments.
+
+        Returns:
+            The STS response.
+        """
+        body = request.body.decode() if isinstance(request.body, bytes) else request.body
+        params = dict(parse_qsl(body))
+        self.requests.append(params)
+        authorization = request.headers["Authorization"].decode()
+        self.signed_with.append(re.search(r"Credential=([^/]+)/", authorization).group(1))
+        access_key_id, expiration = next(self._credentials)
+        action = params["Action"]
+        xml = (
+            f'<{action}Response xmlns="https://sts.amazonaws.com/doc/2011-06-15/">'
+            f"<{action}Result><Credentials>"
+            f"<AccessKeyId>{access_key_id}</AccessKeyId>"
+            "<SecretAccessKey>secret_key</SecretAccessKey>"
+            "<SessionToken>session_token</SessionToken>"
+            f"<Expiration>{expiration.strftime('%Y-%m-%dT%H:%M:%SZ')}</Expiration>"
+            f"</Credentials></{action}Result></{action}Response>"
+        )
+        return AWSResponse(request.url, 200, {}, _RawBody(xml.encode()))
 
 
 def _connection(**kwargs: Any) -> Connection[Any]:
@@ -476,6 +567,92 @@ class TestConnection:
         assert conn.client.meta.config.max_pool_connections == 20
         assert "s3-agent" not in conn.client.meta.config.user_agent_extra
 
+    @pytest.mark.parametrize(
+        ("kwargs", "prompts"),
+        [
+            ({"role_arn": "arn:aws:iam::123456789012:role/role"}, False),
+            ({"serial_number": "arn:aws:iam::123456789012:mfa/device"}, True),
+            (
+                {
+                    "role_arn": "arn:aws:iam::123456789012:role/role",
+                    "serial_number": "arn:aws:iam::123456789012:mfa/device",
+                },
+                True,
+            ),
+        ],
+        ids=["role_arn", "serial_number", "role_arn_with_mfa"],
+    )
+    def test_sts_credentials_refreshed(self, isolated_aws_config, monkeypatch, kwargs, prompts):
+        # GH-1343: the STS credentials were stored as static keys, so every client
+        # of a long-lived connection failed with ExpiredToken after duration_seconds.
+        now = datetime.now(UTC)
+        sts = _STSResponder(
+            [
+                # Expire within botocore's mandatory refresh window.
+                _sts_credentials("ASIAEXPIRING", now + timedelta(minutes=1)),
+                _sts_credentials("ASIAREFRESHED", now + timedelta(hours=1)),
+            ]
+        )
+        codes = iter(["111111", "222222"])
+        monkeypatch.setattr("builtins.input", lambda _: next(codes))
+        signed_with = []
+
+        def send(request, **_):
+            authorization = request.headers["Authorization"].decode()
+            signed_with.append(re.search(r"Credential=([^/]+)/", authorization).group(1))
+            # Athena answers in JSON, S3 in XML.
+            body = b"{}" if "athena" in request.url else b"<ListAllMyBucketsResult/>"
+            return AWSResponse(request.url, 200, {}, _RawBody(body))
+
+        with contextlib.closing(
+            _connection(botocore_session=sts.botocore_session, **kwargs)
+        ) as conn:
+            for client in (conn.client, conn.s3_client):
+                client.meta.events.register("before-send", send)
+            conn.client.list_work_groups()
+            conn.s3_client.list_buckets()
+
+        assert signed_with == ["ASIAREFRESHED", "ASIAREFRESHED"]
+        # The STS requests are signed with the connection's credential arguments.
+        assert sts.signed_with == ["access_key", "access_key"]
+        action = "AssumeRole" if "role_arn" in kwargs else "GetSessionToken"
+        assert [r["Action"] for r in sts.requests] == [action, action]
+        if prompts:
+            # Each request prompts for a new MFA code.
+            assert [r["TokenCode"] for r in sts.requests] == ["111111", "222222"]
+            assert all(r["SerialNumber"] == kwargs["serial_number"] for r in sts.requests)
+        else:
+            assert all("TokenCode" not in r for r in sts.requests)
+
+    @pytest.mark.parametrize(
+        ("kwargs", "requests"),
+        [
+            ({"role_arn": "arn:aws:iam::123456789012:role/role"}, 2),
+            # Each request prompts for an MFA code, so it waits for the mandatory refresh.
+            ({"serial_number": "arn:aws:iam::123456789012:mfa/device"}, 1),
+        ],
+        ids=["role_arn", "serial_number"],
+    )
+    def test_sts_credentials_advisory_refresh(
+        self, isolated_aws_config, monkeypatch, kwargs, requests
+    ):
+        now = datetime.now(UTC)
+        sts = _STSResponder(
+            [
+                # Within the advisory refresh window of a duration of an hour (15
+                # minutes), but not within the mandatory one (10 minutes).
+                _sts_credentials("ASIAADVISORY", now + timedelta(minutes=12)),
+                _sts_credentials("ASIAREFRESHED", now + timedelta(hours=1)),
+            ]
+        )
+        monkeypatch.setattr("builtins.input", lambda _: "123456")
+        with contextlib.closing(
+            _connection(botocore_session=sts.botocore_session, **kwargs)
+        ) as conn:
+            conn.session.get_credentials().get_frozen_credentials()
+
+        assert len(sts.requests) == requests
+
     def test_close_closes_built_clients(self):
         conn = _connection()
         with (
@@ -498,6 +675,18 @@ class TestConnection:
         athena_close.assert_called_once_with()
         glue_close.assert_called_once_with()
         s3_close.assert_called_once_with()
+
+    def test_close_closes_sts_client(self, isolated_aws_config):
+        # GH-1343: the STS client that refreshes the credentials of role_arn is
+        # closed with the connection.
+        sts = _STSResponder([_sts_credentials("ASIAROLE", datetime.now(UTC) + timedelta(hours=1))])
+        conn = _connection(
+            role_arn="arn:aws:iam::123456789012:role/role", botocore_session=sts.botocore_session
+        )
+        with patch.object(conn._sts_client, "close") as sts_close:
+            conn.close()
+
+        sts_close.assert_called_once_with()
 
     def test_internal_cursor_leaves_out_default_cursor_options(self):
         cursor_kwargs = {
@@ -533,6 +722,65 @@ class TestConnection:
 
         assert conn.cursor().trace_id == "x"
         assert type(conn._internal_cursor(Cursor)) is Cursor
+
+    @pytest.mark.parametrize(
+        "kwargs", [{"result_fetcher": "S3"}, {"cursor_kwargs": {"result_fetcher": "S3"}}]
+    )
+    def test_internal_cursor_reads_with_auto_result_fetcher(self, kwargs):
+        # Cursor cannot read "S3"; PyAthena's own queries read wherever they can.
+        conn = _connection(**kwargs)
+        cursor = conn._internal_cursor(Cursor)
+        with answered_requests(conn.client, csv_result_responses()):
+            cursor.execute("SELECT 1")
+        assert cursor.fetchall() == []
+
+    def test_cursor_with_earlier_parameters(self):
+        # A custom cursor class with the constructor parameters before result_fetcher.
+        class EarlierCursor(Cursor):
+            def __init__(
+                self,
+                *,
+                connection,
+                converter,
+                formatter,
+                retry_config,
+                s3_staging_dir,
+                schema_name,
+                catalog_name,
+                work_group,
+                poll_interval,
+                encryption_option,
+                kms_key,
+                kill_on_interrupt,
+                result_reuse_enable,
+                result_reuse_minutes,
+                on_start_query_execution=None,
+                on_poll=None,
+            ):
+                super().__init__(
+                    connection=connection,
+                    converter=converter,
+                    formatter=formatter,
+                    retry_config=retry_config,
+                    s3_staging_dir=s3_staging_dir,
+                    schema_name=schema_name,
+                    catalog_name=catalog_name,
+                    work_group=work_group,
+                    poll_interval=poll_interval,
+                    encryption_option=encryption_option,
+                    kms_key=kms_key,
+                    kill_on_interrupt=kill_on_interrupt,
+                    result_reuse_enable=result_reuse_enable,
+                    result_reuse_minutes=result_reuse_minutes,
+                    on_start_query_execution=on_start_query_execution,
+                    on_poll=on_poll,
+                )
+
+        conn = _connection()
+        cursor = conn.cursor(EarlierCursor)
+        with answered_requests(conn.client, csv_result_responses()):
+            cursor.execute("SELECT 1")
+        assert cursor.fetchall() == []
 
     def test_cursor_kwargs_named_cursor(self):
         class CustomCursor(Cursor):
@@ -670,6 +918,58 @@ class TestEngineResolution:
         assert calls == (["wg"] if cached else ["wg", "wg"])
         assert "engine_version" in caplog.text
 
+    @pytest.mark.parametrize(
+        ("kwargs", "lookup", "expected"),
+        [
+            ({"engine_version": ATHENA_DUCKDB}, None, "SELECT DECIMAL '1.2345'"),
+            ({}, ATHENA_DUCKDB, "SELECT DECIMAL '1.2345'"),
+            ({}, ATHENA_ENGINE_VERSION_3, "SELECT CAST('1.2345' AS DECIMAL(5,4))"),
+            ({}, "AUTO", "SELECT CAST('1.2345' AS DECIMAL(5,4))"),
+            ({}, "AccessDeniedException", "SELECT CAST('1.2345' AS DECIMAL(5,4))"),
+        ],
+    )
+    def test_engine_profiles_replace_built_in(self, kwargs, lookup, expected):
+        # A given profile is used wherever the built-in one would be: with
+        # engine_version, from GetWorkGroup, and as the fallback. Each engine
+        # gets the other's formatter, so the query shows which profile ran.
+        conn = _connection(
+            work_group="wg",
+            engine_profiles=[
+                replace(ENGINE_VERSION_3, formatter=DuckDBParameterFormatter()),
+                replace(ENGINE_DUCKDB, formatter=DefaultParameterFormatter()),
+            ],
+            retry_config=RetryConfig(attempt=1),
+            **kwargs,
+        )
+        queries: list[str] = []
+        conn.client.meta.events.register(
+            "provide-client-params.athena.StartQueryExecution",
+            lambda params, **_: queries.append(params["QueryString"]),
+        )
+        with Stubber(conn.client) as stubber:
+            if lookup == "AccessDeniedException":
+                stubber.add_client_error("get_work_group", service_error_code=lookup)
+            elif lookup is not None:
+                stubber.add_response(
+                    "get_work_group", _work_group_response(lookup), {"WorkGroup": "wg"}
+                )
+            stubber.add_response("start_query_execution", {"QueryExecutionId": "query_id"})
+            conn.cursor()._execute("SELECT %(d)s", {"d": Decimal("1.2345")})
+            stubber.assert_no_pending_responses()
+        assert queries == [expected]
+
+    @pytest.mark.parametrize(
+        "profiles",
+        [
+            [replace(ENGINE_DUCKDB, name="athena duckdb")],
+            [ENGINE_DUCKDB, replace(ENGINE_DUCKDB)],
+        ],
+    )
+    def test_invalid_engine_profiles(self, profiles):
+        # An unknown engine name and a second profile of one engine are rejected.
+        with pytest.raises(ProgrammingError):
+            _connection(engine_profiles=profiles)
+
     def test_start_query_execution_engine_version(self):
         conn = _connection(engine_version=ATHENA_DUCKDB)
         request = conn.cursor()._build_start_query_execution_request("SELECT 1")
@@ -732,7 +1032,8 @@ class TestEngineAwareRequests:
         _connection().cursor(ArrowCursor)._check_unload(ENGINE_DUCKDB)
 
     def test_execute_uses_work_group_engine(self):
-        # The connection's result location is left out for the DuckDB workgroup.
+        # The connection's result location is left out for the DuckDB workgroup,
+        # and the parameters are formatted as DuckDB literals.
         conn = _connection(work_group="wg")
         with Stubber(conn.client) as stubber:
             stubber.add_response(
@@ -742,13 +1043,67 @@ class TestEngineAwareRequests:
                 "start_query_execution",
                 {"QueryExecutionId": "query_id"},
                 {
-                    "QueryString": "SELECT 1",
+                    "QueryString": "SELECT CAST('1.2345' AS DECIMAL(5,4))",
                     "QueryExecutionContext": {"Database": "default", "Catalog": "awsdatacatalog"},
                     "WorkGroup": "wg",
                 },
             )
-            assert conn.cursor()._execute("SELECT 1") == "query_id"
+            query_id = conn.cursor()._execute("SELECT %(d)s", {"d": Decimal("1.2345")})
+            assert query_id == "query_id"
             stubber.assert_no_pending_responses()
+
+    @pytest.mark.filterwarnings("ignore::DeprecationWarning")
+    @pytest.mark.parametrize("given_to", ["connection", "cursor"])
+    def test_execute_given_formatter_on_duckdb(self, given_to):
+        # A formatter given to the connection or the cursor is used on every engine.
+        formatter = DefaultParameterFormatter()
+        conn = _connection(
+            engine_version=ATHENA_DUCKDB,
+            **({"formatter": formatter} if given_to == "connection" else {}),
+        )
+        cursor = conn.cursor(**({"formatter": formatter} if given_to == "cursor" else {}))
+        with Stubber(conn.client) as stubber:
+            stubber.add_response(
+                "start_query_execution",
+                {"QueryExecutionId": "query_id"},
+                {
+                    "QueryString": "SELECT DECIMAL '1.2345'",
+                    "QueryExecutionContext": {"Database": "default", "Catalog": "awsdatacatalog"},
+                    "EngineVersion": ATHENA_DUCKDB,
+                },
+            )
+            assert cursor._execute("SELECT %(d)s", {"d": Decimal("1.2345")}) == "query_id"
+            stubber.assert_no_pending_responses()
+
+    @pytest.mark.parametrize("given_to", ["connect", "connection", "cursor_kwargs", "cursor"])
+    def test_formatter_deprecated(self, given_to):
+        # The warning is attributed to the caller, not to PyAthena's frames.
+        kwargs: dict[str, Any] = {
+            "region_name": "us-east-1",
+            "s3_staging_dir": "s3://bucket/path/",
+            "aws_access_key_id": "access_key",
+            "aws_secret_access_key": "secret_key",
+        }
+        formatter = DefaultParameterFormatter()
+        with warnings.catch_warnings(record=True) as record:
+            warnings.simplefilter("always")
+            if given_to == "connect":
+                pyathena.connect(formatter=formatter, **kwargs)
+            elif given_to == "connection":
+                Connection(formatter=formatter, **kwargs)
+            elif given_to == "cursor_kwargs":
+                Connection(cursor_kwargs={"formatter": formatter}, **kwargs)
+            else:
+                Connection(**kwargs).cursor(formatter=formatter)
+        deprecations = [w for w in record if issubclass(w.category, DeprecationWarning)]
+        assert [(w.filename, "engine_profiles" in str(w.message)) for w in deprecations] == [
+            (__file__, True)
+        ]
+
+    def test_formatter_none_not_deprecated(self):
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", DeprecationWarning)
+            _connection(formatter=None, cursor_kwargs={"formatter": None}).cursor(formatter=None)
 
     def test_cursor_without_work_group_uses_primary(self):
         # A cursor that clears the connection's workgroup sends no WorkGroup, which
@@ -764,19 +1119,13 @@ class TestEngineAwareRequests:
             assert conn.cursor(work_group=None)._resolve_engine_profile() is ENGINE_VERSION_3
         assert calls == ["primary"]
 
-    @pytest.mark.parametrize(
-        ("operation", "parameters", "error"),
-        [("", None, ProgrammingError), ("SELECT %(a)s", {"b": 1}, KeyError)],
-    )
     @pytest.mark.parametrize("unload", [False, True])
-    def test_invalid_query_fails_before_lookup(
-        self, offline_connection, operation, parameters, error, unload
-    ):
-        # A formatting error needs no GetWorkGroup request, with or without the
+    def test_empty_query_fails_before_lookup(self, offline_connection, unload):
+        # An empty query needs no GetWorkGroup request, with or without the
         # unload option; offline_connection fails the test on any request.
         cursor = offline_connection.cursor(ArrowCursor, unload=unload)
-        with cursor, pytest.raises(error):
-            cursor.execute(operation, parameters)
+        with cursor, pytest.raises(ProgrammingError):
+            cursor.execute("")
 
     def test_unload_rejected_after_one_lookup(self):
         # On a DuckDB workgroup the query wrapped in UNLOAD is rejected after the

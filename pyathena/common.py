@@ -12,7 +12,7 @@ from concurrent.futures import Future, wait
 from contextvars import copy_context
 from datetime import UTC, datetime, timedelta
 from inspect import Parameter, signature
-from typing import TYPE_CHECKING, Any, TypeVar, cast
+from typing import TYPE_CHECKING, Any, ClassVar, TypeVar, cast
 
 from botocore.exceptions import BotoCoreError, ClientError
 
@@ -32,6 +32,7 @@ from pyathena.model import (
     AthenaTableMetadata,
 )
 from pyathena.options import ExecuteOptions
+from pyathena.result_fetcher import ResultFetcher, check_result_fetcher, validate_result_fetcher
 from pyathena.util import (
     RetryConfig,
     _get_error_code,
@@ -198,12 +199,21 @@ class BaseCursor(metaclass=ABCMeta):
     # Valid Range: Minimum value of 1. Maximum value of 50.
     LIST_DATABASES_MAX_RESULTS = 50
 
+    # Whether the cursor runs its queries as UNLOAD; the Arrow, pandas, and Polars
+    # cursors set it from their ``unload`` option.
+    _unload: bool = False
+    # The result fetchers (see pyathena.result_fetcher) that the cursor's result set
+    # reads its rows with; the cursors whose result sets read result files extend it.
+    _result_fetchers: ClassVar[frozenset[ResultFetcher]] = frozenset({"GetQueryResults"})
+    # The result fetcher of the queries of the cursor; execute() can override it.
+    _result_fetcher: ResultFetcher = "auto"
+
     def __init__(
         self,
         *,
         connection: Connection[Any],
         converter: Converter,
-        formatter: Formatter,
+        formatter: Formatter | None,
         retry_config: RetryConfig,
         s3_staging_dir: str | None,
         schema_name: str | None,
@@ -217,13 +227,15 @@ class BaseCursor(metaclass=ABCMeta):
         result_reuse_minutes: int,
         on_start_query_execution: Callable[[str], None] | None = None,
         on_poll: OnPollCallback | None = None,
+        result_fetcher: ResultFetcher = "auto",
     ) -> None:
         """Initialize the cursor with the settings it uses to run queries.
 
         Args:
             connection: The connection that created the cursor.
             converter: Converter for result values.
-            formatter: Formatter for query parameters.
+            formatter: Formatter for query parameters on every engine. If None,
+                the formatter of the engine profile of each query.
             retry_config: Retry configuration for API calls.
             s3_staging_dir: S3 location for query results.
             schema_name: Default schema name.
@@ -240,7 +252,13 @@ class BaseCursor(metaclass=ABCMeta):
                 waits for the query, by cursors whose ``execute()`` supports it.
             on_poll: Callback invoked once per poll iteration with the current
                 execution object.
+            result_fetcher: Where the result sets read the rows of the queries from;
+                see :mod:`pyathena.result_fetcher`. ``execute()`` can override it.
+
+        Raises:
+            ProgrammingError: If ``result_fetcher`` is not a result fetcher.
         """
+        validate_result_fetcher(result_fetcher)
         super().__init__()
         self._connection = connection
         self._converter = converter
@@ -261,6 +279,7 @@ class BaseCursor(metaclass=ABCMeta):
         # the query id immediately through their execution model and do not invoke it.
         self._on_start_query_execution = on_start_query_execution
         self._on_poll = on_poll
+        self._result_fetcher = result_fetcher
         self._closed = False
 
     @staticmethod
@@ -341,8 +360,56 @@ class BaseCursor(metaclass=ABCMeta):
             NotSupportedError: If the cursor has the unload option and the engine,
                 such as Athena DuckDB, has no ``UNLOAD``.
         """
-        if getattr(self, "_unload", False) and not engine.supports_unload:
+        if self._unload and not engine.supports_unload:
             raise NotSupportedError(f"{engine.name} does not support the unload option.")
+
+    def _get_result_fetcher(self, options: ExecuteOptions) -> ResultFetcher:
+        """Return the result fetcher of a query: that of ``options``, or the cursor's.
+
+        Args:
+            options: The execution options of the query.
+
+        Returns:
+            The requested result fetcher.
+        """
+        return (
+            options.result_fetcher if options.result_fetcher is not None else self._result_fetcher
+        )
+
+    def _result_fetcher_arguments(self, options: ExecuteOptions) -> dict[str, Any]:
+        """Get the ``result_fetcher`` argument of the result set of a query.
+
+        It is left out for ``"auto"``, the default of the result sets, so that a
+        custom result set class with the earlier parameters still serves the
+        queries that do not choose a result fetcher.
+
+        Args:
+            options: The execution options of the query.
+
+        Returns:
+            The keyword arguments: ``result_fetcher``, or none.
+        """
+        result_fetcher = self._get_result_fetcher(options)
+        return {} if result_fetcher == "auto" else {"result_fetcher": result_fetcher}
+
+    def _check_result_fetcher(self, operation: str, options: ExecuteOptions) -> None:
+        """Reject a result fetcher that cannot serve the query, before it starts. No I/O.
+
+        Args:
+            operation: The query, wrapped in ``UNLOAD`` if the cursor wraps it.
+            options: The execution options of the query.
+
+        Raises:
+            ProgrammingError: If the result fetcher is unknown, the cursor's result set
+                does not read it, or it is ``"GetQueryResults"`` for a query wrapped in
+                ``UNLOAD``.
+        """
+        check_result_fetcher(
+            self._get_result_fetcher(options),
+            self._result_fetchers,
+            # As AthenaUnloadResultSetMetadataReader.is_unload tells an UNLOAD result.
+            unload_query=self._unload and operation.strip().upper().startswith("UNLOAD"),
+        )
 
     def _validate_execute_kwargs(
         self, kwargs: dict[str, Any], allowed: Collection[str] = ()
@@ -1357,8 +1424,9 @@ class BaseCursor(metaclass=ABCMeta):
     def _prepare_query(
         self,
         operation: str,
-        parameters: dict[str, Any] | list[str] | None = None,
-        paramstyle: str | None = None,
+        parameters: dict[str, Any] | list[str] | None,
+        paramstyle: str | None,
+        engine: EngineProfile,
     ) -> tuple[str, list[str] | None]:
         """Format query and build execution parameters. No I/O.
 
@@ -1366,6 +1434,8 @@ class BaseCursor(metaclass=ABCMeta):
             operation: SQL query string.
             parameters: Query parameters.
             paramstyle: Parameter style override.
+            engine: The engine that the query runs on, whose formatter is used
+                unless the cursor has one.
 
         Returns:
             Tuple of (formatted_query, execution_parameters).
@@ -1374,7 +1444,8 @@ class BaseCursor(metaclass=ABCMeta):
             query = operation
             execution_parameters = cast(list[str] | None, parameters)
         else:
-            query = self._formatter.format(operation, cast(dict[str, Any] | None, parameters))
+            formatter = self._formatter if self._formatter is not None else engine.formatter
+            query = formatter.format(operation, cast(dict[str, Any] | None, parameters))
             execution_parameters = None
         _logger.debug(query)
         return query, execution_parameters
@@ -1396,12 +1467,14 @@ class BaseCursor(metaclass=ABCMeta):
         Returns:
             Tuple of (possibly-wrapped operation, unload_location or None).
         """
-        if not getattr(self, "_unload", False):
+        if not self._unload:
             return operation, None
         s3_staging_dir = s3_staging_dir if s3_staging_dir else self._s3_staging_dir
         if not s3_staging_dir:
             raise ProgrammingError("If the unload option is used, s3_staging_dir is required.")
-        return self._formatter.wrap_unload(
+        # UNLOAD is wrapped before the engine is known; only engine version 3 runs it.
+        formatter = self._formatter if self._formatter is not None else Formatter
+        return formatter.wrap_unload(
             operation,
             s3_staging_dir=s3_staging_dir,
             format_=AthenaFileFormat.FILE_FORMAT_PARQUET,
@@ -1482,13 +1555,21 @@ class BaseCursor(metaclass=ABCMeta):
         Raises:
             KeyboardInterrupt: If interrupted while starting the query; see
                 ``_start_execution()``.
-            ProgrammingError: If the formatter rejects the query or its parameters.
+            ProgrammingError: If the formatter rejects the query or its parameters, or
+                the result fetcher cannot serve the query.
             DatabaseError: If the ``StartQueryExecution`` request fails.
         """
         options = ExecuteOptions.resolve(options)
-        # Engine-independent errors come before the engine lookup's request.
-        query, execution_parameters = self._prepare_query(operation, parameters, options.paramstyle)
+        # An empty query fails before the engine lookup's request. Other
+        # formatting errors come after it, because the parameters are formatted
+        # for the engine.
+        if not operation or not operation.strip():
+            raise ProgrammingError("Query is none or empty.")
+        self._check_result_fetcher(operation, options)
         engine = self._resolve_engine_profile(options.work_group)
+        query, execution_parameters = self._prepare_query(
+            operation, parameters, options.paramstyle, engine
+        )
         self._check_unload(engine)
         request = self._build_execute_request(query, execution_parameters, options, engine)
         query_id = None

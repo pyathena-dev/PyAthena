@@ -59,11 +59,10 @@ The reader rejects an unknown name when it reads the query results, which PyAthe
 
 ## Worker settings in PyAthena 4.0
 
-The pandas and Polars cursors take the number of threads that read each result file from S3 as `s3_max_workers`.
+The pandas and Polars cursors take, as `s3_max_workers`, the size of the request pool of the S3 filesystem that reads the result files; a file reads at most that many ranges at once.
 It can be set in the cursor constructor and overridden for one query in `execute()`.
-The default is `(cpu_count() or 1) * 5`.
-Polars uses it only for CSV results read without `chunksize`.
-Chunked CSV reads and UNLOAD results use Polars' native readers, which do not use this setting.
+The default is None, which takes the `max_pool_connections` of the connection's S3 client: 10, unless set with `s3_config`.
+Polars uses it for CSV results read without `chunksize`, and for UNLOAD results read in chunks through PyArrow without read options; its other readers do not use this setting.
 
 The thread-pool cursors, such as `AsyncCursor`, `AsyncPandasCursor`, and `AsyncPolarsCursor`, keep `max_workers` for the size of the thread pool that waits for queries and collects their results.
 
@@ -240,7 +239,7 @@ You can find more information about the [considerations and limitations of param
 ## Execution options
 
 The `execute()` method of every SQL cursor (`Cursor`, `AsyncCursor`, the aio cursors, and their
-pandas/arrow/polars/s3fs variants) accepts the same set of shared keyword arguments, such as
+pandas, Arrow, Polars, and S3FS variants) accepts the same set of shared keyword arguments, such as
 `work_group`, `s3_staging_dir`, `cache_size`, `cache_expiration_time`, `result_reuse_enable`,
 `result_reuse_minutes`, `paramstyle`, and `result_set_type_hints`.
 The synchronous and aio cursors also accept `on_start_query_execution`.
@@ -718,7 +717,7 @@ column. You can mix both styles in the same dictionary.
   does not clearly delimit nested arrays. If your query returns nested arrays
   (e.g. `array(array(integer))`), use `CAST(... AS JSON)` in your query to get
   JSON-formatted output, which is parsed reliably.
-- **Arrow, Pandas, and Polars cursors** — These cursors accept `result_set_type_hints`
+- **Arrow, pandas, and Polars cursors** — These cursors accept `result_set_type_hints`
   but their converters do not currently use the hints because they rely on their own
   type systems. The parameter is passed through for forward compatibility.
 
@@ -831,6 +830,7 @@ cursor = connect(aws_access_key_id="YOUR_ACCESS_KEY_ID",
 
 You will be prompted to enter the MFA code.
 The program execution will be blocked until the MFA code is entered.
+The credentials last `duration_seconds`; before they expire, the connection requests new ones and prompts for an MFA code again, in the thread that then calls AWS.
 
 ```python
 from pyathena import connect
@@ -868,6 +868,9 @@ cursor = connect(profile_name="YOUR_PROFILE_NAME",
 
 #### Assume role provider
 
+The connection requests the role's credentials when it is created and again before they expire, so a long-lived connection keeps working past `duration_seconds`.
+The profile and credential arguments sign the AssumeRole requests.
+
 ```python
 from pyathena import connect
 
@@ -882,6 +885,7 @@ cursor = connect(role_arn="YOUR_ASSUME_ROLE_ARN",
 
 You will be prompted to enter the MFA code.
 The program execution will be blocked until the MFA code is entered.
+Each request for the role's credentials, before the previous ones expire, prompts for an MFA code again.
 
 ```python
 from pyathena import connect
