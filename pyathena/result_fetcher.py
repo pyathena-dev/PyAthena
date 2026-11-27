@@ -16,8 +16,9 @@ and ``execute()`` takes one of these values:
 - ``"GetQueryResults"``: the rows from ``GetQueryResults``.
 - ``"GetQueryResultStream"``: the result as an Apache Arrow stream from
   ``GetQueryResultStream`` (see :mod:`pyathena.result_stream`), which serves only
-  queries on Athena DuckDB with managed query results, and requires pyarrow. Its
-  values are those of the Arrow stream, without the type converter of the cursor.
+  queries with managed query results on an engine that supports it, such as Athena
+  DuckDB, and requires pyarrow 22.0.0 or later. Its values are those of the Arrow
+  stream, without the type converter of the cursor.
 - ``"S3"``: the result file of the query, or the Parquet files of its ``UNLOAD``,
   from S3.
 
@@ -28,9 +29,10 @@ drivers.
 
 from __future__ import annotations
 
-from importlib.util import find_spec
+from importlib.metadata import PackageNotFoundError, version
 from typing import TYPE_CHECKING, Literal, cast, get_args
 
+from pyathena.engine import get_engine_profile
 from pyathena.error import ProgrammingError
 
 if TYPE_CHECKING:
@@ -39,6 +41,10 @@ if TYPE_CHECKING:
     from pyathena.model import AthenaQueryExecution
 
 ResultFetcher = Literal["auto", "GetQueryResults", "GetQueryResultStream", "S3"]
+
+# The oldest pyarrow that reads GetQueryResultStream: that of the Arrow extra in
+# pyproject.toml.
+_MIN_PYARROW_MAJOR = 22
 
 # The values of ResultFetcher, for the checks of values that arrive at run time.
 RESULT_FETCHERS: frozenset[str] = frozenset(get_args(ResultFetcher))
@@ -78,7 +84,8 @@ def check_result_fetcher(
     Raises:
         ProgrammingError: If the value is unknown, the result set does not read it,
             it is ``"GetQueryResults"`` or ``"GetQueryResultStream"`` for a query
-            wrapped in ``UNLOAD``, or it is ``"GetQueryResultStream"`` without pyarrow.
+            wrapped in ``UNLOAD``, or it is ``"GetQueryResultStream"`` without a
+            supported pyarrow.
     """
     fetcher = validate_result_fetcher(result_fetcher)
     if fetcher == "auto":
@@ -112,7 +119,8 @@ def select_result_fetcher(
     Raises:
         ProgrammingError: If a forced value cannot serve the query, such as ``"S3"``
             for a query without an output location, or ``"GetQueryResultStream"``
-            for a query with one or without pyarrow.
+            for a query with one, on an engine without the stream, or without a
+            supported pyarrow.
     """
     output_location = query_execution.output_location
     fetcher = validate_result_fetcher(result_fetcher)
@@ -131,18 +139,34 @@ def select_result_fetcher(
                 "result_fetcher='GetQueryResultStream' requires managed query results, and "
                 f"query {query_execution.query_id} has an output location."
             )
+        engine_name = query_execution.effective_engine_version
+        engine = get_engine_profile(engine_name)
+        if engine is None or not engine.supports_result_stream:
+            raise ProgrammingError(
+                "result_fetcher='GetQueryResultStream' does not serve the results of "
+                f"{engine_name or 'an unknown engine'}, which ran query "
+                f"{query_execution.query_id}."
+            )
         _check_pyarrow()
     return fetcher
 
 
 def _check_pyarrow() -> None:
-    """Reject ``"GetQueryResultStream"`` when pyarrow, which decodes the stream, is missing.
+    """Reject ``"GetQueryResultStream"`` without pyarrow, which decodes the stream.
+
+    The version is read from the package metadata, without importing pyarrow.
 
     Raises:
-        ProgrammingError: If pyarrow is not installed.
+        ProgrammingError: If pyarrow is not installed, or older than the Arrow extra
+            requires.
     """
-    if find_spec("pyarrow") is None:
+    try:
+        installed = version("pyarrow")
+    except PackageNotFoundError:
+        installed = None
+    if installed is None or int(installed.split(".")[0]) < _MIN_PYARROW_MAJOR:
         raise ProgrammingError(
-            "result_fetcher='GetQueryResultStream' requires pyarrow; "
+            f"result_fetcher='GetQueryResultStream' requires pyarrow "
+            f"{_MIN_PYARROW_MAJOR}.0.0 or later, and {installed or 'none'} is installed; "
             "install it with `pip install PyAthena[Arrow]`."
         )

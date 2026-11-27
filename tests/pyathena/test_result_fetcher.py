@@ -9,6 +9,7 @@ import io
 import logging
 from contextlib import contextmanager
 from datetime import UTC, datetime
+from importlib.metadata import PackageNotFoundError
 from unittest.mock import patch
 
 import pyarrow as pa
@@ -25,6 +26,7 @@ from pyathena.arrow.async_cursor import AsyncArrowCursor
 from pyathena.arrow.cursor import ArrowCursor
 from pyathena.connection import Connection
 from pyathena.cursor import Cursor, DictCursor
+from pyathena.engine import ATHENA_DUCKDB, ATHENA_ENGINE_VERSION_3
 from pyathena.error import ProgrammingError
 from pyathena.options import ExecuteOptions
 from pyathena.pandas.async_cursor import AsyncPandasCursor
@@ -59,19 +61,21 @@ def _connection(connection_class=Connection, **kwargs):
     )
 
 
-def _responses(output_location, query="SELECT 1"):
+def _responses(output_location, query="SELECT 1", engine_version=ATHENA_ENGINE_VERSION_3):
     """Build the responses of a query that succeeds with one integer column ``a`` = 1.
 
     Args:
         output_location: The output location of the query, or None, as with managed
             query results.
         query: The query, as the query execution reports it.
+        engine_version: The engine that ran the query.
 
     Returns:
         The response to each operation name. ``GetQueryResults`` returns the column
         labels and the row, and the result file on S3 is empty.
     """
     query_execution = succeeded_query_execution_data("query-id", query, datetime.now(UTC))
+    query_execution["EngineVersion"] = {"EffectiveEngineVersion": engine_version}
     if output_location:
         query_execution["ResultConfiguration"] = {"OutputLocation": output_location}
     return {
@@ -122,18 +126,21 @@ def _result_stream_response():
 
 
 @contextmanager
-def _answered(connection, output_location, query="SELECT 1"):
+def _answered(
+    connection, output_location, query="SELECT 1", engine_version=ATHENA_ENGINE_VERSION_3
+):
     """Answer the Athena and S3 requests of a connection without AWS, and record them.
 
     Args:
         connection: The connection.
         output_location: The output location of the query, or None.
         query: The query, as the query execution reports it.
+        engine_version: The engine that ran the query.
 
     Yields:
         The operation name and parameters of each request, in order.
     """
-    responses = _responses(output_location, query)
+    responses = _responses(output_location, query, engine_version)
     requests = []
 
     def answer(operation, parameters):
@@ -275,7 +282,7 @@ def test_unservable_result_fetcher_raises_before_query_starts(cursor_class, kwar
 def test_row_result_set_reads_get_query_result_stream(cursor_class, expected):
     conn = _connection()
     cursor = conn.cursor(cursor_class)
-    with _answered(conn, None) as requests:
+    with _answered(conn, None, engine_version=ATHENA_DUCKDB) as requests:
         cursor.execute("SELECT 1", result_fetcher="GetQueryResultStream")
         values = cursor.fetchall()
     assert _row_source(requests) == "GetQueryResultStream"
@@ -285,13 +292,20 @@ def test_row_result_set_reads_get_query_result_stream(cursor_class, expected):
     assert values == expected
 
 
-def test_get_query_result_stream_with_output_location_raises():
-    # The stream serves only queries with managed query results.
+@pytest.mark.parametrize(
+    ("output_location", "engine_version", "match"),
+    [
+        # The stream serves only queries with managed query results on DuckDB.
+        (_OUTPUT_LOCATION, ATHENA_DUCKDB, "managed query results"),
+        (None, ATHENA_ENGINE_VERSION_3, ATHENA_ENGINE_VERSION_3),
+    ],
+)
+def test_unservable_get_query_result_stream_raises(output_location, engine_version, match):
     conn = _connection()
     cursor = conn.cursor()
     with (
-        _answered(conn, _OUTPUT_LOCATION) as requests,
-        pytest.raises(ProgrammingError, match="managed query results"),
+        _answered(conn, output_location, engine_version=engine_version) as requests,
+        pytest.raises(ProgrammingError, match=match),
     ):
         cursor.execute("SELECT 1", result_fetcher="GetQueryResultStream")
     operations = [operation for operation, _ in requests]
@@ -299,13 +313,14 @@ def test_get_query_result_stream_with_output_location_raises():
     assert "GetQueryResultStream" not in operations
 
 
-def test_get_query_result_stream_without_pyarrow_raises_before_query_starts():
+@pytest.mark.parametrize("installed", [PackageNotFoundError("pyarrow"), "21.0.0"])
+def test_get_query_result_stream_without_pyarrow_raises_before_query_starts(installed):
     conn = _connection()
     cursor = conn.cursor()
     with (
-        patch("pyathena.result_fetcher.find_spec", return_value=None),
-        _answered(conn, None) as requests,
-        pytest.raises(ProgrammingError, match="requires pyarrow"),
+        patch("pyathena.result_fetcher.version", side_effect=[installed]),
+        _answered(conn, None, engine_version=ATHENA_DUCKDB) as requests,
+        pytest.raises(ProgrammingError, match="requires pyarrow 22"),
     ):
         cursor.execute("SELECT 1", result_fetcher="GetQueryResultStream")
     assert requests == []
@@ -380,7 +395,7 @@ async def test_aio_cursor_rejects_unservable_result_fetcher_before_query_starts(
 async def test_aio_cursor_reads_get_query_result_stream():
     conn = _connection(AioConnection)
     cursor = conn.cursor(AioCursor)
-    with _answered(conn, None) as requests:
+    with _answered(conn, None, engine_version=ATHENA_DUCKDB) as requests:
         await cursor.execute("SELECT 1", result_fetcher="GetQueryResultStream")
         values = await cursor.fetchall()
     assert _row_source(requests) == "GetQueryResultStream"

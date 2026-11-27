@@ -19,7 +19,7 @@ ATHENA_DUCKDB = "DuckDB"
 
 @dataclass(frozen=True)
 class EngineProfile:
-    """What an Athena engine accepts in a ``StartQueryExecution`` request.
+    """What an Athena engine accepts and serves.
 
     Attributes:
         name: The engine name as Athena reports it in ``EngineVersion``, which
@@ -29,6 +29,8 @@ class EngineProfile:
         accepts_result_configuration: Whether the engine accepts a
             ``ResultConfiguration`` in the request.
         supports_unload: Whether the engine runs ``UNLOAD`` statements.
+        supports_result_stream: Whether ``GetQueryResultStream`` serves the
+            results of the engine's queries with managed query results.
         formatter: The formatter of the ``pyformat`` parameters of a query on
             the engine, unless the deprecated ``formatter`` argument of the
             connection or cursor is given. Every connection shares the
@@ -40,6 +42,7 @@ class EngineProfile:
     accepts_execution_parameters: bool
     accepts_result_configuration: bool
     supports_unload: bool
+    supports_result_stream: bool
     formatter: Formatter
 
 
@@ -48,6 +51,7 @@ ENGINE_VERSION_3 = EngineProfile(
     accepts_execution_parameters=True,
     accepts_result_configuration=True,
     supports_unload=True,
+    supports_result_stream=False,
     formatter=DefaultParameterFormatter(),
 )
 ENGINE_DUCKDB = EngineProfile(
@@ -55,6 +59,7 @@ ENGINE_DUCKDB = EngineProfile(
     accepts_execution_parameters=False,
     accepts_result_configuration=False,
     supports_unload=False,
+    supports_result_stream=True,
     formatter=DuckDBParameterFormatter(),
 )
 

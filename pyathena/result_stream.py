@@ -33,6 +33,7 @@ from botocore.exceptions import (
     ReadTimeoutError,
     ResponseStreamingError,
 )
+from urllib3.exceptions import HTTPError
 
 from pyathena.error import OperationalError
 from pyathena.util import RetryConfig, override, retry_api_call
@@ -44,11 +45,14 @@ if TYPE_CHECKING:
 _logger = logging.getLogger(__name__)
 
 # The errors of reading a response body that a Range request can recover from.
+# botocore wraps the urllib3 read timeouts and protocol errors; the others, such as
+# an SSL error, arrive as urllib3 raises them.
 _INTERRUPTIONS: tuple[type[BaseException], ...] = (
     ConnectionClosedError,
     IncompleteReadError,
     ReadTimeoutError,
     ResponseStreamingError,
+    HTTPError,
     ConnectionError,
     TimeoutError,
 )
