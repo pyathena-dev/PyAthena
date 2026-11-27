@@ -429,7 +429,7 @@ class AthenaArrowResultSet(AthenaResultSet):
             for i, (name, _) in enumerate(zip(column_names, description, strict=True))
             if isinstance(dtype := column_types.get(name), pa.TimestampType)
         }
-        binary_columns = {i for i, d in enumerate(description) if d[1] == "varbinary"}
+        binary_columns = {i for i, d in enumerate(description) if d[1] in ("varbinary", "blob")}
         # Athena never writes an empty string for these types, so an empty string in
         # their text columns is NULL.
         null_text_columns = {

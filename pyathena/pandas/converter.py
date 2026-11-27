@@ -10,6 +10,7 @@ from typing import Any
 from pyathena.converter import (
     Converter,
     _to_binary,
+    _to_blob,
     _to_boolean,
     _to_datetime,
     _to_datetime_with_tz,
@@ -41,7 +42,7 @@ _DEFAULT_PANDAS_CONVERTERS: dict[str, Callable[[str | None], Any | None]] = {
     "timestamp_ms": _to_datetime,
     "timestamp_ns": _to_timestamp_ns,
     "varbinary": _to_binary,
-    "blob": _to_binary,
+    "blob": _to_blob,
     "json": _to_json,
     "time with time zone": _to_time_with_tz,
     "timestamp with time zone": _to_datetime_with_tz,

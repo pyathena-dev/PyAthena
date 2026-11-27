@@ -11,6 +11,7 @@ from pyathena.converter import (
     _TIMESTAMP_TEXT_LENGTHS,
     Converter,
     _to_binary,
+    _to_blob,
     _to_date,
     _to_datetime_with_tz,
     _to_decimal,
@@ -36,7 +37,7 @@ _DEFAULT_ARROW_CONVERTERS: dict[str, Callable[[str | None], Any | None]] = {
     "hugeint": _to_decimal,
     "uhugeint": _to_decimal,
     "varbinary": _to_binary,
-    "blob": _to_binary,
+    "blob": _to_blob,
     "json": _to_json,
 }
 

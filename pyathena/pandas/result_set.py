@@ -58,6 +58,8 @@ _READ_FAILED_MESSAGE = "PandasDataFrameIterator cannot be read after a failed re
 # The Athena types whose CSV text AthenaPandasResultSet reads as text and converts after
 # reading; see _TemporalConverter.
 _CSV_TEMPORAL_TYPES = ("timestamp", "date", "timestamp with time zone", "time")
+# The Athena binary types whose NULL and empty values the CSV stream keeps apart.
+_BINARY_TYPES = frozenset({"varbinary", "blob"})
 # A timestamp's text up to its sixth fractional digit, for years of four digits.
 _TIMESTAMP_TEXT_LENGTH = len("2000-01-01 00:00:00.000000")
 
@@ -1992,7 +1994,7 @@ class AthenaPandasResultSet(AthenaResultSet):
     def _can_preserve_binary_csv_nulls(self, read_csv_kwargs: dict[str, Any]) -> bool:
         """Whether CSV settings support distinguishing binary NULL from empty values."""
         return (
-            "varbinary" in self._converter.mappings
+            not _BINARY_TYPES.isdisjoint(self._converter.mappings)
             and "converters" not in self._kwargs
             and self._is_standard_csv_parsing(read_csv_kwargs)
         )
@@ -2142,7 +2144,9 @@ class AthenaPandasResultSet(AthenaResultSet):
 
         description = self.description or []
         binary_columns = {
-            i for i, d in enumerate(description) if d[1] == "varbinary" and labels[i] is not None
+            i
+            for i, d in enumerate(description)
+            if d[1] in _BINARY_TYPES and d[1] in self._converter.mappings and labels[i] is not None
         }
         if binary_columns:
             converters = read_csv_kwargs["converters"]

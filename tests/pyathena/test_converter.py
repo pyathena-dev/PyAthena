@@ -9,6 +9,7 @@ import pytest
 from pyathena.converter import (
     DefaultTypeConverter,
     _to_array,
+    _to_blob,
     _to_datetime,
     _to_datetime_with_tz,
     _to_json,
@@ -705,6 +706,16 @@ def test_typed_json_array_starting_with_non_string():
         ("TIMESTAMP_MS", "timestamp_ms"),
         ("TIMESTAMP_NS", "timestamp_ns"),
         ("UUID", "uuid"),
+        # Athena DuckDB reports parameterized types with their details.
+        ("DECIMAL(10,2)", "decimal"),
+        ("INTEGER[]", "array"),
+        ("INTEGER[3]", "array"),
+        ("STRUCT(a INTEGER[])[]", "array"),
+        ("STRUCT(a INTEGER, b VARCHAR)", "struct"),
+        ("TUPLE(INTEGER, VARCHAR)", "struct"),
+        ("MAP(VARCHAR, INTEGER[])", "map"),
+        ("UNION(num INTEGER)", "union"),
+        ('"NULL"', "null"),
     ],
 )
 def test_canonicalize_column_info(type_, expected):
@@ -725,6 +736,67 @@ def test_duckdb_converters_do_not_narrow_values():
 
 
 def test_time_with_time_zone_without_offset_is_not_corrupted():
-    # Athena DuckDB currently omits the offset from this type's GetQueryResults text.
+    # A value without an offset keeps its text rather than becoming a naive time.
     value = "03:04:05.123456"
     assert _to_time_with_tz(value) == value
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        ("\\xAA\\xBB", b"\xaa\xbb"),
+        ("abc", b"abc"),
+        ("a\\x00b", b"a\x00b"),
+        ("\\x5C", b"\\"),
+        ("", b""),
+        (None, None),
+    ],
+)
+def test_to_blob(value, expected):
+    assert _to_blob(value) == expected
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        ("03:04:05+05", time(3, 4, 5, tzinfo=timezone(timedelta(hours=5)))),
+        ("03:04:05-03:30", time(3, 4, 5, tzinfo=timezone(-timedelta(hours=3, minutes=30)))),
+    ],
+)
+def test_to_time_with_tz_duckdb_offsets(value, expected):
+    result = _to_time_with_tz(value)
+    assert (result, result.utcoffset()) == (expected, expected.utcoffset())
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        (
+            "2024-01-02 03:04:05.123456+00",
+            datetime(2024, 1, 2, 3, 4, 5, 123456, tzinfo=UTC),
+        ),
+        (
+            "2024-01-02 03:04:05.123456789-03:30",
+            datetime(2024, 1, 2, 3, 4, 5, 123456, tzinfo=timezone(-timedelta(hours=3, minutes=30))),
+        ),
+    ],
+)
+def test_to_datetime_with_tz_duckdb_offsets(value, expected):
+    result = _to_datetime_with_tz(value)
+    assert (result, result.utcoffset()) == (expected, expected.utcoffset())
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        ("{'a': 1, 'b': x}", {"a": "1", "b": "x"}),
+        (
+            "{'a': 'x, y', 'b': NULL, 'c': [1, 2], 'd': {'e': 'it\\'s'}}",
+            {"a": "x, y", "b": None, "c": "[1, 2]", "d": {"e": "it's"}},
+        ),
+        ("{'element1': 1, 'element2': a}", {"element1": "1", "element2": "a"}),
+        ("{'k': ''}", {"k": ""}),
+    ],
+)
+def test_to_struct_duckdb(value, expected):
+    assert _to_struct(value) == expected

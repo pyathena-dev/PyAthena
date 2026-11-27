@@ -58,11 +58,13 @@ def _to_datetime(varchar_value: str | None) -> datetime | None:
 _TIMESTAMP_TEXT_LENGTHS: dict[str, int] = {"s": 19, "ms": 23, "us": 26, "ns": 29}
 
 
-_UTC_OFFSET_PATTERN: re.Pattern[str] = re.compile(r"([+-])(\d{2}):(\d{2})")
+_UTC_OFFSET_PATTERN: re.Pattern[str] = re.compile(r"([+-])(\d{2})(?::(\d{2}))?")
+# Athena DuckDB appends the UTC offset to the time, as in 2024-01-02 03:04:05+00.
+_TRAILING_UTC_OFFSET_PATTERN: re.Pattern[str] = re.compile(r"\d[+-]\d{2}(?::\d{2})?$")
 
 
 def _parse_utc_offset(value: str) -> timezone | None:
-    """Parse a ``+HH:MM`` or ``-HH:MM`` UTC offset.
+    """Parse a ``+HH:MM``, ``-HH:MM``, ``+HH``, or ``-HH`` UTC offset.
 
     Args:
         value: The text to parse.
@@ -74,7 +76,7 @@ def _parse_utc_offset(value: str) -> timezone | None:
     if not match:
         return None
     sign, hours, minutes = match.groups()
-    offset = timedelta(hours=int(hours), minutes=int(minutes))
+    offset = timedelta(hours=int(hours), minutes=int(minutes or 0))
     return timezone(-offset if sign == "-" else offset)
 
 
@@ -112,9 +114,11 @@ def _to_datetime_with_tz(varchar_value: str | None) -> datetime | None:
     not identify one instant, so it is not converted.
 
     Args:
-        varchar_value: The value as text with a trailing zone name or ``+HH:MM`` /
-            ``-HH:MM`` UTC offset, or None. An empty string, which pandas returns
-            for NULL, is None.
+        varchar_value: The value as text with a zone name or ``+HH:MM`` /
+            ``-HH:MM`` UTC offset after a space, as Athena engine version 3 writes
+            it, or with a ``+HH:MM`` / ``+HH`` UTC offset directly after the time,
+            as Athena DuckDB writes it, or None. An empty string, which pandas
+            returns for NULL, is None.
 
     Returns:
         The aware datetime, or None. Digits beyond microseconds are truncated.
@@ -126,6 +130,8 @@ def _to_datetime_with_tz(varchar_value: str | None) -> datetime | None:
     if not varchar_value:
         return None
     datetime_, _, tz = varchar_value.rpartition(" ")
+    if _TRAILING_UTC_OFFSET_PATTERN.search(tz):
+        return datetime.fromisoformat(varchar_value)
     zone = _parse_time_zone(tz)
     value = datetime.fromisoformat(datetime_).replace(tzinfo=zone)
     if isinstance(zone, timezone):
@@ -164,14 +170,14 @@ def _to_time_with_tz(varchar_value: str | None) -> time | str | None:
     """Convert an Athena TIME WITH TIME ZONE value to an aware time.
 
     Args:
-        varchar_value: The value as text with a trailing ``+HH:MM`` or ``-HH:MM``
-            offset, or None. An empty string, which pandas returns for NULL, is
-            None.
+        varchar_value: The value as text with a trailing ``+HH:MM``, ``-HH:MM``,
+            ``+HH``, or ``-HH`` offset, or None. An empty string, which pandas
+            returns for NULL, is None.
 
     Returns:
-        The time with a fixed-offset ``tzinfo``. If Athena omits the offset, as
-        Athena DuckDB currently does, the original text is returned losslessly.
-        None is returned for an empty value.
+        The time with a fixed-offset ``tzinfo``, or None. Digits beyond
+        microseconds are truncated. A value without an offset is returned as
+        its original text.
     """
     if not varchar_value:
         return None
@@ -211,6 +217,26 @@ def _to_binary(varchar_value: str | None) -> bytes | None:
     if varchar_value is None:
         return None
     return binascii.a2b_hex("".join(varchar_value.split(" ")))
+
+
+_DUCKDB_BLOB_ESCAPE_PATTERN: re.Pattern[bytes] = re.compile(rb"\\x([0-9A-Fa-f]{2})")
+
+
+def _to_blob(varchar_value: str | None) -> bytes | None:
+    r"""Convert an Athena DuckDB BLOB value to bytes.
+
+    Args:
+        varchar_value: The value as DuckDB writes it, with printable ASCII bytes
+            as themselves and other bytes as ``\xHH`` escapes, or None.
+
+    Returns:
+        The bytes, or None.
+    """
+    if varchar_value is None:
+        return None
+    return _DUCKDB_BLOB_ESCAPE_PATTERN.sub(
+        lambda match: bytes.fromhex(match.group(1).decode()), varchar_value.encode("ascii")
+    )
 
 
 def _to_json(varchar_value: str | None) -> Any | None:
@@ -380,6 +406,10 @@ def _to_struct(varchar_value: str | None) -> dict[str, Any] | str | None:
         return {}
 
     try:
+        if inner.startswith("'"):
+            # Athena DuckDB struct: {'a': 1, 'b': x}
+            result = _parse_duckdb_struct(inner)
+            return result if result is not None else varchar_value
         if "=" in inner:
             # Named struct: {a=1, b=2}; if the helper had to give up
             # (or skip any pair), keep the original string
@@ -390,6 +420,84 @@ def _to_struct(varchar_value: str | None) -> dict[str, Any] | str | None:
     except Exception:
         # Keep the original string instead of silently dropping the value
         return varchar_value
+
+
+_DUCKDB_STRUCT_FIELD_PATTERN: re.Pattern[str] = re.compile(
+    r"'((?:[^'\\]|\\.)*)':\s*(.*)", re.DOTALL
+)
+
+
+def _split_duckdb_items(inner: str) -> list[str]:
+    """Split DuckDB nested-value text on top-level commas outside quoted text.
+
+    Args:
+        inner: Interior content of a struct, list, or map without its braces.
+
+    Returns:
+        The item strings.
+    """
+    items = []
+    start = depth = 0
+    quoted = escaped = False
+    for index, char in enumerate(inner):
+        if escaped:
+            escaped = False
+        elif char == "\\":
+            escaped = True
+        elif char == "'":
+            quoted = not quoted
+        elif quoted:
+            continue
+        elif char in "{[":
+            depth += 1
+        elif char in "}]":
+            depth -= 1
+        elif char == "," and depth == 0:
+            items.append(inner[start:index].strip())
+            start = index + 1
+    items.append(inner[start:].strip())
+    return items
+
+
+def _unquote_duckdb(value: str) -> str:
+    """Remove the quotes and escapes of a quoted DuckDB string.
+
+    Args:
+        value: The text, quoted with ``'`` or unquoted.
+
+    Returns:
+        The text without its quotes and escapes, or the unquoted text unchanged.
+    """
+    if len(value) >= 2 and value[0] == value[-1] == "'":
+        return re.sub(r"\\(.)", r"\1", value[1:-1], flags=re.DOTALL)
+    return value
+
+
+def _parse_duckdb_struct(inner: str) -> dict[str, Any] | None:
+    """Parse Athena DuckDB struct text: 'key1': value1, 'key2': value2.
+
+    Values are text, as in the other untyped struct formats. Nested structs are
+    parsed, and nested lists and maps are kept as text.
+
+    Args:
+        inner: Interior content of the struct without its braces.
+
+    Returns:
+        The fields, or None if a field cannot be parsed.
+    """
+    result: dict[str, Any] = {}
+    for item in _split_duckdb_items(inner):
+        match = _DUCKDB_STRUCT_FIELD_PATTERN.fullmatch(item)
+        if match is None:
+            return None
+        key, value = _unquote_duckdb(f"'{match.group(1)}'"), match.group(2)
+        if value == "NULL":
+            result[key] = None
+        elif value.startswith("{'") and value.endswith("}"):
+            result[key] = _to_struct(value)
+        else:
+            result[key] = _unquote_duckdb(value)
+    return result
 
 
 def _parse_array_native(inner: str) -> list[Any] | None:
@@ -597,24 +705,44 @@ _DEFAULT_CONVERTERS: dict[str, Callable[[str | None], Any | None]] = {
     "timestamp_s": _to_datetime,
     "timestamp_ms": _to_datetime,
     "json": _to_json,
-    "blob": _to_binary,
+    "blob": _to_blob,
 }
 
 
-def canonicalize_column_info(column_info: Iterable[dict[str, Any]]) -> tuple[dict[str, Any], ...]:
-    """Lowercase the type names of the result columns.
+# Athena DuckDB reports parameterized types with their details, such as
+# DECIMAL(10,2), INTEGER[], INTEGER[3], STRUCT(a INTEGER), and MAP(VARCHAR, INTEGER).
+_LIST_TYPE_PATTERN: re.Pattern[str] = re.compile(r".+\[\d*\]", re.DOTALL)
+_PARAMETERIZED_TYPE_PATTERN: re.Pattern[str] = re.compile(r"([a-z_]+)\s*\(.*\)", re.DOTALL)
+_TYPE_NAME_ALIASES: dict[str, str] = {"tuple": "struct"}
 
-    Athena engine version 3 reports lowercase type names; Athena DuckDB reports
-    uppercase ones.
+
+def _canonicalize_type_name(type_: str) -> str:
+    name = type_.strip().strip('"').lower()
+    if _LIST_TYPE_PATTERN.fullmatch(name):
+        return "array"
+    if match := _PARAMETERIZED_TYPE_PATTERN.fullmatch(name):
+        name = match.group(1)
+    return _TYPE_NAME_ALIASES.get(name, name)
+
+
+def canonicalize_column_info(column_info: Iterable[dict[str, Any]]) -> tuple[dict[str, Any], ...]:
+    """Canonicalize the type names of the result columns.
+
+    Athena engine version 3 reports lowercase base type names. Athena DuckDB
+    reports uppercase names and the details of parameterized types, which are
+    reduced to their base names, such as ``decimal``, ``array``, ``struct``, and
+    ``map``.
 
     Args:
         column_info: The ``ColumnInfo`` of a ``GetQueryResults`` response.
 
     Returns:
-        The column information with lowercase ``Type`` values.
+        The column information with canonical ``Type`` values.
     """
     return tuple(
-        {**column, "Type": column["Type"].lower()} if "Type" in column else dict(column)
+        {**column, "Type": _canonicalize_type_name(column["Type"])}
+        if "Type" in column
+        else dict(column)
         for column in column_info
     )
 
