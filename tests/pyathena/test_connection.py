@@ -818,7 +818,7 @@ def _count_get_work_group(conn: Connection[Any]) -> list[str]:
 
 
 class TestEngineResolution:
-    @pytest.mark.parametrize("engine_version", ["athena duckdb", "AUTO", "Athena engine version 2"])
+    @pytest.mark.parametrize("engine_version", ["duckdb", "AUTO", "Athena engine version 2"])
     def test_unknown_engine_version(self, engine_version):
         with pytest.raises(ProgrammingError, match="Unknown engine_version"):
             _connection(engine_version=engine_version)
@@ -961,7 +961,7 @@ class TestEngineResolution:
     @pytest.mark.parametrize(
         "profiles",
         [
-            [replace(ENGINE_DUCKDB, name="athena duckdb")],
+            [replace(ENGINE_DUCKDB, name="duckdb")],
             [ENGINE_DUCKDB, replace(ENGINE_DUCKDB)],
         ],
     )

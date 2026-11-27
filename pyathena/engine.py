@@ -14,7 +14,7 @@ from dataclasses import dataclass
 from pyathena.formatter import DefaultParameterFormatter, DuckDBParameterFormatter, Formatter
 
 ATHENA_ENGINE_VERSION_3 = "Athena engine version 3"
-ATHENA_DUCKDB = "Athena DuckDB"
+ATHENA_DUCKDB = "DuckDB"
 
 
 @dataclass(frozen=True)

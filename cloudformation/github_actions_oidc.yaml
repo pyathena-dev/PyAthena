@@ -337,7 +337,7 @@ Resources:
         PublishCloudWatchMetricsEnabled: false
         RequesterPaysEnabled: false
         EngineVersion:
-          SelectedEngineVersion: "Athena DuckDB"
+          SelectedEngineVersion: "DuckDB"
         ManagedQueryResultsConfiguration:
           Enabled: true
 
@@ -351,7 +351,7 @@ Resources:
         PublishCloudWatchMetricsEnabled: false
         RequesterPaysEnabled: false
         EngineVersion:
-          SelectedEngineVersion: "Athena DuckDB"
+          SelectedEngineVersion: "DuckDB"
         ResultConfiguration:
           OutputLocation: !Sub "s3://${BucketName}/workgroup=${DuckDBS3WorkGroupName}/"
 
