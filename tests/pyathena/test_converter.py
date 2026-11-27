@@ -12,7 +12,6 @@ from pyathena.converter import (
     _to_blob,
     _to_datetime,
     _to_datetime_with_tz,
-    _to_duckdb_struct,
     _to_json,
     _to_map,
     _to_struct,
@@ -804,7 +803,8 @@ def test_to_datetime_with_tz_duckdb_offsets(value, expected):
     ],
 )
 def test_to_duckdb_struct(value, expected):
-    assert _to_duckdb_struct(value) == expected
+    # Athena DuckDB reports these values as struct.
+    assert DefaultTypeConverter().convert("struct", value) == expected
 
 
 @pytest.mark.parametrize(

@@ -2264,6 +2264,7 @@ class TestCursorAthenaDuckDB:
         ] * 6
         assert [types[names.index(n)] for n in ("ts_s", "ts_ms", "ts_ns")] == [DATETIME] * 3
         assert (types[names.index("bin")], types[names.index("st")]) == (BINARY, STRING)
+        assert [types[names.index(n)] for n in ("u", "iv", "bit")] == [STRING] * 3
         assert uuid.UUID(row.pop("u"))
         assert row == {
             "bo": True,

@@ -875,10 +875,11 @@ class TestArrowCursor:
             conn.cursor(ArrowCursor) as cursor,
         ):
             cursor.execute(
-                "SELECT * FROM (VALUES (1::HUGEINT, 1::UHUGEINT), (NULL, NULL)) AS t(n, u)"
+                "SELECT * FROM (VALUES (1::HUGEINT, 1::UHUGEINT), (NULL, NULL)) AS t(n, u) "
+                "ORDER BY n NULLS LAST"
             )
             table = cursor.as_arrow()
-            assert (table.column("n").null_count, table.column("u").null_count) == (1, 1)
+            assert [table.column(c).to_pylist() for c in ("n", "u")] == [["1", None]] * 2
 
     @pytest.mark.parametrize(
         "arrow_cursor",
