@@ -20,6 +20,7 @@ from pyathena.converter import Converter, DefaultTypeConverter, canonicalize_col
 from pyathena.error import DataError, OperationalError, ProgrammingError
 from pyathena.model import AthenaQueryExecution
 from pyathena.result_fetcher import ResultFetcher, select_result_fetcher
+from pyathena.result_stream import ResultStream
 from pyathena.util import RetryConfig, override, parse_output_location, retry_api_call
 
 if TYPE_CHECKING:
@@ -404,7 +405,9 @@ class AthenaResultSet(CursorIterator):
     )
     # The result fetchers (see pyathena.result_fetcher) that the result set reads its
     # rows with.
-    _result_fetchers: ClassVar[frozenset[ResultFetcher]] = frozenset({"GetQueryResults"})
+    _result_fetchers: ClassVar[frozenset[ResultFetcher]] = frozenset(
+        {"GetQueryResults", "GetQueryResultStream"}
+    )
 
     def __init__(
         self,
@@ -475,6 +478,9 @@ class AthenaResultSet(CursorIterator):
         # otherwise. The metadata is read as before, from GetQueryResults or the
         # Parquet files of UNLOAD, whatever is selected.
         self._result_fetcher: ResultFetcher | None = None
+        # The GetQueryResultStream result while it has rows to read; None before the
+        # first fetch and once the stream is exhausted or the result set is closed.
+        self._result_stream: ResultStream | None = None
 
         if self.state == AthenaQueryExecution.STATE_SUCCEEDED:
             self._result_fetcher = select_result_fetcher(
@@ -800,14 +806,17 @@ class AthenaResultSet(CursorIterator):
     def _fetch(self) -> None:
         """Fetch the next rows, if any, into the buffer.
 
-        The default result set fetches the next page; it fetches nothing when no
-        page remains.
+        The default result set fetches the next page, or the next record batch of
+        the result stream; it fetches nothing when no page or batch remains.
 
         Raises:
             ProgrammingError: If the next page is requested and the query ID is
                 missing or the query has not succeeded.
             OperationalError: If the request fails.
         """
+        if self._result_fetcher == "GetQueryResultStream":
+            self._fetch_stream_batch()
+            return
         if not self._next_token:
             return
         response = self._get_query_results(self._arraysize, self._next_token)
@@ -817,11 +826,24 @@ class AthenaResultSet(CursorIterator):
     def _pre_fetch(self) -> None:
         """Fetch the first page of rows along with the result metadata.
 
+        With ``GetQueryResultStream``, the metadata and the update count are read from
+        a ``GetQueryResults`` page of one row, as the result sets that read result
+        files read them, and the rows from the first record batch of the stream.
+
         Raises:
             ProgrammingError: If the query ID is missing, the query has not
                 succeeded, or the result set is closed.
             OperationalError: If the request fails.
         """
+        if self._result_fetcher == "GetQueryResultStream":
+            self._load_metadata()
+            self._result_stream = ResultStream(
+                self.connection.client,
+                cast(str, self.query_id),
+                self._retry_config,
+            )
+            self._fetch_stream_batch()
+            return
         response = self._get_query_results(self._arraysize)
         self._process_metadata(response)
         self._process_update_count(response)
@@ -1169,6 +1191,44 @@ class AthenaResultSet(CursorIterator):
             processed_rows = self._get_rows(offset, self._metadata, rows)
             self._rows.extend(processed_rows)
 
+    def _fetch_stream_batch(self) -> None:
+        """Buffer the rows of the next record batch of the result stream that has any.
+
+        The stream is closed once exhausted, and later fetches buffer nothing. The
+        values are those of the Arrow stream, with maps as dicts; the converter of
+        the result set does not apply.
+
+        Raises:
+            OperationalError: If reading the stream fails.
+        """
+        stream = self._result_stream
+        if stream is None:
+            return
+        batch = stream.read_next_batch()
+        # The Arrow IPC format allows empty batches between others.
+        while batch is not None and not batch.num_rows:
+            batch = stream.read_next_batch()
+        if batch is None:
+            stream.close()
+            self._result_stream = None
+            return
+        # Read the columns by position, so that columns with the same name are kept.
+        columns = [column.to_pylist(maps_as_pydicts="strict") for column in batch.columns]
+        self._rows.extend(self._get_stream_rows(columns))
+
+    def _get_stream_rows(
+        self, columns: list[list[Any]]
+    ) -> list[tuple[Any | None, ...] | dict[Any, Any | None]]:
+        """Build the rows of a record batch of the result stream.
+
+        Args:
+            columns: The values of each column of the batch.
+
+        Returns:
+            The rows as tuples.
+        """
+        return list(zip(*columns, strict=True))
+
     def _is_first_row_column_labels(self, rows: list[dict[str, Any]]) -> bool:
         first_row_data = rows[0].get("Data", [])
         for meta, data in zip(self._metadata or (), first_row_data, strict=False):
@@ -1324,6 +1384,9 @@ class AthenaResultSet(CursorIterator):
         self._column_names = None
         self._rows.clear()
         self._next_token = None
+        stream, self._result_stream = self._result_stream, None
+        if stream is not None:
+            stream.close()
         self._rownumber = None
         self._rowcount = -1
 
@@ -1380,6 +1443,13 @@ class AthenaDictResultSet(AthenaResultSet):
             )
             for i in range(offset, len(rows))
         ]
+
+    @override
+    def _get_stream_rows(
+        self, columns: list[list[Any]]
+    ) -> list[tuple[Any | None, ...] | dict[Any, Any | None]]:
+        names = self._column_names or ()
+        return [self.dict_type(zip(names, row, strict=False)) for row in zip(*columns, strict=True)]
 
 
 class WithResultSet:

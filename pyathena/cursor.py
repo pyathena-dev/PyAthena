@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Callable
-from typing import Any, cast
+from typing import Any, ClassVar, cast
 
 from pyathena.common import CursorIterator
 from pyathena.error import OperationalError, ProgrammingError
@@ -44,6 +44,8 @@ class Cursor(WithFetch):
         >>> cursor.execute("CREATE TABLE test AS SELECT 1 as id, 'test' as name")
         >>> print(f"Created table, rows affected: {cursor.rowcount}")
     """
+
+    _result_fetchers: ClassVar[frozenset[ResultFetcher]] = AthenaResultSet._result_fetchers
 
     def __init__(
         self,

@@ -14,6 +14,10 @@ and ``execute()`` takes one of these values:
   when the query has an output location, and the rows from ``GetQueryResults``
   otherwise; the other result sets read ``GetQueryResults``.
 - ``"GetQueryResults"``: the rows from ``GetQueryResults``.
+- ``"GetQueryResultStream"``: the result as an Apache Arrow stream from
+  ``GetQueryResultStream`` (see :mod:`pyathena.result_stream`), which serves only
+  queries on Athena DuckDB with managed query results, and requires pyarrow. Its
+  values are those of the Arrow stream, without the type converter of the cursor.
 - ``"S3"``: the result file of the query, or the Parquet files of its ``UNLOAD``,
   from S3.
 
@@ -24,6 +28,7 @@ drivers.
 
 from __future__ import annotations
 
+from importlib.util import find_spec
 from typing import TYPE_CHECKING, Literal, cast, get_args
 
 from pyathena.error import ProgrammingError
@@ -33,7 +38,7 @@ if TYPE_CHECKING:
 
     from pyathena.model import AthenaQueryExecution
 
-ResultFetcher = Literal["auto", "GetQueryResults", "S3"]
+ResultFetcher = Literal["auto", "GetQueryResults", "GetQueryResultStream", "S3"]
 
 # The values of ResultFetcher, for the checks of values that arrive at run time.
 RESULT_FETCHERS: frozenset[str] = frozenset(get_args(ResultFetcher))
@@ -72,18 +77,21 @@ def check_result_fetcher(
 
     Raises:
         ProgrammingError: If the value is unknown, the result set does not read it,
-            or it is ``"GetQueryResults"`` for a query wrapped in ``UNLOAD``.
+            it is ``"GetQueryResults"`` or ``"GetQueryResultStream"`` for a query
+            wrapped in ``UNLOAD``, or it is ``"GetQueryResultStream"`` without pyarrow.
     """
     fetcher = validate_result_fetcher(result_fetcher)
     if fetcher == "auto":
         return
     if fetcher not in supported:
         raise ProgrammingError(f"This cursor does not support result_fetcher={fetcher!r}.")
-    if fetcher == "GetQueryResults" and unload_query:
+    if fetcher in ("GetQueryResults", "GetQueryResultStream") and unload_query:
         raise ProgrammingError(
             "The result of a query wrapped in UNLOAD cannot be read with "
-            "result_fetcher='GetQueryResults'."
+            f"result_fetcher={fetcher!r}."
         )
+    if fetcher == "GetQueryResultStream":
+        _check_pyarrow()
 
 
 def select_result_fetcher(
@@ -99,11 +107,12 @@ def select_result_fetcher(
         supported: The result fetchers that the result set reads.
 
     Returns:
-        ``"GetQueryResults"`` or ``"S3"``.
+        ``"GetQueryResults"``, ``"GetQueryResultStream"``, or ``"S3"``.
 
     Raises:
         ProgrammingError: If a forced value cannot serve the query, such as ``"S3"``
-            for a query without an output location.
+            for a query without an output location, or ``"GetQueryResultStream"``
+            for a query with one or without pyarrow.
     """
     output_location = query_execution.output_location
     fetcher = validate_result_fetcher(result_fetcher)
@@ -116,4 +125,24 @@ def select_result_fetcher(
             "result_fetcher='S3' requires an output location, and query "
             f"{query_execution.query_id} has none, as with managed query results."
         )
+    if fetcher == "GetQueryResultStream":
+        if output_location:
+            raise ProgrammingError(
+                "result_fetcher='GetQueryResultStream' requires managed query results, and "
+                f"query {query_execution.query_id} has an output location."
+            )
+        _check_pyarrow()
     return fetcher
+
+
+def _check_pyarrow() -> None:
+    """Reject ``"GetQueryResultStream"`` when pyarrow, which decodes the stream, is missing.
+
+    Raises:
+        ProgrammingError: If pyarrow is not installed.
+    """
+    if find_spec("pyarrow") is None:
+        raise ProgrammingError(
+            "result_fetcher='GetQueryResultStream' requires pyarrow; "
+            "install it with `pip install PyAthena[Arrow]`."
+        )

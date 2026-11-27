@@ -5,12 +5,15 @@
 #
 # SPDX-License-Identifier: MIT
 
+import io
 import logging
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from unittest.mock import patch
 
+import pyarrow as pa
 import pytest
+from botocore.response import StreamingBody
 
 from pyathena.aio.arrow.cursor import AioArrowCursor
 from pyathena.aio.connection import AioConnection
@@ -21,7 +24,7 @@ from pyathena.aio.s3fs.cursor import AioS3FSCursor
 from pyathena.arrow.async_cursor import AsyncArrowCursor
 from pyathena.arrow.cursor import ArrowCursor
 from pyathena.connection import Connection
-from pyathena.cursor import Cursor
+from pyathena.cursor import Cursor, DictCursor
 from pyathena.error import ProgrammingError
 from pyathena.options import ExecuteOptions
 from pyathena.pandas.async_cursor import AsyncPandasCursor
@@ -101,6 +104,23 @@ def _responses(output_location, query="SELECT 1"):
     }
 
 
+def _result_stream_response():
+    """Build the ``GetQueryResultStream`` response of the query of ``_responses()``.
+
+    Returns:
+        The response, whose body is an Arrow IPC stream of the column ``a`` = 1.
+    """
+    sink = io.BytesIO()
+    batch = pa.record_batch([pa.array([1], pa.int32())], names=["a"])
+    with pa.ipc.new_stream(sink, batch.schema) as writer:
+        writer.write_batch(batch)
+    data = sink.getvalue()
+    return {
+        "Body": StreamingBody(io.BytesIO(data), len(data)),
+        "ResponseMetadata": {"HTTPHeaders": {"content-length": str(len(data))}},
+    }
+
+
 @contextmanager
 def _answered(connection, output_location, query="SELECT 1"):
     """Answer the Athena and S3 requests of a connection without AWS, and record them.
@@ -118,6 +138,8 @@ def _answered(connection, output_location, query="SELECT 1"):
 
     def answer(operation, parameters):
         requests.append((operation, parameters))
+        if operation == "GetQueryResultStream":
+            return _result_stream_response()
         response = responses[operation]
         if operation == "GetQueryResults":
             # A page holds at most MaxResults rows, counting the column labels.
@@ -145,9 +167,13 @@ def _row_source(requests):
         requests: The recorded requests.
 
     Returns:
-        ``"GetQueryResults"``, ``"S3"``, or None if it read from neither.
+        ``"GetQueryResults"``, ``"GetQueryResultStream"``, ``"S3"``, or None if it
+        read from none of them.
     """
     operations = [operation for operation, _ in requests]
+    if "GetQueryResultStream" in operations:
+        assert "HeadObject" not in operations
+        return "GetQueryResultStream"
     pages = [
         parameters
         for operation, parameters in requests
@@ -233,6 +259,8 @@ def test_row_result_set_reads_get_query_results(result_fetcher):
         (ArrowCursor, {}, "bogus"),
         # The SELECT is wrapped in UNLOAD, whose result is read from its Parquet files.
         (ArrowCursor, {"unload": True}, "GetQueryResults"),
+        # The result sets that read result files do not read the result stream yet.
+        *[(cursor_class, {}, "GetQueryResultStream") for cursor_class in _FILE_CURSORS],
     ],
 )
 def test_unservable_result_fetcher_raises_before_query_starts(cursor_class, kwargs, result_fetcher):
@@ -240,6 +268,46 @@ def test_unservable_result_fetcher_raises_before_query_starts(cursor_class, kwar
     cursor = conn.cursor(cursor_class, **kwargs)
     with _answered(conn, _OUTPUT_LOCATION) as requests, pytest.raises(ProgrammingError):
         cursor.execute("SELECT 1", result_fetcher=result_fetcher)
+    assert requests == []
+
+
+@pytest.mark.parametrize(("cursor_class", "expected"), [(Cursor, [(1,)]), (DictCursor, [{"a": 1}])])
+def test_row_result_set_reads_get_query_result_stream(cursor_class, expected):
+    conn = _connection()
+    cursor = conn.cursor(cursor_class)
+    with _answered(conn, None) as requests:
+        cursor.execute("SELECT 1", result_fetcher="GetQueryResultStream")
+        values = cursor.fetchall()
+    assert _row_source(requests) == "GetQueryResultStream"
+    # The metadata comes from a GetQueryResults page of one row.
+    assert [p["MaxResults"] for o, p in requests if o == "GetQueryResults"] == [1]
+    assert cursor.description == [("a", "integer", None, None, 10, 0, "UNKNOWN")]
+    assert values == expected
+
+
+def test_get_query_result_stream_with_output_location_raises():
+    # The stream serves only queries with managed query results.
+    conn = _connection()
+    cursor = conn.cursor()
+    with (
+        _answered(conn, _OUTPUT_LOCATION) as requests,
+        pytest.raises(ProgrammingError, match="managed query results"),
+    ):
+        cursor.execute("SELECT 1", result_fetcher="GetQueryResultStream")
+    operations = [operation for operation, _ in requests]
+    assert "StartQueryExecution" in operations
+    assert "GetQueryResultStream" not in operations
+
+
+def test_get_query_result_stream_without_pyarrow_raises_before_query_starts():
+    conn = _connection()
+    cursor = conn.cursor()
+    with (
+        patch("pyathena.result_fetcher.find_spec", return_value=None),
+        _answered(conn, None) as requests,
+        pytest.raises(ProgrammingError, match="requires pyarrow"),
+    ):
+        cursor.execute("SELECT 1", result_fetcher="GetQueryResultStream")
     assert requests == []
 
 
@@ -307,6 +375,16 @@ async def test_aio_cursor_rejects_unservable_result_fetcher_before_query_starts(
     ):
         await cursor.execute("SELECT 1", result_fetcher="S3")
     assert requests == []
+
+
+async def test_aio_cursor_reads_get_query_result_stream():
+    conn = _connection(AioConnection)
+    cursor = conn.cursor(AioCursor)
+    with _answered(conn, None) as requests:
+        await cursor.execute("SELECT 1", result_fetcher="GetQueryResultStream")
+        values = await cursor.fetchall()
+    assert _row_source(requests) == "GetQueryResultStream"
+    assert values == [(1,)]
 
 
 @pytest.mark.parametrize(

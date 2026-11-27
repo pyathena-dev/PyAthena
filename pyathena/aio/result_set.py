@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import operator
 from typing import (
@@ -157,13 +158,17 @@ class AthenaAioResultSet(AthenaResultSet):
     async def _async_fetch(self) -> None:
         """Fetch the next page of rows, if any, into the buffer.
 
-        Nothing is fetched when no page remains, as after ``close()``.
+        Nothing is fetched when no page remains, as after ``close()``. The next
+        record batch of the result stream is read in a thread.
 
         Raises:
             ProgrammingError: If the next page is requested and the query ID is
                 missing or the query has not succeeded.
             OperationalError: If the request fails.
         """
+        if self._result_fetcher == "GetQueryResultStream":
+            await asyncio.to_thread(self._fetch_stream_batch)
+            return
         if not self._next_token:
             return
         response = await self._async_get_query_results(self._arraysize, self._next_token)
@@ -173,11 +178,17 @@ class AthenaAioResultSet(AthenaResultSet):
     async def _async_pre_fetch(self) -> None:
         """Fetch the first page of rows along with the result metadata.
 
+        With ``GetQueryResultStream``, the synchronous ``_pre_fetch()`` runs in a
+        thread.
+
         Raises:
             ProgrammingError: If the query ID is missing, the query has not
                 succeeded, or the result set is closed.
             OperationalError: If the request fails.
         """
+        if self._result_fetcher == "GetQueryResultStream":
+            await asyncio.to_thread(self._pre_fetch)
+            return
         response = await self._async_get_query_results(self._arraysize)
         self._process_metadata(response)
         self._process_update_count(response)

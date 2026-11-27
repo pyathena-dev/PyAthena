@@ -8,7 +8,7 @@ from collections.abc import Callable
 from concurrent.futures import Future
 from concurrent.futures.thread import ThreadPoolExecutor
 from multiprocessing import cpu_count
-from typing import Any, TypeVar, cast
+from typing import Any, ClassVar, TypeVar, cast
 
 from pyathena.common import BaseCursor, CursorIterator
 from pyathena.error import NotSupportedError, ProgrammingError
@@ -63,6 +63,8 @@ class AsyncCursor(BaseCursor):
         building its result set resolves with a closed result set (see
         :meth:`close`).
     """
+
+    _result_fetchers: ClassVar[frozenset[ResultFetcher]] = AthenaResultSet._result_fetchers
 
     def __init__(
         self,

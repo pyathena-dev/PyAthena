@@ -1,0 +1,202 @@
+# Copyright 2026 The PyAthena authors
+#
+# Licensed under the MIT License.
+# See LICENSE or https://opensource.org/licenses/MIT.
+#
+# SPDX-License-Identifier: MIT
+
+import io
+
+import pyarrow as pa
+import pytest
+from botocore.exceptions import ClientError
+from botocore.response import StreamingBody
+from urllib3.exceptions import ProtocolError
+
+from pyathena.error import OperationalError
+from pyathena.result_stream import ResultStream
+from pyathena.util import RetryConfig
+
+_QUERY_ID = "query-id"
+
+
+def _batches():
+    """Three record batches with a dictionary-encoded column, whose dictionary the
+    decoder reads before the first batch and must keep after a resumed response."""
+    schema = pa.schema(
+        [
+            ("i", pa.int64()),
+            ("s", pa.dictionary(pa.int32(), pa.string())),
+            ("l", pa.list_(pa.int32())),
+        ]
+    )
+    return [
+        pa.record_batch(
+            [
+                pa.array(range(start, start + size), pa.int64()),
+                pa.array([f"v{i % 3}" for i in range(size)]).dictionary_encode(),
+                pa.array([[i] for i in range(size)], pa.list_(pa.int32())),
+            ],
+            schema=schema,
+        )
+        for start, size in ((0, 5), (5, 0), (5, 7), (12, 3))
+    ]
+
+
+def _stream_bytes(batches):
+    """Serialize the batches as an Arrow IPC stream.
+
+    Returns:
+        The stream, and the offset of the end of the schema and of each batch.
+    """
+    sink = io.BytesIO()
+    boundaries = []
+    with pa.ipc.new_stream(sink, batches[0].schema) as writer:
+        for batch in batches:
+            # The schema and dictionaries are written with the first batch.
+            writer.write_batch(batch)
+            boundaries.append(sink.tell())
+    return sink.getvalue(), boundaries
+
+
+class _Raw:
+    """The connection under a response body, which can break after some bytes."""
+
+    def __init__(self, data, cut=None, failure="eof"):
+        self._data = data
+        self._cut = len(data) if cut is None else cut
+        self._failure = failure
+        self._position = 0
+
+    def read(self, amt=None):
+        if self._position >= self._cut:
+            if self._failure == "error" and self._cut < len(self._data):
+                raise ProtocolError("Connection broken: IncompleteRead")
+            return b""
+        end = self._cut if amt is None else min(self._cut, self._position + amt)
+        chunk = self._data[self._position : end]
+        self._position = end
+        return chunk
+
+    def close(self):
+        pass
+
+
+class _Client:
+    """Answers ``GetQueryResultStream`` with the stream, broken as each answer says.
+
+    Each answer is ``(cut, failure, content_range)``: the response breaks ``cut`` bytes
+    into the stream (None for no break) with ``failure`` (``"eof"``: the connection
+    ends early, which botocore detects; ``"silent"``: it ends early without a
+    Content-Length check; ``"error"``: the read raises), and a resumed response has
+    ``content_range`` instead of the one of the requested range.
+    """
+
+    def __init__(self, data, answers=()):
+        self._data = data
+        self._answers = list(answers)
+        self.requests = []
+
+    def get_query_result_stream(self, **kwargs):
+        self.requests.append(kwargs)
+        cut, failure, content_range = self._answers.pop(0) if self._answers else (None, "eof", None)
+        start = int(kwargs["Range"][len("bytes=") : -1]) if "Range" in kwargs else 0
+        data = self._data[start:]
+        raw = _Raw(data, None if cut is None else cut - start, failure)
+        response = {
+            "Body": StreamingBody(raw, None if failure == "silent" else len(data)),
+            "ResponseMetadata": {"HTTPHeaders": {"content-length": str(len(data))}},
+        }
+        if start:
+            response["ContentRange"] = (
+                content_range or f"bytes {start}-{len(self._data) - 1}/{len(self._data)}"
+            )
+        return response
+
+
+def _read_all(stream):
+    batches = []
+    while (batch := stream.read_next_batch()) is not None:
+        batches.append(batch)
+    return batches
+
+
+def test_reads_batches_in_order():
+    batches = _batches()
+    data, _ = _stream_bytes(batches)
+    client = _Client(data)
+    stream = ResultStream(client, _QUERY_ID, RetryConfig())
+    assert stream.schema == batches[0].schema
+    assert _read_all(stream) == batches
+    assert client.requests == [{"QueryExecutionId": _QUERY_ID}]
+
+
+@pytest.mark.parametrize("failure", ["eof", "silent", "error"])
+@pytest.mark.parametrize(
+    "cut",
+    [
+        # In the schema message.
+        lambda boundaries: 10,
+        # Between two batches, where a decoder would read the end of the result.
+        lambda boundaries: boundaries[0],
+        # In a batch.
+        lambda boundaries: boundaries[1] + 5,
+    ],
+    ids=["schema", "between-batches", "in-batch"],
+)
+def test_resumes_after_interruption(cut, failure):
+    batches = _batches()
+    data, boundaries = _stream_bytes(batches)
+    position = cut(boundaries)
+    client = _Client(data, [(position, failure, None)])
+    stream = ResultStream(client, _QUERY_ID, RetryConfig())
+    assert _read_all(stream) == batches
+    assert client.requests == [
+        {"QueryExecutionId": _QUERY_ID},
+        {"QueryExecutionId": _QUERY_ID, "Range": f"bytes={position}-"},
+    ]
+
+
+def test_resumed_response_must_continue_the_stream():
+    data, boundaries = _stream_bytes(_batches())
+    client = _Client(
+        data, [(boundaries[0], "eof", None), (None, "eof", f"bytes 0-{len(data) - 1}/{len(data)}")]
+    )
+    stream = ResultStream(client, _QUERY_ID, RetryConfig())
+    with pytest.raises(OperationalError, match="could not be resumed"):
+        _read_all(stream)
+
+
+def test_gives_up_after_interruptions_without_progress():
+    data, boundaries = _stream_bytes(_batches())
+    position = boundaries[0]
+    # The first response breaks after some bytes; the resumed ones break at once.
+    client = _Client(data, [(position, "error", None)] * 4)
+    stream = ResultStream(client, _QUERY_ID, RetryConfig(attempt=3))
+    with pytest.raises(OperationalError, match="interrupted 3 times"):
+        _read_all(stream)
+    assert len(client.requests) == 3
+
+
+def test_progress_resets_the_interruptions():
+    batches = _batches()
+    data, boundaries = _stream_bytes(batches)
+    # Each response reads some bytes before it breaks.
+    cuts = [10, boundaries[0], boundaries[1] + 5, boundaries[2]]
+    client = _Client(data, [(cut, "error", None) for cut in cuts])
+    stream = ResultStream(client, _QUERY_ID, RetryConfig(attempt=2))
+    assert _read_all(stream) == batches
+    assert len(client.requests) == len(cuts) + 1
+
+
+def test_request_failure_raises_operational_error():
+    class _DeniedClient:
+        def get_query_result_stream(self, **kwargs):
+            raise ClientError(
+                {"Error": {"Code": "AccessDeniedException", "Message": "not authorized"}},
+                "GetQueryResultStream",
+            )
+
+    stream = ResultStream(_DeniedClient(), _QUERY_ID, RetryConfig())
+    with pytest.raises(OperationalError, match="AccessDeniedException"):
+        stream.read_next_batch()
