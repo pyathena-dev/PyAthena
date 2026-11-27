@@ -487,9 +487,10 @@ def _to_utc_timestamps(values: Series) -> Series:
     the other cursors, a local time that the zone repeats or skips is not converted.
 
     Args:
-        values: The text values, a local time followed by a zone name or a ``+HH:MM``
-            or ``-HH:MM`` offset, with missing values for NULL, or aware datetime
-            values.
+        values: The text values, a local time followed by a space and a zone name
+            or a ``+HH:MM`` or ``-HH:MM`` offset, as Athena engine version 3 writes
+            them, or directly by a ``+HH:MM`` or ``+HH`` offset, as Athena DuckDB
+            writes them, with missing values for NULL, or aware datetime values.
 
     Returns:
         The instants as ``datetime64[us, UTC]``, with NaT for NULL.
@@ -504,6 +505,9 @@ def _to_utc_timestamps(values: Series) -> Series:
     if values.dtype.kind == "M":
         return values.dt.tz_convert("UTC").dt.as_unit("us")
     text = values if isinstance(values.dtype, pd.StringDtype) else values.astype("string")
+    # Athena DuckDB writes the offset directly after the time; separate it as Athena
+    # engine version 3 does.
+    text = text.str.replace(r"(\d)([+-]\d{2}(?::\d{2})?)$", r"\1 \2", regex=True)
     # The local time before the last space, and the zone after it. pandas runs these
     # regular expressions in pyarrow for pyarrow-backed strings, without an object
     # per value.

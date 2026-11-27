@@ -13,6 +13,7 @@ from decimal import Decimal
 from random import randint
 from unittest.mock import MagicMock, patch
 
+import pandas as pd
 import pytest
 from botocore.exceptions import ClientError
 
@@ -2257,6 +2258,12 @@ class TestCursorAthenaDuckDB:
             "bit",
             "null",
         ]
+        # The new type codes compare equal to the DB API type objects.
+        assert [types[names.index(n)] for n in ("hi", "uhi", "uti", "usi", "ui", "ubi")] == [
+            NUMBER
+        ] * 6
+        assert [types[names.index(n)] for n in ("ts_s", "ts_ms", "ts_ns")] == [DATETIME] * 3
+        assert (types[names.index("bin")], types[names.index("st")]) == (BINARY, STRING)
         assert uuid.UUID(row.pop("u"))
         assert row == {
             "bo": True,
@@ -2294,29 +2301,62 @@ class TestCursorAthenaDuckDB:
             "n": None,
         }
 
-    @requires_duckdb
+    @pytest.mark.parametrize(
+        "work_group",
+        [
+            pytest.param(ENV.duckdb_work_group, id="managed", marks=requires_duckdb),
+            pytest.param(ENV.duckdb_s3_work_group, id="s3", marks=requires_duckdb_s3),
+        ],
+    )
     @pytest.mark.parametrize("cursor_class", [ArrowCursor, PandasCursor, PolarsCursor])
-    def test_dataframe_cursor_converters(self, cursor_class):
-        # The DataFrame cursors read the CSV result file, not GetQueryResults.
-        with _duckdb_cursor(ENV.duckdb_work_group, cursor_class=cursor_class) as cursor:
+    def test_dataframe_cursor_converters(self, work_group, cursor_class):
+        # The DataFrame cursors read CSV: PyAthena writes it from GetQueryResults for
+        # managed results, and Athena writes the result file in the S3 workgroup.
+        with _duckdb_cursor(work_group, cursor_class=cursor_class) as cursor:
             cursor.execute(
                 f"""
                 SELECT * FROM (
                     VALUES
                         (CAST('{DUCKDB_HUGEINT_MAX}' AS HUGEINT),
+                         CAST('{DUCKDB_UHUGEINT_MAX}' AS UHUGEINT),
                          18446744073709551615::UBIGINT,
-                         '\\x01\\x02'::BLOB),
-                        (CAST('{DUCKDB_HUGEINT_MIN}' AS HUGEINT), 0::UBIGINT, ''::BLOB),
-                        (NULL, NULL, NULL)
-                ) AS t(hi, ubi, bin)
+                         '\\x01\\x02'::BLOB,
+                         TIMESTAMPTZ '2024-01-02 03:04:05.123456+00',
+                         TIMESTAMP_MS '2024-01-02 03:04:05.123',
+                         '00101'::BIT),
+                        (CAST('{DUCKDB_HUGEINT_MIN}' AS HUGEINT),
+                         0::UHUGEINT,
+                         0::UBIGINT,
+                         ''::BLOB,
+                         TIMESTAMPTZ '2024-01-02 03:04:05-03:30',
+                         TIMESTAMP_MS '2024-01-02 03:04:05',
+                         '1'::BIT),
+                        (NULL, NULL, NULL, NULL, NULL, NULL, NULL)
+                ) AS t(hi, uhi, ubi, bin, tstz, ts_ms, bit)
                 ORDER BY hi DESC NULLS LAST
                 """
             )
             rows = cursor.fetchall()
 
-        assert [row[:2] for row in rows[:2]] == [
-            (Decimal(DUCKDB_HUGEINT_MAX), 18446744073709551615),
-            (Decimal(DUCKDB_HUGEINT_MIN), 0),
+        assert rows[:2] == [
+            (
+                Decimal(DUCKDB_HUGEINT_MAX),
+                Decimal(DUCKDB_UHUGEINT_MAX),
+                18446744073709551615,
+                b"\x01\x02",
+                datetime(2024, 1, 2, 3, 4, 5, 123456, tzinfo=UTC),
+                datetime(2024, 1, 2, 3, 4, 5, 123000),
+                "00101",
+            ),
+            (
+                Decimal(DUCKDB_HUGEINT_MIN),
+                Decimal(0),
+                0,
+                b"",
+                datetime(2024, 1, 2, 6, 34, 5, tzinfo=UTC),
+                datetime(2024, 1, 2, 3, 4, 5),
+                "1",
+            ),
         ]
         # An empty BLOB and a NULL BLOB stay distinguishable, as for VARBINARY.
-        assert [row[2] for row in rows] == [b"\x01\x02", b"", None]
+        assert [None if pd.isna(v) else v for v in rows[2]] == [None] * 7

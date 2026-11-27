@@ -151,6 +151,7 @@ class DefaultPolarsTypeConverter(Converter):
                 "timestamp with time zone": pl.String,
                 "varbinary": pl.String,
                 "blob": pl.String,
+                "bit": pl.String,
                 "array": pl.String,
                 "map": pl.String,
                 "row": pl.String,

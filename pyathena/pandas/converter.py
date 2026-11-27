@@ -107,6 +107,7 @@ class DefaultPandasTypeConverter(Converter):
                 "map": str,
                 "row": str,
                 "struct": str,
+                "bit": str,
             }
         return self.__dtypes
 

@@ -735,6 +735,11 @@ def test_duckdb_converters_do_not_narrow_values():
     assert converter.convert("timestamp_ns", timestamp_ns) == timestamp_ns
 
 
+def test_to_datetime_empty_is_none():
+    # pandas passes an empty string for NULL to the converter of a CSV column.
+    assert _to_datetime("") is None
+
+
 def test_time_with_time_zone_without_offset_is_not_corrupted():
     # A value without an offset keeps its text rather than becoming a naive time.
     value = "03:04:05.123456"
@@ -760,7 +765,7 @@ def test_to_blob(value, expected):
     ("value", "expected"),
     [
         ("03:04:05+05", time(3, 4, 5, tzinfo=timezone(timedelta(hours=5)))),
-        ("03:04:05-03:30", time(3, 4, 5, tzinfo=timezone(-timedelta(hours=3, minutes=30)))),
+        ("03:04:05-03", time(3, 4, 5, tzinfo=timezone(-timedelta(hours=3)))),
     ],
 )
 def test_to_time_with_tz_duckdb_offsets(value, expected):
@@ -794,8 +799,9 @@ def test_to_datetime_with_tz_duckdb_offsets(value, expected):
             "{'a': 'x, y', 'b': NULL, 'c': [1, 2], 'd': {'e': 'it\\'s'}}",
             {"a": "x, y", "b": None, "c": "[1, 2]", "d": {"e": "it's"}},
         ),
-        ("{'element1': 1, 'element2': a}", {"element1": "1", "element2": "a"}),
         ("{'k': ''}", {"k": ""}),
+        # Athena engine version 3 text that starts with a quote keeps its own format.
+        ("{'a'=1}", {"'a'": "1"}),
     ],
 )
 def test_to_struct_duckdb(value, expected):

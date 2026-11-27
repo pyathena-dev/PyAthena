@@ -10,7 +10,7 @@ import random
 import string
 import time
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime
+from datetime import UTC, datetime
 from decimal import Decimal
 from unittest.mock import MagicMock, patch
 
@@ -33,6 +33,15 @@ from tests.pyathena.util import (
     CONVERTED_VALUES_ROW,
     RESULT_FILE_VALUES_QUERY,
 )
+
+
+class _UTCTimestampTextConverter(DefaultArrowTypeConverter):
+    """Read varchar columns as UTC timestamps."""
+
+    def get_dtype(self, type_, precision=0, scale=0):
+        if type_ == "varchar":
+            return pa.timestamp("us", tz="UTC")
+        return super().get_dtype(type_, precision, scale)
 
 
 class TestArrowCursor:
@@ -845,6 +854,28 @@ class TestArrowCursor:
             converter.set("varchar", lambda value: calls.append(value) or value)
             assert cursor.fetchall() == [("a",), ("b",)]
         assert calls == ["a", "b"]
+
+    def test_timestamp_dtype_of_text_column(self):
+        # Only Athena timestamp columns are read as text and cut to their unit; a
+        # varchar column that a converter reads as a timestamp keeps its offset.
+        with (
+            contextlib.closing(connect()) as conn,
+            conn.cursor(ArrowCursor, converter=_UTCTimestampTextConverter()) as cursor,
+        ):
+            cursor.execute("SELECT '2024-01-02 03:04:05.123456+02:00' AS v")
+            assert cursor.as_arrow().column("v").to_pylist() == [
+                datetime(2024, 1, 2, 1, 4, 5, 123456, tzinfo=UTC)
+            ]
+
+    @pytest.mark.skipif(not ENV.duckdb_work_group, reason="No Athena DuckDB workgroup")
+    def test_duckdb_null_hugeint(self):
+        # HUGEINT is read as text; NULL stays NULL in the Arrow table.
+        with (
+            contextlib.closing(connect(work_group=ENV.duckdb_work_group)) as conn,
+            conn.cursor(ArrowCursor) as cursor,
+        ):
+            cursor.execute("SELECT * FROM (VALUES (1::HUGEINT), (NULL)) AS t(n)")
+            assert cursor.as_arrow().column("n").null_count == 1
 
     @pytest.mark.parametrize(
         "arrow_cursor",

@@ -160,6 +160,7 @@ class DefaultArrowTypeConverter(Converter):
                 "timestamp with time zone": pa.string(),
                 "varbinary": pa.string(),
                 "blob": pa.string(),
+                "bit": pa.string(),
                 "array": pa.string(),
                 "map": pa.string(),
                 "row": pa.string(),

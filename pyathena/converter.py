@@ -43,12 +43,13 @@ def _to_datetime(varchar_value: str | None) -> datetime | None:
 
     Args:
         varchar_value: The value as ``YYYY-MM-DD HH:MM:SS`` followed by an optional
-            fraction of up to 12 digits, or None.
+            fraction of up to 12 digits, or None. An empty string, which pandas
+            returns for NULL, is None.
 
     Returns:
         The datetime, or None. Digits beyond microseconds are truncated.
     """
-    if varchar_value is None:
+    if not varchar_value:
         return None
     return datetime.fromisoformat(varchar_value)
 
@@ -56,6 +57,11 @@ def _to_datetime(varchar_value: str | None) -> datetime | None:
 # The length of Athena timestamp text, such as "2020-01-02 03:04:05.123456", that holds
 # the fraction a time unit can represent. Athena writes up to 12 fractional digits.
 _TIMESTAMP_TEXT_LENGTHS: dict[str, int] = {"s": 19, "ms": 23, "us": 26, "ns": 29}
+# The Athena timestamp types without a zone: Athena engine version 3 writes timestamp,
+# and Athena DuckDB also writes timestamp_s, timestamp_ms, and timestamp_ns.
+_TIMESTAMP_TYPES: frozenset[str] = frozenset(
+    {"timestamp", "timestamp_s", "timestamp_ms", "timestamp_ns"}
+)
 
 
 _UTC_OFFSET_PATTERN: re.Pattern[str] = re.compile(r"([+-])(\d{2})(?::(\d{2}))?")
@@ -406,10 +412,10 @@ def _to_struct(varchar_value: str | None) -> dict[str, Any] | str | None:
         return {}
 
     try:
-        if inner.startswith("'"):
-            # Athena DuckDB struct: {'a': 1, 'b': x}
-            result = _parse_duckdb_struct(inner)
-            return result if result is not None else varchar_value
+        if inner.startswith("'") and (result := _parse_duckdb_struct(inner)) is not None:
+            # Athena DuckDB struct: {'a': 1, 'b': x}. Athena engine version 3 text that
+            # starts with a quote, such as {'a'=1}, falls through to its own formats.
+            return result
         if "=" in inner:
             # Named struct: {a=1, b=2}; if the helper had to give up
             # (or skip any pair), keep the original string
