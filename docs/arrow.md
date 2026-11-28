@@ -195,7 +195,9 @@ The `mappings` are still applied to rows returned by the fetch methods.
 
 ### Unload options
 
-ArrowCursor supports the unload option. When this option is enabled,
+ArrowCursor supports the unload option on Athena engine version 3.
+Athena DuckDB has no `UNLOAD`, so the option raises `NotSupportedError` there ({ref}`duckdb-limitations`).
+When this option is enabled,
 queries that start with SELECT or WITH are automatically converted to unload statements and executed to Athena,
 and the results are output in Parquet format (Snappy compressed) under `{s3_staging_dir}unload/<date>/<uuid>/`.
 This option requires `s3_staging_dir`; without it, `execute()` raises `ProgrammingError`.

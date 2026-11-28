@@ -42,6 +42,18 @@ Options given to `execute()` and custom converters can change it, as each cursor
 `ArrowCursor` and `PolarsCursor` keep `timestamp with time zone`, `time`, and `time with time zone` columns as Athena's text, such as `2020-01-02 03:04:05.123 Asia/Tokyo` and `03:04:05.123+05:30`.
 Their fetch methods convert these values to `datetime` and `time` objects.
 
+## Athena DuckDB
+
+Athena DuckDB reports `TIMESTAMPTZ` and `TIMETZ` as `timestamp with time zone` and `time with time zone`, and the fetch methods return their values as aware `datetime` and `time` objects.
+It writes the UTC offset directly after the time, such as `2024-01-02 03:04:05.123456+00` and `03:04:05.123456+05:30`.
+A `TIMETZ` offset can have seconds, such as `+15:59:59`, which the fetch methods keep.
+DuckDB's end of the day, `TIME` or `TIMETZ` `24:00:00`, reads as midnight.
+
+Athena DuckDB also has `TIMESTAMP_S`, `TIMESTAMP_MS`, and `TIMESTAMP_NS`.
+The fetch methods of `Cursor` and `DictCursor` return the first two as naive `datetime` objects, and `TIMESTAMP_NS`, `TIME_NS`, and `TIMESTAMPTZ_NS` as their text, which keeps the nanoseconds.
+{ref}`duckdb-types` lists the types that the pandas, Arrow, and Polars cursors give the three `TIMESTAMP` types.
+Their DataFrames and Arrow tables keep the nanoseconds of `TIMESTAMP_NS`, and so do the `pandas.Timestamp` values that the fetch methods of `PandasCursor`, and of `ArrowCursor` with pandas installed, return; the fetch methods of `PolarsCursor` return `datetime` objects.
+
 ## Supported Years
 
 Typed values cover years 1 to 9999.
@@ -53,7 +65,8 @@ For example, the fetch methods raise an error for `0001-01-01 00:00:00.000 Asia/
 
 ## Precision
 
-Microseconds are the precision of every typed value.
+Typed values have at most microsecond precision, except the Athena DuckDB `TIMESTAMP_NS` columns of DataFrames and Arrow tables and the `pandas.Timestamp` values described above.
+The Arrow columns of Athena DuckDB `TIMESTAMP_S` and `TIMESTAMP_MS`, and the Polars columns of `TIMESTAMP_MS`, have coarser units ({ref}`duckdb-types`).
 Fractional digits beyond six are truncated, not rounded, including before 1970:
 the `timestamp(9)` value `1969-12-31 23:59:59.987654321` is read as `datetime(1969, 12, 31, 23, 59, 59, 987654)`.
 Columns kept as text keep every fractional digit.
