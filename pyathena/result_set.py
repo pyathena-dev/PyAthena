@@ -20,6 +20,7 @@ from pyathena.converter import Converter, DefaultTypeConverter, canonicalize_col
 from pyathena.error import DataError, OperationalError, ProgrammingError
 from pyathena.model import AthenaQueryExecution
 from pyathena.result_fetcher import ResultFetcher, select_result_fetcher
+from pyathena.result_stream import ResultStream
 from pyathena.util import RetryConfig, override, parse_output_location, retry_api_call
 
 if TYPE_CHECKING:
@@ -31,6 +32,122 @@ _logger = logging.getLogger(__name__)
 
 _FETCH_FAILED_MESSAGE = "The result set cannot be fetched after a failed fetch."
 _CLOSED_MESSAGE = "AthenaResultSet is closed."
+
+
+def _column_values(column: Any) -> list[Any]:
+    """Read the values of a column of a record batch of the result stream.
+
+    Maps are read as dicts, unless the column has a map whose keys are not safe dict
+    keys (see ``_is_dict_key()``), such as the list keys of a DuckDB
+    ``MAP(INTEGER[], VARCHAR)``; every map of such a column, at any level, is read as
+    a list of key-value tuples. The choice follows the Arrow type of the column, so
+    that it is the same in every batch.
+
+    Args:
+        column: The Arrow array of the column.
+
+    Returns:
+        The values.
+    """
+    if _has_pair_maps(column.type):
+        return cast(list[Any], column.to_pylist())
+    return cast(list[Any], column.to_pylist(maps_as_pydicts="strict"))
+
+
+def _has_pair_maps(data_type: Any) -> bool:
+    """Tell whether an Arrow type has a map, at any level, whose keys are not safe dict keys.
+
+    Args:
+        data_type: The Arrow type.
+
+    Returns:
+        Whether the maps of the type are read as lists of key-value tuples.
+    """
+    import pyarrow as pa
+
+    data_type = _value_type(data_type)
+    if pa.types.is_map(data_type):
+        return not _is_dict_key(data_type.key_field) or _has_pair_maps(data_type.item_type)
+    if pa.types.is_nested(data_type):
+        return any(_has_pair_maps(data_type.field(i).type) for i in range(data_type.num_fields))
+    return False
+
+
+def _is_dict_key(key_field: Any) -> bool:
+    """Tell whether every value of the key field of a map type is a safe dict key.
+
+    These are the values that convert to distinct, hashable Python values: integers,
+    floats, booleans, strings, binaries, decimals, dates, and times, timestamps, and
+    durations at a unit coarser than nanoseconds, which Python cannot hold, with
+    timestamps only without a zone or in UTC, as a local time can repeat; also
+    dictionary-encoded, and under pyarrow's built-in extension types
+    (``arrow.bool8``, ``arrow.uuid``, ``arrow.json``, and ``arrow.opaque``, which DuckDB
+    sends). Other keys, such as nested values, unions, whose members can give equal
+    values, and other extension types, registered or not, are not.
+
+    Args:
+        key_field: The key field of the map type.
+
+    Returns:
+        Whether the keys can be the keys of a dict.
+    """
+    import pyarrow as pa
+
+    if b"ARROW:extension:name" in (key_field.metadata or {}):
+        # An extension type that pyarrow does not know, read as its storage type.
+        return False
+    builtin_extension_types = (pa.Bool8Type, pa.UuidType, pa.JsonType, pa.OpaqueType)
+    data_type = key_field.type
+    while True:
+        if pa.types.is_dictionary(data_type):
+            data_type = data_type.value_type
+        elif isinstance(data_type, builtin_extension_types):
+            data_type = data_type.storage_type
+        else:
+            break
+    t = pa.types
+    if t.is_timestamp(data_type) and data_type.tz not in (None, "UTC", "+00:00"):
+        # A local time can repeat in a zone with daylight saving time.
+        return False
+    if t.is_time(data_type) or t.is_timestamp(data_type) or t.is_duration(data_type):
+        return bool(data_type.unit != "ns")
+    return bool(
+        t.is_integer(data_type)
+        or t.is_floating(data_type)
+        or t.is_boolean(data_type)
+        or t.is_string(data_type)
+        or t.is_large_string(data_type)
+        or t.is_string_view(data_type)
+        or t.is_binary(data_type)
+        or t.is_large_binary(data_type)
+        or t.is_binary_view(data_type)
+        or t.is_fixed_size_binary(data_type)
+        or t.is_decimal(data_type)
+        or t.is_date(data_type)
+    )
+
+
+def _value_type(data_type: Any) -> Any:
+    """Get the Arrow type of the Python values of a type.
+
+    That is the storage type of an extension type, and the value type of a
+    dictionary or run-end-encoded type.
+
+    Args:
+        data_type: The Arrow type.
+
+    Returns:
+        The type of the values.
+    """
+    import pyarrow as pa
+
+    while True:
+        if isinstance(data_type, pa.BaseExtensionType):
+            data_type = data_type.storage_type
+        elif pa.types.is_dictionary(data_type) or pa.types.is_run_end_encoded(data_type):
+            data_type = data_type.value_type
+        else:
+            return data_type
 
 
 class AthenaResultSetMetadataReader:
@@ -404,7 +521,9 @@ class AthenaResultSet(CursorIterator):
     )
     # The result fetchers (see pyathena.result_fetcher) that the result set reads its
     # rows with.
-    _result_fetchers: ClassVar[frozenset[ResultFetcher]] = frozenset({"GetQueryResults"})
+    _result_fetchers: ClassVar[frozenset[ResultFetcher]] = frozenset(
+        {"GetQueryResults", "GetQueryResultStream"}
+    )
 
     def __init__(
         self,
@@ -475,10 +594,20 @@ class AthenaResultSet(CursorIterator):
         # otherwise. The metadata is read as before, from GetQueryResults or the
         # Parquet files of UNLOAD, whatever is selected.
         self._result_fetcher: ResultFetcher | None = None
+        # The GetQueryResultStream result while it has rows to read; None before the
+        # first fetch and once the stream is exhausted or the result set is closed.
+        self._result_stream: ResultStream | None = None
 
         if self.state == AthenaQueryExecution.STATE_SUCCEEDED:
             self._result_fetcher = select_result_fetcher(
-                self._query_execution, result_fetcher, self._result_fetchers
+                self._query_execution,
+                result_fetcher,
+                self._result_fetchers,
+                engine=(
+                    connection._get_engine_profile(self._query_execution.effective_engine_version)
+                    if result_fetcher == "GetQueryResultStream"
+                    else None
+                ),
             )
             self._rownumber = 0
             if _pre_fetch:
@@ -800,14 +929,17 @@ class AthenaResultSet(CursorIterator):
     def _fetch(self) -> None:
         """Fetch the next rows, if any, into the buffer.
 
-        The default result set fetches the next page; it fetches nothing when no
-        page remains.
+        The default result set fetches the next page, or the next record batch of
+        the result stream; it fetches nothing when no page or batch remains.
 
         Raises:
             ProgrammingError: If the next page is requested and the query ID is
                 missing or the query has not succeeded.
             OperationalError: If the request fails.
         """
+        if self._result_fetcher == "GetQueryResultStream":
+            self._fetch_stream_batch()
+            return
         if not self._next_token:
             return
         response = self._get_query_results(self._arraysize, self._next_token)
@@ -817,11 +949,24 @@ class AthenaResultSet(CursorIterator):
     def _pre_fetch(self) -> None:
         """Fetch the first page of rows along with the result metadata.
 
+        With ``GetQueryResultStream``, the metadata and the update count are read from
+        a ``GetQueryResults`` page of one row, as the result sets that read result
+        files read them, and the rows from the first record batch of the stream.
+
         Raises:
             ProgrammingError: If the query ID is missing, the query has not
                 succeeded, or the result set is closed.
             OperationalError: If the request fails.
         """
+        if self._result_fetcher == "GetQueryResultStream":
+            self._load_metadata()
+            self._result_stream = ResultStream(
+                self.connection.client,
+                cast(str, self.query_id),
+                self._retry_config,
+            )
+            self._fetch_stream_batch()
+            return
         response = self._get_query_results(self._arraysize)
         self._process_metadata(response)
         self._process_update_count(response)
@@ -1169,6 +1314,58 @@ class AthenaResultSet(CursorIterator):
             processed_rows = self._get_rows(offset, self._metadata, rows)
             self._rows.extend(processed_rows)
 
+    def _fetch_stream_batch(self) -> None:
+        """Buffer the rows of the next record batch of the result stream that has any.
+
+        The stream is closed once exhausted, and later fetches buffer nothing. The
+        values are those of the Arrow stream, with maps as dicts; the converter of
+        the result set does not apply.
+
+        Raises:
+            OperationalError: If reading the stream fails.
+        """
+        stream = self._result_stream
+        if stream is None:
+            return
+        try:
+            batch = stream.read_next_batch()
+            # The Arrow IPC format allows empty batches between others.
+            while batch is not None and not batch.num_rows:
+                batch = stream.read_next_batch()
+            # Read the columns by position, so that columns with the same name are kept.
+            rows = (
+                self._get_stream_rows([_column_values(c) for c in batch.columns])
+                if batch is not None
+                else []
+            )
+        except BaseException:
+            # The result set may never reach the cursor, as when the first batch
+            # fails, so the response is released here.
+            self._close_result_stream()
+            raise
+        if batch is None:
+            self._close_result_stream()
+        self._rows.extend(rows)
+
+    def _close_result_stream(self) -> None:
+        """Close the result stream, if any, releasing the connection of its response."""
+        stream, self._result_stream = self._result_stream, None
+        if stream is not None:
+            stream.close()
+
+    def _get_stream_rows(
+        self, columns: list[list[Any]]
+    ) -> list[tuple[Any | None, ...] | dict[Any, Any | None]]:
+        """Build the rows of a record batch of the result stream.
+
+        Args:
+            columns: The values of each column of the batch.
+
+        Returns:
+            The rows as tuples.
+        """
+        return list(zip(*columns, strict=True))
+
     def _is_first_row_column_labels(self, rows: list[dict[str, Any]]) -> bool:
         first_row_data = rows[0].get("Data", [])
         for meta, data in zip(self._metadata or (), first_row_data, strict=False):
@@ -1324,6 +1521,7 @@ class AthenaResultSet(CursorIterator):
         self._column_names = None
         self._rows.clear()
         self._next_token = None
+        self._close_result_stream()
         self._rownumber = None
         self._rowcount = -1
 
@@ -1380,6 +1578,13 @@ class AthenaDictResultSet(AthenaResultSet):
             )
             for i in range(offset, len(rows))
         ]
+
+    @override
+    def _get_stream_rows(
+        self, columns: list[list[Any]]
+    ) -> list[tuple[Any | None, ...] | dict[Any, Any | None]]:
+        names = self._column_names or ()
+        return [self.dict_type(zip(names, row, strict=False)) for row in zip(*columns, strict=True)]
 
 
 class WithResultSet:

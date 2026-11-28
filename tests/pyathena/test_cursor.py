@@ -2364,3 +2364,54 @@ class TestCursorAthenaDuckDB:
         assert rows[2][3] is None
         # pandas reports the other NULL values as NaN, NaT, or NA.
         assert [None if pd.isna(v) else v for v in rows[2]] == [None] * 7
+
+    @requires_duckdb
+    def test_get_query_result_stream(self):
+        # 5,000 rows span three record batches of the stream, which DuckDB writes
+        # with 2,048 rows each; the fetches take rows across their boundaries.
+        query = """
+            SELECT i, 'v' || i::VARCHAR AS s, [i, NULL] AS l, MAP {'k': i} AS m,
+                {'a': i, 'b': NULL} AS st, (i / 4)::DECIMAL(10, 2) AS d
+            FROM range(0, 5000) t(i)
+            ORDER BY i
+        """
+
+        def row(i):
+            return (i, f"v{i}", [i, None], {"k": i}, {"a": i, "b": None}, Decimal(i) / 4)
+
+        with _duckdb_cursor(ENV.duckdb_work_group) as cursor:
+            cursor.execute(query, result_fetcher="GetQueryResults")
+            description = cursor.description
+            cursor.execute(query, result_fetcher="GetQueryResultStream")
+            assert cursor.description == description
+            assert cursor.fetchone() == row(0)
+            assert cursor.fetchmany(3000) == [row(i) for i in range(1, 3001)]
+            assert cursor.fetchall() == [row(i) for i in range(3001, 5000)]
+            assert cursor.fetchone() is None
+            assert cursor.rownumber == 5000
+
+    @requires_duckdb
+    def test_get_query_result_stream_map_with_list_keys(self):
+        # A list cannot be a dict key, so a column with such a map, at any level,
+        # keeps its maps as key-value pairs; other columns read dicts.
+        with _duckdb_cursor(ENV.duckdb_work_group) as cursor:
+            cursor.execute(
+                """
+                SELECT MAP {[1, 2]: 'v'} AS m, MAP {'k': MAP {[1]: 'v'}} AS n, MAP {'k': 1} AS o
+                """,
+                result_fetcher="GetQueryResultStream",
+            )
+            assert cursor.fetchall() == [([([1, 2], "v")], [("k", [([1], "v")])], {"k": 1})]
+
+    @requires_duckdb
+    def test_get_query_result_stream_large_result(self):
+        with _duckdb_cursor(ENV.duckdb_work_group) as cursor:
+            cursor.execute(
+                "SELECT i FROM range(0, 1000000) t(i) ORDER BY i",
+                result_fetcher="GetQueryResultStream",
+            )
+            count = 0
+            while rows := cursor.fetchmany(10000):
+                assert rows[0][0] == count
+                count += len(rows)
+            assert count == 1000000

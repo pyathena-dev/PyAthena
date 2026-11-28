@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Callable
-from typing import Any, cast
+from typing import Any, ClassVar, cast
 
 from pyathena.aio.common import WithAsyncFetch
 from pyathena.aio.result_set import AthenaAioDictResultSet, AthenaAioResultSet
@@ -38,6 +38,8 @@ class AioCursor(WithAsyncFetch):
         ...         await cursor.execute("SELECT * FROM my_table")
         ...         rows = await cursor.fetchall()
     """
+
+    _result_fetchers: ClassVar[frozenset[ResultFetcher]] = AthenaAioResultSet._result_fetchers
 
     def __init__(
         self,

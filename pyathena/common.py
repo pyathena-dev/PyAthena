@@ -401,15 +401,26 @@ class BaseCursor(metaclass=ABCMeta):
 
         Raises:
             ProgrammingError: If the result fetcher is unknown, the cursor's result set
-                does not read it, or it is ``"GetQueryResults"`` for a query wrapped in
-                ``UNLOAD``.
+                does not read it, it is ``"GetQueryResults"`` for a query wrapped in
+                ``UNLOAD``, or it is ``"GetQueryResultStream"`` without pyarrow or
+                without the operation in the service model of the Athena client.
         """
+        result_fetcher = self._get_result_fetcher(options)
         check_result_fetcher(
-            self._get_result_fetcher(options),
+            result_fetcher,
             self._result_fetchers,
             # As AthenaUnloadResultSetMetadataReader.is_unload tells an UNLOAD result.
             unload_query=self._unload and operation.strip().upper().startswith("UNLOAD"),
         )
+        if (
+            result_fetcher == "GetQueryResultStream"
+            and "GetQueryResultStream"
+            not in self._connection.client.meta.service_model.operation_names
+        ):
+            raise ProgrammingError(
+                "result_fetcher='GetQueryResultStream' requires a botocore whose Athena "
+                "model has the GetQueryResultStream operation."
+            )
 
     def _validate_execute_kwargs(
         self, kwargs: dict[str, Any], allowed: Collection[str] = ()
