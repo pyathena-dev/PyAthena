@@ -32,12 +32,12 @@ from __future__ import annotations
 from importlib.metadata import PackageNotFoundError, version
 from typing import TYPE_CHECKING, Literal, cast, get_args
 
-from pyathena.engine import get_engine_profile
 from pyathena.error import ProgrammingError
 
 if TYPE_CHECKING:
     from collections.abc import Collection
 
+    from pyathena.engine import EngineProfile
     from pyathena.model import AthenaQueryExecution
 
 ResultFetcher = Literal["auto", "GetQueryResults", "GetQueryResultStream", "S3"]
@@ -105,6 +105,7 @@ def select_result_fetcher(
     query_execution: AthenaQueryExecution,
     result_fetcher: str,
     supported: Collection[ResultFetcher],
+    engine: EngineProfile | None = None,
 ) -> ResultFetcher:
     """Select where a result set reads the rows of a succeeded query from.
 
@@ -112,6 +113,9 @@ def select_result_fetcher(
         query_execution: The succeeded query execution.
         result_fetcher: The requested result fetcher.
         supported: The result fetchers that the result set reads.
+        engine: The connection's profile of the engine that ran the query, which
+            tells whether ``"GetQueryResultStream"`` serves it; None for an
+            unknown engine.
 
     Returns:
         ``"GetQueryResults"``, ``"GetQueryResultStream"``, or ``"S3"``.
@@ -139,13 +143,11 @@ def select_result_fetcher(
                 "result_fetcher='GetQueryResultStream' requires managed query results, and "
                 f"query {query_execution.query_id} has an output location."
             )
-        engine_name = query_execution.effective_engine_version
-        engine = get_engine_profile(engine_name)
         if engine is None or not engine.supports_result_stream:
             raise ProgrammingError(
                 "result_fetcher='GetQueryResultStream' does not serve the results of "
-                f"{engine_name or 'an unknown engine'}, which ran query "
-                f"{query_execution.query_id}."
+                f"{query_execution.effective_engine_version or 'an unknown engine'}, "
+                f"which ran query {query_execution.query_id}."
             )
         _check_pyarrow()
     return fetcher

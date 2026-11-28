@@ -25,7 +25,7 @@ from __future__ import annotations
 import io
 import logging
 import re
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 from botocore.exceptions import (
     ConnectionClosedError,
@@ -95,7 +95,8 @@ class ResultStreamBody(io.RawIOBase):
         self._response_body: Any = None
         # The number of bytes read, which is where a resumed response starts.
         self._position = 0
-        # The length of the stream, from the first response; None until it is sent.
+        # The length of the stream, from the Content-Length of the first response;
+        # None until it is sent.
         self._length: int | None = None
         # The interruptions since the last byte was read.
         self._interruptions = 0
@@ -136,20 +137,21 @@ class ResultStreamBody(io.RawIOBase):
         if not len(view):
             return 0
         while True:
+            if self.closed:
+                # Closed by another thread, such as after a cancelled aio fetch.
+                raise ValueError("I/O operation on closed result stream.")
             if self._length is not None and self._position >= self._length:
                 return 0
             if self._response_body is None:
                 self._request()
                 continue
+            length = cast(int, self._length)
             try:
-                chunk = self._response_body.read(len(view))
+                chunk = self._response_body.read(min(len(view), length - self._position))
             except _INTERRUPTIONS as e:
                 self._interrupt(e)
                 continue
             if not chunk:
-                if self._length is None:
-                    # Without a Content-Length, the end of the response ends the stream.
-                    return 0
                 self._interrupt(None)
                 continue
             size = len(chunk)
@@ -162,8 +164,10 @@ class ResultStreamBody(io.RawIOBase):
         """Send the request for the stream, or for its remainder after an interruption.
 
         Raises:
-            OperationalError: If the request fails, or a resumed response does not
-                continue the stream.
+            OperationalError: If the request fails, the first response has no
+                ``Content-Length``, without which a truncated stream cannot be told
+                from a complete one, or a resumed response does not continue the
+                stream.
         """
         request: dict[str, Any] = {"QueryExecutionId": self._query_execution_id}
         if self._position:
@@ -190,21 +194,32 @@ class ResultStreamBody(io.RawIOBase):
         else:
             headers = response.get("ResponseMetadata", {}).get("HTTPHeaders", {})
             length = headers.get("content-length")
-            self._length = int(length) if length is not None else None
+            if length is None:
+                body.close()
+                raise OperationalError(
+                    f"The result stream of query {self._query_execution_id} has no "
+                    "Content-Length, without which a truncated stream cannot be detected."
+                )
+            self._length = int(length)
         self._response_body = body
 
     def _continues_stream(self, content_range: str | None) -> bool:
-        """Check that a partial response starts at the next byte of the same stream.
+        """Check that a partial response holds the rest of the same stream.
 
         Args:
             content_range: The ``Content-Range`` of the response.
 
         Returns:
-            Whether the response starts at the position and has the length of the stream.
+            Whether the response runs from the position to the last byte of a stream
+            of the same length.
         """
         match = _CONTENT_RANGE_PATTERN.fullmatch(content_range or "")
+        length = cast(int, self._length)
         return bool(
-            match and int(match.group(1)) == self._position and int(match.group(3)) == self._length
+            match
+            and int(match.group(1)) == self._position
+            and int(match.group(2)) == length - 1
+            and int(match.group(3)) == length
         )
 
     def _interrupt(self, error: BaseException | None) -> None:

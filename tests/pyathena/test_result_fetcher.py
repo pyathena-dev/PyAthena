@@ -8,9 +8,10 @@
 import io
 import logging
 from contextlib import contextmanager
+from dataclasses import replace
 from datetime import UTC, datetime
 from importlib.metadata import PackageNotFoundError
-from unittest.mock import patch
+from unittest.mock import MagicMock, PropertyMock, patch
 
 import pyarrow as pa
 import pytest
@@ -24,10 +25,11 @@ from pyathena.aio.polars.cursor import AioPolarsCursor
 from pyathena.aio.s3fs.cursor import AioS3FSCursor
 from pyathena.arrow.async_cursor import AsyncArrowCursor
 from pyathena.arrow.cursor import ArrowCursor
+from pyathena.async_cursor import AsyncCursor, AsyncDictCursor
 from pyathena.connection import Connection
 from pyathena.cursor import Cursor, DictCursor
-from pyathena.engine import ATHENA_DUCKDB, ATHENA_ENGINE_VERSION_3
-from pyathena.error import ProgrammingError
+from pyathena.engine import ATHENA_DUCKDB, ATHENA_ENGINE_VERSION_3, ENGINE_DUCKDB
+from pyathena.error import OperationalError, ProgrammingError
 from pyathena.options import ExecuteOptions
 from pyathena.pandas.async_cursor import AsyncPandasCursor
 from pyathena.pandas.cursor import PandasCursor
@@ -108,26 +110,39 @@ def _responses(output_location, query="SELECT 1", engine_version=ATHENA_ENGINE_V
     }
 
 
-def _result_stream_response():
-    """Build the ``GetQueryResultStream`` response of the query of ``_responses()``.
+def _stream_data(*values):
+    """Serialize an Arrow IPC stream of the column ``a``, one record batch per argument.
+
+    Args:
+        *values: The values of each batch; ``(1,), (), (2,)`` if none are given, so
+            that the rows are read from two record batches with an empty one between.
 
     Returns:
-        The response, whose body is an Arrow IPC stream of the column ``a`` = 1.
+        The stream.
     """
     sink = io.BytesIO()
-    batch = pa.record_batch([pa.array([1], pa.int32())], names=["a"])
-    with pa.ipc.new_stream(sink, batch.schema) as writer:
-        writer.write_batch(batch)
-    data = sink.getvalue()
-    return {
-        "Body": StreamingBody(io.BytesIO(data), len(data)),
-        "ResponseMetadata": {"HTTPHeaders": {"content-length": str(len(data))}},
-    }
+    schema = pa.schema([("a", pa.int32())])
+    with pa.ipc.new_stream(sink, schema) as writer:
+        for batch_values in values or ((1,), (), (2,)):
+            writer.write_batch(pa.record_batch([pa.array(batch_values, pa.int32())], schema=schema))
+    return sink.getvalue()
+
+
+class _Requests(list):
+    """The recorded requests, and the bodies of the ``GetQueryResultStream`` responses."""
+
+    def __init__(self):
+        super().__init__()
+        self.bodies = []
 
 
 @contextmanager
 def _answered(
-    connection, output_location, query="SELECT 1", engine_version=ATHENA_ENGINE_VERSION_3
+    connection,
+    output_location,
+    query="SELECT 1",
+    engine_version=ATHENA_ENGINE_VERSION_3,
+    stream_data=None,
 ):
     """Answer the Athena and S3 requests of a connection without AWS, and record them.
 
@@ -136,17 +151,26 @@ def _answered(
         output_location: The output location of the query, or None.
         query: The query, as the query execution reports it.
         engine_version: The engine that ran the query.
+        stream_data: The body of the ``GetQueryResultStream`` responses;
+            ``_stream_data()`` if None.
 
     Yields:
-        The operation name and parameters of each request, in order.
+        The operation name and parameters of each request, in order, with the bodies
+        of the ``GetQueryResultStream`` responses in ``bodies``.
     """
     responses = _responses(output_location, query, engine_version)
-    requests = []
+    requests = _Requests()
+    data = _stream_data() if stream_data is None else stream_data
 
     def answer(operation, parameters):
         requests.append((operation, parameters))
         if operation == "GetQueryResultStream":
-            return _result_stream_response()
+            body = io.BytesIO(data)
+            requests.bodies.append(body)
+            return {
+                "Body": StreamingBody(body, len(data)),
+                "ResponseMetadata": {"HTTPHeaders": {"content-length": str(len(data))}},
+            }
         response = responses[operation]
         if operation == "GetQueryResults":
             # A page holds at most MaxResults rows, counting the column labels.
@@ -278,7 +302,9 @@ def test_unservable_result_fetcher_raises_before_query_starts(cursor_class, kwar
     assert requests == []
 
 
-@pytest.mark.parametrize(("cursor_class", "expected"), [(Cursor, [(1,)]), (DictCursor, [{"a": 1}])])
+@pytest.mark.parametrize(
+    ("cursor_class", "expected"), [(Cursor, [(1,), (2,)]), (DictCursor, [{"a": 1}, {"a": 2}])]
+)
 def test_row_result_set_reads_get_query_result_stream(cursor_class, expected):
     conn = _connection()
     cursor = conn.cursor(cursor_class)
@@ -290,6 +316,79 @@ def test_row_result_set_reads_get_query_result_stream(cursor_class, expected):
     assert [p["MaxResults"] for o, p in requests if o == "GetQueryResults"] == [1]
     assert cursor.description == [("a", "integer", None, None, 10, 0, "UNKNOWN")]
     assert values == expected
+
+
+@pytest.mark.parametrize(
+    ("cursor_class", "expected"),
+    [(AsyncCursor, [(1,), (2,)]), (AsyncDictCursor, [{"a": 1}, {"a": 2}])],
+)
+def test_async_cursor_reads_get_query_result_stream(cursor_class, expected):
+    conn = _connection()
+    cursor = conn.cursor(cursor_class)
+    try:
+        with _answered(conn, None, engine_version=ATHENA_DUCKDB) as requests:
+            _, future = cursor.execute("SELECT 1", result_fetcher="GetQueryResultStream")
+            values = future.result(EVENT_TIMEOUT).fetchall()
+    finally:
+        cursor.close(wait=True)
+    assert _row_source(requests) == "GetQueryResultStream"
+    assert values == expected
+
+
+def test_auto_reads_get_query_results_on_duckdb():
+    # auto does not select the stream yet, even where it could serve the query.
+    conn = _connection()
+    cursor = conn.cursor()
+    with _answered(conn, None, engine_version=ATHENA_DUCKDB) as requests:
+        cursor.execute("SELECT 1")
+        values = cursor.fetchall()
+    assert _row_source(requests) == "GetQueryResults"
+    assert values == [(1,)]
+
+
+def test_get_query_result_stream_reads_one_batch_at_a_time():
+    # Three batches of 2 MB each: the first fetch reads the first batch and the bytes
+    # buffered after it, not the whole stream.
+    size = 500_000
+    data = _stream_data(*(range(i * size, (i + 1) * size) for i in range(3)))
+    conn = _connection()
+    cursor = conn.cursor()
+    with _answered(conn, None, engine_version=ATHENA_DUCKDB, stream_data=data) as requests:
+        cursor.execute("SELECT 1", result_fetcher="GetQueryResultStream")
+        assert requests.bodies[0].tell() < len(data) * 2 / 3
+        assert cursor.fetchone() == (0,)
+        assert len(cursor.fetchall()) == 3 * size - 1
+    assert requests.bodies[0].closed
+
+
+def test_failed_first_batch_closes_the_response():
+    # The result set never reaches the cursor, which cannot close the response.
+    conn = _connection()
+    cursor = conn.cursor()
+    # The schema, then bytes that are not a record batch.
+    corrupt = pa.schema([("a", pa.int32())]).serialize().to_pybytes() + b"x" * 64
+    with (
+        _answered(conn, None, engine_version=ATHENA_DUCKDB, stream_data=corrupt) as requests,
+        pytest.raises(OperationalError),
+    ):
+        cursor.execute("SELECT 1", result_fetcher="GetQueryResultStream")
+    assert requests.bodies[0].closed
+
+
+def test_get_query_result_stream_without_model_operation_raises_before_query_starts():
+    # A botocore without the operation would fail only after the query ran.
+    conn = _connection()
+    cursor = conn.cursor()
+    service_model = MagicMock(operation_names=["StartQueryExecution"])
+    with (
+        patch.object(
+            type(conn.client.meta), "service_model", PropertyMock(return_value=service_model)
+        ),
+        _answered(conn, None, engine_version=ATHENA_DUCKDB) as requests,
+        pytest.raises(ProgrammingError, match="GetQueryResultStream operation"),
+    ):
+        cursor.execute("SELECT 1", result_fetcher="GetQueryResultStream")
+    assert requests == []
 
 
 @pytest.mark.parametrize(
@@ -311,6 +410,18 @@ def test_unservable_get_query_result_stream_raises(output_location, engine_versi
     operations = [operation for operation, _ in requests]
     assert "StartQueryExecution" in operations
     assert "GetQueryResultStream" not in operations
+
+
+def test_get_query_result_stream_follows_connection_engine_profiles():
+    # The connection's profile of the engine decides, as it does for the requests.
+    conn = _connection(engine_profiles=[replace(ENGINE_DUCKDB, supports_result_stream=False)])
+    cursor = conn.cursor()
+    with (
+        _answered(conn, None, engine_version=ATHENA_DUCKDB) as requests,
+        pytest.raises(ProgrammingError, match="does not serve"),
+    ):
+        cursor.execute("SELECT 1", result_fetcher="GetQueryResultStream")
+    assert "GetQueryResultStream" not in [operation for operation, _ in requests]
 
 
 @pytest.mark.parametrize("installed", [PackageNotFoundError("pyarrow"), "21.0.0"])
@@ -399,7 +510,7 @@ async def test_aio_cursor_reads_get_query_result_stream():
         await cursor.execute("SELECT 1", result_fetcher="GetQueryResultStream")
         values = await cursor.fetchall()
     assert _row_source(requests) == "GetQueryResultStream"
-    assert values == [(1,)]
+    assert values == [(1,), (2,)]
 
 
 @pytest.mark.parametrize(

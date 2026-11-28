@@ -34,6 +34,25 @@ _FETCH_FAILED_MESSAGE = "The result set cannot be fetched after a failed fetch."
 _CLOSED_MESSAGE = "AthenaResultSet is closed."
 
 
+def _column_values(column: Any) -> list[Any]:
+    """Read the values of a column of a record batch of the result stream.
+
+    Maps are read as dicts, unless a key cannot be a dict key, such as the list key
+    of a DuckDB ``MAP(INTEGER[], VARCHAR)``; such a column keeps its maps as lists of
+    key-value tuples.
+
+    Args:
+        column: The Arrow array of the column.
+
+    Returns:
+        The values.
+    """
+    try:
+        return cast(list[Any], column.to_pylist(maps_as_pydicts="strict"))
+    except TypeError:
+        return cast(list[Any], column.to_pylist())
+
+
 class AthenaResultSetMetadataReader:
     """Reads the metadata of the result set of a query execution from the Athena API.
 
@@ -484,7 +503,14 @@ class AthenaResultSet(CursorIterator):
 
         if self.state == AthenaQueryExecution.STATE_SUCCEEDED:
             self._result_fetcher = select_result_fetcher(
-                self._query_execution, result_fetcher, self._result_fetchers
+                self._query_execution,
+                result_fetcher,
+                self._result_fetchers,
+                engine=(
+                    connection._get_engine_profile(self._query_execution.effective_engine_version)
+                    if result_fetcher == "GetQueryResultStream"
+                    else None
+                ),
             )
             self._rownumber = 0
             if _pre_fetch:
@@ -1204,17 +1230,31 @@ class AthenaResultSet(CursorIterator):
         stream = self._result_stream
         if stream is None:
             return
-        batch = stream.read_next_batch()
-        # The Arrow IPC format allows empty batches between others.
-        while batch is not None and not batch.num_rows:
+        try:
             batch = stream.read_next_batch()
+            # The Arrow IPC format allows empty batches between others.
+            while batch is not None and not batch.num_rows:
+                batch = stream.read_next_batch()
+            # Read the columns by position, so that columns with the same name are kept.
+            rows = (
+                self._get_stream_rows([_column_values(c) for c in batch.columns])
+                if batch is not None
+                else []
+            )
+        except BaseException:
+            # The result set may never reach the cursor, as when the first batch
+            # fails, so the response is released here.
+            self._close_result_stream()
+            raise
         if batch is None:
+            self._close_result_stream()
+        self._rows.extend(rows)
+
+    def _close_result_stream(self) -> None:
+        """Close the result stream, if any, releasing the connection of its response."""
+        stream, self._result_stream = self._result_stream, None
+        if stream is not None:
             stream.close()
-            self._result_stream = None
-            return
-        # Read the columns by position, so that columns with the same name are kept.
-        columns = [column.to_pylist(maps_as_pydicts="strict") for column in batch.columns]
-        self._rows.extend(self._get_stream_rows(columns))
 
     def _get_stream_rows(
         self, columns: list[list[Any]]
@@ -1384,9 +1424,7 @@ class AthenaResultSet(CursorIterator):
         self._column_names = None
         self._rows.clear()
         self._next_token = None
-        stream, self._result_stream = self._result_stream, None
-        if stream is not None:
-            stream.close()
+        self._close_result_stream()
         self._rownumber = None
         self._rowcount = -1
 

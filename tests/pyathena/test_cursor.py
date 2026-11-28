@@ -2391,6 +2391,16 @@ class TestCursorAthenaDuckDB:
             assert cursor.rownumber == 5000
 
     @requires_duckdb
+    def test_get_query_result_stream_map_with_list_keys(self):
+        # A list cannot be a dict key, so the column keeps its maps as key-value pairs.
+        with _duckdb_cursor(ENV.duckdb_work_group) as cursor:
+            cursor.execute(
+                "SELECT MAP {[1, 2]: 'v'} AS m, MAP {'k': 1} AS n",
+                result_fetcher="GetQueryResultStream",
+            )
+            assert cursor.fetchall() == [([([1, 2], "v")], {"k": 1})]
+
+    @requires_duckdb
     def test_get_query_result_stream_large_result(self):
         with _duckdb_cursor(ENV.duckdb_work_group) as cursor:
             cursor.execute(
