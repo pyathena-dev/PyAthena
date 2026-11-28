@@ -174,8 +174,10 @@ class TestResultStream:
         """An Athena client whose requests fail unless a test answers them."""
         client = placeholder_connection().client
         unanswered = AssertionError("unanswered AWS request")
-        with patch.object(client, "_make_api_call", side_effect=unanswered):
+        with patch.object(client, "_make_api_call", side_effect=unanswered) as fallback:
             yield client
+        # Also a request whose error was caught.
+        fallback.assert_not_called()
 
     def test_reads_batches_in_order(self, client):
         batches = _batches()
