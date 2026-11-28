@@ -1140,7 +1140,7 @@ class AthenaPolarsResultSet(AthenaResultSet):
             The DataFrames of the chunks.
         """
         try:
-            for table in get_chunks(chain([first], others), cast(int, self._chunksize), schema):
+            for table in get_chunks(chain([first], others), cast(int, self._chunksize)):
                 yield to_polars(table, names)
         finally:
             others.close()

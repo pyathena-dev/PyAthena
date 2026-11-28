@@ -9,6 +9,8 @@
 
 - :mod:`pyathena.stream.transport`: the request and the Arrow IPC stream of the
   response, resumed after an interruption.
+- :mod:`pyathena.stream.reader`: the reader of the stream as Arrow tables of a
+  number of rows, for the Arrow, pandas, and Polars cursors; internal.
 - :mod:`pyathena.stream.converter`: the conversion of the values, by Athena type
   name, as :class:`~pyathena.converter.Converter` converts the text of
   ``GetQueryResults``.

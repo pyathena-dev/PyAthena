@@ -2362,7 +2362,7 @@ class AthenaPandasResultSet(AthenaResultSet):
         """
         start = 0
         try:
-            for table in get_chunks(chain([first], others), cast(int, self._chunksize), schema):
+            for table in get_chunks(chain([first], others), cast(int, self._chunksize)):
                 df = self._convert_stream_table(table, start)
                 start += len(df)
                 yield df

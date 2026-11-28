@@ -117,14 +117,13 @@ def get_athena_type(type_: DataType) -> tuple[str, int, int]:
     return "string", 2147483647, 0
 
 
-def get_chunks(batches: Iterable[RecordBatch], chunksize: int, schema: Schema) -> Iterator[Table]:
+def get_chunks(batches: Iterable[RecordBatch], chunksize: int) -> Iterator[Table]:
     """Split record batches into tables of ``chunksize`` rows.
 
     Args:
         batches: The record batches, such as those of a ``GetQueryResultStream``
             result.
         chunksize: The number of rows of each table; the last one can hold fewer.
-        schema: The schema of the batches.
 
     Yields:
         The tables, which share the buffers of the batches.
@@ -143,10 +142,10 @@ def get_chunks(batches: Iterable[RecordBatch], chunksize: int, schema: Schema) -
         pending.append(batch)
         count += batch.num_rows
         while count >= chunksize:
-            table = pa.Table.from_batches(pending, schema=schema)
+            table = pa.Table.from_batches(pending)
             yield table.slice(0, chunksize)
             rest = table.slice(chunksize)
             pending = rest.to_batches()
             count = rest.num_rows
     if count:
-        yield pa.Table.from_batches(pending, schema=schema)
+        yield pa.Table.from_batches(pending)
