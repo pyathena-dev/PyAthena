@@ -14,7 +14,9 @@
 - :mod:`pyathena.stream.converter`: the conversion of the values, by Athena type
   name, as :class:`~pyathena.converter.Converter` converts the text of
   ``GetQueryResults``.
-- :mod:`pyathena.stream.util`: the Arrow layout of the values that Athena DuckDB
-  sends, which the converters and the tables of the Arrow, pandas, and Polars
-  cursors build on; internal.
+- :mod:`pyathena.stream.decoder`: the decoding of the values that Athena DuckDB
+  stores in Arrow, which the converters and the tables of the Arrow, pandas, and
+  Polars cursors build on; internal.
+- :mod:`pyathena.stream.util`: the tables of the Arrow, pandas, and Polars cursors,
+  with the Arrow types that pandas and Polars read; internal.
 """

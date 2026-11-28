@@ -12,8 +12,8 @@ A :class:`StreamConverter` converts the values of a result stream as a
 with conversion functions keyed by the Athena type name, which comes from the
 ``ATHENA:type`` metadata of each Arrow field, canonicalized as the type names of
 ``cursor.description`` are. A function receives a value that is never None: the
-Python value that pyarrow reads, or the plain value that :mod:`pyathena.stream.util` decodes
-from DuckDB's own layout (see :func:`pyathena.stream.util.decoder`):
+Python value that pyarrow reads, or the plain value that :mod:`pyathena.stream.decoder`
+decodes from DuckDB's own layout (see :func:`pyathena.stream.decoder.get_decoder`):
 
 ====================================  =========================================
 Athena type                           Value that the function receives
@@ -49,11 +49,11 @@ from datetime import UTC, datetime, timedelta
 from decimal import ROUND_CEILING, ROUND_FLOOR, Context, Decimal, localcontext
 from typing import TYPE_CHECKING, Any, cast
 
-from pyathena.stream.util import (
-    decoder,
+from pyathena.stream.decoder import (
     format_digits,
     format_fraction,
     format_interval,
+    get_decoder,
     readable_type,
     type_name,
     value_type,
@@ -115,7 +115,7 @@ class StreamConverter:
     The conversion functions of ``mappings`` are keyed by Athena type name, as
     those of :class:`~pyathena.converter.Converter` are; see the module docstring for
     the value that each receives. A type without a function keeps the value that
-    :mod:`pyathena.stream.util` reads. Pass a converter to ``connect()`` or ``cursor()`` as
+    :mod:`pyathena.stream.decoder` reads. Pass a converter to ``connect()`` or ``cursor()`` as
     ``stream_converter``.
 
     Example:
@@ -255,7 +255,7 @@ class StreamConverter:
         elif t.is_map(data_type):
             container = self._map_converter(data_type)
         else:
-            container = decoder(data_type)
+            container = get_decoder(data_type)
         mapping = self.get(name) if name else None
         if mapping is None or mapping is _identity:
             return container
