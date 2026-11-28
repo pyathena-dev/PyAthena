@@ -28,14 +28,15 @@ if TYPE_CHECKING:
 class ResultStreamReader(abc.Iterator):  # type: ignore[type-arg]
     """Iterator over a ``GetQueryResultStream`` result as Arrow tables.
 
-    The record batches of the stream are read as the tables are read, so memory
-    use depends on the chunk size and on one record batch, not on the size of the
-    result. With ``chunksize``, every table has ``chunksize`` rows except the last,
-    which has the remaining rows; rows carry over from one record batch to the
-    next. Without it, the whole result is one table, and a result without rows has
-    none; :meth:`read_all` reads it into a table without rows. The tables have the Arrow
-    types of the stream (see :mod:`pyathena.stream.util` for the types that pandas
-    and Polars do not read).
+    The record batches of the stream are read as the tables are read, so that,
+    while the tables of a ``chunksize`` are read one by one, memory use depends on
+    the chunk size and on one record batch, not on the size of the result. With ``chunksize``, every
+    table has ``chunksize`` rows except the last, which has the remaining rows;
+    rows carry over from one record batch to the next. Without it, the whole
+    result is one table, and a result without rows has none; :meth:`read_all`
+    reads it into a table without rows. The tables have the Arrow types of the
+    stream (see :mod:`pyathena.stream.util` for the types that pandas and Polars do
+    not read).
 
     Unlike :class:`~pyathena.arrow.reader.ParquetChunkReader`, the reader sends its
     request when it is created, and reads the schema and the first record batch
@@ -136,15 +137,16 @@ class ResultStreamReader(abc.Iterator):  # type: ignore[type-arg]
     def read_all(self) -> Table:
         """Read the rows that have not been read into one table, and close the reader.
 
-        Before any table is read, the record batches of the stream are read into
-        the table as they are, without ``chunksize``.
+        Before any table is read, the record batches of the stream that have rows
+        are read into the table as they are, without ``chunksize``; after, the remaining tables of
+        ``chunksize`` rows are joined.
 
         Returns:
             The table, without rows at the end of the result.
 
         Raises:
             OperationalError: If reading the stream fails, or the reader was closed
-                before the end of the stream, which leaves rows unread.
+                before the end of the stream was read, so that rows can be missing.
         """
         import pyarrow as pa
 

@@ -106,7 +106,7 @@ class TestResultStreamReader:
         # Read before any table, the batches are not cut into chunks.
         with answered_result_stream(conn, [], _data(3, 2)):
             table = self._reader(conn, chunksize=1).read_all()
-        assert table.column("a").num_chunks == 2
+        assert [len(chunk) for chunk in table.column("a").chunks] == [3, 2]
         assert table.column("a").to_pylist() == list(range(5))
 
     def test_read_all_after_close_raises(self, conn):
