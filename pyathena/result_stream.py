@@ -25,6 +25,7 @@ from __future__ import annotations
 import io
 import logging
 import re
+import threading
 from typing import TYPE_CHECKING, Any, cast
 
 from botocore.exceptions import (
@@ -100,6 +101,9 @@ class ResultStreamBody(io.RawIOBase):
         self._length: int | None = None
         # The interruptions since the last byte was read.
         self._interruptions = 0
+        # Orders close() and the installation of a response body, which can run in
+        # different threads.
+        self._lock = threading.Lock()
 
     @property
     def position(self) -> int:
@@ -187,9 +191,6 @@ class ResultStreamBody(io.RawIOBase):
             raise OperationalError(*e.args) from e
         body = response["Body"]
         try:
-            if self.closed:
-                # Closed by another thread while the request was sent.
-                raise ValueError("I/O operation on closed result stream.")
             if resuming:
                 if not self._continues_stream(response.get("ContentRange")):
                     raise OperationalError(
@@ -199,10 +200,14 @@ class ResultStreamBody(io.RawIOBase):
                     )
             else:
                 self._length = self._parse_length(response)
+            with self._lock:
+                if self.closed:
+                    # Closed by another thread while the request was sent.
+                    raise ValueError("I/O operation on closed result stream.")
+                self._response_body = body
         except BaseException:
             body.close()
             raise
-        self._response_body = body
 
     def _parse_length(self, response: dict[str, Any]) -> int:
         """Read the length of the stream from the ``Content-Length`` of the first response.
@@ -219,7 +224,7 @@ class ResultStreamBody(io.RawIOBase):
         """
         headers = response.get("ResponseMetadata", {}).get("HTTPHeaders", {})
         length = headers.get("content-length")
-        if length is None or not length.isdigit():
+        if length is None or not (length.isascii() and length.isdigit()):
             raise OperationalError(
                 f"The result stream of query {self._query_execution_id} has no valid "
                 f"Content-Length ({length!r}), without which a truncated stream cannot "
@@ -287,8 +292,9 @@ class ResultStreamBody(io.RawIOBase):
     @override
     def close(self) -> None:
         """Close the body, releasing the connection of an unread response."""
-        self._close_response_body()
-        super().close()
+        with self._lock:
+            super().close()
+            self._close_response_body()
 
 
 class ResultStream:

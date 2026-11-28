@@ -2392,24 +2392,16 @@ class TestCursorAthenaDuckDB:
 
     @requires_duckdb
     def test_get_query_result_stream_map_with_list_keys(self):
-        # A list cannot be a dict key, so a column with such a map keeps every map as
-        # key-value pairs, whatever the rows of a batch hold; other columns read dicts.
+        # A list cannot be a dict key, so a column with such a map, at any level,
+        # keeps its maps as key-value pairs; other columns read dicts.
         with _duckdb_cursor(ENV.duckdb_work_group) as cursor:
             cursor.execute(
                 """
-                SELECT i,
-                    CASE WHEN i < 2048 THEN MAP {}::MAP(INTEGER[], VARCHAR)
-                        ELSE MAP {[i::INTEGER]: 'v'} END AS m,
-                    MAP {'k': MAP {[i::INTEGER]: 'v'}} AS n,
-                    MAP {'k': 1} AS o
-                FROM range(0, 4096) t(i)
-                ORDER BY i
+                SELECT MAP {[1, 2]: 'v'} AS m, MAP {'k': MAP {[1]: 'v'}} AS n, MAP {'k': 1} AS o
                 """,
                 result_fetcher="GetQueryResultStream",
             )
-            rows = cursor.fetchall()
-            assert rows[0] == (0, [], [("k", [([0], "v")])], {"k": 1})
-            assert rows[4095] == (4095, [([4095], "v")], [("k", [([4095], "v")])], {"k": 1})
+            assert cursor.fetchall() == [([([1, 2], "v")], [("k", [([1], "v")])], {"k": 1})]
 
     @requires_duckdb
     def test_get_query_result_stream_large_result(self):

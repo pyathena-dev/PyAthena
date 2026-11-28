@@ -386,10 +386,29 @@ def test_failed_first_batch_closes_the_response(cursor_kwargs, stream_data, erro
     cursor = conn.cursor(DictCursor, **cursor_kwargs)
     with (
         _answered(conn, None, engine_version=ATHENA_DUCKDB, stream_data=stream_data) as requests,
-        pytest.raises(error),
+        pytest.raises(error) as raised,
     ):
         cursor.execute("SELECT 1", result_fetcher="GetQueryResultStream")
+    # The traceback keeps the result set alive, so that garbage collection cannot
+    # close the response in its place.
+    assert raised.traceback
     assert requests.bodies[0].closed
+
+
+def test_map_representation_follows_the_column_type():
+    # The first batch holds only empty maps, which could be dicts; the list keys of
+    # the column make every map of it key-value pairs, in every batch.
+    map_type = pa.map_(pa.list_(pa.int32()), pa.string())
+    schema = pa.schema([("a", map_type)])
+    sink = io.BytesIO()
+    with pa.ipc.new_stream(sink, schema) as writer:
+        for values in ([[]], [[([1], "v")]]):
+            writer.write_batch(pa.record_batch([pa.array(values, map_type)], schema=schema))
+    conn = _connection()
+    cursor = conn.cursor()
+    with _answered(conn, None, engine_version=ATHENA_DUCKDB, stream_data=sink.getvalue()):
+        cursor.execute("SELECT 1", result_fetcher="GetQueryResultStream")
+        assert cursor.fetchall() == [([],), ([([1], "v")],)]
 
 
 def test_get_query_result_stream_without_model_operation_raises_before_query_starts():

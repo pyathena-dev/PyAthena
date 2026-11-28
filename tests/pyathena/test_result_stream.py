@@ -195,7 +195,7 @@ def test_resumed_response_must_continue_the_stream(content_range):
     assert client.bodies[1].closed
 
 
-@pytest.mark.parametrize("content_length", ["", "512, 512"])
+@pytest.mark.parametrize("content_length", ["", "512, 512", "\u00b2"])
 def test_response_without_valid_content_length_raises(content_length):
     # Without the length, a stream cut between two batches would read as complete.
     data, _ = _stream_bytes(_batches())
@@ -215,6 +215,17 @@ def test_resumes_from_byte_zero_with_range():
     stream = ResultStream(client, _QUERY_ID, RetryConfig())
     assert _read_all(stream) == batches
     assert client.requests[1] == {"QueryExecutionId": _QUERY_ID, "Range": "bytes=0-"}
+
+
+def test_resumed_response_from_byte_zero_must_continue_the_stream():
+    data, _ = _stream_bytes(_batches())
+    client = _Client(
+        data, [(0, "error", None), (None, "eof", f"bytes 0-{len(data) - 1}/{len(data) + 1}")]
+    )
+    stream = ResultStream(client, _QUERY_ID, RetryConfig())
+    with pytest.raises(OperationalError, match="could not be resumed"):
+        _read_all(stream)
+    assert client.bodies[1].closed
 
 
 def test_response_after_close_is_closed():

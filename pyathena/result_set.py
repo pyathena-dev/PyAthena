@@ -64,10 +64,9 @@ def _has_unhashable_map_keys(data_type: Any) -> bool:
     """
     import pyarrow as pa
 
-    if isinstance(data_type, pa.ExtensionType):
-        return _has_unhashable_map_keys(data_type.storage_type)
+    data_type = _value_type(data_type)
     if pa.types.is_map(data_type):
-        return pa.types.is_nested(data_type.key_type) or _has_unhashable_map_keys(
+        return pa.types.is_nested(_value_type(data_type.key_type)) or _has_unhashable_map_keys(
             data_type.item_type
         )
     if pa.types.is_nested(data_type):
@@ -75,6 +74,29 @@ def _has_unhashable_map_keys(data_type: Any) -> bool:
             _has_unhashable_map_keys(data_type.field(i).type) for i in range(data_type.num_fields)
         )
     return False
+
+
+def _value_type(data_type: Any) -> Any:
+    """Get the Arrow type of the Python values of a type.
+
+    That is the storage type of an extension type, and the value type of a
+    dictionary type.
+
+    Args:
+        data_type: The Arrow type.
+
+    Returns:
+        The type of the values.
+    """
+    import pyarrow as pa
+
+    while True:
+        if isinstance(data_type, pa.ExtensionType):
+            data_type = data_type.storage_type
+        elif pa.types.is_dictionary(data_type):
+            data_type = data_type.value_type
+        else:
+            return data_type
 
 
 class AthenaResultSetMetadataReader:
