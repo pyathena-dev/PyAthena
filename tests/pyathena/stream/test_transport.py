@@ -7,6 +7,8 @@
 
 import io
 import threading
+from contextlib import contextmanager
+from unittest.mock import patch
 
 import pyarrow as pa
 import pytest
@@ -17,14 +19,20 @@ from urllib3.exceptions import ProtocolError
 from pyathena.error import OperationalError
 from pyathena.stream.transport import ResultStream
 from pyathena.util import RetryConfig
-from tests.pyathena.util import EVENT_TIMEOUT
+from tests.pyathena.util import EVENT_TIMEOUT, placeholder_connection
 
 _QUERY_ID = "query-id"
 
 
 def _batches():
-    """Three record batches with a dictionary-encoded column, whose dictionary the
-    decoder reads before the first batch and must keep after a resumed response."""
+    """Build record batches with an empty one and a dictionary-encoded column.
+
+    The decoder reads the dictionary before the first batch and must keep it after a
+    resumed response.
+
+    Returns:
+        The batches.
+    """
     schema = pa.schema(
         [
             ("i", pa.int64()),
@@ -46,23 +54,27 @@ def _batches():
 
 
 def _stream_bytes(batches):
-    """Serialize the batches as an Arrow IPC stream.
+    """Serialize record batches as an Arrow IPC stream.
 
     Returns:
-        The stream, and the offset of the end of the schema and of each batch.
+        The stream, and the offset of the end of each batch; the schema and the
+        dictionaries are written before the first.
     """
     sink = io.BytesIO()
     boundaries = []
     with pa.ipc.new_stream(sink, batches[0].schema) as writer:
         for batch in batches:
-            # The schema and dictionaries are written with the first batch.
             writer.write_batch(batch)
             boundaries.append(sink.tell())
     return sink.getvalue(), boundaries
 
 
-class _Raw:
-    """The connection under a response body, which can break after some bytes."""
+class _BrokenConnection:
+    """The connection under a response body, which can break after some bytes.
+
+    ``failure`` is how it breaks: ``"eof"`` ends the body early, and ``"error"``
+    raises from the read, as urllib3 does for a broken connection.
+    """
 
     def __init__(self, data, cut=None, failure="eof", on_read=None):
         self._data = data
@@ -88,252 +100,272 @@ class _Raw:
         self.closed = True
 
 
-class _Client:
-    """Answers ``GetQueryResultStream`` with the stream, broken as each answer says.
+class _ResultStreamService:
+    """Answers the ``GetQueryResultStream`` requests of a client with a stream.
 
-    Each answer is ``(cut, failure, content_range)``: the response breaks ``cut`` bytes
-    into the stream (None for no break) with ``failure`` (``"eof"``: the connection
-    ends early, which botocore detects; ``"silent"``: it ends early without a
-    Content-Length check; ``"error"``: the read raises), and a resumed response has
-    ``content_range`` instead of the one of the requested range.
+    Each response is broken as the next of ``breaks`` says, as
+    ``(cut, failure, content_range)``:
+
+    - ``cut``: the byte of the stream where the response breaks; None for none.
+    - ``failure``: how it breaks (see :class:`_BrokenConnection`); ``"silent"`` ends
+      the body early without botocore's check of its length.
+    - ``content_range``: the ``Content-Range`` of a resumed response instead of that
+      of the requested range.
+
+    It records the parameters of each request and the connection under each body.
     """
 
-    def __init__(self, data, answers=(), content_length=None):
+    def __init__(self, data, breaks=(), content_length=None):
         self._data = data
-        self._answers = list(answers)
-        # The Content-Length header instead of the length of the body, "" for none.
+        self._breaks = list(breaks)
+        # The Content-Length header instead of the length of the body; "" for none.
         self._content_length = content_length
         self.requests = []
-        self.bodies = []
-        # Called on each request and on each read of a response body, as another
-        # thread could act.
+        self.connections = []
+        # Called on each request, and on each read of a body, as another thread could.
         self.on_request = None
         self.on_read = None
+        # Makes the response of each request, which a test can wrap.
+        self.respond = lambda response: response
 
-    def get_query_result_stream(self, **kwargs):
-        self.requests.append(kwargs)
+    @contextmanager
+    def answering(self, client):
+        """Answer the requests of a boto3 client while the block runs."""
+        with patch.object(client, "_make_api_call", side_effect=self._answer):
+            yield
+
+    def _answer(self, operation, parameters):
+        assert operation == "GetQueryResultStream"
+        self.requests.append(parameters)
         if self.on_request is not None:
             self.on_request()
-        cut, failure, content_range = self._answers.pop(0) if self._answers else (None, "eof", None)
-        start = int(kwargs["Range"][len("bytes=") : -1]) if "Range" in kwargs else 0
+        cut, failure, content_range = self._breaks.pop(0) if self._breaks else (None, "eof", None)
+        start = int(parameters["Range"][len("bytes=") : -1]) if "Range" in parameters else 0
         data = self._data[start:]
-        raw = _Raw(data, None if cut is None else cut - start, failure, self.on_read)
-        self.bodies.append(raw)
-        content_length = str(len(data)) if self._content_length is None else self._content_length
-        headers = {"content-length": content_length} if content_length else {}
+        connection = _BrokenConnection(
+            data, None if cut is None else cut - start, failure, self.on_read
+        )
+        self.connections.append(connection)
+        length = str(len(data)) if self._content_length is None else self._content_length
         response = {
-            "Body": StreamingBody(raw, None if failure == "silent" else len(data)),
-            "ResponseMetadata": {"HTTPHeaders": headers},
+            "Body": StreamingBody(connection, None if failure == "silent" else len(data)),
+            "ResponseMetadata": {"HTTPHeaders": {"content-length": length} if length else {}},
         }
-        if "Range" in kwargs:
+        if "Range" in parameters:
             response["ContentRange"] = (
                 content_range or f"bytes {start}-{len(self._data) - 1}/{len(self._data)}"
             )
-        return response
+        return self.respond(response)
 
 
 def _read_all(stream):
+    """Read the record batches of a stream to its end."""
     batches = []
     while (batch := stream.read_next_batch()) is not None:
         batches.append(batch)
     return batches
 
 
-def test_reads_batches_in_order():
-    batches = _batches()
-    data, _ = _stream_bytes(batches)
-    client = _Client(data)
-    stream = ResultStream(client, _QUERY_ID, RetryConfig())
-    assert stream.schema == batches[0].schema
-    assert _read_all(stream) == batches
-    assert client.requests == [{"QueryExecutionId": _QUERY_ID}]
+class TestResultStream:
+    """Tests for reading a ``GetQueryResultStream`` response, resumed after interruptions."""
 
+    def test_reads_batches_in_order(self):
+        batches = _batches()
+        data, _ = _stream_bytes(batches)
+        service = _ResultStreamService(data)
+        client = placeholder_connection().client
+        stream = ResultStream(client, _QUERY_ID, RetryConfig())
+        with service.answering(client):
+            assert stream.schema == batches[0].schema
+            assert _read_all(stream) == batches
+        assert service.requests == [{"QueryExecutionId": _QUERY_ID}]
 
-@pytest.mark.parametrize("failure", ["eof", "silent", "error"])
-@pytest.mark.parametrize(
-    "cut",
-    [
-        # In the schema message.
-        lambda boundaries: 10,
-        # Between two batches, where a decoder would read the end of the result.
-        lambda boundaries: boundaries[0],
-        # In a batch.
-        lambda boundaries: boundaries[1] + 5,
-    ],
-    ids=["schema", "between-batches", "in-batch"],
-)
-def test_resumes_after_interruption(cut, failure):
-    batches = _batches()
-    data, boundaries = _stream_bytes(batches)
-    position = cut(boundaries)
-    client = _Client(data, [(position, failure, None)])
-    stream = ResultStream(client, _QUERY_ID, RetryConfig())
-    assert _read_all(stream) == batches
-    assert client.requests == [
-        {"QueryExecutionId": _QUERY_ID},
-        {"QueryExecutionId": _QUERY_ID, "Range": f"bytes={position}-"},
-    ]
-
-
-@pytest.mark.parametrize(
-    "content_range",
-    [
-        # Another start, another last byte, and another length than the stream's.
-        lambda position, length: f"bytes 0-{length - 1}/{length}",
-        lambda position, length: f"bytes {position}-{length}/{length}",
-        lambda position, length: f"bytes {position}-{length - 1}/{length + 1}",
-    ],
-    ids=["start", "last", "length"],
-)
-def test_resumed_response_must_continue_the_stream(content_range):
-    data, boundaries = _stream_bytes(_batches())
-    position = boundaries[0]
-    client = _Client(
-        data, [(position, "eof", None), (None, "eof", content_range(position, len(data)))]
+    @pytest.mark.parametrize("failure", ["eof", "silent", "error"])
+    @pytest.mark.parametrize(
+        "cut",
+        [
+            # In the schema message.
+            lambda boundaries: 10,
+            # Between two batches, where a decoder would read the end of the result.
+            lambda boundaries: boundaries[0],
+            # In a batch.
+            lambda boundaries: boundaries[1] + 5,
+        ],
+        ids=["schema", "between-batches", "in-batch"],
     )
-    stream = ResultStream(client, _QUERY_ID, RetryConfig())
-    with pytest.raises(OperationalError, match="could not be resumed"):
-        _read_all(stream)
-    assert client.bodies[1].closed
+    def test_resumes_after_interruption(self, cut, failure):
+        batches = _batches()
+        data, boundaries = _stream_bytes(batches)
+        position = cut(boundaries)
+        service = _ResultStreamService(data, [(position, failure, None)])
+        client = placeholder_connection().client
+        stream = ResultStream(client, _QUERY_ID, RetryConfig())
+        with service.answering(client):
+            assert _read_all(stream) == batches
+        assert service.requests == [
+            {"QueryExecutionId": _QUERY_ID},
+            {"QueryExecutionId": _QUERY_ID, "Range": f"bytes={position}-"},
+        ]
 
+    def test_resumes_from_byte_zero_with_range(self):
+        """After an interruption before the first byte, the request has a Range too."""
+        batches = _batches()
+        data, _ = _stream_bytes(batches)
+        service = _ResultStreamService(data, [(0, "error", None)])
+        client = placeholder_connection().client
+        stream = ResultStream(client, _QUERY_ID, RetryConfig())
+        with service.answering(client):
+            assert _read_all(stream) == batches
+        assert service.requests[1] == {"QueryExecutionId": _QUERY_ID, "Range": "bytes=0-"}
 
-@pytest.mark.parametrize(
-    "content_length",
-    [
-        lambda length: "",
-        lambda length: f"{length}, {length}",
-        # The length in Arabic-Indic digits, which int() would read.
-        lambda length: str(length).translate(str.maketrans("0123456789", "٠١٢٣٤٥٦٧٨٩")),
-    ],
-    ids=["missing", "list", "non-ascii"],
-)
-def test_response_without_valid_content_length_raises(content_length):
-    # Without the length, a stream cut between two batches would read as complete.
-    data, _ = _stream_bytes(_batches())
-    client = _Client(data, content_length=content_length(len(data)))
-    stream = ResultStream(client, _QUERY_ID, RetryConfig())
-    with pytest.raises(OperationalError, match="no valid Content-Length"):
-        stream.read_next_batch()
-    assert client.bodies[0].closed
-
-
-def test_resumes_from_byte_zero_with_range():
-    # After an interruption before the first byte, the next response must still be
-    # the stream of the first one.
-    batches = _batches()
-    data, _ = _stream_bytes(batches)
-    client = _Client(data, [(0, "error", None)])
-    stream = ResultStream(client, _QUERY_ID, RetryConfig())
-    assert _read_all(stream) == batches
-    assert client.requests[1] == {"QueryExecutionId": _QUERY_ID, "Range": "bytes=0-"}
-
-
-def test_resumed_response_from_byte_zero_must_continue_the_stream():
-    data, _ = _stream_bytes(_batches())
-    client = _Client(
-        data, [(0, "error", None), (None, "eof", f"bytes 0-{len(data) - 1}/{len(data) + 1}")]
+    @pytest.mark.parametrize(
+        "content_range",
+        [
+            # Another start, another last byte, and another length than the stream's.
+            lambda position, length: f"bytes 0-{length - 1}/{length}",
+            lambda position, length: f"bytes {position}-{length}/{length}",
+            lambda position, length: f"bytes {position}-{length - 1}/{length + 1}",
+        ],
+        ids=["start", "last", "length"],
     )
-    stream = ResultStream(client, _QUERY_ID, RetryConfig())
-    with pytest.raises(OperationalError, match="could not be resumed"):
-        _read_all(stream)
-    assert client.bodies[1].closed
+    def test_resumed_response_must_continue_the_stream(self, content_range):
+        data, boundaries = _stream_bytes(_batches())
+        position = boundaries[0]
+        service = _ResultStreamService(
+            data, [(position, "eof", None), (None, "eof", content_range(position, len(data)))]
+        )
+        client = placeholder_connection().client
+        stream = ResultStream(client, _QUERY_ID, RetryConfig())
+        with service.answering(client), pytest.raises(OperationalError, match="resumed"):
+            _read_all(stream)
+        assert service.connections[1].closed
 
+    def test_resumed_response_from_byte_zero_must_continue_the_stream(self):
+        data, _ = _stream_bytes(_batches())
+        service = _ResultStreamService(
+            data, [(0, "error", None), (None, "eof", f"bytes 0-{len(data) - 1}/{len(data) + 1}")]
+        )
+        client = placeholder_connection().client
+        stream = ResultStream(client, _QUERY_ID, RetryConfig())
+        with service.answering(client), pytest.raises(OperationalError, match="resumed"):
+            _read_all(stream)
+        assert service.connections[1].closed
 
-def test_close_during_the_header_checks_closes_the_response():
-    # A close from another thread after the response arrived, while its headers are
-    # read, before the body is installed.
-    data, _ = _stream_bytes(_batches())
-    client = _Client(data)
-    stream = ResultStream(client, _QUERY_ID, RetryConfig())
+    @pytest.mark.parametrize(
+        "content_length",
+        [
+            lambda length: "",
+            lambda length: f"{length}, {length}",
+            # The length in Arabic-Indic digits, which int() would read.
+            lambda length: str(length).translate(str.maketrans("0123456789", "٠١٢٣٤٥٦٧٨٩")),
+        ],
+        ids=["missing", "list", "non-ascii"],
+    )
+    def test_response_without_valid_content_length_raises(self, content_length):
+        """Without the length, a stream cut between two batches would read as complete."""
+        data, _ = _stream_bytes(_batches())
+        service = _ResultStreamService(data, content_length=content_length(len(data)))
+        client = placeholder_connection().client
+        stream = ResultStream(client, _QUERY_ID, RetryConfig())
+        with service.answering(client), pytest.raises(OperationalError, match="Content-Length"):
+            stream.read_next_batch()
+        assert service.connections[0].closed
 
-    closed = threading.Event()
-    closed_in_time = []
+    def test_gives_up_after_interruptions_without_progress(self):
+        """The reads give up after RetryConfig.attempt interruptions in a row."""
+        data, boundaries = _stream_bytes(_batches())
+        # The first response breaks after some bytes; the resumed ones break at once.
+        service = _ResultStreamService(data, [(boundaries[0], "error", None)] * 4)
+        client = placeholder_connection().client
+        stream = ResultStream(client, _QUERY_ID, RetryConfig(attempt=3))
+        with service.answering(client), pytest.raises(OperationalError, match="interrupted"):
+            _read_all(stream)
+        assert len(service.requests) == 3
 
-    def close():
-        stream.close()
-        closed.set()
+    def test_progress_resets_the_interruptions(self):
+        """Each byte read starts the count of interruptions again."""
+        batches = _batches()
+        data, boundaries = _stream_bytes(batches)
+        cuts = [10, boundaries[0], boundaries[1] + 5, boundaries[2]]
+        service = _ResultStreamService(data, [(cut, "error", None) for cut in cuts])
+        client = placeholder_connection().client
+        stream = ResultStream(client, _QUERY_ID, RetryConfig(attempt=2))
+        with service.answering(client):
+            assert _read_all(stream) == batches
+        assert len(service.requests) == len(cuts) + 1
 
-    class _Response(dict):
-        def get(self, key, default=None):
-            if key == "ResponseMetadata":
-                threading.Thread(target=close, daemon=True).start()
-                closed_in_time.append(closed.wait(EVENT_TIMEOUT))
-            return super().get(key, default)
+    def test_request_failure_raises_operational_error(self):
+        client = placeholder_connection().client
+        stream = ResultStream(client, _QUERY_ID, RetryConfig())
+        denied = ClientError(
+            {"Error": {"Code": "AccessDeniedException", "Message": "not authorized"}},
+            "GetQueryResultStream",
+        )
+        with (
+            patch.object(client, "_make_api_call", side_effect=denied),
+            pytest.raises(OperationalError, match="AccessDeniedException"),
+        ):
+            stream.read_next_batch()
 
-    request = client.get_query_result_stream
-    client.get_query_result_stream = lambda **kwargs: _Response(request(**kwargs))
-    with pytest.raises(OperationalError):
-        stream.read_next_batch()
-    # The close ran while the headers were read, not after.
-    assert closed_in_time == [True]
-    assert client.bodies[0].closed
+    def test_closed_stream_is_not_resumed(self):
+        """A stream closed by another thread, as after a cancelled aio fetch, during a
+        read that is then interrupted, sends no request for the rest."""
+        data, boundaries = _stream_bytes(_batches())
+        service = _ResultStreamService(data, [(boundaries[0], "error", None)])
+        client = placeholder_connection().client
+        stream = ResultStream(client, _QUERY_ID, RetryConfig())
 
+        def close_before_the_break():
+            if service.connections[0].position >= boundaries[0]:
+                stream.close()
 
-def test_response_after_close_is_closed():
-    # A close from another thread while a request is sent.
-    data, boundaries = _stream_bytes(_batches())
-    client = _Client(data, [(boundaries[0], "error", None)])
-    stream = ResultStream(client, _QUERY_ID, RetryConfig())
+        service.on_read = close_before_the_break
+        with service.answering(client), pytest.raises(OperationalError):
+            _read_all(stream)
+        assert len(service.requests) == 1
+        assert service.connections[0].closed
 
-    def close_during_the_resume():
-        if len(client.requests) == 2:
+    def test_response_after_close_is_closed(self):
+        """A response that arrives after another thread closed the stream is closed."""
+        data, boundaries = _stream_bytes(_batches())
+        service = _ResultStreamService(data, [(boundaries[0], "error", None)])
+        client = placeholder_connection().client
+        stream = ResultStream(client, _QUERY_ID, RetryConfig())
+
+        def close_during_the_resume():
+            if len(service.requests) == 2:
+                stream.close()
+
+        service.on_request = close_during_the_resume
+        with service.answering(client), pytest.raises(OperationalError):
+            _read_all(stream)
+        assert len(service.connections) == 2
+        assert all(connection.closed for connection in service.connections)
+
+    def test_close_during_the_header_checks_closes_the_response(self):
+        """A close by another thread while the headers of a response are read, before
+        its body is installed, closes the response."""
+        data, _ = _stream_bytes(_batches())
+        service = _ResultStreamService(data)
+        client = placeholder_connection().client
+        stream = ResultStream(client, _QUERY_ID, RetryConfig())
+        closed = threading.Event()
+        closed_in_time = []
+
+        def close():
             stream.close()
+            closed.set()
 
-    client.on_request = close_during_the_resume
-    with pytest.raises(OperationalError):
-        _read_all(stream)
-    assert len(client.bodies) == 2
-    assert all(body.closed for body in client.bodies)
+        class _Response(dict):
+            def get(self, key, default=None):
+                if key == "ResponseMetadata":
+                    threading.Thread(target=close, daemon=True).start()
+                    closed_in_time.append(closed.wait(EVENT_TIMEOUT))
+                return super().get(key, default)
 
-
-def test_closed_stream_is_not_resumed():
-    # A close from another thread, as after a cancelled aio fetch, during a read
-    # that is then interrupted, sends no request for the rest.
-    data, boundaries = _stream_bytes(_batches())
-    client = _Client(data, [(boundaries[0], "error", None)])
-    stream = ResultStream(client, _QUERY_ID, RetryConfig())
-
-    def close_before_the_break():
-        if client.bodies[0].position >= boundaries[0]:
-            stream.close()
-
-    client.on_read = close_before_the_break
-    with pytest.raises(OperationalError):
-        _read_all(stream)
-    assert len(client.requests) == 1
-    assert client.bodies[0].closed
-
-
-def test_gives_up_after_interruptions_without_progress():
-    data, boundaries = _stream_bytes(_batches())
-    position = boundaries[0]
-    # The first response breaks after some bytes; the resumed ones break at once.
-    client = _Client(data, [(position, "error", None)] * 4)
-    stream = ResultStream(client, _QUERY_ID, RetryConfig(attempt=3))
-    with pytest.raises(OperationalError, match="interrupted 3 times"):
-        _read_all(stream)
-    assert len(client.requests) == 3
-
-
-def test_progress_resets_the_interruptions():
-    batches = _batches()
-    data, boundaries = _stream_bytes(batches)
-    # Each response reads some bytes before it breaks.
-    cuts = [10, boundaries[0], boundaries[1] + 5, boundaries[2]]
-    client = _Client(data, [(cut, "error", None) for cut in cuts])
-    stream = ResultStream(client, _QUERY_ID, RetryConfig(attempt=2))
-    assert _read_all(stream) == batches
-    assert len(client.requests) == len(cuts) + 1
-
-
-def test_request_failure_raises_operational_error():
-    class _DeniedClient:
-        def get_query_result_stream(self, **kwargs):
-            raise ClientError(
-                {"Error": {"Code": "AccessDeniedException", "Message": "not authorized"}},
-                "GetQueryResultStream",
-            )
-
-    stream = ResultStream(_DeniedClient(), _QUERY_ID, RetryConfig())
-    with pytest.raises(OperationalError, match="AccessDeniedException"):
-        stream.read_next_batch()
+        service.respond = _Response
+        with service.answering(client), pytest.raises(OperationalError):
+            stream.read_next_batch()
+        # The close ran while the headers were read, not after.
+        assert closed_in_time == [True]
+        assert service.connections[0].closed

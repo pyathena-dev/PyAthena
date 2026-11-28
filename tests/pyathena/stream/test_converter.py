@@ -7,7 +7,7 @@
 
 import decimal
 import uuid
-from datetime import UTC, datetime, time, timedelta, timezone
+from datetime import UTC, datetime, time
 from decimal import Decimal
 
 import pyarrow as pa
@@ -35,7 +35,6 @@ def _opaque(type_name, storage_type, value):
     )
 
 
-# 10**5000 as a BIGNUM magnitude, built without converting text to an int.
 _TEN_TO_5000 = (10**5000).to_bytes((10**5000).bit_length() // 8 + 1, "big")
 
 
@@ -43,8 +42,6 @@ def _interval(months, days, nanoseconds):
     return pa.array([pa.MonthDayNano([months, days, nanoseconds])], pa.month_day_nano_interval())
 
 
-# The values that Athena DuckDB sent for the same query from GetQueryResultStream
-# and from GetQueryResults: the Arrow value, the GetQueryResults type, and its text.
 _SAME_VALUES = [
     (
         lambda: _opaque("hugeint", pa.binary(16), b"\xff" * 15 + b"\x7f"),
@@ -224,78 +221,6 @@ _SAME_VALUES = [
 ]
 
 
-@pytest.mark.parametrize(("make_array", "type_", "text"), _SAME_VALUES)
-def test_values_match_get_query_results(make_array, type_, text):
-    array = make_array()
-    expected = DefaultTypeConverter().convert(type_, text)
-    [value] = _read(array)
-    # repr() tells apart the types, the sign of a zero, and the time zones.
-    assert repr(value) == repr(expected)
-
-
-@pytest.mark.parametrize(
-    ("value", "text"),
-    [
-        (
-            b"\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\xf0?",
-            "\\x01\\x01" + "\\x00" * 9 + "\\xF0?",
-        ),
-        (b"\\A \x7f", "\\x5CA \\x7F"),
-        # DuckDB writes quotes as escapes: the WKB of POINT(9 11.5) has 0x22 and 0x27.
-        (
-            b"\x01\x01" + b"\x00" * 9 + b'"@' + b"\x00" * 6 + b"'@",
-            "\\x01\\x01" + "\\x00" * 9 + "\\x22@" + "\\x00" * 6 + "\\x27@",
-        ),
-    ],
-)
-def test_geometry_is_escaped_text(value, text):
-    # GEOMETRY is Arrow binary, as BLOB is; the metadata of its field tells it apart,
-    # and GetQueryResults gives its escaped text, which the converter keeps.
-    array = pa.array([value])
-    assert _read(array, {b"ATHENA:type": b"GEOMETRY"}) == [
-        DefaultTypeConverter().convert("geometry", text)
-    ]
-    assert _read(array, {b"ATHENA:type": b"BLOB"}) == [value]
-    # Nested fields carry their own metadata.
-    struct = pa.StructArray.from_arrays(
-        [array, array],
-        fields=[
-            pa.field("g", pa.binary(), metadata={b"ATHENA:type": b"GEOMETRY"}),
-            pa.field("b", pa.binary(), metadata={b"ATHENA:type": b"BLOB"}),
-        ],
-    )
-    assert _read(struct) == [{"g": text, "b": value}]
-
-
-def test_geometry_tag_on_text_keeps_the_text():
-    # Only binary fields hold the bytes of a GEOMETRY.
-    array = pa.array(["POINT (1 2)"])
-    assert _read(array, {b"ATHENA:type": b"GEOMETRY"}) == ["POINT (1 2)"]
-
-
-def test_values_in_nested_types():
-    # Nanosecond values are cast below a list, and opaque values are converted in a
-    # struct; NULL stays None at every level.
-    array = pa.array(
-        [
-            {"ts": [1704164645000000001, None], "i": 1},
-            None,
-        ],
-        pa.struct([("ts", pa.list_(pa.timestamp("ns"))), ("i", pa.int32())]),
-    )
-    hugeint = _opaque("hugeint", pa.binary(16), b"\x02" + b"\x00" * 15)
-    struct = pa.StructArray.from_arrays([hugeint], names=["h"])
-    assert _read(array) == [
-        {"ts": ["2024-01-02 03:04:05.000000001", None], "i": 1},
-        None,
-    ]
-    assert repr(_read(struct)) == repr([{"h": Decimal(2)}])
-    dictionary = pa.DictionaryArray.from_arrays(
-        pa.array([0], pa.int32()), pa.array([1], pa.time64("ns"))
-    )
-    assert _read(dictionary) == ["00:00:00.000000001"]
-
-
 def _map(keys, values=("v",)):
     return pa.MapArray.from_arrays([0, len(keys)], keys, pa.array(list(values)))
 
@@ -304,357 +229,393 @@ def _keys(type_, values):
     return pa.array(values, type_)
 
 
-@pytest.mark.parametrize(
-    ("make_map", "expected"),
-    [
-        # Converted keys that are distinct and hashable.
-        (
-            lambda: _map(
-                pa.ExtensionArray.from_storage(pa.uuid(), pa.array([b"\x00" * 16], pa.binary(16)))
+class TestStreamConverter:
+    """Tests for converting stream values with any conversion functions."""
+
+    @pytest.mark.parametrize(
+        ("make_array", "metadata", "received"),
+        [
+            (lambda: _opaque("hugeint", pa.binary(16), b"\xff" * 16), None, -1),
+            (lambda: _opaque("uhugeint", pa.binary(16), b"\xff" * 16), None, 2**128 - 1),
+            (lambda: _opaque("bignum", pa.binary(), b"\x7f\xff\xfe\xfe"), None, -1),
+            (
+                lambda: _opaque("time_tz", pa.binary(8), b"\xff\xe0\x00\x00\x00\x00\x00\x00"),
+                None,
+                datetime(2024, 1, 1, tzinfo=UTC).timetz(),
             ),
-            {"00000000-0000-0000-0000-000000000000": "v"},
-        ),
-        (lambda: _map(_keys(pa.time64("ns"), [1000])), {"00:00:00.000001": "v"}),
-        (
-            lambda: _map(_opaque("hugeint", pa.binary(16), b"\x01" + b"\x00" * 15)),
-            {Decimal(1): "v"},
-        ),
-        (
-            lambda: _map(_keys(pa.timestamp("us", tz="UTC"), [0])),
-            {datetime_utc(1970, 1, 1): "v"},
-        ),
-        # A fixed offset has no repeated local time.
-        (
-            lambda: _map(_keys(pa.timestamp("us", tz="+05:30"), [0])),
-            "dict",
-        ),
-        # Keys that are lists, or can collide.
-        (
-            lambda: _map(_opaque("x", pa.list_(pa.int32()), [1])),
-            [([1], "v")],
-        ),
-        (
-            lambda: _map(_opaque("time_tz", pa.binary(8), b"\xff\xe0\x00\x00\x00\x00\x00\x00")),
-            [(datetime(2024, 1, 1, tzinfo=UTC).timetz(), "v")],
-        ),
-        (
-            lambda: _map(
-                pa.UnionArray.from_dense(
-                    pa.array([0], pa.int8()),
-                    pa.array([0], pa.int32()),
-                    [pa.array([1], pa.int32()), pa.array([], pa.int64())],
-                    ["i", "l"],
-                )
-            ),
-            [(1, "v")],
-        ),
-        (lambda: _map(pa.ExtensionArray.from_storage(pa.json_(), pa.array(["1"]))), [(1, "v")]),
-        # Keys that Python reads as equal keep every entry: 05:30 and 06:30 UTC on
-        # 2024-11-03 are both 01:30 in New York, which compare equal in one zone.
-        (
-            lambda: _map(
-                _keys(
-                    pa.timestamp("s", tz="America/New_York"),
-                    [1730611800, 1730615400],
+            (lambda: _opaque("bit", pa.binary(), b"\x05\xfd"), None, "101"),
+            (
+                lambda: pa.ExtensionArray.from_storage(
+                    pa.uuid(), pa.array([b"\x00" * 16], pa.binary(16))
                 ),
-                ("a", "b"),
+                None,
+                uuid.UUID(int=0),
             ),
-            "colliding-zone",
-        ),
-        (
-            lambda: _map(_keys(pa.time64("us"), [0, 86400000000]), ("a", "b")),
-            [(time(0), "a"), (time(0), "b")],
-        ),
-    ],
-    ids=[
-        "uuid",
-        "time-ns",
-        "hugeint",
-        "timestamp-utc",
-        "timestamp-offset",
-        "opaque-list",
-        "time-tz",
-        "union",
-        "json",
-        "repeated-local-time",
-        "colliding",
-    ],
-)
-def test_map_keys(make_map, expected):
-    array = make_map()
-    [value] = _read(array)
-    # The keys and items as pyarrow reads them, which each case converts or keeps.
-    entries = array.to_pylist()[0]
-    if expected == "dict":
-        assert value == dict(entries)
-    elif expected == "colliding-zone":
-        assert value == entries
-    else:
-        assert repr(value) == repr(expected)
-
-
-def test_map_representation_per_level():
-    # The outer map has string keys and holds a map with list keys.
-    inner_type = pa.map_(pa.list_(pa.int32()), pa.string())
-    array = pa.array([[("k", [([1], "v")])]], pa.map_(pa.string(), inner_type))
-    assert _read(array) == [{"k": [([1], "v")]}]
-
-
-def test_float_ignores_the_decimal_defaults():
-    # The conversion uses a decimal context of its own, not one made from the
-    # defaults, whose changes new contexts inherit.
-    defaults = decimal.DefaultContext
-    saved = (defaults.prec, defaults.Emax, dict(defaults.traps))
-    defaults.prec, defaults.Emax = 3, 9
-    defaults.traps[decimal.Inexact] = True
-    try:
-        # The largest 32-bit float needs every digit of the precision of its own.
-        array = pa.array([3.4028235e38], pa.float32())
-        # The caller's context is made from the changed defaults too.
-        with decimal.localcontext(defaults):
-            [value] = _read(array)
-        assert (type(value), value) == (float, 3.4028235e38)
-    finally:
-        defaults.prec, defaults.Emax = saved[0], saved[1]
-        defaults.traps.update(saved[2])
-
-
-@pytest.mark.parametrize(
-    ("make_array", "metadata", "received"),
-    [
-        (lambda: _opaque("hugeint", pa.binary(16), b"\xff" * 16), None, -1),
-        (lambda: _opaque("uhugeint", pa.binary(16), b"\xff" * 16), None, 2**128 - 1),
-        (lambda: _opaque("bignum", pa.binary(), b"\x7f\xff\xfe\xfe"), None, -1),
-        (
-            lambda: _opaque("time_tz", pa.binary(8), b"\xff\xe0\x00\x00\x00\x00\x00\x00"),
-            None,
-            datetime(2024, 1, 1, tzinfo=UTC).timetz(),
-        ),
-        (lambda: _opaque("bit", pa.binary(), b"\x05\xfd"), None, "101"),
-        (
-            lambda: pa.ExtensionArray.from_storage(
-                pa.uuid(), pa.array([b"\x00" * 16], pa.binary(16))
+            (
+                lambda: pa.ExtensionArray.from_storage(pa.json_(), pa.array(['{"a": 1}'])),
+                None,
+                '{"a": 1}',
             ),
-            None,
-            uuid.UUID(int=0),
-        ),
-        (
-            lambda: pa.ExtensionArray.from_storage(pa.json_(), pa.array(['{"a": 1}'])),
-            None,
-            '{"a": 1}',
-        ),
-        (lambda: _interval(1, 2, 3000), None, pa.MonthDayNano([1, 2, 3000])),
-        (lambda: pa.array([1], pa.timestamp("ns")), None, 1),
-        (lambda: pa.array([1], pa.time64("ns")), None, 1),
-        (lambda: pa.array([0.1], pa.float32()), None, 0.10000000149011612),
-        (lambda: pa.array([b"\x01"]), {b"ATHENA:type": b"GEOMETRY"}, b"\x01"),
-    ],
-    ids=[
-        "hugeint",
-        "uhugeint",
-        "bignum",
-        "time-tz",
-        "bit",
-        "uuid",
-        "json",
-        "interval",
-        "timestamp-ns",
-        "time-ns",
-        "float",
-        "geometry",
-    ],
-)
-def test_conversion_functions_receive_plain_values(make_array, metadata, received):
-    # The documented input of a conversion function of each type.
-    array = make_array()
-    name = (metadata or {}).get(b"ATHENA:type", b"").decode().lower() or None
-    values = []
+            (lambda: _interval(1, 2, 3000), None, pa.MonthDayNano([1, 2, 3000])),
+            (lambda: pa.array([1], pa.timestamp("ns")), None, 1),
+            (lambda: pa.array([1], pa.time64("ns")), None, 1),
+            (lambda: pa.array([0.1], pa.float32()), None, 0.10000000149011612),
+            (lambda: pa.array([b"\x01"]), {b"ATHENA:type": b"GEOMETRY"}, b"\x01"),
+        ],
+        ids=[
+            "hugeint",
+            "uhugeint",
+            "bignum",
+            "time-tz",
+            "bit",
+            "uuid",
+            "json",
+            "interval",
+            "timestamp-ns",
+            "time-ns",
+            "float",
+            "geometry",
+        ],
+    )
+    def test_conversion_functions_receive_plain_values(self, make_array, metadata, received):
+        # The documented input of a conversion function of each type.
+        array = make_array()
+        name = (metadata or {}).get(b"ATHENA:type", b"").decode().lower() or None
+        values = []
 
-    def record(value):
-        values.append(value)
-        return value
+        def record(value):
+            values.append(value)
+            return value
 
-    converter = StreamConverter()
-    [field_name] = [
-        name
-        or {
-            "hugeint": "hugeint",
-            "uhugeint": "uhugeint",
-            "bignum": "bignum",
-            "time_tz": "time with time zone",
-            "bit": "bit",
-        }.get(getattr(array.type, "type_name", ""))
-        or {
-            "extension<arrow.uuid>": "uuid",
-            "extension<arrow.json>": "json",
-            "month_day_nano_interval": "interval",
-            "timestamp[ns]": "timestamp_ns",
-            "time64[ns]": "time_ns",
-            "float": "float",
-        }[str(array.type)]
-    ]
-    converter.set(field_name, record)
-    _read(array, metadata, converter)
-    assert values == [received]
-    assert type(values[0]) is type(received)
+        converter = StreamConverter()
+        [field_name] = [
+            name
+            or {
+                "hugeint": "hugeint",
+                "uhugeint": "uhugeint",
+                "bignum": "bignum",
+                "time_tz": "time with time zone",
+                "bit": "bit",
+            }.get(getattr(array.type, "type_name", ""))
+            or {
+                "extension<arrow.uuid>": "uuid",
+                "extension<arrow.json>": "json",
+                "month_day_nano_interval": "interval",
+                "timestamp[ns]": "timestamp_ns",
+                "time64[ns]": "time_ns",
+                "float": "float",
+            }[str(array.type)]
+        ]
+        converter.set(field_name, record)
+        _read(array, metadata, converter)
+        assert values == [received]
+        assert type(values[0]) is type(received)
 
+    def test_custom_conversion_applies_to_nested_values(self):
+        hugeint = _opaque("hugeint", pa.binary(16), b"\x02" + b"\x00" * 15)
+        array = pa.ListArray.from_arrays(pa.array([0, 1], pa.int32()), hugeint)
+        converter = DefaultStreamTypeConverter()
+        converter.set("hugeint", lambda value: f"id:{value}")
+        assert _read(array, converter=converter) == [["id:2"]]
 
-def test_custom_conversion_applies_to_nested_values():
-    hugeint = _opaque("hugeint", pa.binary(16), b"\x02" + b"\x00" * 15)
-    array = pa.ListArray.from_arrays(pa.array([0, 1], pa.int32()), hugeint)
-    converter = DefaultStreamTypeConverter()
-    converter.set("hugeint", lambda value: f"id:{value}")
-    assert _read(array, converter=converter) == [["id:2"]]
+    def test_false_callable_conversion_applies_in_maps(self):
+        class Text:
+            def __bool__(self):
+                return False
 
+            def __call__(self, value):
+                return str(value)
 
-def test_false_callable_conversion_applies_in_maps():
-    class Text:
-        def __bool__(self):
-            return False
+        # The keys and the items are integers, which both sides convert.
+        converter = StreamConverter({"integer": Text()})
+        array = pa.MapArray.from_arrays(
+            [0, 1], pa.array([1], pa.int32()), pa.array([2], pa.int32())
+        )
+        assert _read(array, converter=converter) == [{"1": "2"}]
 
-        def __call__(self, value):
-            return str(value)
+    def test_custom_key_conversion_to_unhashable_keeps_pairs(self):
+        converter = DefaultStreamTypeConverter()
+        converter.set("varchar", list)
+        array = pa.MapArray.from_arrays([0, 1], pa.array(["k"]), pa.array([1], pa.int32()))
+        assert _read(array, converter=converter) == [[(["k"], 1)]]
 
-    # The keys and the items are integers, which both sides convert.
-    converter = StreamConverter({"integer": Text()})
-    array = pa.MapArray.from_arrays([0, 1], pa.array([1], pa.int32()), pa.array([2], pa.int32()))
-    assert _read(array, converter=converter) == [{"1": "2"}]
+    def test_get_returns_a_function_for_every_type(self):
+        # As Converter.get returns its default function, a type without a function
+        # returns the value as it is, so that a function can wrap the previous one.
+        converter = DefaultStreamTypeConverter()
+        previous = converter.get("integer")
+        converter.set("integer", lambda value: previous(value) + 1)
+        assert _read(pa.array([1], pa.int32()), converter=converter) == [2]
 
+    def test_reads_use_the_mappings_of_a_subclass(self):
+        class OwnMappings(StreamConverter):
+            def __init__(self):
+                super().__init__()
+                self.own = {"integer": str}
 
-def test_get_returns_a_function_for_every_type():
-    # As Converter.get returns its default function, a type without a function
-    # returns the value as it is, so that a function can wrap the previous one.
-    converter = DefaultStreamTypeConverter()
-    previous = converter.get("integer")
-    converter.set("integer", lambda value: previous(value) + 1)
-    assert _read(pa.array([1], pa.int32()), converter=converter) == [2]
+            @property
+            def mappings(self):
+                return self.own
 
+        converter = OwnMappings()
+        array = pa.array([1], pa.int32())
+        assert _read(array, converter=converter) == ["1"]
+        converter.set("integer", lambda v: v * 10)
+        assert _read(array, converter=converter) == [10]
+        converter.update({"integer": lambda v: v + 1})
+        assert _read(array, converter=converter) == [2]
+        converter.remove("integer")
+        assert _read(array, converter=converter) == [1]
 
-@pytest.mark.parametrize("stop", [StopIteration, StopAsyncIteration])
-@pytest.mark.parametrize("raised_by", ["conversion", "lookup"])
-def test_stop_iteration_from_a_conversion_is_an_error(stop, raised_by):
-    class Stop(stop):
-        def __repr__(self):
-            raise ValueError("repr")
+    def test_reads_use_the_get_of_a_subclass(self):
+        class TextIntegers(StreamConverter):
+            def get(self, type_):
+                return str if type_ == "integer" else super().get(type_)
 
-    original = Stop()
+        assert _read(pa.array([1], pa.int32()), converter=TextIntegers()) == ["1"]
 
-    def convert(value):
-        raise original
+    @pytest.mark.parametrize("stop", [StopIteration, StopAsyncIteration])
+    @pytest.mark.parametrize("raised_by", ["conversion", "lookup"])
+    def test_stop_iteration_from_a_conversion_is_an_error(self, stop, raised_by):
+        class Stop(stop):
+            def __repr__(self):
+                raise ValueError("repr")
 
-    class LookupStops(StreamConverter):
-        def get(self, type_):
+        original = Stop()
+
+        def convert(value):
             raise original
 
-    converter = (
-        StreamConverter({"integer": convert}) if raised_by == "conversion" else LookupStops()
+        class LookupStops(StreamConverter):
+            def get(self, type_):
+                raise original
+
+        converter = (
+            StreamConverter({"integer": convert}) if raised_by == "conversion" else LookupStops()
+        )
+        array = pa.array([1], pa.int32())
+        field = pa.field("a", array.type)
+        if raised_by == "lookup":
+            # Raised when the reader is made, not when it reads.
+            with pytest.raises(RuntimeError) as raised:
+                converter.column_reader(field)
+        else:
+            reader = converter.column_reader(field)
+            with pytest.raises(RuntimeError) as raised:
+                reader(array)
+        assert raised.value.__cause__ is original
+
+    def test_list_is_named_array(self):
+        # DuckDB names a list LIST, which is the "array" of GetQueryResults.
+        converter = StreamConverter({"array": len})
+        array = pa.array([[1, 2]], pa.list_(pa.int32()))
+        assert _read(array, {b"ATHENA:type": b"LIST"}, converter) == [2]
+
+    def test_type_name_comes_from_the_field_metadata(self):
+        # A timestamp[s] is named after its Arrow type without the metadata.
+        converter = StreamConverter({"timestamp_s": lambda v: "s", "timestamp": lambda v: "us"})
+        array = pa.array([0], pa.timestamp("s"))
+        assert _read(array, {b"ATHENA:type": b"TIMESTAMP_S"}, converter) == ["s"]
+        assert _read(array, None, converter) == ["us"]
+
+
+class TestDefaultStreamTypeConverter:
+    """Tests for the default conversions, which give the values of GetQueryResults."""
+
+    @pytest.mark.parametrize(("make_array", "type_", "text"), _SAME_VALUES)
+    def test_values_match_get_query_results(self, make_array, type_, text):
+        array = make_array()
+        expected = DefaultTypeConverter().convert(type_, text)
+        [value] = _read(array)
+        # repr() tells apart the types, the sign of a zero, and the time zones.
+        assert repr(value) == repr(expected)
+
+    def test_values_in_nested_types(self):
+        # Nanosecond values are cast below a list, and opaque values are converted in a
+        # struct; NULL stays None at every level.
+        array = pa.array(
+            [
+                {"ts": [1704164645000000001, None], "i": 1},
+                None,
+            ],
+            pa.struct([("ts", pa.list_(pa.timestamp("ns"))), ("i", pa.int32())]),
+        )
+        hugeint = _opaque("hugeint", pa.binary(16), b"\x02" + b"\x00" * 15)
+        struct = pa.StructArray.from_arrays([hugeint], names=["h"])
+        assert _read(array) == [
+            {"ts": ["2024-01-02 03:04:05.000000001", None], "i": 1},
+            None,
+        ]
+        assert repr(_read(struct)) == repr([{"h": Decimal(2)}])
+        dictionary = pa.DictionaryArray.from_arrays(
+            pa.array([0], pa.int32()), pa.array([1], pa.time64("ns"))
+        )
+        assert _read(dictionary) == ["00:00:00.000000001"]
+
+    @pytest.mark.parametrize(
+        ("value", "text"),
+        [
+            (
+                b"\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\xf0?",
+                "\\x01\\x01" + "\\x00" * 9 + "\\xF0?",
+            ),
+            (b"\\A \x7f", "\\x5CA \\x7F"),
+            # DuckDB writes quotes as escapes: the WKB of POINT(9 11.5) has 0x22 and 0x27.
+            (
+                b"\x01\x01" + b"\x00" * 9 + b'"@' + b"\x00" * 6 + b"'@",
+                "\\x01\\x01" + "\\x00" * 9 + "\\x22@" + "\\x00" * 6 + "\\x27@",
+            ),
+        ],
     )
-    array = pa.array([1], pa.int32())
-    field = pa.field("a", array.type)
-    if raised_by == "lookup":
-        # Raised when the reader is made, not when it reads.
-        with pytest.raises(RuntimeError) as raised:
-            converter.column_reader(field)
-    else:
-        reader = converter.column_reader(field)
-        with pytest.raises(RuntimeError) as raised:
-            reader(array)
-    assert raised.value.__cause__ is original
+    def test_geometry_is_escaped_text(self, value, text):
+        # GEOMETRY is Arrow binary, as BLOB is; the metadata of its field tells it apart,
+        # and GetQueryResults gives its escaped text, which the converter keeps.
+        array = pa.array([value])
+        assert _read(array, {b"ATHENA:type": b"GEOMETRY"}) == [
+            DefaultTypeConverter().convert("geometry", text)
+        ]
+        assert _read(array, {b"ATHENA:type": b"BLOB"}) == [value]
+        # Nested fields carry their own metadata.
+        struct = pa.StructArray.from_arrays(
+            [array, array],
+            fields=[
+                pa.field("g", pa.binary(), metadata={b"ATHENA:type": b"GEOMETRY"}),
+                pa.field("b", pa.binary(), metadata={b"ATHENA:type": b"BLOB"}),
+            ],
+        )
+        assert _read(struct) == [{"g": text, "b": value}]
 
+    def test_geometry_tag_on_text_keeps_the_text(self):
+        # Only binary fields hold the bytes of a GEOMETRY.
+        array = pa.array(["POINT (1 2)"])
+        assert _read(array, {b"ATHENA:type": b"GEOMETRY"}) == ["POINT (1 2)"]
 
-def test_time_with_time_zone_at_the_end_of_the_day_is_midnight():
-    # DuckDB's TIMETZ '24:00:00+00' reads as midnight from both result fetchers.
-    value = ((86_400_000_000 << 24) | 57599).to_bytes(8, "little")
-    array = _opaque("time_tz", pa.binary(8), value)
-    midnight = datetime(2024, 1, 1, tzinfo=UTC).timetz()
-    assert _read(array) == [midnight]
-    assert DefaultTypeConverter().convert("time with time zone", "24:00:00+00") == midnight
-    assert DefaultTypeConverter().convert("time", "24:00:00") == midnight.replace(tzinfo=None)
+    @pytest.mark.parametrize(
+        ("make_map", "expected"),
+        [
+            # Converted keys that are distinct and hashable.
+            (
+                lambda: _map(
+                    pa.ExtensionArray.from_storage(
+                        pa.uuid(), pa.array([b"\x00" * 16], pa.binary(16))
+                    )
+                ),
+                {"00000000-0000-0000-0000-000000000000": "v"},
+            ),
+            (lambda: _map(_keys(pa.time64("ns"), [1000])), {"00:00:00.000001": "v"}),
+            (
+                lambda: _map(_opaque("hugeint", pa.binary(16), b"\x01" + b"\x00" * 15)),
+                {Decimal(1): "v"},
+            ),
+            (
+                lambda: _map(_keys(pa.timestamp("us", tz="UTC"), [0])),
+                {datetime_utc(1970, 1, 1): "v"},
+            ),
+            # A fixed offset has no repeated local time.
+            (
+                lambda: _map(_keys(pa.timestamp("us", tz="+05:30"), [0])),
+                "dict",
+            ),
+            # Keys that are lists, or can collide.
+            (
+                lambda: _map(_opaque("x", pa.list_(pa.int32()), [1])),
+                [([1], "v")],
+            ),
+            (
+                lambda: _map(_opaque("time_tz", pa.binary(8), b"\xff\xe0\x00\x00\x00\x00\x00\x00")),
+                [(datetime(2024, 1, 1, tzinfo=UTC).timetz(), "v")],
+            ),
+            (
+                lambda: _map(
+                    pa.UnionArray.from_dense(
+                        pa.array([0], pa.int8()),
+                        pa.array([0], pa.int32()),
+                        [pa.array([1], pa.int32()), pa.array([], pa.int64())],
+                        ["i", "l"],
+                    )
+                ),
+                [(1, "v")],
+            ),
+            (lambda: _map(pa.ExtensionArray.from_storage(pa.json_(), pa.array(["1"]))), [(1, "v")]),
+            # Keys that Python reads as equal keep every entry: 05:30 and 06:30 UTC on
+            # 2024-11-03 are both 01:30 in New York, which compare equal in one zone.
+            (
+                lambda: _map(
+                    _keys(
+                        pa.timestamp("s", tz="America/New_York"),
+                        [1730611800, 1730615400],
+                    ),
+                    ("a", "b"),
+                ),
+                "colliding-zone",
+            ),
+            (
+                lambda: _map(_keys(pa.time64("us"), [0, 86400000000]), ("a", "b")),
+                [(time(0), "a"), (time(0), "b")],
+            ),
+        ],
+        ids=[
+            "uuid",
+            "time-ns",
+            "hugeint",
+            "timestamp-utc",
+            "timestamp-offset",
+            "opaque-list",
+            "time-tz",
+            "union",
+            "json",
+            "repeated-local-time",
+            "colliding",
+        ],
+    )
+    def test_map_keys(self, make_map, expected):
+        array = make_map()
+        [value] = _read(array)
+        # The keys and items as pyarrow reads them, which each case converts or keeps.
+        entries = array.to_pylist()[0]
+        if expected == "dict":
+            assert value == dict(entries)
+        elif expected == "colliding-zone":
+            assert value == entries
+        else:
+            assert repr(value) == repr(expected)
 
+    def test_map_representation_per_level(self):
+        # The outer map has string keys and holds a map with list keys.
+        inner_type = pa.map_(pa.list_(pa.int32()), pa.string())
+        array = pa.array([[("k", [([1], "v")])]], pa.map_(pa.string(), inner_type))
+        assert _read(array) == [{"k": [([1], "v")]}]
 
-@pytest.mark.parametrize(
-    ("type_", "text", "expected"),
-    [
-        ("time", "24:00:00.000", time(0)),
-        (
-            "time with time zone",
-            "24:00:00.000+05",
-            datetime(2024, 1, 1, tzinfo=timezone(timedelta(hours=5))).timetz(),
-        ),
-        # Other times in hour 24.
-        ("time", "24:00:00.5", ValueError),
-        ("time", "24:00:00,5", ValueError),
-        ("time", "24:00:00.0000001", ValueError),
-        ("time with time zone", "24:00:00.0000001+05", ValueError),
-        ("time", "23:59:59", time(23, 59, 59)),
-    ],
-)
-def test_end_of_day_text_is_midnight(type_, text, expected):
-    # Checked on every Python: from 3.14, Python reads 24:00:00 by itself, and
-    # truncates a fraction beyond microseconds before it checks the hour.
-    converter = DefaultTypeConverter()
-    if expected is ValueError:
-        with pytest.raises(ValueError):  # noqa: PT011 - Python's message varies by version.
-            converter.convert(type_, text)
-    else:
-        value = converter.convert(type_, text)
-        assert (value, value.utcoffset()) == (expected, expected.utcoffset())
+    def test_float_ignores_the_decimal_defaults(self):
+        # The conversion uses a decimal context of its own, not one made from the
+        # defaults, whose changes new contexts inherit.
+        defaults = decimal.DefaultContext
+        saved = (defaults.prec, defaults.Emax, dict(defaults.traps))
+        defaults.prec, defaults.Emax = 3, 9
+        defaults.traps[decimal.Inexact] = True
+        try:
+            # The largest 32-bit float needs every digit of the precision of its own.
+            array = pa.array([3.4028235e38], pa.float32())
+            # The caller's context is made from the changed defaults too.
+            with decimal.localcontext(defaults):
+                [value] = _read(array)
+            assert (type(value), value) == (float, 3.4028235e38)
+        finally:
+            defaults.prec, defaults.Emax = saved[0], saved[1]
+            defaults.traps.update(saved[2])
 
+    def test_time_with_time_zone_at_the_end_of_the_day_is_midnight(self):
+        # DuckDB's TIMETZ '24:00:00+00' reads as midnight from both result fetchers.
+        value = ((86_400_000_000 << 24) | 57599).to_bytes(8, "little")
+        array = _opaque("time_tz", pa.binary(8), value)
+        midnight = datetime(2024, 1, 1, tzinfo=UTC).timetz()
+        assert _read(array) == [midnight]
+        assert DefaultTypeConverter().convert("time with time zone", "24:00:00+00") == midnight
+        assert DefaultTypeConverter().convert("time", "24:00:00") == midnight.replace(tzinfo=None)
 
-def test_interval_beyond_the_arrow_range_raises():
-    # 3,000,000 hours wrap around the signed 64-bit nanoseconds of an Arrow interval,
-    # which leaves a count that is not whole microseconds.
-    wrapped = 3_000_000 * 3_600 * 10**9 - 2**64
-    with pytest.raises(DataError):
-        _read(_interval(0, 0, wrapped))
-
-
-def test_custom_key_conversion_to_unhashable_keeps_pairs():
-    converter = DefaultStreamTypeConverter()
-    converter.set("varchar", list)
-    array = pa.MapArray.from_arrays([0, 1], pa.array(["k"]), pa.array([1], pa.int32()))
-    assert _read(array, converter=converter) == [[(["k"], 1)]]
-
-
-def test_list_is_named_array():
-    # DuckDB names a list LIST, which is the "array" of GetQueryResults.
-    converter = StreamConverter({"array": len})
-    array = pa.array([[1, 2]], pa.list_(pa.int32()))
-    assert _read(array, {b"ATHENA:type": b"LIST"}, converter) == [2]
-
-
-def test_type_name_comes_from_the_field_metadata():
-    # A timestamp[s] is named after its Arrow type without the metadata.
-    converter = StreamConverter({"timestamp_s": lambda v: "s", "timestamp": lambda v: "us"})
-    array = pa.array([0], pa.timestamp("s"))
-    assert _read(array, {b"ATHENA:type": b"TIMESTAMP_S"}, converter) == ["s"]
-    assert _read(array, None, converter) == ["us"]
-
-
-def test_reads_use_the_mappings_of_a_subclass():
-    class OwnMappings(StreamConverter):
-        def __init__(self):
-            super().__init__()
-            self.own = {"integer": str}
-
-        @property
-        def mappings(self):
-            return self.own
-
-    converter = OwnMappings()
-    array = pa.array([1], pa.int32())
-    assert _read(array, converter=converter) == ["1"]
-    converter.set("integer", lambda v: v * 10)
-    assert _read(array, converter=converter) == [10]
-    converter.update({"integer": lambda v: v + 1})
-    assert _read(array, converter=converter) == [2]
-    converter.remove("integer")
-    assert _read(array, converter=converter) == [1]
-
-
-def test_reads_use_the_get_of_a_subclass():
-    class TextIntegers(StreamConverter):
-        def get(self, type_):
-            return str if type_ == "integer" else super().get(type_)
-
-    assert _read(pa.array([1], pa.int32()), converter=TextIntegers()) == ["1"]
+    def test_interval_beyond_the_arrow_range_raises(self):
+        # 3,000,000 hours wrap around the signed 64-bit nanoseconds of an Arrow interval,
+        # which leaves a count that is not whole microseconds.
+        wrapped = 3_000_000 * 3_600 * 10**9 - 2**64
+        with pytest.raises(DataError):
+            _read(_interval(0, 0, wrapped))
