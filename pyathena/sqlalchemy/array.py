@@ -355,7 +355,10 @@ class _ArrayValueProcessor:
             )
         if isinstance(type_, types.JSON):
             serializer = self.dialect._json_serializer or json.dumps
-            return _ComplexParameter("JSON_PARSE", (serializer(value),))
+            # Read when the value is processed: SQLAlchemy keeps processors
+            # per dialect, and the first connection can change the engine.
+            function = self.dialect._engine_syntax.json_parse_function
+            return _ComplexParameter(function, (serializer(value),))
         if isinstance(value, (list, tuple, Mapping)):
             raise TypeError("ARRAY element shape does not match its declared type.")
         if isinstance(type_, (types.LargeBinary, types.BINARY, types.VARBINARY)):
@@ -390,7 +393,8 @@ class _ArrayValueProcessor:
         if isinstance(type_, types.JSON):
             serializer = self.dialect._json_serializer or json.dumps
             processor = types.String().literal_processor(self.dialect)
-            return f"JSON_PARSE({processor(serializer(value))})"
+            function = self.dialect._engine_syntax.json_parse_function
+            return f"{function}({processor(serializer(value))})"
         if isinstance(value, (list, tuple, Mapping)):
             raise TypeError("ARRAY element shape does not match its declared type.")
         if isinstance(type_, (types.LargeBinary, types.BINARY, types.VARBINARY)):
@@ -606,11 +610,11 @@ class _ArrayUpdateCompiler:
         rhs = f"CAST({rhs} AS {rhs_type})"
         if final_slice:
             # Reject SQL expressions that evaluate to NULL without issuing a second statement.
-            failure = (
-                f"slice(CAST(ARRAY[] AS {rhs_type}), "
-                "CAST(concat('NULL ARRAY slice assignment', coalesce(CAST(cardinality("
-                f"{rhs}) AS VARCHAR), '')) AS BIGINT), 0)"
+            message = (
+                "concat('NULL ARRAY slice assignment', "
+                f"coalesce(CAST({compiler._array_length_sql(rhs)} AS VARCHAR), ''))"
             )
+            failure = compiler._array_failure_sql(message, lambda: f"CAST(ARRAY[] AS {rhs_type})")
             rhs = f"IF({rhs} IS NULL, {failure}, {rhs})"
         return self._rebuild(
             compiler.process(expression.column, **kw), expression.type, expression.path, rhs, **kw
@@ -638,9 +642,8 @@ class _ArrayUpdateCompiler:
         if isinstance(index, BindParameter):
             index = index._with_binary_element_type(_ArrayWriteIndexType())
         sql = compiler.process(index, **kw)
-        failure = (
-            "CAST(concat('Invalid ARRAY index: ', "
-            f"coalesce(CAST({sql} AS VARCHAR), 'NULL')) AS BIGINT)"
+        failure = compiler._failure_sql(
+            f"concat('Invalid ARRAY index: ', coalesce(CAST({sql} AS VARCHAR), 'NULL'))"
         )
         return f"IF({sql} > 0, {sql}, {failure})"
 
@@ -657,13 +660,15 @@ class _ArrayUpdateCompiler:
         return self._rebuild_element(array, array_type, bound, path[1:], rhs, **kw)
 
     def _prefix_and_padding(self, array, start, array_type):
-        prefix = f"slice({array}, 1, least({start} - 1, cardinality({array})))"
-        element_type = self.compiler._dml_type_compiler.process_element(
+        compiler = self.compiler
+        length = compiler._array_length_sql(array)
+        prefix = compiler._array_slice_sql(array, "1", f"least({start} - 1, {length})")
+        element_type = compiler._dml_type_compiler.process_element(
             _ArrayTypeInspector.item_type(array_type)
         )
-        padding = (
-            f"repeat(CAST(NULL AS {element_type}), "
-            f"CAST(greatest({start} - 1 - cardinality({array}), 0) AS INTEGER))"
+        padding = compiler._array_repeat_sql(
+            f"CAST(NULL AS {element_type})",
+            f"CAST(greatest({start} - 1 - {length}, 0) AS INTEGER)",
         )
         return prefix, padding
 
@@ -675,24 +680,23 @@ class _ArrayUpdateCompiler:
             and bound.step.value == 1
         ):
             raise exc.CompileError("Athena ARRAY slices support only step=None or step=1")
+        compiler = self.compiler
+        length = compiler._array_length_sql(array)
         start = "1" if isinstance(bound.start, Null) else self._index_sql(bound.start, **kw)
-        stop = (
-            f"cardinality({array})"
-            if isinstance(bound.stop, Null)
-            else self._index_sql(bound.stop, **kw)
-        )
+        stop = length if isinstance(bound.stop, Null) else self._index_sql(bound.stop, **kw)
         prefix, padding = self._prefix_and_padding(array, start, array_type)
         tail_start = f"greatest({start}, {stop} + 1)"
-        suffix = (
-            f"slice({array}, {tail_start}, greatest(cardinality({array}) - {tail_start} + 1, 0))"
+        suffix = compiler._array_slice_sql(
+            array, tail_start, f"greatest({length} - {tail_start} + 1, 0)"
         )
-        return self.compiler._array_slice_step(
+        return compiler._array_slice_step(
             f"concat({prefix}, {padding}, {rhs}, {suffix})", bound.step, array_type, **kw
         )
 
     def _rebuild_element(self, array, array_type, bound, remaining_path, rhs, **kw):
+        compiler = self.compiler
         index = self._index_sql(bound, **kw)
-        previous = f"element_at({array}, {index})"
+        previous = compiler._array_element_sql(array, index)
         replacement = (
             self._rebuild(
                 previous, _ArrayTypeInspector.item_type(array_type), remaining_path, rhs, **kw
@@ -701,5 +705,8 @@ class _ArrayUpdateCompiler:
             else rhs
         )
         prefix, padding = self._prefix_and_padding(array, index, array_type)
-        suffix = f"slice({array}, {index} + 1, greatest(cardinality({array}) - {index}, 0))"
+        length = compiler._array_length_sql(array)
+        suffix = compiler._array_slice_sql(
+            array, f"{index} + 1", f"greatest({length} - {index}, 0)"
+        )
         return f"concat({prefix}, {padding}, ARRAY[{replacement}], {suffix})"

@@ -163,7 +163,7 @@ jobs:
           esac
           echo "python-versions=$versions" >> "$GITHUB_OUTPUT"
 
-  # The three suites create their own schemas and tables, so they run in
+  # The suites create their own schemas and tables, so they run in
   # parallel; each is still a separate job for "Re-run failed jobs".
   test:
     needs: changes
@@ -189,4 +189,14 @@ jobs:
     uses: ./.github/workflows/test-suite.yaml
     with:
       test-type: sqla_async
+      python-versions: ${{ needs.changes.outputs.python-versions }}
+
+  # The compliance suite on the Athena DuckDB workgroup, with the synchronous
+  # dialect only: the async dialect shares its compilers.
+  test-sqla-duckdb:
+    needs: changes
+    if: needs.changes.outputs.sqla == 'true'
+    uses: ./.github/workflows/test-suite.yaml
+    with:
+      test-type: sqla_duckdb
       python-versions: ${{ needs.changes.outputs.python-versions }}
