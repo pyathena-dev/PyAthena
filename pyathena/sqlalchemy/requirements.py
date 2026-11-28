@@ -10,6 +10,7 @@
 from sqlalchemy.testing import exclusions
 from sqlalchemy.testing.requirements import SuiteRequirements
 
+from pyathena.engine import ENGINE_DUCKDB
 from pyathena.util import override
 
 supported = exclusions.open
@@ -22,9 +23,13 @@ class Requirements(SuiteRequirements):
     @property
     @override
     def comment_reflection(self):
-        # The upstream requirement also needs COMMENT ON TABLE. Athena only
-        # reflects table comments from Hive tables, not Iceberg tables.
-        return unsupported()
+        # The upstream requirement needs comments set by separate statements.
+        # On Athena engine version 3, they are part of CREATE TABLE, and only
+        # Hive tables reflect their table comments.
+        return exclusions.only_if(
+            lambda config: config.db.dialect.supports_comments,
+            "The engine has no statements that set comments.",
+        )
 
     @property
     @override
@@ -198,7 +203,12 @@ class Requirements(SuiteRequirements):
     @property
     @override
     def views(self):
-        return supported()
+        # The suite creates Iceberg tables, and Athena DuckDB creates views of
+        # Hive tables only.
+        return exclusions.skip_if(
+            lambda config: config.db.dialect._engine_name == ENGINE_DUCKDB.name,
+            "Athena DuckDB has no views of Iceberg tables.",
+        )
 
     @property
     @override

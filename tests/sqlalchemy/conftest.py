@@ -23,11 +23,18 @@ from tests import ASYNC_SQLALCHEMY_CONNECTION_STRING, ENV, SQLALCHEMY_CONNECTION
 
 
 def pytest_sessionstart(session):
-    use_async = session.config.getoption("--dburi", None) == ["async"]
+    # --dburi selects the target: "async" for the async dialect, "duckdb" for
+    # the Athena DuckDB workgroup.
+    target = session.config.getoption("--dburi", None)
+    use_async = target == ["async"]
     base_conn_str = (
         ASYNC_SQLALCHEMY_CONNECTION_STRING if use_async else SQLALCHEMY_CONNECTION_STRING
     )
     conn_str = base_conn_str + "&tblproperties=" + quote_plus("'table_type'='ICEBERG'")
+    if target == ["duckdb"]:
+        assert ENV.duckdb_work_group, "AWS_ATHENA_DUCKDB_WORKGROUP is required for --dburi duckdb"
+        # engine_version spares each engine of the suite a GetWorkGroup request.
+        conn_str += f"&work_group={ENV.duckdb_work_group}&engine_version=DuckDB"
     session.config.option.dburi = [
         conn_str.format(
             region_name=ENV.region_name,
@@ -45,16 +52,17 @@ def _awsathena_create_db(cfg, eng, ident):
         _awsathena_drop_db(cfg, conn, ident)
 
     with eng.begin() as conn:
-        conn.exec_driver_sql(f"CREATE DATABASE {ident}")
-        conn.exec_driver_sql(f"CREATE DATABASE {ident}_test_schema")
-        conn.exec_driver_sql(f"CREATE DATABASE {ident}_test_schema_2")
+        # Athena engine version 3 and Athena DuckDB both accept CREATE SCHEMA.
+        conn.exec_driver_sql(f"CREATE SCHEMA {ident}")
+        conn.exec_driver_sql(f"CREATE SCHEMA {ident}_test_schema")
+        conn.exec_driver_sql(f"CREATE SCHEMA {ident}_test_schema_2")
 
 
 @drop_db.for_db("awsathena")
 def _awsathena_drop_db(cfg, eng, ident):
     with eng.begin() as conn:
         for name in (ident, f"{ident}_test_schema", f"{ident}_test_schema_2"):
-            conn.exec_driver_sql(f"DROP DATABASE IF EXISTS {name} CASCADE")
+            conn.exec_driver_sql(f"DROP SCHEMA IF EXISTS {name} CASCADE")
 
 
 @configure_follower.for_db("awsathena")

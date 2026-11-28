@@ -35,7 +35,7 @@ lint: license-headers
 license-headers:
     uv run python scripts/check_license_headers.py
 
-# Run tests: just test (pyathena|sqla|sqla-async)
+# Run tests: just test (pyathena|sqla|sqla-async|sqla-duckdb)
 test target="help":
     @just _test-{{ if target =~ "^-" { "help" } else { target } }}
 
@@ -46,6 +46,7 @@ _test-help:
     @echo "  pyathena    Run unit tests (runs lint first)"
     @echo "  sqla        Run SQLAlchemy dialect tests"
     @echo "  sqla-async  Run SQLAlchemy async dialect tests"
+    @echo "  sqla-duckdb Run SQLAlchemy dialect tests on Athena DuckDB"
 
 _test-pyathena: lint
     uv run pytest -n 8 {{PYTEST_RERUN}} --cov pyathena --cov-report html --cov-report term tests/pyathena/
@@ -55,6 +56,9 @@ _test-sqla:
 
 _test-sqla-async:
     uv run pytest -n 8 {{PYTEST_RERUN}} --cov pyathena --cov-report html --cov-report term tests/sqlalchemy/ --dburi async
+
+_test-sqla-duckdb:
+    uv run pytest -n 8 {{PYTEST_RERUN}} --cov pyathena --cov-report html --cov-report term tests/sqlalchemy/ --dburi duckdb
 
 # Run tests across multiple Python versions with tox
 tox:
