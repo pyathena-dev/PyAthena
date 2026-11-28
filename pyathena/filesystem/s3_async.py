@@ -364,14 +364,15 @@ class AioS3FileSystem(AsyncFileSystem):
             TypeError: If ``connection`` is given, or the internal
                 ``S3FileSystem`` rejects the arguments.
         """
-        # Checked here so that the error names this class and its fsspec configuration.
-        S3FileSystem._check_injected_client(type(self), client, kwargs)
+        # Checked here so that the errors name this class and use its fsspec configuration.
+        S3FileSystem._reject_connection(type(self), kwargs)
         super().__init__(
             asynchronous=asynchronous,
             loop=loop,
             batch_size=batch_size,
             **kwargs,
         )
+        S3FileSystem._check_injected_client(type(self), client, kwargs)
         self._sync_fs = S3FileSystem(
             client=client,
             retry_config=retry_config,

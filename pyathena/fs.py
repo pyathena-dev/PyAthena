@@ -42,8 +42,8 @@ def s3_filesystem(
     shares with its result sets, as ``client`` and ``connection.retry_config``
     as ``retry_config``. PyAthena's filesystems borrow the client: closing
     them does not close it, and they cannot be pickled; see
-    :class:`~pyathena.filesystem.s3.S3FileSystem`. A policy with the default
-    ``exceptions`` also retries the transient S3 error codes
+    :class:`~pyathena.filesystem.s3.S3FileSystem`. With a policy that has the
+    default ``exceptions``, they also retry the transient S3 error codes
     (:attr:`~pyathena.filesystem.s3_core.S3Core.RETRY_ERROR_CODES`).
 
     Example:

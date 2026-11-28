@@ -495,10 +495,10 @@ class S3FileSystem(AbstractFileSystem):
                 ``client_kwargs``, or ``region_name``, other than one that
                 fsspec's configuration supplies.
         """
-        checked_batch_size = self._check_batch_size(batch_size)
-        self._check_injected_client(type(self), client, kwargs)
+        self._reject_connection(type(self), kwargs)
         super().__init__(**kwargs)
-        self.batch_size = checked_batch_size
+        self.batch_size = self._check_batch_size(batch_size)
+        self._check_injected_client(type(self), client, kwargs)
         self._client_injected = client is not None
         if client is None:
             client = self._get_client_compatible_with_s3fs(max_workers=max_workers, **kwargs)
@@ -529,6 +529,27 @@ class S3FileSystem(AbstractFileSystem):
             request_kwargs={**request_kwargs, **S3Core.copy_from_source_params(request_kwargs)},
         )
 
+    @staticmethod
+    def _reject_connection(
+        filesystem_class: type[AbstractFileSystem], kwargs: Mapping[str, Any]
+    ) -> None:
+        """Reject the removed ``connection`` argument before anything else is checked.
+
+        Unknown arguments are passed to fsspec without an error, so without this
+        the filesystem would build its own client in place of the connection's.
+        ``AioS3FileSystem`` checks its arguments with it too.
+
+        Args:
+            filesystem_class: The class of the filesystem being created, whose
+                name and factory call the error shows.
+            kwargs: The keyword arguments of the filesystem.
+
+        Raises:
+            TypeError: If ``connection`` is given, even as None.
+        """
+        if "connection" in kwargs:
+            raise TypeError(_CONNECTION_REMOVED_MESSAGE.format(cls=filesystem_class.__name__))
+
     @classmethod
     def _check_injected_client(
         cls,
@@ -536,25 +557,21 @@ class S3FileSystem(AbstractFileSystem):
         client: BaseClient | None,
         kwargs: Mapping[str, Any],
     ) -> None:
-        """Reject the arguments that conflict with an injected client, or that were removed.
+        """Reject the arguments that conflict with an injected client.
 
         ``AioS3FileSystem`` checks its arguments with it too.
 
         Args:
             filesystem_class: The class of the filesystem being created, whose
-                name the error shows and whose fsspec configuration applies.
+                fsspec configuration applies.
             client: The ``client`` argument.
             kwargs: The other keyword arguments of the filesystem, merged with
                 fsspec's configuration for the protocol.
 
         Raises:
-            TypeError: If ``connection`` is given, or ``client`` with an
-                argument from which the filesystem builds a client.
+            TypeError: If ``client`` is given with an argument from which the
+                filesystem builds a client.
         """
-        if "connection" in kwargs:
-            # Unknown arguments are passed to fsspec without an error, so the
-            # filesystem would build its own client in place of the connection's.
-            raise TypeError(_CONNECTION_REMOVED_MESSAGE.format(cls=filesystem_class.__name__))
         if client is not None:
             # The settings of fsspec's configuration for the protocol, such as
             # the FSSPEC_S3_* environment variables, apply to every filesystem

@@ -107,8 +107,8 @@ class _KeywordFileSystem(AbstractFileSystem):
     protocol = "keyword-test"
     data = b""
 
-    def __init__(self, *, client, retry_config, default_block_size, **kwargs):
-        super().__init__(**kwargs)
+    def __init__(self, *, client, retry_config, default_block_size):
+        super().__init__()
         self.client = client
         self.retry_config = retry_config
         self.default_block_size = default_block_size
@@ -187,23 +187,27 @@ class TestAthenaS3FSResultSet:
             assert result_set._fs.core.retry_config is result_set.connection.retry_config
 
     def test_other_filesystem_class(self):
-        """A filesystem class that is not PyAthena's gets the documented keywords, and
-        each result set gets its own instance (GH-1386).
+        """A filesystem class that is not PyAthena's gets the documented keywords and no
+        others, and each result set gets its own instance (GH-1386).
         """
         data = "null_col,empty_col,value_col\n,,a\n"
         connection = mock_connection()
         with patch.object(_KeywordFileSystem, "data", data.encode()):
             result_sets = [
-                _result_set(data, None, filesystem_class=_KeywordFileSystem, connection=connection)[
-                    0
-                ]
+                _result_set(
+                    data,
+                    None,
+                    block_size=5 * 2**20,
+                    filesystem_class=_KeywordFileSystem,
+                    connection=connection,
+                )[0]
                 for _ in range(2)
             ]
         first, second = (result_set._fs for result_set in result_sets)
         assert first is not second
         assert first.client is connection.s3_client
         assert first.retry_config is connection.retry_config
-        assert first.default_block_size == AthenaS3FSResultSet.DEFAULT_BLOCK_SIZE
+        assert first.default_block_size == 5 * 2**20
         for result_set in result_sets:
             with result_set:
                 assert result_set.fetchall() == [(None, None, "a")]

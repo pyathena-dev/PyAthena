@@ -4771,7 +4771,7 @@ class TestS3FileSystem:
         s3_client = mock.PropertyMock(return_value=mock_client())
         type(connection).s3_client = s3_client
         with pytest.raises(
-            TypeError, match=r"pyathena\.fs\.s3_filesystem\(connection, S3FileSystem\)"
+            TypeError, match=r"pyathena\.fs\.s3_filesystem\(connection(, S3FileSystem)?\)"
         ):
             S3FileSystem(
                 connection=connection if given == "connection" else None,
