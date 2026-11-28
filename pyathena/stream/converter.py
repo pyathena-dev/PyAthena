@@ -49,6 +49,7 @@ from datetime import UTC, datetime, timedelta
 from decimal import ROUND_CEILING, ROUND_FLOOR, Context, Decimal, localcontext
 from typing import TYPE_CHECKING, Any, cast
 
+from pyathena.error import DataError
 from pyathena.stream.reader import decoder, readable_type, type_name, value_type
 
 if TYPE_CHECKING:
@@ -129,16 +130,17 @@ class StreamConverter:
         """The conversion functions, keyed by Athena type name."""
         return self._mappings
 
-    def get(self, type_: str) -> StreamConversion | None:
+    def get(self, type_: str) -> StreamConversion:
         """Get the conversion function of a type.
 
         Args:
             type_: The Athena type name.
 
         Returns:
-            The function, or None if the values of the type are not converted.
+            The function, or one that returns the value as it is if the type has
+            none, as :meth:`Converter.get` returns the default function.
         """
-        return self._mappings.get(type_)
+        return self._mappings.get(type_, _identity)
 
     def set(self, type_: str, converter: StreamConversion) -> None:
         """Set the conversion function of a type.
@@ -168,11 +170,19 @@ class StreamConverter:
     def column_reader(self, field: Field) -> Callable[[Array], list[Any]]:
         """Get the function that reads the values of a column of a result stream.
 
+        The conversion functions are looked up here, once: a result set makes the
+        readers of its columns from its first record batch, and a function changed
+        after that applies to the next result sets.
+
         Args:
             field: The Arrow field of the column, from the schema of the stream.
 
         Returns:
             A function from an array of the column to its converted values.
+
+        Raises:
+            RuntimeError: If a conversion function raises ``StopIteration``, which
+                would otherwise end the iteration of the rows early.
         """
         cast_type = readable_type(field.type)
         convert = self._field_converter(field)
@@ -185,7 +195,10 @@ class StreamConverter:
             values = array.to_pylist()
             if convert is None:
                 return cast(list[Any], values)
-            return [None if v is None else convert(v) for v in values]
+            try:
+                return [None if v is None else convert(v) for v in values]
+            except StopIteration as e:
+                raise RuntimeError(f"A conversion function raised StopIteration: {e!r}") from e
 
         return read
 
@@ -229,7 +242,7 @@ class StreamConverter:
             container = self._map_converter(data_type)
         else:
             container = decoder(data_type)
-        mapping = self.get(name) if name else None
+        mapping = self._mappings.get(name) if name else None
         if mapping is None:
             return container
         if container is None:
@@ -246,8 +259,10 @@ class StreamConverter:
             The conversion, which makes a dict when the key type is one of
             ``DICT_KEY_TYPES`` and the converted keys are hashable and distinct.
         """
-        key = self._field_converter(data_type.key_field) or _identity
-        item = self._field_converter(data_type.item_field) or _identity
+        key_converter = self._field_converter(data_type.key_field)
+        item_converter = self._field_converter(data_type.item_field)
+        key = _identity if key_converter is None else key_converter
+        item = _identity if item_converter is None else item_converter
 
         def pairs(value: list[tuple[Any, Any]]) -> list[tuple[Any, Any]]:
             return [(key(k), None if v is None else item(v)) for k, v in value]
@@ -279,7 +294,11 @@ class DefaultStreamTypeConverter(StreamConverter):
     - ``HUGEINT``, ``UHUGEINT``: ``Decimal``
     - ``UUID``: ``str``; ``JSON``: decoded
     - ``BIGNUM``: its text
-    - ``INTERVAL``: DuckDB's text, such as ``"1 year 2 months 3 days 04:05:06.789"``
+    - ``INTERVAL``: DuckDB's text, such as ``"1 year 2 months 3 days 04:05:06.789"``.
+      Arrow holds the time of an interval in a signed 64-bit count of nanoseconds,
+      about 2,562,047 hours; DuckDB's writer wraps a longer one around, which
+      raises ``DataError`` when the wrapped count is not whole microseconds, and
+      can go unnoticed for times beyond about 73,000 years.
     - ``TIMESTAMP_NS``, ``TIMESTAMPTZ_NS``, ``TIME_NS``: DuckDB's text, which Python
       cannot hold
     - ``FLOAT``: the float of its shortest text (see ``_to_shortest_float32()``).
@@ -342,12 +361,16 @@ def _escape_blob(value: Any) -> Any:
         value: The bytes; another value is returned as it is.
 
     Returns:
-        The text, with printable ASCII bytes other than the backslash as themselves
-        and the other bytes as ``\xHH``.
+        The text, with printable ASCII bytes other than the backslash and the quotes
+        as themselves, and the other bytes as ``\xHH``.
     """
     if not isinstance(value, bytes):
         return value
-    return "".join(chr(b) if 0x20 <= b < 0x7F and b != 0x5C else f"\\x{b:02X}" for b in value)
+    return "".join(chr(b) if b in _BLOB_TEXT_BYTES else f"\\x{b:02X}" for b in value)
+
+
+# The bytes that DuckDB writes as themselves in the text of a BLOB.
+_BLOB_TEXT_BYTES: frozenset[int] = frozenset(range(0x20, 0x7F)) - {0x22, 0x27, 0x5C}
 
 
 def _format_fraction(nanoseconds: int) -> str:
@@ -388,6 +411,14 @@ def _format_interval(value: Any) -> str:
         The text.
     """
     months, days, nanoseconds = value.months, value.days, value.nanoseconds
+    if nanoseconds % 1000:
+        # DuckDB intervals hold microseconds, which the Arrow writer multiplies into
+        # a signed 64-bit count of nanoseconds; beyond about 2,562,047 hours, the
+        # product wraps around.
+        raise DataError(
+            f"The interval {value!r} exceeds the time that an Arrow interval holds, "
+            "about 2,562,047 hours; read it with result_fetcher='GetQueryResults'."
+        )
     # Years and months are split as C divides, toward zero.
     years = int(months / 12)
     months -= years * 12

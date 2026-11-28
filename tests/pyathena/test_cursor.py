@@ -2428,6 +2428,7 @@ class TestCursorAthenaDuckDB:
                 (2::FLOAT ** 90)::FLOAT AS f8,
                 0.1::DOUBLE AS d, 12.3456::DECIMAL(10,4) AS dec,
                 'x' AS s, '\\x01\\x5C\\x41'::BLOB AS bin, 'POINT(1 2)'::GEOMETRY AS g,
+                'POINT(9 11.5)'::GEOMETRY AS g2,
                 DATE '2024-01-02' AS dt,
                 TIMESTAMP '2024-01-02 03:04:05.123456' AS ts,
                 TIMESTAMP_S '2024-01-02 03:04:05' AS ts_s,

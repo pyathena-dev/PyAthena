@@ -230,7 +230,8 @@ def _decode_time_tz(value: bytes) -> time:
     seconds, microsecond = divmod(bits >> 24, 1_000_000)
     minutes, second = divmod(seconds, 60)
     hour, minute = divmod(minutes, 60)
-    return time(hour, minute, second, microsecond, tzinfo=timezone(timedelta(seconds=offset)))
+    # DuckDB's 24:00:00, the end of the day, is midnight, as Python reads the text.
+    return time(hour % 24, minute, second, microsecond, tzinfo=timezone(timedelta(seconds=offset)))
 
 
 def _decode_bit(value: bytes) -> str:

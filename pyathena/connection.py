@@ -8,6 +8,7 @@ import threading
 import time
 from collections.abc import Callable, Iterable
 from functools import partial
+from inspect import Parameter, signature
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -79,6 +80,20 @@ class _STSCredentialProvider(CredentialProvider):
             The refreshable credentials.
         """
         return self._credentials
+
+
+def _accepts_keyword(cursor: type[Any], name: str) -> bool:
+    """Tell whether the constructor of a cursor class takes a keyword argument.
+
+    Args:
+        cursor: The cursor class.
+        name: The name of the argument.
+
+    Returns:
+        Whether ``__init__`` names it or takes any keyword argument.
+    """
+    parameters = signature(cursor.__init__).parameters
+    return name in parameters or any(p.kind is Parameter.VAR_KEYWORD for p in parameters.values())
 
 
 class Connection(Generic[ConnectionCursor]):
@@ -970,11 +985,15 @@ class Connection(Generic[ConnectionCursor]):
         converter = kwargs.pop("converter", self._converter)
         if not converter:
             converter = _cursor.get_default_converter(kwargs.get("unload", False))
-        # Passed only when given, so that a custom cursor class with the earlier
-        # parameters still works without the option.
-        stream_converter = kwargs.pop("stream_converter", self._stream_converter)
-        if stream_converter is not None:
-            kwargs["stream_converter"] = stream_converter
+        # Passed only when given, and the connection's only to a cursor class that
+        # takes it, so that a custom cursor class with the earlier parameters still
+        # works without the option.
+        if "stream_converter" not in kwargs and (
+            self._stream_converter is not None and _accepts_keyword(_cursor, "stream_converter")
+        ):
+            kwargs["stream_converter"] = self._stream_converter
+        elif kwargs.get("stream_converter", 0) is None:
+            del kwargs["stream_converter"]
         return _cursor(
             connection=self,
             converter=converter,

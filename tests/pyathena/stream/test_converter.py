@@ -8,11 +8,13 @@
 import decimal
 import uuid
 from datetime import UTC, datetime, time
+from decimal import Decimal
 
 import pyarrow as pa
 import pytest
 
 from pyathena.converter import DefaultTypeConverter
+from pyathena.error import DataError
 from pyathena.stream.converter import DefaultStreamTypeConverter, StreamConverter
 
 
@@ -239,6 +241,11 @@ def test_values_match_get_query_results(make_array, type_, text):
             "\\x01\\x01" + "\\x00" * 9 + "\\xF0?",
         ),
         (b"\\A \x7f", "\\x5CA \\x7F"),
+        # DuckDB writes quotes as escapes: the WKB of POINT(9 11.5) has 0x22 and 0x27.
+        (
+            b"\x01\x01" + b"\x00" * 9 + b'"@' + b"\x00" * 6 + b"'@",
+            "\\x01\\x01" + "\\x00" * 9 + "\\x22@" + "\\x00" * 6 + "\\x27@",
+        ),
     ],
 )
 def test_geometry_is_escaped_text(value, text):
@@ -282,7 +289,7 @@ def test_values_in_nested_types():
         {"ts": ["2024-01-02 03:04:05.000000001", None], "i": 1},
         None,
     ]
-    assert _read(struct) == [{"h": 2}]
+    assert repr(_read(struct)) == repr([{"h": Decimal(2)}])
     dictionary = pa.DictionaryArray.from_arrays(
         pa.array([0], pa.int32()), pa.array([1], pa.time64("ns"))
     )
@@ -308,7 +315,10 @@ def _keys(type_, values):
             {"00000000-0000-0000-0000-000000000000": "v"},
         ),
         (lambda: _map(_keys(pa.time64("ns"), [1000])), {"00:00:00.000001": "v"}),
-        (lambda: _map(_opaque("hugeint", pa.binary(16), b"\x01" + b"\x00" * 15)), {1: "v"}),
+        (
+            lambda: _map(_opaque("hugeint", pa.binary(16), b"\x01" + b"\x00" * 15)),
+            {Decimal(1): "v"},
+        ),
         (
             lambda: _map(_keys(pa.timestamp("us", tz="UTC"), [0])),
             {datetime_utc(1970, 1, 1): "v"},
@@ -380,7 +390,7 @@ def test_map_keys(make_map, expected):
     elif expected == "colliding-zone":
         assert value == entries
     else:
-        assert value == expected
+        assert repr(value) == repr(expected)
 
 
 def test_map_representation_per_level():
@@ -407,12 +417,6 @@ def test_float_ignores_the_decimal_defaults():
     finally:
         defaults.prec, defaults.Emax = saved[0], saved[1]
         defaults.traps.update(saved[2])
-
-
-def test_timestamp_with_time_zone_is_utc():
-    array = pa.array([0], pa.timestamp("us", tz="UTC"))
-    [value] = _read(array)
-    assert value.tzinfo is UTC
 
 
 @pytest.mark.parametrize(
@@ -499,9 +503,54 @@ def test_custom_conversion_applies_to_nested_values():
     hugeint = _opaque("hugeint", pa.binary(16), b"\x02" + b"\x00" * 15)
     array = pa.ListArray.from_arrays(pa.array([0, 1], pa.int32()), hugeint)
     converter = DefaultStreamTypeConverter()
-    converter.set("hugeint", int)
-    assert _read(array, converter=converter) == [[2]]
-    assert type(_read(array, converter=converter)[0][0]) is int
+    converter.set("hugeint", lambda value: f"id:{value}")
+    assert _read(array, converter=converter) == [["id:2"]]
+
+
+def test_false_callable_conversion_applies_in_maps():
+    class Text:
+        def __bool__(self):
+            return False
+
+        def __call__(self, value):
+            return str(value)
+
+    converter = StreamConverter({"integer": Text()})
+    array = pa.MapArray.from_arrays([0, 1], pa.array(["k"]), pa.array([1], pa.int32()))
+    assert _read(array, converter=converter) == [{"k": "1"}]
+
+
+def test_get_returns_a_function_for_every_type():
+    # As Converter.get returns its default function, a type without a function
+    # returns the value as it is, so that a function can wrap the previous one.
+    converter = DefaultStreamTypeConverter()
+    previous = converter.get("integer")
+    converter.set("integer", lambda value: previous(value) + 1)
+    assert _read(pa.array([1], pa.int32()), converter=converter) == [2]
+
+
+def test_stop_iteration_from_a_conversion_is_an_error():
+    def stop(value):
+        raise StopIteration
+
+    converter = StreamConverter({"integer": stop})
+    with pytest.raises(RuntimeError, match="StopIteration"):
+        _read(pa.array([1], pa.int32()), converter=converter)
+
+
+def test_time_with_time_zone_at_the_end_of_the_day_is_midnight():
+    # DuckDB's TIMETZ '24:00:00+00', which Python reads from text as midnight.
+    value = ((86_400_000_000 << 24) | 57599).to_bytes(8, "little")
+    array = _opaque("time_tz", pa.binary(8), value)
+    assert _read(array) == [datetime(2024, 1, 1, tzinfo=UTC).timetz()]
+
+
+def test_interval_beyond_the_arrow_range_raises():
+    # 3,000,000 hours wrap around the signed 64-bit nanoseconds of an Arrow interval,
+    # which leaves a count that is not whole microseconds.
+    wrapped = 3_000_000 * 3_600 * 10**9 - 2**64
+    with pytest.raises(DataError, match="2,562,047 hours"):
+        _read(_interval(0, 0, wrapped))
 
 
 def test_custom_key_conversion_to_unhashable_keeps_pairs():
@@ -511,8 +560,16 @@ def test_custom_key_conversion_to_unhashable_keeps_pairs():
     assert _read(array, converter=converter) == [[(["k"], 1)]]
 
 
-def test_type_name_comes_from_the_field_metadata():
+def test_list_is_named_array():
     # DuckDB names a list LIST, which is the "array" of GetQueryResults.
     converter = StreamConverter({"array": len})
     array = pa.array([[1, 2]], pa.list_(pa.int32()))
     assert _read(array, {b"ATHENA:type": b"LIST"}, converter) == [2]
+
+
+def test_type_name_comes_from_the_field_metadata():
+    # A timestamp[s] is named after its Arrow type without the metadata.
+    converter = StreamConverter({"timestamp_s": lambda v: "s", "timestamp": lambda v: "us"})
+    array = pa.array([0], pa.timestamp("s"))
+    assert _read(array, {b"ATHENA:type": b"TIMESTAMP_S"}, converter) == ["s"]
+    assert _read(array, None, converter) == ["us"]

@@ -336,14 +336,20 @@ def test_async_cursor_reads_get_query_result_stream(cursor_class, expected):
     assert values == expected
 
 
-@pytest.mark.parametrize("given_to", ["connect", "cursor"])
-def test_stream_converter_reaches_the_result_set(given_to):
-    converter = StreamConverter({"integer": lambda value: value * 10})
-    conn = _connection(**({"stream_converter": converter} if given_to == "connect" else {}))
-    cursor = conn.cursor(**({"stream_converter": converter} if given_to == "cursor" else {}))
+@pytest.mark.parametrize(
+    ("connect_multiplier", "cursor_multiplier", "expected"),
+    [(10, None, [(10,), (20,)]), (10, 100, [(100,), (200,)]), (None, 100, [(100,), (200,)])],
+)
+def test_stream_converter_reaches_the_result_set(connect_multiplier, cursor_multiplier, expected):
+    # The cursor's converter overrides the connection's.
+    def converter(multiplier):
+        return {"stream_converter": StreamConverter({"integer": lambda v: v * multiplier})}
+
+    conn = _connection(**(converter(connect_multiplier) if connect_multiplier else {}))
+    cursor = conn.cursor(**(converter(cursor_multiplier) if cursor_multiplier else {}))
     with _answered(conn, None, engine_version=ATHENA_DUCKDB):
         cursor.execute("SELECT 1", result_fetcher="GetQueryResultStream")
-        assert cursor.fetchall() == [(10,), (20,)]
+        assert cursor.fetchall() == expected
 
 
 def test_auto_reads_get_query_results_on_duckdb():

@@ -33,6 +33,7 @@ values instead of text, and convert them with a stream converter, given to
 ``connect()`` or ``cursor()`` as ``stream_converter``.
 
 .. automodule:: pyathena.stream.converter
+   :no-members:
 
 .. autoclass:: pyathena.stream.converter.StreamConverter
    :members:
