@@ -20,15 +20,20 @@ value from ``GetQueryResults``, so that both result fetchers return the same val
 - ``INTERVAL`` as its DuckDB text, such as ``"1 year 2 months 3 days 04:05:06.789"``
 - ``TIMESTAMP_NS``, ``TIMESTAMPTZ_NS``, and ``TIME_NS`` as their DuckDB text, which
   Python cannot hold
-- ``FLOAT`` as the float of its shortest text, as DuckDB writes it
+- ``FLOAT`` as the float of its shortest text, which reads back as the same 32-bit
+  float. DuckDB writes the same text for almost every value; for some large whole
+  numbers it writes more digits of the same 32-bit float, such as ``34501912`` for
+  ``34501910``, and the two Python floats differ.
 - ``TIMESTAMP WITH TIME ZONE`` with ``datetime.UTC``
 - ``GEOMETRY``, which is Arrow binary as ``BLOB`` is, as DuckDB's escaped text,
   told apart by the ``ATHENA:type`` metadata of its field
 
-The other values are those of pyarrow. Values in arrays, maps, and structs are
-converted the same way, and so are typed, unlike the text of ``GetQueryResults``.
-A map is a dict when its keys are safe dict keys (see :func:`_is_dict_key`), and a
-list of key-value tuples otherwise.
+The other values are those of pyarrow, as are the values of Arrow layouts that
+Athena DuckDB does not send, such as run-end encoding, list views, and unions.
+Values in arrays, maps, and structs are converted the same way, and so are typed,
+unlike the text of ``GetQueryResults``. A map is a dict when its key type gives
+safe dict keys (see :func:`_is_dict_key`) and its converted keys are distinct, and a
+list of key-value tuples otherwise; the key type decides, not the values.
 """
 
 from __future__ import annotations
@@ -38,7 +43,7 @@ import re
 import struct
 from collections.abc import Callable
 from datetime import UTC, datetime, time, timedelta, timezone
-from decimal import ROUND_CEILING, ROUND_FLOOR, ROUND_HALF_EVEN, Decimal
+from decimal import ROUND_CEILING, ROUND_FLOOR, Context, Decimal, localcontext
 from typing import TYPE_CHECKING, Any, cast
 
 if TYPE_CHECKING:
@@ -67,13 +72,7 @@ def column_reader(field: Field) -> Callable[[Array], list[Any]]:
     Returns:
         A function from an array of the column to its Python values.
     """
-    import pyarrow as pa
-
     data_type = field.type
-    if pa.types.is_run_end_encoded(data_type):
-        # Decoded first, since run-end encoding cannot be cast.
-        values = column_reader(field.with_type(data_type.value_type))
-        return lambda array: values(pa.compute.run_end_decode(array))
     converter = _value_converter(field)
     cast_type = _readable_type(data_type)
     if converter is None and cast_type == data_type and not _contains_map(data_type):
@@ -119,7 +118,7 @@ def _value_converter(field: Field) -> _ValueConverter | None:
     if isinstance(data_type, pa.BaseExtensionType):
         # bool8 and extension types that pyarrow converts in their own way.
         return None
-    if t.is_dictionary(data_type) or t.is_run_end_encoded(data_type):
+    if t.is_dictionary(data_type):
         return _value_converter(field.with_type(data_type.value_type))
     if t.is_interval(data_type):
         return _format_interval
@@ -135,7 +134,7 @@ def _value_converter(field: Field) -> _ValueConverter | None:
         return _format_time_ns
     if t.is_map(data_type):
         return _map_converter(data_type)
-    if _is_list(data_type):
+    if t.is_list(data_type) or t.is_large_list(data_type) or t.is_fixed_size_list(data_type):
         item = _value_converter(data_type.value_field)
         if item is None:
             return None
@@ -186,20 +185,6 @@ def _identity(value: Any) -> Any:
     return value
 
 
-def _is_list(data_type: DataType) -> bool:
-    """Tell whether an Arrow type is a list type of any layout."""
-    import pyarrow as pa
-
-    t = pa.types
-    return bool(
-        t.is_list(data_type)
-        or t.is_large_list(data_type)
-        or t.is_fixed_size_list(data_type)
-        or t.is_list_view(data_type)
-        or t.is_large_list_view(data_type)
-    )
-
-
 def _readable_type(data_type: DataType) -> DataType:
     """Get the type to cast a type to before ``to_pylist()``.
 
@@ -225,12 +210,6 @@ def _readable_type(data_type: DataType) -> DataType:
         return pa.list_(data_type.value_field.with_type(_readable_type(data_type.value_type)))
     if t.is_large_list(data_type):
         return pa.large_list(data_type.value_field.with_type(_readable_type(data_type.value_type)))
-    if t.is_list_view(data_type):
-        return pa.list_view(data_type.value_field.with_type(_readable_type(data_type.value_type)))
-    if t.is_large_list_view(data_type):
-        return pa.large_list_view(
-            data_type.value_field.with_type(_readable_type(data_type.value_type))
-        )
     if t.is_fixed_size_list(data_type):
         return pa.list_(
             data_type.value_field.with_type(_readable_type(data_type.value_type)),
@@ -396,7 +375,7 @@ def _format_interval(value: Any) -> str:
 
 
 def _to_shortest_float32(value: float) -> float:
-    """Convert a FLOAT to the float of its shortest text, as DuckDB writes it.
+    """Convert a FLOAT to the float of its shortest text, which DuckDB mostly writes.
 
     Args:
         value: The value of the 32-bit float, widened to a Python float.
@@ -407,22 +386,31 @@ def _to_shortest_float32(value: float) -> float:
     """
     if value != value or value in (float("inf"), float("-inf")) or value == 0:
         return value
-    exact = Decimal(value)
-    for digits in range(1, 10):
-        # The decimals of this many digits on either side of the value, and the
-        # nearest; the shortest text need not be the nearest decimal, as 1.2379401e27
-        # is not for 2**90.
-        quantum = Decimal(1).scaleb(exact.adjusted() - digits + 1)
-        candidates = sorted(
-            {
-                exact.quantize(quantum, rounding=rounding)
-                for rounding in (ROUND_HALF_EVEN, ROUND_FLOOR, ROUND_CEILING)
-            },
-            key=lambda candidate: abs(candidate - exact),
-        )
-        for candidate in candidates:
-            if _is_float32(float(candidate), value):
-                return float(candidate)
+    # The magnitude, so that a value and its negation have the same digits.
+    sign, magnitude = (-1.0, -value) if value < 0 else (1.0, value)
+    # A context of its own, independent of the caller's; its precision holds the
+    # exact decimal of any 32-bit float.
+    with localcontext(Context(prec=1100)):
+        exact = Decimal.from_float(magnitude)
+        for digits in range(1, 10):
+            # The decimals of this many digits on either side of the value; the
+            # shortest text need not be the nearest decimal, as 1.2379401e27 is not
+            # for 2**90.
+            quantum = Decimal(1).scaleb(exact.adjusted() - digits + 1)
+            candidates = {
+                candidate
+                for rounding in (ROUND_FLOOR, ROUND_CEILING)
+                if _is_float32(
+                    float(candidate := exact.quantize(quantum, rounding=rounding)), magnitude
+                )
+            }
+            if not candidates:
+                continue
+            nearest = min(candidates, key=lambda c: abs(c - exact))
+            if all(c == nearest or abs(c - exact) != abs(nearest - exact) for c in candidates):
+                return sign * float(nearest)
+            # Two texts of this length read back as the value, at the same distance,
+            # as 1048576.2 and 1048576.3 do for 1048576.25; DuckDB writes one more digit.
     return value
 
 
@@ -486,7 +474,7 @@ def _is_dict_key(key_field: Field) -> bool:
         # An extension type that pyarrow does not know, read as its storage type.
         return False
     data_type = key_field.type
-    while pa.types.is_dictionary(data_type) or pa.types.is_run_end_encoded(data_type):
+    while pa.types.is_dictionary(data_type):
         data_type = data_type.value_type
     if isinstance(data_type, (pa.Bool8Type, pa.UuidType)):
         return True
@@ -497,9 +485,6 @@ def _is_dict_key(key_field: Field) -> bool:
     t = pa.types
     if t.is_timestamp(data_type) and not _is_fixed_zone(data_type.tz):
         # A local time can repeat in a zone with daylight saving time.
-        return False
-    if t.is_duration(data_type) and data_type.unit == "ns":
-        # Read as Python timedeltas, which hold microseconds.
         return False
     return bool(
         t.is_integer(data_type)
@@ -537,7 +522,7 @@ def _value_type(data_type: DataType) -> DataType:
     """Get the Arrow type of the Python values of a type.
 
     That is the storage type of an extension type, and the value type of a
-    dictionary or run-end-encoded type.
+    dictionary type.
 
     Args:
         data_type: The Arrow type.
@@ -550,7 +535,7 @@ def _value_type(data_type: DataType) -> DataType:
     while True:
         if isinstance(data_type, pa.BaseExtensionType):
             data_type = data_type.storage_type
-        elif pa.types.is_dictionary(data_type) or pa.types.is_run_end_encoded(data_type):
+        elif pa.types.is_dictionary(data_type):
             data_type = data_type.value_type
         else:
             return data_type

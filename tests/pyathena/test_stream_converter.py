@@ -5,7 +5,7 @@
 #
 # SPDX-License-Identifier: MIT
 
-from datetime import UTC, datetime
+from datetime import UTC, datetime, time
 from decimal import Decimal
 
 import pyarrow as pa
@@ -184,6 +184,10 @@ _SAME_VALUES = [
     (lambda: pa.array([123456.7], pa.float32()), "float", "123456.7"),
     (lambda: pa.array([float("inf")], pa.float32()), "float", "inf"),
     (lambda: pa.array([-0.0], pa.float32()), "float", "-0.0"),
+    # Two texts of 8 digits read back as this value, at the same distance; DuckDB
+    # writes 9 digits, and the same digits for the negation.
+    (lambda: pa.array([1048576.25], pa.float32()), "float", "1048576.25"),
+    (lambda: pa.array([-1048576.25], pa.float32()), "float", "-1048576.25"),
     # The shortest text is not always the nearest decimal of its length.
     (lambda: pa.array([2.0**90], pa.float32()), "float", "1.2379401e+27"),
     (lambda: pa.array([2**63 - 1], pa.timestamp("ns")), "timestamp_ns", "infinity"),
@@ -263,17 +267,6 @@ def test_values_in_nested_types():
         pa.array([0], pa.int32()), pa.array([1], pa.time64("ns"))
     )
     assert _read(dictionary) == ["00:00:00.000000001"]
-    run_end = pa.RunEndEncodedArray.from_arrays(
-        pa.array([2], pa.int32()), pa.array([1], pa.time64("ns"))
-    )
-    assert _read(run_end) == ["00:00:00.000000001"] * 2
-    uuid_type = pa.uuid()
-    list_view = pa.ListViewArray.from_arrays(
-        pa.array([0], pa.int32()),
-        pa.array([1], pa.int32()),
-        pa.ExtensionArray.from_storage(uuid_type, pa.array([b"\x00" * 16], pa.binary(16))),
-    )
-    assert _read(list_view) == [["00000000-0000-0000-0000-000000000000"]]
 
 
 def _map(keys, values=("v",)):
@@ -305,14 +298,6 @@ def _keys(type_, values):
             lambda: _map(_keys(pa.timestamp("us", tz="+05:30"), [0])),
             "dict",
         ),
-        (
-            lambda: pa.MapArray.from_arrays(
-                [0, 1],
-                pa.RunEndEncodedArray.from_arrays(pa.array([1], pa.int32()), pa.array([7])),
-                pa.array(["v"]),
-            ),
-            {7: "v"},
-        ),
         # Keys that are lists, or can collide.
         (
             lambda: _map(_opaque("x", pa.list_(pa.int32()), [1])),
@@ -335,7 +320,6 @@ def _keys(type_, values):
         ),
         (lambda: _map(pa.ExtensionArray.from_storage(pa.json_(), pa.array(["1"]))), [(1, "v")]),
         (lambda: _map(_keys(pa.timestamp("us", tz="America/New_York"), [0])), "zone"),
-        (lambda: _map(_keys(pa.duration("ns"), [1000])), "duration-ns"),
         # An extension type that pyarrow does not know arrives as its storage, with
         # its name in the metadata of the key field.
         (
@@ -356,7 +340,10 @@ def _keys(type_, values):
             [(1, "v")],
         ),
         # Keys that Python reads as equal keep every entry.
-        (lambda: _map(_keys(pa.time64("us"), [0, 86400000000]), ("a", "b")), "colliding"),
+        (
+            lambda: _map(_keys(pa.time64("us"), [0, 86400000000]), ("a", "b")),
+            [(time(0), "a"), (time(0), "b")],
+        ),
     ],
     ids=[
         "uuid",
@@ -364,13 +351,11 @@ def _keys(type_, values):
         "hugeint",
         "timestamp-utc",
         "timestamp-offset",
-        "run-end",
         "opaque-list",
         "time-tz",
         "union",
         "json",
         "timestamp-zone",
-        "duration-ns",
         "unknown-extension",
         "colliding",
     ],
@@ -382,7 +367,7 @@ def test_map_keys(make_map, expected):
     entries = array.to_pylist()[0]
     if expected == "dict":
         assert value == dict(entries)
-    elif expected in ("time-tz", "zone", "duration-ns", "colliding"):
+    elif expected in ("time-tz", "zone"):
         assert isinstance(value, list)
         assert len(value) == len(entries)
     else:
