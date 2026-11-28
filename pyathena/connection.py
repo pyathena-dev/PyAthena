@@ -8,7 +8,7 @@ import threading
 import time
 from collections.abc import Callable, Iterable
 from functools import partial
-from inspect import Parameter, signature
+from inspect import CO_VARKEYWORDS, unwrap
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -90,10 +90,18 @@ def _accepts_keyword(cursor: type[Any], name: str) -> bool:
         name: The name of the argument.
 
     Returns:
-        Whether ``__init__`` names it or takes any keyword argument.
+        Whether ``__init__`` takes it by keyword, by name or as any keyword argument.
+        The code of ``__init__`` is read, not its signature, whose annotations Python
+        3.14 can evaluate.
     """
-    parameters = signature(cursor.__init__).parameters
-    return name in parameters or any(p.kind is Parameter.VAR_KEYWORD for p in parameters.values())
+    code = getattr(unwrap(cursor.__init__), "__code__", None)
+    if code is None:
+        # A constructor without Python code, whose parameters are unknown.
+        return False
+    keyword_names = code.co_varnames[
+        code.co_posonlyargcount : code.co_argcount + code.co_kwonlyargcount
+    ]
+    return name in keyword_names or bool(code.co_flags & CO_VARKEYWORDS)
 
 
 class Connection(Generic[ConnectionCursor]):

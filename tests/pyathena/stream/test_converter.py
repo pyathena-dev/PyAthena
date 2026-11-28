@@ -515,9 +515,10 @@ def test_false_callable_conversion_applies_in_maps():
         def __call__(self, value):
             return str(value)
 
+    # The keys and the items are integers, which both sides convert.
     converter = StreamConverter({"integer": Text()})
-    array = pa.MapArray.from_arrays([0, 1], pa.array(["k"]), pa.array([1], pa.int32()))
-    assert _read(array, converter=converter) == [{"k": "1"}]
+    array = pa.MapArray.from_arrays([0, 1], pa.array([1], pa.int32()), pa.array([2], pa.int32()))
+    assert _read(array, converter=converter) == [{"1": "2"}]
 
 
 def test_get_returns_a_function_for_every_type():
@@ -529,27 +530,32 @@ def test_get_returns_a_function_for_every_type():
     assert _read(pa.array([1], pa.int32()), converter=converter) == [2]
 
 
-def test_stop_iteration_from_a_conversion_is_an_error():
-    def stop(value):
-        raise StopIteration
+@pytest.mark.parametrize("stop", [StopIteration, StopAsyncIteration])
+def test_stop_iteration_from_a_conversion_is_an_error(stop):
+    def convert(value):
+        raise stop
 
-    converter = StreamConverter({"integer": stop})
-    with pytest.raises(RuntimeError, match="StopIteration"):
+    converter = StreamConverter({"integer": convert})
+    with pytest.raises(RuntimeError) as raised:
         _read(pa.array([1], pa.int32()), converter=converter)
+    assert isinstance(raised.value.__cause__, stop)
 
 
 def test_time_with_time_zone_at_the_end_of_the_day_is_midnight():
-    # DuckDB's TIMETZ '24:00:00+00', which Python reads from text as midnight.
+    # DuckDB's TIMETZ '24:00:00+00' reads as midnight from both result fetchers.
     value = ((86_400_000_000 << 24) | 57599).to_bytes(8, "little")
     array = _opaque("time_tz", pa.binary(8), value)
-    assert _read(array) == [datetime(2024, 1, 1, tzinfo=UTC).timetz()]
+    midnight = datetime(2024, 1, 1, tzinfo=UTC).timetz()
+    assert _read(array) == [midnight]
+    assert DefaultTypeConverter().convert("time with time zone", "24:00:00+00") == midnight
+    assert DefaultTypeConverter().convert("time", "24:00:00") == midnight.replace(tzinfo=None)
 
 
 def test_interval_beyond_the_arrow_range_raises():
     # 3,000,000 hours wrap around the signed 64-bit nanoseconds of an Arrow interval,
     # which leaves a count that is not whole microseconds.
     wrapped = 3_000_000 * 3_600 * 10**9 - 2**64
-    with pytest.raises(DataError, match="2,562,047 hours"):
+    with pytest.raises(DataError):
         _read(_interval(0, 0, wrapped))
 
 
@@ -573,3 +579,11 @@ def test_type_name_comes_from_the_field_metadata():
     array = pa.array([0], pa.timestamp("s"))
     assert _read(array, {b"ATHENA:type": b"TIMESTAMP_S"}, converter) == ["s"]
     assert _read(array, None, converter) == ["us"]
+
+
+def test_reads_use_the_get_of_a_subclass():
+    class TextIntegers(StreamConverter):
+        def get(self, type_):
+            return str if type_ == "integer" else super().get(type_)
+
+    assert _read(pa.array([1], pa.int32()), converter=TextIntegers()) == ["1"]

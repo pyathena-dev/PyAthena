@@ -337,19 +337,41 @@ def test_async_cursor_reads_get_query_result_stream(cursor_class, expected):
 
 
 @pytest.mark.parametrize(
-    ("connect_multiplier", "cursor_multiplier", "expected"),
-    [(10, None, [(10,), (20,)]), (10, 100, [(100,), (200,)]), (None, 100, [(100,), (200,)])],
+    ("connect_multiplier", "cursor_kwargs", "expected"),
+    [
+        (10, {}, [(10,), (20,)]),
+        (10, {"stream_converter": 100}, [(100,), (200,)]),
+        (None, {"stream_converter": 100}, [(100,), (200,)]),
+        # An explicit None is the cursor class's default, as for converter.
+        (10, {"stream_converter": None}, [(1,), (2,)]),
+    ],
 )
-def test_stream_converter_reaches_the_result_set(connect_multiplier, cursor_multiplier, expected):
+def test_stream_converter_reaches_the_result_set(connect_multiplier, cursor_kwargs, expected):
     # The cursor's converter overrides the connection's.
     def converter(multiplier):
-        return {"stream_converter": StreamConverter({"integer": lambda v: v * multiplier})}
+        return StreamConverter({"integer": lambda v: v * multiplier})
 
-    conn = _connection(**(converter(connect_multiplier) if connect_multiplier else {}))
-    cursor = conn.cursor(**(converter(cursor_multiplier) if cursor_multiplier else {}))
+    conn = _connection(
+        **({"stream_converter": converter(connect_multiplier)} if connect_multiplier else {})
+    )
+    cursor = conn.cursor(**{k: v if v is None else converter(v) for k, v in cursor_kwargs.items()})
     with _answered(conn, None, engine_version=ATHENA_DUCKDB):
         cursor.execute("SELECT 1", result_fetcher="GetQueryResultStream")
         assert cursor.fetchall() == expected
+
+
+def test_stream_converter_functions_are_looked_up_per_result_set():
+    # A function changed while a result set is read applies to the next result set.
+    converter = StreamConverter({"integer": lambda v: v * 10})
+    conn = _connection(stream_converter=converter)
+    cursor = conn.cursor()
+    with _answered(conn, None, engine_version=ATHENA_DUCKDB):
+        cursor.execute("SELECT 1", result_fetcher="GetQueryResultStream")
+        converter.set("integer", lambda v: v * 100)
+        # The second row is in the second batch.
+        assert cursor.fetchall() == [(10,), (20,)]
+        cursor.execute("SELECT 1", result_fetcher="GetQueryResultStream")
+        assert cursor.fetchall() == [(100,), (200,)]
 
 
 def test_auto_reads_get_query_results_on_duckdb():

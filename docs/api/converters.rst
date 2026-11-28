@@ -34,6 +34,7 @@ values instead of text, and convert them with a stream converter, given to
 
 .. automodule:: pyathena.stream.converter
    :no-members:
+   :no-special-members:
 
 .. autoclass:: pyathena.stream.converter.StreamConverter
    :members:

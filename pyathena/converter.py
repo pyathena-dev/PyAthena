@@ -168,11 +168,28 @@ def _to_time(varchar_value: str | None) -> time | None:
             up to 12 digits, or None. An empty string is None.
 
     Returns:
-        The time, or None. Digits beyond microseconds are truncated.
+        The time, or None. Digits beyond microseconds are truncated. DuckDB's
+        ``24:00:00``, the end of the day, is midnight.
     """
     if not varchar_value:
         return None
-    return time.fromisoformat(varchar_value)
+    return time.fromisoformat(_end_of_day_as_midnight(varchar_value))
+
+
+def _end_of_day_as_midnight(varchar_value: str) -> str:
+    """Write DuckDB's end of the day, ``24:00:00``, as midnight.
+
+    Python reads ``24:00:00`` as midnight from 3.14, and raises before it.
+
+    Args:
+        varchar_value: The text of a time, with any offset after it.
+
+    Returns:
+        The text, with ``24:00:00`` replaced by ``00:00:00``.
+    """
+    if varchar_value.startswith("24:00:00"):
+        return "00:00:00" + varchar_value[len("24:00:00") :]
+    return varchar_value
 
 
 def _to_time_with_tz(varchar_value: str | None) -> time | str | None:
@@ -193,7 +210,7 @@ def _to_time_with_tz(varchar_value: str | None) -> time | str | None:
     index = max(varchar_value.rfind("+"), varchar_value.rfind("-"))
     if index < 0:
         return varchar_value
-    return time.fromisoformat(varchar_value[:index]).replace(
+    return time.fromisoformat(_end_of_day_as_midnight(varchar_value[:index])).replace(
         tzinfo=_parse_utc_offset(varchar_value[index:])
     )
 

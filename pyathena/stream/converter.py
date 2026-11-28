@@ -138,7 +138,8 @@ class StreamConverter:
 
         Returns:
             The function, or one that returns the value as it is if the type has
-            none, as :meth:`Converter.get` returns the default function.
+            none, as :meth:`pyathena.converter.Converter.get` returns the default
+            function.
         """
         return self._mappings.get(type_, _identity)
 
@@ -181,8 +182,9 @@ class StreamConverter:
             A function from an array of the column to its converted values.
 
         Raises:
-            RuntimeError: If a conversion function raises ``StopIteration``, which
-                would otherwise end the iteration of the rows early.
+            RuntimeError: If a conversion function raises ``StopIteration`` or
+                ``StopAsyncIteration``, which would otherwise end the iteration of the
+                rows early; the exception is its cause.
         """
         cast_type = readable_type(field.type)
         convert = self._field_converter(field)
@@ -197,8 +199,8 @@ class StreamConverter:
                 return cast(list[Any], values)
             try:
                 return [None if v is None else convert(v) for v in values]
-            except StopIteration as e:
-                raise RuntimeError(f"A conversion function raised StopIteration: {e!r}") from e
+            except (StopIteration, StopAsyncIteration) as e:
+                raise RuntimeError("A conversion function ended an iteration.") from e
 
         return read
 
@@ -242,8 +244,8 @@ class StreamConverter:
             container = self._map_converter(data_type)
         else:
             container = decoder(data_type)
-        mapping = self._mappings.get(name) if name else None
-        if mapping is None:
+        mapping = self.get(name) if name else None
+        if mapping is None or mapping is _identity:
             return container
         if container is None:
             return mapping
