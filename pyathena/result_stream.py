@@ -170,7 +170,10 @@ class ResultStreamBody(io.RawIOBase):
                 stream.
         """
         request: dict[str, Any] = {"QueryExecutionId": self._query_execution_id}
-        if self._position:
+        # Once the length is known, every request is for the rest of the same stream,
+        # even from byte 0 after an interruption before the first byte.
+        resuming = self._length is not None
+        if resuming:
             request["Range"] = f"bytes={self._position}-"
         try:
             response = retry_api_call(
@@ -183,25 +186,46 @@ class ResultStreamBody(io.RawIOBase):
             _logger.exception("Failed to get the result stream.")
             raise OperationalError(*e.args) from e
         body = response["Body"]
-        if self._position:
-            if not self._continues_stream(response.get("ContentRange")):
-                body.close()
-                raise OperationalError(
-                    f"The result stream of query {self._query_execution_id} could not be "
-                    f"resumed at byte {self._position}: the response has Content-Range "
-                    f"{response.get('ContentRange')!r}."
-                )
-        else:
-            headers = response.get("ResponseMetadata", {}).get("HTTPHeaders", {})
-            length = headers.get("content-length")
-            if length is None:
-                body.close()
-                raise OperationalError(
-                    f"The result stream of query {self._query_execution_id} has no "
-                    "Content-Length, without which a truncated stream cannot be detected."
-                )
-            self._length = int(length)
+        try:
+            if self.closed:
+                # Closed by another thread while the request was sent.
+                raise ValueError("I/O operation on closed result stream.")
+            if resuming:
+                if not self._continues_stream(response.get("ContentRange")):
+                    raise OperationalError(
+                        f"The result stream of query {self._query_execution_id} could not "
+                        f"be resumed at byte {self._position}: the response has "
+                        f"Content-Range {response.get('ContentRange')!r}."
+                    )
+            else:
+                self._length = self._parse_length(response)
+        except BaseException:
+            body.close()
+            raise
         self._response_body = body
+
+    def _parse_length(self, response: dict[str, Any]) -> int:
+        """Read the length of the stream from the ``Content-Length`` of the first response.
+
+        Args:
+            response: The response.
+
+        Returns:
+            The length in bytes.
+
+        Raises:
+            OperationalError: If the response has no valid ``Content-Length``, without
+                which a truncated stream cannot be told from a complete one.
+        """
+        headers = response.get("ResponseMetadata", {}).get("HTTPHeaders", {})
+        length = headers.get("content-length")
+        if length is None or not length.isdigit():
+            raise OperationalError(
+                f"The result stream of query {self._query_execution_id} has no valid "
+                f"Content-Length ({length!r}), without which a truncated stream cannot "
+                "be detected."
+            )
+        return int(length)
 
     def _continues_stream(self, content_range: str | None) -> bool:
         """Check that a partial response holds the rest of the same stream.

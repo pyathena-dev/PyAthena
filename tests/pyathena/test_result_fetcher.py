@@ -361,15 +361,32 @@ def test_get_query_result_stream_reads_one_batch_at_a_time():
     assert requests.bodies[0].closed
 
 
-def test_failed_first_batch_closes_the_response():
+class _FailingDict(dict):
+    def __init__(self, *args, **kwargs):
+        raise ValueError("cannot build the row")
+
+
+@pytest.mark.parametrize(
+    ("cursor_kwargs", "stream_data", "error"),
+    [
+        # Decoding fails: the schema, then bytes that are not a record batch.
+        (
+            {},
+            pa.schema([("a", pa.int32())]).serialize().to_pybytes() + b"x" * 64,
+            OperationalError,
+        ),
+        # Building the rows fails.
+        ({"dict_type": _FailingDict}, None, ValueError),
+    ],
+    ids=["decode", "rows"],
+)
+def test_failed_first_batch_closes_the_response(cursor_kwargs, stream_data, error):
     # The result set never reaches the cursor, which cannot close the response.
     conn = _connection()
-    cursor = conn.cursor()
-    # The schema, then bytes that are not a record batch.
-    corrupt = pa.schema([("a", pa.int32())]).serialize().to_pybytes() + b"x" * 64
+    cursor = conn.cursor(DictCursor, **cursor_kwargs)
     with (
-        _answered(conn, None, engine_version=ATHENA_DUCKDB, stream_data=corrupt) as requests,
-        pytest.raises(OperationalError),
+        _answered(conn, None, engine_version=ATHENA_DUCKDB, stream_data=stream_data) as requests,
+        pytest.raises(error),
     ):
         cursor.execute("SELECT 1", result_fetcher="GetQueryResultStream")
     assert requests.bodies[0].closed

@@ -37,9 +37,10 @@ _CLOSED_MESSAGE = "AthenaResultSet is closed."
 def _column_values(column: Any) -> list[Any]:
     """Read the values of a column of a record batch of the result stream.
 
-    Maps are read as dicts, unless a key cannot be a dict key, such as the list key
-    of a DuckDB ``MAP(INTEGER[], VARCHAR)``; such a column keeps its maps as lists of
-    key-value tuples.
+    Maps are read as dicts, unless the column has a map whose keys cannot be dict
+    keys, such as the list keys of a DuckDB ``MAP(INTEGER[], VARCHAR)``; every map of
+    such a column, at any level, is read as a list of key-value tuples. The choice
+    follows the Arrow type of the column, so that it is the same in every batch.
 
     Args:
         column: The Arrow array of the column.
@@ -47,10 +48,33 @@ def _column_values(column: Any) -> list[Any]:
     Returns:
         The values.
     """
-    try:
-        return cast(list[Any], column.to_pylist(maps_as_pydicts="strict"))
-    except TypeError:
+    if _has_unhashable_map_keys(column.type):
         return cast(list[Any], column.to_pylist())
+    return cast(list[Any], column.to_pylist(maps_as_pydicts="strict"))
+
+
+def _has_unhashable_map_keys(data_type: Any) -> bool:
+    """Tell whether an Arrow type has a map whose keys Python reads as lists or dicts.
+
+    Args:
+        data_type: The Arrow type.
+
+    Returns:
+        Whether a map at any level of the type has nested keys.
+    """
+    import pyarrow as pa
+
+    if isinstance(data_type, pa.ExtensionType):
+        return _has_unhashable_map_keys(data_type.storage_type)
+    if pa.types.is_map(data_type):
+        return pa.types.is_nested(data_type.key_type) or _has_unhashable_map_keys(
+            data_type.item_type
+        )
+    if pa.types.is_nested(data_type):
+        return any(
+            _has_unhashable_map_keys(data_type.field(i).type) for i in range(data_type.num_fields)
+        )
+    return False
 
 
 class AthenaResultSetMetadataReader:

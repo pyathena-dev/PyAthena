@@ -96,28 +96,34 @@ class _Client:
     ``content_range`` instead of the one of the requested range.
     """
 
-    def __init__(self, data, answers=(), content_length=True):
+    def __init__(self, data, answers=(), content_length=None):
         self._data = data
         self._answers = list(answers)
+        # The Content-Length header instead of the length of the body, "" for none.
         self._content_length = content_length
         self.requests = []
         self.bodies = []
-        # Called on each read of a response body, as another thread could act.
+        # Called on each request and on each read of a response body, as another
+        # thread could act.
+        self.on_request = None
         self.on_read = None
 
     def get_query_result_stream(self, **kwargs):
         self.requests.append(kwargs)
+        if self.on_request is not None:
+            self.on_request()
         cut, failure, content_range = self._answers.pop(0) if self._answers else (None, "eof", None)
         start = int(kwargs["Range"][len("bytes=") : -1]) if "Range" in kwargs else 0
         data = self._data[start:]
         raw = _Raw(data, None if cut is None else cut - start, failure, self.on_read)
         self.bodies.append(raw)
-        headers = {"content-length": str(len(data))} if self._content_length else {}
+        content_length = str(len(data)) if self._content_length is None else self._content_length
+        headers = {"content-length": content_length} if content_length else {}
         response = {
             "Body": StreamingBody(raw, None if failure == "silent" else len(data)),
             "ResponseMetadata": {"HTTPHeaders": headers},
         }
-        if start:
+        if "Range" in kwargs:
             response["ContentRange"] = (
                 content_range or f"bytes {start}-{len(self._data) - 1}/{len(self._data)}"
             )
@@ -173,7 +179,7 @@ def test_resumes_after_interruption(cut, failure):
         # Another start, another last byte, and another length than the stream's.
         lambda position, length: f"bytes 0-{length - 1}/{length}",
         lambda position, length: f"bytes {position}-{length}/{length}",
-        lambda position, length: f"bytes {position}-{length}/{length + 1}",
+        lambda position, length: f"bytes {position}-{length - 1}/{length + 1}",
     ],
     ids=["start", "last", "length"],
 )
@@ -189,14 +195,43 @@ def test_resumed_response_must_continue_the_stream(content_range):
     assert client.bodies[1].closed
 
 
-def test_response_without_content_length_raises():
+@pytest.mark.parametrize("content_length", ["", "512, 512"])
+def test_response_without_valid_content_length_raises(content_length):
     # Without the length, a stream cut between two batches would read as complete.
     data, _ = _stream_bytes(_batches())
-    client = _Client(data, content_length=False)
+    client = _Client(data, content_length=content_length)
     stream = ResultStream(client, _QUERY_ID, RetryConfig())
-    with pytest.raises(OperationalError, match="no Content-Length"):
+    with pytest.raises(OperationalError, match="no valid Content-Length"):
         stream.read_next_batch()
     assert client.bodies[0].closed
+
+
+def test_resumes_from_byte_zero_with_range():
+    # After an interruption before the first byte, the next response must still be
+    # the stream of the first one.
+    batches = _batches()
+    data, _ = _stream_bytes(batches)
+    client = _Client(data, [(0, "error", None)])
+    stream = ResultStream(client, _QUERY_ID, RetryConfig())
+    assert _read_all(stream) == batches
+    assert client.requests[1] == {"QueryExecutionId": _QUERY_ID, "Range": "bytes=0-"}
+
+
+def test_response_after_close_is_closed():
+    # A close from another thread while a request is sent.
+    data, boundaries = _stream_bytes(_batches())
+    client = _Client(data, [(boundaries[0], "error", None)])
+    stream = ResultStream(client, _QUERY_ID, RetryConfig())
+
+    def close_during_the_resume():
+        if len(client.requests) == 2:
+            stream.close()
+
+    client.on_request = close_during_the_resume
+    with pytest.raises(OperationalError):
+        _read_all(stream)
+    assert len(client.bodies) == 2
+    assert all(body.closed for body in client.bodies)
 
 
 def test_closed_stream_is_not_resumed():
