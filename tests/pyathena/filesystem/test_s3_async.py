@@ -3935,7 +3935,9 @@ class TestAioS3FileSystem:
         connection = mock.MagicMock()
         s3_client = mock.PropertyMock(return_value=mock_client())
         type(connection).s3_client = s3_client
-        with pytest.raises(TypeError, match="AioS3FileSystem no longer takes the connection"):
+        with pytest.raises(
+            TypeError, match=r"pyathena\.fs\.s3_filesystem\(connection, AioS3FileSystem\)"
+        ):
             AioS3FileSystem(connection=connection, skip_instance_cache=True)
         s3_client.assert_not_called()
 

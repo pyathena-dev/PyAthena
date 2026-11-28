@@ -85,8 +85,8 @@ _UNPICKLABLE_CLIENT_MESSAGE = (
 # The TypeError of the connection argument, which the filesystems no longer take.
 _CONNECTION_REMOVED_MESSAGE = (
     "{cls} no longer takes the connection argument. Use "
-    "pyathena.fs.s3_filesystem(connection), or pass client=connection.s3_client and "
-    "retry_config=connection.retry_config."
+    "pyathena.fs.s3_filesystem(connection, {cls}), or pass client=connection.s3_client "
+    "and retry_config=connection.retry_config."
 )
 
 # Whether the cyclic garbage collector runs in a thread, and the closes of
@@ -495,9 +495,10 @@ class S3FileSystem(AbstractFileSystem):
                 ``client_kwargs``, or ``region_name``, other than one that
                 fsspec's configuration supplies.
         """
+        checked_batch_size = self._check_batch_size(batch_size)
         self._check_injected_client(type(self), client, kwargs)
         super().__init__(**kwargs)
-        self.batch_size = self._check_batch_size(batch_size)
+        self.batch_size = checked_batch_size
         self._client_injected = client is not None
         if client is None:
             client = self._get_client_compatible_with_s3fs(max_workers=max_workers, **kwargs)

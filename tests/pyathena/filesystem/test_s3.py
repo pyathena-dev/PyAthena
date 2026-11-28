@@ -4762,14 +4762,21 @@ class TestS3FileSystem:
         assert fs.core.retry_config is connection.retry_config
         assert fs.max_workers == 7
 
-    def test_connection_rejected(self):
-        # GH-1386: connection= raises instead of reaching fsspec as an unknown
-        # argument, with which the filesystem would build a client of its own.
+    @pytest.mark.parametrize("given", ["connection", "none"])
+    def test_connection_rejected(self, given):
+        # GH-1386: connection= raises, also as None, instead of reaching fsspec as
+        # an unknown argument, with which the filesystem would build a client of
+        # its own.
         connection = mock.MagicMock()
         s3_client = mock.PropertyMock(return_value=mock_client())
         type(connection).s3_client = s3_client
-        with pytest.raises(TypeError, match=r"pyathena\.fs\.s3_filesystem\(connection\)"):
-            S3FileSystem(connection=connection, skip_instance_cache=True)
+        with pytest.raises(
+            TypeError, match=r"pyathena\.fs\.s3_filesystem\(connection, S3FileSystem\)"
+        ):
+            S3FileSystem(
+                connection=connection if given == "connection" else None,
+                skip_instance_cache=True,
+            )
         s3_client.assert_not_called()
 
     def test_positional_args_rejected(self):

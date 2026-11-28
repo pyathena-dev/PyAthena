@@ -11,6 +11,7 @@ from typing import Any
 from unittest.mock import MagicMock, patch
 
 import pytest
+from fsspec import AbstractFileSystem
 
 from pyathena.error import OperationalError
 from pyathena.filesystem.s3 import S3FileSystem
@@ -48,13 +49,14 @@ def _result_set(
     stream=None,
     block_size=None,
     filesystem_class=None,
+    connection=None,
 ):
     if filesystem_class is None:
         stream = stream or BytesIO(data.encode())
         filesystem = MagicMock()
         filesystem._open.return_value = stream
         filesystem_class = MagicMock(return_value=filesystem)
-    connection = mock_connection()
+    connection = connection or mock_connection()
     connection.s3_client.head_object.return_value = {"ContentLength": len(data.encode())}
     connection.client.get_query_results.return_value = {
         "ResultSet": {
@@ -97,6 +99,22 @@ def _result_set(
 
 class _UserS3FileSystem(S3FileSystem):
     """A user's subclass, whose own cache settings apply."""
+
+
+class _KeywordFileSystem(AbstractFileSystem):
+    """A user's filesystem that is not PyAthena's and requires the documented keywords."""
+
+    protocol = "keyword-test"
+    data = b""
+
+    def __init__(self, *, client, retry_config, default_block_size, **kwargs):
+        super().__init__(**kwargs)
+        self.client = client
+        self.retry_config = retry_config
+        self.default_block_size = default_block_size
+
+    def _open(self, path, mode="rb", **kwargs):
+        return BytesIO(self.data)
 
 
 class _FailingCSVReader(_TupleCSVReader):
@@ -167,6 +185,28 @@ class TestAthenaS3FSResultSet:
             assert type(result_set._fs) is filesystem_class
             assert result_set._fs.core.client is result_set.connection.s3_client
             assert result_set._fs.core.retry_config is result_set.connection.retry_config
+
+    def test_other_filesystem_class(self):
+        """A filesystem class that is not PyAthena's gets the documented keywords, and
+        each result set gets its own instance (GH-1386).
+        """
+        data = "null_col,empty_col,value_col\n,,a\n"
+        connection = mock_connection()
+        with patch.object(_KeywordFileSystem, "data", data.encode()):
+            result_sets = [
+                _result_set(data, None, filesystem_class=_KeywordFileSystem, connection=connection)[
+                    0
+                ]
+                for _ in range(2)
+            ]
+        first, second = (result_set._fs for result_set in result_sets)
+        assert first is not second
+        assert first.client is connection.s3_client
+        assert first.retry_config is connection.retry_config
+        assert first.default_block_size == AthenaS3FSResultSet.DEFAULT_BLOCK_SIZE
+        for result_set in result_sets:
+            with result_set:
+                assert result_set.fetchall() == [(None, None, "a")]
 
     def test_reader_closes_at_end_of_results(self):
         """The reader is closed once every row has been read, before close().

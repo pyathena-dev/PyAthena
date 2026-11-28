@@ -86,7 +86,8 @@ arguments of the filesystem, and `AioS3FileSystem` as its second argument.
 
 The arguments of `S3FileSystem` and `AioS3FileSystem` are keyword arguments. A
 `connection` argument raises `TypeError`; create the filesystem of a connection with
-`pyathena.fs.s3_filesystem(connection)`, or pass `client=connection.s3_client` and
+`pyathena.fs.s3_filesystem(connection)`, or `pyathena.fs.s3_filesystem(connection,
+AioS3FileSystem)`, or pass `client=connection.s3_client` and
 `retry_config=connection.retry_config`.
 
 The S3 client computes checksums of uploads and validates those of downloads by
