@@ -10,7 +10,7 @@ import logging
 import uuid
 from contextlib import contextmanager
 from dataclasses import replace
-from datetime import UTC, datetime, time
+from datetime import UTC, datetime
 from importlib.metadata import PackageNotFoundError
 from unittest.mock import MagicMock, PropertyMock, patch
 
@@ -396,17 +396,20 @@ def test_failed_first_batch_closes_the_response(cursor_kwargs, stream_data, erro
     assert requests.bodies[0].closed
 
 
-@pytest.mark.parametrize("dictionary", [False, True], ids=["plain", "dictionary"])
-def test_map_representation_follows_the_column_type(dictionary):
+@pytest.mark.parametrize("encoding", ["plain", "dictionary", "run-end"])
+def test_map_representation_follows_the_column_type(encoding):
     # The first batch holds only empty maps, which could be dicts; the list keys of
     # the column make every map of it key-value pairs, in every batch, also when the
-    # maps are dictionary-encoded.
+    # maps are dictionary-encoded or run-end-encoded.
     map_type = pa.map_(pa.list_(pa.int32()), pa.string())
 
     def column(values):
         array = pa.array(values, map_type)
-        if dictionary:
-            return pa.DictionaryArray.from_arrays(pa.array(range(len(values)), pa.int32()), array)
+        indices = pa.array(range(len(values)), pa.int32())
+        if encoding == "dictionary":
+            return pa.DictionaryArray.from_arrays(indices, array)
+        if encoding == "run-end":
+            return pa.RunEndEncodedArray.from_arrays(pa.array(range(1, len(values) + 1)), array)
         return array
 
     batches = [pa.record_batch([column(values)], names=["a"]) for values in ([[]], [[([1], "v")]])]
@@ -458,26 +461,29 @@ def test_map_key_classification_unwraps_types(make_keys, expected):
 
 
 @pytest.mark.parametrize(
-    ("key_field", "expected"),
+    ("key_field", "key", "as_dict"),
     [
         # Python times hold microseconds, so nanosecond keys could collide.
-        (pa.field("key", pa.time64("ns"), nullable=False), [(1, "v")]),
-        (pa.field("key", pa.time64("us"), nullable=False), {time(0, 0, 0, 1): "v"}),
+        (pa.field("key", pa.time64("ns"), nullable=False), 1000, False),
+        (pa.field("key", pa.time64("us"), nullable=False), 1, True),
+        # A local time can repeat in a zone with daylight saving time.
+        (pa.field("key", pa.timestamp("us", tz="America/New_York"), nullable=False), 1, False),
+        (pa.field("key", pa.timestamp("us", tz="UTC"), nullable=False), 1, True),
         # An extension type that the reader does not know, read as its storage.
         (
             pa.field("key", pa.int32(), nullable=False, metadata={b"ARROW:extension:name": b"x.y"}),
-            [(1, "v")],
+            1,
+            False,
         ),
     ],
-    ids=["time-ns", "time-us", "unknown-extension"],
+    ids=["time-ns", "time-us", "timestamp-zone", "timestamp-utc", "unknown-extension"],
 )
-def test_map_key_classification_by_key_field(key_field, expected):
+def test_map_key_classification_by_key_field(key_field, key, as_dict):
     map_type = pa.map_(key_field, pa.string())
-    keys = pa.array([1], key_field.type)
+    keys = pa.array([key], key_field.type)
     maps = pa.MapArray.from_arrays([0, 1], keys, pa.array(["v"]), type=map_type)
-    if isinstance(expected, list):
-        expected = [(keys[0].as_py(), "v")]
-    _assert_stream_rows(maps, [(expected,)])
+    value = keys[0].as_py()
+    _assert_stream_rows(maps, [({value: "v"} if as_dict else [(value, "v")],)])
 
 
 def _assert_stream_rows(column, expected):

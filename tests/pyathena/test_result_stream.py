@@ -246,15 +246,18 @@ def test_close_during_the_header_checks_closes_the_response():
     client = _Client(data)
     stream = ResultStream(client, _QUERY_ID, RetryConfig())
 
+    closed = threading.Event()
     closed_in_time = []
+
+    def close():
+        stream.close()
+        closed.set()
 
     class _Response(dict):
         def get(self, key, default=None):
             if key == "ResponseMetadata":
-                closer = threading.Thread(target=stream.close, daemon=True)
-                closer.start()
-                closer.join(EVENT_TIMEOUT)
-                closed_in_time.append(not closer.is_alive())
+                threading.Thread(target=close, daemon=True).start()
+                closed_in_time.append(closed.wait(EVENT_TIMEOUT))
             return super().get(key, default)
 
     request = client.get_query_result_stream

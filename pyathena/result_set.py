@@ -78,7 +78,8 @@ def _is_dict_key(key_field: Any) -> bool:
 
     These are the values that convert to distinct, hashable Python values: integers,
     floats, booleans, strings, binaries, decimals, dates, and times, timestamps, and
-    durations at a unit coarser than nanoseconds, which Python cannot hold; also
+    durations at a unit coarser than nanoseconds, which Python cannot hold, with
+    timestamps only without a zone or in UTC, as a local time can repeat; also
     dictionary-encoded, and under pyarrow's built-in extension types
     (``arrow.bool8``, ``arrow.uuid``, ``arrow.json``, and ``arrow.opaque``, which DuckDB
     sends). Other keys, such as nested values, unions, whose members can give equal
@@ -105,6 +106,9 @@ def _is_dict_key(key_field: Any) -> bool:
         else:
             break
     t = pa.types
+    if t.is_timestamp(data_type) and data_type.tz not in (None, "UTC", "+00:00"):
+        # A local time can repeat in a zone with daylight saving time.
+        return False
     if t.is_time(data_type) or t.is_timestamp(data_type) or t.is_duration(data_type):
         return bool(data_type.unit != "ns")
     return bool(
