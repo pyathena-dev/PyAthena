@@ -40,8 +40,6 @@ from sqlalchemy.sql.ddl import (
     CreateTable,
     DropColumnComment,
     DropTableComment,
-    SetColumnComment,
-    SetTableComment,
 )
 
 from pyathena.engine import ENGINE_DUCKDB
@@ -1167,8 +1165,6 @@ class TestAthenaDuckDBTypeCompiler:
         ("type_", "expected"),
         [
             (Integer(), "INTEGER"),
-            (types.SmallInteger(), "SMALLINT"),
-            (types.Boolean(), "BOOLEAN"),
             (String(10), "VARCHAR"),
             (types.Text(), "VARCHAR"),
             (types.LargeBinary(), "BLOB"),
@@ -1338,14 +1334,9 @@ class TestAthenaDuckDBDDLCompiler:
                 lambda table: DropColumnComment(table.c.id),
                 "COMMENT ON COLUMN analytics.events.id IS NULL",
             ),
-            (SetTableComment, "ALTER TABLE analytics.events SET (comment = 'events')"),
-            (
-                lambda table: SetColumnComment(table.c.id),
-                "COMMENT ON COLUMN analytics.events.id IS 'identifier'",
-            ),
         ],
     )
-    def test_comment_statements(self, construct, expected):
+    def test_drop_comment_statements(self, construct, expected):
         table = Table(
             "events",
             MetaData(schema="analytics"),

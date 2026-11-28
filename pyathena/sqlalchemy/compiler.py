@@ -1851,9 +1851,7 @@ class AthenaDuckDBDDLCompiler(AthenaDDLCompiler):
         """
         location = cast(str | None, dialect_opts["location"])
         if not location:
-            base = (connect_opts or {}).get("location") or (connect_opts or {}).get(
-                "s3_staging_dir"
-            )
+            base = connect_opts.get("location") or connect_opts.get("s3_staging_dir")
             if not base:
                 raise exc.CompileError(
                     "Athena DuckDB requires a table location; specify the dialect keyword "
