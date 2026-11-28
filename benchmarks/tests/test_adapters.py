@@ -156,8 +156,12 @@ class TestAdapter:
                 cursor.close()
 
     def test_sqlalchemy_engines_create_cursors_with_the_case_options(self, monkeypatch):
-        def unexpected_request(*args, **kwargs):
-            pytest.fail("Connecting the engine made an AWS request")
+        def unexpected_request(client, operation_name, api_params):
+            # The dialect looks up the workgroup's engine on the first connection.
+            if operation_name == "GetWorkGroup":
+                engine = {"EffectiveEngineVersion": "Athena engine version 3"}
+                return {"WorkGroup": {"Configuration": {"EngineVersion": engine}}}
+            pytest.fail(f"Connecting the engine made an AWS request: {operation_name}")
 
         monkeypatch.setattr(BaseClient, "_make_api_call", unexpected_request)
         session = boto3.Session(
