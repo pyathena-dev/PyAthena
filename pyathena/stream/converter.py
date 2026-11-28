@@ -12,8 +12,8 @@ A :class:`StreamConverter` converts the values of a result stream as a
 with conversion functions keyed by the Athena type name, which comes from the
 ``ATHENA:type`` metadata of each Arrow field, canonicalized as the type names of
 ``cursor.description`` are. A function receives a value that is never None: the
-Python value that pyarrow reads, or the plain value that the stream reader decodes
-from DuckDB's own layout (see :func:`pyathena.stream.reader.decoder`):
+Python value that pyarrow reads, or the plain value that :mod:`pyathena.stream.util` decodes
+from DuckDB's own layout (see :func:`pyathena.stream.util.decoder`):
 
 ====================================  =========================================
 Athena type                           Value that the function receives
@@ -49,7 +49,7 @@ from datetime import UTC, datetime, timedelta
 from decimal import ROUND_CEILING, ROUND_FLOOR, Context, Decimal, localcontext
 from typing import TYPE_CHECKING, Any, cast
 
-from pyathena.stream.reader import (
+from pyathena.stream.util import (
     decoder,
     format_digits,
     format_fraction,
@@ -114,8 +114,8 @@ class StreamConverter:
 
     The conversion functions of ``mappings`` are keyed by Athena type name, as
     those of :class:`~pyathena.converter.Converter` are; see the module docstring for
-    the value that each receives. A type without a function keeps the value that the
-    stream reader reads. Pass a converter to ``connect()`` or ``cursor()`` as
+    the value that each receives. A type without a function keeps the value that
+    :mod:`pyathena.stream.util` reads. Pass a converter to ``connect()`` or ``cursor()`` as
     ``stream_converter``.
 
     Example:
@@ -321,7 +321,7 @@ class DefaultStreamTypeConverter(StreamConverter):
     - ``TIMESTAMP WITH TIME ZONE``: with ``datetime.UTC``
     - ``GEOMETRY``: DuckDB's escaped text of its bytes
 
-    ``TIME WITH TIME ZONE`` and ``BIT`` keep the values that the reader decodes, and
+    ``TIME WITH TIME ZONE`` and ``BIT`` keep the values that the decoders give, and
     the other types those of pyarrow. Values in arrays, maps, and structs are
     converted the same way and keep their types, unlike the text of
     ``GetQueryResults``.

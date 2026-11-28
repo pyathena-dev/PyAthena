@@ -46,7 +46,7 @@ from pyathena.result_set import (
     AthenaResultSet,
     AthenaUnloadResultSetMetadataReader,
 )
-from pyathena.stream.reader import to_polars
+from pyathena.stream.util import to_polars
 from pyathena.util import RetryConfig, override
 
 if TYPE_CHECKING:
@@ -1096,7 +1096,7 @@ class AthenaPolarsResultSet(AthenaResultSet):
         Raises:
             OperationalError: If reading the stream fails.
             DataError: If a value cannot be converted; see
-                :func:`pyathena.stream.reader.normalize_table`.
+                :func:`pyathena.stream.util.normalize_table`.
         """
         import pyarrow as pa
 

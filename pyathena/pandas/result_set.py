@@ -41,7 +41,7 @@ from pyathena.result_set import (
     AthenaResultSet,
     AthenaUnloadResultSetMetadataReader,
 )
-from pyathena.stream.reader import normalize_table
+from pyathena.stream.util import normalize_table
 from pyathena.util import RetryConfig, override, parse_output_location
 
 if TYPE_CHECKING:
@@ -2316,7 +2316,7 @@ class AthenaPandasResultSet(AthenaResultSet):
         Raises:
             OperationalError: If reading the stream fails.
             DataError: If a value cannot be converted; see
-                :func:`pyathena.stream.reader.normalize_table`.
+                :func:`pyathena.stream.util.normalize_table`.
         """
         import pyarrow as pa
 

@@ -5,9 +5,9 @@
 #
 # SPDX-License-Identifier: MIT
 
-"""The Arrow layout of the values that Athena DuckDB sends in a result stream.
+"""Utilities for the Arrow layout of the values that Athena DuckDB sends in a result stream.
 
-Internal to :mod:`pyathena.stream`. This module knows how values are stored in
+Internal to PyAthena. This module knows how values are stored in
 Arrow, not how they are converted: it names the Athena type of a field, casts the
 types whose values Python cannot hold, and decodes the values that DuckDB stores in
 its own binary layouts (``arrow.opaque``) to plain Python values. The converters of

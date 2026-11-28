@@ -19,7 +19,7 @@ from pyathena.filesystem.reader import ReadAheadStream
 from pyathena.model import AthenaQueryExecution
 from pyathena.result_fetcher import ResultFetcher
 from pyathena.result_set import AthenaResultSet, AthenaUnloadResultSetMetadataReader
-from pyathena.stream.reader import normalize_table, to_polars
+from pyathena.stream.util import normalize_table, to_polars
 from pyathena.util import RetryConfig, override, parse_output_location
 
 if TYPE_CHECKING:

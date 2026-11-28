@@ -12,7 +12,7 @@ import pyarrow as pa
 import pytest
 
 from pyathena.error import DataError
-from pyathena.stream.reader import normalize_table, to_polars
+from pyathena.stream.util import normalize_table, to_polars
 from tests.pyathena.util import (
     DUCKDB_HUGEINT_MAX_BYTES as _HUGEINT_MAX,
 )
