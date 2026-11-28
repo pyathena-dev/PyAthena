@@ -404,7 +404,9 @@ def test_float_ignores_the_decimal_defaults():
     try:
         # The largest 32-bit float needs every digit of the precision of its own.
         array = pa.array([3.4028235e38], pa.float32())
-        [value] = _read(array)
+        # The caller's context is made from the changed defaults too.
+        with decimal.localcontext(defaults):
+            [value] = _read(array)
         assert (type(value), value) == (float, 3.4028235e38)
     finally:
         defaults.prec, defaults.Emax = saved[0], saved[1]
