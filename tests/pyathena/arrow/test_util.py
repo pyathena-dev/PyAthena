@@ -191,4 +191,4 @@ def test_get_chunks_rejects_chunksize_without_rows():
     schema = pa.schema([("a", pa.int64())])
     batch = pa.record_batch([pa.array([1], pa.int64())], schema=schema)
     with pytest.raises(ValueError, match="greater than zero"):
-        list(get_chunks([batch], 0, schema))
+        next(get_chunks([batch], 0, schema))

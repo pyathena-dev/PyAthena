@@ -9,19 +9,15 @@
 
 This module provides functions to convert Polars schema and type information
 to Athena-compatible column metadata, enabling proper type mapping when
-reading query results in Polars format, and to build Polars DataFrames of the
-Arrow tables of ``GetQueryResultStream`` results.
+reading query results in Polars format.
 """
 
 from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
-from pyathena.stream.reader import normalize_table
-
 if TYPE_CHECKING:
     import polars as pl
-    from pyarrow import DataType, Table
 
 
 def to_column_info(schema: pl.Schema) -> tuple[dict[str, Any], ...]:
@@ -157,131 +153,3 @@ def to_microseconds(dtype: Any, maps: bool = True) -> Any:
             return map_dtype(key, value)
         return pl.List(pl.Struct({"key": key, "value": value}))
     return dtype
-
-
-def to_polars(table: Table, names: list[str]) -> pl.DataFrame:
-    """Build the Polars DataFrame of a table of a ``GetQueryResultStream`` result.
-
-    The types that Polars does not read are replaced (see
-    :func:`pyathena.stream.reader.normalize_table`), and HUGEINT and UHUGEINT values
-    become ``Int128`` and ``UInt128``, which Polars holds but does not convert to
-    Arrow or pandas.
-
-    Args:
-        table: The table, whose record batches are those of the stream.
-        names: The names of the columns of the DataFrame, in column order.
-
-    Returns:
-        The DataFrame.
-
-    Raises:
-        DataError: If an interval holds a time that Arrow does not hold.
-    """
-    import polars as pl
-
-    normalized = normalize_table(table, "polars").rename_columns(names)
-    df = pl.from_arrow(normalized)
-    assert isinstance(df, pl.DataFrame)
-    exprs = []
-    for i, (name, field) in enumerate(zip(names, table.schema, strict=True)):
-        # By position: pl.col() reads a name such as "^x$" as a regular expression.
-        converted = _int128_expr(pl.nth(i), field.type, df.dtypes[i])
-        if converted is not None:
-            exprs.append(converted[0].alias(name))
-    return df.with_columns(exprs) if exprs else df
-
-
-def _int128_expr(
-    expr: pl.Expr, data_type: DataType, dtype: pl.DataType
-) -> tuple[pl.Expr, pl.DataType] | None:
-    """Get the expression that reads the HUGEINT and UHUGEINT values of a column.
-
-    :func:`pyathena.stream.reader.normalize_table` keeps these values for Polars as
-    the 16 bytes of their
-    storage, little-endian, which Polars reads as binary values.
-
-    Args:
-        expr: The expression of the values.
-        data_type: The Arrow type of the values in the stream.
-        dtype: The Polars type of the values that ``polars.from_arrow()`` read.
-
-    Returns:
-        The expression that reads them as ``Int128`` and ``UInt128``, and the Polars
-        type of its values; None if the values hold neither type.
-    """
-    import polars as pl
-    import pyarrow as pa
-
-    t = pa.types
-    if isinstance(data_type, pa.OpaqueType):
-        int_type = {"hugeint": pl.Int128, "uhugeint": pl.UInt128}.get(data_type.type_name)
-        if int_type is None:
-            return None
-        return expr.bin.reinterpret(dtype=int_type, endianness="little"), int_type()
-    if isinstance(data_type, pa.BaseExtensionType):
-        return _int128_expr(expr, data_type.storage_type, dtype)
-    if t.is_list(data_type) or t.is_large_list(data_type):
-        inner = _int128_expr(pl.element(), data_type.value_type, dtype.inner)  # type: ignore[attr-defined]
-        if inner is None:
-            return None
-        return expr.list.eval(inner[0]), pl.List(inner[1])
-    if t.is_fixed_size_list(data_type):
-        inner = _int128_expr(pl.element(), data_type.value_type, dtype.inner)  # type: ignore[attr-defined]
-        if inner is None:
-            return None
-        return expr.arr.eval(inner[0]), pl.Array(inner[1], data_type.list_size)
-    if t.is_struct(data_type):
-        polars_fields = dtype.fields  # type: ignore[attr-defined]
-        exprs = []
-        fields = []
-        for i in range(data_type.num_fields):
-            name = polars_fields[i].name
-            inner = _int128_expr(pl.field(name), data_type.field(i).type, polars_fields[i].dtype)
-            if inner is None:
-                fields.append(polars_fields[i])
-            else:
-                exprs.append(inner[0].alias(name))
-                fields.append(pl.Field(name, inner[1]))
-        if not exprs:
-            return None
-        return expr.struct.with_fields(exprs), pl.Struct(fields)
-    if t.is_map(data_type):
-        return _int128_map_expr(expr, data_type, dtype)
-    return None
-
-
-def _int128_map_expr(
-    expr: pl.Expr, data_type: Any, dtype: pl.DataType
-) -> tuple[pl.Expr, pl.DataType] | None:
-    """Get the expression that reads the HUGEINT and UHUGEINT values of a map.
-
-    Polars 1 reads an Arrow map as a list of key-value structs, and Polars 2 as a
-    ``Map``, which is cast to such a list to read its entries and cast back.
-
-    Args:
-        expr: The expression of the maps.
-        data_type: The Arrow ``MapType`` of the maps in the stream.
-        dtype: The Polars type of the maps.
-
-    Returns:
-        The expression and the Polars type of its values, or None.
-    """
-    import polars as pl
-    import pyarrow as pa
-
-    map_type = getattr(pl, "Map", None)
-    is_map = map_type is not None and isinstance(dtype, map_type)
-    key_field, item_field = data_type.key_field, data_type.item_field
-    entries = (
-        pl.Struct({key_field.name: dtype.key, item_field.name: dtype.value})  # type: ignore[attr-defined]
-        if is_map
-        else dtype.inner  # type: ignore[attr-defined]
-    )
-    inner = _int128_expr(pl.element(), pa.struct([key_field, item_field]), entries)
-    if inner is None:
-        return None
-    if not is_map:
-        return expr.list.eval(inner[0]), pl.List(inner[1])
-    key_type, item_type = (f.dtype for f in inner[1].fields)  # type: ignore[attr-defined]
-    new_type = map_type(key_type, item_type)  # type: ignore[misc]
-    return expr.cast(pl.List(entries)).list.eval(inner[0]).cast(new_type), new_type

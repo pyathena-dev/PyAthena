@@ -38,7 +38,7 @@ from pyathena.error import DataError, ProgrammingError
 from pyathena.filesystem.s3 import S3FileSystem
 from pyathena.model import AthenaQueryExecution
 from pyathena.polars.converter import _to_datetimes
-from pyathena.polars.util import to_column_info, to_microseconds, to_polars
+from pyathena.polars.util import to_column_info, to_microseconds
 from pyathena.result_fetcher import ResultFetcher
 from pyathena.result_set import (
     _CLOSED_MESSAGE,
@@ -46,6 +46,7 @@ from pyathena.result_set import (
     AthenaResultSet,
     AthenaUnloadResultSetMetadataReader,
 )
+from pyathena.stream.reader import to_polars
 from pyathena.util import RetryConfig, override
 
 if TYPE_CHECKING:
