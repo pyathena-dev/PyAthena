@@ -66,14 +66,30 @@ def _has_unhashable_map_keys(data_type: Any) -> bool:
 
     data_type = _value_type(data_type)
     if pa.types.is_map(data_type):
-        return pa.types.is_nested(_value_type(data_type.key_type)) or _has_unhashable_map_keys(
-            data_type.item_type
-        )
+        return _is_unhashable(data_type.key_type) or _has_unhashable_map_keys(data_type.item_type)
     if pa.types.is_nested(data_type):
         return any(
             _has_unhashable_map_keys(data_type.field(i).type) for i in range(data_type.num_fields)
         )
     return False
+
+
+def _is_unhashable(data_type: Any) -> bool:
+    """Tell whether pyarrow reads the values of an Arrow type as lists or dicts.
+
+    Args:
+        data_type: The Arrow type.
+
+    Returns:
+        Whether the type is nested, other than a union, whose values are those of its
+        members.
+    """
+    import pyarrow as pa
+
+    data_type = _value_type(data_type)
+    if pa.types.is_union(data_type):
+        return any(_is_unhashable(data_type.field(i).type) for i in range(data_type.num_fields))
+    return bool(pa.types.is_nested(data_type))
 
 
 def _value_type(data_type: Any) -> Any:
@@ -91,7 +107,7 @@ def _value_type(data_type: Any) -> Any:
     import pyarrow as pa
 
     while True:
-        if isinstance(data_type, pa.ExtensionType):
+        if isinstance(data_type, pa.BaseExtensionType):
             data_type = data_type.storage_type
         elif pa.types.is_dictionary(data_type):
             data_type = data_type.value_type

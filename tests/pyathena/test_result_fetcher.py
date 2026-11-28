@@ -395,20 +395,66 @@ def test_failed_first_batch_closes_the_response(cursor_kwargs, stream_data, erro
     assert requests.bodies[0].closed
 
 
-def test_map_representation_follows_the_column_type():
+@pytest.mark.parametrize("dictionary", [False, True], ids=["plain", "dictionary"])
+def test_map_representation_follows_the_column_type(dictionary):
     # The first batch holds only empty maps, which could be dicts; the list keys of
-    # the column make every map of it key-value pairs, in every batch.
+    # the column make every map of it key-value pairs, in every batch, also when the
+    # maps are dictionary-encoded.
     map_type = pa.map_(pa.list_(pa.int32()), pa.string())
-    schema = pa.schema([("a", map_type)])
+
+    def column(values):
+        array = pa.array(values, map_type)
+        if dictionary:
+            return pa.DictionaryArray.from_arrays(pa.array(range(len(values)), pa.int32()), array)
+        return array
+
+    batches = [pa.record_batch([column(values)], names=["a"]) for values in ([[]], [[([1], "v")]])]
     sink = io.BytesIO()
-    with pa.ipc.new_stream(sink, schema) as writer:
-        for values in ([[]], [[([1], "v")]]):
-            writer.write_batch(pa.record_batch([pa.array(values, map_type)], schema=schema))
+    with pa.ipc.new_stream(sink, batches[0].schema) as writer:
+        for batch in batches:
+            writer.write_batch(batch)
     conn = _connection()
     cursor = conn.cursor()
     with _answered(conn, None, engine_version=ATHENA_DUCKDB, stream_data=sink.getvalue()):
         cursor.execute("SELECT 1", result_fetcher="GetQueryResultStream")
         assert cursor.fetchall() == [([],), ([([1], "v")],)]
+
+
+@pytest.mark.parametrize(
+    ("make_keys", "expected"),
+    [
+        # An opaque extension type, as DuckDB sends for HUGEINT, over list storage: the
+        # keys are lists.
+        (
+            lambda: pa.ExtensionArray.from_storage(
+                pa.opaque(pa.list_(pa.int32()), "t", "v"), pa.array([[1]], pa.list_(pa.int32()))
+            ),
+            [([1], "v")],
+        ),
+        # A union of scalars, whose values are hashable.
+        (
+            lambda: pa.UnionArray.from_dense(
+                pa.array([0], pa.int8()),
+                pa.array([0], pa.int32()),
+                [pa.array([1], pa.int32()), pa.array([], pa.string())],
+                ["i", "s"],
+            ),
+            {1: "v"},
+        ),
+    ],
+    ids=["opaque-list", "union"],
+)
+def test_map_key_classification_unwraps_types(make_keys, expected):
+    maps = pa.MapArray.from_arrays([0, 1], make_keys(), pa.array(["v"]))
+    batch = pa.record_batch([maps], names=["a"])
+    sink = io.BytesIO()
+    with pa.ipc.new_stream(sink, batch.schema) as writer:
+        writer.write_batch(batch)
+    conn = _connection()
+    cursor = conn.cursor()
+    with _answered(conn, None, engine_version=ATHENA_DUCKDB, stream_data=sink.getvalue()):
+        cursor.execute("SELECT 1", result_fetcher="GetQueryResultStream")
+        assert cursor.fetchall() == [(expected,)]
 
 
 def test_get_query_result_stream_without_model_operation_raises_before_query_starts():
