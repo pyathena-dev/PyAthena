@@ -82,7 +82,7 @@ See the [Iceberg data type documentation](https://docs.aws.amazon.com/athena/lat
 Hive preserves explicit `CHAR(n)` and `VARCHAR(n)` lengths; SQLAlchemy's generic `String` compiles to unbounded `STRING`.
 Table comments returned by Athena metadata can have whitespace and line breaks normalized.
 Glue rejects line breaks in Hive column comments.
-Athena does not persist the table-level `COMMENT` when creating an Iceberg table, so its reflected table comment is `None`; column comments are preserved.
+On Athena engine version 3, Athena does not persist the table-level `COMMENT` when creating an Iceberg table, so its reflected table comment is `None`; column comments are preserved. On Athena DuckDB, the dialect sets the table comment with a separate statement, which Iceberg tables keep.
 
 SQLAlchemy's Inspector caches reflection results, including both positive and negative `has_table()` results.
 After creating or dropping a table, use a new Inspector or call `inspector.clear_cache()` before inspecting it again.
@@ -112,7 +112,7 @@ This fallback does not populate the table-metadata cache.
 Table comments and table options still come from the metadata API with the configured retries.
 When that request fails, they raise `NoSuchTableError` for a recognized `EntityNotFoundException` and propagate any other error, except that for an unrecognized `MetadataException` outside `AwsDataCatalog` they query `information_schema.columns` and raise `NoSuchTableError` if it has no row for the table.
 The query is skipped when column reflection in the same Inspector has already read the table's columns from `information_schema`.
-The dialect runs its own queries — this fallback and `get_view_definition()` — through the API cursor, whatever `cursor_class` or `unload` setting the connection carries, because it parses those result rows itself.
+The dialect runs its own queries — this fallback and `get_view_definition()` — through the API cursor, whatever `cursor_class` or `unload` setting the connection carries, because it parses those result rows itself. On Athena DuckDB, `get_view_definition()` calls AWS Glue directly instead ({ref}`sqlalchemy-duckdb-views`), whatever `glue_metadata_fallback` is.
 
 In `AwsDataCatalog` and S3 Tables catalogs, the cursor answers a throttled metadata request from the AWS Glue Data Catalog, as described in {ref}`usage-table-metadata`.
 Reflection of columns, `has_table()`, table comments, table options, and table, view, and schema names uses it, so these need the Glue permissions listed there.
@@ -130,7 +130,7 @@ Adaptive SDK retries regulate the request rate of one client; they do not coordi
 For highly concurrent reflection or `checkfirst` DDL, bound the concurrency of metadata requests and consider `botocore.config.Config(retries={"mode": "adaptive"})` on the connection.
 
 Use SQLAlchemy's identifier quoting for reserved words or names beginning with an underscore.
-The dialect uses backticks for table DDL and double quotes for DML.
+On Athena engine version 3, the dialect uses backticks for table DDL and double quotes for DML; on Athena DuckDB, it uses double quotes for both.
 Quoted names still follow Athena's naming rules: Athena lowercases identifiers, and table names containing spaces or embedded quotes are not supported.
 The dialect declares a maximum identifier length of 255 characters to SQLAlchemy.
 For table names longer than 128 characters, reflection uses Athena's `ListTableMetadata` API because [`GetTableMetadata`](https://docs.aws.amazon.com/athena/latest/APIReference/API_GetTableMetadata.html) rejects those names.
@@ -151,6 +151,8 @@ If you do not specify `aws_access_key_id` and `aws_secret_access_key` using inst
 ```text
 awsathena+rest://:@athena.{region_name}.amazonaws.com:443/{schema_name}?s3_staging_dir={s3_staging_dir}&...
 ```
+
+To choose the Athena engine instead of using the workgroup's, add `engine_version` to the query, such as `&engine_version=DuckDB` ({ref}`sqlalchemy-duckdb-engine`).
 
 For async, replace the driver portion (e.g. `+rest` with `+aiorest`):
 
@@ -453,7 +455,7 @@ database.
 
 Athena does not accept a three-part `catalog.namespace.table` identifier in DDL, so select the catalog on the
 **connection** with `catalog_name` and use the namespace as the table `schema`. Because S3 Tables use managed
-storage, the dialect omits the `LOCATION`, `ROW FORMAT`, and `STORED AS` clauses automatically. Tables must
+storage, the dialect omits the `LOCATION`, `ROW FORMAT`, and `STORED AS` clauses automatically on Athena engine version 3. Tables must
 declare `awsathena_tblproperties={"table_type": "ICEBERG"}` (S3 Tables support only Iceberg), and
 `awsathena_location` must not be set — the dialect raises a compile-time error otherwise.
 
@@ -501,6 +503,130 @@ conn.execute(text(
 ))
 ```
 
+(sqlalchemy-duckdb)=
+
+## Athena DuckDB
+
+The dialect compiles statements for the engine that its connections run queries on: Trino and Hive syntax on Athena engine version 3, and DuckDB syntax on Athena DuckDB ({ref}`duckdb`).
+The statements on this page are those of Athena engine version 3 unless they say otherwise.
+
+(sqlalchemy-duckdb-engine)=
+
+### Engine selection
+
+The first connection of a SQLAlchemy engine decides the engine, as `pyathena.connect()` determines it ({ref}`duckdb-engine-selection`): `engine_version` in the URL query, else the effective engine that `GetWorkGroup` reports for the workgroup of the default cursor.
+That workgroup is `cursor_kwargs["work_group"]` when the connect arguments have one, else the connection's, else `primary`.
+
+```python
+from sqlalchemy import create_engine
+
+engine = create_engine(
+    "awsathena+rest://:@athena.us-west-2.amazonaws.com:443/default"
+    "?work_group=YOUR_WORK_GROUP&engine_version=DuckDB"
+    "&location=s3%3A%2F%2FYOUR_S3_BUCKET%2Fpath%2Fto%2F"
+)
+```
+
+`engine_version` in the URL is the recommended setting:
+
+- It needs no `GetWorkGroup` request or `athena:GetWorkGroup` permission. It needs a botocore whose Athena model defines `EngineVersion`, as `connect(engine_version=...)` does.
+- A statement compiled before the first connection, such as `str(statement.compile(engine))`, uses that engine. Without it, such a statement compiles for Athena engine version 3, and so does every statement of `create_mock_engine()`, which never connects.
+- The first connection still decides the engine from the connection itself, which `connect_args` or a `creator` can make differ from the URL.
+
+Without `engine_version`, each new DB API connection sends one `GetWorkGroup` request when it opens.
+A throttled, failed, or unreachable request fails that connection with `OperationalError`, and the next connection asks again; only a denied request, `InvalidRequestException`, or a workgroup without an engine that PyAthena knows assumes Athena engine version 3 with a warning.
+A later connection that resolves another engine than the first one raises `OperationalError`, so after changing the engine of a workgroup, create a new SQLAlchemy engine.
+
+### CREATE TABLE
+
+On Athena DuckDB, the dialect options of a table map to `CREATE TABLE ... PARTITIONED BY (...) WITH (...)`:
+
+```python
+from sqlalchemy import Column, Integer, MetaData, String, Table
+
+table = Table(
+    "events",
+    MetaData(),
+    Column("id", Integer),
+    Column("name", String, comment="Event name"),
+    Column("dt", Integer, awsathena_partition=True),
+    awsathena_tblproperties={"table_type": "ICEBERG"},
+    comment="Events",
+)
+```
+
+```sql
+CREATE TABLE events (
+    id INTEGER,
+    name VARCHAR,
+    dt INTEGER
+)
+PARTITIONED BY (
+    dt
+)
+WITH (
+    type = 'ICEBERG',
+    location = 's3://YOUR_S3_BUCKET/path/to/default/events/'
+)
+```
+
+- `type` is `ICEBERG` when the `table_type` table property is `ICEBERG` in any case, and `HIVE` otherwise. The table properties are those of `awsathena_tblproperties`, or those of the URL's `tblproperties` when the table has none. The other table properties follow as `'key' = 'value'`.
+- `awsathena_file_format` and `awsathena_compression` become `format` and `compression`.
+- A location is required: `awsathena_location`, or the `location` or `s3_staging_dir` of the URL joined with the schema and table names. Without one, compiling the statement raises `CompileError`.
+- Partition columns stay in the column list, and `PARTITIONED BY` names them, with their Iceberg transforms, such as `bucket(16, id)`.
+- `awsathena_row_format`, `awsathena_serdeproperties`, `awsathena_bucket_count`, and `awsathena_cluster`, and the connection options with the same meaning, raise `CompileError`. So does re-creating a reflected Hive table, which carries its row format.
+- The table comment is set after `CREATE TABLE` with `ALTER TABLE ... SET (comment = ...)`, because `COMMENT ON TABLE` fails on Iceberg tables, and column comments with `COMMENT ON COLUMN`.
+- Identifiers that need quoting, such as DuckDB keywords, are quoted with double quotes in DDL as in DML.
+
+Column types and `CAST` types use DuckDB's type syntax:
+
+| SQLAlchemy type | Athena DuckDB |
+|---|---|
+| `Integer` | `INTEGER` |
+| `String`, `Text` | `VARCHAR` |
+| `LargeBinary`, `BINARY`, `VARBINARY` | `BLOB` |
+| `DateTime(timezone=True)`, `Time(timezone=True)` | `TIMESTAMPTZ`, `TIMETZ` |
+| `AthenaTimestamp(precision=p)` | `TIMESTAMP` |
+| `Numeric` without a precision | `DECIMAL(38, 0)`, as a `DECIMAL` on Athena engine version 3, rather than DuckDB's `DECIMAL(18, 3)` |
+| `AthenaStruct` | `STRUCT(name type, ...)` |
+| `AthenaMap` | `MAP(key, value)` |
+| `AthenaArray`, `ARRAY` | `item[]` |
+
+Whether a table can store a type is left to Athena.
+
+### Reflection
+
+On Athena DuckDB, reflected column types come from the table metadata, in which the AWS Glue Data Catalog stores some DuckDB types under other names:
+
+- `VARCHAR(n)` and `CHAR(n)` lose their lengths.
+- Iceberg `UUID` and `TIME` columns reflect as strings, and `TIMESTAMPTZ` as a timestamp without a time zone.
+- `HUGEINT` reflects as `DECIMAL(38, 0)`, and `UTINYINT` as `SMALLINT` or `INTEGER`.
+
+When reflection reads `information_schema.columns` instead of the table metadata, Athena DuckDB reports there no information on partitions, so no column is marked as a partition column.
+
+(sqlalchemy-duckdb-views)=
+
+### Views
+
+Athena DuckDB creates views over Hive tables only.
+It has no `SHOW CREATE VIEW`, so `get_view_definition()` reads the view's SQL from AWS Glue's `GetTable` (`ViewOriginalText`), in the normalized form that Athena DuckDB stores, such as `(id + 1)`.
+This needs the IAM action `glue:GetTable`.
+A catalog that Glue does not hold raises `NotImplementedError`, a table that is not a view raises `NoSuchTableError`, and another Glue failure raises `OperationalError`.
+
+### DML
+
+The dialect compiles the ARRAY operations, quantifiers, and division for DuckDB; SQL for Athena engine version 3 is unchanged.
+
+- **`any_()` and `all_()`** accept only `=`, `<>`, `<`, `<=`, `>`, and `>=`; another operator, such as `LIKE`, raises `CompileError`. A NULL array gives NULL, and an empty one false for `ANY` and true for `ALL`, as on Athena engine version 3. The array expression appears twice in the SQL, for the NULL check, so use deterministic expressions, as for slices.
+- **Division.** `//` of two integers truncates toward zero, as the integer `/` of Athena engine version 3 does. A `Numeric` quotient is a `Decimal` of the type that version 3 gives it, `DECIMAL(min(38, p + s), s)`, but Athena DuckDB computes it as a `DOUBLE`, so it can differ from version 3 beyond about 15 significant digits and in rounding: the quotient of the `Numeric(10, 2)` values 0.29 and 2 is 0.15 on version 3 and 0.14 on Athena DuckDB. A floor division of decimals rounds the quotient to the larger scale of its operands before `FLOOR`, or takes `FLOOR` first when both scales are 0, so `3 // 2` in `DECIMAL(2, 0)` is 2 on version 3 and 1 on Athena DuckDB. `Float` and `Double` operands divide as `DOUBLE`.
+- **`filter()`** passes the lambda text through to the SQL, so write it in DuckDB's syntax, `lambda x: x > 1`; Athena DuckDB rejects `x -> x > 1`.
+- **`func.cardinality()`** returns `UBIGINT` on Athena DuckDB, and subtracting from it fails when the result is negative, as in `cardinality([1]) - 3`. `func.len()` returns `BIGINT`.
+- **Table names.** Athena DuckDB cannot create Iceberg tables with names such as `(2)`, `a b`, `[brackets]`, or `per % cent`; use letters, digits, and underscores.
+
+Iceberg time travel has its own syntax on Athena DuckDB ({ref}`sqlalchemy-time-travel`).
+
+(sqlalchemy-time-travel)=
+
 ## Temporal/Time-travel with Iceberg
 
 Athena supports time-travel queries on Iceberg tables by either a version_id or a timestamp. The `FOR TIMESTAMP AS OF`
@@ -528,6 +654,17 @@ or `table_name$history` metadata. Again the hint goes after the select statement
 
 ```sql
     SELECT * FROM table_name FOR VERSION AS OF 949530903748831860
+```
+
+On Athena DuckDB, the `FOR ... AS OF` forms are syntax errors.
+Pass DuckDB's `AT (VERSION => version_id)` as the hint instead; the dialect writes it after the table and its alias:
+
+```python
+select(table).with_hint(table, "AT (VERSION => 949530903748831860)")
+```
+
+```sql
+SELECT ... FROM table_name AT (VERSION => 949530903748831860)
 ```
 
 (sqlalchemy-query-execution-callback)=
@@ -741,7 +878,8 @@ engine_arrow = create_engine(
 
 ## DDL and CAST types
 
-Athena parses DDL statements such as `CREATE TABLE` with Hive type syntax, and queries with Trino type syntax.
+On Athena engine version 3, Athena parses DDL statements such as `CREATE TABLE` with Hive type syntax, and queries with Trino type syntax.
+Athena DuckDB has one type syntax for both ({ref}`sqlalchemy-duckdb`).
 `CREATE TABLE` column types, and types compiled with `TypeEngine.compile()`, use the Hive syntax.
 `CAST` target types use the Trino syntax.
 
@@ -1203,7 +1341,7 @@ Slice SQL can evaluate the array and boundary expressions more than once; use de
 Use `AthenaArray` for open-ended slices with `zero_indexes=True`; SQLAlchemy's generic `ARRAY` comparator requires explicit bounds in that mode.
 Indexing a multidimensional array retains the remaining dimensions, while slicing retains its array type.
 
-`any_(array)` and `all_(array)`, and the legacy `array.any(value)` and `array.all(value)` methods, compile to Athena's `any_match` and `all_match` functions.
+`any_(array)` and `all_(array)`, and the legacy `array.any(value)` and `array.all(value)` methods, compile to Athena's `any_match` and `all_match` functions on Athena engine version 3, and to `ANY` and `ALL` comparisons on Athena DuckDB ({ref}`sqlalchemy-duckdb`).
 Comparisons use SQL three-valued logic: NULL elements can produce NULL when no decisive true or false result exists.
 For an empty array, ANY is false and ALL is true.
 A NULL array produces NULL for both.
