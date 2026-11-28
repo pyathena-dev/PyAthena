@@ -224,7 +224,7 @@ _ENGINE_SYNTAXES: dict[str, _EngineSyntax] = {
         ),
         # Athena DuckDB has no SHOW CREATE VIEW; Glue keeps the SQL of its views.
         view_definitions_from_glue=True,
-        # DuckDB has no json_parse(), and CAST(... AS JSON) parses the text.
+        # DuckDB has no json_parse(); its json() parses JSON text.
         json_parse_function="json",
     ),
 }
