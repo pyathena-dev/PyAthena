@@ -585,7 +585,7 @@ def test_time_with_time_zone_at_the_end_of_the_day_is_midnight():
         ("time", "24:00:00.5", ValueError),
         ("time", "24:00:00,5", ValueError),
         ("time", "24:00:00.0000001", ValueError),
-        ("time with time zone", "24:00:00.5+05", ValueError),
+        ("time with time zone", "24:00:00.0000001+05", ValueError),
         ("time", "23:59:59", time(23, 59, 59)),
     ],
 )
