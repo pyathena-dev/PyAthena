@@ -15,7 +15,7 @@ and ``execute()`` takes one of these values:
   otherwise; the other result sets read ``GetQueryResults``.
 - ``"GetQueryResults"``: the rows from ``GetQueryResults``.
 - ``"GetQueryResultStream"``: the result as an Apache Arrow stream from
-  ``GetQueryResultStream`` (see :mod:`pyathena.result_stream`), which serves only
+  ``GetQueryResultStream`` (see :mod:`pyathena.stream.transport`), which serves only
   queries with managed query results on an engine that supports it, such as Athena
   DuckDB, and requires pyarrow 22.0.0 or later. Its scalar values are those of
   ``GetQueryResults`` with the default converter, and the values in arrays, maps, and

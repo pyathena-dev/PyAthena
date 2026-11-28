@@ -33,6 +33,7 @@ from pyathena.model import (
 )
 from pyathena.options import ExecuteOptions
 from pyathena.result_fetcher import ResultFetcher, check_result_fetcher, validate_result_fetcher
+from pyathena.stream.converter import DefaultStreamTypeConverter, StreamConverter
 from pyathena.util import (
     RetryConfig,
     _get_error_code,
@@ -228,6 +229,7 @@ class BaseCursor(metaclass=ABCMeta):
         on_start_query_execution: Callable[[str], None] | None = None,
         on_poll: OnPollCallback | None = None,
         result_fetcher: ResultFetcher = "auto",
+        stream_converter: StreamConverter | None = None,
     ) -> None:
         """Initialize the cursor with the settings it uses to run queries.
 
@@ -254,6 +256,9 @@ class BaseCursor(metaclass=ABCMeta):
                 execution object.
             result_fetcher: Where the result sets read the rows of the queries from;
                 see :mod:`pyathena.result_fetcher`. ``execute()`` can override it.
+            stream_converter: Converter of the values that the result sets read from
+                ``GetQueryResultStream``. If None, the cursor class's default (see
+                :meth:`get_default_stream_converter`).
 
         Raises:
             ProgrammingError: If ``result_fetcher`` is not a result fetcher.
@@ -280,6 +285,11 @@ class BaseCursor(metaclass=ABCMeta):
         self._on_start_query_execution = on_start_query_execution
         self._on_poll = on_poll
         self._result_fetcher = result_fetcher
+        self._stream_converter = (
+            stream_converter
+            if stream_converter is not None
+            else self.get_default_stream_converter()
+        )
         self._closed = False
 
     @staticmethod
@@ -294,6 +304,15 @@ class BaseCursor(metaclass=ABCMeta):
             The default type converter instance for this cursor type.
         """
         return DefaultTypeConverter()
+
+    @staticmethod
+    def get_default_stream_converter() -> StreamConverter:
+        """Get the default converter of ``GetQueryResultStream`` values for this cursor class.
+
+        Returns:
+            The default stream converter instance for this cursor type.
+        """
+        return DefaultStreamTypeConverter()
 
     @classmethod
     def _constructor_keyword_names(cls) -> set[str]:
@@ -377,20 +396,25 @@ class BaseCursor(metaclass=ABCMeta):
         )
 
     def _result_fetcher_arguments(self, options: ExecuteOptions) -> dict[str, Any]:
-        """Get the ``result_fetcher`` argument of the result set of a query.
+        """Get the ``result_fetcher`` and ``stream_converter`` arguments of a result set.
 
-        It is left out for ``"auto"``, the default of the result sets, so that a
+        They are left out for ``"auto"``, the default of the result sets, so that a
         custom result set class with the earlier parameters still serves the
-        queries that do not choose a result fetcher.
+        queries that do not choose a result fetcher; ``stream_converter`` is passed
+        only with ``"GetQueryResultStream"``.
 
         Args:
             options: The execution options of the query.
 
         Returns:
-            The keyword arguments: ``result_fetcher``, or none.
+            The keyword arguments.
         """
         result_fetcher = self._get_result_fetcher(options)
-        return {} if result_fetcher == "auto" else {"result_fetcher": result_fetcher}
+        if result_fetcher == "auto":
+            return {}
+        if result_fetcher == "GetQueryResultStream":
+            return {"result_fetcher": result_fetcher, "stream_converter": self._stream_converter}
+        return {"result_fetcher": result_fetcher}
 
     def _check_result_fetcher(self, operation: str, options: ExecuteOptions) -> None:
         """Reject a result fetcher that cannot serve the query, before it starts. No I/O.

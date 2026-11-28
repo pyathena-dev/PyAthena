@@ -6,22 +6,24 @@
 # SPDX-License-Identifier: MIT
 
 import decimal
+import uuid
 from datetime import UTC, datetime, time
 
 import pyarrow as pa
 import pytest
 
 from pyathena.converter import DefaultTypeConverter
-from pyathena.stream_converter import column_reader
+from pyathena.stream.converter import DefaultStreamTypeConverter, StreamConverter
 
 
 def datetime_utc(*args):
     return datetime(*args, tzinfo=UTC)
 
 
-def _read(array, metadata=None):
+def _read(array, metadata=None, converter=None):
     """Read an array as a column of the stream, whose field has ``metadata``."""
-    return column_reader(pa.field("a", array.type, metadata=metadata))(array)
+    converter = converter or DefaultStreamTypeConverter()
+    return converter.column_reader(pa.field("a", array.type, metadata=metadata))(array)
 
 
 def _opaque(type_name, storage_type, value):
@@ -323,7 +325,7 @@ def _keys(type_, values):
         ),
         (
             lambda: _map(_opaque("time_tz", pa.binary(8), b"\xff\xe0\x00\x00\x00\x00\x00\x00")),
-            "time-tz",
+            [(datetime(2024, 1, 1, tzinfo=UTC).timetz(), "v")],
         ),
         (
             lambda: _map(
@@ -337,27 +339,18 @@ def _keys(type_, values):
             [(1, "v")],
         ),
         (lambda: _map(pa.ExtensionArray.from_storage(pa.json_(), pa.array(["1"]))), [(1, "v")]),
-        (lambda: _map(_keys(pa.timestamp("us", tz="America/New_York"), [0])), "zone"),
-        # An extension type that pyarrow does not know arrives as its storage, with
-        # its name in the metadata of the key field.
+        # Keys that Python reads as equal keep every entry: 05:30 and 06:30 UTC on
+        # 2024-11-03 are both 01:30 in New York, which compare equal in one zone.
         (
-            lambda: pa.MapArray.from_arrays(
-                [0, 1],
-                pa.array([1], pa.int32()),
-                pa.array(["v"]),
-                type=pa.map_(
-                    pa.field(
-                        "key",
-                        pa.int32(),
-                        nullable=False,
-                        metadata={b"ARROW:extension:name": b"x.y"},
-                    ),
-                    pa.string(),
+            lambda: _map(
+                _keys(
+                    pa.timestamp("s", tz="America/New_York"),
+                    [1730611800, 1730615400],
                 ),
+                ("a", "b"),
             ),
-            [(1, "v")],
+            "colliding-zone",
         ),
-        # Keys that Python reads as equal keep every entry.
         (
             lambda: _map(_keys(pa.time64("us"), [0, 86400000000]), ("a", "b")),
             [(time(0), "a"), (time(0), "b")],
@@ -373,8 +366,7 @@ def _keys(type_, values):
         "time-tz",
         "union",
         "json",
-        "timestamp-zone",
-        "unknown-extension",
+        "repeated-local-time",
         "colliding",
     ],
 )
@@ -385,9 +377,8 @@ def test_map_keys(make_map, expected):
     entries = array.to_pylist()[0]
     if expected == "dict":
         assert value == dict(entries)
-    elif expected in ("time-tz", "zone"):
-        assert isinstance(value, list)
-        assert len(value) == len(entries)
+    elif expected == "colliding-zone":
+        assert value == entries
     else:
         assert value == expected
 
@@ -422,3 +413,106 @@ def test_timestamp_with_time_zone_is_utc():
     array = pa.array([0], pa.timestamp("us", tz="UTC"))
     [value] = _read(array)
     assert value.tzinfo is UTC
+
+
+@pytest.mark.parametrize(
+    ("make_array", "metadata", "received"),
+    [
+        (lambda: _opaque("hugeint", pa.binary(16), b"\xff" * 16), None, -1),
+        (lambda: _opaque("uhugeint", pa.binary(16), b"\xff" * 16), None, 2**128 - 1),
+        (lambda: _opaque("bignum", pa.binary(), b"\x7f\xff\xfe\xfe"), None, -1),
+        (
+            lambda: _opaque("time_tz", pa.binary(8), b"\xff\xe0\x00\x00\x00\x00\x00\x00"),
+            None,
+            datetime(2024, 1, 1, tzinfo=UTC).timetz(),
+        ),
+        (lambda: _opaque("bit", pa.binary(), b"\x05\xfd"), None, "101"),
+        (
+            lambda: pa.ExtensionArray.from_storage(
+                pa.uuid(), pa.array([b"\x00" * 16], pa.binary(16))
+            ),
+            None,
+            uuid.UUID(int=0),
+        ),
+        (
+            lambda: pa.ExtensionArray.from_storage(pa.json_(), pa.array(['{"a": 1}'])),
+            None,
+            '{"a": 1}',
+        ),
+        (lambda: _interval(1, 2, 3000), None, pa.MonthDayNano([1, 2, 3000])),
+        (lambda: pa.array([1], pa.timestamp("ns")), None, 1),
+        (lambda: pa.array([1], pa.time64("ns")), None, 1),
+        (lambda: pa.array([0.1], pa.float32()), None, 0.10000000149011612),
+        (lambda: pa.array([b"\x01"]), {b"ATHENA:type": b"GEOMETRY"}, b"\x01"),
+    ],
+    ids=[
+        "hugeint",
+        "uhugeint",
+        "bignum",
+        "time-tz",
+        "bit",
+        "uuid",
+        "json",
+        "interval",
+        "timestamp-ns",
+        "time-ns",
+        "float",
+        "geometry",
+    ],
+)
+def test_conversion_functions_receive_plain_values(make_array, metadata, received):
+    # The documented input of a conversion function of each type.
+    array = make_array()
+    name = (metadata or {}).get(b"ATHENA:type", b"").decode().lower() or None
+    values = []
+
+    def record(value):
+        values.append(value)
+        return value
+
+    converter = StreamConverter()
+    [field_name] = [
+        name
+        or {
+            "hugeint": "hugeint",
+            "uhugeint": "uhugeint",
+            "bignum": "bignum",
+            "time_tz": "time with time zone",
+            "bit": "bit",
+        }.get(getattr(array.type, "type_name", ""))
+        or {
+            "extension<arrow.uuid>": "uuid",
+            "extension<arrow.json>": "json",
+            "month_day_nano_interval": "interval",
+            "timestamp[ns]": "timestamp_ns",
+            "time64[ns]": "time_ns",
+            "float": "float",
+        }[str(array.type)]
+    ]
+    converter.set(field_name, record)
+    _read(array, metadata, converter)
+    assert values == [received]
+    assert type(values[0]) is type(received)
+
+
+def test_custom_conversion_applies_to_nested_values():
+    hugeint = _opaque("hugeint", pa.binary(16), b"\x02" + b"\x00" * 15)
+    array = pa.ListArray.from_arrays(pa.array([0, 1], pa.int32()), hugeint)
+    converter = DefaultStreamTypeConverter()
+    converter.set("hugeint", int)
+    assert _read(array, converter=converter) == [[2]]
+    assert type(_read(array, converter=converter)[0][0]) is int
+
+
+def test_custom_key_conversion_to_unhashable_keeps_pairs():
+    converter = DefaultStreamTypeConverter()
+    converter.set("varchar", list)
+    array = pa.MapArray.from_arrays([0, 1], pa.array(["k"]), pa.array([1], pa.int32()))
+    assert _read(array, converter=converter) == [[(["k"], 1)]]
+
+
+def test_type_name_comes_from_the_field_metadata():
+    # DuckDB names a list LIST, which is the "array" of GetQueryResults.
+    converter = StreamConverter({"array": len})
+    array = pa.array([[1, 2]], pa.list_(pa.int32()))
+    assert _read(array, {b"ATHENA:type": b"LIST"}, converter) == [2]

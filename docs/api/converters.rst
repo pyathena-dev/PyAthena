@@ -25,6 +25,21 @@ Result type names in ``cursor.description`` are lowercase base names, such as
 .. autoclass:: pyathena.converter.DefaultTypeConverter
    :members:
 
+Result Stream Converters
+------------------------
+
+With ``result_fetcher="GetQueryResultStream"``, the row cursors read typed Arrow
+values instead of text, and convert them with a stream converter, given to
+``connect()`` or ``cursor()`` as ``stream_converter``.
+
+.. automodule:: pyathena.stream.converter
+
+.. autoclass:: pyathena.stream.converter.StreamConverter
+   :members:
+
+.. autoclass:: pyathena.stream.converter.DefaultStreamTypeConverter
+   :members:
+
 Parameter Formatters
 --------------------
 

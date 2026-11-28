@@ -37,6 +37,7 @@ from pyathena.polars.async_cursor import AsyncPolarsCursor
 from pyathena.polars.cursor import PolarsCursor
 from pyathena.s3fs.async_cursor import AsyncS3FSCursor
 from pyathena.s3fs.cursor import S3FSCursor
+from pyathena.stream.converter import StreamConverter
 from tests.pyathena.util import (
     EVENT_TIMEOUT,
     FAILED_EXECUTION_RESPONSES,
@@ -333,6 +334,16 @@ def test_async_cursor_reads_get_query_result_stream(cursor_class, expected):
         cursor.close(wait=True)
     assert _row_source(requests) == "GetQueryResultStream"
     assert values == expected
+
+
+@pytest.mark.parametrize("given_to", ["connect", "cursor"])
+def test_stream_converter_reaches_the_result_set(given_to):
+    converter = StreamConverter({"integer": lambda value: value * 10})
+    conn = _connection(**({"stream_converter": converter} if given_to == "connect" else {}))
+    cursor = conn.cursor(**({"stream_converter": converter} if given_to == "cursor" else {}))
+    with _answered(conn, None, engine_version=ATHENA_DUCKDB):
+        cursor.execute("SELECT 1", result_fetcher="GetQueryResultStream")
+        assert cursor.fetchall() == [(10,), (20,)]
 
 
 def test_auto_reads_get_query_results_on_duckdb():

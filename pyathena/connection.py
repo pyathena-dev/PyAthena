@@ -37,6 +37,7 @@ from pyathena.error import NotSupportedError, ProgrammingError
 from pyathena.formatter import Formatter
 from pyathena.glue import GlueMetadataClient
 from pyathena.result_fetcher import ResultFetcher, validate_result_fetcher
+from pyathena.stream.converter import StreamConverter
 from pyathena.util import RetryConfig, _get_error_code, retry_api_call, warn_deprecated
 
 if TYPE_CHECKING:
@@ -187,6 +188,7 @@ class Connection(Generic[ConnectionCursor]):
         engine_version: str | None = ...,
         engine_profiles: Iterable[EngineProfile] | None = ...,
         result_fetcher: ResultFetcher = ...,
+        stream_converter: StreamConverter | None = ...,
         **kwargs,
     ) -> None: ...
 
@@ -225,6 +227,7 @@ class Connection(Generic[ConnectionCursor]):
         engine_version: str | None = ...,
         engine_profiles: Iterable[EngineProfile] | None = ...,
         result_fetcher: ResultFetcher = ...,
+        stream_converter: StreamConverter | None = ...,
         **kwargs,
     ) -> None: ...
 
@@ -262,6 +265,7 @@ class Connection(Generic[ConnectionCursor]):
         engine_version: str | None = None,
         engine_profiles: Iterable[EngineProfile] | None = None,
         result_fetcher: ResultFetcher = "auto",
+        stream_converter: StreamConverter | None = None,
         **kwargs,
     ) -> None:
         """Initialize a new Athena database connection.
@@ -338,9 +342,14 @@ class Connection(Generic[ConnectionCursor]):
                 The connection uses each one wherever it would use the built-in
                 profile of that engine.
             result_fetcher: Where the result sets of the cursors read the rows of
-                the queries from: ``"auto"``, ``"GetQueryResults"``, or ``"S3"``
-                (see :mod:`pyathena.result_fetcher`). ``cursor()`` and
-                ``execute()`` can override it.
+                the queries from: ``"auto"``, ``"GetQueryResults"``,
+                ``"GetQueryResultStream"``, or ``"S3"`` (see
+                :mod:`pyathena.result_fetcher`). ``cursor()`` and ``execute()``
+                can override it.
+            stream_converter: Converter of the values that the cursors read from
+                ``GetQueryResultStream`` (see :mod:`pyathena.stream.converter`). If
+                None, the default of each cursor class. ``cursor()`` can override
+                it.
             **kwargs: Additional arguments passed to boto3 Session and client.
 
         Raises:
@@ -467,6 +476,7 @@ class Connection(Generic[ConnectionCursor]):
         self._s3_client_lock = threading.Lock()
         self._s3_client: BaseClient | None = None
         self._converter = converter
+        self._stream_converter = stream_converter
         if formatter is not None or (cursor_kwargs or {}).get("formatter") is not None:
             warn_deprecated(_FORMATTER_DEPRECATION)
         self._formatter = formatter
@@ -960,6 +970,11 @@ class Connection(Generic[ConnectionCursor]):
         converter = kwargs.pop("converter", self._converter)
         if not converter:
             converter = _cursor.get_default_converter(kwargs.get("unload", False))
+        # Passed only when given, so that a custom cursor class with the earlier
+        # parameters still works without the option.
+        stream_converter = kwargs.pop("stream_converter", self._stream_converter)
+        if stream_converter is not None:
+            kwargs["stream_converter"] = stream_converter
         return _cursor(
             connection=self,
             converter=converter,

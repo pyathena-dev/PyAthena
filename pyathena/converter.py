@@ -738,7 +738,9 @@ _DEFAULT_CONVERTERS: dict[str, Callable[[str | None], Any | None]] = {
 # DECIMAL(10,2), INTEGER[], INTEGER[3], STRUCT(a INTEGER), and MAP(VARCHAR, INTEGER).
 _LIST_TYPE_PATTERN: re.Pattern[str] = re.compile(r".+\[\d*\]", re.DOTALL)
 _PARAMETERIZED_TYPE_PATTERN: re.Pattern[str] = re.compile(r"([a-z_]+)\s*\(.*\)", re.DOTALL)
-_TYPE_NAME_ALIASES: dict[str, str] = {"tuple": "struct"}
+# DuckDB's names that GetQueryResultStream gives in the ATHENA:type field metadata,
+# where GetQueryResults gives other names: TUPLE for a STRUCT, and LIST for INTEGER[].
+_TYPE_NAME_ALIASES: dict[str, str] = {"tuple": "struct", "list": "array"}
 
 
 def _canonicalize_type_name(type_: str) -> str:

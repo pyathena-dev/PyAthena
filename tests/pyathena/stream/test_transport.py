@@ -15,7 +15,7 @@ from botocore.response import StreamingBody
 from urllib3.exceptions import ProtocolError
 
 from pyathena.error import OperationalError
-from pyathena.result_stream import ResultStream
+from pyathena.stream.transport import ResultStream
 from pyathena.util import RetryConfig
 from tests.pyathena.util import EVENT_TIMEOUT
 

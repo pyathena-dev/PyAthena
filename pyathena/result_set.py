@@ -21,8 +21,8 @@ from pyathena.converter import Converter, DefaultTypeConverter, canonicalize_col
 from pyathena.error import DataError, OperationalError, ProgrammingError
 from pyathena.model import AthenaQueryExecution
 from pyathena.result_fetcher import ResultFetcher, select_result_fetcher
-from pyathena.result_stream import ResultStream
-from pyathena.stream_converter import column_reader
+from pyathena.stream.converter import DefaultStreamTypeConverter, StreamConverter
+from pyathena.stream.transport import ResultStream
 from pyathena.util import RetryConfig, override, parse_output_location, retry_api_call
 
 if TYPE_CHECKING:
@@ -421,6 +421,7 @@ class AthenaResultSet(CursorIterator):
         _pre_fetch: bool = True,
         result_set_type_hints: dict[str | int, str] | None = None,
         result_fetcher: ResultFetcher = "auto",
+        stream_converter: StreamConverter | None = None,
     ) -> None:
         """Initialize the result set and fetch the first page if the query succeeded.
 
@@ -439,6 +440,8 @@ class AthenaResultSet(CursorIterator):
                 keyed by column name (case-insensitive) or zero-based column index.
             result_fetcher: Where to read the rows from; see
                 :mod:`pyathena.result_fetcher`.
+            stream_converter: The converter of the values read from
+                ``GetQueryResultStream``. If None, ``DefaultStreamTypeConverter``.
 
         Raises:
             ProgrammingError: If ``query_execution`` is not given, or the result
@@ -483,6 +486,9 @@ class AthenaResultSet(CursorIterator):
         # The GetQueryResultStream result while it has rows to read; None before the
         # first fetch and once the stream is exhausted or the result set is closed.
         self._result_stream: ResultStream | None = None
+        self._stream_converter: StreamConverter = (
+            stream_converter if stream_converter is not None else DefaultStreamTypeConverter()
+        )
         # The functions that read the columns of the stream, from its first batch.
         self._stream_column_readers: list[Callable[[Any], list[Any]]] | None = None
 
@@ -1206,8 +1212,8 @@ class AthenaResultSet(CursorIterator):
         """Buffer the rows of the next record batch of the result stream that has any.
 
         The stream is closed once exhausted, and later fetches buffer nothing. The
-        values are read as :mod:`pyathena.stream_converter` converts them; the
-        converter of the result set does not apply.
+        values are converted by the stream converter of the result set, not by its
+        converter of ``GetQueryResults`` text.
 
         Raises:
             OperationalError: If reading the stream fails.
@@ -1250,10 +1256,13 @@ class AthenaResultSet(CursorIterator):
             batch: A record batch of the stream.
 
         Returns:
-            The function of each column; see :func:`pyathena.stream_converter.column_reader`.
+            The function of each column; see
+            :meth:`pyathena.stream.converter.StreamConverter.column_reader`.
         """
         if self._stream_column_readers is None:
-            self._stream_column_readers = [column_reader(f) for f in batch.schema]
+            self._stream_column_readers = [
+                self._stream_converter.column_reader(f) for f in batch.schema
+            ]
         return self._stream_column_readers
 
     def _close_result_stream(self) -> None:
