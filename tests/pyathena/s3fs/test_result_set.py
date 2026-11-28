@@ -5,13 +5,13 @@
 #
 # SPDX-License-Identifier: MIT
 
-import warnings
 from collections.abc import Iterator
 from io import BytesIO
 from typing import Any
 from unittest.mock import MagicMock, patch
 
 import pytest
+from fsspec import AbstractFileSystem
 
 from pyathena.error import OperationalError
 from pyathena.filesystem.s3 import S3FileSystem
@@ -49,13 +49,14 @@ def _result_set(
     stream=None,
     block_size=None,
     filesystem_class=None,
+    connection=None,
 ):
     if filesystem_class is None:
         stream = stream or BytesIO(data.encode())
         filesystem = MagicMock()
         filesystem._open.return_value = stream
         filesystem_class = MagicMock(return_value=filesystem)
-    connection = mock_connection()
+    connection = connection or mock_connection()
     connection.s3_client.head_object.return_value = {"ContentLength": len(data.encode())}
     connection.client.get_query_results.return_value = {
         "ResultSet": {
@@ -100,6 +101,22 @@ class _UserS3FileSystem(S3FileSystem):
     """A user's subclass, whose own cache settings apply."""
 
 
+class _KeywordFileSystem(AbstractFileSystem):
+    """A user's filesystem that is not PyAthena's and requires the documented keywords."""
+
+    protocol = "keyword-test"
+    data = b""
+
+    def __init__(self, *, client, retry_config, default_block_size):
+        super().__init__()
+        self.client = client
+        self.retry_config = retry_config
+        self.default_block_size = default_block_size
+
+    def _open(self, path, mode="rb", **kwargs):
+        return BytesIO(self.data)
+
+
 class _FailingCSVReader(_TupleCSVReader):
     """A reader that fails to read the header row."""
 
@@ -125,8 +142,6 @@ class TestAthenaS3FSResultSet:
         ],
         ids=["default", "aio", "block_size", "subclass"],
     )
-    # The subclass receives the deprecated connection argument (see test_filesystem_client).
-    @pytest.mark.filterwarnings("ignore:The connection argument:DeprecationWarning")
     def test_csv_open_options(self, block_size, filesystem_class, prefetch):
         """PyAthena's filesystems read the CSV result in 32 MiB blocks with the background
         cache, which keeps two blocks, unless block_size is given.
@@ -153,29 +168,54 @@ class TestAthenaS3FSResultSet:
             assert "block_size" not in options
 
     @pytest.mark.parametrize(
-        ("filesystem_class", "deprecated"),
-        [(S3FileSystem, False), (AioS3FileSystem, False), (_UserS3FileSystem, True)],
+        "filesystem_class",
+        [S3FileSystem, AioS3FileSystem, _UserS3FileSystem],
         ids=["default", "aio", "subclass"],
     )
-    def test_filesystem_client(self, filesystem_class, deprecated):
-        """PyAthena's filesystems read the results with the connection's S3 client,
-        without the deprecated connection argument.
-
-        Another filesystem_class still receives the connection until the next
-        major version.
+    def test_filesystem_client(self, filesystem_class):
+        """Every filesystem_class reads the results with the connection's S3 client
+        and retry policy, given as client and retry_config (GH-1386).
         """
         data = "null_col,empty_col,value_col\n,,a\n"
-        with (
-            patch.object(
-                filesystem_class, "_open", autospec=True, return_value=BytesIO(data.encode())
-            ),
-            warnings.catch_warnings(record=True) as record,
+        with patch.object(
+            filesystem_class, "_open", autospec=True, return_value=BytesIO(data.encode())
         ):
-            warnings.simplefilter("always", DeprecationWarning)
             result_set, _ = _result_set(data, None, filesystem_class=filesystem_class)
         with result_set:
+            assert type(result_set._fs) is filesystem_class
             assert result_set._fs.core.client is result_set.connection.s3_client
-        assert any(issubclass(w.category, DeprecationWarning) for w in record) is deprecated
+            assert result_set._fs.core.retry_config is result_set.connection.retry_config
+
+    @pytest.mark.parametrize(
+        ("block_size", "expected"),
+        [(None, AthenaS3FSResultSet.DEFAULT_BLOCK_SIZE), (5 * 2**20, 5 * 2**20)],
+        ids=["default", "block_size"],
+    )
+    def test_other_filesystem_class(self, block_size, expected):
+        """A filesystem class that is not PyAthena's gets the documented keywords and no
+        others, and each result set gets its own instance (GH-1386).
+        """
+        data = "null_col,empty_col,value_col\n,,a\n"
+        connection = mock_connection()
+        with patch.object(_KeywordFileSystem, "data", data.encode()):
+            result_sets = [
+                _result_set(
+                    data,
+                    None,
+                    block_size=block_size,
+                    filesystem_class=_KeywordFileSystem,
+                    connection=connection,
+                )[0]
+                for _ in range(2)
+            ]
+        first, second = (result_set._fs for result_set in result_sets)
+        assert first is not second
+        assert first.client is connection.s3_client
+        assert first.retry_config is connection.retry_config
+        assert first.default_block_size == expected
+        for result_set in result_sets:
+            with result_set:
+                assert result_set.fetchall() == [(None, None, "a")]
 
     def test_reader_closes_at_end_of_results(self):
         """The reader is closed once every row has been read, before close().

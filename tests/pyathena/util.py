@@ -763,12 +763,12 @@ def read_query(name, **kwargs):
 
 
 def cached_file_systems(connection):
-    """Return the filesystems in the fsspec instance cache that hold the connection."""
+    """Return the filesystems in the fsspec instance cache that hold the connection's client."""
     return [
         fs
         for cls in (S3FileSystem, AioS3FileSystem)
         for fs in cls._cache.values()
-        if fs.storage_options.get("connection") is connection
+        if fs.storage_options.get("client") is connection.s3_client
     ]
 
 

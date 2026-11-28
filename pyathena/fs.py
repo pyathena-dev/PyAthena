@@ -38,12 +38,13 @@ def s3_filesystem(
 ) -> AbstractFileSystem:
     """Create an S3 filesystem with the S3 client and retry policy of a connection.
 
-    The filesystem borrows ``connection.s3_client``, which the connection
-    shares with its result sets, and uses ``connection.retry_config``. A
-    policy with the default ``exceptions`` also retries the transient S3 error
-    codes (:attr:`~pyathena.filesystem.s3_core.S3Core.RETRY_ERROR_CODES`).
-    Closing the filesystem does not close the client. A filesystem created
-    this way cannot be pickled; see :class:`~pyathena.filesystem.s3.S3FileSystem`.
+    The filesystem is given ``connection.s3_client``, which the connection
+    shares with its result sets, as ``client`` and ``connection.retry_config``
+    as ``retry_config``. PyAthena's filesystems borrow the client: closing
+    them does not close it, and they cannot be pickled; see
+    :class:`~pyathena.filesystem.s3.S3FileSystem`. With a policy that has the
+    default ``exceptions``, they also retry the transient S3 error codes
+    (:attr:`~pyathena.filesystem.s3_core.S3Core.RETRY_ERROR_CODES`).
 
     Example:
         >>> from pyathena import connect
@@ -52,8 +53,9 @@ def s3_filesystem(
 
     Args:
         connection: The PyAthena connection.
-        filesystem_class: ``S3FileSystem``, ``AioS3FileSystem``, or a subclass of
-            either.
+        filesystem_class: ``S3FileSystem``, ``AioS3FileSystem``, or another
+            fsspec filesystem class that takes the ``client`` and
+            ``retry_config`` arguments.
         **kwargs: The other arguments of the filesystem, except the arguments
             from which it builds a client.
 
