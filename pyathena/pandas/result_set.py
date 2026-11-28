@@ -28,7 +28,7 @@ from fsspec import open as filesystem_open
 
 from pyathena import OperationalError
 from pyathena.arrow.reader import ParquetChunkReader
-from pyathena.arrow.util import get_chunks, to_column_info
+from pyathena.arrow.util import to_column_info
 from pyathena.converter import Converter, _parse_time_zone, _to_datetime_with_tz, _to_time
 from pyathena.error import DataError, ProgrammingError
 from pyathena.filesystem.s3 import S3FileSystem
@@ -45,15 +45,14 @@ from pyathena.stream.util import normalize_table
 from pyathena.util import RetryConfig, override, parse_output_location
 
 if TYPE_CHECKING:
-    from collections.abc import Generator
-
     from pandas import DataFrame, Series
     from pandas.io.parsers import TextFileReader
-    from pyarrow import RecordBatch, Schema, Table
+    from pyarrow import Table
     from pyarrow.parquet import FileMetaData
 
     from pyathena.connection import Connection
     from pyathena.stream.converter import StreamConverter
+    from pyathena.stream.reader import ResultStreamReader
 
 _logger = logging.getLogger(__name__)
 
@@ -587,6 +586,7 @@ class PandasDataFrameIterator(abc.Iterator):  # type: ignore[type-arg]
         csv_stream: IOBase | None = None,
         fetch_types: Mapping[Any, str] | None = None,
         closed: threading.Event | None = None,
+        stream_reader: ResultStreamReader | None = None,
     ) -> None:
         """Initialize the iterator.
 
@@ -600,6 +600,8 @@ class PandasDataFrameIterator(abc.Iterator):  # type: ignore[type-arg]
                 for NaT, instead of pandas ``Timestamp`` values.
             closed: Set when the result set that created the iterator is closed,
                 after which reads raise ``ProgrammingError``.
+            stream_reader: Optional reader of the result stream whose tables
+                ``reader`` converts, owned and closed by this iterator.
         """
         from pandas import DataFrame
 
@@ -609,6 +611,7 @@ class PandasDataFrameIterator(abc.Iterator):  # type: ignore[type-arg]
             self._reader = reader
         self._trunc_date = trunc_date
         self._csv_stream = csv_stream
+        self._stream_reader = stream_reader
         self._fetch_types: dict[Any, str] = dict(fetch_types or {})
         self._closed = closed
         # Whether a read raised, after which the position of the next chunk is unknown.
@@ -678,12 +681,18 @@ class PandasDataFrameIterator(abc.Iterator):  # type: ignore[type-arg]
 
         reader, self._reader = self._reader, iter(())
         csv_stream, self._csv_stream = self._csv_stream, None
+        stream_reader, self._stream_reader = self._stream_reader, None
         try:
             if isinstance(reader, (TextFileReader, GeneratorType)):
                 reader.close()
         finally:
-            if csv_stream is not None:
-                csv_stream.close()
+            try:
+                if csv_stream is not None:
+                    csv_stream.close()
+            finally:
+                # A generator that has not started does not close it.
+                if stream_reader is not None:
+                    stream_reader.close()
 
     def iterrows(self) -> Iterator[tuple[int, dict[str, Any]]]:
         """Iterate over rows as (index, row_dict) tuples.
@@ -1349,6 +1358,9 @@ class AthenaPandasResultSet(AthenaResultSet):
         # The whole-result dtypes of the columns of a chunked UNLOAD result that hold NULL.
         self._parquet_null_dtypes: dict[str, Any] = {}
         self._csv_stream: IOBase | None = None
+        # The reader of the result stream that the chunks read; None without chunks
+        # of the stream.
+        self._stream_reader: ResultStreamReader | None = None
         # The converters of the json columns that _read_csv() reads as text, keyed by label.
         self._csv_json_converters: dict[Any, _JSONConverter] = {}
         # The converters of the temporal columns that _read_csv() reads as text, keyed by
@@ -1390,7 +1402,12 @@ class AthenaPandasResultSet(AthenaResultSet):
                 self._df = trunc_date(result)
             else:
                 self._df_iter = PandasDataFrameIterator(
-                    result, trunc_date, self._csv_stream, self._fetch_types, self._closed_event
+                    result,
+                    trunc_date,
+                    self._csv_stream,
+                    self._fetch_types,
+                    self._closed_event,
+                    stream_reader=self._stream_reader,
                 )
         else:
             self._fetch_types = {}
@@ -2324,8 +2341,9 @@ class AthenaPandasResultSet(AthenaResultSet):
             raise ProgrammingError(f"chunksize must be a positive number, not {self._chunksize}.")
         # Before the stream is opened, so that nothing between the two keeps it open.
         names = self._get_column_names()
-        schema, first, others = self._open_stream_batches()
+        reader = self._open_stream_reader(self._chunksize)
         try:
+            schema = reader.schema
             # The columns of the stream, if the metadata of GetQueryResults describes
             # others.
             if len(names) != len(schema):
@@ -2337,37 +2355,32 @@ class AthenaPandasResultSet(AthenaResultSet):
                 if pa.types.is_date(field.type)
                 or (pa.types.is_timestamp(field.type) and field.type.unit != "ns")
             }
-            if first is None or self._chunksize is None:
-                table = pa.Table.from_batches([*([first] if first else []), *others], schema=schema)
-                return self._convert_stream_table(table, 0)
+            if self._chunksize is None or reader.is_empty:
+                return self._convert_stream_table(reader.read_all(), 0)
         except BaseException:
-            # The result set is not built, and cannot close the stream.
-            others.close()
+            # No result set or iterator has it to close.
+            reader.close()
             raise
-        return self._iter_stream_chunks(schema, first, others)
+        # The DataFrame iterator closes it.
+        self._stream_reader = reader
+        return self._iter_stream_chunks(reader)
 
-    def _iter_stream_chunks(
-        self, schema: Schema, first: RecordBatch, others: Generator[RecordBatch]
-    ) -> Iterator[DataFrame]:
-        """Convert the record batches of the result stream in chunks of ``chunksize`` rows.
+    def _iter_stream_chunks(self, reader: ResultStreamReader) -> Iterator[DataFrame]:
+        """Convert the tables of the result stream, of ``chunksize`` rows.
 
         Args:
-            schema: The schema of the stream.
-            first: The first record batch.
-            others: The other record batches, which are closed when the chunks end,
-                also on an exception.
+            reader: The reader of the stream, which is closed when the chunks end, also
+                on an exception.
 
         Yields:
             The DataFrames of the chunks, indexed from the position of their first row.
         """
         start = 0
-        try:
-            for table in get_chunks(chain([first], others), cast(int, self._chunksize)):
+        with reader:
+            for table in reader:
                 df = self._convert_stream_table(table, start)
                 start += len(df)
                 yield df
-        finally:
-            others.close()
 
     def _convert_stream_table(self, table: Table, start: int) -> DataFrame:
         """Convert a table of the result stream as ``pandas.read_parquet()`` converts one.

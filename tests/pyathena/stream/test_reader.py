@@ -88,6 +88,15 @@ class TestResultStreamReader:
         assert table.schema == _SCHEMA
         assert table.num_rows == 0
 
+    def test_close_while_reading(self, conn):
+        with answered_result_stream(conn, [], _data(1, 1, 1)) as requests:
+            reader = self._reader(conn, chunksize=1)
+            next(reader)
+            reader.close()
+            assert [body.closed for body in requests.bodies] == [True]
+            # The rows that are left are not read.
+            assert list(reader) == []
+
     def test_close_before_reading(self, conn):
         with answered_result_stream(conn, [], _data(1, 1)) as requests:
             reader = self._reader(conn, chunksize=1)

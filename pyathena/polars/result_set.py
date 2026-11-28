@@ -19,7 +19,7 @@ from collections.abc import Callable, Iterable, Iterator
 from contextlib import AbstractContextManager, nullcontext
 from functools import partial
 from io import BytesIO, StringIO
-from itertools import chain, islice, repeat
+from itertools import islice, repeat
 from types import GeneratorType
 from typing import (
     TYPE_CHECKING,
@@ -32,7 +32,6 @@ import fsspec
 
 from pyathena import OperationalError
 from pyathena.arrow.reader import ParquetChunkReader
-from pyathena.arrow.util import get_chunks
 from pyathena.converter import _TIMESTAMP_TYPES, Converter, _to_default
 from pyathena.error import DataError, ProgrammingError
 from pyathena.filesystem.s3 import S3FileSystem
@@ -50,13 +49,12 @@ from pyathena.stream.util import to_polars
 from pyathena.util import RetryConfig, override
 
 if TYPE_CHECKING:
-    from collections.abc import Generator
-
     import polars as pl
-    from pyarrow import RecordBatch, Schema, Table
+    from pyarrow import Table
 
     from pyathena.connection import Connection
     from pyathena.stream.converter import StreamConverter
+    from pyathena.stream.reader import ResultStreamReader
 
 _logger = logging.getLogger(__name__)
 
@@ -97,6 +95,7 @@ class PolarsDataFrameIterator(abc.Iterator):  # type: ignore[type-arg]
         converters: dict[str, Callable[[str | None], Any | None]],
         column_names: list[str],
         closed: threading.Event | None = None,
+        stream_reader: ResultStreamReader | None = None,
     ) -> None:
         """Initialize the iterator.
 
@@ -106,6 +105,8 @@ class PolarsDataFrameIterator(abc.Iterator):  # type: ignore[type-arg]
             column_names: List of column names in order.
             closed: Set when the result set that created the iterator is closed,
                 after which reads raise ``ProgrammingError``.
+            stream_reader: Optional reader of the result stream whose tables
+                ``reader`` converts, owned and closed by this iterator.
         """
         import polars as pl
 
@@ -116,6 +117,7 @@ class PolarsDataFrameIterator(abc.Iterator):  # type: ignore[type-arg]
         self._converters = converters
         self._column_names = column_names
         self._closed = closed
+        self._stream_reader = stream_reader
         # Whether a read raised, after which the position of the next chunk is unknown.
         self._read_failed = False
 
@@ -164,8 +166,14 @@ class PolarsDataFrameIterator(abc.Iterator):  # type: ignore[type-arg]
     def close(self) -> None:
         """Close the iterator and release resources; later reads get no chunks."""
         reader, self._reader = self._reader, iter(())
-        if isinstance(reader, GeneratorType):
-            reader.close()
+        stream_reader, self._stream_reader = self._stream_reader, None
+        try:
+            if isinstance(reader, GeneratorType):
+                reader.close()
+        finally:
+            # A generator that has not started does not close it.
+            if stream_reader is not None:
+                stream_reader.close()
 
     def iterrows(self) -> Iterator[tuple[int, dict[str, Any]]]:
         """Iterate over rows as (index, row_dict) tuples.
@@ -570,8 +578,10 @@ class AthenaPolarsResultSet(AthenaResultSet):
                 f"The options {', '.join(sorted(self._kwargs))} do not apply to "
                 "result_fetcher='GetQueryResultStream'."
             )
-        # The names of the columns of the DataFrames read from the result stream.
+        # The names of the columns of the DataFrames read from the result stream, and
+        # the reader of the stream that the chunks read.
         self._stream_column_names: list[str] | None = None
+        self._stream_reader: ResultStreamReader | None = None
         self._load_metadata()
         succeeded = self.state == AthenaQueryExecution.STATE_SUCCEEDED
         # The UNLOAD output that the reader found, for the read of the rows: the location,
@@ -594,7 +604,11 @@ class AthenaPolarsResultSet(AthenaResultSet):
                 self._df = result
             else:
                 self._df_iter = PolarsDataFrameIterator(
-                    result, {}, self._get_frame_column_names(), self._closed_event
+                    result,
+                    {},
+                    self._get_frame_column_names(),
+                    self._closed_event,
+                    stream_reader=self._stream_reader,
                 )
         elif succeeded and self._result_file_location:
             if self._chunksize is None:
@@ -1098,52 +1112,43 @@ class AthenaPolarsResultSet(AthenaResultSet):
             DataError: If a value cannot be converted; see
                 :func:`pyathena.stream.util.normalize_table`.
         """
-        import pyarrow as pa
-
         if self._chunksize is not None and self._chunksize < 1:
             raise ProgrammingError(f"chunksize must be a positive number, not {self._chunksize}.")
         # Before the stream is opened, so that nothing between the two keeps it open.
         names = self._get_frame_column_names()
-        schema, first, others = self._open_stream_batches()
+        reader = self._open_stream_reader(self._chunksize)
         try:
             # The columns of the stream, if the metadata of GetQueryResults describes
             # others.
-            if len(names) != len(schema):
-                names = schema.names
+            if len(names) != len(reader.schema):
+                names = reader.schema.names
             self._stream_column_names = names
-            if first is None or self._chunksize is None:
-                table = pa.Table.from_batches([*([first] if first else []), *others], schema=schema)
-                return to_polars(table, names)
+            if self._chunksize is None or reader.is_empty:
+                return to_polars(reader.read_all(), names)
         except BaseException:
-            # The result set is not built, and cannot close the stream.
-            others.close()
+            # No result set or iterator has it to close.
+            reader.close()
             raise
-        return self._iter_stream_chunks(schema, first, others, names)
+        # The DataFrame iterator closes it.
+        self._stream_reader = reader
+        return self._iter_stream_chunks(reader, names)
 
     def _iter_stream_chunks(
-        self,
-        schema: Schema,
-        first: RecordBatch,
-        others: Generator[RecordBatch],
-        names: list[str],
+        self, reader: ResultStreamReader, names: list[str]
     ) -> Iterator[pl.DataFrame]:
-        """Read the record batches of the result stream in chunks of ``chunksize`` rows.
+        """Read the tables of the result stream, of ``chunksize`` rows.
 
         Args:
-            schema: The schema of the stream.
-            first: The first record batch.
-            others: The other record batches, which are closed when the chunks end,
-                also on an exception.
+            reader: The reader of the stream, which is closed when the chunks end, also
+                on an exception.
             names: The names of the columns.
 
         Yields:
             The DataFrames of the chunks.
         """
-        try:
-            for table in get_chunks(chain([first], others), cast(int, self._chunksize)):
+        with reader:
+            for table in reader:
                 yield to_polars(table, names)
-        finally:
-            others.close()
 
     def _as_polars(self) -> pl.DataFrame:
         """Load query results as a Polars DataFrame.

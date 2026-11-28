@@ -748,6 +748,15 @@ class TestAthenaPolarsResultSetResultStream:
             cursor.execute("SELECT 1", result_fetcher="GetQueryResultStream")
         assert requests.bodies == []
 
+    def test_closing_the_chunks_releases_the_stream(self):
+        conn = placeholder_connection()
+        cursor = conn.cursor(PolarsCursor, chunksize=1)
+        with answered_result_stream(conn, _STREAM_COLUMNS, _stream_data(_STREAM_ROWS)) as requests:
+            cursor.execute("SELECT 1", result_fetcher="GetQueryResultStream")
+            # Closed before its first chunk, while the cursor is open.
+            cursor.result_set.iter_chunks().close()
+            assert [body.closed for body in requests.bodies] == [True]
+
     def test_result_without_rows_has_its_columns(self):
         conn = placeholder_connection()
         cursor = conn.cursor(PolarsCursor, chunksize=2)

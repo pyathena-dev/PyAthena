@@ -573,10 +573,8 @@ class AthenaArrowResultSet(AthenaResultSet):
         Raises:
             OperationalError: If reading the stream fails.
         """
-        import pyarrow as pa
-
-        schema, first, others = self._open_stream_batches()
-        return pa.Table.from_batches([*([first] if first else []), *others], schema=schema)
+        with self._open_stream_reader() as reader:
+            return reader.read_all()
 
     def _as_arrow(self) -> Table:
         """Read the result file, or the Parquet files of an UNLOAD result.
