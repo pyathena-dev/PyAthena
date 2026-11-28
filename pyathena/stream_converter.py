@@ -34,10 +34,11 @@ list of key-value tuples otherwise.
 from __future__ import annotations
 
 import json
+import re
 import struct
 from collections.abc import Callable
 from datetime import UTC, datetime, time, timedelta, timezone
-from decimal import Decimal
+from decimal import ROUND_CEILING, ROUND_FLOOR, ROUND_HALF_EVEN, Decimal
 from typing import TYPE_CHECKING, Any, cast
 
 if TYPE_CHECKING:
@@ -53,6 +54,8 @@ _EPOCH = datetime(1970, 1, 1)
 # The offset of a DuckDB TIME WITH TIME ZONE is stored as this bound minus the
 # offset in seconds, in the low 24 bits; the microseconds of the day are above it.
 _TIME_TZ_MAX_OFFSET = 16 * 60 * 60 - 1
+# The zone of an Arrow timestamp type that is a fixed UTC offset.
+_FIXED_OFFSET_PATTERN = re.compile(r"[+-]\d{2}:\d{2}")
 
 
 def column_reader(field: Field) -> Callable[[Array], list[Any]]:
@@ -64,7 +67,13 @@ def column_reader(field: Field) -> Callable[[Array], list[Any]]:
     Returns:
         A function from an array of the column to its Python values.
     """
+    import pyarrow as pa
+
     data_type = field.type
+    if pa.types.is_run_end_encoded(data_type):
+        # Decoded first, since run-end encoding cannot be cast.
+        values = column_reader(field.with_type(data_type.value_type))
+        return lambda array: values(pa.compute.run_end_decode(array))
     converter = _value_converter(field)
     cast_type = _readable_type(data_type)
     if converter is None and cast_type == data_type and not _contains_map(data_type):
@@ -126,7 +135,7 @@ def _value_converter(field: Field) -> _ValueConverter | None:
         return _format_time_ns
     if t.is_map(data_type):
         return _map_converter(data_type)
-    if t.is_list(data_type) or t.is_large_list(data_type) or t.is_fixed_size_list(data_type):
+    if _is_list(data_type):
         item = _value_converter(data_type.value_field)
         if item is None:
             return None
@@ -156,13 +165,39 @@ def _map_converter(data_type: DataType) -> _ValueConverter:
     """
     key = _value_converter(data_type.key_field) or _identity
     item = _value_converter(data_type.item_field) or _identity
-    if _is_dict_key(data_type.key_field):
-        return lambda value: {key(k): None if v is None else item(v) for k, v in value}
-    return lambda value: [(key(k), None if v is None else item(v)) for k, v in value]
+
+    def pairs(value: list[tuple[Any, Any]]) -> list[tuple[Any, Any]]:
+        return [(key(k), None if v is None else item(v)) for k, v in value]
+
+    if not _is_dict_key(data_type.key_field):
+        return pairs
+
+    def to_dict(value: list[tuple[Any, Any]]) -> dict[Any, Any] | list[tuple[Any, Any]]:
+        entries = pairs(value)
+        result = dict(entries)
+        # Keys that Python reads as equal, such as DuckDB's TIME 00:00:00 and
+        # 24:00:00, keep every entry as pairs.
+        return result if len(result) == len(entries) else entries
+
+    return to_dict
 
 
 def _identity(value: Any) -> Any:
     return value
+
+
+def _is_list(data_type: DataType) -> bool:
+    """Tell whether an Arrow type is a list type of any layout."""
+    import pyarrow as pa
+
+    t = pa.types
+    return bool(
+        t.is_list(data_type)
+        or t.is_large_list(data_type)
+        or t.is_fixed_size_list(data_type)
+        or t.is_list_view(data_type)
+        or t.is_large_list_view(data_type)
+    )
 
 
 def _readable_type(data_type: DataType) -> DataType:
@@ -190,6 +225,12 @@ def _readable_type(data_type: DataType) -> DataType:
         return pa.list_(data_type.value_field.with_type(_readable_type(data_type.value_type)))
     if t.is_large_list(data_type):
         return pa.large_list(data_type.value_field.with_type(_readable_type(data_type.value_type)))
+    if t.is_list_view(data_type):
+        return pa.list_view(data_type.value_field.with_type(_readable_type(data_type.value_type)))
+    if t.is_large_list_view(data_type):
+        return pa.large_list_view(
+            data_type.value_field.with_type(_readable_type(data_type.value_type))
+        )
     if t.is_fixed_size_list(data_type):
         return pa.list_(
             data_type.value_field.with_type(_readable_type(data_type.value_type)),
@@ -278,7 +319,8 @@ def _to_bignum(value: bytes) -> str:
     if negative:
         value = bytes(~b & 0xFF for b in value)
     magnitude = int.from_bytes(value[3:], "big")
-    return str(-magnitude if negative else magnitude)
+    # A Decimal has no limit on the digits of its text, unlike an int.
+    return str(Decimal(-magnitude if negative else magnitude))
 
 
 _OPAQUE_CONVERTERS: dict[str, _ValueConverter] = {
@@ -297,13 +339,21 @@ def _format_fraction(nanoseconds: int) -> str:
     return "." + f"{nanoseconds:09d}".rstrip("0")
 
 
+# DuckDB's infinite timestamps, which it writes as infinity and -infinity.
+_INFINITE_TIMESTAMPS: dict[int, str] = {2**63 - 1: "infinity", -(2**63 - 1): "-infinity"}
+
+
 def _format_timestamp_ns(value: int) -> str:
+    if value in _INFINITE_TIMESTAMPS:
+        return _INFINITE_TIMESTAMPS[value]
     seconds, nanoseconds = divmod(value, 1_000_000_000)
     moment = _EPOCH + timedelta(seconds=seconds)
     return f"{moment:%Y-%m-%d %H:%M:%S}{_format_fraction(nanoseconds)}"
 
 
 def _format_timestamptz_ns(value: int) -> str:
+    if value in _INFINITE_TIMESTAMPS:
+        return _INFINITE_TIMESTAMPS[value]
     return _format_timestamp_ns(value) + "+00"
 
 
@@ -355,17 +405,34 @@ def _to_shortest_float32(value: float) -> float:
         The float of the shortest text that reads back as the same 32-bit float, such
         as 0.1 for the 32-bit float nearest to 0.1.
     """
-    if value != value or value in (float("inf"), float("-inf")):
+    if value != value or value in (float("inf"), float("-inf")) or value == 0:
         return value
+    exact = Decimal(value)
     for digits in range(1, 10):
-        shortest = float(f"{value:.{digits}g}")
-        try:
-            if struct.unpack("f", struct.pack("f", shortest))[0] == value:
-                return shortest
-        except OverflowError:
-            # Rounded above the largest 32-bit float, as 3e+38 is for 3.4028235e+38.
-            continue
+        # The decimals of this many digits on either side of the value, and the
+        # nearest; the shortest text need not be the nearest decimal, as 1.2379401e27
+        # is not for 2**90.
+        quantum = Decimal(1).scaleb(exact.adjusted() - digits + 1)
+        candidates = sorted(
+            {
+                exact.quantize(quantum, rounding=rounding)
+                for rounding in (ROUND_HALF_EVEN, ROUND_FLOOR, ROUND_CEILING)
+            },
+            key=lambda candidate: abs(candidate - exact),
+        )
+        for candidate in candidates:
+            if _is_float32(float(candidate), value):
+                return float(candidate)
     return value
+
+
+def _is_float32(candidate: float, value: float) -> bool:
+    """Tell whether a float rounds to the same 32-bit float as ``value``."""
+    try:
+        return bool(struct.unpack("f", struct.pack("f", candidate))[0] == value)
+    except OverflowError:
+        # Beyond the largest 32-bit float, as 3e+38 is for 3.4028235e+38.
+        return False
 
 
 def _replace_utc(value: datetime) -> datetime:
@@ -419,7 +486,7 @@ def _is_dict_key(key_field: Field) -> bool:
         # An extension type that pyarrow does not know, read as its storage type.
         return False
     data_type = key_field.type
-    while pa.types.is_dictionary(data_type):
+    while pa.types.is_dictionary(data_type) or pa.types.is_run_end_encoded(data_type):
         data_type = data_type.value_type
     if isinstance(data_type, (pa.Bool8Type, pa.UuidType)):
         return True
@@ -428,7 +495,11 @@ def _is_dict_key(key_field: Field) -> bool:
     if isinstance(data_type, pa.BaseExtensionType):
         return False
     t = pa.types
-    if t.is_timestamp(data_type) and data_type.tz not in (None, "UTC", "+00:00"):
+    if t.is_timestamp(data_type) and not _is_fixed_zone(data_type.tz):
+        # A local time can repeat in a zone with daylight saving time.
+        return False
+    if t.is_duration(data_type) and data_type.unit == "ns":
+        # Read as Python timedeltas, which hold microseconds.
         return False
     return bool(
         t.is_integer(data_type)
@@ -448,6 +519,18 @@ def _is_dict_key(key_field: Field) -> bool:
         or t.is_duration(data_type)
         or t.is_interval(data_type)
     )
+
+
+def _is_fixed_zone(zone: str | None) -> bool:
+    """Tell whether the zone of an Arrow timestamp type has one fixed offset.
+
+    Args:
+        zone: The zone: None, ``UTC``, an offset such as ``+05:30``, or a zone name.
+
+    Returns:
+        Whether every local time of the zone is one instant.
+    """
+    return zone is None or zone == "UTC" or bool(_FIXED_OFFSET_PATTERN.fullmatch(zone))
 
 
 def _value_type(data_type: DataType) -> DataType:

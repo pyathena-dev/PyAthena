@@ -2458,9 +2458,11 @@ class TestCursorAthenaDuckDB:
             cursor.execute(query, result_fetcher="GetQueryResultStream")
             names = [d[0] for d in cursor.description]
             actual = cursor.fetchall()
-            assert dict(zip(names, actual[0], strict=True)) == dict(
-                zip(names, expected[0], strict=True)
-            )
+            # repr() tells apart the types, such as Decimal and int, the sign of a
+            # zero, and the time zones.
+            assert {n: repr(v) for n, v in zip(names, actual[0], strict=True)} == {
+                n: repr(v) for n, v in zip(names, expected[0], strict=True)
+            }
 
     @requires_duckdb
     def test_get_query_result_stream_nested_values(self):
@@ -2477,12 +2479,17 @@ class TestCursorAthenaDuckDB:
                 """,
                 result_fetcher="GetQueryResultStream",
             )
-            assert cursor.fetchall() == [
-                (
-                    [Decimal(1), None],
-                    {"u": "6fa459ea-ee8a-3ca4-894e-db77e160355e", "f": 0.1},
-                    {Decimal(1): "1 day"},
-                    # Aware times at one instant compare equal, so they are not dict keys.
-                    [(datetime(2024, 1, 1, 3, 4, 5, tzinfo=UTC).timetz(), 1)],
-                )
-            ]
+            rows = cursor.fetchall()
+            # repr() also checks the types, such as Decimal for HUGEINT.
+            assert repr(rows) == repr(
+                [
+                    (
+                        [Decimal(1), None],
+                        {"u": "6fa459ea-ee8a-3ca4-894e-db77e160355e", "f": 0.1},
+                        {Decimal(1): "1 day"},
+                        # Aware times at one instant compare equal, so they are not
+                        # dict keys.
+                        [(datetime(2024, 1, 1, 3, 4, 5, tzinfo=UTC).timetz(), 1)],
+                    )
+                ]
+            )

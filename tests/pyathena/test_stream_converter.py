@@ -6,12 +6,17 @@
 # SPDX-License-Identifier: MIT
 
 from datetime import UTC, datetime
+from decimal import Decimal
 
 import pyarrow as pa
 import pytest
 
 from pyathena.converter import DefaultTypeConverter
 from pyathena.stream_converter import column_reader
+
+
+def datetime_utc(*args):
+    return datetime(*args, tzinfo=UTC)
 
 
 def _read(array, metadata=None):
@@ -178,6 +183,24 @@ _SAME_VALUES = [
     (lambda: pa.array([1e-45], pa.float32()), "float", "1e-45"),
     (lambda: pa.array([123456.7], pa.float32()), "float", "123456.7"),
     (lambda: pa.array([float("inf")], pa.float32()), "float", "inf"),
+    (lambda: pa.array([-0.0], pa.float32()), "float", "-0.0"),
+    # The shortest text is not always the nearest decimal of its length.
+    (lambda: pa.array([2.0**90], pa.float32()), "float", "1.2379401e+27"),
+    (lambda: pa.array([2**63 - 1], pa.timestamp("ns")), "timestamp_ns", "infinity"),
+    (lambda: pa.array([-(2**63 - 1)], pa.timestamp("ns")), "timestamp_ns", "-infinity"),
+    (
+        lambda: pa.array([2**63 - 1], pa.timestamp("ns", tz="UTC")),
+        "timestamptz_ns",
+        "infinity",
+    ),
+    # More digits than Python writes for an int by default (4,300).
+    (
+        lambda: _opaque(
+            "bignum", pa.binary(), b"\x80" + (2000).to_bytes(2, "big") + b"\xff" * 2000
+        ),
+        "bignum",
+        str(Decimal(int.from_bytes(b"\xff" * 2000, "big"))),
+    ),
 ]
 
 
@@ -186,9 +209,8 @@ def test_values_match_get_query_results(make_array, type_, text):
     array = make_array()
     expected = DefaultTypeConverter().convert(type_, text)
     [value] = _read(array)
-    assert (value, type(value)) == (expected, type(expected))
-    if isinstance(expected, datetime) or hasattr(expected, "utcoffset"):
-        assert value.utcoffset() == expected.utcoffset()
+    # repr() tells apart the types, the sign of a zero, and the time zones.
+    assert repr(value) == repr(expected)
 
 
 @pytest.mark.parametrize(
@@ -209,6 +231,15 @@ def test_geometry_is_escaped_text(value, text):
         DefaultTypeConverter().convert("geometry", text)
     ]
     assert _read(array, {b"ATHENA:type": b"BLOB"}) == [value]
+    # Nested fields carry their own metadata.
+    struct = pa.StructArray.from_arrays(
+        [array, array],
+        fields=[
+            pa.field("g", pa.binary(), metadata={b"ATHENA:type": b"GEOMETRY"}),
+            pa.field("b", pa.binary(), metadata={b"ATHENA:type": b"BLOB"}),
+        ],
+    )
+    assert _read(struct) == [{"g": text, "b": value}]
 
 
 def test_values_in_nested_types():
@@ -232,10 +263,25 @@ def test_values_in_nested_types():
         pa.array([0], pa.int32()), pa.array([1], pa.time64("ns"))
     )
     assert _read(dictionary) == ["00:00:00.000000001"]
+    run_end = pa.RunEndEncodedArray.from_arrays(
+        pa.array([2], pa.int32()), pa.array([1], pa.time64("ns"))
+    )
+    assert _read(run_end) == ["00:00:00.000000001"] * 2
+    uuid_type = pa.uuid()
+    list_view = pa.ListViewArray.from_arrays(
+        pa.array([0], pa.int32()),
+        pa.array([1], pa.int32()),
+        pa.ExtensionArray.from_storage(uuid_type, pa.array([b"\x00" * 16], pa.binary(16))),
+    )
+    assert _read(list_view) == [["00000000-0000-0000-0000-000000000000"]]
 
 
 def _map(keys, values=("v",)):
     return pa.MapArray.from_arrays([0, len(keys)], keys, pa.array(list(values)))
+
+
+def _keys(type_, values):
+    return pa.array(values, type_)
 
 
 @pytest.mark.parametrize(
@@ -248,14 +294,33 @@ def _map(keys, values=("v",)):
             ),
             {"00000000-0000-0000-0000-000000000000": "v"},
         ),
-        (lambda: _map(pa.array([1000], pa.time64("ns"))), {"00:00:00.000001": "v"}),
+        (lambda: _map(_keys(pa.time64("ns"), [1000])), {"00:00:00.000001": "v"}),
         (lambda: _map(_opaque("hugeint", pa.binary(16), b"\x01" + b"\x00" * 15)), {1: "v"}),
-        (lambda: _map(pa.array([1], pa.timestamp("us", tz="UTC"))), "dict"),
+        (
+            lambda: _map(_keys(pa.timestamp("us", tz="UTC"), [0])),
+            {datetime_utc(1970, 1, 1): "v"},
+        ),
+        # A fixed offset has no repeated local time.
+        (
+            lambda: _map(_keys(pa.timestamp("us", tz="+05:30"), [0])),
+            "dict",
+        ),
+        (
+            lambda: pa.MapArray.from_arrays(
+                [0, 1],
+                pa.RunEndEncodedArray.from_arrays(pa.array([1], pa.int32()), pa.array([7])),
+                pa.array(["v"]),
+            ),
+            {7: "v"},
+        ),
         # Keys that are lists, or can collide.
-        (lambda: _map(pa.array([[1]], pa.list_(pa.int32()))), [([1], "v")]),
+        (
+            lambda: _map(_opaque("x", pa.list_(pa.int32()), [1])),
+            [([1], "v")],
+        ),
         (
             lambda: _map(_opaque("time_tz", pa.binary(8), b"\xff\xe0\x00\x00\x00\x00\x00\x00")),
-            "pairs",
+            "time-tz",
         ),
         (
             lambda: _map(
@@ -269,7 +334,8 @@ def _map(keys, values=("v",)):
             [(1, "v")],
         ),
         (lambda: _map(pa.ExtensionArray.from_storage(pa.json_(), pa.array(["1"]))), [(1, "v")]),
-        (lambda: _map(pa.array([1], pa.timestamp("us", tz="America/New_York"))), "pairs"),
+        (lambda: _map(_keys(pa.timestamp("us", tz="America/New_York"), [0])), "zone"),
+        (lambda: _map(_keys(pa.duration("ns"), [1000])), "duration-ns"),
         # An extension type that pyarrow does not know arrives as its storage, with
         # its name in the metadata of the key field.
         (
@@ -289,27 +355,36 @@ def _map(keys, values=("v",)):
             ),
             [(1, "v")],
         ),
+        # Keys that Python reads as equal keep every entry.
+        (lambda: _map(_keys(pa.time64("us"), [0, 86400000000]), ("a", "b")), "colliding"),
     ],
     ids=[
         "uuid",
         "time-ns",
         "hugeint",
         "timestamp-utc",
-        "list",
+        "timestamp-offset",
+        "run-end",
+        "opaque-list",
         "time-tz",
         "union",
         "json",
         "timestamp-zone",
+        "duration-ns",
         "unknown-extension",
+        "colliding",
     ],
 )
 def test_map_keys(make_map, expected):
     array = make_map()
     [value] = _read(array)
+    # The keys and items as pyarrow reads them, which each case converts or keeps.
+    entries = array.to_pylist()[0]
     if expected == "dict":
-        assert isinstance(value, dict)
-    elif expected == "pairs":
+        assert value == dict(entries)
+    elif expected in ("time-tz", "zone", "duration-ns", "colliding"):
         assert isinstance(value, list)
+        assert len(value) == len(entries)
     else:
         assert value == expected
 

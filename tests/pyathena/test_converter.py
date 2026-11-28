@@ -788,6 +788,12 @@ def test_to_time_with_tz_duckdb_offsets(value, expected):
             "2024-01-02 03:04:05.123456789-03:30",
             datetime(2024, 1, 2, 3, 4, 5, 123456, tzinfo=timezone(-timedelta(hours=3, minutes=30))),
         ),
+        (
+            "2024-01-02 03:04:05+15:59:59",
+            datetime(
+                2024, 1, 2, 3, 4, 5, tzinfo=timezone(timedelta(hours=15, minutes=59, seconds=59))
+            ),
+        ),
     ],
 )
 def test_to_datetime_with_tz_duckdb_offsets(value, expected):
