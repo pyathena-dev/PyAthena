@@ -1098,8 +1098,11 @@ class AthenaPolarsResultSet(AthenaResultSet):
         """
         import pyarrow as pa
 
-        schema, first, others = self._open_stream_batches()
+        if self._chunksize is not None and self._chunksize < 1:
+            raise ProgrammingError(f"chunksize must be a positive number, not {self._chunksize}.")
+        # Before the stream is opened, so that nothing between the two keeps it open.
         names = self._get_frame_column_names()
+        schema, first, others = self._open_stream_batches()
         # The columns of the stream, if the metadata of GetQueryResults describes others.
         if len(names) != len(schema):
             names = schema.names

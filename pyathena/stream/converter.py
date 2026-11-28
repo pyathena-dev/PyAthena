@@ -51,6 +51,7 @@ from typing import TYPE_CHECKING, Any, cast
 
 from pyathena.stream.reader import (
     decoder,
+    format_digits,
     format_fraction,
     format_interval,
     readable_type,
@@ -339,30 +340,6 @@ def _to_decimal(value: int) -> Decimal:
     return Decimal(value)
 
 
-def _to_digits(value: int) -> str:
-    """Write an int in decimal, beyond the digit limit of ``str(int)``.
-
-    ``str()`` refuses ints of more than 4,300 digits by default, and so does
-    ``Decimal(int)`` where the pure Python ``decimal`` module serves it.
-
-    Args:
-        value: The int.
-
-    Returns:
-        The decimal text.
-    """
-    sign, value = ("-", -value) if value < 0 else ("", value)
-    chunks = []
-    while value >= _DIGITS_CHUNK:
-        value, chunk = divmod(value, _DIGITS_CHUNK)
-        chunks.append(f"{chunk:018d}")
-    chunks.append(str(value))
-    return sign + "".join(reversed(chunks))
-
-
-_DIGITS_CHUNK = 10**18
-
-
 def _to_uuid_text(value: Any) -> str:
     return str(value)
 
@@ -486,7 +463,7 @@ def _to_utc(value: datetime) -> datetime:
 _DEFAULT_STREAM_CONVERTERS: dict[str, StreamConversion] = {
     "hugeint": _to_decimal,
     "uhugeint": _to_decimal,
-    "bignum": _to_digits,
+    "bignum": format_digits,
     "uuid": _to_uuid_text,
     "json": json.loads,
     "interval": format_interval,

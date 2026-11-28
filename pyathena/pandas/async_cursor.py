@@ -328,8 +328,8 @@ class AsyncPandasCursor(AsyncCursor):
             result_set_type_hints: Athena type signatures for complex-type columns,
                 keyed by column name (case-insensitive) or zero-based column index.
             result_fetcher: Where to read the rows from: ``"auto"``,
-                ``"GetQueryResults"``, or ``"S3"`` (see :mod:`pyathena.result_fetcher`);
-                the cursor's setting if None.
+                ``"GetQueryResults"``, ``"GetQueryResultStream"``, or ``"S3"`` (see
+                :mod:`pyathena.result_fetcher`); the cursor's setting if None.
             keep_default_na: Whether to keep default pandas NA values.
             na_values: Additional values to treat as NA.
             quoting: CSV quoting behavior (pandas csv.QUOTE_* constants).

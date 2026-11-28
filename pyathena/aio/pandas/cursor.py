@@ -183,8 +183,8 @@ class AioPandasCursor(WithAsyncFetch):
             result_set_type_hints: Athena type signatures for complex-type columns,
                 keyed by column name (case-insensitive) or zero-based column index.
             result_fetcher: Where to read the rows from: ``"auto"``,
-                ``"GetQueryResults"``, or ``"S3"`` (see :mod:`pyathena.result_fetcher`);
-                the cursor's setting if None.
+                ``"GetQueryResults"``, ``"GetQueryResultStream"``, or ``"S3"`` (see
+                :mod:`pyathena.result_fetcher`); the cursor's setting if None.
             options: Shared execution options as an
                 :class:`~pyathena.options.ExecuteOptions` instance. Individual
                 keyword arguments take precedence over ``options`` fields.

@@ -20,7 +20,8 @@ the field metadata, such as ``ATHENA:type``, as they are:
 - ``uuid``, ``json``, ``time with time zone``, ``bit``, ``bignum``: ``string``, the
   text that DuckDB writes, as ``GetQueryResults`` gives it
 - ``interval``: kept as ``month_day_nano_interval``; DuckDB's text in pandas and
-  Polars
+  Polars, with the limits of :func:`pyathena.stream.reader.format_interval` for a
+  time that DuckDB's writer wrapped around
 - ``geometry`` and other extension types: kept; their storage type, such as
   ``binary``, in pandas and Polars
 
@@ -37,7 +38,7 @@ from collections.abc import Callable, Iterator
 from decimal import Decimal
 from typing import TYPE_CHECKING, Any, Literal
 
-from pyathena.stream.reader import decoder, format_interval, format_time_tz
+from pyathena.stream.reader import decoder, format_digits, format_interval, format_time_tz
 
 if TYPE_CHECKING:
     import polars as pl
@@ -75,6 +76,9 @@ def normalize_table(table: Table, target: FrameTarget) -> Table:
     """
     import pyarrow as pa
 
+    if not table.num_columns:
+        # A table without columns keeps its number of rows only as it is.
+        return table
     columns = []
     fields = []
     for field, column in zip(table.schema, table.columns, strict=True):
@@ -121,8 +125,9 @@ def to_polars(table: Table, names: list[str]) -> pl.DataFrame:
     df = pl.from_arrow(normalized)
     assert isinstance(df, pl.DataFrame)
     exprs = []
-    for name, field in zip(names, table.schema, strict=True):
-        converted = _int128_expr(pl.col(name), field.type, df.schema[name])
+    for i, (name, field) in enumerate(zip(names, table.schema, strict=True)):
+        # By position: pl.col() reads a name such as "^x$" as a regular expression.
+        converted = _int128_expr(pl.nth(i), field.type, df.dtypes[i])
         if converted is not None:
             exprs.append(converted[0].alias(name))
     return df.with_columns(exprs) if exprs else df
@@ -212,7 +217,8 @@ def _normalize(array: Array, target: FrameTarget) -> Array | None:
             mask=_null_mask(array),
         )
     if t.is_struct(data_type):
-        children = [array.field(i) for i in range(data_type.num_fields)]
+        # The children of a NULL struct are NULL here, so their values are not read.
+        children = array.flatten()
         normalized = [_normalize(child, target) for child in children]
         if all(child is None for child in normalized):
             return None
@@ -237,6 +243,7 @@ def _normalize(array: Array, target: FrameTarget) -> Array | None:
             type=pa.map_(
                 data_type.key_field.with_type(keys.type),
                 data_type.item_field.with_type(items.type),
+                keys_sorted=data_type.keys_sorted,
             ),
             mask=_null_mask(array),
         )
@@ -268,8 +275,10 @@ def _normalize_opaque(array: Array, target: FrameTarget) -> Array | None:
         )
     if type_name == "time_tz":
         return _map_values(storage, format_time_tz, pa.string())
-    if type_name in ("bit", "bignum") and decode is not None:
-        return _map_values(storage, lambda v: str(decode(v)), pa.string())
+    if type_name == "bit" and decode is not None:
+        return _map_values(storage, decode, pa.string())
+    if type_name == "bignum" and decode is not None:
+        return _map_values(storage, lambda v: format_digits(decode(v)), pa.string())
     return None if target == "arrow" else storage
 
 
@@ -314,6 +323,7 @@ def _without_extension_names(field: Field) -> Field:
         data_type = pa.map_(
             _without_extension_names(data_type.key_field),
             _without_extension_names(data_type.item_field),
+            keys_sorted=data_type.keys_sorted,
         )
     metadata = {
         k: v for k, v in (field.metadata or {}).items() if not k.startswith(_EXTENSION_KEY_PREFIX)
@@ -325,8 +335,9 @@ def _without_extension_names(field: Field) -> Field:
 def _list_parts(array: Array) -> tuple[Array, Array]:
     """Get the offsets and the values of the lists or maps of an array.
 
-    The values of a slice of an array start at the first value of its first list,
-    so that the array is built again with its NULL values (see ``_null_mask()``).
+    The values are those of the lists of the array alone, also of a slice of it, so
+    that the values of other rows are not converted, and the offsets start at 0, so
+    that the array is built again with its NULL values (see ``_null_mask()``).
 
     Args:
         array: The array of lists or maps.
@@ -337,11 +348,11 @@ def _list_parts(array: Array) -> tuple[Array, Array]:
     import pyarrow.compute as pc
 
     offsets = array.offsets
-    first = offsets[0].as_py()
-    if not array.offset and not first:
-        return offsets, array.values
-    values = array.values.slice(first, offsets[-1].as_py() - first)
-    return pc.subtract(offsets, offsets[0]), values
+    first, last = offsets[0].as_py(), offsets[-1].as_py()
+    values = array.values
+    if not array.offset and not first and last == len(values):
+        return offsets, values
+    return pc.subtract(offsets, offsets[0]), values.slice(first, last - first)
 
 
 def _null_mask(array: Array) -> Array | None:

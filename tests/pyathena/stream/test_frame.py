@@ -18,6 +18,9 @@ _HUGEINT_MAX = b"\xff" * 15 + b"\x7f"
 _HUGEINT_MIN = b"\x00" * 15 + b"\x80"
 _MINUS_ONE = b"\xff" * 16
 _TWO = b"\x02" + b"\x00" * 15
+# The nanoseconds of an interval of 3,000,000 hours, which DuckDB's writer wraps around
+# the signed 64-bit nanoseconds of Arrow, leaving a count that is not whole microseconds.
+_WRAPPED = 3_000_000 * 3_600 * 10**9 - 2**64
 
 
 def _opaque(type_name, storage_type, values):
@@ -214,11 +217,32 @@ def test_normalize_table_writes_intervals_as_text(target):
 
 @pytest.mark.parametrize("target", ["pandas", "polars"])
 def test_normalize_table_rejects_wrapped_intervals(target):
-    # DuckDB's writer wraps a time beyond the nanoseconds that Arrow holds, which
-    # leaves a count that is not whole microseconds.
-    column = pa.array([pa.MonthDayNano([0, 0, 1])], pa.month_day_nano_interval())
+    column = pa.array([pa.MonthDayNano([0, 0, _WRAPPED])], pa.month_day_nano_interval())
     with pytest.raises(DataError):
         normalize_table(_table(column), target)
+
+
+@pytest.mark.parametrize("target", ["pandas", "polars"])
+def test_normalize_table_reads_only_the_values_of_its_rows(target):
+    interval = pa.month_day_nano_interval()
+    lists = pa.array(
+        [[pa.MonthDayNano([0, 1, 0])], [pa.MonthDayNano([0, 0, _WRAPPED])]], pa.list_(interval)
+    )
+    # A NULL struct whose child holds the wrapped interval.
+    structs = pa.StructArray.from_arrays(
+        [pa.array([pa.MonthDayNano([0, 1, 0]), pa.MonthDayNano([0, 0, _WRAPPED])], interval)],
+        names=["i"],
+        mask=pa.array([False, True]),
+    )
+    table = pa.table({"l": lists, "s": structs})
+    # The first row, as a chunk of one row takes it.
+    assert normalize_table(table.slice(0, 1), target).to_pylist() == [
+        {"l": ["1 day"], "s": {"i": "1 day"}}
+    ]
+    assert normalize_table(table.select(["s"]), target).column("s").to_pylist() == [
+        {"i": "1 day"},
+        None,
+    ]
 
 
 def test_normalize_table_keeps_other_columns_and_metadata():
@@ -244,6 +268,12 @@ def test_normalize_table_keeps_other_columns_and_metadata():
         ],
         metadata={b"k": b"v"},
     )
+    # Schema equality ignores the metadata of the fields.
+    assert [f.metadata for f in normalized.schema] == [
+        metadata,
+        {b"ARROW:extension:name": b"geoarrow.wkb"},
+        None,
+    ]
     assert normalized.schema.metadata == {b"k": b"v"}
     assert normalized.to_pylist() == [{"b": True, "g": b"\x01", "i": 1}]
 
@@ -261,8 +291,9 @@ def _nested_table():
             [
                 _uuid("00" * 16, "b07395cd80b543ec9f4f41a5b7f06d25", None, None),
                 _bool8(1, 0, 1, None),
+                _hugeint(_TWO, _MINUS_ONE, _TWO, None),
             ],
-            names=["u", "b"],
+            names=["u", "b", "h"],
             mask=pa.array([False, False, True, False]),
         ),
         "m": pa.MapArray.from_arrays(
@@ -271,10 +302,7 @@ def _nested_table():
             hugeint.slice(0, 4),
             mask=pa.array([False, False, True, False]),
         ),
-        "f": pa.FixedSizeListArray.from_arrays(
-            _uuid(*["00" * 16] * 6, "b07395cd80b543ec9f4f41a5b7f06d25", None),
-            2,
-        ),
+        "f": pa.FixedSizeListArray.from_arrays(_hugeint(*[_TWO] * 6, _HUGEINT_MAX, None), 2),
     }
     return pa.table(columns).slice(1)
 
@@ -283,25 +311,24 @@ def test_normalize_table_replaces_types_in_nested_types():
     normalized = normalize_table(_nested_table(), "arrow")
     assert [f.type for f in normalized.schema] == [
         pa.list_(pa.decimal256(39, 0)),
-        pa.struct([("u", pa.string()), ("b", pa.bool_())]),
+        pa.struct([("u", pa.string()), ("b", pa.bool_()), ("h", pa.decimal256(39, 0))]),
         pa.map_(pa.string(), pa.decimal256(39, 0)),
-        pa.list_(pa.string(), 2),
+        pa.list_(pa.decimal256(39, 0), 2),
     ]
     uuid = "b07395cd-80b5-43ec-9f4f-41a5b7f06d25"
-    zero = "00000000-0000-0000-0000-000000000000"
     assert normalized.to_pylist() == [
         {
             "l": [Decimal(2**127 - 1), None],
-            "s": {"u": uuid, "b": False},
+            "s": {"u": uuid, "b": False, "h": Decimal(-1)},
             "m": [("b", Decimal(2**127 - 1)), ("c", None)],
-            "f": [zero, zero],
+            "f": [Decimal(2), Decimal(2)],
         },
-        {"l": None, "s": None, "m": None, "f": [zero, zero]},
+        {"l": None, "s": None, "m": None, "f": [Decimal(2), Decimal(2)]},
         {
             "l": [Decimal(2)],
-            "s": {"u": None, "b": None},
+            "s": {"u": None, "b": None, "h": None},
             "m": [("d", Decimal(2))],
-            "f": [uuid, None],
+            "f": [Decimal(2**127 - 1), None],
         },
     ]
 
@@ -312,6 +339,28 @@ def test_normalize_table_without_rows(target):
     normalized = normalize_table(pa.Table.from_batches([], schema=schema), target)
     assert normalized.num_rows == 0
     assert [f.type for f in normalized.schema] == [pa.bool_(), pa.list_(pa.string())]
+
+
+def test_normalize_table_keeps_sorted_map_keys():
+    column = pa.MapArray.from_arrays(
+        pa.array([0, 1], pa.int32()),
+        pa.array(["k"]),
+        _hugeint(_TWO),
+        type=pa.map_(pa.string(), pa.opaque(pa.binary(16), "hugeint", "DuckDB"), keys_sorted=True),
+    )
+    assert normalize_table(_table(column), "arrow").schema.field(0).type.keys_sorted
+
+
+def test_normalize_table_without_columns_keeps_its_rows():
+    table = pa.table({"a": [1, 2]}).drop_columns(["a"])
+    assert normalize_table(table, "pandas").num_rows == 2
+
+
+def test_normalize_table_writes_large_bignums():
+    # A positive BIGNUM: a header whose top bit is set, then the magnitude.
+    value = 10**5000
+    column = _opaque("bignum", pa.binary(), [b"\x80\x00\x00" + value.to_bytes(2077, "big")])
+    assert _column(normalize_table(_table(column), "arrow")) == (pa.string(), ["1" + "0" * 5000])
 
 
 def test_to_polars_reads_128_bit_integers():
@@ -334,8 +383,8 @@ def test_to_polars_reads_128_bit_integers():
 def test_to_polars_reads_128_bit_integers_in_nested_types():
     df = to_polars(_nested_table(), ["l", "s", "m", "f"])
     assert df.schema["l"] == pl.List(pl.Int128)
-    assert df.schema["s"] == pl.Struct({"u": pl.String, "b": pl.Boolean})
-    assert df.schema["f"] == pl.Array(pl.String, 2)
+    assert df.schema["s"] == pl.Struct({"u": pl.String, "b": pl.Boolean, "h": pl.Int128})
+    assert df.schema["f"] == pl.Array(pl.Int128, 2)
     # Polars 1 reads a map as a list of key-value structs, and Polars 2 as a Map.
     map_type = getattr(pl, "Map", None)
     if map_type is not None:
@@ -348,14 +397,19 @@ def test_to_polars_reads_128_bit_integers_in_nested_types():
             [{"key": "d", "value": 2}],
         ]
     assert df["l"].to_list() == [[2**127 - 1, None], None, [2]]
+    assert [None if s is None else s["h"] for s in df["s"].to_list()] == [-1, None, None]
+    assert df["f"].to_list() == [[2, 2], [2, 2], [2**127 - 1, None]]
     # Some Polars releases, such as 1.39, read a NULL map of Arrow as an empty one, so
     # only the other rows are compared.
     assert df["m"].gather([0, 2]).to_list() == maps
 
 
-def test_to_polars_names_the_columns():
-    table = pa.table([pa.array([1]), pa.array([2])], names=["x", "x"])
-    assert to_polars(table, ["x", "x_duplicated_0"]).columns == ["x", "x_duplicated_0"]
+def test_to_polars_reads_columns_by_position():
+    # pl.col() reads "^x$" as a regular expression, which matches the column x.
+    table = pa.table([_hugeint(b"\x01" + b"\x00" * 15), _hugeint(_TWO)], names=["^x$", "x"])
+    df = to_polars(table, ["^x$", "x"])
+    assert df.columns == ["^x$", "x"]
+    assert df.rows() == [(1, 2)]
 
 
 @pytest.mark.parametrize(

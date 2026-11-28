@@ -2089,6 +2089,11 @@ def _stream_data(*batches):
     return result_stream_data(_STREAM_SCHEMA, *(_stream_batch(*rows) for rows in batches))
 
 
+# The nanoseconds of an interval of 3,000,000 hours, which DuckDB's writer wraps around
+# the signed 64-bit nanoseconds of Arrow, leaving a count that is not whole microseconds.
+_WRAPPED_INTERVAL = pa.MonthDayNano([0, 0, 3_000_000 * 3_600 * 10**9 - 2**64])
+
+
 class TestAthenaPandasResultSetResultStream:
     def test_converts_the_stream_as_read_parquet(self):
         conn = placeholder_connection()
@@ -2160,12 +2165,24 @@ class TestAthenaPandasResultSetResultStream:
         assert [body.closed for body in requests.bodies] == [True]
         del chunks
 
+    def test_reads_the_stream_as_the_chunks_are_read(self):
+        conn = placeholder_connection()
+        cursor = conn.cursor(PandasCursor, chunksize=1)
+        # The stream ends inside its second record batch.
+        data = _stream_data(_STREAM_ROWS[:1], _STREAM_ROWS[1:2])[:-20]
+        with answered_result_stream(conn, _STREAM_COLUMNS, data) as requests:
+            cursor.execute("SELECT 1", result_fetcher="GetQueryResultStream")
+            chunks = cursor.iter_chunks()
+            assert next(chunks)["h"].tolist() == [Decimal(-1)]
+            with pytest.raises(OperationalError):
+                next(chunks)
+            # The failed read releases the response.
+            assert [body.closed for body in requests.bodies] == [True]
+
     def test_failed_chunk_releases_the_stream(self):
         conn = placeholder_connection()
         cursor = conn.cursor(PandasCursor, chunksize=1)
-        # An interval whose time is not whole microseconds, as DuckDB's writer wraps
-        # one beyond what Arrow holds, in the second chunk.
-        wrapped = (None, None, None, None, pa.MonthDayNano([0, 0, 1]))
+        wrapped = (None, None, None, None, _WRAPPED_INTERVAL)
         data = _stream_data(_STREAM_ROWS[:1], [wrapped], _STREAM_ROWS[2:])
         with answered_result_stream(conn, _STREAM_COLUMNS, data) as requests:
             cursor.execute("SELECT 1", result_fetcher="GetQueryResultStream")
@@ -2174,6 +2191,16 @@ class TestAthenaPandasResultSetResultStream:
             with pytest.raises(DataError):
                 next(chunks)
             assert [body.closed for body in requests.bodies] == [True]
+
+    def test_rejects_chunksize_without_rows(self):
+        conn = placeholder_connection()
+        cursor = conn.cursor(PandasCursor, chunksize=0)
+        with (
+            answered_result_stream(conn, _STREAM_COLUMNS, _stream_data()) as requests,
+            pytest.raises(ProgrammingError),
+        ):
+            cursor.execute("SELECT 1", result_fetcher="GetQueryResultStream")
+        assert requests.bodies == []
 
     def test_result_without_rows_has_its_columns(self):
         conn = placeholder_connection()
@@ -2213,11 +2240,15 @@ class TestAthenaPandasResultSetResultStream:
         # The metadata of GetQueryResults can describe no columns, as for DDL and DML.
         conn = placeholder_connection()
         cursor = conn.cursor(PandasCursor)
-        schema = pa.schema([("Count", pa.int64())])
-        data = result_stream_data(schema, [pa.array([3], pa.int64())])
+        schema = pa.schema([("Count", pa.int64()), ("d", pa.date32())])
+        data = result_stream_data(
+            schema, [pa.array([3], pa.int64()), pa.array([date(2024, 1, 2)], pa.date32())]
+        )
         with answered_result_stream(conn, [], data):
             cursor.execute("SELECT 1", result_fetcher="GetQueryResultStream")
             df = cursor.as_pandas()
             rows = cursor.fetchall()
-        assert list(df.columns) == ["Count"]
-        assert rows == [(3,)]
+        assert list(df.columns) == ["Count", "d"]
+        # The date column is converted by its type in the stream.
+        assert str(df["d"].dtype) == "datetime64[us]"
+        assert rows == [(3, date(2024, 1, 2))]

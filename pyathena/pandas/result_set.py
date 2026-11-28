@@ -62,16 +62,6 @@ _READ_FAILED_MESSAGE = "PandasDataFrameIterator cannot be read after a failed re
 # The Athena types whose CSV text AthenaPandasResultSet reads as text and converts after
 # reading; see _TemporalConverter.
 _CSV_TEMPORAL_TYPES = ("timestamp", "date", "timestamp with time zone", "time")
-# The Athena types of the datetime columns of a result read from GetQueryResultStream
-# that the fetch methods return as datetime or date objects. Nanosecond timestamps
-# keep their pandas Timestamp values, which hold the nanoseconds.
-_STREAM_FETCH_TYPES: dict[str, str] = {
-    "date": "date",
-    "timestamp": "datetime",
-    "timestamp_s": "datetime",
-    "timestamp_ms": "datetime",
-    "timestamp with time zone": "datetime",
-}
 # The dtype_backend values of pandas, the only option for reading GetQueryResultStream.
 _DTYPE_BACKENDS = ("numpy_nullable", "pyarrow")
 # The Athena binary types whose NULL and empty values the CSV stream keeps apart.
@@ -1297,7 +1287,10 @@ class AthenaPandasResultSet(AthenaResultSet):
                 ``result_fetcher="GetQueryResultStream"``, and the values of the
                 stream are read as :mod:`pyathena.stream.frame` describes.
             **kwargs: Additional arguments passed to pandas.read_csv/read_parquet.
-                Only ``dtype_backend`` applies to ``GetQueryResultStream``.
+                Only ``dtype_backend`` applies to ``GetQueryResultStream``; the others
+                raise ``ProgrammingError``. The CSV options above, such as
+                ``na_values`` and ``engine``, which always have values, do not apply
+                to it either.
                 ``coerce_int96_timestamp_unit=None`` is the same as no
                 ``coerce_int96_timestamp_unit`` for an UNLOAD result.
                 A given ``storage_options``, even None, replaces PyAthena's S3 filesystem
@@ -1346,6 +1339,10 @@ class AthenaPandasResultSet(AthenaResultSet):
         self._kwargs = reader.read_kwargs
         if self._result_fetcher == "GetQueryResultStream":
             self._check_stream_options()
+        # The names of the columns of the DataFrames read from the result stream, and
+        # the datetime columns that the fetch methods return as datetime or date.
+        self._stream_column_names: list[str] | None = None
+        self._stream_fetch_types: dict[Any, str] = {}
         self._fs = reader.filesystem
         # The whole-result dtypes of the columns of a chunked UNLOAD result that hold NULL,
         # which the reader adds from the footers that it reads.
@@ -1374,7 +1371,8 @@ class AthenaPandasResultSet(AthenaResultSet):
         if self.state == AthenaQueryExecution.STATE_SUCCEEDED:
             if self._result_fetcher == "GetQueryResultStream":
                 result = self._read_stream()
-                trunc_date = self._finish_parquet_frame
+                # _convert_stream_table() finishes the DataFrames.
+                trunc_date = _no_trunc_date
             elif self._result_file_location:
                 result = self._as_pandas()
                 trunc_date = (
@@ -1562,8 +1560,6 @@ class AthenaPandasResultSet(AthenaResultSet):
     def _finish_parquet_frame(self, df: DataFrame) -> DataFrame:
         """Finish a DataFrame or chunk read from the Parquet files of an UNLOAD result.
 
-        A DataFrame or chunk read from ``GetQueryResultStream`` is finished the same way.
-
         ``date`` columns, which pyarrow reads as ``date`` objects, become
         ``datetime64[us]``, as from a CSV result. With ``dtype_backend`` or
         ``coerce_int96_timestamp_unit`` given to ``execute()``, the columns keep the
@@ -1577,12 +1573,7 @@ class AthenaPandasResultSet(AthenaResultSet):
         """
         if self._kwargs.keys() & {"dtype_backend", "coerce_int96_timestamp_unit"}:
             return df
-        description = self.description or []
-        dates = {
-            label
-            for label, d in zip(self._get_column_names(), description, strict=True)
-            if d[1] == "date"
-        }
+        dates = {d[0] for d in self.description or [] if d[1] == "date"}
         for i, column in enumerate(df.columns):
             if column in dates and df.dtypes.iloc[i].kind == "O":
                 df.isetitem(i, df.iloc[:, i].astype("datetime64[us]"))
@@ -1597,20 +1588,16 @@ class AthenaPandasResultSet(AthenaResultSet):
         ``coerce_int96_timestamp_unit`` given to ``execute()`` set their dtypes.
         Columns that ``parse_dates`` given to ``execute()`` parsed keep pandas' values.
 
-        The columns of a result read from ``GetQueryResultStream`` are those of
-        ``_STREAM_FETCH_TYPES``, unless ``dtype_backend`` sets their dtypes.
+        The columns of a result read from ``GetQueryResultStream`` are its date and
+        timestamp columns, by their Arrow types, except nanosecond timestamps, whose
+        pandas ``Timestamp`` values hold the nanoseconds, unless ``dtype_backend``
+        sets their dtypes.
 
         Returns:
             ``"datetime"`` or ``"date"``, keyed by column label.
         """
         if self._result_fetcher == "GetQueryResultStream":
-            if "dtype_backend" in self._kwargs:
-                return {}
-            return {
-                label: _STREAM_FETCH_TYPES[d[1]]
-                for label, d in zip(self._get_column_names(), self.description or [], strict=True)
-                if d[1] in _STREAM_FETCH_TYPES
-            }
+            return {} if "dtype_backend" in self._kwargs else self._stream_fetch_types
         if not self.is_unload:
             return {
                 label: "date" if converter.type == "date" else "datetime"
@@ -2333,7 +2320,21 @@ class AthenaPandasResultSet(AthenaResultSet):
         """
         import pyarrow as pa
 
+        if self._chunksize is not None and self._chunksize < 1:
+            raise ProgrammingError(f"chunksize must be a positive number, not {self._chunksize}.")
+        # Before the stream is opened, so that nothing between the two keeps it open.
+        names = self._get_column_names()
         schema, first, others = self._open_stream_batches()
+        # The columns of the stream, if the metadata of GetQueryResults describes others.
+        if len(names) != len(schema):
+            names = schema.names
+        self._stream_column_names = names
+        self._stream_fetch_types = {
+            name: "date" if pa.types.is_date(field.type) else "datetime"
+            for name, field in zip(names, schema, strict=True)
+            if pa.types.is_date(field.type)
+            or (pa.types.is_timestamp(field.type) and field.type.unit != "ns")
+        }
         if first is None or self._chunksize is None:
             table = pa.Table.from_batches([*([first] if first else []), *others], schema=schema)
             return self._convert_stream_table(table, 0)
@@ -2365,6 +2366,9 @@ class AthenaPandasResultSet(AthenaResultSet):
     def _convert_stream_table(self, table: Table, start: int) -> DataFrame:
         """Convert a table of the result stream as ``pandas.read_parquet()`` converts one.
 
+        Without ``dtype_backend``, ``date`` columns, which pyarrow reads as ``date``
+        objects, become ``datetime64[us]``, as from a CSV or UNLOAD result.
+
         Args:
             table: The rows, with the Arrow types of the stream.
             start: The index of the first row in the result.
@@ -2374,17 +2378,18 @@ class AthenaPandasResultSet(AthenaResultSet):
             those of the stream if the metadata describes another number of columns.
         """
         import pandas as pd
+        import pyarrow as pa
         from pandas.io._util import arrow_table_to_pandas
 
-        names = self._get_column_names()
-        # The columns of the stream, if the metadata of GetQueryResults describes others.
-        if len(names) != table.num_columns:
-            names = table.column_names
-        table = normalize_table(table, "pandas").rename_columns(names)
+        table = normalize_table(table, "pandas")
+        renamed = table.rename_columns(cast(list[str], self._stream_column_names))
         if "dtype_backend" in self._kwargs:
-            df = arrow_table_to_pandas(table, dtype_backend=self._kwargs["dtype_backend"])
+            df = arrow_table_to_pandas(renamed, dtype_backend=self._kwargs["dtype_backend"])
         else:
-            df = arrow_table_to_pandas(table)
+            df = arrow_table_to_pandas(renamed)
+            for i, field in enumerate(table.schema):
+                if pa.types.is_date(field.type) and df.dtypes.iloc[i].kind == "O":
+                    df.isetitem(i, df.iloc[:, i].astype("datetime64[us]"))
         df.index = pd.RangeIndex(start, start + len(df))
         return df
 

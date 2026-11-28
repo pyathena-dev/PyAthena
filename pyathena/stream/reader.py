@@ -35,6 +35,9 @@ ATHENA_TYPE_KEY = b"ATHENA:type"
 # offset in seconds, in the low 24 bits; the microseconds of the day are above it.
 _TIME_TZ_MAX_OFFSET = 16 * 60 * 60 - 1
 
+# The size of the parts in which format_digits() writes an int.
+_DIGITS_CHUNK = 10**18
+
 # The Athena type names of the arrow.opaque types that DuckDB sends.
 _OPAQUE_TYPE_NAMES: dict[str, str] = {
     "hugeint": "hugeint",
@@ -281,6 +284,27 @@ def format_fraction(nanoseconds: int) -> str:
     return "." + f"{nanoseconds:09d}".rstrip("0")
 
 
+def format_digits(value: int) -> str:
+    """Write an int in decimal, beyond the digit limit of ``str(int)``.
+
+    ``str()`` refuses ints of more than 4,300 digits by default, and so does
+    ``Decimal(int)`` where the pure Python ``decimal`` module serves it.
+
+    Args:
+        value: The int.
+
+    Returns:
+        The decimal text.
+    """
+    sign, value = ("-", -value) if value < 0 else ("", value)
+    chunks = []
+    while value >= _DIGITS_CHUNK:
+        value, chunk = divmod(value, _DIGITS_CHUNK)
+        chunks.append(f"{chunk:018d}")
+    chunks.append(str(value))
+    return sign + "".join(reversed(chunks))
+
+
 def format_interval(value: Any) -> str:
     """Format an interval as DuckDB writes it, such as ``1 year 2 months 3 days 04:05:06``.
 
@@ -289,6 +313,9 @@ def format_interval(value: Any) -> str:
 
     Returns:
         The text.
+
+    A time that DuckDB's writer wrapped around and that is still whole
+    microseconds, which takes a time beyond about 73,000 years, goes unnoticed.
 
     Raises:
         DataError: If the time of the interval is not whole microseconds, as when

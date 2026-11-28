@@ -666,6 +666,11 @@ _STREAM_ROWS = [
 ]
 
 
+# The nanoseconds of an interval of 3,000,000 hours, which DuckDB's writer wraps around
+# the signed 64-bit nanoseconds of Arrow, leaving a count that is not whole microseconds.
+_WRAPPED_INTERVAL = pa.MonthDayNano([0, 0, 3_000_000 * 3_600 * 10**9 - 2**64])
+
+
 class TestAthenaPolarsResultSetResultStream:
     def test_reads_the_stream(self):
         conn = placeholder_connection()
@@ -707,12 +712,24 @@ class TestAthenaPolarsResultSetResultStream:
         assert [body.closed for body in requests.bodies] == [True]
         del chunks
 
+    def test_reads_the_stream_as_the_chunks_are_read(self):
+        conn = placeholder_connection()
+        cursor = conn.cursor(PolarsCursor, chunksize=1)
+        # The stream ends inside its second record batch.
+        data = _stream_data(_STREAM_ROWS[:1], _STREAM_ROWS[1:2])[:-20]
+        with answered_result_stream(conn, _STREAM_COLUMNS, data) as requests:
+            cursor.execute("SELECT 1", result_fetcher="GetQueryResultStream")
+            chunks = cursor.iter_chunks()
+            assert next(chunks).rows() == [(1, 2**128 - 1, "1 day")]
+            with pytest.raises(OperationalError):
+                next(chunks)
+            # The failed read releases the response.
+            assert [body.closed for body in requests.bodies] == [True]
+
     def test_failed_chunk_releases_the_stream(self):
         conn = placeholder_connection()
         cursor = conn.cursor(PolarsCursor, chunksize=1)
-        # An interval whose time is not whole microseconds, as DuckDB's writer wraps
-        # one beyond what Arrow holds, in the second chunk.
-        data = _stream_data(_STREAM_ROWS[:1], [(2, None, pa.MonthDayNano([0, 0, 1]))])
+        data = _stream_data(_STREAM_ROWS[:1], [(2, None, _WRAPPED_INTERVAL)], _STREAM_ROWS[2:])
         with answered_result_stream(conn, _STREAM_COLUMNS, data) as requests:
             cursor.execute("SELECT 1", result_fetcher="GetQueryResultStream")
             chunks = cursor.iter_chunks()
@@ -720,6 +737,16 @@ class TestAthenaPolarsResultSetResultStream:
             with pytest.raises(DataError):
                 next(chunks)
             assert [body.closed for body in requests.bodies] == [True]
+
+    def test_rejects_chunksize_without_rows(self):
+        conn = placeholder_connection()
+        cursor = conn.cursor(PolarsCursor, chunksize=0)
+        with (
+            answered_result_stream(conn, _STREAM_COLUMNS, _stream_data(_STREAM_ROWS)) as requests,
+            pytest.raises(ProgrammingError),
+        ):
+            cursor.execute("SELECT 1", result_fetcher="GetQueryResultStream")
+        assert requests.bodies == []
 
     def test_result_without_rows_has_its_columns(self):
         conn = placeholder_connection()
