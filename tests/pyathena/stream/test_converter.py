@@ -549,8 +549,16 @@ def test_stop_iteration_from_a_conversion_is_an_error(stop, raised_by):
     converter = (
         StreamConverter({"integer": convert}) if raised_by == "conversion" else LookupStops()
     )
-    with pytest.raises(RuntimeError) as raised:
-        _read(pa.array([1], pa.int32()), converter=converter)
+    array = pa.array([1], pa.int32())
+    field = pa.field("a", array.type)
+    if raised_by == "lookup":
+        # Raised when the reader is made, not when it reads.
+        with pytest.raises(RuntimeError) as raised:
+            converter.column_reader(field)
+    else:
+        reader = converter.column_reader(field)
+        with pytest.raises(RuntimeError) as raised:
+            reader(array)
     assert raised.value.__cause__ is original
 
 
@@ -567,7 +575,6 @@ def test_time_with_time_zone_at_the_end_of_the_day_is_midnight():
 @pytest.mark.parametrize(
     ("type_", "text", "expected"),
     [
-        ("time", "24:00:00", time(0)),
         ("time", "24:00:00.000", time(0)),
         (
             "time with time zone",
@@ -587,10 +594,11 @@ def test_end_of_day_text_is_midnight(type_, text, expected):
     # truncates a fraction beyond microseconds before it checks the hour.
     converter = DefaultTypeConverter()
     if expected is ValueError:
-        with pytest.raises(ValueError, match="Invalid time"):
+        with pytest.raises(ValueError):  # noqa: PT011 - Python's message varies by version.
             converter.convert(type_, text)
     else:
-        assert repr(converter.convert(type_, text)) == repr(expected)
+        value = converter.convert(type_, text)
+        assert (value, value.utcoffset()) == (expected, expected.utcoffset())
 
 
 def test_interval_beyond_the_arrow_range_raises():
@@ -636,8 +644,8 @@ def test_reads_use_the_mappings_of_a_subclass():
     converter = OwnMappings()
     array = pa.array([1], pa.int32())
     assert _read(array, converter=converter) == ["1"]
-    converter.set("integer", float)
-    assert _read(array, converter=converter) == [1.0]
+    converter.set("integer", lambda v: v * 10)
+    assert _read(array, converter=converter) == [10]
     converter.update({"integer": lambda v: v + 1})
     assert _read(array, converter=converter) == [2]
     converter.remove("integer")

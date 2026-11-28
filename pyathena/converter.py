@@ -188,8 +188,9 @@ def _end_of_day_as_midnight(varchar_value: str) -> str:
         The text, with ``24:00:00`` replaced by ``00:00:00``.
 
     Raises:
-        ValueError: If the text is another time in hour 24, such as ``24:00:00.5``,
-            which Python 3.14 would read by truncating the fraction.
+        ValueError: If the text is another time in hour 24, such as
+            ``24:00:00.0000001``, which Python 3.14 would read as midnight by
+            truncating the fraction.
     """
     if not varchar_value.startswith("24"):
         return varchar_value
