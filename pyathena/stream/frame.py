@@ -217,8 +217,9 @@ def _normalize(array: Array, target: FrameTarget) -> Array | None:
             mask=_null_mask(array),
         )
     if t.is_struct(data_type):
-        # The children of a NULL struct are NULL here, so their values are not read.
-        children = array.flatten()
+        # DuckDB writes the children of a NULL struct as NULL. flatten(), which would
+        # hide them, fails for a union child on some pyarrow releases.
+        children = [array.field(i) for i in range(data_type.num_fields)]
         normalized = [_normalize(child, target) for child in children]
         if all(child is None for child in normalized):
             return None
@@ -243,7 +244,8 @@ def _normalize(array: Array, target: FrameTarget) -> Array | None:
             type=pa.map_(
                 data_type.key_field.with_type(keys.type),
                 data_type.item_field.with_type(items.type),
-                keys_sorted=data_type.keys_sorted,
+                # Converted keys, such as BIGNUM text, can sort otherwise.
+                keys_sorted=data_type.keys_sorted and new_keys is None,
             ),
             mask=_null_mask(array),
         )

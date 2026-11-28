@@ -228,21 +228,8 @@ def test_normalize_table_reads_only_the_values_of_its_rows(target):
     lists = pa.array(
         [[pa.MonthDayNano([0, 1, 0])], [pa.MonthDayNano([0, 0, _WRAPPED])]], pa.list_(interval)
     )
-    # A NULL struct whose child holds the wrapped interval.
-    structs = pa.StructArray.from_arrays(
-        [pa.array([pa.MonthDayNano([0, 1, 0]), pa.MonthDayNano([0, 0, _WRAPPED])], interval)],
-        names=["i"],
-        mask=pa.array([False, True]),
-    )
-    table = pa.table({"l": lists, "s": structs})
     # The first row, as a chunk of one row takes it.
-    assert normalize_table(table.slice(0, 1), target).to_pylist() == [
-        {"l": ["1 day"], "s": {"i": "1 day"}}
-    ]
-    assert normalize_table(table.select(["s"]), target).column("s").to_pylist() == [
-        {"i": "1 day"},
-        None,
-    ]
+    assert normalize_table(_table(lists).slice(0, 1), target).to_pylist() == [{"c": ["1 day"]}]
 
 
 def test_normalize_table_keeps_other_columns_and_metadata():
@@ -351,15 +338,32 @@ def test_normalize_table_keeps_sorted_map_keys():
     assert normalize_table(_table(column), "arrow").schema.field(0).type.keys_sorted
 
 
+def test_normalize_table_unsorts_converted_map_keys():
+    # BIGNUM keys 2 and 10, whose text sorts otherwise.
+    keys = _opaque("bignum", pa.binary(), [b"\x80\x00\x01\x02", b"\x80\x00\x01\x0a"])
+    column = pa.MapArray.from_arrays(
+        pa.array([0, 2], pa.int32()),
+        keys,
+        pa.array([1, 2], pa.int32()),
+        type=pa.map_(keys.type, pa.int32(), keys_sorted=True),
+    )
+    normalized = normalize_table(_table(column), "arrow")
+    assert not normalized.schema.field(0).type.keys_sorted
+    assert normalized.to_pylist() == [{"c": [("2", 1), ("10", 2)]}]
+
+
 def test_normalize_table_without_columns_keeps_its_rows():
     table = pa.table({"a": [1, 2]}).drop_columns(["a"])
     assert normalize_table(table, "pandas").num_rows == 2
 
 
 def test_normalize_table_writes_large_bignums():
-    # A positive BIGNUM: a header whose top bit is set, then the magnitude.
+    # A positive BIGNUM: a 3-byte header of the top bit and the length of the
+    # magnitude, then the magnitude.
     value = 10**5000
-    column = _opaque("bignum", pa.binary(), [b"\x80\x00\x00" + value.to_bytes(2077, "big")])
+    magnitude = value.to_bytes(2077, "big")
+    header = (0x800000 | len(magnitude)).to_bytes(3, "big")
+    column = _opaque("bignum", pa.binary(), [header + magnitude])
     assert _column(normalize_table(_table(column), "arrow")) == (pa.string(), ["1" + "0" * 5000])
 
 

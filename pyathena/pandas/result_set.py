@@ -2325,19 +2325,25 @@ class AthenaPandasResultSet(AthenaResultSet):
         # Before the stream is opened, so that nothing between the two keeps it open.
         names = self._get_column_names()
         schema, first, others = self._open_stream_batches()
-        # The columns of the stream, if the metadata of GetQueryResults describes others.
-        if len(names) != len(schema):
-            names = schema.names
-        self._stream_column_names = names
-        self._stream_fetch_types = {
-            name: "date" if pa.types.is_date(field.type) else "datetime"
-            for name, field in zip(names, schema, strict=True)
-            if pa.types.is_date(field.type)
-            or (pa.types.is_timestamp(field.type) and field.type.unit != "ns")
-        }
-        if first is None or self._chunksize is None:
-            table = pa.Table.from_batches([*([first] if first else []), *others], schema=schema)
-            return self._convert_stream_table(table, 0)
+        try:
+            # The columns of the stream, if the metadata of GetQueryResults describes
+            # others.
+            if len(names) != len(schema):
+                names = schema.names
+            self._stream_column_names = names
+            self._stream_fetch_types = {
+                name: "date" if pa.types.is_date(field.type) else "datetime"
+                for name, field in zip(names, schema, strict=True)
+                if pa.types.is_date(field.type)
+                or (pa.types.is_timestamp(field.type) and field.type.unit != "ns")
+            }
+            if first is None or self._chunksize is None:
+                table = pa.Table.from_batches([*([first] if first else []), *others], schema=schema)
+                return self._convert_stream_table(table, 0)
+        except BaseException:
+            # The result set is not built, and cannot close the stream.
+            others.close()
+            raise
         return self._iter_stream_chunks(schema, first, others)
 
     def _iter_stream_chunks(

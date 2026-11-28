@@ -58,7 +58,8 @@ class AsyncPolarsCursor(AsyncCursor):
 
     Note:
         Requires polars to be installed. PyArrow is optional and only needed
-        for as_arrow() functionality. UNLOAD operations generate Parquet files
+        for as_arrow() functionality and for ``result_fetcher="GetQueryResultStream"``.
+        UNLOAD operations generate Parquet files
         in S3 for optimal performance.
     """
 

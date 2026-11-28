@@ -460,7 +460,8 @@ class AthenaPolarsResultSet(AthenaResultSet):
     Note:
         This class is used internally by PolarsCursor and typically not
         instantiated directly by users. Requires polars to be installed.
-        PyArrow is optional and only needed for as_arrow() functionality.
+        PyArrow is optional and only needed for as_arrow() functionality and for
+        ``result_fetcher="GetQueryResultStream"``.
     """
 
     _metadata_reader_class: ClassVar[type[AthenaPolarsResultSetMetadataReader]] = (
@@ -1103,13 +1104,19 @@ class AthenaPolarsResultSet(AthenaResultSet):
         # Before the stream is opened, so that nothing between the two keeps it open.
         names = self._get_frame_column_names()
         schema, first, others = self._open_stream_batches()
-        # The columns of the stream, if the metadata of GetQueryResults describes others.
-        if len(names) != len(schema):
-            names = schema.names
-        self._stream_column_names = names
-        if first is None or self._chunksize is None:
-            table = pa.Table.from_batches([*([first] if first else []), *others], schema=schema)
-            return to_polars(table, names)
+        try:
+            # The columns of the stream, if the metadata of GetQueryResults describes
+            # others.
+            if len(names) != len(schema):
+                names = schema.names
+            self._stream_column_names = names
+            if first is None or self._chunksize is None:
+                table = pa.Table.from_batches([*([first] if first else []), *others], schema=schema)
+                return to_polars(table, names)
+        except BaseException:
+            # The result set is not built, and cannot close the stream.
+            others.close()
+            raise
         return self._iter_stream_chunks(schema, first, others, names)
 
     def _iter_stream_chunks(
