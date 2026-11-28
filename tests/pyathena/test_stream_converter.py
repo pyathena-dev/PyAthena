@@ -242,9 +242,6 @@ def test_geometry_is_escaped_text(value, text):
         DefaultTypeConverter().convert("geometry", text)
     ]
     assert _read(array, {b"ATHENA:type": b"BLOB"}) == [value]
-    # Only binary fields hold the bytes of a GEOMETRY.
-    text_array = pa.array(["POINT (1 2)"])
-    assert _read(text_array, {b"ATHENA:type": b"GEOMETRY"}) == ["POINT (1 2)"]
     # Nested fields carry their own metadata.
     struct = pa.StructArray.from_arrays(
         [array, array],
@@ -254,6 +251,12 @@ def test_geometry_is_escaped_text(value, text):
         ],
     )
     assert _read(struct) == [{"g": text, "b": value}]
+
+
+def test_geometry_tag_on_text_keeps_the_text():
+    # Only binary fields hold the bytes of a GEOMETRY.
+    array = pa.array(["POINT (1 2)"])
+    assert _read(array, {b"ATHENA:type": b"GEOMETRY"}) == ["POINT (1 2)"]
 
 
 def test_values_in_nested_types():
@@ -399,8 +402,10 @@ def test_float_ignores_the_decimal_defaults():
     defaults.prec, defaults.Emax = 3, 9
     defaults.traps[decimal.Inexact] = True
     try:
-        array = pa.array([1e20], pa.float32())
-        assert _read(array) == [1e20]
+        # The largest 32-bit float needs every digit of the precision of its own.
+        array = pa.array([3.4028235e38], pa.float32())
+        [value] = _read(array)
+        assert (type(value), value) == (float, 3.4028235e38)
     finally:
         defaults.prec, defaults.Emax = saved[0], saved[1]
         defaults.traps.update(saved[2])
