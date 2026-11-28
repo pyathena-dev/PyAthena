@@ -121,6 +121,7 @@ class _ResultStreamService:
         # The Content-Length header instead of the length of the body; "" for none.
         self._content_length = content_length
         self.requests = []
+        self.unexpected = []
         self.connections = []
         # Called on each request, and on each read of a body, as another thread could.
         self.on_request = None
@@ -130,12 +131,19 @@ class _ResultStreamService:
 
     @contextmanager
     def answering(self, client):
-        """Answer the requests of a boto3 client while the block runs."""
+        """Answer the requests of a boto3 client while the block runs.
+
+        Another operation raises ``AssertionError``, and the block then raises it too,
+        also when the code under test caught it, as ``answered_requests`` does.
+        """
         with patch.object(client, "_make_api_call", side_effect=self._answer):
             yield
+        assert not self.unexpected, f"unexpected requests: {self.unexpected}"
 
     def _answer(self, operation, parameters):
-        assert operation == "GetQueryResultStream"
+        if operation != "GetQueryResultStream":
+            self.unexpected.append(operation)
+            raise AssertionError(f"unexpected {operation} request")
         self.requests.append(parameters)
         if self.on_request is not None:
             self.on_request()
