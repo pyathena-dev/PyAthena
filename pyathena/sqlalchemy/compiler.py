@@ -1870,7 +1870,9 @@ class AthenaDuckDBStatementCompiler(AthenaStatementCompiler):
     - Division: ``//`` of two integers is DuckDB's integer division, which
       truncates toward zero. DuckDB divides decimals as DOUBLE, so a Numeric
       quotient is cast to the DECIMAL type that Athena engine version 3 gives
-      it, ``DECIMAL(min(38, p + s), s)``, and has the precision of a DOUBLE.
+      it, ``DECIMAL(min(38, p + s), s)``, and has the precision of a DOUBLE;
+      a floor division of decimals rounds the quotient to the scale version 3
+      gives it before FLOOR. Float operands divide as DOUBLE.
 
     See Also:
         DuckDB List Functions:
@@ -1996,6 +1998,23 @@ class AthenaDuckDBStatementCompiler(AthenaStatementCompiler):
         scale = type_.scale or 0
         return f"DECIMAL({min(38, precision + scale)}, {scale})"
 
+    def _exact_scale(self, type_: TypeEngine[Any]) -> int | None:
+        """Return the scale of an integer or decimal type, or None for another type.
+
+        Args:
+            type_: The declared type, resolved for this dialect.
+
+        Returns:
+            0 for an integer type, the scale of a Numeric type that is not a
+            Float (0 without one), or None.
+        """
+        resolved = self._array_type_inspector.dialect_type(type_)
+        if resolved._type_affinity is types.Integer:
+            return 0
+        if isinstance(resolved, types.Float) or not isinstance(resolved, types.Numeric):
+            return None
+        return resolved.scale or 0
+
     @override
     def visit_truediv_binary(self, binary, operator, **kw):
         sql = super().visit_truediv_binary(binary, operator, **kw)
@@ -2003,12 +2022,15 @@ class AthenaDuckDBStatementCompiler(AthenaStatementCompiler):
         right_type = binary.right.type
         if isinstance(left_type, types.Float) or isinstance(right_type, types.Float):
             return sql
-        # The Numeric branch of AthenaStatementCompiler casts both operands to
-        # the result type, as on Athena engine version 3.
-        if (
-            isinstance(left_type, types.Numeric) or isinstance(right_type, types.Numeric)
-        ) and binary.type._type_affinity is types.Numeric:
-            return f"CAST({sql} AS {self._decimal_quotient_type(binary.type)})"
+        if isinstance(left_type, types.Numeric) or isinstance(right_type, types.Numeric):
+            # AthenaStatementCompiler casts both operands to the result type,
+            # resolved for this dialect, as on Athena engine version 3.
+            result_type = self._array_type_inspector.dialect_type(binary.type)
+            if (
+                isinstance(result_type, types.Numeric)
+                and self._exact_scale(result_type) is not None
+            ):
+                return f"CAST({sql} AS {self._decimal_quotient_type(result_type)})"
         return sql
 
     @override
@@ -2021,14 +2043,16 @@ class AthenaDuckDBStatementCompiler(AthenaStatementCompiler):
         ):
             return f"{left} // {right}"
         quotient = f"{left} / {right}"
-        if binary.type._type_affinity is not types.Numeric:
+        scales = (self._exact_scale(binary.left.type), self._exact_scale(binary.right.type))
+        if None in scales:
             return f"FLOOR({quotient})"
-        decimal_type = self._decimal_quotient_type(binary.type)
-        if binary.type.scale:
+        scale = max(s for s in scales if s is not None)
+        if scale:
             # FLOOR of the DOUBLE quotient can be one too low (0.29 / 0.01 is
-            # 28.999999999999996), so the quotient is rounded to its scale first.
-            return f"FLOOR(CAST({quotient} AS {decimal_type}))"
-        return f"CAST(FLOOR({quotient}) AS {decimal_type})"
+            # 28.999999999999996), so the quotient is first rounded to the
+            # scale that Athena engine version 3 gives it, max(s1, s2).
+            return f"FLOOR(CAST({quotient} AS DECIMAL(38, {scale})))"
+        return f"CAST(FLOOR({quotient}) AS DECIMAL(38, 0))"
 
 
 class AthenaDuckDBDDLCompiler(AthenaDDLCompiler):

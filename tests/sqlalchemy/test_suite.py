@@ -781,21 +781,40 @@ class DecimalDivisionTest(fixtures.TestBase):
     __backend__ = True
 
     @sa_testing.combinations(
-        ("5.52", "2.4", operator.truediv, Decimal("2.30")),
+        ("5.52", "2.4", types.Numeric(4, 2), types.Numeric(4, 2), operator.truediv, "2.30"),
         # Athena engine version 3 types the quotient DECIMAL(6, 2).
-        ("50.00", "0.01", operator.truediv, Decimal("5000.00")),
-        ("0.29", "0.01", operator.floordiv, Decimal("29")),
-        argnames="left,right,divide,expected",
+        ("50.00", "0.01", types.Numeric(4, 2), types.Numeric(4, 2), operator.truediv, "5000.00"),
+        # The operands are cast to the Athena variant of the type.
+        (
+            "1.50",
+            "1.00",
+            types.Numeric(10, 0).with_variant(types.Numeric(10, 2), "awsathena"),
+            types.Numeric(10, 0).with_variant(types.Numeric(10, 2), "awsathena"),
+            operator.truediv,
+            "1.50",
+        ),
+        ("0.29", "0.01", types.Numeric(4, 2), types.Numeric(4, 2), operator.floordiv, "29"),
+        # 0.999001 is rounded to 0.999, the scale of the quotient, before FLOOR.
+        ("1.00", "1.001", types.Numeric(4, 2), types.Numeric(5, 3), operator.floordiv, "0"),
+        argnames="left,right,left_type,right_type,divide,expected",
     )
-    def test_numeric_quotient(self, connection, left, right, divide, expected):
+    def test_numeric_quotient(
+        self, connection, left, right, left_type, right_type, divide, expected
+    ):
         # Bound Decimal values are DECIMAL literals; Athena engine version 3
         # reads an unquoted 0.29 as a DOUBLE.
-        type_ = types.Numeric(4, 2)
         value = connection.scalar(
-            select(divide(literal(Decimal(left), type_), literal(Decimal(right), type_)))
+            select(divide(literal(Decimal(left), left_type), literal(Decimal(right), right_type)))
         )
         assert isinstance(value, Decimal)
-        eq_(value, expected)
+        eq_(value, Decimal(expected))
+
+    def test_double_floor_division(self, connection):
+        # A DOUBLE quotient beyond the DECIMAL range keeps its type.
+        value = connection.scalar(
+            select(literal_column("1e100", types.Double()) // literal_column("2.0", types.Double()))
+        )
+        eq_(value, 5e99)
 
 
 class SimpleUpdateDeleteTest(_SimpleUpdateDeleteTest):

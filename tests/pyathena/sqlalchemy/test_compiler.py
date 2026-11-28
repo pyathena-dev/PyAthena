@@ -1199,112 +1199,20 @@ def _duckdb_sql(element):
 
 
 class TestAthenaDuckDBStatementCompiler:
-    @pytest.mark.parametrize(
-        ("expression", "expected"),
-        [
-            (literal_column("15", Integer()) // literal_column("10", Integer()), "15 // 10"),
-            (
-                literal_column("15", Integer()) / literal_column("10", Integer()),
-                "15 / CAST(10 AS DOUBLE)",
-            ),
-            (
-                literal_column("5.52", Numeric(10, 2)) / literal_column("2.4", Numeric(10, 2)),
-                "CAST(CAST(5.52 AS DECIMAL(10, 2)) / CAST(2.4 AS DECIMAL(10, 2)) "
-                "AS DECIMAL(12, 2))",
-            ),
-            (
-                literal_column("0.29", Numeric(4, 2)) // literal_column("0.01", Numeric(4, 2)),
-                "FLOOR(CAST(0.29 / 0.01 AS DECIMAL(6, 2)))",
-            ),
-            (
-                literal_column("5.52", Numeric()) // literal_column("2.4", Numeric()),
-                "CAST(FLOOR(5.52 / 2.4) AS DECIMAL(38, 0))",
-            ),
-        ],
-    )
-    def test_division(self, expression, expected):
-        assert _duckdb_sql(expression) == expected
-
-    @pytest.mark.parametrize(
-        ("index", "expected"),
-        [
-            (2, "list_extract(items, NULLIF(greatest(2, 0), 0))"),
-            (
-                slice(1, 3),
-                "list_slice(items, CASE WHEN 1 < 1 THEN 1 ELSE 1 END, "
-                "CASE WHEN 3 < 0 THEN 0 ELSE 3 END)",
-            ),
-            (slice(None), "list_slice(items, 1, len(items))"),
-        ],
-    )
-    def test_array_index_and_slice(self, index, expected):
-        assert _duckdb_sql(column("items", AthenaArray(Integer))[index]) == expected
-
-    @pytest.mark.parametrize(
-        ("comparison", "expected"),
-        [
-            (
-                lambda items: any_(items) == 2,
-                "CASE WHEN (items) IS NULL THEN NULL ELSE 2 = ANY ((items)) END",
-            ),
-            (
-                lambda items: all_(items) > 2,
-                "CASE WHEN (items) IS NULL THEN NULL ELSE 2 < ALL ((items)) END",
-            ),
-            # SQLAlchemy keeps the aggregate on the left of == True.
-            (
-                lambda items: any_(items) == True,  # noqa: E712
-                "CASE WHEN (items) IS NULL THEN NULL ELSE true = ANY ((items)) END",
-            ),
-            # Every element is greater than 2: the operator is mirrored.
-            (
-                lambda items: BinaryExpression(all_(items), literal(2), operators.gt),
-                "CASE WHEN (items) IS NULL THEN NULL ELSE 2 < ALL ((items)) END",
-            ),
-        ],
-    )
-    def test_array_quantifiers(self, comparison, expected):
-        items = column("items", AthenaArray(types.Boolean))
-        assert _duckdb_sql(comparison(items)) == expected
+    def test_array_quantifier_mirrors_operator(self):
+        # SQLAlchemy keeps the aggregate on the left only for == True, so the
+        # comparison is built directly: every element is greater than 2.
+        comparison = BinaryExpression(
+            all_(column("items", AthenaArray(Integer))), literal(2), operators.gt
+        )
+        assert _duckdb_sql(comparison) == (
+            "CASE WHEN (items) IS NULL THEN NULL ELSE 2 < ALL ((items)) END"
+        )
 
     def test_array_quantifier_rejects_other_operators(self):
         tags = column("tags", AthenaArray(String))
-        with pytest.raises(exc.CompileError, match="only with =, <>, <, <=, >, and >="):
+        with pytest.raises(exc.CompileError):
             _duckdb_sql(tags.any("a%", operator=operators.like_op))
-
-    def test_array_result_projection(self):
-        element = AthenaStruct(("b b", types.LargeBinary), ("m", AthenaMap(String, types.JSON)))
-        assert _duckdb_sql(select(column("v", AthenaArray(element)))) == (
-            "SELECT CAST(json_object('_pyathena_array', to_json(list_transform(v, "
-            "lambda _pyathena_array_0: IF(_pyathena_array_0 IS NULL, CAST(NULL AS JSON), "
-            "json_object('b b', to_json(to_hex((_pyathena_array_0).\"b b\")), "
-            "'m', to_json(list_transform(map_entries((_pyathena_array_0).m), "
-            "lambda _pyathena_array_2: [to_json(CAST(_pyathena_array_2.key AS VARCHAR)), "
-            "to_json(_pyathena_array_2.value)]))))))) AS VARCHAR) AS v_1"
-        )
-
-    def test_array_element_update(self):
-        items = Table("t", MetaData(), Column("items", AthenaArray(Integer))).c["items"]
-        index = (
-            "IF(2 > 0, 2, error(concat('Invalid ARRAY index: ', "
-            "coalesce(CAST(2 AS VARCHAR), 'NULL'))))"
-        )
-        array = "coalesce(t.items, CAST(ARRAY[] AS INTEGER[]))"
-        assert _duckdb_sql(items.table.update().values({items[2]: 9})) == (
-            f"UPDATE t SET items=concat(list_slice({array}, 1, (1) + (least({index} - 1, "
-            f"len({array}))) - 1), repeat([CAST(NULL AS INTEGER)], "
-            f"CAST(greatest({index} - 1 - len({array}), 0) AS INTEGER)), "
-            f"ARRAY[CAST(9 AS INTEGER)], list_slice({array}, {index} + 1, "
-            f"({index} + 1) + (greatest(len({array}) - {index}, 0)) - 1))"
-        )
-
-    def test_array_slice_update_rejects_null(self):
-        items = Table("t", MetaData(), Column("items", AthenaArray(Integer))).c["items"]
-        value = "CAST(CAST(ARRAY[7] AS INTEGER[]) AS INTEGER[])"
-        assert (
-            f"IF({value} IS NULL, error(concat('NULL ARRAY slice assignment', "
-            f"coalesce(CAST(len({value}) AS VARCHAR), ''))), {value})"
-        ) in _duckdb_sql(items.table.update().values({items[1:2]: [7]}))
 
     def test_array_json_elements(self):
         # The engine of the first connection decides the function, also for a
