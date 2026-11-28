@@ -64,13 +64,16 @@ _TIMESTAMP_TYPES: frozenset[str] = frozenset(
 )
 
 
-_UTC_OFFSET_PATTERN: re.Pattern[str] = re.compile(r"([+-])(\d{2})(?::(\d{2}))?")
+_UTC_OFFSET_PATTERN: re.Pattern[str] = re.compile(r"([+-])(\d{2})(?::(\d{2})(?::(\d{2}))?)?")
 # Athena DuckDB appends the UTC offset to the time, as in 2024-01-02 03:04:05+00.
-_TRAILING_UTC_OFFSET_PATTERN: re.Pattern[str] = re.compile(r"\d[+-]\d{2}(?::\d{2})?$")
+_TRAILING_UTC_OFFSET_PATTERN: re.Pattern[str] = re.compile(r"\d[+-]\d{2}(?::\d{2}){0,2}$")
 
 
 def _parse_utc_offset(value: str) -> timezone | None:
-    """Parse a ``+HH:MM``, ``-HH:MM``, ``+HH``, or ``-HH`` UTC offset.
+    """Parse a ``+HH:MM:SS``, ``+HH:MM``, or ``+HH`` UTC offset, or one with ``-``.
+
+    Athena DuckDB writes the seconds of an offset that has them, such as
+    ``+15:59:59``.
 
     Args:
         value: The text to parse.
@@ -81,8 +84,8 @@ def _parse_utc_offset(value: str) -> timezone | None:
     match = _UTC_OFFSET_PATTERN.fullmatch(value)
     if not match:
         return None
-    sign, hours, minutes = match.groups()
-    offset = timedelta(hours=int(hours), minutes=int(minutes or 0))
+    sign, hours, minutes, seconds = match.groups()
+    offset = timedelta(hours=int(hours), minutes=int(minutes or 0), seconds=int(seconds or 0))
     return timezone(-offset if sign == "-" else offset)
 
 
@@ -165,11 +168,40 @@ def _to_time(varchar_value: str | None) -> time | None:
             up to 12 digits, or None. An empty string is None.
 
     Returns:
-        The time, or None. Digits beyond microseconds are truncated.
+        The time, or None. Digits beyond microseconds are truncated. DuckDB's
+        ``24:00:00``, the end of the day, is midnight.
     """
     if not varchar_value:
         return None
-    return time.fromisoformat(varchar_value)
+    return time.fromisoformat(_end_of_day_as_midnight(varchar_value))
+
+
+def _end_of_day_as_midnight(varchar_value: str) -> str:
+    """Write DuckDB's end of the day, ``24:00:00``, as midnight.
+
+    Python reads ``24:00:00`` as midnight from 3.14, and raises before it.
+
+    Args:
+        varchar_value: The text of a time, with any offset after it.
+
+    Returns:
+        The text, with ``24:00:00`` replaced by ``00:00:00``.
+
+    Raises:
+        ValueError: If the text is another time in hour 24, such as
+            ``24:00:00.0000001``, which Python 3.14 would read as midnight by
+            truncating the fraction.
+    """
+    if not varchar_value.startswith("24"):
+        return varchar_value
+    if match := _END_OF_DAY_PATTERN.match(varchar_value):
+        return "00:00:00" + varchar_value[match.end() :]
+    raise ValueError(f"Invalid time: {varchar_value!r}")
+
+
+# DuckDB's end of the day, with an optional fraction of zeros, then the end of the
+# text or an offset.
+_END_OF_DAY_PATTERN: re.Pattern[str] = re.compile(r"24:00:00(?:\.0+)?(?=$|[+-])")
 
 
 def _to_time_with_tz(varchar_value: str | None) -> time | str | None:
@@ -190,7 +222,7 @@ def _to_time_with_tz(varchar_value: str | None) -> time | str | None:
     index = max(varchar_value.rfind("+"), varchar_value.rfind("-"))
     if index < 0:
         return varchar_value
-    return time.fromisoformat(varchar_value[:index]).replace(
+    return time.fromisoformat(_end_of_day_as_midnight(varchar_value[:index])).replace(
         tzinfo=_parse_utc_offset(varchar_value[index:])
     )
 
@@ -735,7 +767,9 @@ _DEFAULT_CONVERTERS: dict[str, Callable[[str | None], Any | None]] = {
 # DECIMAL(10,2), INTEGER[], INTEGER[3], STRUCT(a INTEGER), and MAP(VARCHAR, INTEGER).
 _LIST_TYPE_PATTERN: re.Pattern[str] = re.compile(r".+\[\d*\]", re.DOTALL)
 _PARAMETERIZED_TYPE_PATTERN: re.Pattern[str] = re.compile(r"([a-z_]+)\s*\(.*\)", re.DOTALL)
-_TYPE_NAME_ALIASES: dict[str, str] = {"tuple": "struct"}
+# DuckDB's names that GetQueryResultStream gives in the ATHENA:type field metadata,
+# where GetQueryResults gives other names: TUPLE for a STRUCT, and LIST for INTEGER[].
+_TYPE_NAME_ALIASES: dict[str, str] = {"tuple": "struct", "list": "array"}
 
 
 def _canonicalize_type_name(type_: str) -> str:

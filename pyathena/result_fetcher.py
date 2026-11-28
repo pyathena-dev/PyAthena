@@ -15,10 +15,13 @@ and ``execute()`` takes one of these values:
   otherwise; the other result sets read ``GetQueryResults``.
 - ``"GetQueryResults"``: the rows from ``GetQueryResults``.
 - ``"GetQueryResultStream"``: the result as an Apache Arrow stream from
-  ``GetQueryResultStream`` (see :mod:`pyathena.result_stream`), which serves only
+  ``GetQueryResultStream`` (see :mod:`pyathena.stream.transport`), which serves only
   queries with managed query results on an engine that supports it, such as Athena
-  DuckDB, and requires pyarrow 22.0.0 or later. Its values are those of the Arrow
-  stream, without the type converter of the cursor.
+  DuckDB, and requires pyarrow 22.0.0 or later. The values are converted by the
+  ``stream_converter`` of the cursor (see :mod:`pyathena.stream.converter`), whose
+  default gives the scalar values of ``GetQueryResults`` with the default converter,
+  and keeps the types of the values in arrays, maps, and structs. The ``converter``
+  of ``GetQueryResults`` text and ``result_set_type_hints`` do not apply.
 - ``"S3"``: the result file of the query, or the Parquet files of its ``UNLOAD``,
   from S3.
 

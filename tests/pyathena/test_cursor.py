@@ -2388,8 +2388,8 @@ class TestCursorAthenaDuckDB:
 
     @requires_duckdb
     def test_get_query_result_stream_map_with_list_keys(self):
-        # A list cannot be a dict key, so a column with such a map, at any level,
-        # keeps its maps as key-value pairs; other columns read dicts.
+        # A list cannot be a dict key, so a map with list keys is a list of key-value
+        # pairs; the other maps, also those that hold it, are dicts.
         with _duckdb_cursor(ENV.duckdb_work_group) as cursor:
             cursor.execute(
                 """
@@ -2397,7 +2397,7 @@ class TestCursorAthenaDuckDB:
                 """,
                 result_fetcher="GetQueryResultStream",
             )
-            assert cursor.fetchall() == [([([1, 2], "v")], [("k", [([1], "v")])], {"k": 1})]
+            assert cursor.fetchall() == [([([1, 2], "v")], {"k": [([1], "v")]}, {"k": 1})]
 
     @requires_duckdb
     def test_get_query_result_stream_large_result(self):
@@ -2411,3 +2411,85 @@ class TestCursorAthenaDuckDB:
                 assert rows[0][0] == count
                 count += len(rows)
             assert count == 1000000
+
+    @requires_duckdb
+    def test_get_query_result_stream_values_match_get_query_results(self):
+        # Each scalar value read from the stream is the one that the converter makes of
+        # the text of GetQueryResults.
+        query = f"""
+            SELECT
+                true AS bo, NULL::BOOLEAN AS bon,
+                CAST('{DUCKDB_HUGEINT_MAX}' AS HUGEINT) AS hi,
+                CAST('{DUCKDB_HUGEINT_MIN}' AS HUGEINT) AS hmin, (-1)::HUGEINT AS hneg,
+                CAST('{DUCKDB_UHUGEINT_MAX}' AS UHUGEINT) AS uhi,
+                18446744073709551615::UBIGINT AS ubi, 255::UTINYINT AS uti,
+                0.1::FLOAT AS f1, 1e20::FLOAT AS f2, '-0.0'::FLOAT AS f3, 'inf'::FLOAT AS f4,
+                123456.7::FLOAT AS f5, 1048576.25::FLOAT AS f6, (-1048576.25)::FLOAT AS f7,
+                (2::FLOAT ** 90)::FLOAT AS f8,
+                0.1::DOUBLE AS d, 12.3456::DECIMAL(10,4) AS dec,
+                'x' AS s, '\\x01\\x5C\\x41'::BLOB AS bin, 'POINT(1 2)'::GEOMETRY AS g,
+                'POINT(9 11.5)'::GEOMETRY AS g2,
+                DATE '2024-01-02' AS dt,
+                TIMESTAMP '2024-01-02 03:04:05.123456' AS ts,
+                TIMESTAMP_S '2024-01-02 03:04:05' AS ts_s,
+                TIMESTAMP_MS '2024-01-02 03:04:05.123' AS ts_ms,
+                TIMESTAMP_NS '2024-01-02 03:04:05.123456789' AS ts_ns1,
+                TIMESTAMP_NS '1900-01-02 03:04:05' AS ts_ns2,
+                TIMESTAMP_NS 'infinity' AS ts_ns3, TIMESTAMP_NS '-infinity' AS ts_ns4,
+                TIMESTAMPTZ '2024-01-02 03:04:05.123+00' AS tstz,
+                TIMESTAMPTZ_NS '2024-01-02 03:04:05.5+00' AS tstz_ns,
+                TIME '03:04:05.123456' AS t, TIME_NS '00:00:00.000000001' AS t_ns,
+                TIMETZ '03:04:05.123456+05:30' AS tz1, TIMETZ '23:59:59-08' AS tz2,
+                TIMETZ '03:04:05+15:59:59' AS tz3,
+                '6fa459ea-ee8a-3ca4-894e-db77e160355e'::UUID AS u,
+                '{{"a": [1, 2]}}'::JSON AS j,
+                INTERVAL '1 year 2 months 3 days 04:05:06.789' AS iv1,
+                INTERVAL '-1 year -2 days -00:00:01' AS iv2, INTERVAL '0 seconds' AS iv3,
+                INTERVAL '-0.5 seconds' AS iv4, INTERVAL '1 month -1 second' AS iv5,
+                INTERVAL '100 hours 5 minutes' AS iv6, INTERVAL '-13 months' AS iv7,
+                '101'::BIT AS bit1, '0000000011110000'::BIT AS bit2,
+                (-256)::BIGNUM AS bn1,
+                '123456789012345678901234567890123456789012345678901234567890'::BIGNUM AS bn2,
+                NULL AS n
+        """
+        with _duckdb_cursor(ENV.duckdb_work_group) as cursor:
+            cursor.execute(query, result_fetcher="GetQueryResults")
+            expected = cursor.fetchall()
+            cursor.execute(query, result_fetcher="GetQueryResultStream")
+            names = [d[0] for d in cursor.description]
+            actual = cursor.fetchall()
+            # repr() tells apart the types, such as Decimal and int, the sign of a
+            # zero, and the time zones.
+            assert {n: repr(v) for n, v in zip(names, actual[0], strict=True)} == {
+                n: repr(v) for n, v in zip(names, expected[0], strict=True)
+            }
+
+    @requires_duckdb
+    def test_get_query_result_stream_nested_values(self):
+        # Values in arrays, maps, and structs are converted as the scalar values are,
+        # and keep their types, unlike the text of GetQueryResults.
+        with _duckdb_cursor(ENV.duckdb_work_group) as cursor:
+            cursor.execute(
+                """
+                SELECT
+                    [1::HUGEINT, NULL] AS l,
+                    {'u': '6fa459ea-ee8a-3ca4-894e-db77e160355e'::UUID, 'f': 0.1::FLOAT} AS st,
+                    MAP {1::HUGEINT: INTERVAL 1 DAY} AS m,
+                    MAP {TIMETZ '03:04:05+00': 1} AS mt
+                """,
+                result_fetcher="GetQueryResultStream",
+            )
+            rows = cursor.fetchall()
+            # repr() also checks the types, such as Decimal for HUGEINT.
+            assert repr(rows) == repr(
+                [
+                    (
+                        [Decimal(1), None],
+                        {"u": "6fa459ea-ee8a-3ca4-894e-db77e160355e", "f": 0.1},
+                        {Decimal(1): "1 day"},
+                        # Aware times at one instant compare equal, so they are not
+                        # dict keys.
+                        [(datetime(2024, 1, 1, 3, 4, 5, tzinfo=UTC).timetz(), 1)],
+                    )
+                ]
+            )
