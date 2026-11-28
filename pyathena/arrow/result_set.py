@@ -17,7 +17,6 @@ from pyathena.arrow.util import to_column_info
 from pyathena.converter import _TIMESTAMP_TYPES, Converter, _to_default
 from pyathena.filesystem.reader import ReadAheadStream
 from pyathena.model import AthenaQueryExecution
-from pyathena.polars.util import to_polars
 from pyathena.result_fetcher import ResultFetcher
 from pyathena.result_set import AthenaResultSet, AthenaUnloadResultSetMetadataReader
 from pyathena.stream.reader import normalize_table
@@ -629,6 +628,10 @@ class AthenaArrowResultSet(AthenaResultSet):
             import polars as pl
 
             if self._stream_table is not None:
+                # Imported with Polars: importing pyathena.polars registers PyAthena's
+                # S3 filesystem with fsspec, which the Arrow cursor does not.
+                from pyathena.polars.util import to_polars
+
                 return to_polars(self._stream_table, self._table.column_names)
             return pl.from_arrow(self._table)  # type: ignore[return-value]
         except ImportError as e:

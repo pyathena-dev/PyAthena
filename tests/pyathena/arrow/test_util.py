@@ -185,3 +185,10 @@ def test_get_chunks(sizes, size, expected):
     chunks = list(get_chunks(iter(batches), size, schema))
     assert [chunk.column(0).to_pylist() for chunk in chunks] == expected
     assert all(chunk.schema == schema for chunk in chunks)
+
+
+def test_get_chunks_rejects_chunksize_without_rows():
+    schema = pa.schema([("a", pa.int64())])
+    batch = pa.record_batch([pa.array([1], pa.int64())], schema=schema)
+    with pytest.raises(ValueError, match="greater than zero"):
+        list(get_chunks([batch], 0, schema))

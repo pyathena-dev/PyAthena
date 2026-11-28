@@ -49,8 +49,9 @@ Result Stream Frames
 
 With ``result_fetcher="GetQueryResultStream"``, the Arrow, pandas, and Polars
 cursors read the record batches of the stream into their tables and DataFrames,
-without a converter. They keep the Arrow types of the stream, except these, which
-are replaced in arrays, maps, and structs too:
+without a converter. Before the tables and DataFrames are built, these Arrow types
+of the stream are replaced, in arrays, maps, and structs too; pandas and Polars
+then convert the Arrow types as they do:
 
 - ``BOOLEAN`` (``arrow.bool8``): ``bool``
 - ``HUGEINT``, ``UHUGEINT``: ``decimal256(39, 0)``; ``Int128`` and ``UInt128`` in
@@ -64,7 +65,8 @@ are replaced in arrays, maps, and structs too:
 - ``GEOMETRY`` and other extension types: kept in Arrow; their storage type, such
   as ``binary``, in pandas and Polars
 
-pandas converts the tables as ``pandas.read_parquet()`` converts an UNLOAD result.
+pandas converts the tables as ``pandas.read_parquet()`` converts an UNLOAD result,
+so that, without ``dtype_backend``, integers with NULL become ``float64``.
 
 Parameter Formatters
 --------------------

@@ -196,7 +196,8 @@ def _int128_expr(
 ) -> tuple[pl.Expr, pl.DataType] | None:
     """Get the expression that reads the HUGEINT and UHUGEINT values of a column.
 
-    :func:`normalize_table` keeps these values for Polars as the 16 bytes of their
+    :func:`pyathena.stream.reader.normalize_table` keeps these values for Polars as
+    the 16 bytes of their
     storage, little-endian, which Polars reads as binary values.
 
     Args:

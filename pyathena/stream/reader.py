@@ -475,7 +475,7 @@ def _normalize(array: Array, target: FrameLibrary) -> Array | None:
         target: The library whose frame is built from the array.
 
     Returns:
-        The array with the types of the module docstring, or None if it holds none
+        The array with the types of :func:`normalize_table`, or None if it holds none
         of the types that are replaced.
     """
     import pyarrow as pa

@@ -128,8 +128,14 @@ def get_chunks(batches: Iterable[RecordBatch], chunksize: int, schema: Schema) -
 
     Yields:
         The tables, which share the buffers of the batches.
+
+    Raises:
+        ValueError: If chunksize is less than or equal to zero.
     """
     import pyarrow as pa
+
+    if chunksize <= 0:
+        raise ValueError("Chunk size argument must be greater than zero")
 
     pending: list[RecordBatch] = []
     count = 0
