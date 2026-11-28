@@ -15,7 +15,7 @@ from typing import (
     cast,
 )
 
-from botocore.exceptions import ClientError
+from botocore.exceptions import BotoCoreError, ClientError
 from sqlalchemy import exc, schema, types, util
 from sqlalchemy.engine import Engine, reflection
 from sqlalchemy.engine.default import DefaultDialect, DefaultExecutionContext
@@ -94,6 +94,20 @@ ischema_names: dict[str, type[Any]] = {
     "integer": types.INTEGER,
     "int": types.INTEGER,
     "bigint": types.BIGINT,
+    # DuckDB's names of types that Glue stores under another name, which its
+    # information_schema still reports for the columns of a view.
+    "utinyint": TINYINT,
+    "usmallint": types.SMALLINT,
+    "uinteger": types.INTEGER,
+    "ubigint": types.BIGINT,
+    "hugeint": types.DECIMAL,
+    "uhugeint": types.DECIMAL,
+    "timestamp_s": types.TIMESTAMP,
+    "timestamp_ms": types.TIMESTAMP,
+    "timestamp_ns": types.TIMESTAMP,
+    "interval": types.String,
+    "enum": types.String,
+    "bit": types.String,
     "decimal": types.DECIMAL,
     "char": types.CHAR,
     "varchar": types.VARCHAR,
@@ -409,11 +423,12 @@ class AthenaDialect(DefaultDialect):
             OperationalError: If ``GetWorkGroup`` failed in a way that a later
                 request may not, such as throttling.
         """
-        work_group = self._cursor_option(dbapi_connection, "work_group")
+        # As the cursor does, a query without a workgroup targets primary.
+        work_group = self._cursor_option(dbapi_connection, "work_group") or "primary"
         profile, final = dbapi_connection._lookup_engine_profile(work_group)
         if not final:
             raise OperationalError(
-                f"Failed to get the engine of workgroup {work_group or 'primary'!r}. "
+                f"Failed to get the engine of workgroup {work_group!r}. "
                 "Connect again, or pass engine_version in the connection URL to choose "
                 "the engine without GetWorkGroup."
             )
@@ -529,9 +544,10 @@ class AthenaDialect(DefaultDialect):
         ):
             self.use_insertmanyvalues = strtobool(use_insertmanyvalues)
         # The engine of the connections, so that statements compiled before the
-        # first connection use it; an unknown name fails in connect().
+        # first connection use it; an unknown name fails in connect(). Once a
+        # connection has decided the engine, the URL does not change it.
         profile = get_engine_profile(opts.get("engine_version"))
-        if profile is not None:
+        if profile is not None and not self._engine_connected:
             self._set_engine(profile.name)
         # Store on the dialect so compilers can consult connection options
         # (e.g. catalog_name for S3 Tables detection). Assigned here rather than
@@ -930,6 +946,8 @@ class AthenaDialect(DefaultDialect):
         except ClientError as e:
             if _get_error_code(e) == "EntityNotFoundException":
                 raise exc.NoSuchTableError(f"{schema}.{view_name}") from e
+            raise OperationalError(*e.args) from e
+        except BotoCoreError as e:
             raise OperationalError(*e.args) from e
         if text is None:
             raise exc.NoSuchTableError(f"{schema}.{view_name}")

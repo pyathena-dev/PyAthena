@@ -495,8 +495,9 @@ class Connection(Generic[ConnectionCursor]):
         When the engine cannot be determined, Athena engine version 3 is assumed
         with a warning, so that callers without ``athena:GetWorkGroup`` keep the
         requests of PyAthena 4.x. This applies when the request is denied, the
-        workgroup does not exist, or the engine name is unknown. Throttling or a
-        network failure is not cached, so a later call asks again.
+        workgroup does not exist, or the engine name is unknown. Throttling, a
+        server error, or a network failure is not cached, so a later call asks
+        again.
 
         Args:
             work_group: The workgroup of the query; the connection's workgroup,
@@ -579,9 +580,13 @@ class Connection(Generic[ConnectionCursor]):
                 e,
                 ENGINE_VERSION_3.name,
             )
+            # A request that the service refused is answered for good; throttling,
+            # a server error, or a network failure may pass.
             return (
                 self._fallback_engine_profile(),
-                isinstance(e, ClientError) and not _is_throttling_error(e),
+                isinstance(e, ClientError)
+                and not _is_throttling_error(e)
+                and e.response.get("ResponseMetadata", {}).get("HTTPStatusCode", 0) < 500,
             )
         name = (
             response.get("WorkGroup", {})

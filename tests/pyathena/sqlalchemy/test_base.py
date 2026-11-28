@@ -15,7 +15,7 @@ import numpy as np
 import pandas as pd
 import pytest
 import sqlalchemy
-from botocore.exceptions import ClientError
+from botocore.exceptions import ClientError, EndpointConnectionError
 from botocore.stub import Stubber
 from sqlalchemy import cast, column, create_engine, func, literal_column, select, text, types
 from sqlalchemy.engine.url import make_url
@@ -100,6 +100,12 @@ class TestAthenaDialect:
             ("uuid", types.String()),
             ("time", types.TIME()),
             ("timestamptz", types.TIMESTAMP(timezone=True)),
+            # DuckDB's names, which its information_schema reports for view columns.
+            ("HUGEINT", types.DECIMAL()),
+            ("UTINYINT", TINYINT()),
+            ("UBIGINT", types.BIGINT()),
+            ("TIMESTAMP_NS", types.TIMESTAMP()),
+            ("INTERVAL", types.String()),
         ],
     )
     def test_get_column_type_duckdb(self, type_, expected):
@@ -116,10 +122,11 @@ class TestAthenaDialect:
         )
 
     @staticmethod
-    def _connection(*lookups, **kwargs):
+    def _connection(*lookups, lookup_work_group="wg", **kwargs):
         """Build a connection whose GetWorkGroup requests get ``lookups`` in turn.
 
         Each lookup is an engine name, or an error code that the request fails with.
+        The requests must name ``lookup_work_group``.
         """
         conn = Connection(
             region_name="us-west-2",
@@ -146,7 +153,7 @@ class TestAthenaDialect:
                             },
                         }
                     },
-                    {"WorkGroup": "wg"},
+                    {"WorkGroup": lookup_work_group},
                 )
             else:
                 stubber.add_client_error("get_work_group", service_error_code=lookup)
@@ -180,6 +187,21 @@ class TestAthenaDialect:
         with engine.connect():
             pass
         assert self._binary_cast(engine) == "CAST(x AS VARBINARY)"
+        # Reading the URL again does not change the engine of the connections.
+        engine.dialect.create_connect_args(engine.url)
+        assert self._binary_cast(engine) == "CAST(x AS VARBINARY)"
+
+    def test_cursor_without_work_group_resolves_primary(self):
+        # The cursor's workgroup replaces the connection's; without one, a query
+        # runs on primary.
+        engine = self._engine(
+            self._connection(
+                ATHENA_DUCKDB, lookup_work_group="primary", cursor_kwargs={"work_group": None}
+            )
+        )
+        with engine.connect():
+            pass
+        assert self._binary_cast(engine) == "CAST(x AS BLOB)"
 
     def test_transient_lookup_failure_retries_on_next_connection(self):
         engine = self._engine(
@@ -254,6 +276,22 @@ class TestAthenaDialect:
             with pytest.raises(OperationalError):
                 insp.get_view_definition("denied", schema="analytics")
             stubber.assert_no_pending_responses()
+
+    def test_duckdb_view_definition_glue_unreachable(self, monkeypatch):
+        conn = Connection(
+            region_name="us-west-2",
+            s3_staging_dir="s3://bucket/path/",
+            aws_access_key_id="access_key",
+            aws_secret_access_key="secret_key",
+            engine_version=ATHENA_DUCKDB,
+        )
+
+        def unreachable(**kwargs):
+            raise EndpointConnectionError(endpoint_url="https://glue.us-west-2.amazonaws.com")
+
+        monkeypatch.setattr(conn._glue.client, "get_table", unreachable)
+        with pytest.raises(OperationalError):
+            sqlalchemy.inspect(self._engine(conn)).get_view_definition("view", schema="analytics")
 
     def test_duckdb_view_definition_needs_glue_catalog(self):
         conn = Connection(
@@ -3676,15 +3714,16 @@ SELECT {ENV.schema}.{table_name}.id, {ENV.schema}.{table_name}.name \n\
             comment="it's 100% a table",
             awsathena_tblproperties={"table_type": table_type},
         )
-        table.create(bind=conn)
         try:
+            # CREATE TABLE is followed by the comment statements.
+            table.create(bind=conn)
             insp = sqlalchemy.inspect(conn)
             columns = {c["name"]: c for c in insp.get_columns(table_name, schema=ENV.schema)}
             assert insp.get_table_comment(table_name, schema=ENV.schema) == {
                 "text": "it's 100% a table"
             }
         finally:
-            table.drop(bind=conn)
+            table.drop(bind=conn, checkfirst=True)
         assert list(columns) == ["id", "select", "tags", "attrs", "payload", "dt"]
         assert columns["id"]["comment"] == "it's 100% the id"
         assert isinstance(columns["tags"]["type"], AthenaArray)

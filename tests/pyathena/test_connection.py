@@ -894,24 +894,27 @@ class TestEngineResolution:
         assert "engine_version" in caplog.text
 
     @pytest.mark.parametrize(
-        ("code", "cached"),
+        ("code", "status", "cached"),
         [
-            ("AccessDeniedException", True),
-            ("InvalidRequestException", True),
-            ("ThrottlingException", False),
+            ("AccessDeniedException", 400, True),
+            ("InvalidRequestException", 400, True),
+            ("ThrottlingException", 400, False),
+            ("InternalServerException", 500, False),
         ],
     )
-    def test_failed_lookup_assumes_version_3(self, code, cached, caplog):
+    def test_failed_lookup_assumes_version_3(self, code, status, cached, caplog):
         conn = _connection(work_group="wg", retry_config=RetryConfig(attempt=1))
         calls = _count_get_work_group(conn)
         with Stubber(conn.client) as stubber:
-            stubber.add_client_error("get_work_group", service_error_code=code)
+            stubber.add_client_error(
+                "get_work_group", service_error_code=code, http_status_code=status
+            )
             if not cached:
                 stubber.add_response(
                     "get_work_group", _work_group_response(ATHENA_DUCKDB), {"WorkGroup": "wg"}
                 )
             assert conn._resolve_engine_profile() is ENGINE_VERSION_3
-            # A cached failure is not asked again; a throttled one is.
+            # A cached failure is not asked again; a throttled or server one is.
             expected = ENGINE_VERSION_3 if cached else ENGINE_DUCKDB
             assert conn._resolve_engine_profile() is expected
             stubber.assert_no_pending_responses()

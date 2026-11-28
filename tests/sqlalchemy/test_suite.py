@@ -1192,8 +1192,10 @@ class IdentifierReflectionTest(fixtures.TestBase):
         columns = inspector.get_columns(table.name)
         assert [column["name"] for column in columns] == ["from"]
         assert columns[0]["comment"] == "quoted column"
-        # Athena persists Iceberg column comments, but not table comments.
-        assert inspector.get_table_comment(table.name) == {"text": None}
+        # Athena engine version 3 persists Iceberg column comments, but not table
+        # comments; Athena DuckDB sets both with separate statements.
+        expected = "quoted table" if connection.dialect.supports_comments else None
+        assert inspector.get_table_comment(table.name) == {"text": expected}
         assert inspector.get_table_options(table.name)["awsathena_location"]
 
     @sa_testing.combinations(128, 129, 255, argnames="length")
