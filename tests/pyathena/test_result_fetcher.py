@@ -7,6 +7,7 @@
 
 import io
 import logging
+import uuid
 from contextlib import contextmanager
 from dataclasses import replace
 from datetime import UTC, datetime
@@ -431,18 +432,25 @@ def test_map_representation_follows_the_column_type(dictionary):
             ),
             [([1], "v")],
         ),
-        # A union of scalars, whose values are hashable.
+        # A union, whose members can give equal keys, such as int32 1 and int64 1.
         (
             lambda: pa.UnionArray.from_dense(
                 pa.array([0], pa.int8()),
                 pa.array([0], pa.int32()),
-                [pa.array([1], pa.int32()), pa.array([], pa.string())],
-                ["i", "s"],
+                [pa.array([1], pa.int32()), pa.array([], pa.int64())],
+                ["i", "l"],
             ),
-            {1: "v"},
+            [(1, "v")],
+        ),
+        # A built-in extension type over a scalar, whose keys are hashable.
+        (
+            lambda: pa.ExtensionArray.from_storage(
+                pa.uuid(), pa.array([b"\x00" * 16], pa.binary(16))
+            ),
+            {uuid.UUID(int=0): "v"},
         ),
     ],
-    ids=["opaque-list", "union"],
+    ids=["opaque-list", "union", "uuid"],
 )
 def test_map_key_classification_unwraps_types(make_keys, expected):
     maps = pa.MapArray.from_arrays([0, 1], make_keys(), pa.array(["v"]))

@@ -6,6 +6,7 @@
 # SPDX-License-Identifier: MIT
 
 import io
+import threading
 
 import pyarrow as pa
 import pytest
@@ -16,6 +17,7 @@ from urllib3.exceptions import ProtocolError
 from pyathena.error import OperationalError
 from pyathena.result_stream import ResultStream
 from pyathena.util import RetryConfig
+from tests.pyathena.util import EVENT_TIMEOUT
 
 _QUERY_ID = "query-id"
 
@@ -247,7 +249,9 @@ def test_close_during_the_header_checks_closes_the_response():
     class _Response(dict):
         def get(self, key, default=None):
             if key == "ResponseMetadata":
-                stream.close()
+                closer = threading.Thread(target=stream.close)
+                closer.start()
+                closer.join(EVENT_TIMEOUT)
             return super().get(key, default)
 
     request = client.get_query_result_stream

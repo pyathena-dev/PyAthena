@@ -37,10 +37,11 @@ _CLOSED_MESSAGE = "AthenaResultSet is closed."
 def _column_values(column: Any) -> list[Any]:
     """Read the values of a column of a record batch of the result stream.
 
-    Maps are read as dicts, unless the column has a map whose keys cannot be dict
-    keys, such as the list keys of a DuckDB ``MAP(INTEGER[], VARCHAR)``; every map of
-    such a column, at any level, is read as a list of key-value tuples. The choice
-    follows the Arrow type of the column, so that it is the same in every batch.
+    Maps are read as dicts, unless the column has a map whose keys are not safe dict
+    keys (see ``_is_dict_key()``), such as the list keys of a DuckDB
+    ``MAP(INTEGER[], VARCHAR)``; every map of such a column, at any level, is read as
+    a list of key-value tuples. The choice follows the Arrow type of the column, so
+    that it is the same in every batch.
 
     Args:
         column: The Arrow array of the column.
@@ -48,48 +49,57 @@ def _column_values(column: Any) -> list[Any]:
     Returns:
         The values.
     """
-    if _has_unhashable_map_keys(column.type):
+    if _has_pair_maps(column.type):
         return cast(list[Any], column.to_pylist())
     return cast(list[Any], column.to_pylist(maps_as_pydicts="strict"))
 
 
-def _has_unhashable_map_keys(data_type: Any) -> bool:
-    """Tell whether an Arrow type has a map whose keys Python reads as lists or dicts.
+def _has_pair_maps(data_type: Any) -> bool:
+    """Tell whether an Arrow type has a map, at any level, whose keys are not safe dict keys.
 
     Args:
         data_type: The Arrow type.
 
     Returns:
-        Whether a map at any level of the type has nested keys.
+        Whether the maps of the type are read as lists of key-value tuples.
     """
     import pyarrow as pa
 
     data_type = _value_type(data_type)
     if pa.types.is_map(data_type):
-        return _is_unhashable(data_type.key_type) or _has_unhashable_map_keys(data_type.item_type)
+        return not _is_dict_key(data_type.key_type) or _has_pair_maps(data_type.item_type)
     if pa.types.is_nested(data_type):
-        return any(
-            _has_unhashable_map_keys(data_type.field(i).type) for i in range(data_type.num_fields)
-        )
+        return any(_has_pair_maps(data_type.field(i).type) for i in range(data_type.num_fields))
     return False
 
 
-def _is_unhashable(data_type: Any) -> bool:
-    """Tell whether pyarrow reads the values of an Arrow type as lists or dicts.
+def _is_dict_key(data_type: Any) -> bool:
+    """Tell whether every value of an Arrow type is a safe dict key.
+
+    These are the values of scalar types, also dictionary-encoded, and of the
+    built-in extension types (``arrow.bool8``, ``arrow.uuid``, ``arrow.json``, and
+    ``arrow.opaque``, which DuckDB sends) over them. The values of nested types can be
+    lists or dicts; those of a union can collide, such as ``int32`` 1 and ``int64`` 1;
+    and another extension type can convert its values in its own way.
 
     Args:
-        data_type: The Arrow type.
+        data_type: The Arrow type of the keys.
 
     Returns:
-        Whether the type is nested, other than a union, whose values are those of its
-        members.
+        Whether the keys can be the keys of a dict.
     """
     import pyarrow as pa
 
-    data_type = _value_type(data_type)
-    if pa.types.is_union(data_type):
-        return any(_is_unhashable(data_type.field(i).type) for i in range(data_type.num_fields))
-    return bool(pa.types.is_nested(data_type))
+    builtin_extension_types = (pa.Bool8Type, pa.UuidType, pa.JsonType, pa.OpaqueType)
+    while True:
+        if pa.types.is_dictionary(data_type):
+            data_type = data_type.value_type
+        elif isinstance(data_type, builtin_extension_types):
+            data_type = data_type.storage_type
+        elif isinstance(data_type, pa.BaseExtensionType):
+            return False
+        else:
+            return not pa.types.is_nested(data_type)
 
 
 def _value_type(data_type: Any) -> Any:
