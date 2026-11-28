@@ -41,6 +41,7 @@ from sqlalchemy.sql.ddl import (
     DropColumnComment,
     DropTableComment,
 )
+from sqlalchemy.sql.elements import BinaryExpression
 
 from pyathena.engine import ENGINE_DUCKDB
 from pyathena.formatter import DuckDBParameterFormatter
@@ -1190,6 +1191,52 @@ class TestAthenaDuckDBTypeCompiler:
         dialect = _duckdb_engine().dialect
         assert type_.compile(dialect=dialect) == expected
         assert str(cast(column("x"), type_).compile(dialect=dialect)) == f"CAST(x AS {expected})"
+
+
+def _duckdb_sql(element):
+    """Compile an expression or statement for Athena DuckDB with its values inline."""
+    return str(element.compile(_duckdb_engine(), compile_kwargs={"literal_binds": True}))
+
+
+class TestAthenaDuckDBStatementCompiler:
+    def test_array_quantifier_mirrors_operator(self):
+        # SQLAlchemy keeps the aggregate on the left only for == True, so the
+        # comparison is built directly: every element is greater than 2.
+        comparison = BinaryExpression(
+            all_(column("items", AthenaArray(Integer))), literal(2), operators.gt
+        )
+        assert _duckdb_sql(comparison) == (
+            "CASE WHEN (items) IS NULL THEN NULL ELSE 2 < ALL ((items)) END"
+        )
+
+    def test_floor_division_resolves_variants(self):
+        # DuckDB's // divides DOUBLE values without flooring them.
+        type_ = Integer().with_variant(types.Double(), "awsathena")
+        assert _duckdb_sql(cast(literal(7), type_) // cast(literal(2), type_)) == (
+            "FLOOR(CAST(7 AS DOUBLE) / CAST(2 AS DOUBLE))"
+        )
+
+    def test_array_quantifier_rejects_other_operators(self):
+        tags = column("tags", AthenaArray(String))
+        with pytest.raises(exc.CompileError):
+            _duckdb_sql(tags.any("a%", operator=operators.like_op))
+
+    def test_array_json_elements(self):
+        # The engine of the first connection decides the function, also for a
+        # statement compiled before it.
+        engine, calls = recording_engine(engine_profile=ENGINE_DUCKDB)
+        statement = select(literal([{"a": 1}], AthenaArray(types.JSON)))
+        assert "JSON_PARSE('{\"a\": 1}')" in str(
+            statement.compile(engine, compile_kwargs={"literal_binds": True})
+        )
+        with engine.connect() as connection:
+            connection.execute(statement)
+            literal_sql = str(statement.compile(connection, compile_kwargs={"literal_binds": True}))
+        ((_, operation, parameters),) = calls
+        assert "CAST(ARRAY[json('{\"a\": 1}')] AS JSON[])" in literal_sql
+        assert "CAST(ARRAY[json('{\"a\": 1}')] AS JSON[])" in (
+            DuckDBParameterFormatter().format(operation, parameters)
+        )
 
 
 class TestAthenaDuckDBDDLCompiler:

@@ -12,6 +12,7 @@ from typing import (
     TYPE_CHECKING,
     Any,
     ClassVar,
+    Literal,
     cast,
 )
 
@@ -181,6 +182,8 @@ class _EngineSyntax:
             is a partition key.
         view_definitions_from_glue: Whether view definitions are read from AWS
             Glue instead of with ``SHOW CREATE VIEW``.
+        json_parse_function: The function that makes a JSON value of JSON text,
+            for the JSON elements of ARRAY parameters and literals.
     """
 
     statement_compiler: type[SQLCompiler]
@@ -191,6 +194,7 @@ class _EngineSyntax:
     supports_comments: bool
     information_schema_columns: str
     view_definitions_from_glue: bool
+    json_parse_function: Literal["JSON_PARSE", "json"]
 
 
 # The syntax of each engine, keyed by the name of its EngineProfile.
@@ -205,6 +209,7 @@ _ENGINE_SYNTAXES: dict[str, _EngineSyntax] = {
         supports_comments=False,
         information_schema_columns="ordinal_position, column_name, data_type, comment, extra_info",
         view_definitions_from_glue=False,
+        json_parse_function="JSON_PARSE",
     ),
     ENGINE_DUCKDB.name: _EngineSyntax(
         statement_compiler=AthenaDuckDBStatementCompiler,
@@ -219,6 +224,8 @@ _ENGINE_SYNTAXES: dict[str, _EngineSyntax] = {
         ),
         # Athena DuckDB has no SHOW CREATE VIEW; Glue keeps the SQL of its views.
         view_definitions_from_glue=True,
+        # DuckDB has no json_parse(); its json() parses JSON text.
+        json_parse_function="json",
     ),
 }
 

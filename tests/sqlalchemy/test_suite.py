@@ -1,5 +1,6 @@
 import json as _json
 import logging
+import operator
 from datetime import date
 from datetime import datetime as _datetime
 from decimal import Decimal
@@ -34,6 +35,7 @@ from sqlalchemy.testing import eq_, fixtures
 from sqlalchemy.testing.schema import Column, Table
 from sqlalchemy.testing.suite import *  # noqa: F403
 from sqlalchemy.testing.suite import BinaryTest as _BinaryTest
+from sqlalchemy.testing.suite import BizarroCharacterTest as _BizarroCharacterTest
 from sqlalchemy.testing.suite import CollateTest as _CollateTest
 from sqlalchemy.testing.suite import ComponentReflectionTest as _ComponentReflectionTest
 from sqlalchemy.testing.suite import ComponentReflectionTestExtra as _ComponentReflectionTestExtra
@@ -357,10 +359,14 @@ class ArrayUpdateTest(fixtures.TestBase):
             Column("items", AthenaArray(Integer)),
         )
         table.create(connection)
+        numbers = (
+            func.generate_series(1, 10000)
+            if connection.dialect._engine_name == ENGINE_DUCKDB.name
+            else func.sequence(1, 10000)
+        )
         connection.execute(
             table.insert().values(
-                id=1,
-                items=func.concat(func.sequence(1, 10000), literal([10001], AthenaArray(Integer))),
+                id=1, items=func.concat(numbers, literal([10001], AthenaArray(Integer)))
             )
         )
         mapping = registry()
@@ -474,6 +480,8 @@ class ArrayExpressionTest(fixtures.TestBase):
             array[-1],
             array[10],
             array[literal(None, Integer)],
+            array[literal(None, Integer) : 2],
+            array[1 : literal(None, Integer)],
             array[:],
             array[:2],
             array[2:],
@@ -488,6 +496,8 @@ class ArrayExpressionTest(fixtures.TestBase):
             tuple(connection.execute(select(*expressions)).one()),
             (
                 1,
+                None,
+                None,
                 None,
                 None,
                 None,
@@ -716,7 +726,7 @@ class NativeArrayTest(fixtures.TestBase):
             eq_([dict(row) for row in rows], values)
         result = connection.execute(select(table.c.labels).where(table.c.id == 1))
         cursor = getattr(result.context.cursor, "_cursor", result.context.cursor)
-        assert cursor.effective_engine_version == "Athena engine version 3"
+        assert cursor.effective_engine_version == connection.dialect._engine_name
 
     @sa_testing.combinations(False, True, argnames="literal_execute")
     def test_typed_scalar_and_complex_elements(self, connection, literal_execute):
@@ -728,8 +738,9 @@ class NativeArrayTest(fixtures.TestBase):
             (AthenaArray(types.BINARY), [b"\x00\xff", b"", None]),
             (AthenaArray(AthenaMap(Integer, String)), [{1: "001", 2: "a,b"}, {}, None]),
             (
-                AthenaArray(AthenaStruct(("name", String), ("n", Integer))),
-                [{"name": "a,b", "n": 2}, None],
+                # A field name that needs quoting.
+                AthenaArray(AthenaStruct(("first name", String), ("n", Integer))),
+                [{"first name": "a,b", "n": 2}, None],
             ),
             (AthenaArray(Integer, as_tuple=True), (1, None, 3)),
             (AthenaArray(types.JSON), [{"n": 1, "s": "a,b", "fraction": 0.1}, [1, None], None]),
@@ -765,6 +776,46 @@ class NativeArrayTest(fixtures.TestBase):
         assert isinstance(item.fields["numbers"], types.ARRAY)
         assert item.fields["amount"].scale == 3
         eq_(connection.execute(select(reflected.c.value)).scalar_one(), value)
+
+
+class DecimalDivisionTest(fixtures.TestBase):
+    __backend__ = True
+
+    @sa_testing.combinations(
+        ("5.52", "2.4", types.Numeric(4, 2), types.Numeric(4, 2), operator.truediv, "2.30"),
+        # Athena engine version 3 types the quotient DECIMAL(6, 2).
+        ("50.00", "0.01", types.Numeric(4, 2), types.Numeric(4, 2), operator.truediv, "5000.00"),
+        # The operands are cast to the Athena variant of the type.
+        (
+            "1.50",
+            "1.00",
+            types.Numeric(10, 0).with_variant(types.Numeric(10, 2), "awsathena"),
+            types.Numeric(10, 0).with_variant(types.Numeric(10, 2), "awsathena"),
+            operator.truediv,
+            "1.50",
+        ),
+        ("0.29", "0.01", types.Numeric(4, 2), types.Numeric(4, 2), operator.floordiv, "29"),
+        # 0.999001 is rounded to 0.999, the scale of the quotient, before FLOOR.
+        ("1.00", "1.001", types.Numeric(4, 2), types.Numeric(5, 3), operator.floordiv, "0"),
+        argnames="left,right,left_type,right_type,divide,expected",
+    )
+    def test_numeric_quotient(
+        self, connection, left, right, left_type, right_type, divide, expected
+    ):
+        # Bound Decimal values are DECIMAL literals; Athena engine version 3
+        # reads an unquoted 0.29 as a DOUBLE.
+        value = connection.scalar(
+            select(divide(literal(Decimal(left), left_type), literal(Decimal(right), right_type)))
+        )
+        assert isinstance(value, Decimal)
+        eq_(value, Decimal(expected))
+
+    def test_double_floor_division(self, connection):
+        # A DOUBLE quotient beyond the DECIMAL range keeps its type.
+        value = connection.scalar(
+            select(literal_column("1e100", types.Double()) // literal_column("2.0", types.Double()))
+        )
+        eq_(value, 5e99)
 
 
 class SimpleUpdateDeleteTest(_SimpleUpdateDeleteTest):
@@ -994,6 +1045,17 @@ class ComponentReflectionTestExtra(_ComponentReflectionTestExtra):
 @pytest.mark.skip("Athena table names do not support spaces or embedded quote characters.")
 class QuotedNameArgumentTest(_QuotedNameArgumentTest):
     pass
+
+
+class BizarroCharacterTest(_BizarroCharacterTest):
+    @_BizarroCharacterTest.column_names()
+    @_BizarroCharacterTest.table_names()
+    @sa_testing.requires.comment_reflection
+    def test_reflect_comments(self, tablename, columnname, connection, metadata):
+        # Only Athena DuckDB runs this test, as the only engine with comment statements.
+        if tablename != "plain" and connection.dialect._engine_name == ENGINE_DUCKDB.name:
+            pytest.skip("Athena DuckDB cannot create Iceberg tables with these names.")
+        super().test_reflect_comments(tablename, columnname, connection, metadata)
 
 
 class LongNameBlowoutTest(_LongNameBlowoutTest):

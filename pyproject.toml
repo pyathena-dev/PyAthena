@@ -247,7 +247,7 @@ exclude = [
 legacy_tox_ini = """
 [tox]
 isolated_build = true
-envlist = py{311,312,313,314,315}-{pyathena,sqla,sqla_async}
+envlist = py{311,312,313,314,315}-{pyathena,sqla,sqla_async,sqla_duckdb}
 
 [gh-actions]
 python =
@@ -262,6 +262,7 @@ TEST_TYPE =
     pyathena: pyathena
     sqla: sqla
     sqla_async: sqla_async
+    sqla_duckdb: sqla_duckdb
 
 [testenv]
 allowlist_externals =
@@ -273,6 +274,7 @@ commands =
     pyathena: just test pyathena
     sqla: just test sqla
     sqla_async: just test sqla-async
+    sqla_duckdb: just test sqla-duckdb
 passenv =
     TOXENV
     PYTEST_ADDOPTS

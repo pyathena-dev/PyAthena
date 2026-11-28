@@ -26,7 +26,7 @@ _logger = logging.getLogger(__name__)
 class _ComplexParameter:
     """Typed complex value supplied by the SQLAlchemy dialect."""
 
-    constructor: Literal["ARRAY", "MAP", "ROW", "JSON_PARSE", "FROM_HEX"]
+    constructor: Literal["ARRAY", "MAP", "ROW", "JSON_PARSE", "json", "FROM_HEX"]
     values: tuple[Any, ...]
 
 
