@@ -322,14 +322,12 @@ class TestResultStream:
             "GetQueryResultStream",
         )
 
-        def answer(operation, parameters):
-            assert operation == "GetQueryResultStream"
-            raise denied
-
-        with patch.object(client, "_make_api_call", side_effect=answer):
+        with patch.object(client, "_make_api_call", side_effect=denied) as request:
             stream = ResultStream(client, _QUERY_ID, RetryConfig())
             with pytest.raises(OperationalError, match="AccessDeniedException"):
                 stream.read_next_batch()
+        # One request, also when an error of another one was caught.
+        assert [c.args[0] for c in request.call_args_list] == ["GetQueryResultStream"]
 
     def test_closed_stream_is_not_resumed(self, client):
         """A stream closed by another thread, as after a cancelled aio fetch, during a
