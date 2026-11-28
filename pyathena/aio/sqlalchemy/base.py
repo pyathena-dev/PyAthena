@@ -24,6 +24,7 @@ from pyathena.aio.connection import AioConnection
 from pyathena.aio.cursor import AioCursor
 from pyathena.aio.util import close_in_thread
 from pyathena.cursor import Cursor
+from pyathena.engine import EngineProfile
 from pyathena.error import (
     DatabaseError,
     DataError,
@@ -272,6 +273,51 @@ class AthenaAioAdaptedConnection(AdaptedConnection):
     def retry_config(self) -> RetryConfig:
         """The retry configuration of the wrapped connection."""
         return self._connection.retry_config  # type: ignore[no-any-return]
+
+    @property
+    def work_group(self) -> str | None:
+        """The workgroup of the wrapped connection."""
+        return self._connection.work_group  # type: ignore[no-any-return]
+
+    def _lookup_engine_profile(self, work_group: str | None = None) -> tuple[EngineProfile, bool]:
+        """Look up the engine with the wrapped connection's ``_lookup_engine_profile()``.
+
+        The lookup may send a ``GetWorkGroup`` request, so it runs in a thread.
+
+        Args:
+            work_group: The workgroup of the query; the connection's if None.
+
+        Returns:
+            The engine profile, and whether it is final.
+        """
+        return cast(
+            tuple[EngineProfile, bool],
+            await_only(asyncio.to_thread(self._connection._lookup_engine_profile, work_group)),
+        )
+
+    def _get_view_text(
+        self, catalog_name: str | None, schema_name: str | None, view_name: str
+    ) -> str | None:
+        """Get a view's SQL with the wrapped connection's ``_get_view_text()``.
+
+        The request runs in a thread.
+
+        Args:
+            catalog_name: An Athena catalog name that Glue holds.
+            schema_name: The database name.
+            view_name: The view name.
+
+        Returns:
+            The view's original text, or None if the table is not a view.
+        """
+        return cast(
+            str | None,
+            await_only(
+                asyncio.to_thread(
+                    self._connection._get_view_text, catalog_name, schema_name, view_name
+                )
+            ),
+        )
 
     def cursor(self, cursor: Any = None, **kwargs: Any) -> AthenaAioAdaptedCursor:
         """Create an async cursor on the wrapped connection and adapt it.

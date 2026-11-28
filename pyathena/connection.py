@@ -505,16 +505,53 @@ class Connection(Generic[ConnectionCursor]):
         Returns:
             The engine profile.
         """
+        profile, _ = self._lookup_engine_profile(work_group)
+        return profile
+
+    def _lookup_engine_profile(self, work_group: str | None = None) -> tuple[EngineProfile, bool]:
+        """Return the engine profile as ``_resolve_engine_profile()`` does, and whether it is final.
+
+        A profile is final unless a throttled or failed ``GetWorkGroup`` request
+        made it assume Athena engine version 3 for this call only, so that a
+        later call may resolve another engine.
+
+        Args:
+            work_group: The workgroup of the query; the connection's workgroup,
+                or ``primary``, if None.
+
+        Returns:
+            The engine profile, and whether it is final.
+        """
         if self.engine_version:
-            return cast(EngineProfile, self._get_engine_profile(self.engine_version))
+            return cast(EngineProfile, self._get_engine_profile(self.engine_version)), True
         name = work_group or self.work_group or "primary"
         with self._engine_profiles_lock:
             profile = self._engine_profiles.get(name)
-            if profile is None:
-                profile, cacheable = self._get_work_group_engine_profile(name)
-                if cacheable:
-                    self._engine_profiles[name] = profile
-        return profile
+            if profile is not None:
+                return profile, True
+            profile, cacheable = self._get_work_group_engine_profile(name)
+            if cacheable:
+                self._engine_profiles[name] = profile
+        return profile, cacheable
+
+    def _get_view_text(
+        self, catalog_name: str | None, schema_name: str | None, view_name: str
+    ) -> str | None:
+        """Get the SQL of a view from AWS Glue, as ``SHOW CREATE VIEW`` cannot on every engine.
+
+        Args:
+            catalog_name: An Athena catalog name that Glue holds.
+            schema_name: The database name.
+            view_name: The view name.
+
+        Returns:
+            The view's original text, or None if the table is not a view.
+
+        Raises:
+            ValueError: If Glue does not hold the catalog.
+            botocore.exceptions.ClientError: If Glue rejects the request.
+        """
+        return self._glue.get_view_text(catalog_name, schema_name, view_name)
 
     def _get_work_group_engine_profile(self, work_group: str) -> tuple[EngineProfile, bool]:
         """Look up the effective engine of a workgroup with ``GetWorkGroup``.

@@ -1,6 +1,7 @@
 import asyncio
 import logging
 import threading
+import uuid
 from datetime import datetime
 from decimal import Decimal
 from unittest.mock import AsyncMock, MagicMock
@@ -22,7 +23,7 @@ from pyathena.aio.sqlalchemy.base import (
 from pyathena.error import DatabaseError
 from pyathena.sqlalchemy.types import AthenaArray
 from tests import ENV
-from tests.pyathena.util import binary_columns, throttle_metadata_api
+from tests.pyathena.util import binary_columns, requires_duckdb, throttle_metadata_api
 
 
 class TestAthenaAioAdaptedCursor:
@@ -103,6 +104,41 @@ class TestAthenaAioDialect:
             conn.close()
         assert raised.value.__cause__.response["Error"]["Code"] == "InvalidRequestException"
         assert queries == ["SELECT 1"]
+
+    async def test_adapted_connection_reads_view_text_off_event_loop(self):
+        conn = AioConnection(
+            region_name="us-west-2",
+            s3_staging_dir="s3://bucket/path/",
+            aws_access_key_id="access_key",
+            aws_secret_access_key="secret_key",
+        )
+        threads = []
+        conn._glue.client.meta.events.register(
+            "provide-client-params.glue.GetTable", lambda **_: threads.append(threading.get_ident())
+        )
+        adapted = AthenaAioAdaptedConnection(MagicMock(), conn)
+        try:
+            with Stubber(conn._glue.client) as stubber:
+                stubber.add_response(
+                    "get_table",
+                    {
+                        "Table": {
+                            "Name": "events_v",
+                            "DatabaseName": "analytics",
+                            "TableType": "VIRTUAL_VIEW",
+                            "ViewOriginalText": "SELECT 1 AS x",
+                        }
+                    },
+                    {"DatabaseName": "analytics", "Name": "events_v"},
+                )
+                text_ = await greenlet_spawn(
+                    adapted._get_view_text, "AwsDataCatalog", "analytics", "events_v"
+                )
+        finally:
+            conn.close()
+        assert text_ == "SELECT 1 AS x"
+        assert len(threads) == 1
+        assert threads[0] != threading.get_ident()
 
 
 class TestAsyncSQLAlchemyAthena:
@@ -320,3 +356,29 @@ class TestAsyncSQLAlchemyAthena:
         assert result.rowcount == 5
         actual = (await conn.execute(select(table).order_by(table.c.id))).mappings().all()
         assert [dict(row) for row in actual] == rows
+
+    @requires_duckdb
+    @pytest.mark.parametrize("async_engine", [{"work_group": ENV.duckdb_work_group}], indirect=True)
+    async def test_duckdb_work_group_selects_engine(self, async_engine):
+        # The async adapter looks up the workgroup's engine; CREATE TABLE in the
+        # syntax of Athena engine version 3 would fail on Athena DuckDB.
+        _, conn = async_engine
+        # Integer division with // runs on Athena DuckDB only.
+        assert (await conn.execute(text("SELECT 7 // 2"))).scalar() == 3
+        table_name = f"test_duckdb_async_{uuid.uuid4().hex[:8]}"
+        table = Table(
+            table_name,
+            MetaData(schema=ENV.schema),
+            Column("id", types.Integer),
+            awsathena_tblproperties={"table_type": "ICEBERG"},
+        )
+        await conn.run_sync(table.create)
+        try:
+            columns = await conn.run_sync(
+                lambda sync_conn: sqlalchemy.inspect(sync_conn).get_columns(
+                    table_name, schema=ENV.schema
+                )
+            )
+        finally:
+            await conn.run_sync(table.drop)
+        assert [(c["name"], type(c["type"])) for c in columns] == [("id", types.INTEGER)]
