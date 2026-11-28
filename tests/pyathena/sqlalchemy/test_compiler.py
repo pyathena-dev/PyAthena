@@ -1209,6 +1209,13 @@ class TestAthenaDuckDBStatementCompiler:
             "CASE WHEN (items) IS NULL THEN NULL ELSE 2 < ALL ((items)) END"
         )
 
+    def test_floor_division_resolves_variants(self):
+        # DuckDB's // divides DOUBLE values without flooring them.
+        type_ = Integer().with_variant(types.Double(), "awsathena")
+        assert _duckdb_sql(cast(literal(7), type_) // cast(literal(2), type_)) == (
+            "FLOOR(CAST(7 AS DOUBLE) / CAST(2 AS DOUBLE))"
+        )
+
     def test_array_quantifier_rejects_other_operators(self):
         tags = column("tags", AthenaArray(String))
         with pytest.raises(exc.CompileError):

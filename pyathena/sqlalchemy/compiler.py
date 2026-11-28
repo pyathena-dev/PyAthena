@@ -2037,9 +2037,10 @@ class AthenaDuckDBStatementCompiler(AthenaStatementCompiler):
     def visit_floordiv_binary(self, binary, operator, **kw):
         left = self.process(binary.left, **kw)
         right = self.process(binary.right, **kw)
+        resolve = self._array_type_inspector.dialect_type
         if (
-            binary.left.type._type_affinity is types.Integer
-            and binary.right.type._type_affinity is types.Integer
+            resolve(binary.left.type)._type_affinity is types.Integer
+            and resolve(binary.right.type)._type_affinity is types.Integer
         ):
             return f"{left} // {right}"
         quotient = f"{left} / {right}"

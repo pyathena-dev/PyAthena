@@ -738,8 +738,9 @@ class NativeArrayTest(fixtures.TestBase):
             (AthenaArray(types.BINARY), [b"\x00\xff", b"", None]),
             (AthenaArray(AthenaMap(Integer, String)), [{1: "001", 2: "a,b"}, {}, None]),
             (
-                AthenaArray(AthenaStruct(("name", String), ("n", Integer))),
-                [{"name": "a,b", "n": 2}, None],
+                # A field name that needs quoting.
+                AthenaArray(AthenaStruct(("first name", String), ("n", Integer))),
+                [{"first name": "a,b", "n": 2}, None],
             ),
             (AthenaArray(Integer, as_tuple=True), (1, None, 3)),
             (AthenaArray(types.JSON), [{"n": 1, "s": "a,b", "fraction": 0.1}, [1, None], None]),
