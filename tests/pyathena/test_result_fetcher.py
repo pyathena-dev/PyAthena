@@ -355,9 +355,12 @@ def test_stream_converter_reaches_the_result_set(connect_multiplier, cursor_kwar
         **({"stream_converter": converter(connect_multiplier)} if connect_multiplier else {})
     )
 
+    received = []
+
     class NegatingCursor(Cursor):
         # A required keyword, which BaseCursor fills with the class default for None.
         def __init__(self, *, stream_converter, **kwargs):
+            received.append(stream_converter)
             super().__init__(stream_converter=stream_converter, **kwargs)
 
         @staticmethod
@@ -370,6 +373,8 @@ def test_stream_converter_reaches_the_result_set(connect_multiplier, cursor_kwar
     with _answered(conn, None, engine_version=ATHENA_DUCKDB):
         cursor.execute("SELECT 1", result_fetcher="GetQueryResultStream")
         assert cursor.fetchall() == expected
+    # The cursor receives None itself, not the class default in its place.
+    assert (received[0] is None) == (cursor_kwargs.get("stream_converter", 0) is None)
 
 
 def test_stream_converter_functions_are_looked_up_per_result_set():

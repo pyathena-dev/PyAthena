@@ -182,7 +182,8 @@ class StreamConverter:
             A function from an array of the column to its converted values.
 
         Raises:
-            RuntimeError: If a conversion function raises ``StopIteration`` or
+            RuntimeError: If the lookup of a conversion function, here, or a
+                conversion function, in the reader, raises ``StopIteration`` or
                 ``StopAsyncIteration``, which would otherwise end the iteration of the
                 rows early; the exception is its cause.
         """

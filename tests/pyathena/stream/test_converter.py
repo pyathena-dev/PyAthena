@@ -7,13 +7,13 @@
 
 import decimal
 import uuid
-from datetime import UTC, datetime, time
+from datetime import UTC, datetime, time, timedelta, timezone
 from decimal import Decimal
 
 import pyarrow as pa
 import pytest
 
-from pyathena.converter import DefaultTypeConverter, _end_of_day_as_midnight
+from pyathena.converter import DefaultTypeConverter
 from pyathena.error import DataError
 from pyathena.stream.converter import DefaultStreamTypeConverter, StreamConverter
 
@@ -565,19 +565,32 @@ def test_time_with_time_zone_at_the_end_of_the_day_is_midnight():
 
 
 @pytest.mark.parametrize(
-    ("text", "expected"),
+    ("type_", "text", "expected"),
     [
-        ("24:00:00", "00:00:00"),
-        ("24:00:00.000+05", "00:00:00+05"),
-        # Not the end of the day.
-        ("24:00:00.5", "24:00:00.5"),
-        ("24:00:001", "24:00:001"),
-        ("23:59:59", "23:59:59"),
+        ("time", "24:00:00", time(0)),
+        ("time", "24:00:00.000", time(0)),
+        (
+            "time with time zone",
+            "24:00:00.000+05",
+            datetime(2024, 1, 1, tzinfo=timezone(timedelta(hours=5))).timetz(),
+        ),
+        # Other times in hour 24.
+        ("time", "24:00:00.5", ValueError),
+        ("time", "24:00:00,5", ValueError),
+        ("time", "24:00:00.0000001", ValueError),
+        ("time with time zone", "24:00:00.5+05", ValueError),
+        ("time", "23:59:59", time(23, 59, 59)),
     ],
 )
-def test_end_of_day_text_is_midnight(text, expected):
-    # Checked on the text, as Python 3.14 and later read 24:00:00 by themselves.
-    assert _end_of_day_as_midnight(text) == expected
+def test_end_of_day_text_is_midnight(type_, text, expected):
+    # Checked on every Python: from 3.14, Python reads 24:00:00 by itself, and
+    # truncates a fraction beyond microseconds before it checks the hour.
+    converter = DefaultTypeConverter()
+    if expected is ValueError:
+        with pytest.raises(ValueError, match="Invalid time"):
+            converter.convert(type_, text)
+    else:
+        assert repr(converter.convert(type_, text)) == repr(expected)
 
 
 def test_interval_beyond_the_arrow_range_raises():
@@ -611,12 +624,24 @@ def test_type_name_comes_from_the_field_metadata():
 
 
 def test_reads_use_the_mappings_of_a_subclass():
-    class TextIntegers(StreamConverter):
+    class OwnMappings(StreamConverter):
+        def __init__(self):
+            super().__init__()
+            self.own = {"integer": str}
+
         @property
         def mappings(self):
-            return {"integer": str}
+            return self.own
 
-    assert _read(pa.array([1], pa.int32()), converter=TextIntegers()) == ["1"]
+    converter = OwnMappings()
+    array = pa.array([1], pa.int32())
+    assert _read(array, converter=converter) == ["1"]
+    converter.set("integer", float)
+    assert _read(array, converter=converter) == [1.0]
+    converter.update({"integer": lambda v: v + 1})
+    assert _read(array, converter=converter) == [2]
+    converter.remove("integer")
+    assert _read(array, converter=converter) == [1]
 
 
 def test_reads_use_the_get_of_a_subclass():

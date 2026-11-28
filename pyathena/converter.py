@@ -186,14 +186,21 @@ def _end_of_day_as_midnight(varchar_value: str) -> str:
 
     Returns:
         The text, with ``24:00:00`` replaced by ``00:00:00``.
+
+    Raises:
+        ValueError: If the text is another time in hour 24, such as ``24:00:00.5``,
+            which Python 3.14 would read by truncating the fraction.
     """
+    if not varchar_value.startswith("24"):
+        return varchar_value
     if match := _END_OF_DAY_PATTERN.match(varchar_value):
         return "00:00:00" + varchar_value[match.end() :]
-    return varchar_value
+    raise ValueError(f"Invalid time: {varchar_value!r}")
 
 
-# DuckDB's end of the day, with an optional fraction of zeros.
-_END_OF_DAY_PATTERN: re.Pattern[str] = re.compile(r"24:00:00(?:\.0+)?(?![\d.])")
+# DuckDB's end of the day, with an optional fraction of zeros, then the end of the
+# text or an offset.
+_END_OF_DAY_PATTERN: re.Pattern[str] = re.compile(r"24:00:00(?:\.0+)?(?=$|[+-])")
 
 
 def _to_time_with_tz(varchar_value: str | None) -> time | str | None:
