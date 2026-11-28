@@ -5,6 +5,7 @@
 #
 # SPDX-License-Identifier: MIT
 
+import decimal
 from datetime import UTC, datetime, time
 from decimal import Decimal
 
@@ -191,6 +192,9 @@ _SAME_VALUES = [
     # 7.038531e-26 lies just below the midpoint with the next lower 32-bit float, and
     # its double rounds onto that midpoint.
     (lambda: pa.array([7.0385313e-26], pa.float32()), "float", "7.0385313e-26"),
+    # 33554450 is the midpoint with the next lower 32-bit float, whose significand is
+    # even, so it reads back as that float, not as this one.
+    (lambda: pa.array([33554452.0], pa.float32()), "float", "33554452"),
     # The shortest text is not always the nearest decimal of its length.
     (lambda: pa.array([2.0**90], pa.float32()), "float", "1.2379401e+27"),
     (lambda: pa.array([2**63 - 1], pa.timestamp("ns")), "timestamp_ns", "infinity"),
@@ -238,6 +242,9 @@ def test_geometry_is_escaped_text(value, text):
         DefaultTypeConverter().convert("geometry", text)
     ]
     assert _read(array, {b"ATHENA:type": b"BLOB"}) == [value]
+    # Only binary fields hold the bytes of a GEOMETRY.
+    text_array = pa.array(["POINT (1 2)"])
+    assert _read(text_array, {b"ATHENA:type": b"GEOMETRY"}) == ["POINT (1 2)"]
     # Nested fields carry their own metadata.
     struct = pa.StructArray.from_arrays(
         [array, array],
@@ -382,6 +389,21 @@ def test_map_representation_per_level():
     inner_type = pa.map_(pa.list_(pa.int32()), pa.string())
     array = pa.array([[("k", [([1], "v")])]], pa.map_(pa.string(), inner_type))
     assert _read(array) == [{"k": [([1], "v")]}]
+
+
+def test_float_ignores_the_decimal_defaults():
+    # The conversion uses a decimal context of its own, not one made from the
+    # defaults, whose changes new contexts inherit.
+    defaults = decimal.DefaultContext
+    saved = (defaults.prec, defaults.Emax, dict(defaults.traps))
+    defaults.prec, defaults.Emax = 3, 9
+    defaults.traps[decimal.Inexact] = True
+    try:
+        array = pa.array([1e20], pa.float32())
+        assert _read(array) == [1e20]
+    finally:
+        defaults.prec, defaults.Emax = saved[0], saved[1]
+        defaults.traps.update(saved[2])
 
 
 def test_timestamp_with_time_zone_is_utc():
