@@ -33,6 +33,7 @@ from jinja2 import Environment, FileSystemLoader
 from sqlalchemy import cast, create_engine, engine_from_config, literal, types
 
 from pyathena.connection import Connection
+from pyathena.engine import ENGINE_VERSION_3
 from pyathena.error import ProgrammingError
 from pyathena.filesystem.s3 import S3FileSystem
 from pyathena.filesystem.s3_async import AioS3FileSystem
@@ -42,6 +43,7 @@ from pyathena.glue import GlueMetadataClient
 from pyathena.model import AthenaCalculationExecutionStatus, AthenaQueryExecution
 from pyathena.spark.common import SparkBaseCursor
 from pyathena.util import RetryConfig, override, retry_api_call
+from tests import ENV
 
 _queries = Environment(
     loader=FileSystemLoader(Path(__file__).parents[1].resolve() / "resources" / "queries")
@@ -50,6 +52,12 @@ _queries = Environment(
 
 # Seconds a test waits for an event from a helper thread before failing.
 EVENT_TIMEOUT = 10
+
+# The Athena DuckDB tests skip when their workgroup is not configured.
+requires_duckdb = pytest.mark.skipif(not ENV.duckdb_work_group, reason="No Athena DuckDB workgroup")
+requires_duckdb_s3 = pytest.mark.skipif(
+    not ENV.duckdb_s3_work_group, reason="No Athena DuckDB S3 workgroup"
+)
 
 
 def get_query_results_responses(*pages):
@@ -1265,7 +1273,9 @@ def decorated(impl):
     return type("Decorated", (types.TypeDecorator,), {"impl": impl, "cache_ok": True})()
 
 
-def recording_engine(rowcounts=None, query="", config=None, rows=None, **kwargs):
+def recording_engine(
+    rowcounts=None, query="", config=None, rows=None, engine_profile=ENGINE_VERSION_3, **kwargs
+):
     """Create an engine whose DB API connection records statements offline.
 
     Args:
@@ -1276,6 +1286,7 @@ def recording_engine(rowcounts=None, query="", config=None, rows=None, **kwargs)
             instead of calling ``create_engine`` directly.
         rows: Result rows that each ``execute()`` returns, as tuples of the
             values Athena returns. By default, a statement returns no rows.
+        engine_profile: The engine that the connection reports for its queries.
         **kwargs: Additional keyword arguments for ``create_engine``.
 
     Returns:
@@ -1311,7 +1322,13 @@ def recording_engine(rowcounts=None, query="", config=None, rows=None, **kwargs)
             pass
 
     connection = SimpleNamespace(
-        cursor=RecordingCursor, close=lambda: None, commit=lambda: None, rollback=lambda: None
+        cursor=RecordingCursor,
+        close=lambda: None,
+        commit=lambda: None,
+        rollback=lambda: None,
+        cursor_kwargs={},
+        work_group=None,
+        _lookup_engine_profile=lambda work_group: (engine_profile, True),
     )
     url = f"awsathena+rest://athena.us-west-2.amazonaws.com/default?{query}"
     if config is not None:
