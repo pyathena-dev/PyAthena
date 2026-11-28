@@ -1253,7 +1253,7 @@ class AthenaResultSet(CursorIterator):
             The function of each column; see :func:`pyathena.stream_converter.column_reader`.
         """
         if self._stream_column_readers is None:
-            self._stream_column_readers = [column_reader(f.type) for f in batch.schema]
+            self._stream_column_readers = [column_reader(f) for f in batch.schema]
         return self._stream_column_readers
 
     def _close_result_stream(self) -> None:

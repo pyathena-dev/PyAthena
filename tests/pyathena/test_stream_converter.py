@@ -14,6 +14,11 @@ from pyathena.converter import DefaultTypeConverter
 from pyathena.stream_converter import column_reader
 
 
+def _read(array, metadata=None):
+    """Read an array as a column of the stream, whose field has ``metadata``."""
+    return column_reader(pa.field("a", array.type, metadata=metadata))(array)
+
+
 def _opaque(type_name, storage_type, value):
     """An ``arrow.opaque`` array of one DuckDB value, as GetQueryResultStream sends it."""
     return pa.ExtensionArray.from_storage(
@@ -173,11 +178,6 @@ _SAME_VALUES = [
     (lambda: pa.array([1e-45], pa.float32()), "float", "1e-45"),
     (lambda: pa.array([123456.7], pa.float32()), "float", "123456.7"),
     (lambda: pa.array([float("inf")], pa.float32()), "float", "inf"),
-    (
-        lambda: pa.array([b"\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\xf0?"]),
-        "geometry",
-        "\\x01\\x01\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\xF0?",
-    ),
 ]
 
 
@@ -185,10 +185,30 @@ _SAME_VALUES = [
 def test_values_match_get_query_results(make_array, type_, text):
     array = make_array()
     expected = DefaultTypeConverter().convert(type_, text)
-    [value] = column_reader(array.type)(array)
+    [value] = _read(array)
     assert (value, type(value)) == (expected, type(expected))
     if isinstance(expected, datetime) or hasattr(expected, "utcoffset"):
         assert value.utcoffset() == expected.utcoffset()
+
+
+@pytest.mark.parametrize(
+    ("value", "text"),
+    [
+        (
+            b"\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\xf0?",
+            "\\x01\\x01" + "\\x00" * 9 + "\\xF0?",
+        ),
+        (b"\\A \x7f", "\\x5CA \\x7F"),
+    ],
+)
+def test_geometry_is_escaped_text(value, text):
+    # GEOMETRY is Arrow binary, as BLOB is; the metadata of its field tells it apart,
+    # and GetQueryResults gives its escaped text, which the converter keeps.
+    array = pa.array([value])
+    assert _read(array, {b"ATHENA:type": b"GEOMETRY"}) == [
+        DefaultTypeConverter().convert("geometry", text)
+    ]
+    assert _read(array, {b"ATHENA:type": b"BLOB"}) == [value]
 
 
 def test_values_in_nested_types():
@@ -203,11 +223,15 @@ def test_values_in_nested_types():
     )
     hugeint = _opaque("hugeint", pa.binary(16), b"\x02" + b"\x00" * 15)
     struct = pa.StructArray.from_arrays([hugeint], names=["h"])
-    assert column_reader(array.type)(array) == [
+    assert _read(array) == [
         {"ts": ["2024-01-02 03:04:05.000000001", None], "i": 1},
         None,
     ]
-    assert column_reader(struct.type)(struct) == [{"h": 2}]
+    assert _read(struct) == [{"h": 2}]
+    dictionary = pa.DictionaryArray.from_arrays(
+        pa.array([0], pa.int32()), pa.array([1], pa.time64("ns"))
+    )
+    assert _read(dictionary) == ["00:00:00.000000001"]
 
 
 def _map(keys, values=("v",)):
@@ -281,7 +305,7 @@ def _map(keys, values=("v",)):
 )
 def test_map_keys(make_map, expected):
     array = make_map()
-    [value] = column_reader(array.type)(array)
+    [value] = _read(array)
     if expected == "dict":
         assert isinstance(value, dict)
     elif expected == "pairs":
@@ -294,10 +318,10 @@ def test_map_representation_per_level():
     # The outer map has string keys and holds a map with list keys.
     inner_type = pa.map_(pa.list_(pa.int32()), pa.string())
     array = pa.array([[("k", [([1], "v")])]], pa.map_(pa.string(), inner_type))
-    assert column_reader(array.type)(array) == [{"k": [([1], "v")]}]
+    assert _read(array) == [{"k": [([1], "v")]}]
 
 
 def test_timestamp_with_time_zone_is_utc():
     array = pa.array([0], pa.timestamp("us", tz="UTC"))
-    [value] = column_reader(array.type)(array)
+    [value] = _read(array)
     assert value.tzinfo is UTC

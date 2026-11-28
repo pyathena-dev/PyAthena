@@ -22,6 +22,8 @@ value from ``GetQueryResults``, so that both result fetchers return the same val
   Python cannot hold
 - ``FLOAT`` as the float of its shortest text, as DuckDB writes it
 - ``TIMESTAMP WITH TIME ZONE`` with ``datetime.UTC``
+- ``GEOMETRY``, which is Arrow binary as ``BLOB`` is, as DuckDB's escaped text,
+  told apart by the ``ATHENA:type`` metadata of its field
 
 The other values are those of pyarrow. Values in arrays, maps, and structs are
 converted the same way, and so are typed, unlike the text of ``GetQueryResults``.
@@ -41,6 +43,9 @@ from typing import TYPE_CHECKING, Any, cast
 if TYPE_CHECKING:
     from pyarrow import Array, DataType, Field
 
+# The field metadata that holds the DuckDB type name of a column or a nested value.
+_ATHENA_TYPE_KEY = b"ATHENA:type"
+
 # A function that converts one value, never None.
 _ValueConverter = Callable[[Any], Any]
 
@@ -50,16 +55,17 @@ _EPOCH = datetime(1970, 1, 1)
 _TIME_TZ_MAX_OFFSET = 16 * 60 * 60 - 1
 
 
-def column_reader(data_type: DataType) -> Callable[[Array], list[Any]]:
-    """Get the function that reads the values of a column of an Arrow type.
+def column_reader(field: Field) -> Callable[[Array], list[Any]]:
+    """Get the function that reads the values of a column.
 
     Args:
-        data_type: The Arrow type of the column.
+        field: The Arrow field of the column, from the schema of the stream.
 
     Returns:
-        A function from an array of the type to its Python values.
+        A function from an array of the column to its Python values.
     """
-    converter = _value_converter(data_type)
+    data_type = field.type
+    converter = _value_converter(field)
     cast_type = _readable_type(data_type)
     if converter is None and cast_type == data_type and not _contains_map(data_type):
         return lambda array: cast(list[Any], array.to_pylist())
@@ -77,21 +83,24 @@ def column_reader(data_type: DataType) -> Callable[[Array], list[Any]]:
     return read
 
 
-def _value_converter(data_type: DataType) -> _ValueConverter | None:
-    """Get the converter of the values of an Arrow type, as ``to_pylist()`` reads them.
+def _value_converter(field: Field) -> _ValueConverter | None:
+    """Get the converter of the values of a field, as ``to_pylist()`` reads them.
 
     Maps are read as lists of key-value tuples; the converter of a map type makes
     them dicts when the keys are safe dict keys.
 
     Args:
-        data_type: The Arrow type.
+        field: The Arrow field.
 
     Returns:
         The converter, or None if the values need no conversion.
     """
     import pyarrow as pa
 
+    data_type = field.type
     t = pa.types
+    if (field.metadata or {}).get(_ATHENA_TYPE_KEY) == b"GEOMETRY":
+        return _escape_blob
     if isinstance(data_type, pa.UuidType):
         return str
     if isinstance(data_type, pa.JsonType):
@@ -102,7 +111,7 @@ def _value_converter(data_type: DataType) -> _ValueConverter | None:
         # bool8 and extension types that pyarrow converts in their own way.
         return None
     if t.is_dictionary(data_type) or t.is_run_end_encoded(data_type):
-        return _value_converter(data_type.value_type)
+        return _value_converter(field.with_type(data_type.value_type))
     if t.is_interval(data_type):
         return _format_interval
     if t.is_float32(data_type):
@@ -118,7 +127,7 @@ def _value_converter(data_type: DataType) -> _ValueConverter | None:
     if t.is_map(data_type):
         return _map_converter(data_type)
     if t.is_list(data_type) or t.is_large_list(data_type) or t.is_fixed_size_list(data_type):
-        item = _value_converter(data_type.value_type)
+        item = _value_converter(data_type.value_field)
         if item is None:
             return None
         return lambda values: [None if v is None else item(v) for v in values]
@@ -126,7 +135,7 @@ def _value_converter(data_type: DataType) -> _ValueConverter | None:
         converters = {
             data_type.field(i).name: c
             for i in range(data_type.num_fields)
-            if (c := _value_converter(data_type.field(i).type)) is not None
+            if (c := _value_converter(data_type.field(i))) is not None
         }
         if not converters:
             return None
@@ -145,8 +154,8 @@ def _map_converter(data_type: DataType) -> _ValueConverter:
     Returns:
         The converter, which makes a dict when the keys are safe dict keys.
     """
-    key = _value_converter(data_type.key_type) or _identity
-    item = _value_converter(data_type.item_type) or _identity
+    key = _value_converter(data_type.key_field) or _identity
+    item = _value_converter(data_type.item_field) or _identity
     if _is_dict_key(data_type.key_field):
         return lambda value: {key(k): None if v is None else item(v) for k, v in value}
     return lambda value: [(key(k), None if v is None else item(v)) for k, v in value]
@@ -173,6 +182,10 @@ def _readable_type(data_type: DataType) -> DataType:
     t = pa.types
     if (t.is_timestamp(data_type) or t.is_time(data_type)) and data_type.unit == "ns":
         return pa.int64()
+    if t.is_dictionary(data_type):
+        # Decoded when its values need a cast.
+        value_type = _readable_type(data_type.value_type)
+        return data_type if value_type == data_type.value_type else value_type
     if t.is_list(data_type):
         return pa.list_(data_type.value_field.with_type(_readable_type(data_type.value_type)))
     if t.is_large_list(data_type):
@@ -195,6 +208,19 @@ def _readable_type(data_type: DataType) -> DataType:
             data_type.item_field.with_type(_readable_type(data_type.item_type)),
         )
     return data_type
+
+
+def _escape_blob(value: bytes) -> str:
+    r"""Write bytes as DuckDB writes a BLOB or GEOMETRY as text.
+
+    Args:
+        value: The bytes.
+
+    Returns:
+        The text, with printable ASCII bytes other than the backslash as themselves
+        and the other bytes as ``\xHH``.
+    """
+    return "".join(chr(b) if 0x20 <= b < 0x7F and b != 0x5C else f"\\x{b:02X}" for b in value)
 
 
 def _to_hugeint(value: bytes) -> Decimal:

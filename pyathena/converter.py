@@ -731,7 +731,6 @@ _DEFAULT_CONVERTERS: dict[str, Callable[[str | None], Any | None]] = {
     "timestamp_ms": _to_datetime,
     "json": _to_json,
     "blob": _to_blob,
-    "geometry": _to_blob,
 }
 
 
