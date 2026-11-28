@@ -187,9 +187,13 @@ def _end_of_day_as_midnight(varchar_value: str) -> str:
     Returns:
         The text, with ``24:00:00`` replaced by ``00:00:00``.
     """
-    if varchar_value.startswith("24:00:00"):
-        return "00:00:00" + varchar_value[len("24:00:00") :]
+    if match := _END_OF_DAY_PATTERN.match(varchar_value):
+        return "00:00:00" + varchar_value[match.end() :]
     return varchar_value
+
+
+# DuckDB's end of the day, with an optional fraction of zeros.
+_END_OF_DAY_PATTERN: re.Pattern[str] = re.compile(r"24:00:00(?:\.0+)?(?![\d.])")
 
 
 def _to_time_with_tz(varchar_value: str | None) -> time | str | None:

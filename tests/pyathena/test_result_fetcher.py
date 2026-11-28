@@ -343,7 +343,7 @@ def test_async_cursor_reads_get_query_result_stream(cursor_class, expected):
         (10, {"stream_converter": 100}, [(100,), (200,)]),
         (None, {"stream_converter": 100}, [(100,), (200,)]),
         # An explicit None is the cursor class's default, as for converter.
-        (10, {"stream_converter": None}, [(1,), (2,)]),
+        (10, {"stream_converter": None}, [(-1,), (-2,)]),
     ],
 )
 def test_stream_converter_reaches_the_result_set(connect_multiplier, cursor_kwargs, expected):
@@ -354,7 +354,19 @@ def test_stream_converter_reaches_the_result_set(connect_multiplier, cursor_kwar
     conn = _connection(
         **({"stream_converter": converter(connect_multiplier)} if connect_multiplier else {})
     )
-    cursor = conn.cursor(**{k: v if v is None else converter(v) for k, v in cursor_kwargs.items()})
+
+    class NegatingCursor(Cursor):
+        # A required keyword, which BaseCursor fills with the class default for None.
+        def __init__(self, *, stream_converter, **kwargs):
+            super().__init__(stream_converter=stream_converter, **kwargs)
+
+        @staticmethod
+        def get_default_stream_converter():
+            return StreamConverter({"integer": lambda v: -v})
+
+    cursor = conn.cursor(
+        NegatingCursor, **{k: v if v is None else converter(v) for k, v in cursor_kwargs.items()}
+    )
     with _answered(conn, None, engine_version=ATHENA_DUCKDB):
         cursor.execute("SELECT 1", result_fetcher="GetQueryResultStream")
         assert cursor.fetchall() == expected

@@ -141,7 +141,7 @@ class StreamConverter:
             none, as :meth:`pyathena.converter.Converter.get` returns the default
             function.
         """
-        return self._mappings.get(type_, _identity)
+        return self.mappings.get(type_, _identity)
 
     def set(self, type_: str, converter: StreamConversion) -> None:
         """Set the conversion function of a type.
@@ -150,7 +150,7 @@ class StreamConverter:
             type_: The Athena type name.
             converter: The function.
         """
-        self._mappings[type_] = converter
+        self.mappings[type_] = converter
 
     def remove(self, type_: str) -> None:
         """Remove the conversion function of a type, if any.
@@ -158,7 +158,7 @@ class StreamConverter:
         Args:
             type_: The Athena type name.
         """
-        self._mappings.pop(type_, None)
+        self.mappings.pop(type_, None)
 
     def update(self, mappings: dict[str, StreamConversion]) -> None:
         """Set the conversion functions of several types.
@@ -166,7 +166,7 @@ class StreamConverter:
         Args:
             mappings: Conversion functions keyed by Athena type name.
         """
-        self._mappings.update(mappings)
+        self.mappings.update(mappings)
 
     def column_reader(self, field: Field) -> Callable[[Array], list[Any]]:
         """Get the function that reads the values of a column of a result stream.
@@ -187,7 +187,11 @@ class StreamConverter:
                 rows early; the exception is its cause.
         """
         cast_type = readable_type(field.type)
-        convert = self._field_converter(field)
+        try:
+            convert = self._field_converter(field)
+        except (StopIteration, StopAsyncIteration) as e:
+            # From a get() of a subclass; see read() below.
+            raise RuntimeError("A conversion lookup ended an iteration.") from e
         if convert is None and cast_type == field.type:
             return lambda array: cast(list[Any], array.to_pylist())
 

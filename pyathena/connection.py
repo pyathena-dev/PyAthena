@@ -993,15 +993,15 @@ class Connection(Generic[ConnectionCursor]):
         converter = kwargs.pop("converter", self._converter)
         if not converter:
             converter = _cursor.get_default_converter(kwargs.get("unload", False))
-        # Passed only when given, and the connection's only to a cursor class that
-        # takes it, so that a custom cursor class with the earlier parameters still
-        # works without the option.
-        if "stream_converter" not in kwargs and (
-            self._stream_converter is not None and _accepts_keyword(_cursor, "stream_converter")
+        # The connection's is passed only to a cursor class that takes it, so that a
+        # custom cursor class with the earlier parameters still works without the
+        # option; one given to cursor(), even None, is passed as it is.
+        if (
+            "stream_converter" not in kwargs
+            and self._stream_converter is not None
+            and _accepts_keyword(_cursor, "stream_converter")
         ):
             kwargs["stream_converter"] = self._stream_converter
-        elif kwargs.get("stream_converter", 0) is None:
-            del kwargs["stream_converter"]
         return _cursor(
             connection=self,
             converter=converter,

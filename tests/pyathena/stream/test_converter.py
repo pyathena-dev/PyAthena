@@ -13,7 +13,7 @@ from decimal import Decimal
 import pyarrow as pa
 import pytest
 
-from pyathena.converter import DefaultTypeConverter
+from pyathena.converter import DefaultTypeConverter, _end_of_day_as_midnight
 from pyathena.error import DataError
 from pyathena.stream.converter import DefaultStreamTypeConverter, StreamConverter
 
@@ -531,14 +531,27 @@ def test_get_returns_a_function_for_every_type():
 
 
 @pytest.mark.parametrize("stop", [StopIteration, StopAsyncIteration])
-def test_stop_iteration_from_a_conversion_is_an_error(stop):
-    def convert(value):
-        raise stop
+@pytest.mark.parametrize("raised_by", ["conversion", "lookup"])
+def test_stop_iteration_from_a_conversion_is_an_error(stop, raised_by):
+    class Stop(stop):
+        def __repr__(self):
+            raise ValueError("repr")
 
-    converter = StreamConverter({"integer": convert})
+    original = Stop()
+
+    def convert(value):
+        raise original
+
+    class LookupStops(StreamConverter):
+        def get(self, type_):
+            raise original
+
+    converter = (
+        StreamConverter({"integer": convert}) if raised_by == "conversion" else LookupStops()
+    )
     with pytest.raises(RuntimeError) as raised:
         _read(pa.array([1], pa.int32()), converter=converter)
-    assert isinstance(raised.value.__cause__, stop)
+    assert raised.value.__cause__ is original
 
 
 def test_time_with_time_zone_at_the_end_of_the_day_is_midnight():
@@ -549,6 +562,22 @@ def test_time_with_time_zone_at_the_end_of_the_day_is_midnight():
     assert _read(array) == [midnight]
     assert DefaultTypeConverter().convert("time with time zone", "24:00:00+00") == midnight
     assert DefaultTypeConverter().convert("time", "24:00:00") == midnight.replace(tzinfo=None)
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("24:00:00", "00:00:00"),
+        ("24:00:00.000+05", "00:00:00+05"),
+        # Not the end of the day.
+        ("24:00:00.5", "24:00:00.5"),
+        ("24:00:001", "24:00:001"),
+        ("23:59:59", "23:59:59"),
+    ],
+)
+def test_end_of_day_text_is_midnight(text, expected):
+    # Checked on the text, as Python 3.14 and later read 24:00:00 by themselves.
+    assert _end_of_day_as_midnight(text) == expected
 
 
 def test_interval_beyond_the_arrow_range_raises():
@@ -579,6 +608,15 @@ def test_type_name_comes_from_the_field_metadata():
     array = pa.array([0], pa.timestamp("s"))
     assert _read(array, {b"ATHENA:type": b"TIMESTAMP_S"}, converter) == ["s"]
     assert _read(array, None, converter) == ["us"]
+
+
+def test_reads_use_the_mappings_of_a_subclass():
+    class TextIntegers(StreamConverter):
+        @property
+        def mappings(self):
+            return {"integer": str}
+
+    assert _read(pa.array([1], pa.int32()), converter=TextIntegers()) == ["1"]
 
 
 def test_reads_use_the_get_of_a_subclass():
