@@ -19,6 +19,7 @@ from pyathena.filesystem.reader import ReadAheadStream
 from pyathena.model import AthenaQueryExecution
 from pyathena.result_fetcher import ResultFetcher
 from pyathena.result_set import AthenaResultSet, AthenaUnloadResultSetMetadataReader
+from pyathena.stream.frame import normalize_table, to_polars
 from pyathena.util import RetryConfig, override, parse_output_location
 
 if TYPE_CHECKING:
@@ -27,6 +28,7 @@ if TYPE_CHECKING:
     from pyarrow.parquet import ParquetDataset
 
     from pyathena.connection import Connection
+    from pyathena.stream.converter import StreamConverter
 
 _logger = logging.getLogger(__name__)
 
@@ -182,7 +184,9 @@ class AthenaArrowResultSet(AthenaResultSet):
     _metadata_reader_class: ClassVar[type[AthenaArrowResultSetMetadataReader]] = (
         AthenaArrowResultSetMetadataReader
     )
-    _result_fetchers: ClassVar[frozenset[ResultFetcher]] = frozenset({"GetQueryResults", "S3"})
+    _result_fetchers: ClassVar[frozenset[ResultFetcher]] = frozenset(
+        {"GetQueryResults", "GetQueryResultStream", "S3"}
+    )
 
     DEFAULT_BLOCK_SIZE = 1024 * 1024 * 128
 
@@ -216,6 +220,7 @@ class AthenaArrowResultSet(AthenaResultSet):
         request_timeout: float | None = None,
         result_set_type_hints: dict[str | int, str] | None = None,
         result_fetcher: ResultFetcher = "auto",
+        stream_converter: StreamConverter | None = None,
         **kwargs,
     ) -> None:
         """Initialize the result set and load the query results into an Arrow Table.
@@ -238,7 +243,14 @@ class AthenaArrowResultSet(AthenaResultSet):
             result_set_type_hints: Athena type signatures for complex-type columns,
                 keyed by column name (case-insensitive) or zero-based column index.
             result_fetcher: Where to read the rows from; see
-                :mod:`pyathena.result_fetcher`.
+                :mod:`pyathena.result_fetcher`. The table of a result read from
+                ``GetQueryResultStream`` has the Arrow types of the stream, except
+                those that :mod:`pyathena.stream.frame` replaces, such as
+                ``decimal256(39, 0)`` for ``HUGEINT``; the fetch methods return its
+                values without the converter.
+            stream_converter: Not used: the cursors pass it with
+                ``result_fetcher="GetQueryResultStream"``, and the values of the
+                stream are read as :mod:`pyathena.stream.frame` describes.
             **kwargs: Additional keyword arguments, which are ignored.
 
         Raises:
@@ -276,7 +288,13 @@ class AthenaArrowResultSet(AthenaResultSet):
         succeeded = self.state == AthenaQueryExecution.STATE_SUCCEEDED
         # The UNLOAD output location that the reader found, given or derived.
         self._unload_location = reader.unload_location
-        if succeeded and self._result_file_location:
+        # The table of the record batches of the result stream, with its own types,
+        # from which as_polars() builds its DataFrame; None without the stream.
+        self._stream_table: Table | None = None
+        if succeeded and self._result_fetcher == "GetQueryResultStream":
+            self._stream_table = self._read_stream()
+            self._table = normalize_table(self._stream_table, "arrow")
+        elif succeeded and self._result_file_location:
             self._table = self._as_arrow()
         elif succeeded:
             # Without a result file to read, as with managed query result storage, the
@@ -325,6 +343,10 @@ class AthenaArrowResultSet(AthenaResultSet):
         """
         rows = next((batch for batch in self._batches if batch.num_rows), None)
         if rows is None:
+            return
+        if self._stream_table is not None:
+            # The values of the stream are not text, and are returned as they are.
+            self._rows.extend(zip(*(column.to_pylist() for column in rows.columns), strict=True))
             return
         # Read the columns and their converters by position; to_pydict() and the
         # converters property keep one column per name.
@@ -542,6 +564,20 @@ class AthenaArrowResultSet(AthenaResultSet):
             _logger.exception(f"Failed to read {self._unload_location}.")
             raise OperationalError(*e.args) from e
 
+    def _read_stream(self) -> Table:
+        """Read the record batches of the result stream into a table.
+
+        Returns:
+            The table, with the Arrow types of the stream.
+
+        Raises:
+            OperationalError: If reading the stream fails.
+        """
+        import pyarrow as pa
+
+        schema, first, others = self._open_stream_batches()
+        return pa.Table.from_batches([*([first] if first else []), *others], schema=schema)
+
     def _as_arrow(self) -> Table:
         """Read the result file, or the Parquet files of an UNLOAD result.
 
@@ -569,7 +605,10 @@ class AthenaArrowResultSet(AthenaResultSet):
         """Return query results as a Polars DataFrame.
 
         Converts the Apache Arrow Table to a Polars DataFrame for
-        interoperability with the Polars data processing library.
+        interoperability with the Polars data processing library. The DataFrame of
+        a result read from ``GetQueryResultStream`` has the types of
+        :class:`~pyathena.polars.cursor.PolarsCursor`, such as ``Int128`` for
+        ``HUGEINT`` (see :mod:`pyathena.stream.frame`).
 
         Returns:
             Polars DataFrame containing all query results.
@@ -588,6 +627,8 @@ class AthenaArrowResultSet(AthenaResultSet):
         try:
             import polars as pl
 
+            if self._stream_table is not None:
+                return to_polars(self._stream_table, self._table.column_names)
             return pl.from_arrow(self._table)  # type: ignore[return-value]
         except ImportError as e:
             raise ImportError(
@@ -600,4 +641,5 @@ class AthenaArrowResultSet(AthenaResultSet):
 
         super().close()
         self._table = pa.Table.from_pydict({})
+        self._stream_table = None
         self._batches = iter([])

@@ -7,17 +7,25 @@
 import os
 import sys
 from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 from unittest.mock import MagicMock, patch
 
+import polars as pl
 import pyarrow as pa
 import pytest
 
 from pyathena.arrow.converter import DefaultArrowTypeConverter
+from pyathena.arrow.cursor import ArrowCursor
 from pyathena.arrow.result_set import AthenaArrowResultSet, AthenaArrowResultSetMetadataReader
 from pyathena.connection import Connection
 from pyathena.error import OperationalError, ProgrammingError
 from pyathena.model import AthenaQueryExecution
 from pyathena.util import RetryConfig
+from tests.pyathena.util import (
+    answered_result_stream,
+    placeholder_connection,
+    result_stream_data,
+)
 
 
 class TestAthenaArrowResultSet:
@@ -209,3 +217,70 @@ class TestAthenaArrowResultSetMetadataReader:
         options = fs.__reduce__()[1][0]
         assert options["access_key"] == expected_access_key
         assert options["role_arn"] == ""
+
+
+def _opaque_hugeint(*values):
+    return pa.ExtensionArray.from_storage(
+        pa.opaque(pa.binary(16), "hugeint", "DuckDB"), pa.array(list(values), pa.binary(16))
+    )
+
+
+class TestAthenaArrowResultSetResultStream:
+    _COLUMNS = [("i", "integer"), ("j", "json"), ("h", "hugeint"), ("iv", "interval")]
+    _SCHEMA = pa.schema(
+        [
+            ("i", pa.int32()),
+            ("j", pa.json_()),
+            ("h", pa.opaque(pa.binary(16), "hugeint", "DuckDB")),
+            ("iv", pa.month_day_nano_interval()),
+        ]
+    )
+
+    def _data(self):
+        def batch(i, j, h, iv):
+            return [
+                pa.array(i, pa.int32()),
+                pa.ExtensionArray.from_storage(pa.json_(), pa.array(j, pa.string())),
+                _opaque_hugeint(*h),
+                pa.array(iv, pa.month_day_nano_interval()),
+            ]
+
+        return result_stream_data(
+            self._SCHEMA,
+            batch([1], ['{"a": 1}'], [b"\xff" * 15 + b"\x7f"], [pa.MonthDayNano([0, 1, 0])]),
+            batch([], [], [], []),
+            batch([None], [None], [None], [None]),
+        )
+
+    def test_reads_the_stream_into_a_table(self):
+        conn = placeholder_connection()
+        cursor = conn.cursor(ArrowCursor)
+        with answered_result_stream(conn, self._COLUMNS, self._data()) as requests:
+            cursor.execute("SELECT 1", result_fetcher="GetQueryResultStream")
+            table = cursor.as_arrow()
+            rows = cursor.fetchall()
+        assert [f.type for f in table.schema] == [
+            pa.int32(),
+            pa.string(),
+            pa.decimal256(39, 0),
+            pa.month_day_nano_interval(),
+        ]
+        expected = [
+            (1, '{"a": 1}', Decimal(2**127 - 1), pa.MonthDayNano([0, 1, 0])),
+            (None, None, None, None),
+        ]
+        assert [tuple(row.values()) for row in table.to_pylist()] == expected
+        # The rows are the values of the table: JSON stays text, without the converter.
+        assert rows == expected
+        assert [body.closed for body in requests.bodies] == [True]
+
+    def test_as_polars_reads_128_bit_integers(self):
+        conn = placeholder_connection()
+        cursor = conn.cursor(ArrowCursor)
+        with answered_result_stream(conn, self._COLUMNS, self._data()):
+            cursor.execute("SELECT 1", result_fetcher="GetQueryResultStream")
+        df = cursor.as_polars()
+        assert df.schema == pl.Schema(
+            {"i": pl.Int32, "j": pl.String, "h": pl.Int128, "iv": pl.String}
+        )
+        assert df.rows() == [(1, '{"a": 1}', 2**127 - 1, "1 day"), (None, None, None, None)]

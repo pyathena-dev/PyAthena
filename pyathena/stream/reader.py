@@ -11,7 +11,9 @@ Internal to :mod:`pyathena.stream`. This module knows how values are stored in
 Arrow, not how they are converted: it names the Athena type of a field, casts the
 types whose values Python cannot hold, and decodes the values that DuckDB stores in
 its own binary layouts (``arrow.opaque``) to plain Python values. The converters of
-:mod:`pyathena.stream.converter` receive these plain values.
+:mod:`pyathena.stream.converter` receive these plain values. It also writes the
+text that DuckDB writes for the values that have no Python or Arrow type of their
+own, which the converters and the frames of :mod:`pyathena.stream.frame` share.
 """
 
 from __future__ import annotations
@@ -21,6 +23,7 @@ from datetime import time, timedelta, timezone
 from typing import TYPE_CHECKING, Any
 
 from pyathena.converter import _canonicalize_type_name
+from pyathena.error import DataError
 
 if TYPE_CHECKING:
     from pyarrow import DataType, Field
@@ -215,23 +218,109 @@ def _decode_uhugeint(value: bytes) -> int:
     return int.from_bytes(value, "little", signed=False)
 
 
-def _decode_time_tz(value: bytes) -> time:
-    """Decode a DuckDB TIME WITH TIME ZONE.
+def _time_tz_parts(value: bytes) -> tuple[int, int, int, int, int]:
+    """Split a DuckDB TIME WITH TIME ZONE into its fields.
 
     Args:
         value: The 8 bytes of the value, little-endian: the microseconds of the day
             in the high 40 bits, and the offset in the low 24.
 
     Returns:
-        The time with a fixed-offset ``tzinfo``.
+        The hour, which is 24 for DuckDB's end of the day, the minute, the second, the
+        microsecond, and the offset from UTC in seconds.
     """
     bits = int.from_bytes(value, "little")
     offset = _TIME_TZ_MAX_OFFSET - (bits & 0xFFFFFF)
     seconds, microsecond = divmod(bits >> 24, 1_000_000)
     minutes, second = divmod(seconds, 60)
     hour, minute = divmod(minutes, 60)
+    return hour, minute, second, microsecond, offset
+
+
+def _decode_time_tz(value: bytes) -> time:
+    """Decode a DuckDB TIME WITH TIME ZONE.
+
+    Args:
+        value: The 8 bytes of the value; see ``_time_tz_parts()``.
+
+    Returns:
+        The time with a fixed-offset ``tzinfo``.
+    """
+    hour, minute, second, microsecond, offset = _time_tz_parts(value)
     # DuckDB's 24:00:00, the end of the day, is midnight, as Python reads the text.
     return time(hour % 24, minute, second, microsecond, tzinfo=timezone(timedelta(seconds=offset)))
+
+
+def format_time_tz(value: bytes) -> str:
+    """Write a DuckDB TIME WITH TIME ZONE as DuckDB writes it, such as ``12:34:56+05:30``.
+
+    The minutes and seconds of the offset are written only when they are not zero,
+    as in ``12:34:56.789+05``, and the end of the day is ``24:00:00``.
+
+    Args:
+        value: The 8 bytes of the value; see ``_time_tz_parts()``.
+
+    Returns:
+        The text.
+    """
+    hour, minute, second, microsecond, offset = _time_tz_parts(value)
+    hours, rest = divmod(abs(offset), 3600)
+    minutes, seconds = divmod(rest, 60)
+    zone = f"{'-' if offset < 0 else '+'}{hours:02d}"
+    if minutes or seconds:
+        zone += f":{minutes:02d}"
+    if seconds:
+        zone += f":{seconds:02d}"
+    return f"{hour:02d}:{minute:02d}:{second:02d}{format_fraction(microsecond * 1000)}{zone}"
+
+
+def format_fraction(nanoseconds: int) -> str:
+    """Format the fraction of a second as DuckDB writes it: without trailing zeros."""
+    if not nanoseconds:
+        return ""
+    return "." + f"{nanoseconds:09d}".rstrip("0")
+
+
+def format_interval(value: Any) -> str:
+    """Format an interval as DuckDB writes it, such as ``1 year 2 months 3 days 04:05:06``.
+
+    Args:
+        value: The ``MonthDayNano`` of the interval.
+
+    Returns:
+        The text.
+
+    Raises:
+        DataError: If the time of the interval is not whole microseconds, as when
+            DuckDB's writer wrapped a time longer than Arrow holds.
+    """
+    months, days, nanoseconds = value.months, value.days, value.nanoseconds
+    if nanoseconds % 1000:
+        # DuckDB intervals hold microseconds, which the Arrow writer multiplies into
+        # a signed 64-bit count of nanoseconds; beyond about 2,562,047 hours, the
+        # product wraps around.
+        raise DataError(
+            f"The interval {value!r} exceeds the time that an Arrow interval holds, "
+            "about 2,562,047 hours; read it with result_fetcher='GetQueryResults'."
+        )
+    # Years and months are split as C divides, toward zero.
+    years = int(months / 12)
+    months -= years * 12
+    parts = [
+        f"{n} {unit}{'' if abs(n) == 1 else 's'}"
+        for n, unit in ((years, "year"), (months, "month"), (days, "day"))
+        if n
+    ]
+    if nanoseconds or not parts:
+        sign = "-" if nanoseconds < 0 else ""
+        # DuckDB intervals hold microseconds.
+        seconds, microsecond = divmod(abs(nanoseconds) // 1000, 1_000_000)
+        minutes, second = divmod(seconds, 60)
+        hours, minute = divmod(minutes, 60)
+        parts.append(
+            f"{sign}{hours:02d}:{minute:02d}:{second:02d}{format_fraction(microsecond * 1000)}"
+        )
+    return " ".join(parts)
 
 
 def _decode_bit(value: bytes) -> str:

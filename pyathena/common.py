@@ -258,7 +258,8 @@ class BaseCursor(metaclass=ABCMeta):
                 see :mod:`pyathena.result_fetcher`. ``execute()`` can override it.
             stream_converter: Converter of the values that the result sets read from
                 ``GetQueryResultStream``. If None, the cursor class's default (see
-                :meth:`get_default_stream_converter`).
+                :meth:`get_default_stream_converter`). The result sets of the Arrow,
+                pandas, and Polars cursors do not use it.
 
         Raises:
             ProgrammingError: If ``result_fetcher`` is not a result fetcher.

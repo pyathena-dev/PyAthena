@@ -291,8 +291,8 @@ def test_row_result_set_reads_get_query_results(result_fetcher):
         (ArrowCursor, {}, "bogus"),
         # The SELECT is wrapped in UNLOAD, whose result is read from its Parquet files.
         (ArrowCursor, {"unload": True}, "GetQueryResults"),
-        # The result sets that read result files do not read the result stream yet.
-        *[(cursor_class, {}, "GetQueryResultStream") for cursor_class in _FILE_CURSORS],
+        # The S3FS result set reads result files as text, not the result stream.
+        (S3FSCursor, {}, "GetQueryResultStream"),
     ],
 )
 def test_unservable_result_fetcher_raises_before_query_starts(cursor_class, kwargs, result_fetcher):
@@ -319,9 +319,30 @@ def test_row_result_set_reads_get_query_result_stream(cursor_class, expected):
     assert values == expected
 
 
+@pytest.mark.parametrize("cursor_class", [ArrowCursor, PandasCursor, PolarsCursor])
+def test_frame_result_set_reads_get_query_result_stream(cursor_class):
+    conn = _connection()
+    cursor = conn.cursor(cursor_class)
+    with _answered(conn, None, engine_version=ATHENA_DUCKDB) as requests:
+        cursor.execute("SELECT 1", result_fetcher="GetQueryResultStream")
+        values = _fetched_values(cursor)
+    assert _row_source(requests) == "GetQueryResultStream"
+    # The metadata comes from a GetQueryResults page of one row.
+    assert [p["MaxResults"] for o, p in requests if o == "GetQueryResults"] == [1]
+    assert values == [(1,), (2,)]
+    # The whole stream is read, and its response released.
+    assert [body.closed for body in requests.bodies] == [True]
+
+
 @pytest.mark.parametrize(
     ("cursor_class", "expected"),
-    [(AsyncCursor, [(1,), (2,)]), (AsyncDictCursor, [{"a": 1}, {"a": 2}])],
+    [
+        (AsyncCursor, [(1,), (2,)]),
+        (AsyncDictCursor, [{"a": 1}, {"a": 2}]),
+        (AsyncArrowCursor, [(1,), (2,)]),
+        (AsyncPandasCursor, [(1,), (2,)]),
+        (AsyncPolarsCursor, [(1,), (2,)]),
+    ],
 )
 def test_async_cursor_reads_get_query_result_stream(cursor_class, expected):
     conn = _connection()
@@ -607,12 +628,15 @@ async def test_aio_cursor_rejects_unservable_result_fetcher_before_query_starts(
     assert requests == []
 
 
-async def test_aio_cursor_reads_get_query_result_stream():
+@pytest.mark.parametrize(
+    "cursor_class", [AioCursor, AioArrowCursor, AioPandasCursor, AioPolarsCursor]
+)
+async def test_aio_cursor_reads_get_query_result_stream(cursor_class):
     conn = _connection(AioConnection)
-    cursor = conn.cursor(AioCursor)
+    cursor = conn.cursor(cursor_class)
     with _answered(conn, None, engine_version=ATHENA_DUCKDB) as requests:
         await cursor.execute("SELECT 1", result_fetcher="GetQueryResultStream")
-        values = await cursor.fetchall()
+        values = [tuple(row) for row in await cursor.fetchall()]
     assert _row_source(requests) == "GetQueryResultStream"
     assert values == [(1,), (2,)]
 

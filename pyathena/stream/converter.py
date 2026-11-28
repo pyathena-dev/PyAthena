@@ -49,8 +49,14 @@ from datetime import UTC, datetime, timedelta
 from decimal import ROUND_CEILING, ROUND_FLOOR, Context, Decimal, localcontext
 from typing import TYPE_CHECKING, Any, cast
 
-from pyathena.error import DataError
-from pyathena.stream.reader import decoder, readable_type, type_name, value_type
+from pyathena.stream.reader import (
+    decoder,
+    format_fraction,
+    format_interval,
+    readable_type,
+    type_name,
+    value_type,
+)
 
 if TYPE_CHECKING:
     from pyarrow import Array, Field
@@ -380,19 +386,12 @@ def _escape_blob(value: Any) -> Any:
 _BLOB_TEXT_BYTES: frozenset[int] = frozenset(range(0x20, 0x7F)) - {0x22, 0x27, 0x5C}
 
 
-def _format_fraction(nanoseconds: int) -> str:
-    """Format the fraction of a second as DuckDB writes it: without trailing zeros."""
-    if not nanoseconds:
-        return ""
-    return "." + f"{nanoseconds:09d}".rstrip("0")
-
-
 def _format_timestamp_ns(value: int) -> str:
     if value in _INFINITE_TIMESTAMPS:
         return _INFINITE_TIMESTAMPS[value]
     seconds, nanoseconds = divmod(value, 1_000_000_000)
     moment = _EPOCH + timedelta(seconds=seconds)
-    return f"{moment:%Y-%m-%d %H:%M:%S}{_format_fraction(nanoseconds)}"
+    return f"{moment:%Y-%m-%d %H:%M:%S}{format_fraction(nanoseconds)}"
 
 
 def _format_timestamptz_ns(value: int) -> str:
@@ -405,45 +404,7 @@ def _format_time_ns(value: int) -> str:
     seconds, nanoseconds = divmod(value, 1_000_000_000)
     minutes, second = divmod(seconds, 60)
     hour, minute = divmod(minutes, 60)
-    return f"{hour:02d}:{minute:02d}:{second:02d}{_format_fraction(nanoseconds)}"
-
-
-def _format_interval(value: Any) -> str:
-    """Format an interval as DuckDB writes it, such as ``1 year 2 months 3 days 04:05:06``.
-
-    Args:
-        value: The ``MonthDayNano`` of the interval.
-
-    Returns:
-        The text.
-    """
-    months, days, nanoseconds = value.months, value.days, value.nanoseconds
-    if nanoseconds % 1000:
-        # DuckDB intervals hold microseconds, which the Arrow writer multiplies into
-        # a signed 64-bit count of nanoseconds; beyond about 2,562,047 hours, the
-        # product wraps around.
-        raise DataError(
-            f"The interval {value!r} exceeds the time that an Arrow interval holds, "
-            "about 2,562,047 hours; read it with result_fetcher='GetQueryResults'."
-        )
-    # Years and months are split as C divides, toward zero.
-    years = int(months / 12)
-    months -= years * 12
-    parts = [
-        f"{n} {unit}{'' if abs(n) == 1 else 's'}"
-        for n, unit in ((years, "year"), (months, "month"), (days, "day"))
-        if n
-    ]
-    if nanoseconds or not parts:
-        sign = "-" if nanoseconds < 0 else ""
-        # DuckDB intervals hold microseconds.
-        seconds, microsecond = divmod(abs(nanoseconds) // 1000, 1_000_000)
-        minutes, second = divmod(seconds, 60)
-        hours, minute = divmod(minutes, 60)
-        parts.append(
-            f"{sign}{hours:02d}:{minute:02d}:{second:02d}{_format_fraction(microsecond * 1000)}"
-        )
-    return " ".join(parts)
+    return f"{hour:02d}:{minute:02d}:{second:02d}{format_fraction(nanoseconds)}"
 
 
 def _to_shortest_float32(value: float) -> float:
@@ -528,7 +489,7 @@ _DEFAULT_STREAM_CONVERTERS: dict[str, StreamConversion] = {
     "bignum": _to_digits,
     "uuid": _to_uuid_text,
     "json": json.loads,
-    "interval": _format_interval,
+    "interval": format_interval,
     "timestamp_ns": _format_timestamp_ns,
     "timestamptz_ns": _format_timestamptz_ns,
     "time_ns": _format_time_ns,

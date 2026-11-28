@@ -42,6 +42,17 @@ values instead of text, and convert them with a stream converter, given to
 .. autoclass:: pyathena.stream.converter.DefaultStreamTypeConverter
    :members:
 
+Result Stream Frames
+--------------------
+
+With ``result_fetcher="GetQueryResultStream"``, the Arrow, pandas, and Polars
+cursors read the record batches of the stream into their frames, without a
+converter. The types that pandas or Polars do not read are replaced:
+
+.. automodule:: pyathena.stream.frame
+   :no-members:
+   :no-special-members:
+
 Parameter Formatters
 --------------------
 

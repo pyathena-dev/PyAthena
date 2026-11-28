@@ -12,6 +12,7 @@ import re
 import threading
 from collections import defaultdict
 from datetime import UTC, date, datetime, time
+from decimal import Decimal
 from unittest.mock import MagicMock, PropertyMock, patch
 from zoneinfo import ZoneInfo
 
@@ -30,6 +31,7 @@ from pyathena.error import DataError, OperationalError, ProgrammingError
 from pyathena.filesystem.s3 import S3FileSystem
 from pyathena.model import AthenaQueryExecution
 from pyathena.pandas.converter import DefaultPandasTypeConverter
+from pyathena.pandas.cursor import PandasCursor
 from pyathena.pandas.result_set import (
     AthenaPandasResultSet,
     AthenaPandasResultSetMetadataReader,
@@ -42,9 +44,12 @@ from tests.pyathena import temporal
 from tests.pyathena.util import (
     LocalBucketFileSystem,
     ThrottledOperation,
+    answered_result_stream,
     assert_fetches_fail,
     mock_connection,
+    placeholder_connection,
     query_results_response,
+    result_stream_data,
 )
 
 # A value that makes a result file larger than the smallest that the PyArrow engine reads.
@@ -2036,3 +2041,170 @@ def _fetching_result_set(result, arraysize):
             arraysize=arraysize,
             retry_config=RetryConfig(),
         )
+
+
+_STREAM_COLUMNS = [
+    ("i", "integer"),
+    ("d", "date"),
+    ("ts", "timestamp"),
+    ("h", "hugeint"),
+    ("iv", "interval"),
+]
+_STREAM_SCHEMA = pa.schema(
+    [
+        ("i", pa.int32()),
+        ("d", pa.date32()),
+        ("ts", pa.timestamp("us")),
+        ("h", pa.opaque(pa.binary(16), "hugeint", "DuckDB")),
+        ("iv", pa.month_day_nano_interval()),
+    ]
+)
+
+
+def _stream_batch(*rows):
+    """The columns of a record batch of ``_STREAM_SCHEMA`` with the given rows."""
+    columns = list(zip(*rows, strict=True)) or [()] * len(_STREAM_SCHEMA)
+    arrays = []
+    for field, values in zip(_STREAM_SCHEMA, columns, strict=True):
+        if isinstance(field.type, pa.OpaqueType):
+            arrays.append(
+                pa.ExtensionArray.from_storage(field.type, pa.array(values, pa.binary(16)))
+            )
+        else:
+            arrays.append(pa.array(values, field.type))
+    return arrays
+
+
+_STREAM_ROWS = [
+    (1, date(2024, 1, 2), datetime(2024, 1, 2, 3, 4, 5, 6), b"\xff" * 16, None),
+    (None, None, None, None, pa.MonthDayNano([14, 3, 0])),
+    (3, date(2024, 1, 3), datetime(2024, 1, 3), b"\x02" + b"\x00" * 15, None),
+]
+
+
+def _stream_data(*batches):
+    """A stream of ``_STREAM_ROWS`` in batches of 2, 0, and 1 rows, unless given."""
+    if not batches:
+        batches = (_STREAM_ROWS[:2], [], _STREAM_ROWS[2:])
+    return result_stream_data(_STREAM_SCHEMA, *(_stream_batch(*rows) for rows in batches))
+
+
+class TestAthenaPandasResultSetResultStream:
+    def test_converts_the_stream_as_read_parquet(self):
+        conn = placeholder_connection()
+        cursor = conn.cursor(PandasCursor)
+        with answered_result_stream(conn, _STREAM_COLUMNS, _stream_data()) as requests:
+            cursor.execute("SELECT 1", result_fetcher="GetQueryResultStream")
+            df = cursor.as_pandas()
+            rows = cursor.fetchall()
+        # Integers with NULL are float64, and dates datetime64[us], as from Parquet.
+        assert [str(t) for t in df.dtypes] == [
+            "float64",
+            "datetime64[us]",
+            "datetime64[us]",
+            "object",
+            "str",
+        ]
+        assert df["h"].tolist() == [Decimal(-1), None, Decimal(2)]
+        assert [None if pd.isna(v) else v for v in df["iv"]] == [
+            None,
+            "1 year 2 months 3 days",
+            None,
+        ]
+        # The fetch methods return dates and datetimes, with None for NaT.
+        assert [row[1:4] for row in rows] == [
+            (date(2024, 1, 2), datetime(2024, 1, 2, 3, 4, 5, 6), Decimal(-1)),
+            (None, None, None),
+            (date(2024, 1, 3), datetime(2024, 1, 3), Decimal(2)),
+        ]
+        assert [body.closed for body in requests.bodies] == [True]
+
+    def test_dtype_backend(self):
+        conn = placeholder_connection()
+        cursor = conn.cursor(PandasCursor)
+        with answered_result_stream(conn, _STREAM_COLUMNS, _stream_data()):
+            cursor.execute(
+                "SELECT 1", result_fetcher="GetQueryResultStream", dtype_backend="pyarrow"
+            )
+            df = cursor.as_pandas()
+        assert [str(t) for t in df.dtypes] == [
+            "int32[pyarrow]",
+            "date32[day][pyarrow]",
+            "timestamp[us][pyarrow]",
+            "decimal256(39, 0)[pyarrow]",
+            "string[pyarrow]",
+        ]
+
+    def test_reads_chunks_across_record_batches(self):
+        conn = placeholder_connection()
+        cursor = conn.cursor(PandasCursor, chunksize=2)
+        data = _stream_data(_STREAM_ROWS[:1], [], _STREAM_ROWS[1:])
+        with answered_result_stream(conn, _STREAM_COLUMNS, data) as requests:
+            cursor.execute("SELECT 1", result_fetcher="GetQueryResultStream")
+            chunks = list(cursor.iter_chunks())
+        assert [list(chunk.index) for chunk in chunks] == [[0, 1], [2]]
+        assert [chunk["h"].tolist() for chunk in chunks] == [[Decimal(-1), None], [Decimal(2)]]
+        # The dtypes of a chunk depend on its values.
+        assert [str(chunk["i"].dtype) for chunk in chunks] == ["float64", "int32"]
+        assert [body.closed for body in requests.bodies] == [True]
+
+    def test_close_releases_the_unread_stream(self):
+        conn = placeholder_connection()
+        cursor = conn.cursor(PandasCursor, chunksize=1)
+        with answered_result_stream(conn, _STREAM_COLUMNS, _stream_data()) as requests:
+            cursor.execute("SELECT 1", result_fetcher="GetQueryResultStream")
+            # The chunks that are kept have not started to read the stream.
+            chunks = cursor.iter_chunks()
+            assert [body.closed for body in requests.bodies] == [False]
+            cursor.close()
+        assert [body.closed for body in requests.bodies] == [True]
+        del chunks
+
+    def test_failed_chunk_releases_the_stream(self):
+        conn = placeholder_connection()
+        cursor = conn.cursor(PandasCursor, chunksize=1)
+        # An interval whose time is not whole microseconds, as DuckDB's writer wraps
+        # one beyond what Arrow holds, in the second chunk.
+        wrapped = (None, None, None, None, pa.MonthDayNano([0, 0, 1]))
+        data = _stream_data(_STREAM_ROWS[:1], [wrapped], _STREAM_ROWS[2:])
+        with answered_result_stream(conn, _STREAM_COLUMNS, data) as requests:
+            cursor.execute("SELECT 1", result_fetcher="GetQueryResultStream")
+            chunks = cursor.iter_chunks()
+            next(chunks)
+            with pytest.raises(DataError):
+                next(chunks)
+            assert [body.closed for body in requests.bodies] == [True]
+
+    def test_result_without_rows_has_its_columns(self):
+        conn = placeholder_connection()
+        cursor = conn.cursor(PandasCursor, chunksize=2)
+        with answered_result_stream(conn, _STREAM_COLUMNS, _stream_data([])):
+            cursor.execute("SELECT 1", result_fetcher="GetQueryResultStream")
+            chunks = list(cursor.iter_chunks())
+        assert [list(chunk.columns) for chunk in chunks] == [["i", "d", "ts", "h", "iv"]]
+        assert cursor.fetchall() == []
+
+    def test_columns_with_the_same_name(self):
+        conn = placeholder_connection()
+        cursor = conn.cursor(PandasCursor)
+        schema = pa.schema([("x", pa.int32()), ("x", pa.int32())])
+        data = result_stream_data(schema, [pa.array([1], pa.int32()), pa.array([2], pa.int32())])
+        with answered_result_stream(conn, [("x", "integer"), ("x", "integer")], data):
+            cursor.execute("SELECT 1", result_fetcher="GetQueryResultStream")
+            df = cursor.as_pandas()
+        # As pandas names them in a CSV result.
+        assert list(df.columns) == ["x", "x.1"]
+        assert df.values.tolist() == [[1, 2]]
+
+    @pytest.mark.parametrize(
+        "kwargs", [{"usecols": ["i"]}, {"dtype_backend": "numpy"}], ids=["option", "backend"]
+    )
+    def test_rejects_options_that_do_not_apply(self, kwargs):
+        conn = placeholder_connection()
+        cursor = conn.cursor(PandasCursor)
+        with (
+            answered_result_stream(conn, _STREAM_COLUMNS, _stream_data()) as requests,
+            pytest.raises(ProgrammingError),
+        ):
+            cursor.execute("SELECT 1", result_fetcher="GetQueryResultStream", **kwargs)
+        assert "GetQueryResultStream" not in [operation for operation, _ in requests]

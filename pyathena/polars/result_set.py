@@ -19,7 +19,7 @@ from collections.abc import Callable, Iterable, Iterator
 from contextlib import AbstractContextManager, nullcontext
 from functools import partial
 from io import BytesIO, StringIO
-from itertools import islice, repeat
+from itertools import chain, islice, repeat
 from types import GeneratorType
 from typing import (
     TYPE_CHECKING,
@@ -45,13 +45,17 @@ from pyathena.result_set import (
     AthenaResultSet,
     AthenaUnloadResultSetMetadataReader,
 )
+from pyathena.stream.frame import iter_chunks, to_polars
 from pyathena.util import RetryConfig, override
 
 if TYPE_CHECKING:
+    from collections.abc import Generator
+
     import polars as pl
-    from pyarrow import Table
+    from pyarrow import RecordBatch, Schema, Table
 
     from pyathena.connection import Connection
+    from pyathena.stream.converter import StreamConverter
 
 _logger = logging.getLogger(__name__)
 
@@ -462,7 +466,9 @@ class AthenaPolarsResultSet(AthenaResultSet):
     _metadata_reader_class: ClassVar[type[AthenaPolarsResultSetMetadataReader]] = (
         AthenaPolarsResultSetMetadataReader
     )
-    _result_fetchers: ClassVar[frozenset[ResultFetcher]] = frozenset({"GetQueryResults", "S3"})
+    _result_fetchers: ClassVar[frozenset[ResultFetcher]] = frozenset(
+        {"GetQueryResults", "GetQueryResultStream", "S3"}
+    )
 
     def __init__(
         self,
@@ -479,6 +485,7 @@ class AthenaPolarsResultSet(AthenaResultSet):
         chunksize: int | None = None,
         result_set_type_hints: dict[str | int, str] | None = None,
         result_fetcher: ResultFetcher = "auto",
+        stream_converter: StreamConverter | None = None,
         **kwargs,
     ) -> None:
         """Initialize the Polars result set.
@@ -507,8 +514,17 @@ class AthenaPolarsResultSet(AthenaResultSet):
                 keyed by column name (case-insensitive) or zero-based column index.
             result_fetcher: Where to read the rows from; see
                 :mod:`pyathena.result_fetcher`. The rows from ``GetQueryResults`` are
-                not read in chunks.
-            **kwargs: Additional arguments passed to Polars read functions.
+                not read in chunks. A result read from ``GetQueryResultStream`` is
+                read from its record batches with ``polars.from_arrow()``, after
+                :mod:`pyathena.stream.frame` replaces the Arrow types that Polars
+                does not read; the converter does not apply. ``HUGEINT`` and
+                ``UHUGEINT`` columns are ``Int128`` and ``UInt128``, which Polars does
+                not convert to Arrow or pandas.
+            stream_converter: Not used: the cursors pass it with
+                ``result_fetcher="GetQueryResultStream"``, and the values of the
+                stream are read as :mod:`pyathena.stream.frame` describes.
+            **kwargs: Additional arguments passed to Polars read functions, which
+                do not apply to ``GetQueryResultStream``.
                 They replace the arguments the result set chooses, such as ``separator``,
                 ``has_header``, ``schema_overrides``, and ``storage_options``. A given
                 ``storage_options`` replaces PyAthena's S3 settings as a whole: non-chunked
@@ -547,6 +563,11 @@ class AthenaPolarsResultSet(AthenaResultSet):
         )
         self._metadata_reader = reader
         self._kwargs = reader.read_kwargs
+        if self._result_fetcher == "GetQueryResultStream" and self._kwargs:
+            raise ProgrammingError(
+                f"The options {', '.join(sorted(self._kwargs))} do not apply to "
+                "result_fetcher='GetQueryResultStream'."
+            )
         self._load_metadata()
         succeeded = self.state == AthenaQueryExecution.STATE_SUCCEEDED
         # The UNLOAD output that the reader found, for the read of the rows: the location,
@@ -562,7 +583,16 @@ class AthenaPolarsResultSet(AthenaResultSet):
         self._df: pl.DataFrame | None = None
         # Converters for the rows of self._df.
         self._df_converters: dict[str, Callable[[str | None], Any | None]] = {}
-        if succeeded and self._result_file_location:
+        if succeeded and self._result_fetcher == "GetQueryResultStream":
+            # The values of the stream are not text, and are returned as they are.
+            result = self._read_stream()
+            if isinstance(result, pl.DataFrame):
+                self._df = result
+            else:
+                self._df_iter = PolarsDataFrameIterator(
+                    result, {}, self._get_frame_column_names(), self._closed_event
+                )
+        elif succeeded and self._result_file_location:
             if self._chunksize is None:
                 self._df = self._as_polars()
                 self._df_converters = self._get_converters(self._get_frame_column_names())
@@ -1048,6 +1078,53 @@ class AthenaPolarsResultSet(AthenaResultSet):
             "no read options given to execute(), to read them correctly."
         )
 
+    def _read_stream(self) -> pl.DataFrame | Iterator[pl.DataFrame]:
+        """Read the result stream into a DataFrame, or into chunks of ``chunksize`` rows.
+
+        A result without rows is a DataFrame of its columns, also with ``chunksize``.
+
+        Returns:
+            The DataFrame, or an iterator of the chunks.
+
+        Raises:
+            OperationalError: If reading the stream fails.
+            DataError: If a value cannot be converted; see
+                :func:`pyathena.stream.frame.normalize_table`.
+        """
+        import pyarrow as pa
+
+        schema, first, others = self._open_stream_batches()
+        names = self._get_frame_column_names()
+        if first is None or self._chunksize is None:
+            table = pa.Table.from_batches([*([first] if first else []), *others], schema=schema)
+            return to_polars(table, names)
+        return self._iter_stream_chunks(schema, first, others, names)
+
+    def _iter_stream_chunks(
+        self,
+        schema: Schema,
+        first: RecordBatch,
+        others: Generator[RecordBatch],
+        names: list[str],
+    ) -> Iterator[pl.DataFrame]:
+        """Read the record batches of the result stream in chunks of ``chunksize`` rows.
+
+        Args:
+            schema: The schema of the stream.
+            first: The first record batch.
+            others: The other record batches, which are closed when the chunks end,
+                also on an exception.
+            names: The names of the columns.
+
+        Yields:
+            The DataFrames of the chunks.
+        """
+        try:
+            for table in iter_chunks(schema, chain([first], others), cast(int, self._chunksize)):
+                yield to_polars(table, names)
+        finally:
+            others.close()
+
     def _as_polars(self) -> pl.DataFrame:
         """Load query results as a Polars DataFrame.
 
@@ -1106,6 +1183,11 @@ class AthenaPolarsResultSet(AthenaResultSet):
             Apache Arrow Table containing all query results. When the result file is
             read in chunks, it contains the chunks that have not yet been read, as
             with as_polars().
+
+        Note:
+            Polars does not convert the ``Int128`` and ``UInt128`` columns of
+            ``HUGEINT`` and ``UHUGEINT`` values read from ``GetQueryResultStream``
+            to Arrow, and the conversion fails with such a column.
 
         Raises:
             ImportError: If pyarrow is not installed.
@@ -1339,7 +1421,8 @@ class AthenaPolarsResultSet(AthenaResultSet):
         evaluation for memory-efficient processing. These chunks come from the same
         iterator as the fetch methods, so a chunk that one of them reads is not
         available to the other. When chunksize is not specified, or the result has
-        no result file to read in chunks, each call returns a new iterator that
+        no result file or result stream to read in chunks, each call returns a new
+        iterator that
         yields the entire result as a single DataFrame, and the fetch methods keep
         their position.
 

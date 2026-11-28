@@ -26,7 +26,9 @@ from pyathena.stream.transport import ResultStream
 from pyathena.util import RetryConfig, override, parse_output_location, retry_api_call
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Iterator
+    from collections.abc import Generator, Iterable, Iterator
+
+    from pyarrow import RecordBatch, Schema
 
     from pyathena.connection import Connection
 
@@ -1270,6 +1272,42 @@ class AthenaResultSet(CursorIterator):
         stream, self._result_stream = self._result_stream, None
         if stream is not None:
             stream.close()
+
+    def _open_stream_batches(
+        self,
+    ) -> tuple[Schema, RecordBatch | None, Generator[RecordBatch]]:
+        """Open the result stream for a result set that reads its record batches itself.
+
+        The schema and the first record batch with rows are read here, so that a
+        failed request raises here, and a result without rows is known.
+
+        Returns:
+            The schema of the stream, its first record batch with rows or None, and
+            an iterator of its other record batches with rows. The iterator closes the
+            stream at its end, on an exception, and when it is closed.
+
+        Raises:
+            OperationalError: If reading the stream fails.
+        """
+        stream = ResultStream(self.connection.client, cast(str, self.query_id), self._retry_config)
+
+        def batches() -> Generator[RecordBatch]:
+            try:
+                while (batch := stream.read_next_batch()) is not None:
+                    # The Arrow IPC format allows empty batches between others.
+                    if batch.num_rows:
+                        yield batch
+            finally:
+                stream.close()
+
+        others = batches()
+        try:
+            schema = stream.schema
+            first = next(others, None)
+        except BaseException:
+            stream.close()
+            raise
+        return schema, first, others
 
     def _get_stream_rows(
         self, columns: list[list[Any]]
