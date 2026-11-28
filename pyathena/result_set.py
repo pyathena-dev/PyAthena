@@ -67,46 +67,67 @@ def _has_pair_maps(data_type: Any) -> bool:
 
     data_type = _value_type(data_type)
     if pa.types.is_map(data_type):
-        return not _is_dict_key(data_type.key_type) or _has_pair_maps(data_type.item_type)
+        return not _is_dict_key(data_type.key_field) or _has_pair_maps(data_type.item_type)
     if pa.types.is_nested(data_type):
         return any(_has_pair_maps(data_type.field(i).type) for i in range(data_type.num_fields))
     return False
 
 
-def _is_dict_key(data_type: Any) -> bool:
-    """Tell whether every value of an Arrow type is a safe dict key.
+def _is_dict_key(key_field: Any) -> bool:
+    """Tell whether every value of the key field of a map type is a safe dict key.
 
-    These are the values of scalar types, also dictionary-encoded, and of the
-    built-in extension types (``arrow.bool8``, ``arrow.uuid``, ``arrow.json``, and
-    ``arrow.opaque``, which DuckDB sends) over them. The values of nested types can be
-    lists or dicts; those of a union can collide, such as ``int32`` 1 and ``int64`` 1;
-    and another extension type can convert its values in its own way.
+    These are the values that convert to distinct, hashable Python values: integers,
+    floats, booleans, strings, binaries, decimals, dates, and times, timestamps, and
+    durations at a unit coarser than nanoseconds, which Python cannot hold; also
+    dictionary-encoded, and under pyarrow's built-in extension types
+    (``arrow.bool8``, ``arrow.uuid``, ``arrow.json``, and ``arrow.opaque``, which DuckDB
+    sends). Other keys, such as nested values, unions, whose members can give equal
+    values, and other extension types, registered or not, are not.
 
     Args:
-        data_type: The Arrow type of the keys.
+        key_field: The key field of the map type.
 
     Returns:
         Whether the keys can be the keys of a dict.
     """
     import pyarrow as pa
 
+    if b"ARROW:extension:name" in (key_field.metadata or {}):
+        # An extension type that pyarrow does not know, read as its storage type.
+        return False
     builtin_extension_types = (pa.Bool8Type, pa.UuidType, pa.JsonType, pa.OpaqueType)
+    data_type = key_field.type
     while True:
         if pa.types.is_dictionary(data_type):
             data_type = data_type.value_type
         elif isinstance(data_type, builtin_extension_types):
             data_type = data_type.storage_type
-        elif isinstance(data_type, pa.BaseExtensionType):
-            return False
         else:
-            return not pa.types.is_nested(data_type)
+            break
+    t = pa.types
+    if t.is_time(data_type) or t.is_timestamp(data_type) or t.is_duration(data_type):
+        return bool(data_type.unit != "ns")
+    return bool(
+        t.is_integer(data_type)
+        or t.is_floating(data_type)
+        or t.is_boolean(data_type)
+        or t.is_string(data_type)
+        or t.is_large_string(data_type)
+        or t.is_string_view(data_type)
+        or t.is_binary(data_type)
+        or t.is_large_binary(data_type)
+        or t.is_binary_view(data_type)
+        or t.is_fixed_size_binary(data_type)
+        or t.is_decimal(data_type)
+        or t.is_date(data_type)
+    )
 
 
 def _value_type(data_type: Any) -> Any:
     """Get the Arrow type of the Python values of a type.
 
     That is the storage type of an extension type, and the value type of a
-    dictionary type.
+    dictionary or run-end-encoded type.
 
     Args:
         data_type: The Arrow type.
@@ -119,7 +140,7 @@ def _value_type(data_type: Any) -> Any:
     while True:
         if isinstance(data_type, pa.BaseExtensionType):
             data_type = data_type.storage_type
-        elif pa.types.is_dictionary(data_type):
+        elif pa.types.is_dictionary(data_type) or pa.types.is_run_end_encoded(data_type):
             data_type = data_type.value_type
         else:
             return data_type

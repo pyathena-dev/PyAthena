@@ -246,18 +246,23 @@ def test_close_during_the_header_checks_closes_the_response():
     client = _Client(data)
     stream = ResultStream(client, _QUERY_ID, RetryConfig())
 
+    closed_in_time = []
+
     class _Response(dict):
         def get(self, key, default=None):
             if key == "ResponseMetadata":
-                closer = threading.Thread(target=stream.close)
+                closer = threading.Thread(target=stream.close, daemon=True)
                 closer.start()
                 closer.join(EVENT_TIMEOUT)
+                closed_in_time.append(not closer.is_alive())
             return super().get(key, default)
 
     request = client.get_query_result_stream
     client.get_query_result_stream = lambda **kwargs: _Response(request(**kwargs))
     with pytest.raises(OperationalError):
         stream.read_next_batch()
+    # The close ran while the headers were read, not after.
+    assert closed_in_time == [True]
     assert client.bodies[0].closed
 
 

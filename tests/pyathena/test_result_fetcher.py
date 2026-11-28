@@ -10,7 +10,7 @@ import logging
 import uuid
 from contextlib import contextmanager
 from dataclasses import replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, time
 from importlib.metadata import PackageNotFoundError
 from unittest.mock import MagicMock, PropertyMock, patch
 
@@ -454,7 +454,35 @@ def test_map_representation_follows_the_column_type(dictionary):
 )
 def test_map_key_classification_unwraps_types(make_keys, expected):
     maps = pa.MapArray.from_arrays([0, 1], make_keys(), pa.array(["v"]))
-    batch = pa.record_batch([maps], names=["a"])
+    _assert_stream_rows(maps, [(expected,)])
+
+
+@pytest.mark.parametrize(
+    ("key_field", "expected"),
+    [
+        # Python times hold microseconds, so nanosecond keys could collide.
+        (pa.field("key", pa.time64("ns"), nullable=False), [(1, "v")]),
+        (pa.field("key", pa.time64("us"), nullable=False), {time(0, 0, 0, 1): "v"}),
+        # An extension type that the reader does not know, read as its storage.
+        (
+            pa.field("key", pa.int32(), nullable=False, metadata={b"ARROW:extension:name": b"x.y"}),
+            [(1, "v")],
+        ),
+    ],
+    ids=["time-ns", "time-us", "unknown-extension"],
+)
+def test_map_key_classification_by_key_field(key_field, expected):
+    map_type = pa.map_(key_field, pa.string())
+    keys = pa.array([1], key_field.type)
+    maps = pa.MapArray.from_arrays([0, 1], keys, pa.array(["v"]), type=map_type)
+    if isinstance(expected, list):
+        expected = [(keys[0].as_py(), "v")]
+    _assert_stream_rows(maps, [(expected,)])
+
+
+def _assert_stream_rows(column, expected):
+    """Check the rows of a result stream of one column, read by ``Cursor``."""
+    batch = pa.record_batch([column], names=["a"])
     sink = io.BytesIO()
     with pa.ipc.new_stream(sink, batch.schema) as writer:
         writer.write_batch(batch)
@@ -462,7 +490,7 @@ def test_map_key_classification_unwraps_types(make_keys, expected):
     cursor = conn.cursor()
     with _answered(conn, None, engine_version=ATHENA_DUCKDB, stream_data=sink.getvalue()):
         cursor.execute("SELECT 1", result_fetcher="GetQueryResultStream")
-        assert cursor.fetchall() == [(expected,)]
+        assert cursor.fetchall() == expected
 
 
 def test_get_query_result_stream_without_model_operation_raises_before_query_starts():
