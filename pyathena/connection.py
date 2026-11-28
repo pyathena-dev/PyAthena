@@ -22,7 +22,6 @@ import botocore.session
 from boto3.session import Session
 from botocore.config import Config
 from botocore.credentials import CredentialProvider, CredentialResolver, RefreshableCredentials
-from botocore.exceptions import ClientError
 
 import pyathena
 from pyathena.common import BaseCursor, CursorIterator, OnPollCallback
@@ -38,7 +37,7 @@ from pyathena.error import NotSupportedError, ProgrammingError
 from pyathena.formatter import Formatter
 from pyathena.glue import GlueMetadataClient
 from pyathena.result_fetcher import ResultFetcher, validate_result_fetcher
-from pyathena.util import RetryConfig, _is_throttling_error, retry_api_call, warn_deprecated
+from pyathena.util import RetryConfig, _get_error_code, retry_api_call, warn_deprecated
 
 if TYPE_CHECKING:
     from botocore.client import BaseClient
@@ -495,9 +494,9 @@ class Connection(Generic[ConnectionCursor]):
         When the engine cannot be determined, Athena engine version 3 is assumed
         with a warning, so that callers without ``athena:GetWorkGroup`` keep the
         requests of PyAthena 4.x. This applies when the request is denied, the
-        workgroup does not exist, or the engine name is unknown. Throttling, a
-        server error, or a network failure is not cached, so a later call asks
-        again.
+        workgroup does not exist, or the engine name is unknown. Any other
+        failure, such as throttling, a server or credential error, or a network
+        failure, is not cached, so a later call asks again.
 
         Args:
             work_group: The workgroup of the query; the connection's workgroup,
@@ -580,13 +579,11 @@ class Connection(Generic[ConnectionCursor]):
                 e,
                 ENGINE_VERSION_3.name,
             )
-            # A request that the service refused is answered for good; throttling,
-            # a server error, or a network failure may pass.
+            # Denial and a missing workgroup are answers for good; throttling, a
+            # server or credential error, or a network failure may pass.
             return (
                 self._fallback_engine_profile(),
-                isinstance(e, ClientError)
-                and not _is_throttling_error(e)
-                and e.response.get("ResponseMetadata", {}).get("HTTPStatusCode", 0) < 500,
+                _get_error_code(e) in ("AccessDeniedException", "InvalidRequestException"),
             )
         name = (
             response.get("WorkGroup", {})

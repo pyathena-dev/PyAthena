@@ -900,6 +900,7 @@ class TestEngineResolution:
             ("InvalidRequestException", 400, True),
             ("ThrottlingException", 400, False),
             ("InternalServerException", 500, False),
+            ("ExpiredTokenException", 400, False),
         ],
     )
     def test_failed_lookup_assumes_version_3(self, code, status, cached, caplog):
@@ -914,7 +915,7 @@ class TestEngineResolution:
                     "get_work_group", _work_group_response(ATHENA_DUCKDB), {"WorkGroup": "wg"}
                 )
             assert conn._resolve_engine_profile() is ENGINE_VERSION_3
-            # A cached failure is not asked again; a throttled or server one is.
+            # A denial or a missing workgroup is not asked again; other failures are.
             expected = ENGINE_VERSION_3 if cached else ENGINE_DUCKDB
             assert conn._resolve_engine_profile() is expected
             stubber.assert_no_pending_responses()

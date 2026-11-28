@@ -1819,16 +1819,16 @@ class AthenaDuckDBDDLCompiler(AthenaDDLCompiler):
     ``COMMENT ON COLUMN`` for its columns.
     """
 
-    # The dialect's preparer, which SQLAlchemy assigns, and replaces with one
-    # that applies a schema_translate_map; AthenaDDLCompiler ignores both.
+    # Like AthenaDDLCompiler, ignore the preparer that SQLAlchemy assigns, so
+    # that a schema_translate_map does not apply to DDL on either engine.
     @property  # type: ignore[explicit-override]  # python/mypy#15900
     @override
     def preparer(self) -> IdentifierPreparer:
-        return self._duckdb_preparer
+        return self.dialect.identifier_preparer
 
     @preparer.setter
     def preparer(self, value: IdentifierPreparer):
-        self._duckdb_preparer = value
+        pass
 
     @override
     def get_column_specification(self, column: Column[Any], **kwargs) -> str:

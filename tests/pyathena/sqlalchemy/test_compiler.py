@@ -1272,22 +1272,6 @@ class TestAthenaDuckDBDDLCompiler:
             ")\n"
         )
 
-    def test_schema_translate_map(self):
-        table = Table(
-            "events",
-            MetaData(schema="logical"),
-            Column("id", Integer),
-            awsathena_location="s3://bucket/events/",
-        )
-        ddl = str(
-            CreateTable(table).compile(
-                _duckdb_engine(),
-                schema_translate_map={"logical": "tenant"},
-                render_schema_translate=True,
-            )
-        )
-        assert ddl.startswith("\nCREATE TABLE tenant.events (")
-
     def test_create_table_requires_location(self):
         table = Table("events", MetaData(), Column("id", Integer))
         with pytest.raises(exc.CompileError, match="requires a table location"):
