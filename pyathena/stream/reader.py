@@ -9,11 +9,13 @@
 
 from __future__ import annotations
 
+import contextlib
 from collections import abc
 from collections.abc import Generator
 from typing import TYPE_CHECKING, Any
 
 from pyathena.arrow.util import get_chunks
+from pyathena.error import OperationalError
 from pyathena.stream.transport import ResultStream
 from pyathena.util import override
 
@@ -30,15 +32,16 @@ class ResultStreamReader(abc.Iterator):  # type: ignore[type-arg]
     use depends on the chunk size and on one record batch, not on the size of the
     result. With ``chunksize``, every table has ``chunksize`` rows except the last,
     which has the remaining rows; rows carry over from one record batch to the
-    next. Without it, the whole result is one table. The tables have the Arrow
+    next. Without it, the whole result is one table, and a result without rows has
+    none; :meth:`read_all` reads it into a table without rows. The tables have the Arrow
     types of the stream (see :mod:`pyathena.stream.util` for the types that pandas
     and Polars do not read).
 
     Unlike :class:`~pyathena.arrow.reader.ParquetChunkReader`, the reader sends its
     request when it is created, and reads the schema and the first record batch
     with rows, so that a failed request raises there and a result without rows is
-    known (:attr:`is_empty`). The stream is closed at its end, on an exception, and
-    by :meth:`close`.
+    known (:attr:`is_empty`). The stream is closed once its end is read, on an
+    exception, and by :meth:`close`.
 
     Example:
         >>> with ResultStreamReader(client, query_id, retry_config, chunksize=10_000) as reader:
@@ -70,6 +73,12 @@ class ResultStreamReader(abc.Iterator):  # type: ignore[type-arg]
             raise ValueError(f"chunksize must be positive, got {chunksize}.")
         self._chunksize = chunksize
         self._stream = ResultStream(client, query_execution_id, retry_config)
+        self._first: RecordBatch | None = None
+        self._tables = self._read_tables()
+        # Whether the tables have been read from; whether the end of the stream has
+        # been read; whether the reader is closed.
+        self._started = False
+        self._ended = False
         self._closed = False
         try:
             self._schema = self._stream.schema
@@ -78,10 +87,6 @@ class ResultStreamReader(abc.Iterator):  # type: ignore[type-arg]
             self.close()
             raise
         self._is_empty = self._first is None
-        self._tables = self._read_tables()
-        if self._is_empty:
-            # The end of the stream is read, and nothing is left to read.
-            self.close()
 
     @property
     def schema(self) -> Schema:
@@ -107,6 +112,7 @@ class ResultStreamReader(abc.Iterator):  # type: ignore[type-arg]
         """
         if self._closed:
             raise StopIteration
+        self._started = True
         try:
             return next(self._tables)
         except BaseException:
@@ -130,27 +136,41 @@ class ResultStreamReader(abc.Iterator):  # type: ignore[type-arg]
     def read_all(self) -> Table:
         """Read the rows that have not been read into one table, and close the reader.
 
+        Before any table is read, the record batches of the stream are read into
+        the table as they are, without ``chunksize``.
+
         Returns:
             The table, without rows at the end of the result.
 
         Raises:
-            OperationalError: If reading the stream fails.
+            OperationalError: If reading the stream fails, or the reader was closed
+                before the end of the stream, which leaves rows unread.
         """
         import pyarrow as pa
 
         with self:
-            batches = [batch for table in self for batch in table.to_batches()]
-        return pa.Table.from_batches(batches, schema=self._schema)
+            if self._started or self._closed:
+                tables = [pa.Table.from_batches([], schema=self._schema), *self]
+                table = pa.concat_tables(tables)
+            else:
+                self._started = True
+                table = pa.Table.from_batches(list(self._read_batches()), schema=self._schema)
+        if not self._ended:
+            raise OperationalError("The result stream was closed before its end was read.")
+        return table
 
     def close(self) -> None:
         """Close the stream, releasing the connection of its response; later reads read nothing.
 
         The stream can be closed from another thread while a table is read, which
-        then fails.
+        then fails or is the last one.
         """
         self._closed = True
         self._first = None
         self._stream.close()
+        # Releases the rows that the tables hold, unless another thread reads them.
+        with contextlib.suppress(ValueError):
+            self._tables.close()
 
     def _read_batch(self) -> RecordBatch | None:
         """Read the next record batch with rows.
@@ -162,6 +182,9 @@ class ResultStreamReader(abc.Iterator):  # type: ignore[type-arg]
             # The Arrow IPC format allows empty batches between others.
             if batch.num_rows:
                 return batch
+        # Released as soon as the end is read, also while rows are left to return.
+        self._ended = True
+        self._stream.close()
         return None
 
     def _read_batches(self) -> Generator[RecordBatch]:

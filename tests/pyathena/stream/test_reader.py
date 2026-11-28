@@ -77,9 +77,10 @@ class TestResultStreamReader:
         assert table.schema == _SCHEMA
         assert table.column("a").to_pylist() == list(range(chunksize or 0, 5))
 
-    def test_result_without_rows(self, conn):
+    @pytest.mark.parametrize("chunksize", [None, 2])
+    def test_result_without_rows(self, conn, chunksize):
         with answered_result_stream(conn, [], _data(0)) as requests:
-            reader = self._reader(conn, chunksize=2)
+            reader = self._reader(conn, chunksize)
             assert reader.is_empty
             # Nothing is left to read, and the stream is closed.
             assert [body.closed for body in requests.bodies] == [True]
@@ -87,6 +88,35 @@ class TestResultStreamReader:
             table = reader.read_all()
         assert table.schema == _SCHEMA
         assert table.num_rows == 0
+
+    def test_end_of_the_stream_releases_it(self, conn):
+        # The last chunk is short: the end is read before it is returned.
+        with answered_result_stream(conn, [], _data(2)) as requests:
+            reader = self._reader(conn, chunksize=3)
+            assert next(reader).num_rows == 2
+            assert [body.closed for body in requests.bodies] == [True]
+
+    def test_leaving_the_context_closes(self, conn):
+        with answered_result_stream(conn, [], _data(1, 1)) as requests:
+            with self._reader(conn, chunksize=1) as reader:
+                next(reader)
+            assert [body.closed for body in requests.bodies] == [True]
+
+    def test_read_all_keeps_the_record_batches(self, conn):
+        # Read before any table, the batches are not cut into chunks.
+        with answered_result_stream(conn, [], _data(3, 2)):
+            table = self._reader(conn, chunksize=1).read_all()
+        assert table.column("a").num_chunks == 2
+        assert table.column("a").to_pylist() == list(range(5))
+
+    def test_read_all_after_close_raises(self, conn):
+        # The rows that are left unread are not a result.
+        with answered_result_stream(conn, [], _data(1, 1)):
+            reader = self._reader(conn, chunksize=1)
+            next(reader)
+            reader.close()
+            with pytest.raises(OperationalError):
+                reader.read_all()
 
     def test_close_while_reading(self, conn):
         with answered_result_stream(conn, [], _data(1, 1, 1)) as requests:
@@ -106,6 +136,13 @@ class TestResultStreamReader:
             reader.close()
             assert list(reader) == []
 
+    def test_failed_first_batch_raises_and_closes(self, conn):
+        # The schema is read, and the stream ends inside its first record batch.
+        with answered_result_stream(conn, [], _data(1)[:-20]) as requests:
+            with pytest.raises(OperationalError):
+                self._reader(conn)
+            assert [body.closed for body in requests.bodies] == [True]
+
     def test_failed_request_raises_and_closes(self, conn):
         with answered_result_stream(conn, [], b"not an Arrow stream") as requests:
             with pytest.raises(OperationalError):
@@ -115,7 +152,7 @@ class TestResultStreamReader:
     def test_rejects_chunksize_without_rows(self, conn):
         with (
             answered_result_stream(conn, [], _data(1)) as requests,
-            pytest.raises(ValueError, match="positive"),
+            pytest.raises(ValueError, match="chunksize"),
         ):
             self._reader(conn, chunksize=0)
         assert requests == []

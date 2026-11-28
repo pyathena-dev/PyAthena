@@ -2617,6 +2617,7 @@ class AthenaPandasResultSet(AthenaResultSet):
         super().close()
         self._closed_event.set()
         self._df_iter.close()
+        self._stream_reader = None
         # Ends the idle threads of the request pool of the filesystem, which
         # a read that is still running keeps until it ends.
         if (fs := getattr(self, "_fs", None)) is not None:

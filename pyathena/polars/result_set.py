@@ -1490,6 +1490,7 @@ class AthenaPolarsResultSet(AthenaResultSet):
         super().close()
         self._closed_event.set()
         self._df_iter.close()
+        self._stream_reader = None
         self._df = pl.DataFrame()
         self._df_iter = PolarsDataFrameIterator(self._df, {}, [])
         self._row_iter = iter(())
