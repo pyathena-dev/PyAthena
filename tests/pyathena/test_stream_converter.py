@@ -7,7 +7,6 @@
 
 import decimal
 from datetime import UTC, datetime, time
-from decimal import Decimal
 
 import pyarrow as pa
 import pytest
@@ -30,6 +29,10 @@ def _opaque(type_name, storage_type, value):
     return pa.ExtensionArray.from_storage(
         pa.opaque(storage_type, type_name, "DuckDB"), pa.array([value], storage_type)
     )
+
+
+# 10**5000 as a BIGNUM magnitude, built without converting text to an int.
+_TEN_TO_5000 = (10**5000).to_bytes((10**5000).bit_length() // 8 + 1, "big")
 
 
 def _interval(months, days, nanoseconds):
@@ -207,10 +210,12 @@ _SAME_VALUES = [
     # More digits than Python writes for an int by default (4,300).
     (
         lambda: _opaque(
-            "bignum", pa.binary(), b"\x80" + (2000).to_bytes(2, "big") + b"\xff" * 2000
+            "bignum",
+            pa.binary(),
+            b"\x80" + len(_TEN_TO_5000).to_bytes(2, "big") + _TEN_TO_5000,
         ),
         "bignum",
-        str(Decimal(int.from_bytes(b"\xff" * 2000, "big"))),
+        "1" + "0" * 5000,
     ),
 ]
 

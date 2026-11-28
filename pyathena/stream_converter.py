@@ -300,9 +300,31 @@ def _to_bignum(value: bytes) -> str:
     negative = not value[0] & 0x80
     if negative:
         value = bytes(~b & 0xFF for b in value)
-    magnitude = int.from_bytes(value[3:], "big")
-    # A Decimal has no limit on the digits of its text, unlike an int.
-    return str(Decimal(-magnitude if negative else magnitude))
+    text = _digits(int.from_bytes(value[3:], "big"))
+    return f"-{text}" if negative and text != "0" else text
+
+
+def _digits(value: int) -> str:
+    """Write a non-negative int in decimal, beyond the digit limit of ``str(int)``.
+
+    ``str()`` refuses ints of more than 4,300 digits by default, and so does
+    ``Decimal(int)`` where the pure Python ``decimal`` module serves it.
+
+    Args:
+        value: The int.
+
+    Returns:
+        The decimal digits.
+    """
+    chunks = []
+    while value >= _DIGITS_CHUNK:
+        value, chunk = divmod(value, _DIGITS_CHUNK)
+        chunks.append(f"{chunk:018d}")
+    chunks.append(str(value))
+    return "".join(reversed(chunks))
+
+
+_DIGITS_CHUNK = 10**18
 
 
 _OPAQUE_CONVERTERS: dict[str, _ValueConverter] = {
