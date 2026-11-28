@@ -55,6 +55,7 @@ from sqlalchemy.testing.suite import SameNamedSchemaTableTest as _SameNamedSchem
 from sqlalchemy.testing.suite import SimpleUpdateDeleteTest as _SimpleUpdateDeleteTest
 from sqlalchemy.testing.suite import WindowFunctionTest as _WindowFunctionTest
 
+from pyathena.engine import ENGINE_DUCKDB
 from pyathena.error import OperationalError
 from pyathena.sqlalchemy.types import (
     AthenaArray,
@@ -794,6 +795,9 @@ class SimpleUpdateDeleteTest(_SimpleUpdateDeleteTest):
 
 
 class ComponentReflectionTest(_ComponentReflectionTest):
+    # Upstream expects the views of define_views() without requiring views.
+    test_get_view_names = sa_testing.requires.views(_ComponentReflectionTest.test_get_view_names)
+
     @classmethod
     def define_reflected_tables(cls, metadata, schema):
         super().define_reflected_tables(metadata, schema)
@@ -917,7 +921,10 @@ class ComponentReflectionTestExtra(_ComponentReflectionTestExtra):
         inspector = inspect(connection)
         assert [column["name"] for column in inspector.get_columns(table.name)] == ["id"]
         table_name = connection.dialect.identifier_preparer.format_table(table)
-        connection.exec_driver_sql(f"ALTER TABLE {table_name} ADD COLUMNS (added string)")
+        if connection.dialect._engine_name == ENGINE_DUCKDB.name:
+            connection.exec_driver_sql(f"ALTER TABLE {table_name} ADD COLUMN added VARCHAR")
+        else:
+            connection.exec_driver_sql(f"ALTER TABLE {table_name} ADD COLUMNS (added string)")
         assert [column["name"] for column in inspect(connection).get_columns(table.name)] == [
             "id",
             "added",
@@ -932,6 +939,10 @@ class ComponentReflectionTestExtra(_ComponentReflectionTestExtra):
 
     @sa_testing.combinations((String, None), (VARCHAR, 52), (CHAR, 52), argnames="type_,length")
     @sa_testing.combinations(False, True, argnames="information_schema")
+    @sa_testing.skip_if(
+        lambda config: config.db.dialect._engine_name == ENGINE_DUCKDB.name,
+        "Athena DuckDB stores CHAR and VARCHAR as Hive STRING.",
+    )
     def test_hive_string_length_reflection(
         self, connection, metadata, type_, length, information_schema
     ):
@@ -1007,6 +1018,13 @@ class LongNameBlowoutTest(_LongNameBlowoutTest):
 
 
 class HasTableTest(_HasTableTest):
+    @classmethod
+    def define_views(cls, metadata):
+        # Upstream calls this whenever the view_reflection requirement exists,
+        # since it tests the requirement object rather than whether it is enabled.
+        if sa_testing.requires.view_reflection.enabled:
+            super().define_views(metadata)
+
     @sa_testing.combinations(True, False, argnames="exists")
     def test_throttled_metadata_requests_use_information_schema(
         self, connection, metadata, monkeypatch, exists
@@ -1174,8 +1192,10 @@ class IdentifierReflectionTest(fixtures.TestBase):
         columns = inspector.get_columns(table.name)
         assert [column["name"] for column in columns] == ["from"]
         assert columns[0]["comment"] == "quoted column"
-        # Athena persists Iceberg column comments, but not table comments.
-        assert inspector.get_table_comment(table.name) == {"text": None}
+        # Athena engine version 3 persists Iceberg column comments, but not table
+        # comments; Athena DuckDB sets both with separate statements.
+        expected = "quoted table" if connection.dialect.supports_comments else None
+        assert inspector.get_table_comment(table.name) == {"text": expected}
         assert inspector.get_table_options(table.name)["awsathena_location"]
 
     @sa_testing.combinations(128, 129, 255, argnames="length")

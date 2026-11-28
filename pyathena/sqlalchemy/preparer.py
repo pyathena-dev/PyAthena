@@ -13,7 +13,11 @@ from typing import TYPE_CHECKING
 
 from sqlalchemy.sql.compiler import ILLEGAL_INITIAL_CHARACTERS, IdentifierPreparer
 
-from pyathena.sqlalchemy.constants import DDL_RESERVED_WORDS, SELECT_STATEMENT_RESERVED_WORDS
+from pyathena.sqlalchemy.constants import (
+    DDL_RESERVED_WORDS,
+    DUCKDB_RESERVED_WORDS,
+    SELECT_STATEMENT_RESERVED_WORDS,
+)
 
 if TYPE_CHECKING:
     from sqlalchemy import Dialect
@@ -87,3 +91,18 @@ class AthenaDDLIdentifierPreparer(IdentifierPreparer):
             quote_case_sensitive_collations=quote_case_sensitive_collations,
             omit_schema=omit_schema,
         )
+
+
+class AthenaDuckDBIdentifierPreparer(IdentifierPreparer):
+    """Identifier preparer for the statements of Athena DuckDB.
+
+    DuckDB quotes identifiers with double quotes in DDL and DML statements
+    alike, so this preparer serves both. It quotes the keywords that DuckDB
+    does not accept as table or column names.
+
+    See Also:
+        :class:`AthenaDMLIdentifierPreparer`: Preparer for Athena engine version 3 DML.
+        :class:`AthenaDDLIdentifierPreparer`: Preparer for Athena engine version 3 DDL.
+    """
+
+    reserved_words: set[str] = DUCKDB_RESERVED_WORDS

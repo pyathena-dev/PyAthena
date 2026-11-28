@@ -170,55 +170,57 @@ def connect(schema_name="default", **kwargs):
     return connect(schema_name=schema_name, **kwargs)
 
 
+# The connection options that the engine fixtures put in the URL query.
+_ENGINE_URL_OPTIONS = [
+    "bucket_count",
+    "catalog_name",
+    "cluster",
+    "compression",
+    "duration_seconds",
+    "engine_version",
+    "file_format",
+    "glue_metadata_fallback",
+    "kill_on_interrupt",
+    "partition",
+    "poll_interval",
+    "result_reuse_enable",
+    "result_reuse_minutes",
+    "row_format",
+    "serdeproperties",
+    "tblproperties",
+    "unload",
+    "verify",
+    "work_group",
+]
+
+
+def _engine_url(conn_str, kwargs):
+    # An option left out of the URL would silently not apply.
+    unknown = sorted(set(kwargs) - set(_ENGINE_URL_OPTIONS))
+    if unknown:
+        raise ValueError(f"Unknown engine fixture options: {unknown}")
+    for arg in _ENGINE_URL_OPTIONS:
+        if arg in kwargs:
+            conn_str += f"&{arg}={{{arg}}}"
+    return conn_str.format(
+        region_name=ENV.region_name,
+        schema_name=ENV.schema,
+        s3_staging_dir=ENV.s3_staging_dir,
+        location=ENV.s3_staging_dir,
+        **kwargs,
+    )
+
+
 def create_engine(**kwargs):
     driver = kwargs.pop("driver", "rest")
     conn_str = SQLALCHEMY_CONNECTION_STRING.replace("+rest", f"+{driver}")
-    for arg in [
-        "bucket_count",
-        "catalog_name",
-        "cluster",
-        "compression",
-        "duration_seconds",
-        "file_format",
-        "glue_metadata_fallback",
-        "kill_on_interrupt",
-        "partition",
-        "poll_interval",
-        "result_reuse_enable",
-        "result_reuse_minutes",
-        "row_format",
-        "serdeproperties",
-        "tblproperties",
-        "unload",
-        "verify",
-    ]:
-        if arg in kwargs:
-            conn_str += f"&{arg}={{{arg}}}"
-    return sqlalchemy.engine.create_engine(
-        conn_str.format(
-            region_name=ENV.region_name,
-            schema_name=ENV.schema,
-            s3_staging_dir=ENV.s3_staging_dir,
-            location=ENV.s3_staging_dir,
-            **kwargs,
-        )
-    )
+    return sqlalchemy.engine.create_engine(_engine_url(conn_str, kwargs))
 
 
 def create_async_engine(**kwargs):
     driver = kwargs.pop("driver", "aiorest")
     conn_str = ASYNC_SQLALCHEMY_CONNECTION_STRING.replace("+aiorest", f"+{driver}")
-    if "unload" in kwargs:
-        conn_str += "&unload={unload}"
-    return _create_async_engine(
-        conn_str.format(
-            region_name=ENV.region_name,
-            schema_name=ENV.schema,
-            s3_staging_dir=ENV.s3_staging_dir,
-            location=ENV.s3_staging_dir,
-            **kwargs,
-        )
-    )
+    return _create_async_engine(_engine_url(conn_str, kwargs))
 
 
 def _cursor(cursor_class, request):

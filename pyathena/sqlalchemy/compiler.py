@@ -1673,3 +1673,339 @@ class AthenaDDLCompiler(DDLCompiler):
                 self._get_table_properties_specification(dialect_opts, connect_opts),
             ]
         return "\n".join([t for t in text if t])
+
+
+class AthenaDuckDBTypeCompiler(AthenaDMLTypeCompiler):
+    """Type compiler for Athena DuckDB.
+
+    DuckDB has one type syntax for DDL statements and queries, so this compiler
+    renders both the column types of CREATE TABLE and the types of CAST
+    expressions. It resolves types as ``AthenaDMLTypeCompiler`` does and spells
+    them for DuckDB: binary types as BLOB, a DateTime or Time type with a time
+    zone as TIMESTAMPTZ or TIMETZ, ``AthenaTimestamp`` as TIMESTAMP whatever its
+    precision, ARRAY as ``item[]``, and ``AthenaStruct`` as
+    ``STRUCT(name type, ...)``. A Numeric type without a precision renders as
+    ``DECIMAL(38, 0)``, the DECIMAL of Athena engine version 3, rather than as
+    DuckDB's default ``DECIMAL(18, 3)``, so that a cast keeps the same value on
+    both engines.
+
+    Whether a table can store a type is left to Athena; for example, DuckDB
+    casts to INTERVAL, which neither Hive nor Iceberg tables store.
+
+    See Also:
+        DuckDB Data Types:
+        https://duckdb.org/docs/stable/sql/data_types/overview
+    """
+
+    @override
+    def process(self, type_: TypeEngine[Any], **kw: Any) -> str:
+        resolved = self._type_inspector.dialect_type(type_)
+        if isinstance(resolved, (types.LargeBinary, types.BINARY, types.VARBINARY)):
+            return "BLOB"
+        return super().process(type_, **kw)
+
+    @override
+    def visit_DECIMAL(self, type_: types.DECIMAL[Any], **kw: Any) -> str:
+        if type_.precision is None:
+            return "DECIMAL(38, 0)"
+        if type_.scale is None:
+            return f"DECIMAL({type_.precision})"
+        return f"DECIMAL({type_.precision}, {type_.scale})"
+
+    @override
+    def visit_TIMESTAMP(self, type_: types.TIMESTAMP, **kw: Any) -> str:
+        if isinstance(type_, types.DateTime) and type_.timezone:
+            return "TIMESTAMPTZ"
+        return "TIMESTAMP"
+
+    @override
+    def visit_TIME(self, type_: types.Time, **kw: Any) -> str:
+        return "TIMETZ" if type_.timezone else "TIME"
+
+    @override
+    def visit_struct(self, type_: Any, **kw: Any) -> str:
+        """Render a STRUCT type as ``STRUCT(name type, ...)``.
+
+        Args:
+            type_: The type to render.
+            **kw: Type-compiler keyword arguments.
+
+        Returns:
+            The STRUCT type clause.
+
+        Raises:
+            CompileError: If the type is not an ``AthenaStruct``, has no fields,
+                or has a field of unknown type.
+        """
+        if not isinstance(type_, AthenaStruct):
+            raise exc.CompileError(f"Cannot render `{type_!r}` as STRUCT")
+        if not type_.fields:
+            raise exc.CompileError("STRUCT requires at least one field")
+        preparer = self.dialect.identifier_preparer
+        fields = ", ".join(
+            f"{preparer.quote(name)} {self.process_element(field_type, **kw)}"
+            for name, field_type in type_.fields.items()
+        )
+        return f"STRUCT({fields})"
+
+    @override
+    def visit_array(self, type_: Any, **kw: Any) -> str:
+        """Render an ARRAY type as ``item[]``.
+
+        A multidimensional ARRAY nests, as ``item[][]``.
+
+        Args:
+            type_: The type to render.
+            **kw: Type-compiler keyword arguments.
+
+        Returns:
+            The ARRAY type clause.
+
+        Raises:
+            CompileError: If the type is not an ARRAY or its item type is unknown.
+        """
+        if not isinstance(type_, types.ARRAY):
+            raise exc.CompileError(f"Cannot render `{type_!r}` as ARRAY")
+        return f"{self.process_element(_ArrayTypeInspector.item_type(type_), **kw)}[]"
+
+
+class AthenaDuckDBStatementCompiler(AthenaStatementCompiler):
+    """Statement compiler for Athena DuckDB.
+
+    It renders the types of CAST expressions with ``AthenaDuckDBTypeCompiler``.
+    The rest of a query compiles as for Athena engine version 3, including
+    true division and the ARRAY operations, which DuckDB does not accept in
+    that form.
+    """
+
+    @util.memoized_property
+    @override
+    def _dml_type_compiler(self) -> AthenaDMLTypeCompiler:
+        return AthenaDuckDBTypeCompiler(self.dialect)
+
+
+class AthenaDuckDBDDLCompiler(AthenaDDLCompiler):
+    """DDL compiler for Athena DuckDB.
+
+    CREATE TABLE takes the same dialect options as on Athena engine version 3
+    and renders DuckDB's syntax::
+
+        CREATE TABLE IF NOT EXISTS my_schema.my_table (
+            id INTEGER,
+            dt VARCHAR
+        )
+        PARTITIONED BY (
+            dt
+        )
+        WITH (
+            type = 'ICEBERG',
+            location = 's3://my-bucket/my_schema/my_table/'
+        )
+
+    - ``type`` is ICEBERG when the ``table_type`` table property is ICEBERG,
+      and HIVE otherwise. The other table properties follow as quoted options.
+    - ``format`` is the file format and ``compression`` the compression.
+    - ``location`` is the table location, or the connection's ``location`` or
+      ``s3_staging_dir`` followed by the schema and table names. One of them is
+      required.
+    - Partition columns, with their Iceberg transforms, are listed by name in
+      PARTITIONED BY and keep their place among the columns.
+    - The row format, SerDe properties, and bucketing have no DuckDB
+      counterpart and raise ``CompileError``.
+
+    Identifiers are quoted with the dialect's identifier preparer. Comments are
+    not part of CREATE TABLE: SQLAlchemy sets them with separate statements,
+    ``ALTER TABLE ... SET (comment = ...)`` for the table and
+    ``COMMENT ON COLUMN`` for its columns.
+    """
+
+    # Like AthenaDDLCompiler, ignore the preparer that SQLAlchemy assigns, so
+    # that a schema_translate_map does not apply to DDL on either engine.
+    @property  # type: ignore[explicit-override]  # python/mypy#15900
+    @override
+    def preparer(self) -> IdentifierPreparer:
+        return self.dialect.identifier_preparer
+
+    @preparer.setter
+    def preparer(self, value: IdentifierPreparer):
+        pass
+
+    @override
+    def get_column_specification(self, column: Column[Any], **kwargs) -> str:
+        type_ = self.dialect.type_compiler_instance.process(column.type, type_expression=column)
+        return f"{self.preparer.format_column(column)} {type_}"
+
+    def _get_table_location_option(
+        self, table: Table, dialect_opts: _DialectArgDict, connect_opts: Mapping[str, Any]
+    ) -> str:
+        """Return the table location, ending with a slash.
+
+        Args:
+            table: The table to create.
+            dialect_opts: The table's ``awsathena_*`` dialect options.
+            connect_opts: The dialect connection options.
+
+        Returns:
+            The location.
+
+        Raises:
+            CompileError: If neither the table nor the connection gives a location.
+        """
+        location = cast(str | None, dialect_opts["location"])
+        if not location:
+            base = connect_opts.get("location") or connect_opts.get("s3_staging_dir")
+            if not base:
+                raise exc.CompileError(
+                    "Athena DuckDB requires a table location; specify the dialect keyword "
+                    "argument `awsathena_location`, or `location` or `s3_staging_dir` in "
+                    "the connection string"
+                )
+            schema = table.schema or connect_opts.get("schema_name") or "default"
+            location = f"{base.rstrip('/')}/{schema}/{table.name}"
+        return location if location.endswith("/") else f"{location}/"
+
+    def _get_table_property_options(
+        self, dialect_opts: _DialectArgDict, connect_opts: Mapping[str, Any]
+    ) -> list[tuple[str, str]]:
+        """Return the table properties other than ``table_type`` as key and value pairs.
+
+        Args:
+            dialect_opts: The table's ``awsathena_*`` dialect options.
+            connect_opts: The dialect connection options.
+
+        Returns:
+            The properties, with the quotes and backslash escapes of a property
+            string removed.
+        """
+        properties = self._get_table_properties(dialect_opts, connect_opts)
+        if not properties:
+            return []
+        if isinstance(properties, dict):
+            pairs = [(str(key), str(value)) for key, value in properties.items()]
+        else:
+            pairs = [
+                (re.sub(r"\\(.)", r"\1", key[1:-1]), re.sub(r"\\(.)", r"\1", value[1:-1]))
+                for key, value in _TABLE_PROPERTY_PATTERN.findall(properties)
+            ]
+        return [(key, value) for key, value in pairs if key.lower() != "table_type"]
+
+    def _check_unsupported_options(
+        self, table: Table, dialect_opts: _DialectArgDict, connect_opts: Mapping[str, Any]
+    ) -> None:
+        """Reject the table options that Athena DuckDB has no counterpart for.
+
+        Args:
+            table: The table to create.
+            dialect_opts: The table's ``awsathena_*`` dialect options.
+            connect_opts: The dialect connection options.
+
+        Raises:
+            CompileError: If the table has a row format, SerDe properties, a
+                bucket count, or bucketed columns.
+        """
+        options = {
+            "row_format": self._get_row_format(dialect_opts, connect_opts),
+            "serdeproperties": self._get_serde_properties(dialect_opts, connect_opts),
+            "bucket_count": self._get_bucket_count(dialect_opts, connect_opts),
+        }
+        unsupported = [f"`{name}`" for name, value in options.items() if value]
+        conn_buckets = self._get_connect_option_buckets(connect_opts)
+        if any(
+            column.dialect_options["awsathena"]["cluster"]
+            or column.name in conn_buckets
+            or f"{table.name}.{column.name}" in conn_buckets
+            for column in table.columns
+        ):
+            unsupported.append("`cluster`")
+        if unsupported:
+            raise exc.CompileError(
+                f"Athena DuckDB does not support the table options {', '.join(unsupported)} "
+                f"(in table '{table.description}')"
+            )
+
+    def _literal(self, value: str) -> str:
+        return self.sql_compiler.render_literal_value(value, types.String())
+
+    @override
+    def visit_create_table(self, create: CreateTable, **kwargs) -> str:
+        table = create.element
+        dialect_opts = table.dialect_options["awsathena"]
+        dialect = cast("AthenaDialect", self.dialect)
+        connect_opts = dialect._connect_options
+        self._check_unsupported_options(table, dialect_opts, connect_opts)
+
+        text = ["\nCREATE TABLE"]
+        if create.if_not_exists:
+            text.append("IF NOT EXISTS")
+        text.append(self.preparer.format_table(table))
+        text.append("(")
+        text = [" ".join(text)]
+
+        columns, partitions = [], []
+        conn_partitions = self._get_connect_option_partitions(connect_opts)
+        for create_column in create.columns:
+            column = create_column.element
+            try:
+                processed = self.process(create_column)
+            except exc.CompileError as e:
+                raise exc.CompileError(
+                    f"(in table '{table.description}', column '{column.name}'): {e.args[0]}"
+                ) from e
+            if processed is not None:
+                columns.append(f"\t{processed}")
+                if (
+                    column.dialect_options["awsathena"]["partition"]
+                    or column.name in conn_partitions
+                    or f"{table.name}.{column.name}" in conn_partitions
+                ):
+                    partitions.extend(self._prepared_partitions(column=column))
+        text.append(",\n".join(columns))
+        text.append(")")
+
+        if partitions:
+            text.append("PARTITIONED BY (")
+            text.append(",\n".join(partitions))
+            text.append(")")
+
+        table_type = "ICEBERG" if self._is_iceberg_table(dialect_opts, connect_opts) else "HIVE"
+        options = [f"\ttype = {self._literal(table_type)}"]
+        file_format = self._get_file_format(dialect_opts, connect_opts)
+        if file_format:
+            options.append(f"\tformat = {self._literal(file_format)}")
+        compression = self._get_compression(dialect_opts, connect_opts)
+        if compression:
+            options.append(f"\tcompression = {self._literal(compression)}")
+        location = self._get_table_location_option(table, dialect_opts, connect_opts)
+        options.append(f"\tlocation = {self._literal(location)}")
+        options.extend(
+            f"\t{self._literal(key)} = {self._literal(value)}"
+            for key, value in self._get_table_property_options(dialect_opts, connect_opts)
+        )
+        text.append("WITH (")
+        text.append(",\n".join(options))
+        text.append(")\n")
+        return "\n".join(text)
+
+    def _column_name(self, column: Column[Any]) -> str:
+        return f"{self.preparer.format_table(column.table)}.{self.preparer.format_column(column)}"
+
+    @override
+    def visit_set_table_comment(self, create, **kw: Any) -> str:
+        table = self.preparer.format_table(create.element)
+        return f"ALTER TABLE {table} SET (comment = {self._literal(create.element.comment)})"
+
+    @override
+    def visit_drop_table_comment(self, drop, **kw: Any) -> str:
+        # Athena rejects a NULL comment; reflection reports an empty one as none.
+        table = self.preparer.format_table(drop.element)
+        return f"ALTER TABLE {table} SET (comment = '')"
+
+    @override
+    def visit_set_column_comment(self, create, **kw: Any) -> str:
+        # Qualify the column with the table's schema, which SQLAlchemy leaves out.
+        column = self._column_name(create.element)
+        return f"COMMENT ON COLUMN {column} IS {self._literal(create.element.comment)}"
+
+    @override
+    def visit_drop_column_comment(self, drop, **kw: Any) -> str:
+        return f"COMMENT ON COLUMN {self._column_name(drop.element)} IS NULL"

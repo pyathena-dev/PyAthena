@@ -63,6 +63,8 @@ from tests.pyathena.util import (
     ThrottledOperation,
     cache_search_cursor,
     interrupt_start_waits,
+    requires_duckdb,
+    requires_duckdb_s3,
     succeeded_query_execution,
     succeeded_query_execution_data,
     throttle_metadata_api,
@@ -2086,12 +2088,6 @@ def _duckdb_cursor(work_group, cursor_class=Cursor, **kwargs):
         conn.cursor(cursor_class, **kwargs) as cursor,
     ):
         yield cursor
-
-
-requires_duckdb = pytest.mark.skipif(not ENV.duckdb_work_group, reason="No Athena DuckDB workgroup")
-requires_duckdb_s3 = pytest.mark.skipif(
-    not ENV.duckdb_s3_work_group, reason="No Athena DuckDB S3 workgroup"
-)
 
 
 class TestCursorAthenaDuckDB:
