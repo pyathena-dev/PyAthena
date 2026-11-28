@@ -7,7 +7,6 @@
 
 import io
 import logging
-import uuid
 from contextlib import contextmanager
 from dataclasses import replace
 from datetime import UTC, datetime
@@ -422,81 +421,6 @@ def test_map_representation_follows_the_column_type(encoding):
     with _answered(conn, None, engine_version=ATHENA_DUCKDB, stream_data=sink.getvalue()):
         cursor.execute("SELECT 1", result_fetcher="GetQueryResultStream")
         assert cursor.fetchall() == [([],), ([([1], "v")],)]
-
-
-@pytest.mark.parametrize(
-    ("make_keys", "expected"),
-    [
-        # An opaque extension type, as DuckDB sends for HUGEINT, over list storage: the
-        # keys are lists.
-        (
-            lambda: pa.ExtensionArray.from_storage(
-                pa.opaque(pa.list_(pa.int32()), "t", "v"), pa.array([[1]], pa.list_(pa.int32()))
-            ),
-            [([1], "v")],
-        ),
-        # A union, whose members can give equal keys, such as int32 1 and int64 1.
-        (
-            lambda: pa.UnionArray.from_dense(
-                pa.array([0], pa.int8()),
-                pa.array([0], pa.int32()),
-                [pa.array([1], pa.int32()), pa.array([], pa.int64())],
-                ["i", "l"],
-            ),
-            [(1, "v")],
-        ),
-        # A built-in extension type over a scalar, whose keys are hashable.
-        (
-            lambda: pa.ExtensionArray.from_storage(
-                pa.uuid(), pa.array([b"\x00" * 16], pa.binary(16))
-            ),
-            {uuid.UUID(int=0): "v"},
-        ),
-    ],
-    ids=["opaque-list", "union", "uuid"],
-)
-def test_map_key_classification_unwraps_types(make_keys, expected):
-    maps = pa.MapArray.from_arrays([0, 1], make_keys(), pa.array(["v"]))
-    _assert_stream_rows(maps, [(expected,)])
-
-
-@pytest.mark.parametrize(
-    ("key_field", "key", "as_dict"),
-    [
-        # Python times hold microseconds, so nanosecond keys could collide.
-        (pa.field("key", pa.time64("ns"), nullable=False), 1000, False),
-        (pa.field("key", pa.time64("us"), nullable=False), 1, True),
-        # A local time can repeat in a zone with daylight saving time.
-        (pa.field("key", pa.timestamp("us", tz="America/New_York"), nullable=False), 1, False),
-        (pa.field("key", pa.timestamp("us", tz="UTC"), nullable=False), 1, True),
-        # An extension type that the reader does not know, read as its storage.
-        (
-            pa.field("key", pa.int32(), nullable=False, metadata={b"ARROW:extension:name": b"x.y"}),
-            1,
-            False,
-        ),
-    ],
-    ids=["time-ns", "time-us", "timestamp-zone", "timestamp-utc", "unknown-extension"],
-)
-def test_map_key_classification_by_key_field(key_field, key, as_dict):
-    map_type = pa.map_(key_field, pa.string())
-    keys = pa.array([key], key_field.type)
-    maps = pa.MapArray.from_arrays([0, 1], keys, pa.array(["v"]), type=map_type)
-    value = keys[0].as_py()
-    _assert_stream_rows(maps, [({value: "v"} if as_dict else [(value, "v")],)])
-
-
-def _assert_stream_rows(column, expected):
-    """Check the rows of a result stream of one column, read by ``Cursor``."""
-    batch = pa.record_batch([column], names=["a"])
-    sink = io.BytesIO()
-    with pa.ipc.new_stream(sink, batch.schema) as writer:
-        writer.write_batch(batch)
-    conn = _connection()
-    cursor = conn.cursor()
-    with _answered(conn, None, engine_version=ATHENA_DUCKDB, stream_data=sink.getvalue()):
-        cursor.execute("SELECT 1", result_fetcher="GetQueryResultStream")
-        assert cursor.fetchall() == expected
 
 
 def test_get_query_result_stream_without_model_operation_raises_before_query_starts():

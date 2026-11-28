@@ -766,6 +766,10 @@ def test_to_blob(value, expected):
     [
         ("03:04:05+05", time(3, 4, 5, tzinfo=timezone(timedelta(hours=5)))),
         ("03:04:05-03", time(3, 4, 5, tzinfo=timezone(-timedelta(hours=3)))),
+        (
+            "03:04:05+15:59:59",
+            time(3, 4, 5, tzinfo=timezone(timedelta(hours=15, minutes=59, seconds=59))),
+        ),
     ],
 )
 def test_to_time_with_tz_duckdb_offsets(value, expected):

@@ -64,13 +64,16 @@ _TIMESTAMP_TYPES: frozenset[str] = frozenset(
 )
 
 
-_UTC_OFFSET_PATTERN: re.Pattern[str] = re.compile(r"([+-])(\d{2})(?::(\d{2}))?")
+_UTC_OFFSET_PATTERN: re.Pattern[str] = re.compile(r"([+-])(\d{2})(?::(\d{2})(?::(\d{2}))?)?")
 # Athena DuckDB appends the UTC offset to the time, as in 2024-01-02 03:04:05+00.
-_TRAILING_UTC_OFFSET_PATTERN: re.Pattern[str] = re.compile(r"\d[+-]\d{2}(?::\d{2})?$")
+_TRAILING_UTC_OFFSET_PATTERN: re.Pattern[str] = re.compile(r"\d[+-]\d{2}(?::\d{2}){0,2}$")
 
 
 def _parse_utc_offset(value: str) -> timezone | None:
-    """Parse a ``+HH:MM``, ``-HH:MM``, ``+HH``, or ``-HH`` UTC offset.
+    """Parse a ``+HH:MM:SS``, ``+HH:MM``, or ``+HH`` UTC offset, or one with ``-``.
+
+    Athena DuckDB writes the seconds of an offset that has them, such as
+    ``+15:59:59``.
 
     Args:
         value: The text to parse.
@@ -81,8 +84,8 @@ def _parse_utc_offset(value: str) -> timezone | None:
     match = _UTC_OFFSET_PATTERN.fullmatch(value)
     if not match:
         return None
-    sign, hours, minutes = match.groups()
-    offset = timedelta(hours=int(hours), minutes=int(minutes or 0))
+    sign, hours, minutes, seconds = match.groups()
+    offset = timedelta(hours=int(hours), minutes=int(minutes or 0), seconds=int(seconds or 0))
     return timezone(-offset if sign == "-" else offset)
 
 
@@ -728,6 +731,7 @@ _DEFAULT_CONVERTERS: dict[str, Callable[[str | None], Any | None]] = {
     "timestamp_ms": _to_datetime,
     "json": _to_json,
     "blob": _to_blob,
+    "geometry": _to_blob,
 }
 
 

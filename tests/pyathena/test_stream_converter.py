@@ -1,0 +1,303 @@
+# Copyright 2026 The PyAthena authors
+#
+# Licensed under the MIT License.
+# See LICENSE or https://opensource.org/licenses/MIT.
+#
+# SPDX-License-Identifier: MIT
+
+from datetime import UTC, datetime
+
+import pyarrow as pa
+import pytest
+
+from pyathena.converter import DefaultTypeConverter
+from pyathena.stream_converter import column_reader
+
+
+def _opaque(type_name, storage_type, value):
+    """An ``arrow.opaque`` array of one DuckDB value, as GetQueryResultStream sends it."""
+    return pa.ExtensionArray.from_storage(
+        pa.opaque(storage_type, type_name, "DuckDB"), pa.array([value], storage_type)
+    )
+
+
+def _interval(months, days, nanoseconds):
+    return pa.array([pa.MonthDayNano([months, days, nanoseconds])], pa.month_day_nano_interval())
+
+
+# The values that Athena DuckDB sent for the same query from GetQueryResultStream
+# and from GetQueryResults: the Arrow value, the GetQueryResults type, and its text.
+_SAME_VALUES = [
+    (
+        lambda: _opaque("hugeint", pa.binary(16), b"\xff" * 15 + b"\x7f"),
+        "hugeint",
+        "170141183460469231731687303715884105727",
+    ),
+    (
+        lambda: _opaque("hugeint", pa.binary(16), b"\x00" * 15 + b"\x80"),
+        "hugeint",
+        "-170141183460469231731687303715884105728",
+    ),
+    (lambda: _opaque("hugeint", pa.binary(16), b"\xff" * 16), "hugeint", "-1"),
+    (
+        lambda: _opaque("uhugeint", pa.binary(16), b"\xff" * 16),
+        "uhugeint",
+        "340282366920938463463374607431768211455",
+    ),
+    (
+        lambda: _opaque("time_tz", pa.binary(8), b"\xa7\x93\x00\x805W\x92\x02"),
+        "time with time zone",
+        "03:04:05.123456+05:30",
+    ),
+    (
+        lambda: _opaque("time_tz", pa.binary(8), b"\x7fQ\x01\xc0\x1d\xc8\x1d\x14"),
+        "time with time zone",
+        "23:59:59-08",
+    ),
+    (
+        lambda: _opaque("time_tz", pa.binary(8), b"\xff\xe0\x00\x00\x00\x00\x00\x00"),
+        "time with time zone",
+        "00:00:00+00",
+    ),
+    (
+        lambda: _opaque("time_tz", pa.binary(8), b"\x00\x00\x00@SU\x92\x02"),
+        "time with time zone",
+        "03:04:05+15:59:59",
+    ),
+    (
+        lambda: _opaque("time_tz", pa.binary(8), b"\xfe\xc1\x01\x00\xb0\xeb\x0e\n"),
+        "time with time zone",
+        "12:00:00-15:59:59",
+    ),
+    (lambda: _opaque("bit", pa.binary(), b"\x05\xfd"), "bit", "101"),
+    (lambda: _opaque("bit", pa.binary(), b"\x07\xff"), "bit", "1"),
+    (lambda: _opaque("bit", pa.binary(), b"\x00\x00\xf0"), "bit", "0000000011110000"),
+    (lambda: _opaque("bit", pa.binary(), b"\x07\xffU"), "bit", "101010101"),
+    (lambda: _opaque("bignum", pa.binary(), b"\x7f\xff\xfe\xfe"), "bignum", "-1"),
+    (lambda: _opaque("bignum", pa.binary(), b"\x80\x00\x01\x00"), "bignum", "0"),
+    (lambda: _opaque("bignum", pa.binary(), b"\x80\x00\x02\x01\x00"), "bignum", "256"),
+    (lambda: _opaque("bignum", pa.binary(), b"\x7f\xff\xfd\xfe\xff"), "bignum", "-256"),
+    (
+        lambda: _opaque(
+            "bignum",
+            pa.binary(),
+            b"\x80\x00\x19\x13\xaa\xf5\x04\xe4\xbc\x1eb\x17?\x87\xa47\x8c7\xb4\x9c\x8c\xcf"
+            b"\xf1\x96\xce?\n\xd2",
+        ),
+        "bignum",
+        "123456789012345678901234567890123456789012345678901234567890",
+    ),
+    (
+        lambda: _opaque(
+            "bignum",
+            pa.binary(),
+            b"\x7f\xff\xe6\xecU\n\xfb\x1bC\xe1\x9d\xe8\xc0x[\xc8s\xc8Kcs0\x0ei1\xc0\xf5-",
+        ),
+        "bignum",
+        "-123456789012345678901234567890123456789012345678901234567890",
+    ),
+    (
+        lambda: pa.ExtensionArray.from_storage(
+            pa.uuid(), pa.array([bytes.fromhex("b07395cd80b543ec9f4f41a5b7f06d25")], pa.binary(16))
+        ),
+        "uuid",
+        "b07395cd-80b5-43ec-9f4f-41a5b7f06d25",
+    ),
+    (
+        lambda: pa.ExtensionArray.from_storage(pa.json_(), pa.array(['{"a": [1, 2]}'])),
+        "json",
+        '{"a": [1, 2]}',
+    ),
+    (lambda: _interval(0, 1, 0), "interval", "1 day"),
+    (
+        lambda: _interval(14, 3, 14706789000000),
+        "interval",
+        "1 year 2 months 3 days 04:05:06.789",
+    ),
+    (lambda: _interval(-12, -2, -1000000000), "interval", "-1 year -2 days -00:00:01"),
+    (lambda: _interval(0, 0, 0), "interval", "00:00:00"),
+    (lambda: _interval(14, 0, 0), "interval", "1 year 2 months"),
+    (lambda: _interval(0, 0, 90000000000000), "interval", "25:00:00"),
+    (lambda: _interval(0, 0, 1000), "interval", "00:00:00.000001"),
+    (lambda: _interval(1, 0, 0), "interval", "1 month"),
+    (lambda: _interval(-1, 0, 0), "interval", "-1 month"),
+    (lambda: _interval(24, 0, 0), "interval", "2 years"),
+    (lambda: _interval(0, 1, 3600000000000), "interval", "1 day 01:00:00"),
+    (lambda: _interval(0, 0, -90000000000000), "interval", "-25:00:00"),
+    (lambda: _interval(0, 0, 1500000000), "interval", "00:00:01.5"),
+    (lambda: _interval(0, 0, -500000000), "interval", "-00:00:00.5"),
+    (lambda: _interval(1, 0, -1000000000), "interval", "1 month -00:00:01"),
+    (lambda: _interval(0, -1, 0), "interval", "-1 day"),
+    (lambda: _interval(0, 0, 360300000000000), "interval", "100:05:00"),
+    (lambda: _interval(11, 0, 0), "interval", "11 months"),
+    (
+        lambda: pa.array([1704164645123456789], pa.timestamp("ns")),
+        "timestamp_ns",
+        "2024-01-02 03:04:05.123456789",
+    ),
+    (
+        lambda: pa.array([1704164645000000000], pa.timestamp("ns")),
+        "timestamp_ns",
+        "2024-01-02 03:04:05",
+    ),
+    (
+        lambda: pa.array([1704164645100000000], pa.timestamp("ns")),
+        "timestamp_ns",
+        "2024-01-02 03:04:05.1",
+    ),
+    (
+        lambda: pa.array([-2208891354500000000], pa.timestamp("ns")),
+        "timestamp_ns",
+        "1900-01-02 03:04:05.5",
+    ),
+    (
+        lambda: pa.array([1704164645000000000], pa.timestamp("ns", tz="UTC")),
+        "timestamptz_ns",
+        "2024-01-02 03:04:05+00",
+    ),
+    (
+        lambda: pa.array([1704164645500000000], pa.timestamp("ns", tz="UTC")),
+        "timestamptz_ns",
+        "2024-01-02 03:04:05.5+00",
+    ),
+    (lambda: pa.array([11045000000000], pa.time64("ns")), "time_ns", "03:04:05"),
+    (lambda: pa.array([1], pa.time64("ns")), "time_ns", "00:00:00.000000001"),
+    (
+        lambda: pa.array([1704164645123000], pa.timestamp("us", tz="UTC")),
+        "timestamp with time zone",
+        "2024-01-02 03:04:05.123+00",
+    ),
+    (lambda: pa.array([0.1], pa.float32()), "float", "0.1"),
+    (lambda: pa.array([1e20], pa.float32()), "float", "1e+20"),
+    (lambda: pa.array([3.4028235e38], pa.float32()), "float", "3.4028235e+38"),
+    (lambda: pa.array([1e-45], pa.float32()), "float", "1e-45"),
+    (lambda: pa.array([123456.7], pa.float32()), "float", "123456.7"),
+    (lambda: pa.array([float("inf")], pa.float32()), "float", "inf"),
+    (
+        lambda: pa.array([b"\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\xf0?"]),
+        "geometry",
+        "\\x01\\x01\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\xF0?",
+    ),
+]
+
+
+@pytest.mark.parametrize(("make_array", "type_", "text"), _SAME_VALUES)
+def test_values_match_get_query_results(make_array, type_, text):
+    array = make_array()
+    expected = DefaultTypeConverter().convert(type_, text)
+    [value] = column_reader(array.type)(array)
+    assert (value, type(value)) == (expected, type(expected))
+    if isinstance(expected, datetime) or hasattr(expected, "utcoffset"):
+        assert value.utcoffset() == expected.utcoffset()
+
+
+def test_values_in_nested_types():
+    # Nanosecond values are cast below a list, and opaque values are converted in a
+    # struct; NULL stays None at every level.
+    array = pa.array(
+        [
+            {"ts": [1704164645000000001, None], "i": 1},
+            None,
+        ],
+        pa.struct([("ts", pa.list_(pa.timestamp("ns"))), ("i", pa.int32())]),
+    )
+    hugeint = _opaque("hugeint", pa.binary(16), b"\x02" + b"\x00" * 15)
+    struct = pa.StructArray.from_arrays([hugeint], names=["h"])
+    assert column_reader(array.type)(array) == [
+        {"ts": ["2024-01-02 03:04:05.000000001", None], "i": 1},
+        None,
+    ]
+    assert column_reader(struct.type)(struct) == [{"h": 2}]
+
+
+def _map(keys, values=("v",)):
+    return pa.MapArray.from_arrays([0, len(keys)], keys, pa.array(list(values)))
+
+
+@pytest.mark.parametrize(
+    ("make_map", "expected"),
+    [
+        # Converted keys that are distinct and hashable.
+        (
+            lambda: _map(
+                pa.ExtensionArray.from_storage(pa.uuid(), pa.array([b"\x00" * 16], pa.binary(16)))
+            ),
+            {"00000000-0000-0000-0000-000000000000": "v"},
+        ),
+        (lambda: _map(pa.array([1000], pa.time64("ns"))), {"00:00:00.000001": "v"}),
+        (lambda: _map(_opaque("hugeint", pa.binary(16), b"\x01" + b"\x00" * 15)), {1: "v"}),
+        (lambda: _map(pa.array([1], pa.timestamp("us", tz="UTC"))), "dict"),
+        # Keys that are lists, or can collide.
+        (lambda: _map(pa.array([[1]], pa.list_(pa.int32()))), [([1], "v")]),
+        (
+            lambda: _map(_opaque("time_tz", pa.binary(8), b"\xff\xe0\x00\x00\x00\x00\x00\x00")),
+            "pairs",
+        ),
+        (
+            lambda: _map(
+                pa.UnionArray.from_dense(
+                    pa.array([0], pa.int8()),
+                    pa.array([0], pa.int32()),
+                    [pa.array([1], pa.int32()), pa.array([], pa.int64())],
+                    ["i", "l"],
+                )
+            ),
+            [(1, "v")],
+        ),
+        (lambda: _map(pa.ExtensionArray.from_storage(pa.json_(), pa.array(["1"]))), [(1, "v")]),
+        (lambda: _map(pa.array([1], pa.timestamp("us", tz="America/New_York"))), "pairs"),
+        # An extension type that pyarrow does not know arrives as its storage, with
+        # its name in the metadata of the key field.
+        (
+            lambda: pa.MapArray.from_arrays(
+                [0, 1],
+                pa.array([1], pa.int32()),
+                pa.array(["v"]),
+                type=pa.map_(
+                    pa.field(
+                        "key",
+                        pa.int32(),
+                        nullable=False,
+                        metadata={b"ARROW:extension:name": b"x.y"},
+                    ),
+                    pa.string(),
+                ),
+            ),
+            [(1, "v")],
+        ),
+    ],
+    ids=[
+        "uuid",
+        "time-ns",
+        "hugeint",
+        "timestamp-utc",
+        "list",
+        "time-tz",
+        "union",
+        "json",
+        "timestamp-zone",
+        "unknown-extension",
+    ],
+)
+def test_map_keys(make_map, expected):
+    array = make_map()
+    [value] = column_reader(array.type)(array)
+    if expected == "dict":
+        assert isinstance(value, dict)
+    elif expected == "pairs":
+        assert isinstance(value, list)
+    else:
+        assert value == expected
+
+
+def test_map_representation_per_level():
+    # The outer map has string keys and holds a map with list keys.
+    inner_type = pa.map_(pa.list_(pa.int32()), pa.string())
+    array = pa.array([[("k", [([1], "v")])]], pa.map_(pa.string(), inner_type))
+    assert column_reader(array.type)(array) == [{"k": [([1], "v")]}]
+
+
+def test_timestamp_with_time_zone_is_utc():
+    array = pa.array([0], pa.timestamp("us", tz="UTC"))
+    [value] = column_reader(array.type)(array)
+    assert value.tzinfo is UTC
