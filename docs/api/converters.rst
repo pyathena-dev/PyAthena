@@ -42,16 +42,29 @@ values instead of text, and convert them with a stream converter, given to
 .. autoclass:: pyathena.stream.converter.DefaultStreamTypeConverter
    :members:
 
+.. _result_stream_frames:
+
 Result Stream Frames
 --------------------
 
 With ``result_fetcher="GetQueryResultStream"``, the Arrow, pandas, and Polars
-cursors read the record batches of the stream into their frames, without a
-converter. The types that pandas or Polars do not read are replaced:
+cursors read the record batches of the stream into their tables and DataFrames,
+without a converter. They keep the Arrow types of the stream, except these, which
+are replaced in arrays, maps, and structs too:
 
-.. automodule:: pyathena.stream.frame
-   :no-members:
-   :no-special-members:
+- ``BOOLEAN`` (``arrow.bool8``): ``bool``
+- ``HUGEINT``, ``UHUGEINT``: ``decimal256(39, 0)``; ``Int128`` and ``UInt128`` in
+  Polars, which holds no Decimal of 39 digits and does not convert these types to
+  Arrow or pandas
+- ``UUID``, ``JSON``, ``TIME WITH TIME ZONE``, ``BIT``, ``BIGNUM``: the text that
+  DuckDB writes, as ``GetQueryResults`` gives it
+- ``INTERVAL``: kept in Arrow; DuckDB's text in pandas and Polars. A time that
+  DuckDB's writer wrapped around raises ``DataError`` when it is not whole
+  microseconds, and otherwise goes unnoticed.
+- ``GEOMETRY`` and other extension types: kept in Arrow; their storage type, such
+  as ``binary``, in pandas and Polars
+
+pandas converts the tables as ``pandas.read_parquet()`` converts an UNLOAD result.
 
 Parameter Formatters
 --------------------

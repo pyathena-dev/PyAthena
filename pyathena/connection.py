@@ -373,7 +373,7 @@ class Connection(Generic[ConnectionCursor]):
                 ``GetQueryResultStream`` (see :mod:`pyathena.stream.converter`). If
                 None, the default of each cursor class. ``cursor()`` can override
                 it. The Arrow, pandas, and Polars cursors do not use it; their frames
-                are built as :mod:`pyathena.stream.frame` describes.
+                are built as :ref:`result_stream_frames` describes.
             **kwargs: Additional arguments passed to boto3 Session and client.
 
         Raises:

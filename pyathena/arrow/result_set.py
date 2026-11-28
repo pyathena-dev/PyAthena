@@ -17,9 +17,10 @@ from pyathena.arrow.util import to_column_info
 from pyathena.converter import _TIMESTAMP_TYPES, Converter, _to_default
 from pyathena.filesystem.reader import ReadAheadStream
 from pyathena.model import AthenaQueryExecution
+from pyathena.polars.util import to_polars
 from pyathena.result_fetcher import ResultFetcher
 from pyathena.result_set import AthenaResultSet, AthenaUnloadResultSetMetadataReader
-from pyathena.stream.frame import normalize_table, to_polars
+from pyathena.stream.reader import normalize_table
 from pyathena.util import RetryConfig, override, parse_output_location
 
 if TYPE_CHECKING:
@@ -245,12 +246,12 @@ class AthenaArrowResultSet(AthenaResultSet):
             result_fetcher: Where to read the rows from; see
                 :mod:`pyathena.result_fetcher`. The table of a result read from
                 ``GetQueryResultStream`` has the Arrow types of the stream, except
-                those that :mod:`pyathena.stream.frame` replaces, such as
+                those that :ref:`result_stream_frames` lists, such as
                 ``decimal256(39, 0)`` for ``HUGEINT``; the fetch methods return its
                 values without the converter.
             stream_converter: Not used: the cursors pass it with
                 ``result_fetcher="GetQueryResultStream"``, and the values of the
-                stream are read as :mod:`pyathena.stream.frame` describes.
+                stream are read as :ref:`result_stream_frames` describes.
             **kwargs: Additional keyword arguments, which are ignored.
 
         Raises:
@@ -608,7 +609,7 @@ class AthenaArrowResultSet(AthenaResultSet):
         interoperability with the Polars data processing library. The DataFrame of
         a result read from ``GetQueryResultStream`` has the types of
         :class:`~pyathena.polars.cursor.PolarsCursor`, such as ``Int128`` for
-        ``HUGEINT`` (see :mod:`pyathena.stream.frame`).
+        ``HUGEINT`` (see :ref:`result_stream_frames`).
 
         Returns:
             Polars DataFrame containing all query results.

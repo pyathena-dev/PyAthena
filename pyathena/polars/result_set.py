@@ -32,12 +32,13 @@ import fsspec
 
 from pyathena import OperationalError
 from pyathena.arrow.reader import ParquetChunkReader
+from pyathena.arrow.util import get_chunks
 from pyathena.converter import _TIMESTAMP_TYPES, Converter, _to_default
 from pyathena.error import DataError, ProgrammingError
 from pyathena.filesystem.s3 import S3FileSystem
 from pyathena.model import AthenaQueryExecution
 from pyathena.polars.converter import _to_datetimes
-from pyathena.polars.util import to_column_info, to_microseconds
+from pyathena.polars.util import to_column_info, to_microseconds, to_polars
 from pyathena.result_fetcher import ResultFetcher
 from pyathena.result_set import (
     _CLOSED_MESSAGE,
@@ -45,7 +46,6 @@ from pyathena.result_set import (
     AthenaResultSet,
     AthenaUnloadResultSetMetadataReader,
 )
-from pyathena.stream.frame import iter_chunks, to_polars
 from pyathena.util import RetryConfig, override
 
 if TYPE_CHECKING:
@@ -517,13 +517,13 @@ class AthenaPolarsResultSet(AthenaResultSet):
                 :mod:`pyathena.result_fetcher`. The rows from ``GetQueryResults`` are
                 not read in chunks. A result read from ``GetQueryResultStream`` is
                 read from its record batches with ``polars.from_arrow()``, after
-                :mod:`pyathena.stream.frame` replaces the Arrow types that Polars
+                the types of :ref:`result_stream_frames` replace the Arrow types that Polars
                 does not read; the converter does not apply. ``HUGEINT`` and
                 ``UHUGEINT`` columns are ``Int128`` and ``UInt128``, which Polars does
                 not convert to Arrow or pandas.
             stream_converter: Not used: the cursors pass it with
                 ``result_fetcher="GetQueryResultStream"``, and the values of the
-                stream are read as :mod:`pyathena.stream.frame` describes.
+                stream are read as :ref:`result_stream_frames` describes.
             **kwargs: Additional arguments passed to Polars read functions, which
                 do not apply to ``GetQueryResultStream``.
                 They replace the arguments the result set chooses, such as ``separator``,
@@ -1095,7 +1095,7 @@ class AthenaPolarsResultSet(AthenaResultSet):
         Raises:
             OperationalError: If reading the stream fails.
             DataError: If a value cannot be converted; see
-                :func:`pyathena.stream.frame.normalize_table`.
+                :func:`pyathena.stream.reader.normalize_table`.
         """
         import pyarrow as pa
 
@@ -1139,7 +1139,7 @@ class AthenaPolarsResultSet(AthenaResultSet):
             The DataFrames of the chunks.
         """
         try:
-            for table in iter_chunks(schema, chain([first], others), cast(int, self._chunksize)):
+            for table in get_chunks(chain([first], others), cast(int, self._chunksize), schema):
                 yield to_polars(table, names)
         finally:
             others.close()

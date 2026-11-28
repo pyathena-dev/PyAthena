@@ -23,7 +23,7 @@ and ``execute()`` takes one of these values:
   converter, and keeps the types of the values in arrays, maps, and structs. The
   Arrow, pandas, and Polars cursors read the record batches into their frames with
   the Arrow types of the stream, except those that pandas or Polars do not read
-  (see :mod:`pyathena.stream.frame`); pandas and Polars read them in chunks with
+  (see :ref:`result_stream_frames`); pandas and Polars read them in chunks with
   ``chunksize``. The ``converter`` of ``GetQueryResults`` text and
   ``result_set_type_hints`` do not apply.
 - ``"S3"``: the result file of the query, or the Parquet files of its ``UNLOAD``,

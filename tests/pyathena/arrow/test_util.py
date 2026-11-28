@@ -8,7 +8,7 @@
 import pyarrow as pa
 import pytest
 
-from pyathena.arrow.util import get_athena_type, to_column_info
+from pyathena.arrow.util import get_athena_type, get_chunks, to_column_info
 
 
 def test_to_column_info():
@@ -162,3 +162,26 @@ def test_to_column_info():
 )
 def test_get_athena_type_decimal(type_, expected):
     assert get_athena_type(type_) == expected
+
+
+@pytest.mark.parametrize(
+    ("sizes", "size", "expected"),
+    [
+        ([3, 2, 4], 4, [[0, 1, 2, 3], [4, 5, 6, 7], [8]]),
+        ([3, 2, 4], 9, [list(range(9))]),
+        ([1, 1], 1, [[0], [1]]),
+        ([], 2, []),
+    ],
+)
+def test_get_chunks(sizes, size, expected):
+    schema = pa.schema([("a", pa.int64())])
+    batches = []
+    start = 0
+    for n in sizes:
+        batches.append(
+            pa.record_batch([pa.array(range(start, start + n), pa.int64())], schema=schema)
+        )
+        start += n
+    chunks = list(get_chunks(iter(batches), size, schema))
+    assert [chunk.column(0).to_pylist() for chunk in chunks] == expected
+    assert all(chunk.schema == schema for chunk in chunks)

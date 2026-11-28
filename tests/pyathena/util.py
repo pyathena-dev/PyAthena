@@ -1892,3 +1892,83 @@ def answered_result_stream(connection, columns, data):
 
     with patch.object(connection.client, "_make_api_call", side_effect=answer):
         yield requests
+
+
+# DuckDB values in the storage of their arrow.opaque layouts, as GetQueryResultStream
+# sends them: HUGEINT as 16 bytes, little-endian.
+DUCKDB_HUGEINT_MAX_BYTES = b"\xff" * 15 + b"\x7f"
+DUCKDB_HUGEINT_MIN_BYTES = b"\x00" * 15 + b"\x80"
+DUCKDB_MINUS_ONE_BYTES = b"\xff" * 16
+DUCKDB_TWO_BYTES = b"\x02" + b"\x00" * 15
+
+
+def duckdb_opaque(type_name, storage_type, values):
+    """An ``arrow.opaque`` array of DuckDB values, as GetQueryResultStream sends it."""
+    return pa.ExtensionArray.from_storage(
+        pa.opaque(storage_type, type_name, "DuckDB"), pa.array(list(values), storage_type)
+    )
+
+
+def duckdb_uuid(*values):
+    """An ``arrow.uuid`` array of the UUIDs in hexadecimal, or None."""
+    return pa.ExtensionArray.from_storage(
+        pa.uuid(), pa.array([v and bytes.fromhex(v) for v in values], pa.binary(16))
+    )
+
+
+def duckdb_bool8(*values):
+    """An ``arrow.bool8`` array of the int8 values, or None."""
+    return pa.ExtensionArray.from_storage(pa.bool8(), pa.array(list(values), pa.int8()))
+
+
+def nested_stream_table():
+    """A table of DuckDB types in nested types, sliced from its second row, with NULLs.
+
+    Its columns ``l`` (a list), ``s`` (a struct), ``m`` (a map), and ``f`` (a
+    fixed-size list) hold HUGEINT values, and ``s`` UUID and BOOLEAN values too.
+    """
+    hugeint = duckdb_opaque(
+        "hugeint",
+        pa.binary(16),
+        [
+            DUCKDB_MINUS_ONE_BYTES,
+            DUCKDB_HUGEINT_MAX_BYTES,
+            None,
+            DUCKDB_TWO_BYTES,
+            DUCKDB_TWO_BYTES,
+            DUCKDB_TWO_BYTES,
+        ],
+    )
+    columns = {
+        "l": pa.ListArray.from_arrays(
+            pa.array([0, 1, 3, 3, 4], pa.int32()),
+            hugeint.slice(0, 4),
+            mask=pa.array([False, False, True, False]),
+        ),
+        "s": pa.StructArray.from_arrays(
+            [
+                duckdb_uuid("00" * 16, "b07395cd80b543ec9f4f41a5b7f06d25", None, None),
+                duckdb_bool8(1, 0, 1, None),
+                duckdb_opaque(
+                    "hugeint",
+                    pa.binary(16),
+                    [DUCKDB_TWO_BYTES, DUCKDB_MINUS_ONE_BYTES, DUCKDB_TWO_BYTES, None],
+                ),
+            ],
+            names=["u", "b", "h"],
+            mask=pa.array([False, False, True, False]),
+        ),
+        "m": pa.MapArray.from_arrays(
+            pa.array([0, 1, 3, 3, 4], pa.int32()),
+            pa.array(["a", "b", "c", "d"]),
+            hugeint.slice(0, 4),
+            mask=pa.array([False, False, True, False]),
+        ),
+        "f": pa.FixedSizeListArray.from_arrays(
+            duckdb_opaque(
+                "hugeint", pa.binary(16), [*[DUCKDB_TWO_BYTES] * 6, DUCKDB_HUGEINT_MAX_BYTES, None]
+            ),
+            2,
+        ),
+    }
+    return pa.table(columns).slice(1)

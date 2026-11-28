@@ -320,7 +320,7 @@ def test_row_result_set_reads_get_query_result_stream(cursor_class, expected):
 
 
 @pytest.mark.parametrize("cursor_class", [ArrowCursor, PandasCursor, PolarsCursor])
-def test_frame_result_set_reads_get_query_result_stream(cursor_class):
+def test_dataframe_result_set_reads_get_query_result_stream(cursor_class):
     conn = _connection()
     cursor = conn.cursor(cursor_class)
     with _answered(conn, None, engine_version=ATHENA_DUCKDB) as requests:

@@ -7,41 +7,43 @@
 
 from decimal import Decimal
 
-import polars as pl
 import pyarrow as pa
 import pytest
 
 from pyathena.error import DataError
-from pyathena.stream.frame import iter_chunks, normalize_table, to_polars
+from pyathena.stream.reader import normalize_table
+from tests.pyathena.util import (
+    DUCKDB_HUGEINT_MAX_BYTES as _HUGEINT_MAX,
+)
+from tests.pyathena.util import (
+    DUCKDB_HUGEINT_MIN_BYTES as _HUGEINT_MIN,
+)
+from tests.pyathena.util import (
+    DUCKDB_MINUS_ONE_BYTES as _MINUS_ONE,
+)
+from tests.pyathena.util import (
+    DUCKDB_TWO_BYTES as _TWO,
+)
+from tests.pyathena.util import (
+    duckdb_bool8 as _bool8,
+)
+from tests.pyathena.util import (
+    duckdb_opaque as _opaque,
+)
+from tests.pyathena.util import (
+    duckdb_uuid as _uuid,
+)
+from tests.pyathena.util import (
+    nested_stream_table as _nested_table,
+)
 
-_HUGEINT_MAX = b"\xff" * 15 + b"\x7f"
-_HUGEINT_MIN = b"\x00" * 15 + b"\x80"
-_MINUS_ONE = b"\xff" * 16
-_TWO = b"\x02" + b"\x00" * 15
 # The nanoseconds of an interval of 3,000,000 hours, which DuckDB's writer wraps around
 # the signed 64-bit nanoseconds of Arrow, leaving a count that is not whole microseconds.
 _WRAPPED = 3_000_000 * 3_600 * 10**9 - 2**64
 
 
-def _opaque(type_name, storage_type, values):
-    """An ``arrow.opaque`` array of DuckDB values, as GetQueryResultStream sends it."""
-    return pa.ExtensionArray.from_storage(
-        pa.opaque(storage_type, type_name, "DuckDB"), pa.array(values, storage_type)
-    )
-
-
 def _hugeint(*values):
     return _opaque("hugeint", pa.binary(16), list(values))
-
-
-def _uuid(*values):
-    return pa.ExtensionArray.from_storage(
-        pa.uuid(), pa.array([v and bytes.fromhex(v) for v in values], pa.binary(16))
-    )
-
-
-def _bool8(*values):
-    return pa.ExtensionArray.from_storage(pa.bool8(), pa.array(list(values), pa.int8()))
 
 
 def _table(column, metadata=None):
@@ -167,10 +169,6 @@ def test_normalize_table_removes_extension_names(target):
     assert normalized.schema.field("g").metadata == athena
     assert normalized.schema.field("l").type.value_field.metadata is None
     assert normalized.to_pylist() == [{"g": b"\x01", "l": [b"\x01"]}]
-    if target == "polars":
-        assert to_polars(table, ["g", "l"]).schema == pl.Schema(
-            {"g": pl.Binary, "l": pl.List(pl.Binary)}
-        )
 
 
 @pytest.mark.parametrize("target", ["arrow", "pandas"])
@@ -265,35 +263,6 @@ def test_normalize_table_keeps_other_columns_and_metadata():
     assert normalized.to_pylist() == [{"b": True, "g": b"\x01", "i": 1}]
 
 
-def _nested_table():
-    """A table of nested types, sliced from its second row, with NULL containers."""
-    hugeint = _hugeint(_MINUS_ONE, _HUGEINT_MAX, None, _TWO, _TWO, _TWO)
-    columns = {
-        "l": pa.ListArray.from_arrays(
-            pa.array([0, 1, 3, 3, 4], pa.int32()),
-            hugeint.slice(0, 4),
-            mask=pa.array([False, False, True, False]),
-        ),
-        "s": pa.StructArray.from_arrays(
-            [
-                _uuid("00" * 16, "b07395cd80b543ec9f4f41a5b7f06d25", None, None),
-                _bool8(1, 0, 1, None),
-                _hugeint(_TWO, _MINUS_ONE, _TWO, None),
-            ],
-            names=["u", "b", "h"],
-            mask=pa.array([False, False, True, False]),
-        ),
-        "m": pa.MapArray.from_arrays(
-            pa.array([0, 1, 3, 3, 4], pa.int32()),
-            pa.array(["a", "b", "c", "d"]),
-            hugeint.slice(0, 4),
-            mask=pa.array([False, False, True, False]),
-        ),
-        "f": pa.FixedSizeListArray.from_arrays(_hugeint(*[_TWO] * 6, _HUGEINT_MAX, None), 2),
-    }
-    return pa.table(columns).slice(1)
-
-
 def test_normalize_table_replaces_types_in_nested_types():
     normalized = normalize_table(_nested_table(), "arrow")
     assert [f.type for f in normalized.schema] == [
@@ -365,75 +334,3 @@ def test_normalize_table_writes_large_bignums():
     header = (0x800000 | len(magnitude)).to_bytes(3, "big")
     column = _opaque("bignum", pa.binary(), [header + magnitude])
     assert _column(normalize_table(_table(column), "arrow")) == (pa.string(), ["1" + "0" * 5000])
-
-
-def test_to_polars_reads_128_bit_integers():
-    table = pa.table(
-        {
-            "h": _hugeint(_HUGEINT_MAX, _HUGEINT_MIN, None),
-            "u": _opaque("uhugeint", pa.binary(16), [_MINUS_ONE, _TWO, None]),
-            "i": pa.array([pa.MonthDayNano([0, 1, 0]), None, None], pa.month_day_nano_interval()),
-        }
-    )
-    df = to_polars(table, ["h", "u", "i"])
-    assert df.schema == pl.Schema({"h": pl.Int128, "u": pl.UInt128, "i": pl.String})
-    assert df.rows() == [
-        (2**127 - 1, 2**128 - 1, "1 day"),
-        (-(2**127), 2, None),
-        (None, None, None),
-    ]
-
-
-def test_to_polars_reads_128_bit_integers_in_nested_types():
-    df = to_polars(_nested_table(), ["l", "s", "m", "f"])
-    assert df.schema["l"] == pl.List(pl.Int128)
-    assert df.schema["s"] == pl.Struct({"u": pl.String, "b": pl.Boolean, "h": pl.Int128})
-    assert df.schema["f"] == pl.Array(pl.Int128, 2)
-    # Polars 1 reads a map as a list of key-value structs, and Polars 2 as a Map.
-    map_type = getattr(pl, "Map", None)
-    if map_type is not None:
-        assert df.schema["m"] == map_type(pl.String, pl.Int128)
-        maps = [{"b": 2**127 - 1, "c": None}, {"d": 2}]
-    else:
-        assert df.schema["m"] == pl.List(pl.Struct({"key": pl.String, "value": pl.Int128}))
-        maps = [
-            [{"key": "b", "value": 2**127 - 1}, {"key": "c", "value": None}],
-            [{"key": "d", "value": 2}],
-        ]
-    assert df["l"].to_list() == [[2**127 - 1, None], None, [2]]
-    assert [None if s is None else s["h"] for s in df["s"].to_list()] == [-1, None, None]
-    assert df["f"].to_list() == [[2, 2], [2, 2], [2**127 - 1, None]]
-    # Some Polars releases, such as 1.39, read a NULL map of Arrow as an empty one, so
-    # only the other rows are compared.
-    assert df["m"].gather([0, 2]).to_list() == maps
-
-
-def test_to_polars_reads_columns_by_position():
-    # pl.col() reads "^x$" as a regular expression, which matches the column x.
-    table = pa.table([_hugeint(b"\x01" + b"\x00" * 15), _hugeint(_TWO)], names=["^x$", "x"])
-    df = to_polars(table, ["^x$", "x"])
-    assert df.columns == ["^x$", "x"]
-    assert df.rows() == [(1, 2)]
-
-
-@pytest.mark.parametrize(
-    ("sizes", "size", "expected"),
-    [
-        ([3, 2, 4], 4, [[0, 1, 2, 3], [4, 5, 6, 7], [8]]),
-        ([3, 2, 4], 9, [list(range(9))]),
-        ([1, 1], 1, [[0], [1]]),
-        ([], 2, []),
-    ],
-)
-def test_iter_chunks(sizes, size, expected):
-    schema = pa.schema([("a", pa.int64())])
-    batches = []
-    start = 0
-    for n in sizes:
-        batches.append(
-            pa.record_batch([pa.array(range(start, start + n), pa.int64())], schema=schema)
-        )
-        start += n
-    chunks = list(iter_chunks(schema, iter(batches), size))
-    assert [chunk.column(0).to_pylist() for chunk in chunks] == expected
-    assert all(chunk.schema == schema for chunk in chunks)

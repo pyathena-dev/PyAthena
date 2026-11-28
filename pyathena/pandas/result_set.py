@@ -28,7 +28,7 @@ from fsspec import open as filesystem_open
 
 from pyathena import OperationalError
 from pyathena.arrow.reader import ParquetChunkReader
-from pyathena.arrow.util import to_column_info
+from pyathena.arrow.util import get_chunks, to_column_info
 from pyathena.converter import Converter, _parse_time_zone, _to_datetime_with_tz, _to_time
 from pyathena.error import DataError, ProgrammingError
 from pyathena.filesystem.s3 import S3FileSystem
@@ -41,7 +41,7 @@ from pyathena.result_set import (
     AthenaResultSet,
     AthenaUnloadResultSetMetadataReader,
 )
-from pyathena.stream.frame import iter_chunks, normalize_table
+from pyathena.stream.reader import normalize_table
 from pyathena.util import RetryConfig, override, parse_output_location
 
 if TYPE_CHECKING:
@@ -1278,14 +1278,14 @@ class AthenaPandasResultSet(AthenaResultSet):
                 :mod:`pyathena.result_fetcher`. The rows from ``GetQueryResults`` are
                 not read in chunks. A result read from ``GetQueryResultStream`` is
                 converted from its record batches as ``pandas.read_parquet()``
-                converts an UNLOAD result, after :mod:`pyathena.stream.frame` replaces
+                converts an UNLOAD result, after the types of :ref:`result_stream_frames` replace
                 the Arrow types that pandas does not read; the converter does not
                 apply. With ``chunksize``, the dtypes of a chunk, such as ``float64``
                 for integers with NULL, can differ between chunks unless
                 ``dtype_backend`` is given.
             stream_converter: Not used: the cursors pass it with
                 ``result_fetcher="GetQueryResultStream"``, and the values of the
-                stream are read as :mod:`pyathena.stream.frame` describes.
+                stream are read as :ref:`result_stream_frames` describes.
             **kwargs: Additional arguments passed to pandas.read_csv/read_parquet.
                 Only ``dtype_backend`` applies to ``GetQueryResultStream``; the others
                 raise ``ProgrammingError``. The CSV options above, such as
@@ -2316,7 +2316,7 @@ class AthenaPandasResultSet(AthenaResultSet):
         Raises:
             OperationalError: If reading the stream fails.
             DataError: If a value cannot be converted; see
-                :func:`pyathena.stream.frame.normalize_table`.
+                :func:`pyathena.stream.reader.normalize_table`.
         """
         import pyarrow as pa
 
@@ -2362,7 +2362,7 @@ class AthenaPandasResultSet(AthenaResultSet):
         """
         start = 0
         try:
-            for table in iter_chunks(schema, chain([first], others), cast(int, self._chunksize)):
+            for table in get_chunks(chain([first], others), cast(int, self._chunksize), schema):
                 df = self._convert_stream_table(table, start)
                 start += len(df)
                 yield df
