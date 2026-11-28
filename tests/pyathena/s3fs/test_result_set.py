@@ -186,7 +186,12 @@ class TestAthenaS3FSResultSet:
             assert result_set._fs.core.client is result_set.connection.s3_client
             assert result_set._fs.core.retry_config is result_set.connection.retry_config
 
-    def test_other_filesystem_class(self):
+    @pytest.mark.parametrize(
+        ("block_size", "expected"),
+        [(None, AthenaS3FSResultSet.DEFAULT_BLOCK_SIZE), (5 * 2**20, 5 * 2**20)],
+        ids=["default", "block_size"],
+    )
+    def test_other_filesystem_class(self, block_size, expected):
         """A filesystem class that is not PyAthena's gets the documented keywords and no
         others, and each result set gets its own instance (GH-1386).
         """
@@ -197,7 +202,7 @@ class TestAthenaS3FSResultSet:
                 _result_set(
                     data,
                     None,
-                    block_size=5 * 2**20,
+                    block_size=block_size,
                     filesystem_class=_KeywordFileSystem,
                     connection=connection,
                 )[0]
@@ -207,7 +212,7 @@ class TestAthenaS3FSResultSet:
         assert first is not second
         assert first.client is connection.s3_client
         assert first.retry_config is connection.retry_config
-        assert first.default_block_size == 5 * 2**20
+        assert first.default_block_size == expected
         for result_set in result_sets:
             with result_set:
                 assert result_set.fetchall() == [(None, None, "a")]

@@ -570,7 +570,8 @@ class S3FileSystem(AbstractFileSystem):
 
         Raises:
             TypeError: If ``client`` is given with an argument from which the
-                filesystem builds a client.
+                filesystem builds a client, other than one that fsspec's
+                configuration supplies.
         """
         if client is not None:
             # The settings of fsspec's configuration for the protocol, such as
