@@ -114,9 +114,8 @@ class StreamConverter:
 
     The conversion functions of ``mappings`` are keyed by Athena type name, as
     those of :class:`~pyathena.converter.Converter` are; see the module docstring for
-    the value that each receives. A type without a function keeps the value that
-    :mod:`pyathena.stream.decoder` reads. Pass a converter to ``connect()`` or ``cursor()`` as
-    ``stream_converter``.
+    the value that each receives. A type without a function keeps that value. Pass a
+    converter to ``connect()`` or ``cursor()`` as ``stream_converter``.
 
     Example:
         >>> converter = DefaultStreamTypeConverter()
