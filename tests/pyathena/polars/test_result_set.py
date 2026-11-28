@@ -801,3 +801,14 @@ class TestAthenaPolarsResultSetResultStream:
             cursor.execute("SELECT 1", result_fetcher="GetQueryResultStream")
             rows = cursor.fetchall()
         assert rows == [(3,)]
+
+    def test_columns_of_the_stream_with_the_same_name(self):
+        conn = placeholder_connection()
+        cursor = conn.cursor(PolarsCursor)
+        schema = pa.schema([("x", pa.int64()), ("x", pa.int64())])
+        data = result_stream_data(schema, [pa.array([1], pa.int64()), pa.array([2], pa.int64())])
+        with answered_result_stream(conn, [], data):
+            cursor.execute("SELECT 1", result_fetcher="GetQueryResultStream")
+            df = cursor.as_polars()
+        assert df.columns == ["x", "x_duplicated_0"]
+        assert df.rows() == [(1, 2)]

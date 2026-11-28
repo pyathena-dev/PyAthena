@@ -636,7 +636,7 @@ async def test_aio_cursor_reads_get_query_result_stream(cursor_class):
     cursor = conn.cursor(cursor_class)
     with _answered(conn, None, engine_version=ATHENA_DUCKDB) as requests:
         await cursor.execute("SELECT 1", result_fetcher="GetQueryResultStream")
-        values = [tuple(row) for row in await cursor.fetchall()]
+        values = await cursor.fetchall()
     assert _row_source(requests) == "GetQueryResultStream"
     assert values == [(1,), (2,)]
 

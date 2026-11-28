@@ -221,6 +221,21 @@ def test_normalize_table_rejects_wrapped_intervals(target):
         normalize_table(_table(column), target)
 
 
+def test_normalize_table_writes_nanosecond_times_as_text_for_pandas():
+    # pandas reads a time as datetime.time, and fails on the nanoseconds of the first.
+    column = pa.array([[1], [86_399_999_999_999], None], pa.list_(pa.time64("ns")))
+    assert _column(normalize_table(_table(column), "pandas")) == (
+        pa.list_(pa.string()),
+        [["00:00:00.000000001"], ["23:59:59.999999999"], None],
+    )
+
+
+@pytest.mark.parametrize("target", ["arrow", "polars"])
+def test_normalize_table_keeps_nanosecond_times(target):
+    column = pa.array([1, None], pa.time64("ns"))
+    assert normalize_table(_table(column), target).column("c").type == pa.time64("ns")
+
+
 @pytest.mark.parametrize("target", ["pandas", "polars"])
 def test_normalize_table_reads_only_the_values_of_its_rows(target):
     interval = pa.month_day_nano_interval()

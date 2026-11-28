@@ -45,14 +45,16 @@ import json
 import struct
 from collections.abc import Callable
 from copy import deepcopy
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from decimal import ROUND_CEILING, ROUND_FLOOR, Context, Decimal, localcontext
 from typing import TYPE_CHECKING, Any, cast
 
 from pyathena.stream.decoder import (
     format_digits,
-    format_fraction,
     format_interval,
+    format_time_ns,
+    format_timestamp_ns,
+    format_timestamptz_ns,
     get_decoder,
     readable_type,
     type_name,
@@ -64,11 +66,6 @@ if TYPE_CHECKING:
 
 # A function that converts a value of a result stream, never None.
 StreamConversion = Callable[[Any], Any]
-
-_EPOCH = datetime(1970, 1, 1)
-
-# DuckDB's infinite timestamps, which it writes as infinity and -infinity.
-_INFINITE_TIMESTAMPS: dict[int, str] = {2**63 - 1: "infinity", -(2**63 - 1): "-infinity"}
 
 # The Athena types whose default conversions give distinct, hashable values, and so
 # can be the keys of a dict. A TIME WITH TIME ZONE cannot: aware times at the same
@@ -362,27 +359,6 @@ def _escape_blob(value: Any) -> Any:
 _BLOB_TEXT_BYTES: frozenset[int] = frozenset(range(0x20, 0x7F)) - {0x22, 0x27, 0x5C}
 
 
-def _format_timestamp_ns(value: int) -> str:
-    if value in _INFINITE_TIMESTAMPS:
-        return _INFINITE_TIMESTAMPS[value]
-    seconds, nanoseconds = divmod(value, 1_000_000_000)
-    moment = _EPOCH + timedelta(seconds=seconds)
-    return f"{moment:%Y-%m-%d %H:%M:%S}{format_fraction(nanoseconds)}"
-
-
-def _format_timestamptz_ns(value: int) -> str:
-    if value in _INFINITE_TIMESTAMPS:
-        return _INFINITE_TIMESTAMPS[value]
-    return _format_timestamp_ns(value) + "+00"
-
-
-def _format_time_ns(value: int) -> str:
-    seconds, nanoseconds = divmod(value, 1_000_000_000)
-    minutes, second = divmod(seconds, 60)
-    hour, minute = divmod(minutes, 60)
-    return f"{hour:02d}:{minute:02d}:{second:02d}{format_fraction(nanoseconds)}"
-
-
 def _to_shortest_float32(value: float) -> float:
     """Convert a FLOAT to the float of its shortest text, as DuckDB mostly writes it.
 
@@ -466,9 +442,9 @@ _DEFAULT_STREAM_CONVERTERS: dict[str, StreamConversion] = {
     "uuid": _to_uuid_text,
     "json": json.loads,
     "interval": format_interval,
-    "timestamp_ns": _format_timestamp_ns,
-    "timestamptz_ns": _format_timestamptz_ns,
-    "time_ns": _format_time_ns,
+    "timestamp_ns": format_timestamp_ns,
+    "timestamptz_ns": format_timestamptz_ns,
+    "time_ns": format_time_ns,
     "float": _to_shortest_float32,
     "timestamp with time zone": _to_utc,
     "geometry": _escape_blob,

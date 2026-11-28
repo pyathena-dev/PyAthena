@@ -66,6 +66,18 @@ class TestResultStreamReader:
             assert [body.closed for body in requests.bodies] == [True]
             assert list(reader) == []
 
+    def test_reads_one_batch_at_a_time(self, conn):
+        # Three batches of 4 MB each: a chunk reads its batch and the bytes buffered
+        # after it, not the whole stream.
+        size = 500_000
+        data = _data(size, size, size)
+        with answered_result_stream(conn, [], data) as requests:
+            reader = self._reader(conn, chunksize=size)
+            assert requests.bodies[0].tell() < len(data) * 2 / 3
+            assert next(reader).num_rows == size
+            assert requests.bodies[0].tell() < len(data) * 2 / 3
+            assert sum(t.num_rows for t in reader) == 2 * size
+
     @pytest.mark.parametrize("chunksize", [None, 2])
     def test_read_all_reads_the_rest(self, conn, chunksize):
         with answered_result_stream(conn, [], _data(3, 2)) as requests:

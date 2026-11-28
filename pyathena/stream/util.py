@@ -20,7 +20,13 @@ from collections.abc import Callable
 from decimal import Decimal
 from typing import TYPE_CHECKING, Any, Literal
 
-from pyathena.stream.decoder import format_digits, format_interval, format_time_tz, get_decoder
+from pyathena.stream.decoder import (
+    format_digits,
+    format_interval,
+    format_time_ns,
+    format_time_tz,
+    get_decoder,
+)
 
 if TYPE_CHECKING:
     import polars as pl
@@ -50,6 +56,8 @@ def normalize_table(table: Table, target: FrameLibrary) -> Table:
       the text that DuckDB writes, as ``GetQueryResults`` gives it
     - ``interval``: kept for Arrow; DuckDB's text for pandas and Polars (see
       :func:`~pyathena.stream.decoder.format_interval`)
+    - ``time_ns``: kept for Arrow and Polars; DuckDB's text for pandas, whose times
+      hold no nanoseconds
     - ``geometry`` and other extension types: kept for Arrow; their storage type,
       such as ``binary``, for pandas and Polars
 
@@ -133,6 +141,9 @@ def _normalize(array: Array, target: FrameLibrary) -> Array | None:
         return storage if normalized is None else normalized
     if t.is_interval(data_type) and target != "arrow":
         return _map_values(array, format_interval, pa.string())
+    if t.is_time(data_type) and data_type.unit == "ns" and target == "pandas":
+        # pandas reads times as datetime.time, which holds no nanoseconds.
+        return _map_values(array.cast(pa.int64()), format_time_ns, pa.string())
     if t.is_list(data_type) or t.is_large_list(data_type):
         offsets, values = _list_parts(array)
         values = _normalize(values, target)

@@ -4,6 +4,7 @@
 # See LICENSE or https://opensource.org/licenses/MIT.
 #
 # SPDX-License-Identifier: MIT
+import io
 import os
 import sys
 from datetime import UTC, datetime, timedelta
@@ -284,3 +285,46 @@ class TestAthenaArrowResultSetResultStream:
             {"i": pl.Int32, "j": pl.String, "h": pl.Int128, "iv": pl.String}
         )
         assert df.rows() == [(1, '{"a": 1}', 2**127 - 1, "1 day"), (None, None, None, None)]
+
+    def test_fetches_nanosecond_values_as_text(self):
+        # As the row cursors fetch them, since Python holds no nanoseconds.
+        conn = placeholder_connection()
+        cursor = conn.cursor(ArrowCursor)
+        schema = pa.schema(
+            [
+                ("ts", pa.timestamp("ns")),
+                ("tz", pa.timestamp("ns", tz="UTC")),
+                ("t", pa.list_(pa.time64("ns"))),
+            ]
+        )
+        data = result_stream_data(
+            schema,
+            [
+                pa.array([1_704_164_645_123_456_789, None], pa.timestamp("ns")),
+                pa.array([1_704_164_645_500_000_000, None], pa.timestamp("ns", tz="UTC")),
+                pa.array([[1], None], pa.list_(pa.time64("ns"))),
+            ],
+        )
+        columns = [("ts", "timestamp_ns"), ("tz", "timestamptz_ns"), ("t", "array")]
+        with answered_result_stream(conn, columns, data):
+            cursor.execute("SELECT 1", result_fetcher="GetQueryResultStream")
+            table = cursor.as_arrow()
+            rows = cursor.fetchall()
+        assert table.schema == schema
+        assert rows == [
+            ("2024-01-02 03:04:05.123456789", "2024-01-02 03:04:05.5+00", ["00:00:00.000000001"]),
+            (None, None, None),
+        ]
+
+    def test_fetches_rows_without_columns(self):
+        conn = placeholder_connection()
+        cursor = conn.cursor(ArrowCursor)
+        # A record batch of two rows and no columns.
+        sink = io.BytesIO()
+        batch = pa.RecordBatch.from_pydict({"a": [1, 2]}).drop_columns(["a"])
+        with pa.ipc.new_stream(sink, batch.schema) as writer:
+            writer.write_batch(batch)
+        with answered_result_stream(conn, [], sink.getvalue()):
+            cursor.execute("SELECT 1", result_fetcher="GetQueryResultStream")
+            rows = cursor.fetchall()
+        assert rows == [(), ()]

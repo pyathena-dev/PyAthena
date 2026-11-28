@@ -19,6 +19,8 @@ from pyathena.filesystem.reader import ReadAheadStream
 from pyathena.model import AthenaQueryExecution
 from pyathena.result_fetcher import ResultFetcher
 from pyathena.result_set import AthenaResultSet, AthenaUnloadResultSetMetadataReader
+from pyathena.stream.converter import StreamConverter
+from pyathena.stream.decoder import format_time_ns, format_timestamp_ns, format_timestamptz_ns
 from pyathena.stream.util import normalize_table, to_polars
 from pyathena.util import RetryConfig, override, parse_output_location
 
@@ -28,9 +30,18 @@ if TYPE_CHECKING:
     from pyarrow.parquet import ParquetDataset
 
     from pyathena.connection import Connection
-    from pyathena.stream.converter import StreamConverter
 
 _logger = logging.getLogger(__name__)
+
+# The fetch methods return the values of the nanosecond types, which Python cannot
+# hold, as DuckDB's text, as the row cursors do by default.
+_STREAM_FETCH_CONVERTER = StreamConverter(
+    {
+        "timestamp_ns": format_timestamp_ns,
+        "timestamptz_ns": format_timestamptz_ns,
+        "time_ns": format_time_ns,
+    }
+)
 
 
 class AthenaArrowResultSetMetadataReader(AthenaUnloadResultSetMetadataReader):
@@ -291,9 +302,15 @@ class AthenaArrowResultSet(AthenaResultSet):
         # The table of the record batches of the result stream, with its own types,
         # from which as_polars() builds its DataFrame; None without the stream.
         self._stream_table: Table | None = None
+        # The readers of the values of the columns of the table read from the stream,
+        # for the fetch methods.
+        self._stream_column_readers: list[Callable[[Any], list[Any]]] = []
         if succeeded and self._result_fetcher == "GetQueryResultStream":
             self._stream_table = self._read_stream()
             self._table = normalize_table(self._stream_table, "arrow")
+            self._stream_column_readers = [
+                _STREAM_FETCH_CONVERTER.column_reader(field) for field in self._table.schema
+            ]
         elif succeeded and self._result_file_location:
             self._table = self._as_arrow()
         elif succeeded:
@@ -345,8 +362,17 @@ class AthenaArrowResultSet(AthenaResultSet):
         if rows is None:
             return
         if self._stream_table is not None:
-            # The values of the stream are not text, and are returned as they are.
-            self._rows.extend(zip(*(column.to_pylist() for column in rows.columns), strict=True))
+            # The values of the stream are not text, and are returned as they are,
+            # except those of the nanosecond types.
+            columns = [
+                read(column)
+                for read, column in zip(self._stream_column_readers, rows.columns, strict=True)
+            ]
+            if columns:
+                self._rows.extend(zip(*columns, strict=True))
+            else:
+                # Rows without columns, which zip() would not make.
+                self._rows.extend([()] * rows.num_rows)
             return
         # Read the columns and their converters by position; to_pydict() and the
         # converters property keep one column per name.
@@ -640,4 +666,5 @@ class AthenaArrowResultSet(AthenaResultSet):
         super().close()
         self._table = pa.Table.from_pydict({})
         self._stream_table = None
+        self._stream_column_readers = []
         self._batches = iter([])

@@ -19,7 +19,7 @@ writes for the values that have no Python or Arrow type of their own, which
 from __future__ import annotations
 
 from collections.abc import Callable
-from datetime import time, timedelta, timezone
+from datetime import datetime, time, timedelta, timezone
 from typing import TYPE_CHECKING, Any
 
 from pyathena.converter import _canonicalize_type_name
@@ -34,6 +34,12 @@ ATHENA_TYPE_KEY = b"ATHENA:type"
 # The offset of a DuckDB TIME WITH TIME ZONE is stored as this bound minus the
 # offset in seconds, in the low 24 bits; the microseconds of the day are above it.
 _TIME_TZ_MAX_OFFSET = 16 * 60 * 60 - 1
+
+# The epoch of DuckDB's nanosecond timestamps.
+_EPOCH = datetime(1970, 1, 1)
+
+# DuckDB's infinite timestamps, which it writes as infinity and -infinity.
+_INFINITE_TIMESTAMPS: dict[int, str] = {2**63 - 1: "infinity", -(2**63 - 1): "-infinity"}
 
 # The size of the parts in which format_digits() writes an int.
 _DIGITS_CHUNK = 10**18
@@ -282,6 +288,51 @@ def format_fraction(nanoseconds: int) -> str:
     if not nanoseconds:
         return ""
     return "." + f"{nanoseconds:09d}".rstrip("0")
+
+
+def format_timestamp_ns(value: int) -> str:
+    """Write a DuckDB TIMESTAMP_NS as DuckDB writes it, such as ``2024-01-02 03:04:05.000000001``.
+
+    Args:
+        value: The nanoseconds since the epoch.
+
+    Returns:
+        The text, or ``infinity`` and ``-infinity`` for DuckDB's infinite timestamps.
+    """
+    if value in _INFINITE_TIMESTAMPS:
+        return _INFINITE_TIMESTAMPS[value]
+    seconds, nanoseconds = divmod(value, 1_000_000_000)
+    moment = _EPOCH + timedelta(seconds=seconds)
+    return f"{moment:%Y-%m-%d %H:%M:%S}{format_fraction(nanoseconds)}"
+
+
+def format_timestamptz_ns(value: int) -> str:
+    """Write a DuckDB TIMESTAMPTZ_NS as DuckDB writes it in UTC, with ``+00``.
+
+    Args:
+        value: The nanoseconds since the epoch.
+
+    Returns:
+        The text, or ``infinity`` and ``-infinity`` for DuckDB's infinite timestamps.
+    """
+    if value in _INFINITE_TIMESTAMPS:
+        return _INFINITE_TIMESTAMPS[value]
+    return format_timestamp_ns(value) + "+00"
+
+
+def format_time_ns(value: int) -> str:
+    """Write a DuckDB TIME_NS as DuckDB writes it, such as ``00:00:00.000000001``.
+
+    Args:
+        value: The nanoseconds since midnight.
+
+    Returns:
+        The text.
+    """
+    seconds, nanoseconds = divmod(value, 1_000_000_000)
+    minutes, second = divmod(seconds, 60)
+    hour, minute = divmod(minutes, 60)
+    return f"{hour:02d}:{minute:02d}:{second:02d}{format_fraction(nanoseconds)}"
 
 
 def format_digits(value: int) -> str:

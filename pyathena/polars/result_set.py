@@ -783,15 +783,8 @@ class AthenaPolarsResultSet(AthenaResultSet):
         Returns:
             List of column names.
         """
-        import polars as pl
-
         description = self.description if self.description else []
-        names = [d[0] for d in description]
-        if len(set(names)) == len(names):
-            return names
-        header = StringIO()
-        csv.writer(header, quoting=csv.QUOTE_ALL).writerow(names)
-        return pl.read_csv(BytesIO(header.getvalue().encode()), n_rows=0).columns
+        return _get_header_names([d[0] for d in description])
 
     def _get_frame_column_names(self) -> list[str]:
         """Get the names of the result columns in the DataFrames that the result set reads.
@@ -1121,7 +1114,7 @@ class AthenaPolarsResultSet(AthenaResultSet):
             # The columns of the stream, if the metadata of GetQueryResults describes
             # others.
             if len(names) != len(reader.schema):
-                names = reader.schema.names
+                names = _get_header_names(reader.schema.names)
             self._stream_column_names = names
             if self._chunksize is None or reader.is_empty:
                 return to_polars(reader.read_all(), names)
@@ -1496,3 +1489,21 @@ class AthenaPolarsResultSet(AthenaResultSet):
         self._row_iter = iter(())
         self._data_manifest = []
         self._parquet_schema = None
+
+
+def _get_header_names(names: list[str]) -> list[str]:
+    """Rename columns with the same name as Polars renames them in a CSV header.
+
+    Args:
+        names: The names of the columns.
+
+    Returns:
+        The names, such as ``x`` and ``x_duplicated_0`` for two columns named ``x``.
+    """
+    import polars as pl
+
+    if len(set(names)) == len(names):
+        return names
+    header = StringIO()
+    csv.writer(header, quoting=csv.QUOTE_ALL).writerow(names)
+    return pl.read_csv(BytesIO(header.getvalue().encode()), n_rows=0).columns

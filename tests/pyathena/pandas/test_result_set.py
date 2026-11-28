@@ -2261,3 +2261,22 @@ class TestAthenaPandasResultSetResultStream:
         # The date column is converted by its type in the stream.
         assert str(df["d"].dtype) == "datetime64[us]"
         assert rows == [(3, date(2024, 1, 2))]
+
+    def test_columns_of_the_stream_with_the_same_name(self):
+        conn = placeholder_connection()
+        cursor = conn.cursor(PandasCursor)
+        schema = pa.schema([("x", pa.timestamp("us")), ("x", pa.date32())])
+        data = result_stream_data(
+            schema,
+            [
+                pa.array([datetime(2024, 1, 2, 14, 30)], pa.timestamp("us")),
+                pa.array([date(2024, 1, 3)], pa.date32()),
+            ],
+        )
+        with answered_result_stream(conn, [], data):
+            cursor.execute("SELECT 1", result_fetcher="GetQueryResultStream")
+            df = cursor.as_pandas()
+            rows = cursor.fetchall()
+        assert list(df.columns) == ["x", "x.1"]
+        # Each column keeps its own fetch type.
+        assert rows == [(datetime(2024, 1, 2, 14, 30), date(2024, 1, 3))]

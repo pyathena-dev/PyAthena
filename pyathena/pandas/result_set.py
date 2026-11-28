@@ -1540,10 +1540,20 @@ class AthenaPandasResultSet(AthenaResultSet):
         Returns:
             List of column names.
         """
+        description = self.description if self.description else []
+        return self._get_header_names([d[0] for d in description])
+
+    def _get_header_names(self, names: list[Any]) -> list[Any]:
+        """Rename columns with the same name as pandas renames them in a CSV header.
+
+        Args:
+            names: The names of the columns.
+
+        Returns:
+            The names, such as ``x`` and ``x.1`` for two columns named ``x``.
+        """
         import pandas as pd
 
-        description = self.description if self.description else []
-        names = [d[0] for d in description]
         if len(set(names)) == len(names):
             return names
         return self._resolve_csv_column_names(names, {}, pd.read_csv)[0]
@@ -2347,7 +2357,7 @@ class AthenaPandasResultSet(AthenaResultSet):
             # The columns of the stream, if the metadata of GetQueryResults describes
             # others.
             if len(names) != len(schema):
-                names = schema.names
+                names = self._get_header_names(schema.names)
             self._stream_column_names = names
             self._stream_fetch_types = {
                 name: "date" if pa.types.is_date(field.type) else "datetime"
