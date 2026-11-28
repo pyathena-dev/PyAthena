@@ -188,6 +188,9 @@ _SAME_VALUES = [
     # writes 9 digits, and the same digits for the negation.
     (lambda: pa.array([1048576.25], pa.float32()), "float", "1048576.25"),
     (lambda: pa.array([-1048576.25], pa.float32()), "float", "-1048576.25"),
+    # 7.038531e-26 lies just below the midpoint with the next lower 32-bit float, and
+    # its double rounds onto that midpoint.
+    (lambda: pa.array([7.0385313e-26], pa.float32()), "float", "7.0385313e-26"),
     # The shortest text is not always the nearest decimal of its length.
     (lambda: pa.array([2.0**90], pa.float32()), "float", "1.2379401e+27"),
     (lambda: pa.array([2**63 - 1], pa.timestamp("ns")), "timestamp_ns", "infinity"),

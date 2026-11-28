@@ -21,9 +21,10 @@ value from ``GetQueryResults``, so that both result fetchers return the same val
 - ``TIMESTAMP_NS``, ``TIMESTAMPTZ_NS``, and ``TIME_NS`` as their DuckDB text, which
   Python cannot hold
 - ``FLOAT`` as the float of its shortest text, which reads back as the same 32-bit
-  float. DuckDB writes the same text for almost every value; for some large whole
-  numbers it writes more digits of the same 32-bit float, such as ``34501912`` for
-  ``34501910``, and the two Python floats differ.
+  float, with one more digit when two shortest texts are equally near (see
+  ``_to_shortest_float32()``). DuckDB writes the same text for almost every value;
+  for some large whole numbers it writes more digits of the same 32-bit float, such
+  as ``34501912`` for ``34501910``, and the two Python floats differ.
 - ``TIMESTAMP WITH TIME ZONE`` with ``datetime.UTC``
 - ``GEOMETRY``, which is Arrow binary as ``BLOB`` is, as DuckDB's escaped text,
   told apart by the ``ATHENA:type`` metadata of its field
@@ -107,7 +108,9 @@ def _value_converter(field: Field) -> _ValueConverter | None:
 
     data_type = field.type
     t = pa.types
-    if (field.metadata or {}).get(_ATHENA_TYPE_KEY) == b"GEOMETRY":
+    if (field.metadata or {}).get(_ATHENA_TYPE_KEY) == b"GEOMETRY" and (
+        t.is_binary(data_type) or t.is_large_binary(data_type)
+    ):
         return _escape_blob
     if isinstance(data_type, pa.UuidType):
         return str
@@ -375,52 +378,68 @@ def _format_interval(value: Any) -> str:
 
 
 def _to_shortest_float32(value: float) -> float:
-    """Convert a FLOAT to the float of its shortest text, which DuckDB mostly writes.
+    """Convert a FLOAT to the float of its shortest text, as DuckDB mostly writes it.
+
+    The text is the shortest decimal that reads back as the same 32-bit float. When
+    two decimals of that length read back as the value at the same distance from it,
+    as 1048576.2 and 1048576.3 do for 1048576.25, the text has one more digit, as
+    DuckDB writes it.
 
     Args:
         value: The value of the 32-bit float, widened to a Python float.
 
     Returns:
-        The float of the shortest text that reads back as the same 32-bit float, such
-        as 0.1 for the 32-bit float nearest to 0.1.
+        The float of the text, such as 0.1 for the 32-bit float nearest to 0.1.
     """
     if value != value or value in (float("inf"), float("-inf")) or value == 0:
         return value
     # The magnitude, so that a value and its negation have the same digits.
     sign, magnitude = (-1.0, -value) if value < 0 else (1.0, value)
-    # A context of its own, independent of the caller's; its precision holds the
-    # exact decimal of any 32-bit float.
-    with localcontext(Context(prec=1100)):
+    # A context of its own, without the caller's or the default's traps; its
+    # precision and exponents hold the exact decimal of any 32-bit float.
+    context = Context(prec=1100, Emin=-999_999, Emax=999_999, traps=[])
+    with localcontext(context):
         exact = Decimal.from_float(magnitude)
+        low, high, inclusive = _float32_rounding_interval(magnitude)
         for digits in range(1, 10):
             # The decimals of this many digits on either side of the value; the
             # shortest text need not be the nearest decimal, as 1.2379401e27 is not
             # for 2**90.
             quantum = Decimal(1).scaleb(exact.adjusted() - digits + 1)
-            candidates = {
-                candidate
-                for rounding in (ROUND_FLOOR, ROUND_CEILING)
-                if _is_float32(
-                    float(candidate := exact.quantize(quantum, rounding=rounding)), magnitude
-                )
-            }
+            candidates = set()
+            for rounding in (ROUND_FLOOR, ROUND_CEILING):
+                candidate = exact.quantize(quantum, rounding=rounding)
+                if low <= candidate <= high if inclusive else low < candidate < high:
+                    candidates.add(candidate)
             if not candidates:
                 continue
             nearest = min(candidates, key=lambda c: abs(c - exact))
             if all(c == nearest or abs(c - exact) != abs(nearest - exact) for c in candidates):
                 return sign * float(nearest)
-            # Two texts of this length read back as the value, at the same distance,
-            # as 1048576.2 and 1048576.3 do for 1048576.25; DuckDB writes one more digit.
     return value
 
 
-def _is_float32(candidate: float, value: float) -> bool:
-    """Tell whether a float rounds to the same 32-bit float as ``value``."""
-    try:
-        return bool(struct.unpack("f", struct.pack("f", candidate))[0] == value)
-    except OverflowError:
-        # Beyond the largest 32-bit float, as 3e+38 is for 3.4028235e+38.
-        return False
+def _float32_rounding_interval(value: float) -> tuple[Decimal, Decimal, bool]:
+    """Get the decimals that round to a positive 32-bit float, exactly.
+
+    Args:
+        value: The 32-bit float, widened to a Python float. The decimal context must
+            hold its exact decimal.
+
+    Returns:
+        The midpoints with the neighboring 32-bit floats, and whether they round to
+        the value: under round-half-to-even, a midpoint rounds to the float with an
+        even significand.
+    """
+    bits = struct.unpack("<I", struct.pack("<f", value))[0]
+    exact = Decimal.from_float(value)
+    lower = Decimal.from_float(struct.unpack("<f", struct.pack("<I", bits - 1))[0])
+    if bits + 1 >= 0x7F800000:
+        # Above the largest float, the next would-be float is 2**128.
+        upper = Decimal(2) ** 128
+    else:
+        upper = Decimal.from_float(struct.unpack("<f", struct.pack("<I", bits + 1))[0])
+    return (lower + exact) / 2, (exact + upper) / 2, bits % 2 == 0
 
 
 def _replace_utc(value: datetime) -> datetime:
