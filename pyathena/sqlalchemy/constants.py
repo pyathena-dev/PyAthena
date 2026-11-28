@@ -258,9 +258,15 @@ SELECT_STATEMENT_RESERVED_WORDS: set[str] = {
 RESERVED_WORDS: set[str] = set(DDL_RESERVED_WORDS | SELECT_STATEMENT_RESERVED_WORDS)
 
 # The keywords that DuckDB does not accept as unquoted table or column names:
-# its reserved keywords and the keywords that may only name types and functions.
-# These are the "reserved" and "type_function" rows of duckdb_keywords() in
-# DuckDB 2.0.1; Athena DuckDB reports DuckDB 2.0.
+# the categories "reserved" (not an identifier without quoting) and
+# "type_function" (a type or function name, but not a column name) of
+# duckdb_keywords().
+# https://duckdb.org/docs/2.0/sql/meta/duckdb_table_functions.html#duckdb_keywords
+# https://duckdb.org/docs/2.0/sql/dialect/keywords_and_identifiers.html
+# The list is the result of the following query in the duckdb Python package
+# 2.0.1; Athena DuckDB, which does not permit the function, reports DuckDB 2.0.
+#   SELECT keyword_name FROM duckdb_keywords()
+#   WHERE keyword_category IN ('reserved', 'type_function') ORDER BY 1
 DUCKDB_RESERVED_WORDS: set[str] = {
     "all",
     "analyse",
