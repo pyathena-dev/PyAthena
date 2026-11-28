@@ -2370,12 +2370,17 @@ class AthenaPandasResultSet(AthenaResultSet):
             start: The index of the first row in the result.
 
         Returns:
-            The DataFrame, whose columns are named as those of a CSV result.
+            The DataFrame, whose columns are named as those of a CSV result, or as
+            those of the stream if the metadata describes another number of columns.
         """
         import pandas as pd
         from pandas.io._util import arrow_table_to_pandas
 
-        table = normalize_table(table, "pandas").rename_columns(self._get_column_names())
+        names = self._get_column_names()
+        # The columns of the stream, if the metadata of GetQueryResults describes others.
+        if len(names) != table.num_columns:
+            names = table.column_names
+        table = normalize_table(table, "pandas").rename_columns(names)
         if "dtype_backend" in self._kwargs:
             df = arrow_table_to_pandas(table, dtype_backend=self._kwargs["dtype_backend"])
         else:

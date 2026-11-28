@@ -568,6 +568,8 @@ class AthenaPolarsResultSet(AthenaResultSet):
                 f"The options {', '.join(sorted(self._kwargs))} do not apply to "
                 "result_fetcher='GetQueryResultStream'."
             )
+        # The names of the columns of the DataFrames read from the result stream.
+        self._stream_column_names: list[str] | None = None
         self._load_metadata()
         succeeded = self.state == AthenaQueryExecution.STATE_SUCCEEDED
         # The UNLOAD output that the reader found, for the read of the rows: the location,
@@ -779,11 +781,14 @@ class AthenaPolarsResultSet(AthenaResultSet):
         """Get the names of the result columns in the DataFrames that the result set reads.
 
         The ``new_columns`` given to ``execute()`` rename the columns of a CSV result
-        file by position.
+        file by position. The DataFrames read from the result stream have the names
+        that ``_read_stream()`` chose.
 
         Returns:
             List of column names.
         """
+        if self._stream_column_names is not None:
+            return self._stream_column_names
         names = self._get_column_names()
         new_columns = self._kwargs.get("new_columns")
         if not new_columns or (self._result_file_location and self.is_unload):
@@ -1095,6 +1100,10 @@ class AthenaPolarsResultSet(AthenaResultSet):
 
         schema, first, others = self._open_stream_batches()
         names = self._get_frame_column_names()
+        # The columns of the stream, if the metadata of GetQueryResults describes others.
+        if len(names) != len(schema):
+            names = schema.names
+        self._stream_column_names = names
         if first is None or self._chunksize is None:
             table = pa.Table.from_batches([*([first] if first else []), *others], schema=schema)
             return to_polars(table, names)

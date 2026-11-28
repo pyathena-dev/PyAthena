@@ -14,19 +14,15 @@ which Polars does not read. :func:`normalize_table` replaces them, also in
 arrays, maps, and structs, with the types below, and keeps the other columns and
 the field metadata, such as ``ATHENA:type``, as they are:
 
-==========================================  ==========================================
-Athena type                                 Type in the frame
-==========================================  ==========================================
-``boolean`` (``arrow.bool8``)               ``bool``
-``hugeint``, ``uhugeint``                   ``decimal256(39, 0)``; ``Int128`` and
-                                            ``UInt128`` in Polars
-``uuid``, ``json``, ``time with time        ``string``: the text that DuckDB writes,
-zone``, ``bit``, ``bignum``                 as ``GetQueryResults`` gives it
-``interval``                                ``month_day_nano_interval``; DuckDB's
-                                            text in pandas and Polars
-``geometry`` and other extension types      kept; the storage type, such as
-                                            ``binary``, in pandas and Polars
-==========================================  ==========================================
+- ``boolean`` (``arrow.bool8``): ``bool``
+- ``hugeint``, ``uhugeint``: ``decimal256(39, 0)``; ``Int128`` and ``UInt128`` in
+  Polars, which holds no Decimal of 39 digits
+- ``uuid``, ``json``, ``time with time zone``, ``bit``, ``bignum``: ``string``, the
+  text that DuckDB writes, as ``GetQueryResults`` gives it
+- ``interval``: kept as ``month_day_nano_interval``; DuckDB's text in pandas and
+  Polars
+- ``geometry`` and other extension types: kept; their storage type, such as
+  ``binary``, in pandas and Polars
 
 A ``geometry`` column is ``binary`` with the ``geoarrow.wkb`` extension name in its
 field metadata, unless the extension type is registered with pyarrow. For pandas and
@@ -188,7 +184,8 @@ def _normalize(array: Array, target: FrameTarget) -> Array | None:
         if target == "arrow":
             return None
         storage = array.storage
-        return _normalize(storage, target) or storage
+        normalized = _normalize(storage, target)
+        return storage if normalized is None else normalized
     if t.is_interval(data_type) and target != "arrow":
         return _map_values(array, format_interval, pa.string())
     if t.is_list(data_type) or t.is_large_list(data_type):

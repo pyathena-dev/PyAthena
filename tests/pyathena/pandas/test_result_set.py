@@ -2208,3 +2208,16 @@ class TestAthenaPandasResultSetResultStream:
         ):
             cursor.execute("SELECT 1", result_fetcher="GetQueryResultStream", **kwargs)
         assert "GetQueryResultStream" not in [operation for operation, _ in requests]
+
+    def test_columns_of_the_stream_without_metadata(self):
+        # The metadata of GetQueryResults can describe no columns, as for DDL and DML.
+        conn = placeholder_connection()
+        cursor = conn.cursor(PandasCursor)
+        schema = pa.schema([("Count", pa.int64())])
+        data = result_stream_data(schema, [pa.array([3], pa.int64())])
+        with answered_result_stream(conn, [], data):
+            cursor.execute("SELECT 1", result_fetcher="GetQueryResultStream")
+            df = cursor.as_pandas()
+            rows = cursor.fetchall()
+        assert list(df.columns) == ["Count"]
+        assert rows == [(3,)]

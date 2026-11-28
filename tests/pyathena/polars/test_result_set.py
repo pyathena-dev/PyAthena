@@ -753,3 +753,15 @@ class TestAthenaPolarsResultSetResultStream:
         ):
             cursor.execute("SELECT 1", result_fetcher="GetQueryResultStream", new_columns=["a"])
         assert "GetQueryResultStream" not in [operation for operation, _ in requests]
+
+    @pytest.mark.parametrize("chunksize", [None, 1])
+    def test_columns_of_the_stream_without_metadata(self, chunksize):
+        # The metadata of GetQueryResults can describe no columns, as for DDL and DML.
+        conn = placeholder_connection()
+        cursor = conn.cursor(PolarsCursor, chunksize=chunksize)
+        schema = pa.schema([("Count", pa.int64())])
+        data = result_stream_data(schema, [pa.array([3], pa.int64())])
+        with answered_result_stream(conn, [], data):
+            cursor.execute("SELECT 1", result_fetcher="GetQueryResultStream")
+            rows = cursor.fetchall()
+        assert rows == [(3,)]
