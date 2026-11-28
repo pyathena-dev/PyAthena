@@ -437,6 +437,34 @@ class TestDefaultTypeConverter:
         )
         assert result == [{"a": 1, "b": "hello"}]
 
+    @pytest.mark.parametrize(
+        ("type_", "text", "expected"),
+        [
+            ("time", "24:00:00.000", time(0)),
+            (
+                "time with time zone",
+                "24:00:00.000+05",
+                datetime(2024, 1, 1, tzinfo=timezone(timedelta(hours=5))).timetz(),
+            ),
+            # Other times in hour 24.
+            ("time", "24:00:00.5", ValueError),
+            ("time", "24:00:00,5", ValueError),
+            ("time", "24:00:00.0000001", ValueError),
+            ("time with time zone", "24:00:00.0000001+05", ValueError),
+            ("time", "23:59:59", time(23, 59, 59)),
+        ],
+    )
+    def test_end_of_day_text_is_midnight(self, type_, text, expected):
+        # Checked on every Python: from 3.14, Python reads 24:00:00 by itself, and
+        # truncates a fraction beyond microseconds before it checks the hour.
+        converter = DefaultTypeConverter()
+        if expected is ValueError:
+            with pytest.raises(ValueError):  # noqa: PT011 - Python's message varies by version.
+                converter.convert(type_, text)
+        else:
+            value = converter.convert(type_, text)
+            assert (value, value.utcoffset()) == (expected, expected.utcoffset())
+
 
 @pytest.mark.parametrize(
     ("input_value", "expected"),
@@ -766,6 +794,10 @@ def test_to_blob(value, expected):
     [
         ("03:04:05+05", time(3, 4, 5, tzinfo=timezone(timedelta(hours=5)))),
         ("03:04:05-03", time(3, 4, 5, tzinfo=timezone(-timedelta(hours=3)))),
+        (
+            "03:04:05+15:59:59",
+            time(3, 4, 5, tzinfo=timezone(timedelta(hours=15, minutes=59, seconds=59))),
+        ),
     ],
 )
 def test_to_time_with_tz_duckdb_offsets(value, expected):
@@ -783,6 +815,12 @@ def test_to_time_with_tz_duckdb_offsets(value, expected):
         (
             "2024-01-02 03:04:05.123456789-03:30",
             datetime(2024, 1, 2, 3, 4, 5, 123456, tzinfo=timezone(-timedelta(hours=3, minutes=30))),
+        ),
+        (
+            "2024-01-02 03:04:05+15:59:59",
+            datetime(
+                2024, 1, 2, 3, 4, 5, tzinfo=timezone(timedelta(hours=15, minutes=59, seconds=59))
+            ),
         ),
     ],
 )

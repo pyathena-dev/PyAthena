@@ -62,6 +62,7 @@ from pyathena.s3fs.cursor import S3FSCursor
 from pyathena.spark.async_cursor import AsyncSparkCursor
 from pyathena.spark.common import SparkBaseCursor
 from pyathena.spark.cursor import SparkCursor
+from pyathena.stream.converter import StreamConverter
 from pyathena.util import RetryConfig
 from tests.pyathena.util import EVENT_TIMEOUT, answered_requests, csv_result_responses
 
@@ -734,8 +735,10 @@ class TestConnection:
             cursor.execute("SELECT 1")
         assert cursor.fetchall() == []
 
-    def test_cursor_with_earlier_parameters(self):
-        # A custom cursor class with the constructor parameters before result_fetcher.
+    @pytest.mark.parametrize("stream_converter", [None, StreamConverter()])
+    def test_cursor_with_earlier_parameters(self, stream_converter):
+        # A custom cursor class with the constructor parameters before result_fetcher
+        # and stream_converter, which a connection's stream_converter skips.
         class EarlierCursor(Cursor):
             def __init__(
                 self,
@@ -776,11 +779,59 @@ class TestConnection:
                     on_poll=on_poll,
                 )
 
-        conn = _connection()
+        conn = _connection(stream_converter=stream_converter)
         cursor = conn.cursor(EarlierCursor)
         with answered_requests(conn.client, csv_result_responses()):
             cursor.execute("SELECT 1")
         assert cursor.fetchall() == []
+
+    def test_connection_stream_converter_skips_a_positional_only_parameter(self):
+        # A cursor class whose stream_converter is positional-only cannot take it by
+        # keyword, so the connection's converter is not passed.
+        class PositionalCursor(Cursor):
+            def __init__(
+                self,
+                stream_converter=None,
+                /,
+                *,
+                connection,
+                converter,
+                formatter,
+                retry_config,
+                s3_staging_dir,
+                schema_name,
+                catalog_name,
+                work_group,
+                poll_interval,
+                encryption_option,
+                kms_key,
+                kill_on_interrupt,
+                result_reuse_enable,
+                result_reuse_minutes,
+                on_start_query_execution=None,
+                on_poll=None,
+            ):
+                super().__init__(
+                    connection=connection,
+                    converter=converter,
+                    formatter=formatter,
+                    retry_config=retry_config,
+                    s3_staging_dir=s3_staging_dir,
+                    schema_name=schema_name,
+                    catalog_name=catalog_name,
+                    work_group=work_group,
+                    poll_interval=poll_interval,
+                    encryption_option=encryption_option,
+                    kms_key=kms_key,
+                    kill_on_interrupt=kill_on_interrupt,
+                    result_reuse_enable=result_reuse_enable,
+                    result_reuse_minutes=result_reuse_minutes,
+                    on_start_query_execution=on_start_query_execution,
+                    on_poll=on_poll,
+                )
+
+        conn = _connection(stream_converter=StreamConverter())
+        assert isinstance(conn.cursor(PositionalCursor), PositionalCursor)
 
     def test_cursor_kwargs_named_cursor(self):
         class CustomCursor(Cursor):

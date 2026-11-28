@@ -8,6 +8,7 @@ import threading
 import time
 from collections.abc import Callable, Iterable
 from functools import partial
+from inspect import CO_VARKEYWORDS, unwrap
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -37,6 +38,7 @@ from pyathena.error import NotSupportedError, ProgrammingError
 from pyathena.formatter import Formatter
 from pyathena.glue import GlueMetadataClient
 from pyathena.result_fetcher import ResultFetcher, validate_result_fetcher
+from pyathena.stream.converter import StreamConverter
 from pyathena.util import RetryConfig, _get_error_code, retry_api_call, warn_deprecated
 
 if TYPE_CHECKING:
@@ -78,6 +80,28 @@ class _STSCredentialProvider(CredentialProvider):
             The refreshable credentials.
         """
         return self._credentials
+
+
+def _accepts_keyword(cursor: type[Any], name: str) -> bool:
+    """Tell whether the constructor of a cursor class takes a keyword argument.
+
+    Args:
+        cursor: The cursor class.
+        name: The name of the argument.
+
+    Returns:
+        Whether ``__init__`` takes it by keyword, by name or as any keyword argument.
+        The code of ``__init__`` is read, not its signature, whose annotations Python
+        3.14 can evaluate.
+    """
+    code = getattr(unwrap(cursor.__init__), "__code__", None)
+    if code is None:
+        # A constructor without Python code, whose parameters are unknown.
+        return False
+    keyword_names = code.co_varnames[
+        code.co_posonlyargcount : code.co_argcount + code.co_kwonlyargcount
+    ]
+    return name in keyword_names or bool(code.co_flags & CO_VARKEYWORDS)
 
 
 class Connection(Generic[ConnectionCursor]):
@@ -187,6 +211,7 @@ class Connection(Generic[ConnectionCursor]):
         engine_version: str | None = ...,
         engine_profiles: Iterable[EngineProfile] | None = ...,
         result_fetcher: ResultFetcher = ...,
+        stream_converter: StreamConverter | None = ...,
         **kwargs,
     ) -> None: ...
 
@@ -225,6 +250,7 @@ class Connection(Generic[ConnectionCursor]):
         engine_version: str | None = ...,
         engine_profiles: Iterable[EngineProfile] | None = ...,
         result_fetcher: ResultFetcher = ...,
+        stream_converter: StreamConverter | None = ...,
         **kwargs,
     ) -> None: ...
 
@@ -262,6 +288,7 @@ class Connection(Generic[ConnectionCursor]):
         engine_version: str | None = None,
         engine_profiles: Iterable[EngineProfile] | None = None,
         result_fetcher: ResultFetcher = "auto",
+        stream_converter: StreamConverter | None = None,
         **kwargs,
     ) -> None:
         """Initialize a new Athena database connection.
@@ -338,9 +365,14 @@ class Connection(Generic[ConnectionCursor]):
                 The connection uses each one wherever it would use the built-in
                 profile of that engine.
             result_fetcher: Where the result sets of the cursors read the rows of
-                the queries from: ``"auto"``, ``"GetQueryResults"``, or ``"S3"``
-                (see :mod:`pyathena.result_fetcher`). ``cursor()`` and
-                ``execute()`` can override it.
+                the queries from: ``"auto"``, ``"GetQueryResults"``,
+                ``"GetQueryResultStream"``, or ``"S3"`` (see
+                :mod:`pyathena.result_fetcher`). ``cursor()`` and ``execute()``
+                can override it.
+            stream_converter: Converter of the values that the cursors read from
+                ``GetQueryResultStream`` (see :mod:`pyathena.stream.converter`). If
+                None, the default of each cursor class. ``cursor()`` can override
+                it.
             **kwargs: Additional arguments passed to boto3 Session and client.
 
         Raises:
@@ -467,6 +499,7 @@ class Connection(Generic[ConnectionCursor]):
         self._s3_client_lock = threading.Lock()
         self._s3_client: BaseClient | None = None
         self._converter = converter
+        self._stream_converter = stream_converter
         if formatter is not None or (cursor_kwargs or {}).get("formatter") is not None:
             warn_deprecated(_FORMATTER_DEPRECATION)
         self._formatter = formatter
@@ -960,6 +993,15 @@ class Connection(Generic[ConnectionCursor]):
         converter = kwargs.pop("converter", self._converter)
         if not converter:
             converter = _cursor.get_default_converter(kwargs.get("unload", False))
+        # The connection's is passed only to a cursor class that takes it, so that a
+        # custom cursor class with the earlier parameters still works without the
+        # option; one given to cursor(), even None, is passed as it is.
+        if (
+            "stream_converter" not in kwargs
+            and self._stream_converter is not None
+            and _accepts_keyword(_cursor, "stream_converter")
+        ):
+            kwargs["stream_converter"] = self._stream_converter
         return _cursor(
             connection=self,
             converter=converter,

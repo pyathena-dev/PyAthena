@@ -23,6 +23,7 @@ from pyathena.result_set import (
     AthenaDictResultSet,
     AthenaResultSet,
 )
+from pyathena.stream.converter import StreamConverter
 from pyathena.util import RetryConfig, override
 
 if TYPE_CHECKING:
@@ -49,6 +50,7 @@ class AthenaAioResultSet(AthenaResultSet):
         retry_config: RetryConfig,
         result_set_type_hints: dict[str | int, str] | None = None,
         result_fetcher: ResultFetcher = "auto",
+        stream_converter: StreamConverter | None = None,
     ) -> None:
         """Initialize the result set without fetching rows; ``create()`` fetches the first page.
 
@@ -63,6 +65,8 @@ class AthenaAioResultSet(AthenaResultSet):
                 keyed by column name (case-insensitive) or zero-based column index.
             result_fetcher: Where to read the rows from; see
                 :mod:`pyathena.result_fetcher`.
+            stream_converter: The converter of the values read from
+                ``GetQueryResultStream``. If None, ``DefaultStreamTypeConverter``.
 
         Raises:
             ProgrammingError: If ``query_execution`` is not given, or the result
@@ -77,6 +81,7 @@ class AthenaAioResultSet(AthenaResultSet):
             _pre_fetch=False,
             result_set_type_hints=result_set_type_hints,
             result_fetcher=result_fetcher,
+            stream_converter=stream_converter,
         )
 
     @classmethod
