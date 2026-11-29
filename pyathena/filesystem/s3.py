@@ -3436,9 +3436,10 @@ class S3FileSystem(AbstractFileSystem):
         and multipart copy based on object size.
 
         Args:
-            path1: Source S3 path (s3://bucket/key), or an ``S3Path``, whose
-                bucket, key and version are used as they are, such as a key
-                that a listing returns.
+            path1: Source S3 path (s3://bucket/key), whose key is used as
+                written, also with a trailing slash, such as the folder marker
+                ``dir/``, or an ``S3Path``, whose bucket, key and version are
+                used as they are, such as a key that a listing returns.
             path2: Destination S3 path (s3://bucket/key), or an ``S3Path``.
             recursive: Unused parameter for fsspec compatibility.
             maxdepth: Unused parameter for fsspec compatibility.
@@ -3495,10 +3496,10 @@ class S3FileSystem(AbstractFileSystem):
         if not source.key or not destination.key:
             raise ValueError("Cannot copy buckets.")
 
-        # Looked up with the parameters that authorize the access to the
-        # source, such as its customer-provided key.
+        # The object that is copied, looked up with the parameters that
+        # authorize the access to it, such as its customer-provided key.
         source_kwargs = self.core.copy_source_params(kwargs)
-        info1 = self._info_entry(path1, **source_kwargs)
+        info1 = self._info_entry(source, **source_kwargs)
         if info1.get("type") == S3ObjectType.S3_OBJECT_TYPE_DIRECTORY:
             # Recursive copy() passes the directories too; S3 has no object
             # to copy for them.
