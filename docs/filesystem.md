@@ -1056,9 +1056,9 @@ like a version ID query, such as `a/x?versionId=null`, and its destination is na
 after that key. `s3_copy_pairs()` pairs the sources as `copy_pairs()` does, leaves out
 the bucket that the sources of a recursive copy expand to, and, when `path2` is a string,
 returns the S3 destination of an `S3Path` source as an `S3Path`, as well as that of a
-string source
-whose destination string would name another path, such as `k` copied into the directory
-`b?versionId=/`, whose destination is the key `b?versionId=/k`. `conflict_candidates()` returns
+string source whose destination string would name another path, such as `k` copied into
+the directory `b?versionId=/`, whose destination is the key `b?versionId=/k`.
+`conflict_candidates()` returns
 the candidates of `S3Path` sources as `S3Path` objects, and `missing` accepts them.
 
 A pairing is a frozen dataclass of `path1`, `path2`, `recursive` and `maxdepth`, and
