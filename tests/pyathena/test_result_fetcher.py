@@ -533,6 +533,8 @@ class _FalsyConverter(DefaultTypeConverter):
         ),
         ({}, PandasCursor, {}, {"parse_dates": ["a"]}, "parse_dates"),
         ({}, PandasCursor, {}, {"na_values": ["NA"]}, "na_values"),
+        # The values of a column, under its name.
+        ({}, PandasCursor, {}, {"na_values": {"": ["NA"]}}, "na_values"),
         ({}, PandasCursor, {}, {"keep_default_na": True}, "keep_default_na"),
         ({}, PandasCursor, {}, {"quoting": 0}, "quoting"),
         ({}, PandasCursor, {"engine": "c"}, {}, "engine"),
@@ -586,16 +588,25 @@ def test_auto_reads_get_query_result_stream_with_pandas_options_that_apply(na_va
 @pytest.mark.parametrize("result_fetcher", ["auto", "GetQueryResultStream"])
 @pytest.mark.parametrize("cursor_class", [ArrowCursor, PandasCursor, PolarsCursor])
 def test_stream_ignores_type_hints_as_the_cursor_does(cursor_class, result_fetcher):
-    # These cursors ignore result_set_type_hints when they read GetQueryResults too.
+    # These cursors ignore result_set_type_hints when they read GetQueryResults too:
+    # the integers in the array are not read as the hint says.
+    sink = io.BytesIO()
+    batch = pa.record_batch([pa.array([[1, 2]], pa.list_(pa.int32()))], names=["a"])
+    with pa.ipc.new_stream(sink, batch.schema) as writer:
+        writer.write_batch(batch)
     conn = _connection()
     cursor = conn.cursor(cursor_class)
-    with _answered(conn, None, engine_version=ATHENA_DUCKDB) as requests:
+    with _answered(
+        conn, None, engine_version=ATHENA_DUCKDB, stream_data=sink.getvalue()
+    ) as requests:
         cursor.execute(
-            "SELECT 1", result_fetcher=result_fetcher, result_set_type_hints={"a": "varchar"}
+            "SELECT 1",
+            result_fetcher=result_fetcher,
+            result_set_type_hints={"a": "array(varchar)"},
         )
-        values = _fetched_values(cursor)
+        values = [list(row[0]) for row in cursor.fetchall()]
     assert _row_source(requests) == "GetQueryResultStream"
-    assert values == [(1,), (2,)]
+    assert values == [[1, 2]]
 
 
 def test_one_shot_na_values_count_as_given():
@@ -673,12 +684,12 @@ class _EarlierAioResultSet(AthenaAioResultSet):
 
 
 @pytest.mark.parametrize(
-    ("cursor_class", "result_set_class"),
-    [(Cursor, _EarlierResultSet), (DictCursor, _ForwardingDictResultSet)],
+    ("cursor_class", "result_set_class", "expected"),
+    [(Cursor, _EarlierResultSet, [(1,)]), (DictCursor, _ForwardingDictResultSet, [{"a": 1}])],
 )
 @pytest.mark.parametrize("engine_version", [ATHENA_ENGINE_VERSION_3, ATHENA_DUCKDB])
 def test_result_set_class_with_earlier_parameters_reads_get_query_results(
-    cursor_class, result_set_class, engine_version
+    cursor_class, result_set_class, expected, engine_version
 ):
     # Without the settings of the cursor, the result set cannot tell whether its
     # converter applies to the stream, and reads the rows as before.
@@ -689,7 +700,7 @@ def test_result_set_class_with_earlier_parameters_reads_get_query_results(
         cursor.execute("SELECT 1")
         rows = cursor.fetchall()
     assert _row_source(requests) == "GetQueryResults"
-    assert len(rows) == 1
+    assert rows == expected
 
 
 class _StreamAioResultSet(AthenaAioResultSet):
