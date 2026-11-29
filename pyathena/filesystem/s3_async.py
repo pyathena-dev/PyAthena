@@ -2527,7 +2527,7 @@ class AioS3StreamedFile(AbstractAsyncStreamedFile):
       conditional on the ETag of the object, and on its version when the
       filesystem is version-aware. Only ``read()`` reads: ``readline()``,
       ``readinto()``, the other line and buffer reads, and iteration raise
-      ``io.UnsupportedOperation``.
+      ``io.UnsupportedOperation``, as ``writelines()`` does.
     - A write buffers the data, and uploads each full block as a part of a
       multipart upload, with at most ``max_workers`` parts, including the
       part copies of an append, in flight. A write that would submit another
@@ -3290,15 +3290,18 @@ class AioS3StreamedFile(AbstractAsyncStreamedFile):
             file.seek(loc)
         return file
 
-    def _unsupported_read(self, *args: Any, **kwargs: Any) -> NoReturn:
-        """Not supported, since a read is a coroutine.
+    def _unsupported(self, *args: Any, **kwargs: Any) -> NoReturn:
+        """Not supported, since a read and a write are coroutines.
 
         Raises:
-            io.UnsupportedOperation: Always; use ``await read()``.
+            io.UnsupportedOperation: Always; use ``await read()`` or
+                ``await write()``.
         """
         raise UnsupportedOperation(
-            "AioS3StreamedFile reads only with 'await read()': its line and buffer "
-            "reads and iteration are not supported."
+            "AioS3StreamedFile reads and writes only with 'await read()' and "
+            "'await write()': its line and buffer reads, writelines(), and "
+            "iteration are not supported."
         )
 
-    readinto = readinto1 = readuntil = readline = readlines = __next__ = _unsupported_read
+    readinto = readinto1 = readuntil = readline = readlines = __next__ = _unsupported
+    writelines = _unsupported
