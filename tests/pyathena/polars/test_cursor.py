@@ -820,6 +820,7 @@ class TestPolarsCursor:
         assert chunks[0].schema == whole.schema
         assert chunks[0].equals(whole)
 
+    @pytest.mark.usefixtures("aws_test_schema")
     def test_iter_chunks_data_consistency(self):
         """Test that chunked and regular reading produce the same data."""
         with contextlib.closing(connect(schema_name=ENV.schema)) as conn:
@@ -1010,6 +1011,7 @@ class TestPolarsCursor:
             polars_cursor.fetchall()
 
     @pytest.mark.skipif(not ENV.managed_work_group, reason="AWS_ATHENA_MANAGED_WORKGROUP not set")
+    @pytest.mark.usefixtures("aws_test_schema")
     def test_managed_results_match_result_file(self):
         """Managed results have the types and values of the CSV result file.
 

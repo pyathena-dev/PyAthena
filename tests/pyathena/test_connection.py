@@ -7,7 +7,6 @@
 
 import contextlib
 import inspect
-import os
 import re
 import threading
 from concurrent.futures import ThreadPoolExecutor
@@ -216,21 +215,6 @@ def _connection(**kwargs: Any) -> Connection[Any]:
         aws_secret_access_key="secret_key",
         **kwargs,
     )
-
-
-@pytest.fixture
-def isolated_aws_config(monkeypatch, tmp_path):
-    """Hide the developer's AWS environment variables and config files.
-
-    Args:
-        monkeypatch: The pytest monkeypatch fixture.
-        tmp_path: The pytest temporary directory, holding no config files.
-    """
-    for key in list(os.environ):
-        if key.startswith("AWS_"):
-            monkeypatch.delenv(key)
-    monkeypatch.setenv("AWS_CONFIG_FILE", str(tmp_path / "config"))
-    monkeypatch.setenv("AWS_SHARED_CREDENTIALS_FILE", str(tmp_path / "credentials"))
 
 
 @pytest.fixture

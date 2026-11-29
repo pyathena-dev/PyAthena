@@ -4292,7 +4292,7 @@ class TestAioS3FileSystem:
             assert fs._sync_fs not in S3FileSystem._cache.values()
 
     @pytest.fixture(scope="class")
-    def fs(self):
+    def fs(self, aws_test_schema):
         fs = s3_filesystem(connect(), AioS3FileSystem)
         yield fs
         fs.close()

@@ -128,6 +128,7 @@ class TestAsyncCursor:
             AthenaQueryExecution.STATE_CANCELLED,
         ]
 
+    @pytest.mark.usefixtures("aws_test_schema")
     def test_on_poll(self):
         """on_poll fires during async polling (issue #723 example)."""
         states = []

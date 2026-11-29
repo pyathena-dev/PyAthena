@@ -45,6 +45,7 @@ class TestGlueMetadataClient:
         not ENV.s3tables_catalog,
         reason="AWS_ATHENA_S3_TABLES_CATALOG is not configured",
     )
+    @pytest.mark.usefixtures("aws_test_schema")
     def test_reads_s3_tables_catalog(self):
         # A table of its own, so a rerun of this test starts clean. Listing the
         # bucket's namespaces is left out: other sessions create and delete
@@ -84,9 +85,12 @@ class TestGlueMetadataClient:
 
         assert glue.reachable
 
+    @pytest.mark.usefixtures("isolated_aws_config")
     def test_client_leaves_out_athena_endpoint(self):
         with connect(
             region_name=ENV.region_name,
+            aws_access_key_id="access_key",
+            aws_secret_access_key="secret_key",
             endpoint_url=f"https://athena.{ENV.region_name}.amazonaws.com",
             # Athena's API version, which Glue does not have.
             api_version="2017-05-18",

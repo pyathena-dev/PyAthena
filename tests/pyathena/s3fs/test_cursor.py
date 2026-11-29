@@ -247,6 +247,7 @@ class TestS3FSCursor:
         s3fs_cursor.execute(f"SELECT * FROM {empty_table}")
         assert sorted(s3fs_cursor.fetchall()) == rows
 
+    @pytest.mark.usefixtures("aws_test_schema")
     def test_on_start_query_execution_execute(self):
         callback_query_id = None
 
