@@ -1189,7 +1189,7 @@ class AthenaResultSet(CursorIterator):
         rows: list[dict[str, Any]],
         converter: Converter | None = None,
     ) -> list[tuple[Any | None, ...] | dict[Any, Any | None]]:
-        conv = converter or self._converter
+        conv = converter if converter is not None else self._converter
         names, types = self._get_column_names_and_types(metadata)
         hints = self._column_type_hints or repeat(None)
         return [
@@ -1459,7 +1459,8 @@ class AthenaResultSet(CursorIterator):
         metadata = self._metadata
         if metadata is None:
             raise ProgrammingError("Metadata is not available.")
-        converter = converter or DefaultTypeConverter()
+        if converter is None:
+            converter = DefaultTypeConverter()
         all_rows: list[tuple[Any | None, ...]] = []
         for rows, offset in self._iter_all_row_pages():
             all_rows.extend(
@@ -1590,7 +1591,7 @@ class AthenaDictResultSet(AthenaResultSet):
         rows: list[dict[str, Any]],
         converter: Converter | None = None,
     ) -> list[tuple[Any | None, ...] | dict[Any, Any | None]]:
-        conv = converter or self._converter
+        conv = converter if converter is not None else self._converter
         names, types = self._get_column_names_and_types(metadata)
         hints = self._column_type_hints or repeat(None)
         return [

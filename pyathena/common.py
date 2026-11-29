@@ -416,11 +416,11 @@ class BaseCursor(metaclass=ABCMeta):
         """Get the arguments of a result set that tell it where to read the rows from.
 
         ``result_fetcher`` is left out for ``"auto"``, the default of the result sets.
-        The arguments for ``GetQueryResultStream``, which are ``stream_converter`` and
-        whether the converters were given, are passed with ``"GetQueryResultStream"``,
-        and with ``"auto"`` when every receiver takes them. A custom result set class
-        with the earlier parameters therefore still serves the queries that do not
-        choose a result fetcher.
+        ``stream_converter`` is passed with ``"GetQueryResultStream"``, and whether
+        the converters were given is passed with it when every receiver takes it;
+        under ``"auto"``, both are passed only then. A custom result set class with
+        the earlier parameters therefore still serves the queries that do not choose
+        a result fetcher, and does not read the stream under ``"auto"``.
 
         Args:
             options: The execution options of the query.
@@ -431,16 +431,21 @@ class BaseCursor(metaclass=ABCMeta):
             The keyword arguments.
         """
         result_fetcher = self._get_result_fetcher(options)
+        if result_fetcher not in ("auto", "GetQueryResultStream"):
+            return {"result_fetcher": result_fetcher}
         arguments: dict[str, Any] = (
             {} if result_fetcher == "auto" else {"result_fetcher": result_fetcher}
         )
-        if result_fetcher == "GetQueryResultStream" or (
-            result_fetcher == "auto"
-            and "GetQueryResultStream" in self._result_fetchers
-            and all(accepts_keyword(r, "_converter_given") for r in receivers)
+        settings = all(accepts_keyword(r, "_converter_given") for r in receivers)
+        # A forced stream needs the stream converter; "auto" passes it only with the
+        # settings, without which the result set does not read the stream.
+        if result_fetcher == "auto" and not (
+            settings and "GetQueryResultStream" in self._result_fetchers
         ):
+            return arguments
+        arguments["stream_converter"] = self._stream_converter
+        if settings:
             arguments.update(
-                stream_converter=self._stream_converter,
                 _converter_given=self._converter_given,
                 _stream_converter_given=self._stream_converter_given,
             )

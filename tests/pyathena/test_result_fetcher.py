@@ -39,7 +39,7 @@ from pyathena.pandas.converter import DefaultPandasTypeConverter
 from pyathena.pandas.cursor import PandasCursor
 from pyathena.polars.async_cursor import AsyncPolarsCursor
 from pyathena.polars.cursor import PolarsCursor
-from pyathena.result_set import AthenaResultSet
+from pyathena.result_set import AthenaDictResultSet, AthenaResultSet
 from pyathena.s3fs.async_cursor import AsyncS3FSCursor
 from pyathena.s3fs.cursor import S3FSCursor
 from pyathena.stream.converter import StreamConverter
@@ -570,24 +570,31 @@ def test_auto_reads_get_query_result_stream_with_a_converter_and_a_stream_conver
     assert rows == [(-1,), (-2,)]
 
 
-def test_auto_reads_get_query_result_stream_with_pandas_options_that_apply():
-    # The CSV options at their defaults, and dtype_backend, which the stream applies.
+@pytest.mark.parametrize("na_values", [[""], ""])
+def test_auto_reads_get_query_result_stream_with_pandas_options_that_apply(na_values):
+    # The CSV options at their defaults, also as a string, as pandas reads one, and
+    # dtype_backend, which the stream applies.
     conn = _connection()
     cursor = conn.cursor(PandasCursor, engine="auto")
     with _answered(conn, None, engine_version=ATHENA_DUCKDB) as requests:
-        df = cursor.execute("SELECT 1", na_values=[""], dtype_backend="pyarrow").as_pandas()
+        df = cursor.execute("SELECT 1", na_values=na_values, dtype_backend="pyarrow").as_pandas()
     assert _row_source(requests) == "GetQueryResultStream"
     assert str(df["a"].dtype) == "int32[pyarrow]"
 
 
+@pytest.mark.parametrize("result_fetcher", ["auto", "GetQueryResultStream"])
 @pytest.mark.parametrize("cursor_class", [ArrowCursor, PandasCursor, PolarsCursor])
-def test_auto_reads_get_query_result_stream_with_type_hints_that_the_cursor_ignores(cursor_class):
+def test_stream_ignores_type_hints_as_the_cursor_does(cursor_class, result_fetcher):
     # These cursors ignore result_set_type_hints when they read GetQueryResults too.
     conn = _connection()
     cursor = conn.cursor(cursor_class)
     with _answered(conn, None, engine_version=ATHENA_DUCKDB) as requests:
-        cursor.execute("SELECT 1", result_set_type_hints={0: "integer"})
+        cursor.execute(
+            "SELECT 1", result_fetcher=result_fetcher, result_set_type_hints={"a": "varchar"}
+        )
+        values = _fetched_values(cursor)
     assert _row_source(requests) == "GetQueryResultStream"
+    assert values == [(1,), (2,)]
 
 
 def test_one_shot_na_values_count_as_given():
@@ -636,6 +643,11 @@ class _EarlierResultSet(AthenaResultSet):
         )
 
 
+class _ForwardingDictResultSet(AthenaDictResultSet, _EarlierResultSet):
+    """A dict result set class whose constructor passes its arguments on to one with
+    the parameters of PyAthena 4."""
+
+
 class _EarlierAioResultSet(AthenaAioResultSet):
     """An aio result set class whose factory has the parameters of PyAthena 4."""
 
@@ -659,17 +671,75 @@ class _EarlierAioResultSet(AthenaAioResultSet):
         )
 
 
-def test_result_set_class_with_earlier_parameters_reads_get_query_results():
+@pytest.mark.parametrize(
+    ("cursor_class", "result_set_class"),
+    [(Cursor, _EarlierResultSet), (DictCursor, _ForwardingDictResultSet)],
+)
+@pytest.mark.parametrize("engine_version", [ATHENA_ENGINE_VERSION_3, ATHENA_DUCKDB])
+def test_result_set_class_with_earlier_parameters_reads_get_query_results(
+    cursor_class, result_set_class, engine_version
+):
     # Without the settings of the cursor, the result set cannot tell whether its
     # converter applies to the stream, and reads the rows as before.
     conn = _connection()
-    cursor = conn.cursor(converter=DefaultTypeConverter())
-    cursor._result_set_class = _EarlierResultSet
-    with _answered(conn, None, engine_version=ATHENA_DUCKDB) as requests:
+    cursor = conn.cursor(cursor_class, converter=DefaultTypeConverter())
+    cursor._result_set_class = result_set_class
+    with _answered(conn, None, engine_version=engine_version) as requests:
         cursor.execute("SELECT 1")
         rows = cursor.fetchall()
     assert _row_source(requests) == "GetQueryResults"
-    assert rows == [(1,)]
+    assert len(rows) == 1
+
+
+class _StreamAioResultSet(AthenaAioResultSet):
+    """An aio result set class whose factory takes the stream converter, but not
+    the settings of the cursor."""
+
+    @classmethod
+    async def create(
+        cls,
+        connection,
+        converter,
+        query_execution,
+        arraysize,
+        retry_config,
+        result_set_type_hints=None,
+        result_fetcher="auto",
+        stream_converter=None,
+    ):
+        return await super().create(
+            connection,
+            converter,
+            query_execution,
+            arraysize,
+            retry_config,
+            result_set_type_hints=result_set_type_hints,
+            result_fetcher=result_fetcher,
+            stream_converter=stream_converter,
+        )
+
+
+async def test_aio_result_set_factory_without_settings_reads_forced_stream():
+    conn = _connection(AioConnection)
+    cursor = conn.cursor(AioCursor)
+    cursor._result_set_class = _StreamAioResultSet
+    with _answered(conn, None, engine_version=ATHENA_DUCKDB) as requests:
+        await cursor.execute("SELECT 1", result_fetcher="GetQueryResultStream")
+        rows = await cursor.fetchall()
+    assert _row_source(requests) == "GetQueryResultStream"
+    assert rows == [(1,), (2,)]
+
+
+def test_falsy_converter_reads_get_query_results_rows():
+    # A converter given is used whatever its truth value, as for the result file.
+    converter = _FalsyConverter()
+    converter.set("integer", lambda v: -int(v))
+    conn = _connection()
+    cursor = conn.cursor(S3FSCursor, converter=converter)
+    with _answered(conn, None, engine_version=ATHENA_DUCKDB):
+        cursor.execute("SELECT 1")
+        rows = cursor.fetchall()
+    assert rows == [(-1,)]
 
 
 @pytest.mark.parametrize(

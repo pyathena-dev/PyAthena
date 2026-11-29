@@ -2337,9 +2337,10 @@ class AthenaPandasResultSet(AthenaResultSet):
         """
         csv_options = {
             "keep_default_na": self._keep_default_na is not False,
-            # Read without consuming a one-shot iterable, which counts as given.
-            "na_values": not isinstance(self._na_values, Collection)
-            or tuple(self._na_values) != ("",),
+            # Read without consuming a one-shot iterable, which counts as given; a
+            # string is one value, as for pandas.
+            "na_values": self._na_values != ""
+            and (not isinstance(self._na_values, Collection) or tuple(self._na_values) != ("",)),
             "quoting": self._quoting != 1,
             "engine": self._engine != "auto",
         }
