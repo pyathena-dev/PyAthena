@@ -8289,39 +8289,44 @@ class TestS3FileSystem:
             return {}
 
         fs.core.call = mock.MagicMock(side_effect=call)
-        for abort in ("clear", "discard"):
-            fs._listing_cache.put_listing(f"{bucket}/dir", "/", listing)
-            if abort == "clear":
-                fs.clear_multipart_uploads(f"s3://{bucket}/dir/upload/key")
-                assert (fs._listing_cache.get_listing(f"{bucket}/dir", "/") is None) is evicted
-            else:
-                file = fs.open(f"s3://{bucket}/dir/upload/key", "wb", block_size=4)
+
+        def run():
+            for abort in ("clear", "discard"):
+                fs._listing_cache.put_listing(f"{bucket}/dir", "/", listing)
+                if abort == "clear":
+                    fs.clear_multipart_uploads(f"s3://{bucket}/dir/upload/key")
+                    assert (fs._listing_cache.get_listing(f"{bucket}/dir", "/") is None) is evicted
+                else:
+                    file = fs.open(f"s3://{bucket}/dir/upload/key", "wb", block_size=4)
+                    file.write(b"abcdefgh")
+                    file.flush()
+                    assert (fs._listing_cache.get_listing(f"{bucket}/dir", "/") is None) is evicted
+                    fs._listing_cache.put_listing(f"{bucket}/dir", "/", listing)
+                    file.discard()
+                    assert (fs._listing_cache.get_listing(f"{bucket}/dir", "/") is None) is evicted
+                    # Discarding again aborts nothing and keeps the listings.
+                    fs._listing_cache.put_listing(f"{bucket}/dir", "/", listing)
+                    file.discard()
+                    assert fs._listing_cache.get_listing(f"{bucket}/dir", "/") == listing
+                    # A discarded write is not committed by the close.
+                    with pytest.raises(S3MultipartStateError):
+                        file.close()
+            aborted = [
+                c.kwargs["UploadId"]
+                for c in fs.core.call.call_args_list
+                if c.args[0].__name__ == "abort_multipart_upload"
+            ]
+            assert aborted == ["u1", "u2"]
+            # A committed write keeps the listings when it is discarded, as the
+            # discard aborts nothing.
+            with fs.open(f"s3://{bucket}/dir/upload/key", "wb", block_size=4) as file:
                 file.write(b"abcdefgh")
-                file.flush()
-                assert (fs._listing_cache.get_listing(f"{bucket}/dir", "/") is None) is evicted
-                fs._listing_cache.put_listing(f"{bucket}/dir", "/", listing)
-                file.discard()
-                assert (fs._listing_cache.get_listing(f"{bucket}/dir", "/") is None) is evicted
-                # Discarding again aborts nothing and keeps the listings.
-                fs._listing_cache.put_listing(f"{bucket}/dir", "/", listing)
-                call_bounded(file.discard)
-                assert fs._listing_cache.get_listing(f"{bucket}/dir", "/") == listing
-                # A discarded write is not committed by the close.
-                with pytest.raises(S3MultipartStateError):
-                    file.close()
-        aborted = [
-            c.kwargs["UploadId"]
-            for c in fs.core.call.call_args_list
-            if c.args[0].__name__ == "abort_multipart_upload"
-        ]
-        assert aborted == ["u1", "u2"]
-        # A committed write keeps the listings when it is discarded, as the
-        # discard aborts nothing.
-        with fs.open(f"s3://{bucket}/dir/upload/key", "wb", block_size=4) as file:
-            file.write(b"abcdefgh")
-        fs._listing_cache.put_listing(f"{bucket}/dir", "/", listing)
-        file.discard()
-        assert fs._listing_cache.get_listing(f"{bucket}/dir", "/") == listing
+            fs._listing_cache.put_listing(f"{bucket}/dir", "/", listing)
+            file.discard()
+            assert fs._listing_cache.get_listing(f"{bucket}/dir", "/") == listing
+
+        # Bounded, so that a regression that blocks a discard fails the test.
+        call_bounded(run)
 
     @pytest.mark.parametrize(
         ("code", "exception"),
