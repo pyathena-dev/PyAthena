@@ -515,7 +515,6 @@ class _FalsyConverter(DefaultTypeConverter):
         # A converter given is given, whatever its truth value.
         ({}, Cursor, {"converter": _FalsyConverter()}, {}, "converter of the cursor"),
         ({}, Cursor, {}, {"result_set_type_hints": {"a": "integer"}}, "result_set_type_hints"),
-        ({}, ArrowCursor, {}, {"result_set_type_hints": {0: "integer"}}, "result_set_type_hints"),
         (
             {},
             PandasCursor,
@@ -579,6 +578,16 @@ def test_auto_reads_get_query_result_stream_with_pandas_options_that_apply():
         df = cursor.execute("SELECT 1", na_values=[""], dtype_backend="pyarrow").as_pandas()
     assert _row_source(requests) == "GetQueryResultStream"
     assert str(df["a"].dtype) == "int32[pyarrow]"
+
+
+@pytest.mark.parametrize("cursor_class", [ArrowCursor, PandasCursor, PolarsCursor])
+def test_auto_reads_get_query_result_stream_with_type_hints_that_the_cursor_ignores(cursor_class):
+    # These cursors ignore result_set_type_hints when they read GetQueryResults too.
+    conn = _connection()
+    cursor = conn.cursor(cursor_class)
+    with _answered(conn, None, engine_version=ATHENA_DUCKDB) as requests:
+        cursor.execute("SELECT 1", result_set_type_hints={0: "integer"})
+    assert _row_source(requests) == "GetQueryResultStream"
 
 
 def test_one_shot_na_values_count_as_given():

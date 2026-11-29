@@ -37,7 +37,8 @@ A result read from ``GetQueryResultStream``, whether forced or chosen by ``"auto
 raises ``ProgrammingError`` when the cursor has settings that apply only to
 ``GetQueryResults`` or to result files: a ``converter`` given to the connection or
 the cursor, even an instance of the default class, unless a row cursor was given a
-``stream_converter`` too; ``result_set_type_hints``; and the read options of the
+``stream_converter`` too; ``result_set_type_hints`` of the cursors that apply them
+(``Cursor``, ``DictCursor``, and their variants); and the read options of the
 pandas and Polars cursors other than ``dtype_backend`` of the pandas cursors,
 including ``keep_default_na``, ``na_values``, ``quoting``, and ``engine`` of the
 pandas cursors at values other than their defaults. The error is raised when the

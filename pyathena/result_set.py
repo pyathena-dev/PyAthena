@@ -412,7 +412,9 @@ class AthenaResultSet(CursorIterator):
         {"GetQueryResults", "GetQueryResultStream"}
     )
     # Whether the values read from GetQueryResultStream are converted with the
-    # stream converter; the result sets that read frames read them with Arrow.
+    # stream converter, and those read from GetQueryResults with the type hints; the
+    # result sets of ArrowCursor, PandasCursor, and PolarsCursor read tables with
+    # their own types, and use neither.
     _reads_stream_converter: ClassVar[bool] = True
 
     def __init__(
@@ -875,14 +877,15 @@ class AthenaResultSet(CursorIterator):
                 cursor.
 
         Raises:
-            ProgrammingError: If there are type hints, or the converter was given
-                and the values are not converted with a stream converter that was
-                given too.
+            ProgrammingError: If the converter was given and the values are not
+                converted with a stream converter that was given too, or there are
+                type hints that the result set would apply to ``GetQueryResults``.
         """
         settings = []
         if converter_given and not (stream_converter_given and self._reads_stream_converter):
             settings.append("converter")
-        if result_set_type_hints:
+        # The result sets that read tables ignore the type hints wherever they read.
+        if result_set_type_hints and self._reads_stream_converter:
             settings.append("result_set_type_hints")
         if settings:
             raise ProgrammingError(
