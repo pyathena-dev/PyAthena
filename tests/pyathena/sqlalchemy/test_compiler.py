@@ -37,7 +37,7 @@ from sqlalchemy.engine.url import make_url
 from sqlalchemy.ext.compiler import compiles
 from sqlalchemy.orm import aliased, declarative_base
 from sqlalchemy.sql import literal, literal_column, operators
-from sqlalchemy.sql.compiler import FROM_LINTING
+from sqlalchemy.sql.compiler import FROM_LINTING, SQLCompiler
 from sqlalchemy.sql.ddl import CreateTable, DropTable
 
 from pyathena.formatter import DefaultParameterFormatter
@@ -869,8 +869,9 @@ class TestAthenaStatementCompiler:
             "SELECT sq.id FROM (SELECT events.id AS id FROM events) AS sq FOR VERSION AS OF 1"
         )
 
-    def test_time_travel_hint_with_positional_delegation(self):
-        # Compiler extensions may delegate with SQLAlchemy's positional parameters.
+    def test_time_travel_hint_with_compiler_extensions(self):
+        # Extensions may delegate with SQLAlchemy's positional parameters, or
+        # follow the Athena compiler in the MRO with keyword-only hooks.
         class AliasDelegatingCompiler(self.dialect.statement_compiler):
             def visit_alias(
                 self, alias, asfrom=False, ashint=False, iscrud=False, fromhints=None, **kw
@@ -883,12 +884,25 @@ class TestAthenaStatementCompiler:
             ):
                 return super().visit_table(table, asfrom, iscrud, ashint, fromhints, **kw)
 
+        class KeywordHooks(SQLCompiler):
+            def visit_alias(self, alias, **kw):
+                return super().visit_alias(alias, **kw)
+
+            def visit_table(self, table, **kw):
+                return super().visit_table(table, **kw)
+
+        class KeywordHookCompiler(self.dialect.statement_compiler, KeywordHooks):
+            pass
+
         alias = Table("events", MetaData(), Column("id", Integer)).alias("a")
         statement = select(alias.c.id).with_hint(alias, "FOR VERSION AS OF 1")
-        for compiler in (AliasDelegatingCompiler, TableDelegatingCompiler):
+        for compiler in (AliasDelegatingCompiler, TableDelegatingCompiler, KeywordHookCompiler):
             assert compiler(self.dialect, statement).string.endswith(
                 "\nFROM events FOR VERSION AS OF 1 AS a"
-            )
+            ), compiler.__name__
+            assert compiler(self.dialect, select(alias.c.id)).string.endswith(
+                "\nFROM events AS a"
+            ), compiler.__name__
 
     def test_time_travel_hint_of_alias_applies_schema_translate_map(self):
         engine, calls = recording_engine()
