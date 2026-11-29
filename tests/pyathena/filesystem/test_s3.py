@@ -757,8 +757,8 @@ class TestS3FileSystem:
         recorded = {u: threading.Event() for u in ("gone", "late", "early")}
         record = _S3Batch._record
 
-        def recording(batch, error):
-            record(batch, error)
+        def recording(batch, future, error):
+            record(batch, future, error)
             if error is not None:
                 recorded[str(error)].set()
 

@@ -212,7 +212,10 @@ The requests that the files and operations of a filesystem run in parallel (rang
 reads, parts, part copies, the ACLs of a recursive `chmod`, the DeleteObjects batches of
 `rm`, and the aborts of `clear_multipart_uploads`) share one request pool of the
 filesystem, with `max_workers` threads. Each file or operation runs at most its own
-`max_workers` requests at once in that pool. The `max_workers` of the filesystem
+`max_workers` requests at once in that pool. A request submitted from a thread of the
+pool, such as when garbage collection closes a file in that thread, runs in that thread
+without counting toward the limit, so that the thread does not wait for a place that it
+holds. The `max_workers` of the filesystem
 defaults to the `max_pool_connections` of its S3 client: 10 unless configured, or that
 of the given `client`, such as the client of the connection. A client that the
 filesystem builds takes its `max_pool_connections` from `max_workers` unless
