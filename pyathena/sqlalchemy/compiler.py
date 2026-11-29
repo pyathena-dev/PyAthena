@@ -1189,18 +1189,15 @@ class AthenaStatementCompiler(SQLCompiler):
             The rendered alias.
         """
         hint = fromhints.get(alias) if fromhints else None
-        element = alias.element
-        while isinstance(element, Alias):
-            element = element.element
-        if (
-            hint is not None
-            and isinstance(element, TableClause)
-            and hint.upper().startswith(self._TIME_TRAVEL_HINTS)
-        ):
-            # Removed by key: an ORM alias is an annotated copy that is equal to the key.
-            fromhints = dict(fromhints)
-            del fromhints[alias]
-            kw["time_travel_hint"] = hint
+        if hint is not None and hint.upper().startswith(self._TIME_TRAVEL_HINTS):
+            element = alias.element
+            while isinstance(element, Alias):
+                element = element.element
+            if isinstance(element, TableClause):
+                # Removed by key: an ORM alias is an annotated copy that is equal to the key.
+                fromhints = dict(fromhints)
+                del fromhints[alias]
+                kw["time_travel_hint"] = hint
         return super().visit_alias(alias, fromhints=fromhints, **kw)
 
     @override
@@ -1217,7 +1214,7 @@ class AthenaStatementCompiler(SQLCompiler):
             The rendered table.
         """
         if time_travel_hint is not None:
-            fromhints = {**(fromhints or {}), table: time_travel_hint}
+            fromhints = {table: time_travel_hint}
         return super().visit_table(table, fromhints=fromhints, **kw)
 
 
