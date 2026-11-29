@@ -1342,10 +1342,9 @@ class AioS3FileSystem(AsyncFileSystem):
     async def _du(self, path, total=True, maxdepth=None, **kwargs):
         """Return the sizes of the objects below a path, as fsspec's ``_du()`` does.
 
-        Unlike fsspec, which looks up each path that ``find()`` returns, the
-        sizes are those of the entries that ``find()`` lists in a thread of
-        the filesystem, named as in :meth:`S3FileSystem.du`, with no further
-        request.
+        Runs :meth:`S3FileSystem.du` in a thread of the filesystem, which
+        takes the sizes from the entries that ``find()`` lists, unlike
+        fsspec, which looks up each path that ``find()`` returns.
 
         Args:
             path: The path to search under.
@@ -1353,17 +1352,15 @@ class AioS3FileSystem(AsyncFileSystem):
                 sizes by name.
             maxdepth: Maximum number of levels to descend, at least 1 (None
                 for unlimited).
-            **kwargs: Additional arguments passed to ``find()``.
+            **kwargs: Additional arguments of :meth:`S3FileSystem.du`, such
+                as ``withdirs``.
 
         Returns:
             The total size, or the sizes by name.
         """
-        found = await self._thread_pool.run(self._sync_fs._find, path, maxdepth=maxdepth, **kwargs)
-        sizes: dict[str, int] = {}
-        for entry in found:
-            name = entry.to_path().name
-            sizes[name] = sizes.get(name, 0) + entry["size"]
-        return sum(sizes.values()) if total else sizes
+        return await self._thread_pool.run(
+            self._sync_fs.du, path, total=total, maxdepth=maxdepth, **kwargs
+        )
 
     async def _cat_ranges(
         self,

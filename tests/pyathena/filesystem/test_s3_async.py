@@ -539,6 +539,8 @@ class TestAioS3FileSystem:
             ("_created", "created", ("s3://bucket/key",), {}),
             ("_modified", "modified", ("s3://bucket/key",), {}),
             ("_tree", "tree", ("s3://bucket/dir",), {"recursion_limit": 1, "display_size": True}),
+            # GH-1519: _du() runs du(), which includes the bucket with withdirs.
+            ("_du", "du", ("s3://bucket",), {"total": False, "withdirs": True}),
         ],
     )
     @pytest.mark.asyncio
@@ -650,6 +652,13 @@ class TestAioS3FileSystem:
                     "first": False,
                     "indent_size": 2,
                 },
+                True,
+            ),
+            (
+                "_du",
+                "du",
+                ("s3://bucket",),
+                {"total": False, "maxdepth": 1, "withdirs": True},
                 True,
             ),
         ],
@@ -929,13 +938,6 @@ class TestAioS3FileSystem:
                 {"bucket/a/x": b"aa", "bucket/a/x?versionId=v1": b"aa"},
                 [("get_object", "a/x", None), ("get_object", "a/x?versionId=v1", None)],
                 id="cat",
-            ),
-            pytest.param(
-                # GH-1519: the sizes are those of the listed keys, with no lookup.
-                lambda fs: fs._du("s3://bucket/a", total=False),
-                {"bucket/a/x": 2, "bucket/a/x?versionId=v1": 2},
-                [],
-                id="du",
             ),
         ],
     )
@@ -1306,6 +1308,33 @@ class TestAioS3FileSystem:
         # The waiting wrapper was cancelled, and waited for, before _put() raised.
         assert stopped == ["bucket/up/x"]
         assert store == set()
+
+    @pytest.mark.asyncio
+    async def test_du_cancellation_sends_no_further_request(self):
+        # GH-1519: du() looks up a bucket that withdirs includes before it
+        # lists the keys, so a cancellation during the listing sends nothing
+        # more.
+        fs = AioS3FileSystem(
+            key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
+        )
+        _, requests = serve_s3_keys(fs._sync_fs, {"a/x", "a/y"})
+        serve = fs._sync_fs._core.call
+        started, release = threading.Event(), threading.Event()
+
+        def call(method, **request):
+            if getattr(method, "__name__", "") == "list_objects_v2" and not started.is_set():
+                started.set()
+                release.wait(EVENT_TIMEOUT)
+            return serve(method, **request)
+
+        fs.core.call = call
+        task = asyncio.ensure_future(fs._du("s3://bucket", withdirs=True))
+        assert await asyncio.to_thread(started.wait, EVENT_TIMEOUT)
+        task.cancel()
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await await_bounded(task)
+        assert [name for name, _ in requests] == ["head_bucket", "list_objects_v2"]
 
     @pytest.mark.parametrize("path", ["s3://bucket/dir", None])
     def test_invalidate_cache(self, path):

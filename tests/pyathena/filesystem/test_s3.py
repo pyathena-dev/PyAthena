@@ -1495,6 +1495,38 @@ class TestS3FileSystem:
             "bucket/d//x": 2,
         }
 
+    @pytest.mark.parametrize(
+        ("keys", "expected"),
+        [
+            pytest.param(set(), {"bucket": 0}, id="empty"),
+            pytest.param({"x"}, {"bucket": 0, "bucket/x": 2}, id="not-empty"),
+        ],
+    )
+    def test_du_withdirs_includes_the_bucket(self, keys, expected):
+        # GH-1519: as a directory at the path, which find() leaves out.
+        fs = S3FileSystem(
+            key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
+        )
+        serve_s3_keys(fs, keys)
+        assert fs.du("s3://bucket", total=False, withdirs=True) == expected
+
+    def test_du_withdirs_leaves_out_a_path_that_it_cannot_look_up(self):
+        # GH-1519: as fsspec's du() does with isdir(), the path is not added
+        # when its lookup fails, and the listing is still counted.
+        fs = S3FileSystem(
+            key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
+        )
+        serve_s3_keys(fs, {"x"})
+        serve = fs.core.call
+
+        def call(method, **request):
+            if getattr(method, "__name__", method) == "head_bucket":
+                raise PermissionError("bucket")
+            return serve(method, **request)
+
+        fs.core.call = call
+        assert fs.du("s3://bucket", total=False, withdirs=True) == {"bucket/x": 2}
+
     # The key "a/x" and a key that a string path would name as its null
     # version, which a move compares with the key itself.
     NULL_KEYS = ("a/x", "a/x?versionId=null")
