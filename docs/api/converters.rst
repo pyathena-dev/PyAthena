@@ -35,7 +35,7 @@ SQL Literals
 ------------
 
 These functions render a Python value as an Athena SQL literal, or, for NaN and infinity in
-``double_literal``, as a function call such as ``nan()``.
+``double_literal``, as an expression such as ``nan()`` or ``-infinity()``.
 The string literal functions do not double ``%``.
 
 .. autofunction:: pyathena.formatter.trino_string_literal
