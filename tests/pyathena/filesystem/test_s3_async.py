@@ -3972,6 +3972,32 @@ class TestAioS3FileSystem:
         await fs._cp_file("s3://bucket/src", "s3://bucket/dst")
         fs.core.call.assert_not_called()
 
+    @pytest.mark.parametrize(
+        ("keys", "path1", "looked_up", "copied", "raises"),
+        [
+            # A folder marker, which was looked up as "dir" and skipped as
+            # the directory.
+            ({"dir/", "dir/a"}, "s3://bucket/dir/", "dir/", [("dir/", None, "dst")], None),
+            # An object "k" without "k/", which was looked up as "k" and
+            # then copied as "k/".
+            ({"k"}, "s3://bucket/k/", "k/", [], FileNotFoundError),
+        ],
+    )
+    @pytest.mark.asyncio
+    async def test_cp_file_looks_up_the_copied_key(self, keys, path1, looked_up, copied, raises):
+        # GH-1510: _cp_file() looks up the key that it copies, as written, for
+        # its type and size, as S3FileSystem.cp_file() does.
+        fs = AioS3FileSystem(
+            key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
+        )
+        _, requests = serve_s3_keys(fs._sync_fs, keys)
+        with pytest.raises(raises) if raises else contextlib.nullcontext():
+            await fs._cp_file(path1, "s3://bucket/dst")
+        assert [t for t in s3_request_targets(requests) if t[0] == "head_object"] == [
+            ("head_object", looked_up, None)
+        ]
+        assert s3_copy_targets(requests) == copied
+
     @pytest.mark.parametrize(("method", "stored"), [("_copy", {"a", "dst/a"}), ("_mv", {"dst/a"})])
     @pytest.mark.asyncio
     async def test_recursive_copy_of_a_bucket(self, method, stored):

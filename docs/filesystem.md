@@ -363,7 +363,9 @@ slash, such as a folder marker, is therefore not a file for these methods. Openi
 `dir/` for reading reads the object `dir` or raises `FileNotFoundError`. Opening it for
 writing, `pipe`, `pipe_file`, and `put_file` write the object `dir`. A path with a
 `?versionId=` suffix keeps the slash and refers to the object. `find`, and `ls` of the directory, list the object as a file
-entry. `cat_file` uses the key as written. Without a `?versionId=` suffix, it reads
+entry. `cp_file`, and `copy` and `mv` with lists of both sources and destinations, copy
+the object at the key as written, such as a folder marker `dir/`. `cat_file` uses the
+key as written. Without a `?versionId=` suffix, it reads
 such an object without a range, with a non-empty range of non-negative offsets, or with
 a negative `start` and no `end`, and raises `FileNotFoundError` for other ranges.
 
@@ -740,11 +742,11 @@ the version.
 
 ### Bucket paths with a trailing double slash
 
-`s3://YOUR_S3_BUCKET//` names the key `/` for `cat_file()`, `rm_file()` and a
-non-recursive `chmod()`, and the bucket for `info()` and the listings, such as `ls()`
-and `find()`, which remove trailing slashes. A recursive `chmod()` of it changes the ACLs
-of the objects that `find()` lists, including the key `/`, and not the ACL of the
-bucket. A write to it, such as `pipe_file()`, raises `ValueError`.
+`s3://YOUR_S3_BUCKET//` names the key `/` for `cat_file()`, `rm_file()`, the source of
+`cp_file()` and a non-recursive `chmod()`, and the bucket for `info()` and the listings,
+such as `ls()` and `find()`, which remove trailing slashes. A recursive `chmod()` of it
+changes the ACLs of the objects that `find()` lists, including the key `/`, and not the
+ACL of the bucket. A write to it, such as `pipe_file()`, raises `ValueError`.
 
 ## Bucket lifecycle
 
