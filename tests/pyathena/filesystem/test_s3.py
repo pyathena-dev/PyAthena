@@ -3381,10 +3381,12 @@ class TestS3FileSystem:
 
         with fs.transaction:
             f = fs.open("s3://bucket/key", "wb", block_size=4)
-            f.write(b"x" * size)
+            f.write(b"x" * (size - 1))
+            # Left in the buffer, also after a part of a multipart write.
+            f.write(b"y")
 
         assert f.closed
-        assert objects["key"] == b"x" * size
+        assert objects["key"] == b"x" * (size - 1) + b"y"
 
     def test_failed_commit_inside_with(self):
         # GH-1518: a commit() inside the with block of a file that fails, such
@@ -3453,10 +3455,12 @@ class TestS3FileSystem:
         # GH-1518: closing a compressed file that reads also closes the file
         # of the object, which the stream of the codec left open.
         fs, objects, _ = self._make_storing_fs()
-        objects["key"] = gzip.compress(b"data")
+        objects["key"] = gzip.compress(b"data\nmore")
 
         with fs.open("s3://bucket/key", "rb", compression="gzip") as f:
-            assert f.read() == b"data"
+            # The arguments of the codec pass by name too.
+            assert f.readline(size=2) == b"da"
+            assert f.read() == b"ta\nmore"
 
         assert isinstance(f, S3CompressedFile)
         assert f.file.closed
@@ -11802,6 +11806,7 @@ class TestS3File:
             file.write(data)
             file.discard()
             assert file.closed
+            assert file.buffer is None
 
         fs.core.put_object.assert_not_called()
         fs.core.complete_multipart_upload.assert_not_called()
@@ -12032,7 +12037,8 @@ class TestS3File:
         # - "last reference in pool": its last reference is dropped in the
         #   thread of the pool, while the first part is queued behind it.
         # With `compressed`, the file is written through a gzip
-        # S3CompressedFile, which is finalized instead.
+        # S3CompressedFile, which is finalized instead, or with `text`, its
+        # text wrapper.
         # The user thread is a daemon, so that a finalizer that waits forever
         # fails the test instead of hanging it. Checks that a close handed
         # over during a collection starts once the collection has ended, and
@@ -12113,12 +12119,18 @@ class TestS3File:
                 mock.patch.object(threading.Thread, "start", record_thread_start),
             ):
                 file = S3File(fs, "s3://bucket/key.txt", mode="wb", block_size=4)
-                if text:
+                if compressed:
+                    stream = S3CompressedFile.open(file, "gzip")
+                    if text:
+                        holder.append(io.TextIOWrapper(stream, encoding="utf-8"))
+                        holder[0].write("abcde")
+                    else:
+                        holder.append(stream)
+                        holder[0].write(b"abcde")
+                    del stream
+                elif text:
                     holder.append(io.TextIOWrapper(file, encoding="utf-8"))
                     holder[0].write("abcde")
-                elif compressed:
-                    holder.append(S3CompressedFile.open(file, "gzip"))
-                    holder[0].write(b"abcde")
                 else:
                     holder.append(file)
                     file.write(b"abcde")
@@ -12186,14 +12198,17 @@ class TestS3File:
         # wrapper closes the file before the finalizer of the file runs.
         assert len(finalization.closes) == (0 if where == "last reference" else 1)
 
+    @pytest.mark.parametrize("text", [False, True])
     @pytest.mark.parametrize("where", ["last reference", "last reference in pool"])
     @pytest.mark.usefixtures("handed_over_closes_end")
-    def test_finalized_unclosed_compressed_file(self, where):
+    def test_finalized_unclosed_compressed_file(self, where, text):
         # GH-1518: an unclosed compressed file that is finalized writes the end
         # of the compressed data and leaves its S3 file to the finalizer of
         # that file, which commits it from a new thread when it is finalized
         # in a thread of the request pool. Closing the S3 file in that thread
-        # would wait forever for a part queued behind it.
+        # would wait forever for a part queued behind it; the finalizer of a
+        # text wrapper closes the compressed file, which then hands the close
+        # of the S3 file over in that thread.
         fs = self._make_append_fs(b"")
         fs._request_pool = S3ThreadPool(1)
         completed = threading.Event()
@@ -12204,7 +12219,7 @@ class TestS3File:
 
         fs.core.complete_multipart_upload.side_effect = complete
         try:
-            self._finalize_unclosed_file(fs, where, compressed=True)
+            self._finalize_unclosed_file(fs, where, text=text, compressed=True)
             assert completed.wait(EVENT_TIMEOUT)
         finally:
             shutdown_bounded(fs._request_pool)

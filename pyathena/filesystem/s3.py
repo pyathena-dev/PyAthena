@@ -155,8 +155,10 @@ class S3CompressedFile(BufferedIOBase):
     commits a written file, unless the file belongs to a transaction, which
     commits it afterwards. If closing the stream of a written file fails,
     the file is discarded instead, so that no object is committed without
-    the end of its compressed data. Other attributes are those of the
-    stream.
+    the end of its compressed data. In a thread of an
+    :class:`S3ThreadPool`, the close of the file is handed over to another
+    thread, as when the file is finalized there (see :meth:`S3File.__del__`).
+    Other attributes are those of the stream.
 
     Args:
         stream: The stream of the codec, which reads from or writes to the
@@ -218,7 +220,13 @@ class S3CompressedFile(BufferedIOBase):
         except BaseException:
             self._release(self._file)
             raise
-        self._file.close()
+        if S3ThreadPool.in_pool_thread() and not self._file.closed:
+            # As S3File.__del__ does: the close could wait forever for a part
+            # of the file that is queued behind this thread, such as when a
+            # text wrapper is finalized here.
+            self._file._close_later()
+        else:
+            self._file.close()
 
     @override
     def __del__(self) -> None:
@@ -264,13 +272,19 @@ class S3CompressedFile(BufferedIOBase):
         return bool(self._stream.seekable())
 
     @override
-    def read(self, size: int | None = -1) -> bytes:
-        return cast(bytes, self._stream.read(size))
+    def read(self, *args: Any, **kwargs: Any) -> bytes:
+        # Passes the arguments of a codec, whose names differ, such as `n` of
+        # zipfile.ZipExtFile.read().
+        return cast(bytes, self._stream.read(*args, **kwargs))
 
     @override
-    def read1(self, size: int = -1) -> bytes:
-        read1 = getattr(self._stream, "read1", None)
-        return cast(bytes, read1(size) if read1 is not None else self._stream.read(size))
+    def read1(self, *args: Any, **kwargs: Any) -> bytes:
+        read1 = getattr(self._stream, "read1", None) or self._stream.read
+        return cast(bytes, read1(*args, **kwargs))
+
+    @override
+    def readline(self, *args: Any, **kwargs: Any) -> bytes:
+        return cast(bytes, self._stream.readline(*args, **kwargs))
 
     @override
     def readinto(self, buffer: Any) -> int:
@@ -6259,8 +6273,9 @@ class S3File(AbstractBufferedFile):
         then kept, so that :meth:`discard` can abort it. The executor is shut
         down here, as fsspec does not close a closed file again when it is
         garbage collected. In a forked child process of the process that
-        opened the file, the file is only marked closed, as :meth:`close`
-        does, since the upload is the parent's.
+        opened the file, the buffered data is dropped and the file is marked
+        closed without aborting anything or shutting the executor down, as
+        :meth:`close` does there, since the upload is the parent's.
         """
         if self.buffer is None and getattr(self, "closed", False):
             return

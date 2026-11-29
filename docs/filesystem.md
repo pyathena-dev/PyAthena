@@ -306,8 +306,9 @@ transaction, a write error that the caller catches therefore makes the transacti
 when it commits, and fsspec discards the files of the transaction that are not
 committed yet.
 
-`commit()` of an `S3File` opened for writing that is still open closes it first, which
-uploads the rest of the written data, and then commits it once; a transaction commits a
+`commit()` of an `S3File` opened for writing that is still open, and not flushed with
+`flush(force=True)`, closes it first, which uploads the rest of the written data, and
+then commits it once; a transaction commits a
 file that was not closed in this way. A text or compressed file that wraps the `S3File`
 keeps data of its own until it is closed, so close it before the transaction commits.
 
