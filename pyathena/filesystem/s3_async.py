@@ -2693,6 +2693,7 @@ class AioS3StreamedFile(AbstractAsyncStreamedFile):
         self.version_id = target.version_id
         self.s3_additional_kwargs: dict[str, Any] = target.request_kwargs
         self._details: S3Object | dict[str, Any] = target.details
+        self._cached_etag = target.cached_etag
         super().__init__(
             fs=fs,
             path=target.path,
@@ -3199,10 +3200,7 @@ class AioS3StreamedFile(AbstractAsyncStreamedFile):
         )
         path = S3Path(self.bucket, self.key, self.version_id)
         request_kwargs = self._get_request_kwargs("get_object")
-        etag = self._details.get("etag")
-        with self.fs._evicting_stale(
-            path, cached_etag=etag if etag and request_kwargs.get("IfMatch") == etag else None
-        ):
+        with self.fs._evicting_stale(path, cached_etag=self._cached_etag):
             # Not kept by a variable of this frame, which the traceback of a
             # cancellation keeps (F5).
             return b"".join(

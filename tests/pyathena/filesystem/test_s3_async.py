@@ -21,7 +21,6 @@ from types import SimpleNamespace
 from unittest import mock
 
 import boto3
-import botocore.exceptions
 import pytest
 from botocore.stub import Stubber
 from fsspec import config as fsspec_config
@@ -37,7 +36,6 @@ from pyathena.filesystem.s3_async import (
     _S3TransactionWrite,
 )
 from pyathena.filesystem.s3_core import S3Core, S3MultipartCopyPlan
-from pyathena.filesystem.s3_errors import S3ClientError
 from pyathena.filesystem.s3_executor import S3ThreadPool, _S3PoolScope
 from pyathena.filesystem.s3_object import (
     S3Metadata,
@@ -72,6 +70,7 @@ from tests.pyathena.util import (
     retried,
     run_bounded,
     run_in_forked_child,
+    s3_client_error,
     s3_copy_targets,
     s3_request_targets,
     serve_s3_keys,
@@ -4604,16 +4603,7 @@ class TestAioS3StreamedFile:
         # GH-1523: see TestS3FileSystem.test_request_finding_object_missing_evicts_it
         # and TestS3FileSystem.test_read_failing_on_cached_etag_evicts_it.
         self._cache_file(fs, "key")
-        error = botocore.exceptions.ClientError(
-            {
-                "Error": {"Code": code, "Message": code},
-                "ResponseMetadata": {"HTTPStatusCode": status},
-            },
-            "GetObject",
-        )
-        failure = S3ClientError(error).os_error
-        failure.__cause__ = error
-        fs._sync_fs.core.get_object = mock.MagicMock(side_effect=failure)
+        fs._sync_fs.core.get_object = mock.MagicMock(side_effect=s3_client_error(code, status))
 
         f = await fs.open_async("s3://bucket/key", "rb")
         with pytest.raises(OSError, match=code):

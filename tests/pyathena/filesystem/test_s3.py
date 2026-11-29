@@ -83,6 +83,7 @@ from tests.pyathena.util import (
     poll_until,
     retried,
     run_in_forked_child,
+    s3_client_error,
     s3_copy_targets,
     s3_request_targets,
     serve_s3_keys,
@@ -899,20 +900,6 @@ class TestS3FileSystem:
         assert fs._listing_cache.get_lookup(S3Path("bucket", "a"), {}) is None
 
     @staticmethod
-    def _s3_error(code, status):
-        # The error that S3Core.call raises for an S3 error response.
-        error = botocore.exceptions.ClientError(
-            {
-                "Error": {"Code": code, "Message": code},
-                "ResponseMetadata": {"HTTPStatusCode": status},
-            },
-            "operation",
-        )
-        os_error = S3ClientError(error).os_error
-        os_error.__cause__ = error
-        return os_error
-
-    @staticmethod
     def _denied(request):
         # Answer a request as S3 answers one that is denied, or as the
         # filesystem sees one whose response was lost.
@@ -1006,7 +993,7 @@ class TestS3FileSystem:
     @staticmethod
     def _precondition_failed(request):
         # Answer a read as S3 answers one whose IfMatch names another ETag.
-        raise TestS3FileSystem._s3_error("PreconditionFailed", 412)
+        raise s3_client_error("PreconditionFailed", 412)
 
     @staticmethod
     def _read_file(fs, path, **kwargs):
@@ -1070,6 +1057,23 @@ class TestS3FileSystem:
         with pytest.raises(FileNotFoundError):
             request_object(fs)
         assert not fs.exists("s3://bucket/d/key")
+
+    def test_copy_failing_on_missing_upload_keeps_source_cache(self):
+        # NoSuchUpload, of a multipart copy whose upload was aborted, says
+        # nothing about the source, whose cached entry stays.
+        fs = self._make_fs()
+        fs._listing_cache.put_lookup(S3Path("bucket", "src"), {}, self._looked_up_file("src"))
+
+        def copy_object(request):
+            raise s3_client_error("NoSuchUpload", 404)
+
+        requests = self._record_requests(fs, responses={"copy_object": copy_object})
+
+        with pytest.raises(FileNotFoundError):
+            fs.cp_file("s3://bucket/src", "s3://bucket/dst")
+        requests.clear()
+        assert fs.exists("s3://bucket/src")
+        assert requests == []
 
     @pytest.mark.parametrize("read", [_read_file, _get_file], ids=["read", "get_file"])
     def test_read_failing_on_cached_etag_evicts_it(self, read):

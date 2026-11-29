@@ -4824,7 +4824,9 @@ class S3FileSystem(AbstractFileSystem):
 
         A ``FileNotFoundError`` raised in the block, such as one translated
         from ``NoSuchKey`` or a HeadObject 404, evicts the entries of the path
-        as :meth:`S3ListingCache.evict_missing` does, and is raised again.
+        as :meth:`S3ListingCache.evict_missing` does, and is raised again;
+        ``NoSuchUpload``, of a multipart upload that no longer exists, says
+        nothing about the path.
 
         Args:
             path: The path of the object that the requests address, with its
@@ -4836,11 +4838,10 @@ class S3FileSystem(AbstractFileSystem):
         """
         try:
             yield
-        except FileNotFoundError:
-            self._listing_cache.evict_missing(path)
-            raise
         except OSError as e:
-            if cached_etag and S3ClientError.code_of(e) == "PreconditionFailed":
+            if (isinstance(e, FileNotFoundError) and not S3ClientError.is_no_such_upload(e)) or (
+                cached_etag and S3ClientError.code_of(e) == "PreconditionFailed"
+            ):
                 self._listing_cache.evict_missing(path)
             raise
 
@@ -5040,6 +5041,9 @@ class S3FileTarget:
         appended: The existing object in append mode, if any.
         append_data: The data of an appended object that the file rewrites
             from its buffer, if any.
+        cached_etag: The ETag of the object looked up for reading, possibly
+            in the listing cache, if the reads are conditioned on it
+            (``IfMatch``); None if they carry the caller's condition or none.
     """
 
     path: str
@@ -5051,6 +5055,7 @@ class S3FileTarget:
     size: int | None = None
     appended: S3Object | None = None
     append_data: bytes | None = None
+    cached_etag: str | None = None
 
     @classmethod
     def resolve(
@@ -5149,6 +5154,7 @@ class S3FileTarget:
         details: S3Object | dict[str, Any] = {}
         appended: S3Object | None = None
         append_data: bytes | None = None
+        cached_etag: str | None = None
         # The lookups need the parameters of the file on which their
         # authorization depends, such as the customer-provided key.
         lookup_kwargs = fs.core.authorization_params(kwargs)
@@ -5173,6 +5179,8 @@ class S3FileTarget:
                 # A caller's condition is sent as given, so that a read of
                 # another object fails as S3 answers it (412).
                 kwargs.setdefault("IfMatch", etag)
+                if kwargs["IfMatch"] == etag:
+                    cached_etag = etag
             details = info.copy()
             if size is None:
                 size = info.get("size")
@@ -5234,6 +5242,7 @@ class S3FileTarget:
             size=size,
             appended=appended,
             append_data=append_data,
+            cached_etag=cached_etag,
         )
 
 
@@ -5344,6 +5353,7 @@ class S3File(AbstractBufferedFile):
         self.version_id: str | None = target.version_id
         self.s3_additional_kwargs: dict[str, Any] = target.request_kwargs
         self._details: S3Object | dict[str, Any] = target.details
+        self._cached_etag = target.cached_etag
 
         self._executor: S3Executor = executor or fs._create_executor(max_workers=max_workers)
         # The requests and the state of the write; None when reading.
@@ -6153,10 +6163,7 @@ class S3File(AbstractBufferedFile):
                 been stopped.
         """
         raise_if_stopped(f"read {path.uri}")
-        etag = self._details.get("etag")
-        with self.fs._evicting_stale(
-            path, cached_etag=etag if etag and kwargs.get("IfMatch") == etag else None
-        ):
+        with self.fs._evicting_stale(path, cached_etag=self._cached_etag):
             return self.fs.core.get_object(path, range_, **kwargs)
 
     def _download(self, outfile: Any, callback: Callback) -> None:

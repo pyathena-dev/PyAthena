@@ -53,6 +53,7 @@ from pyathena.filesystem import s3_retry
 from pyathena.filesystem.s3 import S3FileSystem
 from pyathena.filesystem.s3_async import AioS3FileSystem
 from pyathena.filesystem.s3_core import S3Core
+from pyathena.filesystem.s3_errors import S3ClientError
 from pyathena.formatter import DefaultParameterFormatter
 from pyathena.glue import GlueMetadataClient
 from pyathena.model import AthenaCalculationExecutionStatus, AthenaQueryExecution
@@ -540,6 +541,26 @@ def interrupt_each_opcode(target, case, limit=2000):
         case(interrupter)
         if not interrupter.fired:
             return n - 1
+
+
+def s3_client_error(code, status):
+    """Return the error that ``S3Core.call`` raises for an S3 error response.
+
+    Args:
+        code: The S3 error code, such as ``NoSuchKey``.
+        status: The HTTP status code of the response.
+
+    Returns:
+        The translated ``OSError``, raised from the botocore ``ClientError``,
+        whose code ``S3ClientError.code_of`` reads.
+    """
+    error = ClientError(
+        {"Error": {"Code": code, "Message": code}, "ResponseMetadata": {"HTTPStatusCode": status}},
+        "operation",
+    )
+    os_error = S3ClientError(error).os_error
+    os_error.__cause__ = error
+    return os_error
 
 
 def mock_client(max_pool_connections=10):
