@@ -9844,7 +9844,8 @@ class TestS3File:
         # GH-1077: an interrupt of the write's wait for the creation of its
         # multipart upload lets the creation finish, and its upload is
         # aborted before the interrupt is re-raised, even if the wait for the
-        # creation is interrupted again.
+        # creation is interrupted again. GH-1526: that second interrupt is
+        # raised once the upload is aborted, after the first.
         fs = self._make_append_fs(b"a" * 6 if mode == "ab" else b"")
         started = threading.Event()
         release = threading.Event()
@@ -9888,7 +9889,7 @@ class TestS3File:
             with (
                 mock.patch.object(_S3WriteSession, "ready", interrupt_ready),
                 mock.patch("pyathena.filesystem.s3_writer.wait", side_effect=interrupt_recovery),
-                pytest.raises(KeyboardInterrupt, match="first interrupt"),
+                pytest.raises(KeyboardInterrupt) as info,
             ):
                 file.write(b"x" * 8)
         finally:
@@ -9896,6 +9897,7 @@ class TestS3File:
             executor.shutdown()
 
         assert closed_at_recovery == [True]
+        assert str(info.value) == "second interrupt"
         assert file.closed
         assert file.buffer is None
         assert file.multipart_upload is None
