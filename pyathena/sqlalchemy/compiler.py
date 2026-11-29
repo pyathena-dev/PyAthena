@@ -1197,7 +1197,9 @@ class AthenaStatementCompiler(SQLCompiler):
             and isinstance(element, TableClause)
             and hint.upper().startswith(self._TIME_TRAVEL_HINTS)
         ):
-            fromhints = {from_: text for from_, text in fromhints.items() if from_ is not alias}
+            # Removed by key: an ORM alias is an annotated copy that is equal to the key.
+            fromhints = dict(fromhints)
+            del fromhints[alias]
             kw["time_travel_hint"] = hint
         return super().visit_alias(alias, fromhints=fromhints, **kw)
 
