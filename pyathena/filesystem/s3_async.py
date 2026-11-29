@@ -51,7 +51,7 @@ from pyathena.filesystem.s3_object import (
     S3ObjectVersion,
 )
 from pyathena.filesystem.s3_path import S3Path
-from pyathena.filesystem.s3_retry import retries_stopped
+from pyathena.filesystem.s3_retry import retries_stopped, unstoppable_retries
 from pyathena.filesystem.s3_writer import _S3WriteSession, _S3WriteState
 from pyathena.filesystem.util import create_in_thread, override
 
@@ -1612,19 +1612,22 @@ class AioS3FileSystem(AsyncFileSystem):
             await self._thread_pool.run_shielded(_abort)
             raise
 
-        # At most max_workers copies at once in the request pool.
-        await self._map_async(
-            lambda name: self.core.copy_object_annotation(
-                name,
-                plan.source,
-                plan.destination,
-                completed.version_id,
-                completed.etag,
-                **kwargs,
-            ),
-            plan.annotations,
-            max_workers=max_workers,
-        )
+        # At most max_workers copies at once in the request pool. The
+        # destination is committed, so, as in S3FileSystem, an enclosing stop
+        # scope does not stop its annotation copies.
+        with unstoppable_retries():
+            await self._map_async(
+                lambda name: self.core.copy_object_annotation(
+                    name,
+                    plan.source,
+                    plan.destination,
+                    completed.version_id,
+                    completed.etag,
+                    **kwargs,
+                ),
+                plan.annotations,
+                max_workers=max_workers,
+            )
 
     async def _find(
         self,
@@ -1772,17 +1775,15 @@ class AioS3FileSystem(AsyncFileSystem):
         return cast(
             str,
             await self._thread_pool.run(
-                functools.partial(
-                    self._sync_fs.tree,
-                    path,
-                    recursion_limit=recursion_limit,
-                    max_display=max_display,
-                    display_size=display_size,
-                    prefix=prefix,
-                    is_last=is_last,
-                    first=first,
-                    indent_size=indent_size,
-                )
+                self._sync_fs.tree,
+                path,
+                recursion_limit=recursion_limit,
+                max_display=max_display,
+                display_size=display_size,
+                prefix=prefix,
+                is_last=is_last,
+                first=first,
+                indent_size=indent_size,
             ),
         )
 
@@ -2080,9 +2081,7 @@ class AioS3FileSystem(AsyncFileSystem):
         Returns:
             S3Metadata of the object.
         """
-        return await self._thread_pool.run(
-            functools.partial(self._sync_fs.metadata, path, **kwargs)
-        )
+        return await self._thread_pool.run(self._sync_fs.metadata, path, **kwargs)
 
     def metadata(self, path: str | os.PathLike[str] | S3Path, **kwargs) -> S3Metadata:
         """Return the metadata of the path.
@@ -2115,9 +2114,7 @@ class AioS3FileSystem(AsyncFileSystem):
         Returns:
             The value of the attribute, or None if the attribute is not set.
         """
-        return await self._thread_pool.run(
-            functools.partial(self._sync_fs.getxattr, path, attr_name, **kwargs)
-        )
+        return await self._thread_pool.run(self._sync_fs.getxattr, path, attr_name, **kwargs)
 
     def getxattr(
         self, path: str | os.PathLike[str] | S3Path, attr_name: str, **kwargs
@@ -2155,9 +2152,7 @@ class AioS3FileSystem(AsyncFileSystem):
             **kwargs: Key-value pairs of metadata to set; a None value deletes the
                 key.
         """
-        await self._thread_pool.run(
-            functools.partial(self._sync_fs.setxattr, path, copy_kwargs=copy_kwargs, **kwargs)
-        )
+        await self._thread_pool.run(self._sync_fs.setxattr, path, copy_kwargs=copy_kwargs, **kwargs)
 
     def setxattr(
         self,
@@ -2217,9 +2212,7 @@ class AioS3FileSystem(AsyncFileSystem):
             tags: Tags to apply.
             mode: ``o`` to overwrite the existing tags or ``m`` to merge with them.
         """
-        await self._thread_pool.run(
-            functools.partial(self._sync_fs.put_tags, path, tags, mode=mode)
-        )
+        await self._thread_pool.run(self._sync_fs.put_tags, path, tags, mode=mode)
 
     def put_tags(self, path: str | os.PathLike[str], tags: dict[str, str], mode: str = "o") -> None:
         """Set the tags for the given existing key.
@@ -2247,9 +2240,7 @@ class AioS3FileSystem(AsyncFileSystem):
             **kwargs: Additional parameters passed to the PutObjectAcl or
                 PutBucketAcl API.
         """
-        await self._thread_pool.run(
-            functools.partial(self._sync_fs.chmod, path, acl, recursive=recursive, **kwargs)
-        )
+        await self._thread_pool.run(self._sync_fs.chmod, path, acl, recursive=recursive, **kwargs)
 
     def chmod(
         self, path: str | os.PathLike[str], acl: str, recursive: bool = False, **kwargs
@@ -2283,9 +2274,7 @@ class AioS3FileSystem(AsyncFileSystem):
             List of S3ObjectVersion instances describing the versions.
         """
         return await self._thread_pool.run(
-            functools.partial(
-                self._sync_fs.object_version_info, path, delete_markers=delete_markers, **kwargs
-            )
+            self._sync_fs.object_version_info, path, delete_markers=delete_markers, **kwargs
         )
 
     def object_version_info(
@@ -2367,7 +2356,7 @@ class AioS3FileSystem(AsyncFileSystem):
         """
         return cast(
             int,
-            await self._thread_pool.run(functools.partial(self._sync_fs.checksum, path, **kwargs)),
+            await self._thread_pool.run(self._sync_fs.checksum, path, **kwargs),
         )
 
     def checksum(self, path: str | os.PathLike[str], **kwargs) -> int:

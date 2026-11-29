@@ -15,6 +15,7 @@ import sys
 import threading
 import warnings
 from collections.abc import Callable, Generator, Iterable, Mapping
+from concurrent.futures import CancelledError
 from copy import deepcopy
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -2410,7 +2411,9 @@ class S3FileSystem(AbstractFileSystem):
         The calls are composite: each one waits for requests of its object in
         the request pool. They run in threads of a pool of their own, at most
         ``concurrency`` at once, and never in the request pool. A single
-        item runs in the calling thread. See :meth:`S3Executor.map()
+        item runs in the calling thread, as the map would: not once an
+        enclosing stop scope has stopped, and a ``CancelledError`` always
+        counts. See :meth:`S3Executor.map()
         <pyathena.filesystem.s3_executor.S3Executor.map>` for the failures,
         interrupts, and ``counts``.
 
@@ -2424,10 +2427,11 @@ class S3FileSystem(AbstractFileSystem):
             The outcomes of the calls.
         """
         if len(items) == 1:
+            raise_if_stopped("start the batch")
             try:
                 return S3MapResult([fn(items[0])], None)
             except Exception as e:
-                if counts is None or counts(e):
+                if counts is None or isinstance(e, CancelledError) or counts(e):
                     raise
                 return S3MapResult([e], None)
         executor = S3ThreadPool(max_workers=concurrency)
