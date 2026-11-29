@@ -82,6 +82,11 @@ class TestS3Path:
         # GH-1401: an empty key names the bucket, which the path prints as.
         assert S3Path("bucket", "") == S3Path("bucket")
 
+    def test_empty_version_id_is_no_version(self):
+        # GH-1509: an empty version ID names the key, which the path prints as.
+        assert S3Path("bucket", "k", "") == S3Path("bucket", "k")
+        assert S3Path("bucket", "k", "v1").with_version_id("") == S3Path("bucket", "k")
+
     @pytest.mark.parametrize(
         "path",
         [
