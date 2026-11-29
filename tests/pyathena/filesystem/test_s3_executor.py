@@ -1948,7 +1948,7 @@ class TestS3Executor:
             pool.shutdown()
 
     def test_map_result_frees_results(self):
-        # GH-1332 (F5): the results of a map are freed once its result is
+        # GH-1332 (F5): the results of a map are freed once its S3MapResult is
         # dropped, without the cyclic garbage collector, so that the bodies of
         # parallel reads are not kept until it runs.
         class Body:

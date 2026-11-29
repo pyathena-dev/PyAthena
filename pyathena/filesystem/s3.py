@@ -6759,22 +6759,22 @@ class S3File(AbstractBufferedFile):
             target.read_range, self.fs, **self._get_request_kwargs("get_object")
         )
         wave = window * block
-        result: S3MapResult[bytes] | None = None
+        mapped: S3MapResult[bytes] | None = None
         try:
             for wave_start in range(0, size, wave):
                 # Assigned within the try block, so that an interrupt right
                 # after the wave was read still drops its bodies.
-                result = self._executor.map(
+                mapped = self._executor.map(
                     read, target.read_ranges(wave_start, wave_start + wave, block, window)
                 )
-                bodies = result.results
+                bodies = mapped.results
                 for i in range(len(bodies)):
                     self._write_all(outfile, cast(bytes, bodies[i]), callback)
                     # Not kept while the next one is written or read.
                     bodies[i] = b""
         except BaseException as e:
-            if result is not None:
-                result.release(e)
+            if mapped is not None:
+                mapped.release(e)
             raise
 
     def _write_all(self, outfile: Any, data: bytes, callback: Callback) -> None:

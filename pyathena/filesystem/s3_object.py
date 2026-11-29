@@ -1432,9 +1432,7 @@ class S3DeleteResult:
 
         Args:
             results: The result of each batch, or the exception that its
-                request raised, as :attr:`S3MapResult.results
-                <pyathena.filesystem.s3_executor.S3MapResult.results>` holds
-                them.
+                request raised.
 
         Raises:
             BaseException: The first exception of the batches, with a note
