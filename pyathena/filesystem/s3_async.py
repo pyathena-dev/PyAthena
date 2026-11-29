@@ -1961,7 +1961,7 @@ class AioS3FileSystem(AsyncFileSystem):
         # filesystem; the caller's dictionary is not modified.
         s3_additional_kwargs = {
             **self._sync_fs.s3_additional_kwargs,
-            **kwargs.pop("s3_additional_kwargs", {}),
+            **(kwargs.pop("s3_additional_kwargs", None) or {}),
         }
 
         return AioS3File(

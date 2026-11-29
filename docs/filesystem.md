@@ -913,7 +913,7 @@ create a directory bucket, pass its `Location` and `Bucket` in
 ### Multipart writer
 
 `S3MultipartWriter` provides synchronous multipart requests and part planning without fsspec.
-It is the writer used by `S3File`; applications can also construct it on an `S3Core`.
+It plans and sends the parts of the write session of `S3File` and `AioS3StreamedFile`; applications can also construct it on an `S3Core`.
 The constructor validates the destination and block size without sending a request.
 The caller owns the buffer and executor, collects part results in number order, and waits for running requests before completing or aborting.
 Serialize initiation and finalization; part requests can run in parallel after initiation.
@@ -961,7 +961,7 @@ An additional interruption outside that wait can stop cleanup; once the upload i
 An abort failure retains the upload identity for `discard()` to retry.
 An abort answered with `NoSuchUpload` discards the write, since the upload no longer exists; after a completion that took effect although it failed, such as one whose response was lost, the object holds the written data.
 A failed multipart `commit()` also closes the file without its buffered data and aborts the upload; a later `commit()` raises `S3MultipartStateError`.
-Cancelling an async buffered write through `asyncio.to_thread` still allows its writer thread to finish.
+Cancelling a buffered write of an `AioS3FileSystem` file still lets the filesystem thread that runs it finish.
 
 ### Multipart requests
 
