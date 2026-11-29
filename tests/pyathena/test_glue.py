@@ -88,10 +88,10 @@ class TestGlueMetadataClient:
     @pytest.mark.usefixtures("isolated_aws_config")
     def test_client_leaves_out_athena_endpoint(self):
         with connect(
-            region_name=ENV.region_name,
+            region_name="us-west-2",
             aws_access_key_id="access_key",
             aws_secret_access_key="secret_key",
-            endpoint_url=f"https://athena.{ENV.region_name}.amazonaws.com",
+            endpoint_url="https://athena.us-west-2.amazonaws.com",
             # Athena's API version, which Glue does not have.
             api_version="2017-05-18",
         ) as conn:
@@ -124,7 +124,7 @@ class TestGlueMetadataClient:
             assert all(client is clients[0] for client in clients)
             assert clients[0].meta.service_model.service_name == "glue"
             assert clients[0].meta.service_model.api_version == "2017-03-31"
-            assert clients[0].meta.endpoint_url == f"https://glue.{ENV.region_name}.amazonaws.com"
+            assert clients[0].meta.endpoint_url == "https://glue.us-west-2.amazonaws.com"
 
     def test_table_metadata_leaves_out_columns_iceberg_no_longer_has(self):
         # Glue's columns after DROP COLUMN b and CHANGE COLUMN a a2, as measured
