@@ -33,7 +33,7 @@ conn = connect(work_group="YOUR_WORK_GROUP",
 
 `engine_version` needs a botocore whose Athena model defines the `EngineVersion` request parameter; with an older one, `connect()` raises `NotSupportedError`.
 
-A throttled or otherwise failed request, other than a denial or `InvalidRequestException`, also assumes Athena engine version 3 for that query, logs a warning, and is sent again at the next query; {ref}`duckdb-engine-selection` has the details.
+A throttled or otherwise failed request, other than a denial or `InvalidRequestException`, also assumes Athena engine version 3 for that query, logs a warning, and is sent again at the next query on that workgroup; {ref}`duckdb-engine-selection` has the details.
 An empty query still fails without a request, but other formatting errors, such as a missing parameter, now come after it.
 
 (upgrading-sqlalchemy)=

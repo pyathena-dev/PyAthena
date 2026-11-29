@@ -513,8 +513,8 @@ class Connection(Generic[ConnectionCursor]):
         connection's workgroup, so each one is looked up by name.
 
         When the engine cannot be determined, Athena engine version 3 is assumed
-        with a warning, so that callers without ``athena:GetWorkGroup`` keep the
-        requests of PyAthena 4.x. This applies when the request is denied, the
+        with a warning, so that callers without ``athena:GetWorkGroup`` start their
+        queries as PyAthena 4.x does. This applies when the request is denied, the
         workgroup does not exist, or the engine name is unknown. Any other
         failure, such as throttling, a server or credential error, or a network
         failure, is not cached, so a later call asks again.
