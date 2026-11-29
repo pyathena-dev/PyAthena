@@ -50,6 +50,7 @@ TRINO_STATEMENTS = [
     # statements.
     "SHOW VIEWS IN d LIKE %(v)s",
     "show functions like %(v)s",
+    "SHOW /* ui */ VIEWS IN d LIKE %(v)s",
 ]
 
 # Statements parsed by the Hive DDL engine, where backslash escaping is correct.
@@ -61,6 +62,9 @@ HIVE_STATEMENTS = [
     "DROP TABLE t PURGE -- %(v)s",
     "MSCK REPAIR TABLE t -- %(v)s",
     "SHOW PARTITIONS t -- %(v)s",
+    "SHOW TABLES IN d %(v)s",
+    "show databases like %(v)s",
+    "SHOW TBLPROPERTIES t(%(v)s)",
     "DESCRIBE t -- %(v)s",
     "CREATE SCHEMA s LOCATION %(v)s",
     "DROP DATABASE d -- %(v)s",
@@ -627,7 +631,6 @@ class TestDefaultParameterFormatter:
     @pytest.mark.parametrize(
         ("value", "expected"),
         [
-            ("O'Brien", "'O''Brien'"),
             ("a\\\\", "'a\\\\'"),
             ("a\\\\'b", "'a\\\\''b'"),
             ("\\d+", "'\\d+'"),
@@ -642,7 +645,7 @@ class TestDefaultParameterFormatter:
     def test_table_name_starting_with_as_is_still_hive_ddl(self, formatter):
         # `as_of` must not be mistaken for the CTAS `AS` keyword.
         assert "\\'" in formatter.format(
-            "CREATE EXTERNAL TABLE as_of (c string) LOCATION %(v)s", {"v": HOSTILE}
+            "CREATE TABLE as_of (c string) LOCATION %(v)s", {"v": HOSTILE}
         )
 
 

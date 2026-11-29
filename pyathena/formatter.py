@@ -215,7 +215,7 @@ _LEADING_COMMENT_PATTERN = re.compile(
 # every other statement gets the Trino escaper: backslash-escaping a quote in a
 # Trino statement lets the parameter value end the string literal and inject
 # SQL. Athena has no CTAS form of CREATE EXTERNAL TABLE, and it parses
-# SHOW VIEWS and SHOW FUNCTIONS with Trino, unlike the other SHOW statements.
+# SHOW VIEWS and SHOW FUNCTIONS with Trino, unlike the SHOW statements below.
 _HIVE_STATEMENT_PATTERN = re.compile(
     r"""^(?:
           ALTER\s+(?:DATABASE|SCHEMA|TABLE)\b
@@ -224,18 +224,17 @@ _HIVE_STATEMENT_PATTERN = re.compile(
         | CREATE\s+TABLE\b(?!.*\bAS\b)
         | DROP\s+(?:DATABASE|SCHEMA|TABLE)\b
         | MSCK\s+REPAIR\b
-        | SHOW\b(?!\s+(?:VIEWS|FUNCTIONS)\b)
+        | SHOW\s+(?:COLUMNS|CREATE\s+TABLE|DATABASES|PARTITIONS|SCHEMAS|TABLES|TBLPROPERTIES)\b
         | DESC(?:RIBE)?\b
     )""",
     re.IGNORECASE | re.VERBOSE | re.DOTALL,
 )
 
-# A CREATE TABLE statement with the word AS is either a CTAS statement, which
-# Trino parses, or Iceberg DDL with AS in its text, such as in a comment, which
-# Hive parses. It gets the Trino escaper, checked by _escape_hive_or_trino().
-_HIVE_OR_TRINO_STATEMENT_PATTERN = re.compile(
-    r"^CREATE\s+TABLE\b.*\bAS\b", re.IGNORECASE | re.DOTALL
-)
+# A CREATE TABLE statement that _HIVE_STATEMENT_PATTERN leaves, which has the
+# word AS, is either a CTAS statement, which Trino parses, or Iceberg DDL with
+# AS in its text, such as in a comment, which Hive parses. It gets the Trino
+# escaper, checked by _escape_hive_or_trino().
+_HIVE_OR_TRINO_STATEMENT_PATTERN = re.compile(r"^CREATE\s+TABLE\b", re.IGNORECASE)
 
 # An odd run of backslashes before a quote or at the end of a string. In a
 # literal written by _escape_trino(), the Hive lexer reads the last backslash
@@ -285,7 +284,7 @@ def _escape_hive_or_trino(val: str) -> str:
     """
     if _HIVE_ESCAPED_QUOTE_PATTERN.search(val):
         raise ProgrammingError(
-            "A string parameter with an odd number of backslashes before a quote "
+            "A string parameter with an odd number of consecutive backslashes before a quote "
             "or at its end cannot be quoted for a CREATE TABLE statement containing "
             "AS, which Athena may parse as CREATE TABLE AS SELECT or as Hive DDL."
         )
