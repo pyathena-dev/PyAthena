@@ -1398,6 +1398,85 @@ class TestS3FileSystem:
             ("bucket/a/d", [], ["e"]),
         ]
 
+    def test_walk_calls_on_error_while_handling_the_error(self):
+        # GH-1519: as in fsspec, so that the error is also the one that is
+        # handled, which a bare raise in on_error raises again.
+        fs = S3FileSystem(
+            key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
+        )
+        serve_s3_keys(fs, set())
+        seen = []
+
+        def on_error(e):
+            seen.append((e, sys.exc_info()[1]))
+
+        assert list(fs.walk("s3://bucket/missing", on_error=on_error)) == []
+        [(error, handled)] = seen
+        assert isinstance(error, FileNotFoundError)
+        assert handled is error
+
+    def test_walk_raises_the_listing_error_in_its_context(self):
+        # GH-1519: the error that on_error="raise" raises keeps the context
+        # that it was raised in, also when the walk runs in an except block.
+        fs = S3FileSystem(
+            key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
+        )
+        serve_s3_keys(fs, {"a/x"})
+        serve = fs.core.call
+
+        def call(method, **request):
+            if getattr(method, "__name__", method) == "list_objects_v2":
+                try:
+                    raise LookupError("cause")
+                except LookupError:
+                    raise PermissionError("a/") from None
+            return serve(method, **request)
+
+        fs.core.call = call
+
+        def walk_while_handling_another_error():
+            try:
+                raise ValueError("unrelated")
+            except ValueError:
+                return list(fs.walk("s3://bucket/a", on_error="raise"))
+
+        with pytest.raises(PermissionError) as excinfo:
+            walk_while_handling_another_error()
+        assert isinstance(excinfo.value.__context__, LookupError)
+
+    def test_walk_skips_directories_removed_from_the_names(self):
+        # GH-1519: as in fsspec, a directory that the caller removes from the
+        # names of a directory yielded before those below it is not walked.
+        fs = S3FileSystem(
+            key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
+        )
+        _, requests = serve_s3_keys(fs, {"a/b/x", "a/c/y"})
+        steps = []
+        for step in fs.walk("s3://bucket/a"):
+            steps.append(step)
+            if step[0] == "bucket/a":
+                step[1].remove("b")
+        assert steps == [("bucket/a", ["c"], []), ("bucket/a/c", [], ["y"])]
+        assert [r["Prefix"] for _, r in requests] == ["a/", "a/c/"]
+
+    @pytest.mark.parametrize(
+        ("path", "kwargs", "expected"),
+        [
+            pytest.param("s3://bucket/missing", {"yield_failed": True}, [], id="yield_failed"),
+            pytest.param(
+                "s3://bucket/a", {"directory": "x"}, [("bucket/a", [], ["x"])], id="directory"
+            ),
+        ],
+    )
+    def test_walk_ignores_other_keyword_arguments(self, path, kwargs, expected):
+        # GH-1519: the keyword arguments of walk() other than those of ls()
+        # that it uses are ignored, as fsspec's ls() ignores them.
+        fs = S3FileSystem(
+            key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
+        )
+        serve_s3_keys(fs, {"a/x"})
+        assert list(fs.walk(path, **kwargs)) == expected
+
     # The key "a/x" and a key that a string path would name as its version.
     LITERAL_KEYS = ("a/x", "a/x?versionId=v1")
 
@@ -1431,15 +1510,17 @@ class TestS3FileSystem:
                 id="cat",
             ),
             pytest.param(
-                lambda fs: fs.du("s3://bucket/a"),
-                4,
-                [("head_object", "a/x", None), ("head_object", "a/x?versionId=v1", None)],
+                # GH-1519: the sizes are those of the listed keys, with no lookup.
+                lambda fs: fs.du("s3://bucket/a", total=False),
+                {"bucket/a/x": 2, "bucket/a/x?versionId=v1": 2},
+                [],
                 id="du",
             ),
             pytest.param(
-                # A path with a version still names the version.
-                lambda fs: fs.du("s3://bucket/a/x?versionId=v1"),
-                2,
+                # A path with a version still names the version, and its size
+                # is named by its key, as info() names it.
+                lambda fs: fs.du("s3://bucket/a/x?versionId=v1", total=False),
+                {"bucket/a/x": 2},
                 [("head_object", "a/x", "v1")],
                 id="du-version",
             ),
@@ -1455,6 +1536,75 @@ class TestS3FileSystem:
         _, requests = serve_s3_keys(fs, self.LITERAL_KEYS)
         assert call(fs) == result
         assert s3_request_targets(requests) == sent
+
+    @pytest.mark.parametrize(
+        ("keys", "path", "expected"),
+        [
+            pytest.param(
+                {"o", "o/p"}, "s3://bucket/o", {"bucket/o": 0, "bucket/o/p": 2}, id="path"
+            ),
+            pytest.param(
+                {"d/o", "d/o/p"},
+                "s3://bucket/d",
+                {"bucket/d": 0, "bucket/d/o": 2, "bucket/d/o/p": 2},
+                id="below-path",
+            ),
+        ],
+    )
+    def test_du_of_an_object_that_is_also_a_key_prefix(self, keys, path, expected):
+        # GH-1519: the directory of the key prefix counts nothing, and does not
+        # replace the size of the object of the same name.
+        fs = S3FileSystem(
+            key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
+        )
+        serve_s3_keys(fs, keys)
+        assert fs.du(path, total=False, withdirs=True) == expected
+
+    @pytest.mark.parametrize("maxdepth", [None, 2])
+    def test_du_names_directories_as_find_lists_them(self, maxdepth):
+        # GH-1519: the directory bucket/d/ of the key d//x counts under its
+        # name whatever maxdepth is.
+        fs = S3FileSystem(
+            key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
+        )
+        serve_s3_keys(fs, {"d//x"})
+        assert fs.du("s3://bucket/d", total=False, withdirs=True, maxdepth=maxdepth) == {
+            "bucket/d": 0,
+            "bucket/d/": 0,
+            "bucket/d//x": 2,
+        }
+
+    @pytest.mark.parametrize(
+        ("keys", "expected"),
+        [
+            pytest.param(set(), {"bucket": 0}, id="empty"),
+            pytest.param({"x"}, {"bucket": 0, "bucket/x": 2}, id="not-empty"),
+        ],
+    )
+    def test_du_withdirs_includes_the_bucket(self, keys, expected):
+        # GH-1519: as a directory at the path, which find() leaves out.
+        fs = S3FileSystem(
+            key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
+        )
+        serve_s3_keys(fs, keys)
+        assert fs.du("s3://bucket", total=False, withdirs=True) == expected
+
+    def test_du_withdirs_leaves_out_a_path_that_it_cannot_look_up(self):
+        # GH-1519: as fsspec's du() does with isdir(), the path is not added
+        # when its lookup fails, and the listing is still counted.
+        fs = S3FileSystem(
+            key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
+        )
+        serve_s3_keys(fs, {"x"})
+        serve = fs.core.call
+
+        def call(method, **request):
+            if getattr(method, "__name__", method) == "head_bucket":
+                raise PermissionError("bucket")
+            return serve(method, **request)
+
+        fs.core.call = call
+        assert fs.du("s3://bucket", total=False, withdirs=True) == {"bucket/x": 2}
 
     # The key "a/x" and a key that a string path would name as its null
     # version, which a move compares with the key itself.
@@ -1735,7 +1885,8 @@ class TestS3FileSystem:
             key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
         )
         _, requests = serve_s3_keys(fs, self.LITERAL_KEYS)
-        fs.du("s3://bucket/a")
+        listed = S3Path("bucket", "a/x?versionId=v1")
+        fs.info(listed)
         requests.clear()
         fs.info("s3://bucket/a/x?versionId=v1")
         assert s3_request_targets(requests) == [("head_object", "a/x", "v1")]
@@ -1743,11 +1894,8 @@ class TestS3FileSystem:
         fs.invalidate_cache()
         fs.info("s3://bucket/a/x?versionId=v1")
         requests.clear()
-        fs.du("s3://bucket/a")
-        assert s3_request_targets(requests) == [
-            ("head_object", "a/x", None),
-            ("head_object", "a/x?versionId=v1", None),
-        ]
+        fs.info(listed)
+        assert s3_request_targets(requests) == [("head_object", "a/x?versionId=v1", None)]
 
     def test_deletion_invalidates_listed_directories(self):
         # GH-1402: deleting a key evicts the cached listing of its directory,

@@ -9,6 +9,7 @@ import gzip
 import io
 import os
 import pickle
+import sys
 import threading
 import time
 import traceback
@@ -539,6 +540,8 @@ class TestAioS3FileSystem:
             ("_created", "created", ("s3://bucket/key",), {}),
             ("_modified", "modified", ("s3://bucket/key",), {}),
             ("_tree", "tree", ("s3://bucket/dir",), {"recursion_limit": 1, "display_size": True}),
+            # GH-1519: _du() runs du(), which includes the bucket with withdirs.
+            ("_du", "du", ("s3://bucket",), {"total": False, "withdirs": True}),
         ],
     )
     @pytest.mark.asyncio
@@ -650,6 +653,13 @@ class TestAioS3FileSystem:
                     "first": False,
                     "indent_size": 2,
                 },
+                True,
+            ),
+            (
+                "_du",
+                "du",
+                ("s3://bucket",),
+                {"total": False, "maxdepth": 1, "withdirs": True},
                 True,
             ),
         ],
@@ -868,6 +878,68 @@ class TestAioS3FileSystem:
         assert list(fs.walk("s3://bucket/missing")) == [("bucket/missing", [], [])]
 
     @pytest.mark.asyncio
+    async def test_walk_skips_directories_removed_from_the_names(self):
+        # GH-1519: as in fsspec, a directory that the caller removes from the
+        # names of a directory yielded before those below it is not walked.
+        fs = AioS3FileSystem(
+            key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
+        )
+        _, requests = serve_s3_keys(fs._sync_fs, {"a/b/x", "a/c/y"})
+        steps = []
+        async for step in fs._walk("s3://bucket/a"):
+            steps.append(step)
+            if step[0] == "bucket/a":
+                step[1].remove("b")
+        assert steps == [("bucket/a", ["c"], []), ("bucket/a/c", [], ["y"])]
+        assert [r["Prefix"] for _, r in requests] == ["a/", "a/c/"]
+
+    @pytest.mark.parametrize(
+        ("path", "kwargs", "expected"),
+        [
+            pytest.param(
+                "s3://bucket/missing",
+                {"yield_failed": False},
+                [("bucket/missing", [], [])],
+                id="yield_failed",
+            ),
+            pytest.param(
+                "s3://bucket/a", {"directory": "x"}, [("bucket/a", [], ["x"])], id="directory"
+            ),
+        ],
+    )
+    @pytest.mark.asyncio
+    async def test_walk_ignores_other_keyword_arguments(self, path, kwargs, expected):
+        # GH-1519: as S3FileSystem.walk() does, in both forms.
+        fs = AioS3FileSystem(
+            key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
+        )
+        serve_s3_keys(fs._sync_fs, {"a/x"})
+        assert [step async for step in fs._walk(path, **kwargs)] == expected
+        assert list(fs.walk(path, **kwargs)) == expected
+
+    @pytest.mark.asyncio
+    async def test_walk_calls_on_error_while_handling_the_error(self):
+        # GH-1519: as in fsspec, so that the error is also the one that is
+        # handled, which a bare raise in on_error raises again.
+        fs = AioS3FileSystem(
+            key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
+        )
+        serve_s3_keys(fs._sync_fs, set())
+        seen = []
+
+        def on_error(e):
+            seen.append((e, sys.exc_info()[1]))
+
+        assert [s async for s in fs._walk("s3://bucket/missing", on_error=on_error)] == [
+            ("bucket/missing", [], [])
+        ]
+        assert list(fs.walk("s3://bucket/missing", on_error=on_error)) == [
+            ("bucket/missing", [], [])
+        ]
+        assert len(seen) == 2
+        assert all(isinstance(e, FileNotFoundError) and handled is e for e, handled in seen)
+
+    @pytest.mark.asyncio
     async def test_walk_reports_errors_in_the_event_loop(self):
         # GH-1401: as in fsspec, _walk() calls on_error in the event loop.
         fs = AioS3FileSystem(
@@ -929,12 +1001,6 @@ class TestAioS3FileSystem:
                 {"bucket/a/x": b"aa", "bucket/a/x?versionId=v1": b"aa"},
                 [("get_object", "a/x", None), ("get_object", "a/x?versionId=v1", None)],
                 id="cat",
-            ),
-            pytest.param(
-                lambda fs: fs._du("s3://bucket/a"),
-                4,
-                [("head_object", "a/x", None), ("head_object", "a/x?versionId=v1", None)],
-                id="du",
             ),
         ],
     )
@@ -1307,9 +1373,10 @@ class TestAioS3FileSystem:
         assert store == set()
 
     @pytest.mark.asyncio
-    async def test_du_cancellation_sends_no_further_lookup(self):
-        # GH-1402: as fsspec's _du(), the lookups of the found entries are
-        # awaited one by one, so a cancellation during one sends no other.
+    async def test_du_cancellation_sends_no_further_request(self):
+        # GH-1519: du() looks up a bucket that withdirs includes before it
+        # lists the keys, so a cancellation during the listing sends nothing
+        # more.
         fs = AioS3FileSystem(
             key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
         )
@@ -1318,19 +1385,19 @@ class TestAioS3FileSystem:
         started, release = threading.Event(), threading.Event()
 
         def call(method, **request):
-            if getattr(method, "__name__", "") == "head_object" and not started.is_set():
+            if getattr(method, "__name__", "") == "list_objects_v2" and not started.is_set():
                 started.set()
                 release.wait(EVENT_TIMEOUT)
             return serve(method, **request)
 
         fs.core.call = call
-        task = asyncio.ensure_future(fs._du("s3://bucket/a"))
+        task = asyncio.ensure_future(fs._du("s3://bucket", withdirs=True))
         assert await asyncio.to_thread(started.wait, EVENT_TIMEOUT)
         task.cancel()
         release.set()
         with pytest.raises(asyncio.CancelledError):
             await await_bounded(task)
-        assert [name for name, _ in requests].count("head_object") == 1
+        assert [name for name, _ in requests] == ["head_bucket", "list_objects_v2"]
 
     @pytest.mark.parametrize("path", ["s3://bucket/dir", None])
     def test_invalidate_cache(self, path):
