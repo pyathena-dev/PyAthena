@@ -271,10 +271,11 @@ class AthenaDialect(DefaultDialect):
                 for the default.
             **kwargs: Keyword arguments forwarded to ``DefaultDialect.__init__``.
                 Those that are URL engine options take precedence over the same
-                options in the connection URL query. ``paramstyle`` defaults to
-                ``pyformat`` instead of the DB API module's ``paramstyle``.
+                options in the connection URL query. The dialect always uses
+                the ``pyformat`` paramstyle, so a ``paramstyle`` given here or
+                set on the DB API module is not used.
         """
-        kwargs.setdefault("paramstyle", self.default_paramstyle)
+        kwargs["paramstyle"] = self.default_paramstyle
         DefaultDialect.__init__(self, **kwargs)
         self._json_deserializer = json_deserializer
         self._json_serializer = json_serializer

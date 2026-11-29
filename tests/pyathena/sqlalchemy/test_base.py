@@ -218,22 +218,35 @@ class TestAthenaDialect:
         assert raised.value.__cause__.response["Error"]["Code"] == "InvalidRequestException"
         assert queries == ["SELECT 1"]
 
-    @pytest.mark.parametrize("qmark_before_engine", [True, False], ids=["before", "after"])
+    @pytest.mark.parametrize(
+        ("qmark_before_engine", "engine_kwargs"),
+        [(True, {}), (False, {}), (False, {"paramstyle": "qmark"})],
+        ids=["before", "after", "create-engine-qmark"],
+    )
     @pytest.mark.parametrize(
         ("statement", "parameters", "options", "expected"), DIALECT_EXECUTE_STATEMENTS
     )
     def test_execute_paths_pass_paramstyle_and_callback(
-        self, monkeypatch, qmark_before_engine, statement, parameters, options, expected
+        self,
+        monkeypatch,
+        qmark_before_engine,
+        engine_kwargs,
+        statement,
+        parameters,
+        options,
+        expected,
     ):
-        # GH-1485: the module-level qmark applies to DB API cursors only, whether
-        # it is set before the engine is created or after it has connected. Each
-        # do_execute* method also passes the on_start_query_execution option.
+        # GH-1485: the dialect always uses pyformat. The module-level qmark applies
+        # to DB API cursors only, whether it is set before the engine is created or
+        # after it has connected. Each do_execute* method also passes the
+        # on_start_query_execution option.
         if qmark_before_engine:
             monkeypatch.setattr(pyathena, "paramstyle", "qmark")
         connection = placeholder_connection()
         engine = create_engine(
             "awsathena+rest://athena.us-east-1.amazonaws.com/default",
             creator=lambda: connection,
+            **engine_kwargs,
         )
         query_ids = []
         try:

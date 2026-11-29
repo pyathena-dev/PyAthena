@@ -119,7 +119,8 @@ class TestAthenaAioDialect:
         self, monkeypatch, statement, parameters, options, expected
     ):
         # GH-1485: the async dialects compiled pyformat while their cursors took
-        # the qmark path, so bound values and a doubled % reached Athena.
+        # the qmark path, so a statement with bound values failed botocore's
+        # validation of ExecutionParameters and a % literal reached Athena doubled.
         monkeypatch.setattr(pyathena, "paramstyle", "qmark")
         engine = create_async_engine(
             "awsathena+aiorest://access_key:secret_key@athena.us-west-2.amazonaws.com/"

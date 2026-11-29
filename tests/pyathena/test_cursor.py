@@ -594,21 +594,35 @@ class TestCursor:
         )
         assert cursor.fetchall() == [("a string",)]
 
-    def test_explicit_paramstyle_overrides_global_qmark(self, monkeypatch):
+    @pytest.mark.parametrize(
+        ("paramstyle", "operation", "parameters", "expected"),
+        [
+            (None, "SELECT ?, '100%'", ["'a string'"], ("SELECT ?, '100%'", ["'a string'"])),
+            (
+                "pyformat",
+                "SELECT %(param)s, '100%%'",
+                {"param": "a string"},
+                ("SELECT 'a string', '100%'", None),
+            ),
+        ],
+        ids=["global", "explicit-pyformat"],
+    )
+    def test_global_qmark_applies_unless_execute_passes_paramstyle(
+        self, monkeypatch, paramstyle, operation, parameters, expected
+    ):
         # GH-1485: an explicit pyformat formats the query under the global qmark.
         monkeypatch.setattr(pyathena, "paramstyle", "qmark")
         connection = placeholder_connection()
+        kwargs = {} if paramstyle is None else {"paramstyle": paramstyle}
         try:
             with (
                 answered_requests(connection.client) as requests,
                 pytest.raises(OperationalError),
             ):
-                connection.cursor().execute(
-                    "SELECT %(param)s, '100%%'", {"param": "a string"}, paramstyle="pyformat"
-                )
+                connection.cursor().execute(operation, parameters, **kwargs)
         finally:
             connection.close()
-        assert started_queries(requests) == [("SELECT 'a string', '100%'", None)]
+        assert started_queries(requests) == [expected]
 
     def test_null_param(self, cursor):
         cursor.execute("SELECT %(param)s FROM one_row", {"param": None})
