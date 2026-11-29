@@ -924,9 +924,9 @@ class AioS3FileSystem(AsyncFileSystem):
         sources, directories included, or the batch size when it is smaller
         (see :meth:`_transfer_kwargs`). With ``outfile``, the files are written to it one after
         another, in order, and ``n`` is 1.
-        A source that the check finds to be a directory creates its local
-        directory without a call of ``_get_file()``, as in
-        :meth:`S3FileSystem.get`.
+        A source that the check finds to name a directory, such as a listed
+        folder marker, or to be one creates its local directory without a
+        call of ``_get_file()``, as in :meth:`S3FileSystem.get`.
 
         Args:
             rpath: Source S3 path, glob pattern, or list of them.
@@ -961,11 +961,17 @@ class AioS3FileSystem(AsyncFileSystem):
         # as its string, as in the other methods, so it returns what its
         # string returns.
         source_is_str = isinstance(rpath, str)
+        batch_size = kwargs.get("batch_size")
         pairs, directories = await self._thread_pool.run(
             self._sync_fs._checked_get_pairs,
             rpath,
             lpath,
             kwargs,
+            # The lookups of the check, at most as many at once as the
+            # downloads that a positive batch size allows, or max_workers.
+            batch_size
+            if isinstance(batch_size, int) and batch_size > 0
+            else self._sync_fs.max_workers,
             recursive=recursive,
             maxdepth=maxdepth,
             **kwargs,

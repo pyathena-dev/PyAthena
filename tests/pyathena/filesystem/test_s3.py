@@ -3825,21 +3825,6 @@ class TestS3FileSystem:
         assert sorted(k for k in lookups if k in {"t", "t/d"}) == ["t", "t/d"]
         assert sorted(p.name for p in (tmp_path / "out" / "t" / "d").iterdir()) == ["f", "g"]
 
-    @pytest.mark.parametrize("version_id", [None, "v1"])
-    def test_get_file_of_a_folder_marker(self, tmp_path, version_id):
-        # GH-1487: an S3Path whose key ends in a slash, such as a folder
-        # marker that a listing returns, names a directory, also with a
-        # version, so get_file() creates the local directory without a
-        # request. It downloaded the marker into a local file.
-        fs = S3FileSystem(
-            key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
-        )
-        _, requests = serve_s3_keys(fs, {"dir/"})
-
-        fs.get_file(S3Path("bucket", "dir/", version_id), str(tmp_path / "m"))
-        assert (tmp_path / "m").is_dir()
-        assert requests == []
-
     @pytest.mark.parametrize(
         "kwargs",
         [
