@@ -1695,14 +1695,23 @@ class TestS3Executor:
         # operation that holds the only thread; its calls are cancelled.
         stop = threading.Event()
         release = threading.Event()
+        watching = threading.Event()
         called = []
+        watch = _S3Batch._watch_scopes
 
-        def items():
-            yield from range(2)
-            # Once both calls are queued.
+        def watching_scopes(batch):
+            watch(batch)
+            watching.set()
+
+        def stop_while_waiting():
+            # Once the map waits, after it has checked the scopes.
+            assert watching.wait(EVENT_TIMEOUT)
             stop.set()
 
-        with S3ThreadPool(1) as pool:
+        with (
+            S3ThreadPool(1) as pool,
+            mock.patch.object(_S3Batch, "_watch_scopes", watching_scopes),
+        ):
             # Holds the thread for longer than the bound of the map.
             blocker = pool.submit(release.wait, 3 * EVENT_TIMEOUT)
             try:
@@ -1711,11 +1720,14 @@ class TestS3Executor:
 
                 def run():
                     if mapping == "map":
-                        return pool.map(called.append, items())
-                    return asyncio.run(pool.map_async(called.append, items()))
+                        return pool.map(called.append, range(2))
+                    return asyncio.run(pool.map_async(called.append, range(2)))
 
+                stopper = threading.Thread(target=stop_while_waiting, daemon=True)
+                stopper.start()
                 with pytest.raises(CancelledError):
                     call_bounded(context.run, run)
+                stopper.join(EVENT_TIMEOUT)
             finally:
                 release.set()
                 blocker.result(EVENT_TIMEOUT)

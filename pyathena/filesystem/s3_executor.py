@@ -314,9 +314,10 @@ class _S3Batch(Generic[ItemT, T]):
 
         A call checks the scopes when it starts, so this ends the wait also
         when no call of the batch starts, such as while the calls are queued
-        behind those of other operations.
+        behind those of other operations. A batch that has ended meanwhile
+        returns its outcomes.
         """
-        if retries_stopped():
+        if retries_stopped() and not self._ended_or_settled():
             self._abort(CancelledError())
 
     def result(self) -> S3MapResult[T]:
