@@ -61,6 +61,7 @@ from tests.pyathena.util import (
     ThrottledOperation,
     answer_s3_requests,
     await_bounded,
+    call_bounded,
     cancel_when_started,
     connect,
     forking,
@@ -2811,32 +2812,52 @@ class TestAioS3FileSystem:
         assert state == {"started": 2, "ended": 2, "stopped": 2}
         assert ended_when_done == [2]
 
-    @pytest.mark.parametrize("method", ["_pipe", "_put", "_get"])
+    @pytest.mark.parametrize(
+        "method", ["_cat", "_cat_ranges", "_pipe", "_put", "_get", "_copy", "_mv"]
+    )
     def test_batch_failure_waits_for_calls(self, tmp_path, method):
         # GH-1337: when a per-object call of _pipe(), _put(), or _get() fails,
-        # fsspec cancels the others, which make no further request, and the
-        # failure is raised once they have ended. They used to run on, and
-        # commit, after the failure was raised.
+        # the others are cancelled, make no further request, and the failure
+        # is raised once they have ended. They used to run on, and commit,
+        # after the failure was raised. GH-1456: the same for _cat(),
+        # _cat_ranges(), _copy(), and _mv(), whose other calls used to run to
+        # their end, as in S3FileSystem.
         fs = AioS3FileSystem(client=mock_client(), skip_instance_cache=True)
         sync_fs = fs._sync_fs
         state = {"started": 0, "ended": 0, "stopped": 0}
         release = threading.Event()
         held = self._held_until_stopped(state, release)
+        held_info = self._held_until_stopped(
+            state, release, {"name": "bucket/b", "type": "file", "size": 0}
+        )
 
-        def call(source, *args, **kwargs):
-            if source.endswith("/a"):
-                # Once the other call has started.
-                poll_until(lambda: state["started"] == 1, "the other call did not start")
-                raise ValueError("failed")
-            return held(source, *args, **kwargs)
+        def failing(call):
+            def fail_or_call(source, *args, **kwargs):
+                if str(source).endswith("/a"):
+                    # Once the other call has started.
+                    poll_until(lambda: state["started"] == 1, "the other call did not start")
+                    raise ValueError("failed")
+                return call(source, *args, **kwargs)
 
-        sync_fs.pipe_file = sync_fs.put_file = sync_fs.get_file = call
+            return fail_or_call
+
+        sync_fs.cat_file = sync_fs.pipe_file = sync_fs.put_file = sync_fs.get_file = failing(held)
+        # The lookup of the source, the first request of a copy.
+        sync_fs._info_entry = failing(held_info)
         sources = ["s3://bucket/b", "s3://bucket/a"]
+        destinations = ["s3://bucket/d", "s3://bucket/c"]
+        sync_fs._move_pairs = mock.MagicMock(
+            return_value=list(zip(sources, destinations, strict=True))
+        )
         local = [str(tmp_path / "b"), str(tmp_path / "a")]
         batches = {
+            "_cat": lambda: fs._cat(sources),
+            "_cat_ranges": lambda: fs._cat_ranges(sources, 0, 1, on_error="raise"),
             "_pipe": lambda: fs._pipe(dict.fromkeys(sources, b"a")),
             "_put": lambda: fs._put(local, sources),
             "_get": lambda: fs._get(sources, local),
+            "_copy": lambda: fs._copy(sources, destinations),
+            "_mv": lambda: fs._mv(sources, destinations),
         }
 
         async def main():
@@ -2853,6 +2874,252 @@ class TestAioS3FileSystem:
             run_bounded(main)
         finally:
             release.set()
+
+    @pytest.mark.parametrize(
+        "method", ["_cat", "_cat_ranges", "_pipe", "_put", "_get", "_copy", "_mv"]
+    )
+    def test_batch_failure_creates_no_further_call(self, tmp_path, method):
+        # GH-1456: a failure starts no further call, and the calls that were
+        # not started leave no coroutine behind. The batches used to create
+        # the coroutines of every object up front, and those that never ran
+        # warned "coroutine ... was never awaited"; _cat(), _cat_ranges(),
+        # _copy(), and _mv() also ran them.
+        fs = AioS3FileSystem(
+            key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
+        )
+        store, requests = serve_s3_keys(fs._sync_fs, {"src/0", "src/1", "src/2"})
+        serve = fs.core.call
+
+        def call(method, **request):
+            if request.get("Key") in {"src/0", "dst/0"} and method.__name__ != "head_object":
+                raise PermissionError("failed")
+            return serve(method, **request)
+
+        fs.core.call = call
+        sources = [f"s3://bucket/src/{i}" for i in range(3)]
+        destinations = [f"s3://bucket/dst/{i}" for i in range(3)]
+        local = []
+        for i in range(3):
+            (tmp_path / str(i)).write_bytes(b"a")
+            local.append(str(tmp_path / str(i)))
+        batches = {
+            "_cat": lambda: fs._cat(sources, batch_size=1),
+            "_cat_ranges": lambda: fs._cat_ranges(sources, 0, 1, on_error="raise", batch_size=1),
+            "_pipe": lambda: fs._pipe(dict.fromkeys(destinations, b"a"), batch_size=1),
+            "_put": lambda: fs._put(local, destinations, batch_size=1),
+            "_get": lambda: fs._get(
+                sources, [str(tmp_path / f"g{i}") for i in range(3)], batch_size=1
+            ),
+            "_copy": lambda: fs._copy(sources, destinations, batch_size=1),
+            "_mv": lambda: fs._mv(sources, destinations, batch_size=1),
+        }
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            with pytest.raises(PermissionError, match="failed"):
+                run_bounded(batches[method])
+            gc.collect()
+        assert [str(w.message) for w in caught if issubclass(w.category, RuntimeWarning)] == []
+        keys = {r.get("Key") for _, r in requests} | {
+            r["CopySource"]["Key"] for name, r in requests if name == "copy_object"
+        }
+        assert keys - {None} <= {"src/0", "dst/0"}
+        assert store == {"src/0", "src/1", "src/2"}
+
+    # The request of each object that the failure schedule of
+    # test_batch_failure_requests holds or fails.
+    BATCH_REQUESTS = {
+        "cat": "get_object",
+        "cat_ranges": "get_object",
+        "pipe": "put_object",
+        "put": "put_object",
+        "get": "get_object",
+        "copy": "copy_object",
+        "mv": "copy_object",
+    }
+
+    @pytest.mark.parametrize(
+        ("operation", "failing", "batch_size"),
+        [
+            (operation, failing, batch_size)
+            for operation in ("cat", "cat_ranges", "pipe", "put", "get", "copy", "mv")
+            for failing in (0, 2)
+            for batch_size in (1, 2, -1)
+        ],
+    )
+    def test_batch_failure_requests(self, tmp_path, operation, failing, batch_size):
+        # GH-1456: AioS3FileSystem sends the requests that S3FileSystem sends
+        # when an object of a batch fails: those of the objects that started
+        # before the failure and no others. With four objects and the batch
+        # size as the window, the objects before the failing one end first,
+        # the failing one fails once the window is full, and the objects
+        # after it in the window are held until they are stopped. The aio
+        # batches used to send every request of _cat(), _cat_ranges(),
+        # _copy() and _mv().
+        count, max_workers = 4, 4
+        window = max_workers if batch_size == -1 else batch_size
+        request = self.BATCH_REQUESTS[operation]
+        for i in range(count):
+            (tmp_path / f"l{i}").write_bytes(b"a")
+
+        def run(fs, serve):
+            lock = threading.Condition()
+            started, ended = set(), set()
+
+            def call(method, **params):
+                name = method.__name__
+                key = params.get("Key") or ""
+                if name != request or not key[-1:].isdigit():
+                    return serve(method, **params)
+                index = int(key[-1])
+                with lock:
+                    started.add(index)
+                    lock.notify_all()
+                try:
+                    if index == failing:
+                        with lock:
+                            assert lock.wait_for(
+                                lambda: ended >= set(range(failing))
+                                and len(started) == min(count, failing + window),
+                                EVENT_TIMEOUT,
+                            )
+                        raise PermissionError("failed")
+                    if index > failing:
+                        poll_until(retries_stopped, "the call was not stopped")
+                    return serve(method, **params)
+                finally:
+                    with lock:
+                        ended.add(index)
+                        lock.notify_all()
+
+            fs.core.call = call
+            sources = [f"s3://bucket/src/{i}" for i in range(count)]
+            targets = [f"s3://bucket/dst/{i}" for i in range(count)]
+            local = [str(tmp_path / f"l{i}") for i in range(count)]
+            gets = [str(tmp_path / f"{type(fs).__name__}{i}") for i in range(count)]
+            calls = {
+                "cat": lambda: fs.cat(sources, batch_size=batch_size),
+                "cat_ranges": lambda: fs.cat_ranges(
+                    sources, 0, 1, on_error="raise", batch_size=batch_size
+                ),
+                "pipe": lambda: fs.pipe(dict.fromkeys(targets, b"a"), batch_size=batch_size),
+                "put": lambda: fs.put(local, targets, batch_size=batch_size),
+                "get": lambda: fs.get(sources, gets, batch_size=batch_size),
+                "copy": lambda: fs.copy(sources, targets, batch_size=batch_size),
+                "mv": lambda: fs.mv(sources, targets, batch_size=batch_size),
+            }
+            with pytest.raises(PermissionError, match="failed"):
+                call_bounded(calls[operation])
+            return started
+
+        sync_fs = S3FileSystem(
+            key="dummy",
+            secret="dummy",
+            region_name="us-east-1",
+            max_workers=max_workers,
+            skip_instance_cache=True,
+        )
+        fs = AioS3FileSystem(
+            key="dummy",
+            secret="dummy",
+            region_name="us-east-1",
+            max_workers=max_workers,
+            skip_instance_cache=True,
+        )
+        keys = {f"src/{i}" for i in range(count)}
+        _, sync_requests = serve_s3_keys(sync_fs, keys)
+        sync_started = run(sync_fs, sync_fs.core.call)
+        _, aio_requests = serve_s3_keys(fs._sync_fs, keys)
+        aio_started = run(fs, fs.core.call)
+        expected = set(range(min(count, failing + window)))
+        assert sync_started == aio_started == expected
+        assert sorted(name for name, _ in aio_requests) == sorted(name for name, _ in sync_requests)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("operation", "batch_size"),
+        [
+            (operation, batch_size)
+            for operation in ("cat", "cat_ranges", "pipe", "put", "get", "copy", "mv")
+            for batch_size in (0, -2)
+        ],
+    )
+    async def test_batch_size_invalid(self, tmp_path, operation, batch_size):
+        # GH-1456: a batch_size that is neither positive, -1, nor None raises
+        # before any request, as in S3FileSystem, also for a pattern, which
+        # would be listed. 0 used to take fsspec's default batch size, and a
+        # negative one raised after the paths were listed, with fsspec's bare
+        # ValueError for _cat() and _cat_ranges().
+        fs = AioS3FileSystem(
+            key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
+        )
+        _, requests = serve_s3_keys(fs._sync_fs, {"src/a"})
+        (tmp_path / "a").write_bytes(b"a")
+        calls = {
+            "cat": lambda: fs._cat("s3://bucket/src/*", batch_size=batch_size),
+            "cat_ranges": lambda: fs._cat_ranges(
+                ["s3://bucket/src/a"], 0, 1, batch_size=batch_size
+            ),
+            "pipe": lambda: fs._pipe({"s3://bucket/dst/a": b"a"}, batch_size=batch_size),
+            "put": lambda: fs._put(str(tmp_path / "*"), "s3://bucket/dst/", batch_size=batch_size),
+            "get": lambda: fs._get(
+                "s3://bucket/src/*", str(tmp_path / "out") + "/", batch_size=batch_size
+            ),
+            "copy": lambda: fs._copy(
+                "s3://bucket/src/*", "s3://bucket/dst/", batch_size=batch_size
+            ),
+            "mv": lambda: fs._mv("s3://bucket/src/*", "s3://bucket/dst/", batch_size=batch_size),
+        }
+        with pytest.raises(ValueError, match="batch_size"):
+            await calls[operation]()
+        assert requests == []
+        with pytest.raises(ValueError, match="batch_size"):
+            AioS3FileSystem(
+                key="dummy",
+                secret="dummy",
+                region_name="us-east-1",
+                batch_size=batch_size,
+                skip_instance_cache=True,
+            )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("path", "on_error", "expected"),
+        [
+            # A single path that is not expanded raises whatever on_error is.
+            ("s3://bucket/src/a", "raise", PermissionError),
+            ("s3://bucket/src/a", "omit", PermissionError),
+            ("s3://bucket/src/a", "return", PermissionError),
+            # A list of one path, or a pattern that matches one, returns
+            # the error by name.
+            (["s3://bucket/src/a"], "return", ["bucket/src/a"]),
+            ("s3://bucket/src/a*", "return", ["bucket/src/a"]),
+            ("s3://bucket/src/a*", "omit", []),
+        ],
+    )
+    async def test_cat_single_path_error(self, path, on_error, expected):
+        # GH-1456: _cat() of a single path that is not expanded raises the
+        # error of its read, as S3FileSystem.cat() and the synchronous cat()
+        # of AioS3FileSystem do: there is no dictionary to hold it. It used
+        # to return the error with on_error="omit" or "return".
+        fs = AioS3FileSystem(
+            key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
+        )
+        serve_s3_keys(fs._sync_fs, {"src/a"})
+        serve = fs.core.call
+
+        def call(method, **request):
+            if method.__name__ == "get_object":
+                raise PermissionError(request["Key"])
+            return serve(method, **request)
+
+        fs.core.call = call
+        if expected is PermissionError:
+            with pytest.raises(PermissionError):
+                await fs._cat(path, on_error=on_error)
+            return
+        result = await fs._cat(path, on_error=on_error)
+        assert list(result) == expected
+        assert all(isinstance(v, PermissionError) for v in result.values())
 
     @pytest.mark.asyncio
     async def test_transaction_put_file_cancelled_is_discarded(self, tmp_path):
@@ -3290,20 +3557,22 @@ class TestAioS3FileSystem:
     @pytest.mark.parametrize(
         ("fs_kwargs", "conf", "kwargs", "expected"),
         [
-            # An explicit None takes fsspec's default batch size, as in
-            # fsspec's _get(), not that of the filesystem.
-            ({"batch_size": 1}, {}, {"batch_size": None}, 2),
-            # fsspec's configured default batch size is counted.
-            ({}, {"gather_batch_size": 1}, {}, None),
-            # 0 is rejected, as fsspec rejects it, before any download is
-            # created.
+            # GH-1456: an explicit None takes the batch size of the
+            # filesystem, as in S3FileSystem.get(). It used to take fsspec's
+            # default, as fsspec's _get() does.
+            ({"batch_size": 1}, {}, {"batch_size": None}, None),
+            # GH-1456: fsspec's configured default batch size does not
+            # apply; None is max_workers. It used to be counted.
+            ({}, {"gather_batch_size": 1}, {}, 2),
+            # 0 is rejected before any download is created.
             ({}, {}, {"batch_size": 0}, ValueError),
         ],
     )
     async def test_get_batch_size(self, tmp_path, monkeypatch, fs_kwargs, conf, kwargs, expected):
-        # GH-1427: _get() resolves its batch size as fsspec's _get() does, and
-        # the window of each download counts the batch that fsspec runs.
-        # Only the given fsspec configuration applies, also to the filesystem.
+        # GH-1427: the window of each download counts the downloads that run
+        # at once. GH-1456: _get() resolves its batch size as
+        # S3FileSystem.get() does. The given fsspec configuration replaces
+        # any other.
         monkeypatch.setattr(fsspec_config, "conf", dict(conf))
         fs = AioS3FileSystem(
             key="dummy",
@@ -3437,9 +3706,10 @@ class TestAioS3FileSystem:
             for operation in ("copy", "mv", "pipe")
             for fs_kwargs, kwargs in (({}, {"batch_size": 1}), ({"batch_size": 1}, {}))
         ]
-        # fsspec's configured default batch size is counted.
+        # GH-1456: fsspec's configured default batch size does not apply;
+        # None is max_workers, as in S3FileSystem. It used to be counted.
         + [
-            (operation, {}, {"nofiles_gather_batch_size": 1}, 2, {}, None)
+            (operation, {}, {"nofiles_gather_batch_size": 1}, 2, {}, 2)
             for operation in ("copy", "mv", "pipe")
         ]
         # Any mapping of values, or other object with items(), whose items
@@ -3451,8 +3721,8 @@ class TestAioS3FileSystem:
     ):
         # GH-1427: as in S3FileSystem, each multipart copy or write of a batch
         # gets max(1, max_workers // n) parallel requests, n being the objects
-        # that run at once. Each one used to get max_workers of them. Only the
-        # given fsspec configuration applies, also to the filesystem.
+        # that run at once. Each one used to get max_workers of them. The
+        # given fsspec configuration replaces any other.
         monkeypatch.setattr(fsspec_config, "conf", dict(conf))
         fs = AioS3FileSystem(
             key="dummy",
@@ -3878,13 +4148,21 @@ class TestAioS3FileSystem:
         ]
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("argument", ["batch_size", "max_workers"])
+    @pytest.mark.parametrize("argument", ["batch_size", "max_workers", "filesystem", "assigned"])
     async def test_rm_batch_size(self, argument):
         # GH-1337: batch_size of _rm() is the number of DeleteObjects requests
         # sent at once, and max_workers its deprecated alias, as for
         # S3FileSystem.rm(). batch_size was ignored, and max_workers was sent
-        # to DeleteObjects, which rejected it.
-        fs = AioS3FileSystem(client=mock_client(), skip_instance_cache=True)
+        # to DeleteObjects, which rejected it. GH-1456: so is the batch_size
+        # of the filesystem, also one assigned after it was created, which
+        # _rm() used to ignore.
+        fs = AioS3FileSystem(
+            client=mock_client(),
+            skip_instance_cache=True,
+            **({"batch_size": 1} if argument == "filesystem" else {}),
+        )
+        if argument == "assigned":
+            fs.batch_size = 1
         overlap, state = overlapping_calls(2, timeout=0.2)
         requests = []
 
@@ -3897,7 +4175,10 @@ class TestAioS3FileSystem:
         with contextlib.ExitStack() as stack:
             if argument == "max_workers":
                 stack.enter_context(pytest.warns(DeprecationWarning, match="use batch_size"))
-            await fs._rm(["s3://b1/a", "s3://b2/b"], **{argument: 1})
+            await fs._rm(
+                ["s3://b1/a", "s3://b2/b"],
+                **({argument: 1} if argument in {"batch_size", "max_workers"} else {}),
+            )
         assert state["peak"] == 1
         assert sorted(r["Bucket"] for r in requests) == ["b1", "b2"]
         assert all(set(r) == {"Bucket", "Delete"} for r in requests)
@@ -4247,38 +4528,47 @@ class TestAioS3FileSystem:
 
     @pytest.mark.asyncio
     async def test_mv_copy_failure(self):
-        # A failed copy is raised after the other copies have finished, and
-        # nothing is deleted.
+        # GH-1456: a failed copy cancels the running copies and is raised once
+        # they have ended, as in S3FileSystem.mv(); nothing is deleted. The
+        # other copies used to run to their end.
         fs = AioS3FileSystem(client=mock_client(), skip_instance_cache=True)
-        finished = []
+        started = asyncio.Event()
+        cancelled = []
 
         async def copy_file(path1, path2, **kwargs):
             if path1 == "s3://bucket/a":
+                await started.wait()
                 raise OSError("copy failed")
-            await asyncio.sleep(0.1)
-            finished.append(path1)
+            started.set()
+            try:
+                await asyncio.sleep(EVENT_TIMEOUT)
+            except asyncio.CancelledError:
+                cancelled.append(path1)
+                raise
             return True
 
         fs._copy_file = copy_file
         fs.core.call = mock.MagicMock()
 
         with pytest.raises(OSError, match="copy failed"):
-            await fs._mv(["s3://bucket/a", "s3://bucket/b"], ["s3://bucket/x/a", "s3://bucket/x/b"])
-        assert finished == ["s3://bucket/b"]
+            await await_bounded(
+                fs._mv(["s3://bucket/a", "s3://bucket/b"], ["s3://bucket/x/a", "s3://bucket/x/b"])
+            )
+        assert cancelled == ["s3://bucket/b"]
         fs.core.call.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_mv_copy_failure_in_batches(self):
-        # GH-1427: with batch_size, a failed copy of one batch does not keep
-        # the later batches from running; the failure is raised once they
-        # have finished, and nothing is deleted.
+        # GH-1456: with batch_size, a failed copy starts no further copy, as
+        # in S3FileSystem.mv(), and nothing is deleted. The later copies used
+        # to run.
         fs = AioS3FileSystem(client=mock_client(), skip_instance_cache=True)
-        finished = []
+        started = []
 
         async def copy_file(path1, path2, **kwargs):
+            started.append(path1)
             if path1 == "s3://bucket/a":
                 raise OSError("copy failed")
-            finished.append(path1)
             return True
 
         fs._copy_file = copy_file
@@ -4290,7 +4580,7 @@ class TestAioS3FileSystem:
                 ["s3://bucket/x/a", "s3://bucket/x/b", "s3://bucket/x/c"],
                 batch_size=1,
             )
-        assert finished == ["s3://bucket/b", "s3://bucket/c"]
+        assert started == ["s3://bucket/a"]
         fs.core.call.assert_not_called()
 
     @pytest.mark.parametrize("size", [10, 5 * 2**30 + 1])

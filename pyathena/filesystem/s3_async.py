@@ -11,7 +11,6 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import contextvars
 import functools
 import logging
 import os
@@ -20,14 +19,11 @@ import warnings
 from collections.abc import Awaitable, Callable, Iterable
 from concurrent.futures import CancelledError, Future
 from io import BytesIO, UnsupportedOperation
-from typing import IO, TYPE_CHECKING, Any, ClassVar, NoReturn, cast
+from typing import IO, TYPE_CHECKING, Any, NoReturn, cast
 
 from fsspec.asyn import (
     AbstractAsyncStreamedFile,
     AsyncFileSystem,
-    _get_batch_size,
-    _run_coros_in_chunks,
-    is_exception,
     sync,
 )
 from fsspec.callbacks import _DEFAULT_CALLBACK
@@ -64,68 +60,6 @@ if TYPE_CHECKING:
     from pyathena.filesystem.s3_retry import RetryPolicy
 
 _logger = logging.getLogger(__name__)
-
-
-class _S3BatchTasks:
-    """The tasks of the per-object calls of a batch coroutine of fsspec.
-
-    fsspec runs the per-object coroutines of its batch coroutines, such as
-    ``_cat()`` and ``_put()``, as tasks, and a cancellation of the batch
-    coroutine leaves them running. Each per-object coroutine of
-    ``AioS3FileSystem`` adds its task with :meth:`track` to the batch that
-    runs in its context, which cancels them and waits for them when the
-    batch coroutine fails or is cancelled.
-    """
-
-    _current: ClassVar[contextvars.ContextVar[_S3BatchTasks | None]] = contextvars.ContextVar(
-        "_S3BatchTasks", default=None
-    )
-
-    def __init__(self) -> None:
-        """Initialize the batch with no task."""
-        self._tasks: set[asyncio.Task[Any]] = set()
-        self._owner: asyncio.Task[Any] | None = None
-
-    @classmethod
-    def track(cls) -> None:
-        """Add the current task to the batch that runs in its context, if any.
-
-        A task that the batch coroutine itself runs in is not added.
-        """
-        batch = cls._current.get()
-        task = asyncio.current_task()
-        if batch is not None and task is not None and task is not batch._owner:
-            batch._tasks.add(task)
-            task.add_done_callback(batch._tasks.discard)
-
-    async def run(self, batch: Awaitable[T]) -> T:
-        """Await a batch coroutine, and on its failure or cancellation wait for its tasks.
-
-        A task that is already being cancelled, as the shutdown of the event
-        loop with ``asyncio.run()`` cancels every task, is not cancelled
-        again, so that the wait for its own calls is not stopped. A repeated
-        cancellation stops the wait for the tasks.
-
-        Args:
-            batch: The batch coroutine, created and not yet started.
-
-        Returns:
-            The return value of the batch coroutine.
-        """
-        self._owner = asyncio.current_task()
-        token = self._current.set(self)
-        try:
-            return await batch
-        except BaseException:
-            tasks = [task for task in self._tasks if not task.done()]
-            for task in tasks:
-                if not task.cancelling():
-                    task.cancel()
-            if tasks:
-                await asyncio.wait(tasks)
-            raise
-        finally:
-            self._current.reset(token)
 
 
 class _S3TransactionWrite:
@@ -268,7 +202,10 @@ class AioS3FileSystem(AsyncFileSystem):
     coroutines run the blocking boto3 calls in an ``S3ThreadPool`` with
     ``max_workers`` threads that the filesystem owns, instead of the default
     executor of the event loop, and run parallel per-object calls, such as
-    the copies of ``_mv()``, ``batch_size`` at a time as tasks. The single requests
+    the copies of ``_mv()``, at most ``batch_size`` at a time as tasks, with
+    the failure policy of the batch operations of ``S3FileSystem``: the
+    first failure starts no further call, cancels the running ones, and is
+    raised once they have ended. The single requests
     that these calls run in parallel, such as the parts of a file or a copy,
     and the DeleteObjects batches of ``_rm()``, run in the request pool of
     the wrapped ``S3FileSystem``, which its files share, through
@@ -284,7 +221,8 @@ class AioS3FileSystem(AsyncFileSystem):
     their coroutine forms, such as :meth:`_metadata`, run in the threads of
     the pool. The s3fs attributes of ``S3FileSystem``, such as
     ``max_workers`` and ``version_aware``, are read-only properties that
-    return those of the internal filesystem.
+    return those of the internal filesystem; ``batch_size`` is that of the
+    internal filesystem too, and an assignment to it sets that one.
 
     File handles created by ``_open`` run their parallel operations (range
     reads, multipart uploads) in that request pool, as ``S3File`` does.
@@ -350,12 +288,11 @@ class AioS3FileSystem(AsyncFileSystem):
             version_aware: Passed to the internal ``S3FileSystem``.
             asynchronous: Passed to ``fsspec.asyn.AsyncFileSystem``.
             loop: Passed to ``fsspec.asyn.AsyncFileSystem``.
-            batch_size: Passed to ``fsspec.asyn.AsyncFileSystem``: the
-                default batch size of fsspec's batch coroutines, such as
-                ``_get()``, ``_put()``, ``_copy()`` and ``_mv()``. It is not
-                passed to the internal ``S3FileSystem``, whose ``batch_size``
-                ``_rm()`` follows: ``max_workers`` unless fsspec's
-                configuration for the protocol sets one.
+            batch_size: Passed to the internal ``S3FileSystem``: the number
+                of per-object calls of a batch coroutine, such as ``_get()``,
+                ``_put()``, ``_copy()`` and ``_mv()``, that run at once, and of
+                DeleteObjects requests of ``_rm()``, unless the call gives its
+                own. None or -1 is ``max_workers``.
             client: Passed to the internal ``S3FileSystem``. A filesystem with
                 a given client cannot be pickled.
             retry_config: Passed to the internal ``S3FileSystem``.
@@ -365,6 +302,7 @@ class AioS3FileSystem(AsyncFileSystem):
         Raises:
             TypeError: If ``connection`` is given, or the internal
                 ``S3FileSystem`` rejects the arguments.
+            ValueError: If ``batch_size`` is neither positive, -1, nor None.
         """
         # Checked here so that the connection error names this class and the client
         # check uses its fsspec configuration.
@@ -386,6 +324,7 @@ class AioS3FileSystem(AsyncFileSystem):
             allow_bucket_creation=allow_bucket_creation,
             allow_bucket_deletion=allow_bucket_deletion,
             version_aware=version_aware,
+            batch_size=batch_size,
             # fsspec caches the AioS3FileSystem itself when caching is wanted.
             skip_instance_cache=True,
             **kwargs,
@@ -435,6 +374,31 @@ class AioS3FileSystem(AsyncFileSystem):
             # S3FileSystem, which creates the one that both use, exists.
             return
         sync_fs.dircache = value
+
+    @property
+    def batch_size(self) -> int | None:
+        """The ``batch_size`` of the wrapped ``S3FileSystem``, which the batch coroutines use.
+
+        The number of per-object calls of a batch coroutine, such as
+        ``_copy()``, that run at once, and of DeleteObjects requests of
+        ``_rm()``, unless the call gives its own; None or -1 is
+        ``max_workers``.
+        """
+        return self._sync_fs.batch_size
+
+    @batch_size.setter
+    def batch_size(self, value: int | None) -> None:
+        """Set the ``batch_size`` of the wrapped ``S3FileSystem``.
+
+        Args:
+            value: The new ``batch_size``.
+        """
+        sync_fs = getattr(self, "_sync_fs", None)
+        if sync_fs is None:
+            # fsspec's __init__ assigns its batch_size before the wrapped
+            # S3FileSystem, which takes it from the arguments, exists.
+            return
+        sync_fs.batch_size = value
 
     @property
     def default_block_size(self) -> int:
@@ -525,7 +489,6 @@ class AioS3FileSystem(AsyncFileSystem):
         end: int | None = None,
         **kwargs,
     ) -> bytes:
-        _S3BatchTasks.track()
         return await self._thread_pool.run(
             self._sync_fs.cat_file, path, start=start, end=end, **kwargs
         )
@@ -543,7 +506,6 @@ class AioS3FileSystem(AsyncFileSystem):
         mode: str = "overwrite",
         **kwargs,
     ) -> None:
-        _S3BatchTasks.track()
         if self._intrans:
             # The transaction belongs to this filesystem, not to the internal
             # S3FileSystem, so write through open() to defer the commit to it.
@@ -599,7 +561,6 @@ class AioS3FileSystem(AsyncFileSystem):
         mode: str = "overwrite",
         **kwargs,
     ) -> None:
-        _S3BatchTasks.track()
         if self._intrans:
             # See _pipe_file.
             await self._write_in_transaction(
@@ -632,7 +593,6 @@ class AioS3FileSystem(AsyncFileSystem):
             **kwargs: Passed to :meth:`S3FileSystem.get_file`, such as
                 ``outfile``.
         """
-        _S3BatchTasks.track()
         await self._thread_pool.run(
             self._sync_fs.get_file, rpath, lpath, callback=callback, **kwargs
         )
@@ -662,20 +622,19 @@ class AioS3FileSystem(AsyncFileSystem):
 
         See :meth:`S3FileSystem.rm`. The DeleteObjects requests run in
         parallel, at most ``batch_size`` at once, in the request pool of the
-        internal ``S3FileSystem``. A cancellation cancels the requests that
-        have not started and waits for the others.
+        internal ``S3FileSystem``. As in :meth:`S3FileSystem.rm`, every
+        request is sent, also after another has failed, and the error is
+        raised once all of them have ended. A cancellation cancels the
+        requests that have not started and waits for the others.
 
         Args:
             path: S3 path (s3://bucket/key), or list or tuple of paths to
                 delete.
             recursive: Whether to delete all objects below the paths.
             batch_size: Number of DeleteObjects requests to send at the same
-                time. None takes the ``batch_size`` of the internal
-                ``S3FileSystem``, which only fsspec's configuration for the
-                protocol sets; None or -1 there is ``max_workers``. The
-                ``batch_size`` argument of this filesystem, that of fsspec's
-                other batch coroutines, does not apply. ``max_workers`` is a
-                deprecated alias.
+                time. By default the ``batch_size`` of the filesystem; None or
+                -1 there is ``max_workers``. ``max_workers`` is a deprecated
+                alias.
             maxdepth: Maximum depth to expand when ``recursive`` is True.
             **kwargs: Additional parameters passed to the DeleteObjects API.
                 ``Quiet`` (default True) sets the quiet mode of the requests.
@@ -755,15 +714,106 @@ class AioS3FileSystem(AsyncFileSystem):
         finally:
             executor.shutdown(wait=False)
 
+    async def _run_batch(
+        self,
+        fn: Callable[[ItemT], Awaitable[T]],
+        items: list[ItemT],
+        concurrency: int,
+        counts: Callable[[BaseException], bool] | None = None,
+    ) -> S3MapResult[T]:
+        """Run the per-object coroutines of a batch operation as tasks.
+
+        The coroutine form of :meth:`S3FileSystem._run_batch`. At most
+        ``concurrency`` tasks run at once, and the coroutine of an item is
+        created only when its task starts, so that a batch that stops leaves
+        no coroutine unawaited. The first failure that counts, in the order
+        the tasks end, starts no further task, cancels the running ones once,
+        and is raised once they have ended. A task that is cancelled other
+        than by the batch fails with ``asyncio.CancelledError``, which always
+        counts.
+
+        A cancellation of the batch cancels the running tasks, except those
+        that are already being cancelled, as the shutdown of the event loop
+        with ``asyncio.run()`` cancels every task, so that their own waits
+        are not stopped, and is raised once they have ended. A cancellation
+        during the wait after a failure is raised in its place once the
+        tasks have ended; a repeated cancellation stops the wait.
+
+        Args:
+            fn: Returns the coroutine of an item.
+            items: The items, in the order of the outcomes.
+            concurrency: The number of tasks that run at once.
+            counts: Whether a failure that is an ``Exception`` stops the
+                batch, by default every one. A failure that does not count
+                is the outcome of its item.
+
+        Returns:
+            The outcomes of the items, in their order, with no failure.
+        """
+
+        async def end(tasks: list[asyncio.Task[T]]) -> None:
+            """Cancel the tasks that have not ended, and wait for them.
+
+            Args:
+                tasks: The tasks whose outcomes have not been taken. Their
+                    errors are retrieved, so that asyncio does not log them.
+            """
+            for task in tasks:
+                if not task.done() and not task.cancelling():
+                    task.cancel()
+            cancelled: asyncio.CancelledError | None = None
+            try:
+                while pending := [task for task in tasks if not task.done()]:
+                    try:
+                        await asyncio.wait(pending)
+                    except asyncio.CancelledError as e:
+                        current = asyncio.current_task()
+                        if current is None or current.cancelling() > 1:
+                            raise
+                        cancelled = e
+            finally:
+                for task in tasks:
+                    if task.done() and not task.cancelled():
+                        task.exception()
+            if cancelled is not None:
+                raise cancelled
+
+        outcomes: list[Any] = [None] * len(items)
+        running: dict[asyncio.Task[T], int] = {}
+        index = 0
+        try:
+            while running or index < len(items):
+                while index < len(items) and len(running) < concurrency:
+                    running[asyncio.ensure_future(fn(items[index]))] = index
+                    index += 1
+                done, _ = await asyncio.wait(running, return_when=asyncio.FIRST_COMPLETED)
+                # In the order of the items, for tasks that ended together.
+                for task in sorted(done, key=running.__getitem__):
+                    if task.cancelled():
+                        raise asyncio.CancelledError(f"A task of the batch was cancelled: {task}")
+                    error = task.exception()
+                    if error is not None and (
+                        not isinstance(error, Exception) or counts is None or counts(error)
+                    ):
+                        raise error
+                    outcomes[running.pop(task)] = task.result() if error is None else error
+        except BaseException:
+            await end(list(running))
+            raise
+        return S3MapResult(outcomes, None)
+
     async def _mv(
         self, path1, path2, recursive=False, maxdepth=None, batch_size=None, **kwargs
     ) -> None:
         """Move files from one S3 location to another.
 
-        See :meth:`S3FileSystem.mv`. The copies run as in :meth:`_copy`,
-        ``batch_size`` of them at once as tasks, which a cancellation cancels
-        and waits for, and the deletions in the request pool. Each multipart
-        copy gets its share of ``max_workers`` (see :meth:`_transfer_kwargs`).
+        See :meth:`S3FileSystem.mv`. The copies run as in :meth:`_copy`, at
+        most ``batch_size`` at once as tasks (see :meth:`_run_batch`), and the
+        sources are deleted in the request pool once every copy has
+        succeeded. A failed copy starts no further one, cancels the running
+        ones, and is raised once they have ended; nothing is deleted. Each
+        multipart copy gets its share of ``max_workers``, as in
+        :meth:`S3FileSystem.mv`.
 
         Args:
             path1: Source S3 path, glob pattern, or list of paths.
@@ -771,7 +821,8 @@ class AioS3FileSystem(AsyncFileSystem):
                 list.
             recursive: Whether to move the directories with their contents.
             maxdepth: Maximum depth of a recursive move.
-            batch_size: Number of copies to run at the same time.
+            batch_size: Number of copies to run at the same time, as in
+                :meth:`S3FileSystem.mv`.
             **kwargs: Additional S3 copy parameters, as for ``_cp_file()``.
 
         Raises:
@@ -779,14 +830,16 @@ class AioS3FileSystem(AsyncFileSystem):
                 destination is another source, including one left in place,
                 which is checked before anything is copied. A source without
                 an object at its key, such as a directory, writes no
-                destination and does not conflict.
-            FileNotFoundError: If a source does not exist, once the other
+                destination and does not conflict. Also if ``batch_size`` is
+                neither positive, -1, nor None, before any request.
+            FileNotFoundError: If a source does not exist, once the running
                 copies have ended; nothing is deleted.
             OSError: If bucket versioning cannot be read.
         """
         path1, path2 = self._sync_fs._stringify_paths(path1), self._sync_fs._stringify_paths(path2)
         if path1 == path2:
             return
+        limit = self._sync_fs._batch_limit(batch_size)
         source_params = self.core.copy_source_params(kwargs)
         pairs = await self._thread_pool.run(
             self._sync_fs._move_pairs,
@@ -796,14 +849,13 @@ class AioS3FileSystem(AsyncFileSystem):
             maxdepth=maxdepth,
             source_params=source_params,
         )
-        # As fsspec's _copy() resolves the batch size.
-        batch_size = batch_size or self.batch_size
-        batch_size, copy_kwargs = self._transfer_kwargs(
-            len(pairs), batch_size, kwargs, nofiles=True
-        )
+        if not pairs:
+            return
+        concurrency = min(limit, len(pairs))
+        copy_kwargs = self._sync_fs._batch_kwargs(concurrency, kwargs)
 
         async def copy_pair(pair: tuple[str | S3Path, str | S3Path]) -> bool:
-            """Copy a pair of the move as a task of the batch.
+            """Copy a pair of the move.
 
             Args:
                 pair: The source and its destination.
@@ -811,24 +863,12 @@ class AioS3FileSystem(AsyncFileSystem):
             Returns:
                 Whether the source was copied, as ``_copy_file()`` returns it.
             """
-            _S3BatchTasks.track()
             return await self._copy_file(*pair, **copy_kwargs)
 
-        # Every copy finishes before a failure is raised, as in fsspec's
-        # _copy(), and nothing is deleted after a failure.
-        results = await _S3BatchTasks().run(
-            _run_coros_in_chunks(
-                [copy_pair(pair) for pair in pairs],
-                batch_size=batch_size,
-                return_exceptions=True,
-                nofiles=True,
-            )
-        )
-        for result in results:
-            if isinstance(result, BaseException):
-                raise result
+        # Every copy has ended, and succeeded, before anything is deleted.
+        copied = (await self._run_batch(copy_pair, pairs, concurrency)).outcomes
         await self._delete_objects(
-            [p1 for (p1, _), copied in zip(pairs, results, strict=True) if copied],
+            [p1 for (p1, _), c in zip(pairs, copied, strict=True) if c],
             **self.core.operation_params("delete_objects", source_params),
         )
 
@@ -875,32 +915,40 @@ class AioS3FileSystem(AsyncFileSystem):
         """Copy files within S3.
 
         See :meth:`S3FileSystem.copy`. The paths are paired and checked as
-        there before anything is copied, and the copies run as in fsspec's
-        ``_copy()``, ``batch_size`` of them at once as tasks. A cancellation
-        cancels the copies and waits for them; a copy that is already being
-        cancelled, such as by the shutdown of the event loop, is not
-        cancelled again. Each multipart copy gets its share of
-        ``max_workers`` (see :meth:`_transfer_kwargs`).
+        there before anything is copied, and the copies run with
+        ``_cp_file()``, at most ``batch_size`` at once as tasks (see
+        :meth:`_run_batch`). An error that ``on_error`` does not ignore starts
+        no further copy, cancels the running ones, and is raised once they
+        have ended. A cancellation cancels the copies and waits for them; a
+        copy that is already being cancelled, such as by the shutdown of the
+        event loop, is not cancelled again. Each multipart copy gets its
+        share of ``max_workers``, as in :meth:`S3FileSystem.copy`.
 
         Args:
             path1: Source S3 path, glob pattern, or list of them.
             path2: Destination S3 path, or list of paths when ``path1`` is a
                 list.
             recursive: Whether to copy the directories with their contents.
-            on_error: ``"raise"`` or ``"ignore"`` for a missing source.
+            on_error: ``"ignore"`` to skip a missing source; any other value
+                raises its ``FileNotFoundError``. By default ``"ignore"``
+                with ``recursive`` and ``"raise"`` otherwise.
             maxdepth: Maximum depth of a recursive copy.
-            batch_size: Number of copies to run at the same time.
+            batch_size: Number of copies to run at the same time, as in
+                :meth:`S3FileSystem.copy`.
             **kwargs: Additional S3 copy parameters passed to ``_cp_file()``.
 
         Raises:
             ValueError: If two sources have the same destination, or a
                 destination is another source, except for a directory with no
-                object at its key, which is not copied.
+                object at its key, which is not copied. Also if
+                ``batch_size`` is neither positive, -1, nor None, before any
+                request.
             OSError: If bucket versioning cannot be read for the checks.
         """
         path1, path2 = self._sync_fs._stringify_paths(path1), self._sync_fs._stringify_paths(path2)
         if on_error is None:
             on_error = "ignore" if recursive else "raise"
+        limit = self._sync_fs._batch_limit(batch_size)
         pairs = await self._thread_pool.run(
             self._sync_fs._checked_copy_pairs,
             path1,
@@ -911,19 +959,22 @@ class AioS3FileSystem(AsyncFileSystem):
         )
         if not pairs:
             return
-        # As fsspec's _copy() resolves the batch size.
-        batch_size = batch_size or self.batch_size
-        batch_size, copy_kwargs = self._transfer_kwargs(
-            len(pairs), batch_size, kwargs, nofiles=True
-        )
-        await _S3BatchTasks().run(
-            super()._copy(
-                [p1 for p1, _ in pairs],
-                [p2 for _, p2 in pairs],
-                on_error=on_error,
-                batch_size=batch_size,
-                **copy_kwargs,
-            )
+        concurrency = min(limit, len(pairs))
+        copy_kwargs = self._sync_fs._batch_kwargs(concurrency, kwargs)
+
+        async def copy_pair(pair: tuple[str | S3Path, str | S3Path]) -> None:
+            """Copy a pair.
+
+            Args:
+                pair: The source and its destination.
+            """
+            await self._cp_file(*pair, **copy_kwargs)
+
+        await self._run_batch(
+            copy_pair,
+            pairs,
+            concurrency,
+            counts=None if on_error != "ignore" else lambda e: not isinstance(e, FileNotFoundError),
         )
 
     async def _get(
@@ -932,17 +983,20 @@ class AioS3FileSystem(AsyncFileSystem):
         """Copy files from S3 to the local filesystem.
 
         See :meth:`S3FileSystem.get`. The paths are paired and checked as
-        there before anything is downloaded, and the downloads run as in
-        fsspec's ``_get()``; a cancellation cancels them and waits for them,
-        as in :meth:`_copy`. As in :meth:`S3FileSystem.get`, each download
-        gets ``max(1, max_workers // n)`` parallel range reads, or the
-        caller's smaller ``max_workers``, where ``n`` is the number of paired
-        sources, directories included, or the batch size when it is smaller
-        (see :meth:`_transfer_kwargs`). With ``outfile``, the files are written to it one after
-        another, in order, and ``n`` is 1.
-        A source that the check finds to name a directory, such as a listed
-        folder marker, or to be one creates its local directory without a
-        call of ``_get_file()``, as in :meth:`S3FileSystem.get`.
+        there before anything is downloaded, and the downloads run at most
+        ``batch_size`` at once as tasks (see :meth:`_run_batch`). A failed
+        download starts no further one, cancels the running ones, which read
+        and write no further block, and is raised once they have ended; a
+        cancellation cancels them and waits for them, as in :meth:`_copy`.
+        As in :meth:`S3FileSystem.get`, each download gets ``max(1,
+        max_workers // n)`` parallel range reads, or the caller's smaller
+        ``max_workers``, where ``n`` is the number of paired sources,
+        directories included, or the batch size when it is smaller. With
+        ``outfile``, the files are written to it one after another, in
+        order, and ``n`` is 1. A source that the check finds to name a
+        directory, such as a listed folder marker, or to be one creates its
+        local directory without a call of ``_get_file()``, as in
+        :meth:`S3FileSystem.get`.
 
         Args:
             rpath: Source S3 path, glob pattern, or list of them.
@@ -954,7 +1008,8 @@ class AioS3FileSystem(AsyncFileSystem):
             **kwargs: Additional parameters passed to ``_get_file()`` and to
                 the expansion of the sources, such as ``prefix``, as in
                 :meth:`S3FileSystem.get`, and ``batch_size``, the number of
-                downloads that fsspec runs at once.
+                downloads to run at the same time, as in
+                :meth:`S3FileSystem.get`.
 
         Returns:
             The results of the downloads in the order of the pairs, as in
@@ -968,25 +1023,17 @@ class AioS3FileSystem(AsyncFileSystem):
 
         Raises:
             ValueError: If a destination named after a source lies outside
-                ``lpath``, two downloads write the same local file, or a
+                ``lpath``, two downloads write the same local file, a
                 download writes a file at a local path that another
-                destination lies below.
+                destination lies below, or ``batch_size`` is neither
+                positive, -1, nor None, which is checked before any request.
         """
         rpath = self._sync_fs._stringify_paths(rpath)
         # A source converted to a string, such as a path-like one, is paired
         # as its string, as in the other methods, so it returns what its
         # string returns.
         source_is_str = isinstance(rpath, str)
-        # The lookups of the check run at most as many at once as the
-        # downloads of a positive batch size, fsspec's default one included,
-        # and as the thread pool, which runs the downloads. The batch size is
-        # checked with the downloads.
-        batch_size = kwargs.get("batch_size", self.batch_size)
-        if batch_size is None:
-            batch_size = _get_batch_size(nofiles=False)
-        limit = self._sync_fs.max_workers
-        if isinstance(batch_size, int) and batch_size > 0:
-            limit = min(limit, batch_size)
+        limit = self._sync_fs._batch_limit(kwargs.pop("batch_size", None))
         pairs, directories = await self._thread_pool.run(
             self._sync_fs._checked_get_pairs,
             rpath,
@@ -1004,7 +1051,7 @@ class AioS3FileSystem(AsyncFileSystem):
         if kwargs.get("outfile") is not None:
             # _get_file() writes to the outfile instead of the local paths,
             # so the files are downloaded one after another, in order.
-            kwargs = {**kwargs, "batch_size": 1}
+            limit = 1
         else:
             # As fsspec's _get() for lists of paths, before any download;
             # the local paths are absolute. _get_file() writes into a
@@ -1028,14 +1075,13 @@ class AioS3FileSystem(AsyncFileSystem):
             """
             # A file-like or ignored destination may not be hashable.
             if directories and not isfilelike(lp) and (rp, lp) in directories:
-                # In the thread pool and as a task of the batch, as
-                # _get_file() creates it, without looking it up again.
-                _S3BatchTasks.track()
+                # In the thread pool, as _get_file() creates it, without
+                # looking it up again.
                 await self._thread_pool.run(os.makedirs, lp, exist_ok=True)
                 return None
             return await self._get_file(rp, lp, **file_kwargs)
 
-        return await _S3BatchTasks().run(self._transfer_pairs(get_file, pairs, callback, **kwargs))
+        return await self._transfer_pairs(get_file, pairs, callback, limit, **kwargs)
 
     async def _put(
         self,
@@ -1050,15 +1096,18 @@ class AioS3FileSystem(AsyncFileSystem):
         """Copy files from the local filesystem to S3.
 
         See :meth:`S3FileSystem.put`. The paths are paired and checked as
-        there before anything is uploaded, and the uploads run as in fsspec's
-        ``_put()``; a cancellation cancels them and waits for them, as in
+        there before anything is uploaded, and the uploads run at most
+        ``batch_size`` at once as tasks (see :meth:`_run_batch`). A failed
+        upload starts no further one, cancels the running ones, which send
+        no further part and do not commit, and is raised once they have
+        ended; a cancellation cancels them and waits for them, as in
         :meth:`_copy`. Unlike fsspec's ``_put()``, which creates a directory
         for each local directory, it makes no other request: S3 has no
         directories, and creating one checks or creates the bucket. As in
         :meth:`S3FileSystem.put`, each upload sends ``max(1, max_workers //
         n)`` parts at once, or the caller's smaller ``max_workers``, where
         ``n`` is the number of local files, or the batch size when it is
-        smaller (see :meth:`_transfer_kwargs`).
+        smaller.
 
         Args:
             lpath: Local source path, glob pattern, or list of them, as
@@ -1067,7 +1116,8 @@ class AioS3FileSystem(AsyncFileSystem):
                 list, as strings or ``os.PathLike`` objects.
             recursive: Whether to copy the directories with their contents.
             callback: Progress callback.
-            batch_size: Number of uploads to run at the same time.
+            batch_size: Number of uploads to run at the same time, as in
+                :meth:`S3FileSystem.put`.
             maxdepth: Maximum depth of a recursive copy.
             **kwargs: Additional parameters passed to ``_put_file()``.
 
@@ -1087,11 +1137,13 @@ class AioS3FileSystem(AsyncFileSystem):
                 version, also when ``rpath`` names one and the file is named
                 below it, as in :meth:`S3FileSystem.put`. A destination
                 without a key, to which ``_put_file()`` writes nothing, is not
-                checked.
+                checked. Also if ``batch_size`` is neither positive, -1, nor
+                None, before any request.
         """
         lpath, rpath = self._sync_fs._stringify_paths(lpath), self._sync_fs._stringify_paths(rpath)
         # As in _get(), a converted source returns what its string returns.
         source_is_str = isinstance(lpath, str)
+        limit = self._sync_fs._batch_limit(batch_size)
         # The local directories, which upload nothing, are left out in the
         # thread, as fsspec's _put() leaves them out.
         pairs, files = await self._thread_pool.run(
@@ -1101,105 +1153,54 @@ class AioS3FileSystem(AsyncFileSystem):
             # As fsspec's _put() returns when it leaves out every source, all
             # of them directories.
             return None
-        return await _S3BatchTasks().run(
-            # As fsspec's _put() resolves the batch size.
-            self._transfer_pairs(
-                self._put_file, files, callback, batch_size=batch_size or self.batch_size, **kwargs
-            )
-        )
-
-    def _transfer_kwargs(
-        self,
-        count: int,
-        batch_size: int | None,
-        kwargs: dict[str, Any],
-        nofiles: bool = False,
-    ) -> tuple[int, dict[str, Any]]:
-        """Return the batch size of a batch and the arguments of its per-object calls.
-
-        As in the batch operations of ``S3FileSystem``, each call gets
-        ``max(1, max_workers // n)`` parallel requests, or the caller's
-        smaller ``max_workers`` (see :meth:`S3FileSystem._batch_kwargs`).
-        ``n`` is the number of calls that fsspec's ``_run_coros_in_chunks()``
-        runs at once: the number of calls, or the batch size when it is
-        positive and smaller, fsspec's default batch size when it is None;
-        -1 runs every call at once.
-
-        Args:
-            count: The number of calls.
-            batch_size: The batch size that the operation passes to
-                ``_run_coros_in_chunks()``.
-            kwargs: The arguments that the caller gave the operation.
-            nofiles: The ``nofiles`` argument of ``_run_coros_in_chunks()``,
-                which selects its default batch size.
-
-        Returns:
-            The batch size, resolved once, which the operation passes to
-            ``_run_coros_in_chunks()`` instead of the given one, and the
-            arguments of each call.
-
-        Raises:
-            ValueError: If the batch size is neither positive, -1, nor None,
-                which ``_run_coros_in_chunks()`` rejects, before any call is
-                created.
-        """
-        if batch_size is None:
-            batch_size = _get_batch_size(nofiles=nofiles)
-        if batch_size == -1:
-            concurrency = count
-        elif batch_size > 0:
-            concurrency = min(count, batch_size)
-        else:
-            raise ValueError("batch_size must be positive, -1, or None.")
-        return batch_size, self._sync_fs._batch_kwargs(concurrency, kwargs)
+        return await self._transfer_pairs(self._put_file, files, callback, limit, **kwargs)
 
     async def _transfer_pairs(
         self,
         transfer: Callable[..., Awaitable[Any]],
         pairs: list[tuple[Any, Any]],
         callback: Any,
+        limit: int,
         **kwargs,
     ) -> list[Any]:
-        """Run the transfers of lists of paths as fsspec's ``_get()`` and ``_put()`` do.
+        """Run the transfers of ``_get()`` and ``_put()`` as fsspec does.
 
         Each transfer receives its paths as they are, so that a listed key or
         a destination named after a local file is transferred by its bucket
         and key, and runs through the callback's ``branch_coro()``, as in
         fsspec, with the paths as the names of its branch, an ``S3Path`` as
-        its string. Each transfer gets its share of ``max_workers`` (see
-        :meth:`_transfer_kwargs`).
+        its string. The callback wraps every transfer before any runs, as in
+        fsspec, and the progress is advanced by one as each transfer that
+        has started ends. The transfers run as tasks of :meth:`_run_batch`,
+        each with its share of ``max_workers`` (see
+        :meth:`S3FileSystem._batch_kwargs`).
 
         Args:
             transfer: ``_get_file()`` or ``_put_file()``.
             pairs: The sources and destinations.
             callback: Progress callback.
-            **kwargs: Passed to the transfers, and ``batch_size``, the
-                number of transfers to run at once.
+            limit: The number of transfers to run at once, if there are as
+                many.
+            **kwargs: Passed to the transfers.
 
         Returns:
             The results of the transfers, as fsspec's ``_get()`` and ``_put()``
             return them.
         """
-        # As fsspec's _get() resolves the batch size.
-        batch_size = kwargs.pop("batch_size", self.batch_size)
-        batch_size, kwargs = self._transfer_kwargs(len(pairs), batch_size, kwargs)
+        concurrency = min(limit, len(pairs))
+        kwargs = self._sync_fs._batch_kwargs(concurrency, kwargs)
         callback.set_size(len(pairs))
 
-        def run(path1: Any, path2: Any) -> Awaitable[Any]:
-            """Return the transfer of a pair, run through the callback's ``branch_coro()``.
-
-            The callback wraps the transfer when the coroutine is created,
-            before any transfer is scheduled, as in fsspec. The task of the
-            transfer joins the batch before the wrapper runs, so that a
-            cancellation of the batch also stops a transfer whose wrapper is
-            still waiting to start it.
+        def wrap(path1: Any, path2: Any) -> Callable[..., Awaitable[Any]]:
+            """Return the transfer of a pair as the callback's ``branch_coro()`` wraps it.
 
             Args:
                 path1: The source.
                 path2: The destination.
 
             Returns:
-                The coroutine of the transfer.
+                The wrapped transfer, which takes the names of the branch and
+                the arguments of the transfer.
             """
 
             async def transfer_pair(label1: Any, label2: Any, **transfer_kwargs: Any) -> Any:
@@ -1216,78 +1217,97 @@ class AioS3FileSystem(AsyncFileSystem):
                 """
                 return await transfer(path1, path2, **transfer_kwargs)
 
-            branched = callback.branch_coro(transfer_pair)
+            return cast(Callable[..., Awaitable[Any]], callback.branch_coro(transfer_pair))
 
-            async def tracked() -> Any:
-                """Run the wrapped transfer as a task of the batch.
+        # Every wrapper is created before any transfer runs, but its
+        # coroutine only when its task starts.
+        wrapped = [wrap(p1, p2) for p1, p2 in pairs]
 
-                Returns:
-                    The result of the transfer.
-                """
-                _S3BatchTasks.track()
-                return await branched(
+        async def run(index: int) -> Any:
+            """Run the wrapped transfer of a pair.
+
+            Args:
+                index: The index of the pair.
+
+            Returns:
+                The result of the transfer.
+            """
+            path1, path2 = pairs[index]
+            try:
+                return await wrapped[index](
                     str(path1) if isinstance(path1, S3Path) else path1,
                     str(path2) if isinstance(path2, S3Path) else path2,
                     **kwargs,
                 )
+            finally:
+                callback.relative_update(1)
 
-            return tracked()
-
-        return cast(
-            list[Any],
-            await _run_coros_in_chunks(
-                [run(p1, p2) for p1, p2 in pairs], batch_size=batch_size, callback=callback
-            ),
-        )
+        return (await self._run_batch(run, list(range(len(pairs))), concurrency)).outcomes
 
     async def _pipe(self, path, value=None, batch_size=None, **kwargs) -> list[Any]:
         """Write bytes into one or more paths.
 
-        See :meth:`S3FileSystem.pipe`. The paths of a dictionary are checked
-        as there before anything is written, and the writes run as in
-        fsspec's ``_pipe()``; a cancellation cancels them and waits for them,
-        as in :meth:`_copy`. Each multipart write gets its share of
-        ``max_workers`` (see :meth:`_transfer_kwargs`).
+        See :meth:`S3FileSystem.pipe`. The paths of a mapping are checked as
+        there before anything is written, and the writes run at most
+        ``batch_size`` at once as tasks (see :meth:`_run_batch`). A failed
+        write starts no further one, cancels the running ones, and is raised
+        once they have ended; a cancellation cancels them and waits for
+        them, as in :meth:`_copy`. Each multipart write gets its share of
+        ``max_workers``, as in :meth:`S3FileSystem.pipe`.
 
         Args:
-            path: S3 path, or a dictionary of paths and their bytes.
+            path: S3 path, or a mapping of paths and their bytes, which is
+                any object other than a string with an ``items()`` method.
             value: The bytes to write when ``path`` is a path.
-            batch_size: Number of writes to run at the same time.
+            batch_size: Number of writes to run at the same time, as in
+                :meth:`S3FileSystem.pipe`.
             **kwargs: Additional parameters passed to ``_pipe_file()``.
 
         Returns:
             The return values of the ``_pipe_file()`` calls, as in fsspec.
 
         Raises:
-            ValueError: If two paths of a dictionary name the same object.
+            ValueError: If ``path`` is neither a path nor a mapping, two paths
+                of a mapping name the same object, or ``batch_size`` is
+                neither positive, -1, nor None, which is checked before any
+                request.
         """
-        if not isinstance(path, str) and callable(getattr(path, "items", None)):
-            # Any other object with items(), such as a mapping, whose items
-            # fsspec writes.
-            path = dict(self._sync_fs._pipe_items(path))
-            count = len(path)
-        else:
-            path = stringify_path(path)
-            count = 1
-        # As fsspec's _pipe() resolves the batch size.
-        batch_size = batch_size or self.batch_size
-        batch_size, pipe_kwargs = self._transfer_kwargs(count, batch_size, kwargs, nofiles=True)
-        return await _S3BatchTasks().run(
-            super()._pipe(path, value, batch_size=batch_size, **pipe_kwargs)
-        )
+        limit = self._sync_fs._batch_limit(batch_size)
+        items = self._sync_fs._pipe_items(path, value)
+        concurrency = min(limit, len(items))
+        pipe_kwargs = self._sync_fs._batch_kwargs(concurrency, kwargs)
+
+        async def pipe_item(item: tuple[str, Any]) -> Any:
+            """Write a value.
+
+            Args:
+                item: The path and its value.
+
+            Returns:
+                The return value of ``_pipe_file()``.
+            """
+            return await self._pipe_file(*item, **pipe_kwargs)
+
+        return (await self._run_batch(pipe_item, items, concurrency)).outcomes
 
     async def _cat(self, path, recursive=False, on_error="raise", batch_size=None, **kwargs):
         """Read the contents of one or more paths.
 
-        See :meth:`S3FileSystem.cat`. The reads run as in fsspec's
-        ``_cat()``, and a cancellation cancels them and waits for them, as
-        in :meth:`_copy`.
+        See :meth:`S3FileSystem.cat`. The reads run at most ``batch_size`` at
+        once as tasks (see :meth:`_run_batch`). With ``on_error="raise"``, a
+        failed read starts no further one, cancels the running ones, and is
+        raised once they have ended; a cancellation cancels the reads and
+        waits for them, as in :meth:`_copy`. Each path that a listing returns
+        is read by its bucket and key, never by parsing its name, and the
+        keyword arguments of the expansion, such as ``prefix``, select the
+        paths, as in :meth:`S3FileSystem.cat`.
 
         Args:
             path: S3 path, glob pattern, or list of them.
             recursive: Whether to read the files below the directories.
             on_error: ``"raise"``, ``"omit"``, or ``"return"``.
-            batch_size: Number of reads to run at the same time.
+            batch_size: Number of reads to run at the same time, as in
+                :meth:`S3FileSystem.cat`.
             **kwargs: Additional parameters passed to the expansion of the
                 paths, such as ``prefix``, and to ``_cat_file()``, except
                 those of the expansion, as in :meth:`S3FileSystem.cat`.
@@ -1296,64 +1316,33 @@ class AioS3FileSystem(AsyncFileSystem):
             The bytes of a single path, or a dictionary of the paths and
             their bytes, which holds the error of a failed read with
             ``on_error="return"`` and leaves out its path with ``"omit"``.
-            As in fsspec, the error of the read of a single path is returned
-            unless ``on_error`` is ``"raise"``.
+            As in :meth:`S3FileSystem.cat`, the error of the read of a single
+            path that is not expanded is raised whatever ``on_error`` is;
+            pass ``[path]`` for a dictionary.
+
+        Raises:
+            ValueError: If ``batch_size`` is neither positive, -1, nor None,
+                before any request.
         """
-        return await _S3BatchTasks().run(
-            self._cat_paths(
-                path, recursive=recursive, on_error=on_error, batch_size=batch_size, **kwargs
+        limit = self._sync_fs._batch_limit(batch_size)
+        targets, read_kwargs, by_name = await self._thread_pool.run(
+            self._sync_fs._cat_targets, path, recursive=recursive, **kwargs
+        )
+        if not by_name:
+            return await self._cat_file(next(iter(targets.values())), **read_kwargs)
+        outcomes = (
+            await self._run_batch(
+                functools.partial(self._cat_file, **read_kwargs),
+                list(targets.values()),
+                min(limit, len(targets)),
+                counts=None if on_error == "raise" else lambda e: False,
             )
-        )
-
-    async def _cat_paths(
-        self, path, recursive=False, on_error="raise", batch_size=None, **kwargs
-    ) -> Any:
-        """Read the contents of one or more paths as fsspec's ``_cat()`` does.
-
-        Unlike fsspec, each path that a listing returns is read by its
-        bucket and key (see :meth:`S3FileSystem._expand_paths`), never by
-        parsing its name, and the keyword arguments of the expansion, such as
-        ``prefix``, select the paths, as in :meth:`S3FileSystem.cat`.
-
-        Args:
-            path: S3 path, glob pattern, or list of them.
-            recursive: Whether to read the files below the directories.
-            on_error: ``"raise"``, ``"omit"``, or ``"return"``.
-            batch_size: Number of reads to run at the same time.
-            **kwargs: Additional parameters passed to the expansion and the
-                reads, as in :meth:`_cat`.
-
-        Returns:
-            The bytes of a single path, or a dictionary of the paths and
-            their bytes, which holds the error of a failed read with
-            ``on_error="return"`` and leaves out its path with ``"omit"``.
-            As in fsspec, the error of the read of a single path is returned
-            unless ``on_error`` is ``"raise"``.
-        """
-        targets = self._sync_fs._first_targets(
-            await self._thread_pool.run(
-                self._sync_fs._expand_paths, path, recursive=recursive, **kwargs
-            )
-        )
-        kwargs = self._sync_fs._get_read_kwargs(kwargs)
-        paths = list(targets)
-        out = await _run_coros_in_chunks(
-            [self._cat_file(target, **kwargs) for target in targets.values()],
-            batch_size=batch_size or self.batch_size,
-            nofiles=True,
-            return_exceptions=True,
-        )
-        if on_error == "raise":
-            error = next(filter(is_exception, out), None)
-            if error is not None:
-                raise error
-        if len(paths) > 1 or isinstance(path, list) or paths[0] != self._strip_protocol(path):
-            return {
-                k: v
-                for k, v in zip(paths, out, strict=True)
-                if on_error != "omit" or not is_exception(v)
-            }
-        return out[0]
+        ).outcomes
+        return {
+            name: outcome
+            for name, outcome in zip(targets, outcomes, strict=True)
+            if on_error != "omit" or not isinstance(outcome, Exception)
+        }
 
     async def _du(self, path, total=True, maxdepth=None, **kwargs):
         """Return the sizes of the objects below a path, as fsspec's ``_du()`` does.
@@ -1390,34 +1379,58 @@ class AioS3FileSystem(AsyncFileSystem):
     ):
         """Read byte ranges of one or more paths.
 
-        See :meth:`S3FileSystem.cat_ranges`. The reads run as in fsspec's
-        ``_cat_ranges()``, and a cancellation cancels them and waits for
-        them, as in :meth:`_copy`.
+        See :meth:`S3FileSystem.cat_ranges`. The reads run at most
+        ``batch_size`` at once as tasks (see :meth:`_run_batch`). Unless
+        ``on_error`` is ``"return"``, a failed read starts no further one,
+        cancels the running ones, and is raised once they have ended; a
+        cancellation cancels the reads and waits for them, as in
+        :meth:`_copy`.
 
         Args:
             paths: List of S3 paths.
-            starts: Start offset of each range, or one for all of them.
-            ends: End offset of each range, or one for all of them.
+            starts: Start offset of each range, as a list, a tuple or
+                another iterable, or one for all of them.
+            ends: End offset of each range, as the starts, or one for all of
+                them.
             max_gap: Not supported; must be None.
-            batch_size: Number of reads to run at the same time.
+            batch_size: Number of reads to run at the same time, as in
+                :meth:`S3FileSystem.cat_ranges`.
             on_error: ``"return"`` to return the error of a read in place of
                 its bytes; otherwise the first error is raised.
             **kwargs: Additional parameters passed to ``_cat_file()``.
 
         Returns:
             The bytes or the error of each range, in order.
+
+        Raises:
+            NotImplementedError: If ``max_gap`` is given.
+            TypeError: If ``paths`` is not a list.
+            ValueError: If the numbers of paths, starts, and ends differ, or
+                if ``batch_size`` is neither positive, -1, nor None.
         """
-        return await _S3BatchTasks().run(
-            super()._cat_ranges(
-                paths,
-                starts,
-                ends,
-                max_gap=max_gap,
-                batch_size=batch_size,
-                on_error=on_error,
-                **kwargs,
+        items = self._sync_fs._range_items(paths, starts, ends, max_gap)
+        limit = self._sync_fs._batch_limit(batch_size)
+
+        async def cat_range(item: tuple[Any, Any, Any]) -> bytes:
+            """Read a range.
+
+            Args:
+                item: The path, start, and end.
+
+            Returns:
+                The bytes of the range.
+            """
+            path, start, end = item
+            return await self._cat_file(path, start=start, end=end, **kwargs)
+
+        return (
+            await self._run_batch(
+                cat_range,
+                items,
+                min(limit, len(items)),
+                counts=None if on_error != "return" else lambda e: False,
             )
-        )
+        ).outcomes
 
     async def _cp_file(
         self,
@@ -1446,7 +1459,6 @@ class AioS3FileSystem(AsyncFileSystem):
         Raises:
             ValueError: If trying to copy to a versioned file or copy buckets.
         """
-        _S3BatchTasks.track()
         await self._copy_file(
             path1 if isinstance(path1, S3Path) else stringify_path(path1),
             path2 if isinstance(path2, S3Path) else stringify_path(path2),

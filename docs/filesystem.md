@@ -113,8 +113,8 @@ fs.cp("s3://YOUR_S3_BUCKET/src", "s3://YOUR_S3_BUCKET/dst")
 fs.rm("s3://YOUR_S3_BUCKET/path/to/", recursive=True)
 ```
 
-`cat`, `cat_ranges`, `get`, `put`, `pipe` with a dict of values, `cp`, and `mv` transfer
-their objects in parallel, `batch_size` objects at a time:
+`cat`, `cat_ranges`, `get`, `put`, `pipe` with a mapping of values, `cp`, and `mv`
+transfer their objects in parallel, `batch_size` objects at a time:
 
 ```python
 fs.get("s3://YOUR_S3_BUCKET/path/to/", "local/dir/", recursive=True, batch_size=16)
@@ -130,6 +130,12 @@ smaller of `batch_size` and the number of objects, so that a batch keeps about
 `max_workers`. `cat`, `cat_ranges`, and a small `pipe` send their single request from the
 transfer's thread, so a `batch_size` larger than `max_workers` sends that many requests
 at once.
+As with fsspec's `AsyncFileSystem`, the mapping of `pipe` may be any object other than a
+string with an `items()` method, such as a `dict` or a `types.MappingProxyType`, and the
+starts and ends of `cat_ranges` may be lists, tuples, or other iterables with one offset
+per path, or one offset for all of them.
+`cat` of a single path that is not expanded returns its bytes and raises the error of its
+read whatever `on_error` is; a list of one path, or a pattern, returns a dict.
 
 When a transfer fails, no further transfer starts, the retries of the running ones stop,
 and the error is raised once they have ended. A running multipart upload or copy sends
@@ -138,9 +144,11 @@ and writes no further block. A request already sent, such as the PutObject of a 
 object, runs to its end, and a CompleteMultipartUpload request that has been sent keeps
 its retries; a multipart copy that has been completed still attempts every annotation. The transfers that ended before the failure stay done, and their number is
 not bounded by `batch_size`. `mv` deletes the sources only once every copy has
-succeeded. `on_error` of `cat`, `cat_ranges`, and `cp` keeps its fsspec meaning; with
-`on_error="omit"` or `"return"` of `cat`, `"return"` of `cat_ranges`, or `"ignore"` of
-`cp` for a missing source, those errors do not stop the batch.
+succeeded. `on_error` of `cat` and `cat_ranges` keeps its fsspec meaning; `cp` skips a
+missing source with `on_error="ignore"` and raises it with any other value, as fsspec's
+`AsyncFileSystem` and s3fs do. With `on_error="omit"` or `"return"` of `cat`, `"return"`
+of `cat_ranges`, or `"ignore"` of `cp` for a missing source, those errors do not stop
+the batch.
 
 Pairs whose result would depend on the order of the transfers raise `ValueError` before
 anything is transferred: two sources of `get`, `put`, `cp`, or `pipe` with the same
@@ -171,7 +179,10 @@ its destinations to `put_file` without the protocol, while `get` passes the sour
 two lists to `get_file` with the protocol they are given with, if any.
 
 `rm` deletes up to 1,000 objects per DeleteObjects request, `batch_size` requests at a
-time. Its `max_workers` argument is a deprecated alias of `batch_size`.
+time. Its `max_workers` argument is a deprecated alias of `batch_size`. Unlike the
+transfers, `rm` sends every request, also after one fails, and raises once they have
+ended: the first exception that a request raised, in the order of the requests, or else
+an `OSError` that lists the objects that S3 did not delete.
 
 `get` and `get_file` download each object in waves of parallel range reads of the block
 size: at most `max_workers` ranges at a time, and no more than the request pool runs at
