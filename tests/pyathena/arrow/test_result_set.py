@@ -334,6 +334,22 @@ class TestAthenaArrowResultSetResultStream:
             (None, None, None, None, []),
         ]
 
+    def test_fetches_run_end_encoded_values_as_pyarrow_reads_them(self):
+        conn = placeholder_connection()
+        cursor = conn.cursor(ArrowCursor)
+        map_type = pa.map_(pa.string(), pa.int64())
+        column = pa.RunEndEncodedArray.from_arrays(
+            pa.array([2], pa.int32()), pa.array([[("k", 1)]], map_type)
+        )
+        schema = pa.schema([("r", column.type)])
+        data = result_stream_data(schema, [column])
+        with answered_result_stream(conn, [("r", "map")], data):
+            cursor.execute("SELECT 1", result_fetcher="GetQueryResultStream")
+            table = cursor.as_arrow()
+            rows = cursor.fetchall()
+        assert table.schema == schema
+        assert rows == [([("k", 1)],), ([("k", 1)],)]
+
     def test_fetches_rows_without_columns(self):
         conn = placeholder_connection()
         cursor = conn.cursor(ArrowCursor)

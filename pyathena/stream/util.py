@@ -69,8 +69,8 @@ def normalize_table(table: Table, target: FrameLibrary) -> Table:
     field metadata, so that Polars 2 does not read such a column as an extension
     type.
 
-    A dictionary-encoded column is decoded when its values have one of these types,
-    and for Polars when its values are not text, as Polars would decode it; pandas
+    A dictionary-encoded column is decoded when its values have a type that the
+    target replaces, and for Polars when its values are not text, as Polars would decode it; pandas
     gets signed indices, which pyarrow 22 requires. Run-end encoding is not decoded.
     The other columns that hold none of these types are kept as they are, without
     copies.
@@ -371,7 +371,8 @@ def column_values(array: Array) -> list[Any]:
     The values are those of ``to_pylist()``, with maps as lists of key-value tuples,
     except the values of ``TIMESTAMP_NS``, ``TIMESTAMPTZ_NS``, and ``TIME_NS``, which
     Python cannot hold: they are DuckDB's text, as the row cursors give them by
-    default, also in arrays, maps, and structs.
+    default, also in arrays, maps, and structs. A run-end-encoded column is read
+    with ``to_pylist()`` alone, which truncates or rejects such values.
 
     Args:
         array: The array of a column of a table that :func:`normalize_table` made for

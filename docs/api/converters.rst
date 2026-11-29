@@ -75,7 +75,8 @@ so that, without ``dtype_backend``, integers with NULL become ``float64``.
 
 The fetch methods of ``ArrowCursor`` return the values of its table, except those of
 ``TIMESTAMP_NS``, ``TIMESTAMPTZ_NS``, and ``TIME_NS``, which Python cannot hold: they
-are DuckDB's text, as the row cursors return them by default.
+are DuckDB's text, as the row cursors return them by default. The values of a
+run-end-encoded column are those that pyarrow's ``to_pylist()`` reads.
 
 Parameter Formatters
 --------------------
