@@ -38,6 +38,8 @@ from pyathena.sqlalchemy.types import (
     AthenaArray,
     AthenaBinary,
     AthenaDate,
+    AthenaDouble,
+    AthenaFloat,
     AthenaJSON,
     AthenaMap,
     AthenaStruct,
@@ -244,6 +246,8 @@ class AthenaDialect(DefaultDialect):
         types.ARRAY: AthenaArray,
         types.Date: AthenaDate,
         types.DateTime: AthenaTimestamp,
+        types.Double: AthenaDouble,
+        types.Float: AthenaFloat,
         types.JSON: AthenaJSON,
     }
 

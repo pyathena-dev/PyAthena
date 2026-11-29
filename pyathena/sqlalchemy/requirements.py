@@ -145,6 +145,11 @@ class Requirements(SuiteRequirements):
 
     @property
     @override
+    def infinity_floats(self):
+        return supported()
+
+    @property
+    @override
     def precision_numerics_many_significant_digits(self):
         return supported()
 

@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import logging
+import math
+import numbers
 import re
 import textwrap
 import uuid
@@ -321,6 +323,72 @@ def _format_default(formatter: Formatter, escaper: Callable[[str], str], val: An
     return val
 
 
+def _non_finite_literal(value: object) -> str | None:
+    """Render NaN or infinity as an Athena DOUBLE expression.
+
+    Args:
+        value: Any value. A ``Decimal`` is classified with its own methods, and
+            another real number that is not an integer, such as a ``float`` or
+            ``numpy.float32``, by its ``float()`` value.
+
+    Returns:
+        ``nan()``, ``infinity()``, or ``-infinity()`` for a NaN or an infinite
+        value, or ``None`` for any other value, including every integer.
+    """
+    if isinstance(value, Decimal):
+        if value.is_nan():
+            return "nan()"
+        if value.is_infinite():
+            return "-infinity()" if value.is_signed() else "infinity()"
+        return None
+    if isinstance(value, numbers.Real) and not isinstance(value, numbers.Integral):
+        try:
+            number = float(value)
+        except OverflowError:
+            return None
+        if math.isnan(number):
+            return "nan()"
+        if math.isinf(number):
+            return "infinity()" if number > 0 else "-infinity()"
+    return None
+
+
+def _float_literal(value: float) -> str:
+    """Render a float as an Athena DOUBLE expression.
+
+    Args:
+        value: The float to render, which may be a subclass such as
+            ``numpy.float64``.
+
+    Returns:
+        The ``repr()`` of its float value, which reads back as the same double,
+        such as ``0.1``, ``1e-20``, or ``1e+22``, or ``nan()``, ``infinity()``,
+        or ``-infinity()`` for NaN or infinity. The value is read directly, so
+        ``__float__``, ``__repr__``, and ``__format__`` of a subclass do not
+        apply.
+    """
+    if math.isnan(value):
+        return "nan()"
+    if math.isinf(value):
+        return "infinity()" if math.copysign(1.0, value) > 0 else "-infinity()"
+    return float.__repr__(value)
+
+
+def _format_float(formatter: Formatter, escaper: Callable[[str], str], val: float) -> Any:
+    """Format a float parameter.
+
+    Args:
+        formatter: The formatter in use.
+        escaper: The string escaper of the statement, unused.
+        val: The float to format.
+
+    Returns:
+        A finite value unchanged, so that a placeholder such as ``%(x).2f`` can
+        format it, or the expression of ``_float_literal()`` otherwise.
+    """
+    return val if math.isfinite(val) else _float_literal(val)
+
+
 def _date_literal(value: date) -> str:
     """Render a date as an Athena DATE literal.
 
@@ -379,27 +447,35 @@ def _format_binary(
 
 
 def _format_seq(formatter: Formatter, escaper: Callable[[str], str], val: Any) -> Any:
+    """Format a list, set, or tuple parameter as a parenthesized list.
+
+    Each element is formatted with the function for its type. A float result
+    is written by ``_float_literal()``, a ``Decimal`` result in fixed-point
+    notation, and any other result that is not a string with ``str()``.
+
+    Args:
+        formatter: The formatter in use.
+        escaper: The string escaper of the statement.
+        val: The sequence to format.
+
+    Returns:
+        The elements joined with commas, in parentheses.
+
+    Raises:
+        TypeError: If an element has no formatting function.
+    """
     results = []
     for v in val:
         func = formatter.get(v)
         if not func:
             raise TypeError(f"{type(v)} is not defined formatter.")
         formatted = func(formatter, escaper, v)
-        if not isinstance(
-            formatted,
-            (str,),
-        ):
-            # force string format
-            if isinstance(
-                formatted,
-                (
-                    float,
-                    Decimal,
-                ),
-            ):
-                formatted = f"{formatted:f}"
-            else:
-                formatted = f"{formatted}"
+        if isinstance(formatted, float):
+            formatted = _float_literal(formatted)
+        elif isinstance(formatted, Decimal):
+            formatted = f"{formatted:f}"
+        elif not isinstance(formatted, str):
+            formatted = f"{formatted}"
         results.append(formatted)
     return f"""({", ".join(results)})"""
 
@@ -431,7 +507,7 @@ _DEFAULT_FORMATTERS: dict[type[Any], Callable[[Formatter, Callable[[str], str], 
     date: _format_date,
     datetime: _format_datetime,
     int: _format_default,
-    float: _format_default,
+    float: _format_float,
     Decimal: _format_decimal,
     bool: _format_bool,
     str: _format_str,
