@@ -187,19 +187,35 @@ class S3PathPairing:
             ValueError: If ``sources`` or ``destination_is_dir`` is needed and
                 None, or if a destination is named below ``path2`` or is
                 that of an ``S3Path`` source, and ``path2`` is not an S3 path
-                or names a version, which cannot be written.
+                or names a version, which cannot be written. A destination
+                that is ``path2`` itself, without a suffix, is checked when
+                it is written.
         """
         pairs = self.copy_pairs(sources, destination_is_dir)
         if self.recursive and self.expands:
             pairs = [(p1, p2) for p1, p2 in pairs if (s := S3Path.of(p1)).key or s.version_id]
         path2 = self.path2
-        if not isinstance(path2, str) or all(
-            isinstance(p1, str) and p2 == path2 for p1, p2 in pairs
-        ):
+        if not isinstance(path2, str):
             return list(pairs)
         # Every destination that copy_pairs() names after a source starts with
         # path2 without its trailing slashes, followed by the suffix.
         root_name = path2.rstrip("/")
+
+        def below(p1: str | S3Path, p2: str) -> bool:
+            """Return whether a destination is named below ``path2`` or is that of an ``S3Path``.
+
+            Args:
+                p1: The source.
+                p2: The destination that copy_pairs() names.
+
+            Returns:
+                False for a string source whose destination is ``path2``,
+                with or without its trailing slashes.
+            """
+            return isinstance(p1, S3Path) or p2 not in (path2, root_name)
+
+        if not any(below(p1, p2) for p1, p2 in pairs):
+            return list(pairs)
         root = S3Path.parse(root_name)
         if root.version_id:
             raise ValueError("Cannot copy to a versioned file.")
@@ -214,6 +230,8 @@ class S3PathPairing:
             Returns:
                 The destination string, or the parsed destination path.
             """
+            if not below(p1, p2):
+                return p2
             named = root.with_key_suffix(p2[len(root_name) :])
             if isinstance(p1, S3Path):
                 return named

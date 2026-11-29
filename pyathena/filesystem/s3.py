@@ -1985,7 +1985,9 @@ class S3FileSystem(AbstractFileSystem):
             The sorted matching paths.
 
         Raises:
-            ValueError: If ``maxdepth`` is less than 1.
+            ValueError: If ``maxdepth`` is less than 1, or a path with a
+                version ID is not an S3 path, such as a bucket path with a
+                version.
             FileNotFoundError: If nothing matches.
         """
         # The expansion is sorted by name; a name of two paths is returned once.

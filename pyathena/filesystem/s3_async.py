@@ -1931,7 +1931,9 @@ class AioS3FileSystem(AsyncFileSystem):
             The sorted matching paths.
 
         Raises:
-            ValueError: If ``maxdepth`` is less than 1.
+            ValueError: If ``maxdepth`` is less than 1, or a path with a
+                version ID is not an S3 path, such as a bucket path with a
+                version.
             FileNotFoundError: If nothing matches.
         """
         return await self._thread_pool.run(

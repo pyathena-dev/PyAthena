@@ -123,8 +123,10 @@ class TestS3Path:
             (S3Path("bucket"), True),
             (S3Path("bucket", "/"), True),
             (S3Path("bucket", "//"), True),
-            # GH-1491: a version of the key "/" is an object.
+            # GH-1491: a version of the key "/" is an object, while a path
+            # without a key is the bucket.
             (S3Path("bucket", "/", "v1"), False),
+            (S3Path("bucket", None, "v1"), True),
             (S3Path("bucket", "key"), False),
             (S3Path("bucket", "dir/"), False),
         ],
