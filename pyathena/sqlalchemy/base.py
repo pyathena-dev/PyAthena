@@ -291,8 +291,10 @@ class AthenaDialect(DefaultDialect):
             name for name in self._URL_ENGINE_OPTIONS if name in kwargs
         )
         # The cursor options of the engine's first connection, read in
-        # initialize(); None until the engine connects.
-        self._first_connection_options: dict[str, Any] | None = None
+        # initialize().
+        self._connected = False
+        self._connection_s3_staging_dir: str | None = None
+        self._connection_catalog_name: str | None = None
 
     @classmethod
     @override
@@ -414,10 +416,9 @@ class AthenaDialect(DefaultDialect):
         # does _get_default_schema_name(). A connection from creator= or a
         # do_connect handler can differ from the connection options.
         raw_connection = self._raw_connection(connection)
-        self._first_connection_options = {
-            name: self._cursor_option(raw_connection, name)
-            for name in ("s3_staging_dir", "catalog_name")
-        }
+        self._connection_s3_staging_dir = self._cursor_option(raw_connection, "s3_staging_dir")
+        self._connection_catalog_name = self._cursor_option(raw_connection, "catalog_name")
+        self._connected = True
 
     @property
     def default_s3_staging_dir(self) -> str | None:
@@ -428,13 +429,14 @@ class AthenaDialect(DefaultDialect):
         ``default_schema_name`` is. Before that, it comes from the connection
         options (the URL query and ``connect_args``), or from the
         ``AWS_ATHENA_S3_STAGING_DIR`` environment variable when they give none.
-        An empty string disables it.
+        An empty string disables it. A dialect that no engine created has no
+        connection options and no staging directory.
 
         Returns:
             The staging directory, or ``None`` when there is none.
         """
-        if self._first_connection_options is not None:
-            return self._first_connection_options["s3_staging_dir"] or None
+        if self._connected:
+            return self._connection_s3_staging_dir or None
         if not self._connect_options:
             return None
         s3_staging_dir = self._connect_options.get("s3_staging_dir")
@@ -455,8 +457,8 @@ class AthenaDialect(DefaultDialect):
             The catalog name, or ``None`` before the engine connects when the
             connection options give none.
         """
-        if self._first_connection_options is not None:
-            return cast(str | None, self._first_connection_options["catalog_name"])
+        if self._connected:
+            return self._connection_catalog_name
         return cast(
             str | None,
             self._connect_cursor_option("catalog_name", self._connect_options.get("catalog_name")),

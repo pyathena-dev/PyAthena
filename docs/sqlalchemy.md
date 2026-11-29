@@ -81,7 +81,7 @@ Without an explicit schema, reflection reads the database that statements run in
 This database is also the dialect's default schema (`Inspector.default_schema_name`), which an engine reads from its first connection.
 Later connections that run in another database do not change it.
 A `schema_translate_map` value of `None` qualifies tables with this name.
-`CREATE TABLE` reads the S3 staging directory and the catalog from the engine's first connection, as `default_s3_staging_dir` and `default_catalog_name`; a connection that `creator=` returns must expose `schema_name`, `s3_staging_dir`, `catalog_name`, and `cursor_kwargs` as a PyAthena connection does.
+`CREATE TABLE` reads the S3 staging directory and the catalog from the same first connection, as `default_s3_staging_dir` and `default_catalog_name`.
 Athena does not support primary key, foreign key, unique, or index constraints.
 Its `CREATE TABLE` syntax does not enforce `nullable=False`, and reflected columns report `nullable=True` and `autoincrement=False`.
 Iceberg strings do not preserve `CHAR` or `VARCHAR` length constraints; `CHAR` is not a supported Iceberg type.
@@ -180,6 +180,9 @@ select(cast(events.c.created_at, AthenaTimestamp(precision=3)))
 ```
 
 Column definitions in `CREATE TABLE` render `TIMESTAMP` for `DateTime` and for `AthenaTimestamp` whatever its precision.
+
+An engine reads `schema_name`, `s3_staging_dir`, `catalog_name`, and `cursor_kwargs` from its first connection.
+A connection that `creator=` or a `do_connect` event handler returns must expose them, as a PyAthena connection does; otherwise the first connection raises `AttributeError`.
 
 ## Dialect & driver
 

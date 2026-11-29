@@ -1421,7 +1421,7 @@ def recording_engine(
         rollback=lambda: None,
         schema_name="default",
         s3_staging_dir=query_options.get("s3_staging_dir"),
-        catalog_name=query_options.get("catalog_name", "AwsDataCatalog"),
+        catalog_name=query_options.get("catalog_name", "awsdatacatalog"),
         cursor_kwargs=cursor_kwargs or {},
     )
     url = f"awsathena+rest://athena.us-west-2.amazonaws.com/default?{query}"

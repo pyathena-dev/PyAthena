@@ -1623,8 +1623,8 @@ class AthenaDDLCompiler(DDLCompiler):
         else:
             if connect_opts:
                 raise exc.CompileError(
-                    "`location` or `s3_staging_dir` is required in the connection string "
-                    "or on the engine's connection"
+                    "The table needs a location: specify `awsathena_location`, the "
+                    "`location` connection option, or an S3 staging directory"
                 )
             raise exc.CompileError(
                 "The location of the table should be specified "

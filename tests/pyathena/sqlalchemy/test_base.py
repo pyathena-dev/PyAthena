@@ -604,7 +604,7 @@ class TestAthenaDialect:
             assert connections == []
             with engine.connect():
                 pass
-            with pytest.raises(sqlalchemy.exc.CompileError, match=r"\bs3_staging_dir\b"):
+            with pytest.raises(sqlalchemy.exc.CompileError):
                 CreateTable(table).compile(engine)
         finally:
             engine.dispose()
