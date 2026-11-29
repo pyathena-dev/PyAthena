@@ -1012,8 +1012,9 @@ class AioS3FileSystem(AsyncFileSystem):
             """
             # A file-like or ignored destination may not be hashable.
             if directories and not isfilelike(lp) and (rp, lp) in directories:
-                # In the thread pool, as _get_file() creates it, without
-                # looking it up again.
+                # In the thread pool and as a task of the batch, as
+                # _get_file() creates it, without looking it up again.
+                _S3BatchTasks.track()
                 await self._thread_pool.run(os.makedirs, lp, exist_ok=True)
                 return None
             return await self._get_file(rp, lp, **file_kwargs)
