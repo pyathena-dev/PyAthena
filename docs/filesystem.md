@@ -658,8 +658,9 @@ Only a
 `?versionId=` (or `?versionID=`, `?versionid=`, `?version_id=`) query at the end of a
 path, after a key, is a version; any other `?` is part of the key. A query whose ID is
 empty or has only slashes, such as `?versionId=` or `?versionId=/`, names no version:
-it is part of the key, which `rm()`, `copy()`, `mv()`, `cat()`, `get()` and
-`expand_path()` do not read as a glob pattern: `rm("s3://YOUR_S3_BUCKET/key?versionId=")`
+it is part of the key. As a path with a version, a path that ends in such a query is
+not a glob pattern for `rm()`, `copy()`, `mv()`, `cat()`, `get()` and `expand_path()`,
+also where `*`, `?` or `[` occur before the query: `rm("s3://YOUR_S3_BUCKET/key?versionId=")`
 deletes only the key `key?versionId=`.
 A bucket path with a version, such as `s3://YOUR_S3_BUCKET?versionId=v1` or
 `s3://YOUR_S3_BUCKET/?versionId=v1`, raises `ValueError`, while
@@ -747,7 +748,8 @@ buckets and keys, and `rm()`, `chmod()`, `cat()`, `du()`, `copy()`, `mv()` and `
 act on the keys that they list in the same way. `put()` writes a local file to the key
 named after the file, also when its name ends in such a query. The names that these
 methods return are strings, so the name of such a key, passed back to a method as a
-path string, names the version. The same holds for the compositions that pass path
+path string, names the version, or raises `ValueError` for a key at the root of the
+bucket, such as `?versionId=v1`, whose name is a bucket path with a version. The same holds for the compositions that pass path
 strings, such as `fsspec.open()`, `fsspec.open_files()` and `get_mapper()` (`FSMap`).
 `FSMap` removes a trailing slash from its keys, so a version ID that ends in a slash
 cannot be named through `get_mapper()`.

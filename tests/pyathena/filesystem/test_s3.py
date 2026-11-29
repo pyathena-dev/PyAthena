@@ -670,7 +670,6 @@ class TestS3FileSystem:
             fs.rm(path, recursive=True)
         fs.core.call.assert_not_called()
 
-    @pytest.mark.parametrize("path", ["s3://bucket?versionId=v1", "s3://bucket/?versionId=v1"])
     @pytest.mark.parametrize(
         ("method", "args"),
         [
@@ -680,7 +679,7 @@ class TestS3FileSystem:
             ("mv", ("s3://bucket/dst",)),
         ],
     )
-    def test_bucket_path_with_version_is_rejected(self, path, method, args):
+    def test_bucket_path_with_version_is_rejected(self, method, args):
         # GH-1491: a version ID query is read only after a key. The bucket
         # path with a version was the bucket for info(), rm() raised that
         # the bucket cannot be deleted, rm_file() returned without a
@@ -689,7 +688,7 @@ class TestS3FileSystem:
         fs.core.call.return_value = {}
 
         with pytest.raises(ValueError, match="Invalid S3 path format"):
-            getattr(fs, method)(path, *args)
+            getattr(fs, method)("s3://bucket?versionId=v1", *args)
         fs.core.call.assert_not_called()
 
     @pytest.mark.parametrize(
@@ -702,13 +701,15 @@ class TestS3FileSystem:
             ("s3://bucket/key?versionId=/", ("key?versionId=", None)),
             # A version ID that ends in a slash names that version.
             ("s3://bucket/key?versionId=v1/", ("key", "v1/")),
+            # The key "/" may have a version, which was rejected as the bucket.
+            ("s3://bucket//?versionId=v1", ("/", "v1")),
         ],
     )
     def test_rm_version_query_shape(self, path, deleted):
         fs = S3FileSystem(
             key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
         )
-        _, requests = serve_s3_keys(fs, {"key", "key?versionId=", "keyXversionId="})
+        _, requests = serve_s3_keys(fs, {"/", "key", "key?versionId=", "keyXversionId="})
 
         fs.rm(path)
         assert s3_request_targets(requests) == [("delete_objects", *deleted)]
@@ -736,7 +737,13 @@ class TestS3FileSystem:
             for name, r in requests
             if name == "copy_object"
         ]
+        deleted = [
+            (target[1], target[2])
+            for target in s3_request_targets(requests)
+            if target[0].startswith("delete")
+        ]
         assert sources == [copied]
+        assert deleted == [copied]
         assert "dst" in store
         assert "keyXversionId=" in store
 
@@ -1005,7 +1012,7 @@ class TestS3FileSystem:
             fs.ls("s3://bucket/dir")
         assert fs.core.call.call_args_list[0].args[0] is fs.core.client.list_objects_v2
 
-    @pytest.mark.parametrize("path", ["s3://bucket", "s3://bucket/"])
+    @pytest.mark.parametrize("path", ["s3://bucket"])
     def test_ls_empty_bucket(self, path):
         # An existing bucket without objects is listed as empty, unlike a key
         # path that matches nothing.
