@@ -154,8 +154,10 @@ class S3MapResult(Generic[T]):
     """The results of :meth:`S3Executor.map` and :meth:`S3Executor.map_async`.
 
     Attributes:
-        results: The result of each item, or the exception that its call
-            raised, in the order of the items.
+        results: The result of each item, in the order of the items, or the
+            exception of its call: the error that the call raised, or the
+            ``CancelledError`` or error with which the executor cancelled or
+            rejected it.
         failure: The first failure that counted, in the order the calls
             ended, or None.
     """

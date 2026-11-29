@@ -5038,7 +5038,7 @@ class S3FileSystem(AbstractFileSystem):
         try:
             # Every abort runs also after another failed, and an interrupt
             # cancels those that have not started.
-            results = self._map(
+            mapped = self._map(
                 self.core.abort_multipart_upload,
                 uploads,
                 stop_on_failure=False,
@@ -5048,8 +5048,8 @@ class S3FileSystem(AbstractFileSystem):
             if S3Path.parse(stringify_path(path)).is_directory_bucket:
                 for key in {upload.key for upload in uploads}:
                     self._invalidate_upload_listings(S3Path(cast(str, uploads[0].bucket), key))
-        if results.failure is not None:
-            raise results.failure
+        if mapped.failure is not None:
+            raise mapped.failure
 
     def _invalidate_upload_listings(self, path: S3Path) -> None:
         """Invalidate the cached listings that the creation or abort of a multipart upload changes.

@@ -1431,8 +1431,8 @@ class S3DeleteResult:
         """Raise an error for the batches of a deletion that S3 could not delete.
 
         Args:
-            results: The result of each batch, or the exception that its
-                request raised.
+            results: The result of each batch, or the exception of a batch
+                whose request failed or did not run.
 
         Raises:
             BaseException: The first exception of the batches, with a note
