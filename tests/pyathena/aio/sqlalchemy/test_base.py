@@ -13,6 +13,7 @@ from sqlalchemy.ext.asyncio import create_async_engine
 from sqlalchemy.sql.schema import Column, MetaData, Table
 from sqlalchemy.util.concurrency import greenlet_spawn
 
+import pyathena
 from pyathena.aio.connection import AioConnection
 from pyathena.aio.pandas.cursor import AioPandasCursor
 from pyathena.aio.sqlalchemy.base import (
@@ -23,7 +24,13 @@ from pyathena.aio.sqlalchemy.base import (
 from pyathena.error import DatabaseError
 from pyathena.sqlalchemy.types import AthenaArray
 from tests import ENV
-from tests.pyathena.util import binary_columns, throttle_metadata_api
+from tests.pyathena.util import (
+    DIALECT_EXECUTE_STATEMENTS,
+    answered_requests,
+    binary_columns,
+    started_queries,
+    throttle_metadata_api,
+)
 
 
 class TestAthenaAioAdaptedCursor:
@@ -104,6 +111,34 @@ class TestAthenaAioDialect:
             conn.close()
         assert raised.value.__cause__.response["Error"]["Code"] == "InvalidRequestException"
         assert queries == ["SELECT 1"]
+
+    @pytest.mark.parametrize(
+        ("statement", "parameters", "options", "expected"), DIALECT_EXECUTE_STATEMENTS
+    )
+    async def test_global_qmark_runs_statements_in_pyformat(
+        self, monkeypatch, statement, parameters, options, expected
+    ):
+        # GH-1485: the async dialects compiled pyformat while their cursors took
+        # the qmark path, so a statement with bound values failed botocore's
+        # validation of ExecutionParameters and a % literal reached Athena doubled.
+        monkeypatch.setattr(pyathena, "paramstyle", "qmark")
+        engine = create_async_engine(
+            "awsathena+aiorest://access_key:secret_key@athena.us-west-2.amazonaws.com/"
+            "default?s3_staging_dir=s3%3A%2F%2Fbucket%2Fpath%2F"
+        )
+        try:
+            async with engine.connect() as conn:
+                raw_connection = await conn.get_raw_connection()
+                with (
+                    answered_requests(
+                        raw_connection.dbapi_connection.driver_connection.client
+                    ) as requests,
+                    pytest.raises(sqlalchemy.exc.OperationalError),
+                ):
+                    await conn.execute(statement, parameters, execution_options=options)
+        finally:
+            await engine.dispose()
+        assert started_queries(requests) == [(expected, None)]
 
     async def test_default_schema_name_is_cursor_database(self):
         # The async adapter exposes the cursor options that decide the default schema.

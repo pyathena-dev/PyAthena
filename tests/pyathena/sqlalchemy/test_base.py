@@ -26,6 +26,7 @@ from sqlalchemy.sql.schema import Column, MetaData, Table
 from sqlalchemy.sql.selectable import TextualSelect
 from sqlalchemy.util import PluginLoader
 
+import pyathena
 from pyathena.aio.connection import AioConnection
 from pyathena.aio.cursor import AioCursor
 from pyathena.aio.pandas.cursor import AioPandasCursor
@@ -51,10 +52,14 @@ from pyathena.sqlalchemy.types import (
 from pyathena.util import RetryConfig
 from tests.pyathena.conftest import ENV
 from tests.pyathena.util import (
+    DIALECT_EXECUTE_STATEMENTS,
+    answered_requests,
     binary_columns,
     decorated,
     executed_sql,
+    placeholder_connection,
     recording_engine,
+    started_queries,
     throttle_metadata_api,
 )
 
@@ -212,6 +217,54 @@ class TestAthenaDialect:
             conn.close()
         assert raised.value.__cause__.response["Error"]["Code"] == "InvalidRequestException"
         assert queries == ["SELECT 1"]
+
+    @pytest.mark.parametrize(
+        ("qmark_before_engine", "engine_kwargs"),
+        [(True, {}), (False, {}), (False, {"paramstyle": "qmark"})],
+        ids=["before", "after", "create-engine-qmark"],
+    )
+    @pytest.mark.parametrize(
+        ("statement", "parameters", "options", "expected"), DIALECT_EXECUTE_STATEMENTS
+    )
+    def test_execute_paths_pass_paramstyle_and_callback(
+        self,
+        monkeypatch,
+        qmark_before_engine,
+        engine_kwargs,
+        statement,
+        parameters,
+        options,
+        expected,
+    ):
+        # GH-1485: the dialect always uses pyformat. The module-level qmark applies
+        # to DB API cursors only, whether it is set before the engine is created or
+        # after it has connected. Each do_execute* method also passes the
+        # on_start_query_execution option.
+        if qmark_before_engine:
+            monkeypatch.setattr(pyathena, "paramstyle", "qmark")
+        connection = placeholder_connection()
+        engine = create_engine(
+            "awsathena+rest://athena.us-east-1.amazonaws.com/default",
+            creator=lambda: connection,
+            **engine_kwargs,
+        )
+        query_ids = []
+        try:
+            with engine.connect() as conn:
+                monkeypatch.setattr(pyathena, "paramstyle", "qmark")
+                with (
+                    answered_requests(connection.client) as requests,
+                    pytest.raises(sqlalchemy.exc.OperationalError),
+                ):
+                    conn.execute(
+                        statement,
+                        parameters,
+                        execution_options={**options, "on_start_query_execution": query_ids.append},
+                    )
+        finally:
+            engine.dispose()
+        assert started_queries(requests) == [(expected, None)]
+        assert query_ids == ["query-id"]
 
     def test_columns_from_information_schema(self):
         # Rows arrive unordered, and Athena reports a missing comment as NULL.

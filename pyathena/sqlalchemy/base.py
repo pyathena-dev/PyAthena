@@ -179,7 +179,8 @@ class AthenaDialect(DefaultDialect):
     statement_compiler: type[SQLCompiler] = AthenaStatementCompiler
     ddl_compiler: type[DDLCompiler] = AthenaDDLCompiler
     type_compiler_cls: ClassVar[type[GenericTypeCompiler]] = AthenaTypeCompiler
-    default_paramstyle: str = pyathena.paramstyle
+    # The cursor renders bound values into the statement with its formatter.
+    default_paramstyle: str = "pyformat"
     max_identifier_length: int = 255
     cte_follows_insert: bool = True
     supports_alter: bool = False
@@ -270,8 +271,11 @@ class AthenaDialect(DefaultDialect):
                 for the default.
             **kwargs: Keyword arguments forwarded to ``DefaultDialect.__init__``.
                 Those that are URL engine options take precedence over the same
-                options in the connection URL query.
+                options in the connection URL query. The dialect always uses
+                the ``pyformat`` paramstyle, so a ``paramstyle`` given here or
+                set on the DB API module is not used.
         """
+        kwargs["paramstyle"] = self.default_paramstyle
         DefaultDialect.__init__(self, **kwargs)
         self._json_deserializer = json_deserializer
         self._json_serializer = json_serializer
@@ -889,16 +893,7 @@ class AthenaDialect(DefaultDialect):
             parameters: The statement parameters.
             context: The SQLAlchemy execution context, if any.
         """
-        on_start_query_execution = None
-        if isinstance(context, ExecutionContext):
-            execution_options = context.execution_options
-            if execution_options is not None:
-                on_start_query_execution = execution_options.get("on_start_query_execution")
-
-        if on_start_query_execution is not None:
-            cursor.execute(statement, parameters, on_start_query_execution=on_start_query_execution)
-        else:
-            cursor.execute(statement, parameters)
+        cursor.execute(statement, parameters, **self._execute_kwargs(context))
 
         # An executemany context reaches do_execute only for insertmanyvalues
         # pages; other executemany statements go through do_executemany.
@@ -909,6 +904,53 @@ class AthenaDialect(DefaultDialect):
                 context._rowcount = count
             else:
                 context._rowcount = total + count if total >= 0 and count >= 0 else -1
+
+    def _execute_kwargs(self, context: ExecutionContext | None) -> dict[str, Any]:
+        """Build the keyword arguments that every ``do_execute*`` method passes to the cursor.
+
+        The dialect's paramstyle is passed so that the module-level
+        ``pyathena.paramstyle`` does not change how the cursor reads the
+        statement that this dialect compiled.
+
+        Args:
+            context: The SQLAlchemy execution context, if any.
+
+        Returns:
+            The ``paramstyle`` and, when the ``on_start_query_execution``
+            execution option is set, that callback.
+        """
+        kwargs: dict[str, Any] = {"paramstyle": self.paramstyle}
+        if isinstance(context, ExecutionContext) and context.execution_options is not None:
+            callback = context.execution_options.get("on_start_query_execution")
+            if callback is not None:
+                kwargs["on_start_query_execution"] = callback
+        return kwargs
+
+    @override
+    def do_executemany(self, cursor, statement, parameters, context=None):
+        """Execute a statement once for each parameter set with the DB API cursor.
+
+        Args:
+            cursor: The DB API cursor.
+            statement: The SQL statement.
+            parameters: The parameter sets, one per execution.
+            context: The SQLAlchemy execution context, if any.
+        """
+        cursor.executemany(statement, parameters, **self._execute_kwargs(context))
+
+    @override
+    def do_execute_no_params(self, cursor, statement, context=None):
+        """Execute a statement without parameters with the DB API cursor.
+
+        SQLAlchemy calls this for a statement without parameters under the
+        ``no_parameters`` execution option.
+
+        Args:
+            cursor: The DB API cursor.
+            statement: The SQL statement.
+            context: The SQLAlchemy execution context, if any.
+        """
+        cursor.execute(statement, **self._execute_kwargs(context))
 
     @override
     def do_rollback(self, dbapi_connection: PoolProxiedConnection) -> None:

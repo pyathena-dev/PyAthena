@@ -33,7 +33,19 @@ from fsspec.callbacks import Callback
 from fsspec.implementations.dirfs import DirFileSystem
 from fsspec.implementations.local import LocalFileSystem
 from jinja2 import Environment, FileSystemLoader
-from sqlalchemy import cast, create_engine, engine_from_config, literal, types
+from sqlalchemy import (
+    Column,
+    MetaData,
+    Table,
+    cast,
+    create_engine,
+    engine_from_config,
+    literal,
+    literal_column,
+    select,
+    text,
+    types,
+)
 
 from pyathena.connection import Connection
 from pyathena.error import ProgrammingError
@@ -1296,6 +1308,57 @@ def decorated(impl):
         A TypeDecorator instance whose implementation is ``impl``.
     """
     return type("Decorated", (types.TypeDecorator,), {"impl": impl, "cache_ok": True})()
+
+
+_EVENTS = Table("events", MetaData(), Column("id", types.Integer), Column("name", types.String))
+
+# Statements for each ``do_execute*`` method of the SQLAlchemy dialect, as
+# (statement, parameters, execution options, the first QueryString sent under
+# ``pyathena.paramstyle = "qmark"``). The engine renders bound values and sends
+# no execution parameters.
+DIALECT_EXECUTE_STATEMENTS = [
+    pytest.param(
+        select(literal_column("'a%b'"))
+        .select_from(_EVENTS)
+        .where(_EVENTS.c.id == 1, _EVENTS.c.name == "O'Brien"),
+        None,
+        {},
+        "SELECT 'a%b' \nFROM events \nWHERE events.id = 1 AND events.name = 'O''Brien'",
+        id="bind-and-percent",
+    ),
+    pytest.param(
+        text("INSERT INTO events (id) VALUES (:id)"),
+        [{"id": 1}, {"id": 2}],
+        {},
+        "INSERT INTO events (id) VALUES (1)",
+        id="executemany",
+    ),
+    pytest.param(
+        text(" SELECT '%' "),
+        None,
+        {"no_parameters": True},
+        # The cursor does not format the statement, so its compiled %% stays.
+        "SELECT '%%'",
+        id="no-parameters",
+    ),
+]
+
+
+def started_queries(requests):
+    """Select the ``StartQueryExecution`` requests that ``answered_requests`` recorded.
+
+    Args:
+        requests: The recorded ``(operation, parameters)`` pairs.
+
+    Returns:
+        The ``(QueryString, ExecutionParameters)`` pair of each such request, with
+        ``None`` for a request without execution parameters.
+    """
+    return [
+        (parameters["QueryString"], parameters.get("ExecutionParameters"))
+        for operation, parameters in requests
+        if operation == "StartQueryExecution"
+    ]
 
 
 def recording_engine(
