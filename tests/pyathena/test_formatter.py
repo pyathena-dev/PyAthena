@@ -65,6 +65,10 @@ HIVE_STATEMENTS = [
     "SHOW TABLES IN d %(v)s",
     "show databases like %(v)s",
     "SHOW TBLPROPERTIES t(%(v)s)",
+    # Comments between keywords, and a line comment ending in a carriage return.
+    "SHOW /* ui */ TBLPROPERTIES t(%(v)s)",
+    "CREATE /* a */ EXTERNAL -- b\nTABLE t (c string) LOCATION %(v)s",
+    "-- job\rALTER TABLE t SET LOCATION %(v)s",
     "DESCRIBE t -- %(v)s",
     "CREATE SCHEMA s LOCATION %(v)s",
     "DROP DATABASE d -- %(v)s",
@@ -616,6 +620,7 @@ class TestDefaultParameterFormatter:
         [
             "CREATE TABLE t AS SELECT %(v)s AS c",
             "CREATE TABLE t (c string COMMENT 'used as key') LOCATION %(v)s",
+            "CREATE /* x */ TABLE t AS SELECT %(v)s AS c",
         ],
     )
     @pytest.mark.parametrize(
@@ -640,6 +645,21 @@ class TestDefaultParameterFormatter:
         assert (
             formatter.format("CREATE TABLE t AS SELECT %(v)s AS c", {"v": value})
             == f"CREATE TABLE t AS SELECT {expected} AS c"
+        )
+
+    def test_placeholder_name_as_is_not_the_as_keyword(self, formatter):
+        assert (
+            formatter.format(
+                "CREATE TABLE t (c string COMMENT %(as)s) LOCATION %(v)s",
+                {"as": "it's\\", "v": "s3://bucket/path/"},
+            )
+            == "CREATE TABLE t (c string COMMENT 'it\\'s\\\\') LOCATION 's3://bucket/path/'"
+        )
+
+    def test_show_views_pattern_is_quoted_for_trino(self, formatter):
+        assert (
+            formatter.format("SHOW VIEWS IN d LIKE %(v)s", {"v": "it's\\"})
+            == "SHOW VIEWS IN d LIKE 'it''s\\'"
         )
 
     def test_table_name_starting_with_as_is_still_hive_ddl(self, formatter):

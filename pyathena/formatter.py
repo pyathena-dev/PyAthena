@@ -202,9 +202,13 @@ def _escape_trino(val: str) -> str:
 
 
 _LEADING_COMMENT_PATTERN = re.compile(
-    r"^(?:\s*(?:/\*.*?\*/|--[^\n]*(?:\n|$)))+",
+    r"^(?:\s*(?:/\*.*?\*/|--[^\r\n]*(?:\r\n?|\n|$)))+",
     re.DOTALL,
 )
+
+# Whitespace and comments between the keywords of a statement. A line comment
+# ends at a carriage return or a line feed, as in the Hive and Trino lexers.
+_KEYWORD_SEPARATOR = r"(?:\s|/\*.*?\*/|--[^\r\n]*(?:\r\n?|\n))+"
 
 # Statements that Athena parses with the Hive DDL engine, where a backslash
 # escapes the next character in a string literal, as _escape_hive() writes it.
@@ -218,13 +222,13 @@ _LEADING_COMMENT_PATTERN = re.compile(
 # SHOW VIEWS and SHOW FUNCTIONS with Trino, unlike the SHOW statements below.
 # CREATE TABLE is classified by _get_escaper().
 _HIVE_STATEMENT_PATTERN = re.compile(
-    r"""^(?:
-          ALTER\s+(?:DATABASE|SCHEMA|TABLE)\b
-        | CREATE\s+(?:DATABASE|SCHEMA)\b
-        | CREATE\s+EXTERNAL\s+TABLE\b
-        | DROP\s+(?:DATABASE|SCHEMA|TABLE)\b
-        | MSCK\s+REPAIR\b
-        | SHOW\s+(?:DATABASES|PARTITIONS|SCHEMAS|TABLES|TBLPROPERTIES)\b
+    rf"""^(?:
+          ALTER{_KEYWORD_SEPARATOR}(?:DATABASE|SCHEMA|TABLE)\b
+        | CREATE{_KEYWORD_SEPARATOR}(?:DATABASE|SCHEMA)\b
+        | CREATE{_KEYWORD_SEPARATOR}EXTERNAL{_KEYWORD_SEPARATOR}TABLE\b
+        | DROP{_KEYWORD_SEPARATOR}(?:DATABASE|SCHEMA|TABLE)\b
+        | MSCK{_KEYWORD_SEPARATOR}REPAIR\b
+        | SHOW{_KEYWORD_SEPARATOR}(?:DATABASES|PARTITIONS|SCHEMAS|TABLES|TBLPROPERTIES)\b
         | DESC(?:RIBE)?\b
     )""",
     re.IGNORECASE | re.VERBOSE | re.DOTALL,
@@ -232,9 +236,13 @@ _HIVE_STATEMENT_PATTERN = re.compile(
 
 # CREATE TABLE without the word AS is Iceberg DDL, which Hive parses. With the
 # word AS, it is either a CTAS statement, which Trino parses, or Iceberg DDL
-# with AS in its text, such as in a comment.
-_CREATE_TABLE_PATTERN = re.compile(r"^CREATE\s+TABLE\b", re.IGNORECASE)
+# with AS in its text, such as in a comment. The names of pyformat
+# placeholders, such as %(as)s, are not part of the text.
+_CREATE_TABLE_PATTERN = re.compile(
+    rf"^CREATE{_KEYWORD_SEPARATOR}TABLE\b", re.IGNORECASE | re.DOTALL
+)
 _AS_KEYWORD_PATTERN = re.compile(r"\bAS\b", re.IGNORECASE)
+_PLACEHOLDER_NAME_PATTERN = re.compile(r"%\(\w+\)")
 
 # An odd run of backslashes before a quote or at the end of a string. The Hive
 # lexer reads a literal written by _escape_trino() as one or more adjacent
@@ -262,7 +270,7 @@ def _get_escaper(operation: str) -> Callable[[str], str]:
     if _HIVE_STATEMENT_PATTERN.match(operation):
         return _escape_hive
     if _CREATE_TABLE_PATTERN.match(operation):
-        if _AS_KEYWORD_PATTERN.search(operation):
+        if _AS_KEYWORD_PATTERN.search(_PLACEHOLDER_NAME_PATTERN.sub("%()", operation)):
             return _escape_hive_or_trino
         return _escape_hive
     return _escape_trino

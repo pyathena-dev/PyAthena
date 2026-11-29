@@ -590,9 +590,12 @@ class TestCursor:
             cursor.execute(f"DROP TABLE IF EXISTS {table}")
 
     def test_string_parameter_in_show_views(self, cursor):
-        # Athena parses SHOW VIEWS with Trino, unlike SHOW TABLES.
-        cursor.execute(f"SHOW VIEWS IN {ENV.schema} LIKE %(pattern)s", {"pattern": "it's"})
-        assert cursor.fetchall() == []
+        # Athena parses SHOW VIEWS with Trino, unlike SHOW TABLES. The pattern is a
+        # regular expression whose second alternative has a quote.
+        cursor.execute(
+            f"SHOW VIEWS IN {ENV.schema} LIKE %(pattern)s", {"pattern": "view_one_row|it's"}
+        )
+        assert cursor.fetchall() == [("view_one_row",)]
 
     def test_query_with_parameter_qmark(self, cursor):
         cursor.execute(
