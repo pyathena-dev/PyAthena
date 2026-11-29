@@ -107,6 +107,38 @@ class TestS3Core:
         core, _ = _make_core()
         assert core.operation_params(method, params) == expected
 
+    def test_with_request_kwargs(self):
+        # GH-1436: the copy sends with the same client, retry policy and
+        # multipart limits, with the given request_kwargs instead of the
+        # core's, which yield to the fields of the request as the core's do.
+        core, stubber = _make_core(request_kwargs={"RequestPayer": "requester"})
+        core.MULTIPART_UPLOAD_MAX_PART_SIZE = 8
+        given = {"ExpectedBucketOwner": "111122223333", "Range": "bytes=0-0"}
+        derived = core.with_request_kwargs(given)
+        given.clear()
+
+        assert derived.client is core.client
+        assert derived.retry_config is core.retry_config
+        assert derived.MULTIPART_UPLOAD_MAX_PART_SIZE == 8
+        assert derived.request_kwargs == {
+            "ExpectedBucketOwner": "111122223333",
+            "Range": "bytes=0-0",
+        }
+        assert core.request_kwargs == {"RequestPayer": "requester"}
+        stubber.add_response(
+            "get_object",
+            {"Body": StreamingBody(io.BytesIO(b"ab"), 2)},
+            {
+                "Bucket": "bucket",
+                "Key": "key",
+                "Range": "bytes=1-2",
+                "ExpectedBucketOwner": "111122223333",
+            },
+        )
+        with stubber:
+            assert derived.get_object(S3Path("bucket", "key"), (1, 3)) == b"ab"
+        stubber.assert_no_pending_responses()
+
     def test_request_kwargs_is_a_copy(self):
         core, _ = _make_core(request_kwargs={"RequestPayer": "requester"})
         # A copy, so a caller that changes it leaves the core's parameters.

@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import contextlib
+import copy
 import functools
 import logging
 import math
@@ -285,6 +286,26 @@ class S3Core:
     def request_kwargs(self) -> dict[str, Any]:
         """A copy of the parameters sent with every operation that accepts them."""
         return dict(self._request_kwargs)
+
+    def with_request_kwargs(self, request_kwargs: Mapping[str, Any]) -> S3Core:
+        """Return a copy of the core whose ``request_kwargs`` are the given ones.
+
+        The copy sends its requests with the same client and retry policy,
+        and with the multipart limits of this core. Its ``request_kwargs``
+        replace those of this core; to add to them, pass
+        ``{**core.request_kwargs, **request_kwargs}``. As with those of the
+        constructor, they yield to the fields that a request sets.
+
+        Args:
+            request_kwargs: The parameters of the copy, which keeps a copy of
+                the mapping.
+
+        Returns:
+            The copy of the core.
+        """
+        core = copy.copy(self)
+        core._request_kwargs = dict(request_kwargs)
+        return core
 
     def operation_params(self, method: str, params: Mapping[str, Any]) -> dict[str, Any]:
         """Select the parameters that an S3 operation accepts.
