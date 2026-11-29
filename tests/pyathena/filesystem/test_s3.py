@@ -1653,6 +1653,62 @@ class TestS3FileSystem:
         assert s3_copy_targets(requests) == copied
         assert [t for t in s3_request_targets(requests) if t[0] == "delete_objects"] == deleted
 
+    @pytest.mark.parametrize(
+        ("keys", "path1", "looked_up", "copied", "raises"),
+        [
+            # A folder marker, which was looked up as "dir" and skipped as
+            # the directory.
+            ({"dir/", "dir/a"}, "s3://bucket/dir/", "dir/", [("dir/", None, "dst")], None),
+            # An object "k" without "k/", which was looked up as "k" and
+            # then copied as "k/".
+            ({"k"}, "s3://bucket/k/", "k/", [], FileNotFoundError),
+        ],
+    )
+    def test_cp_file_looks_up_the_copied_key(self, keys, path1, looked_up, copied, raises):
+        # GH-1510: cp_file() looks up the key that it copies, as written, for
+        # its type and size.
+        fs = S3FileSystem(
+            key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
+        )
+        _, requests = serve_s3_keys(fs, keys)
+        with pytest.raises(raises) if raises else contextlib.nullcontext():
+            fs.cp_file(path1, "s3://bucket/dst")
+        assert [t for t in s3_request_targets(requests) if t[0] == "head_object"] == [
+            ("head_object", looked_up, None)
+        ]
+        assert s3_copy_targets(requests) == copied
+
+    @pytest.mark.parametrize(
+        ("method", "path1", "keys", "copied", "stored"),
+        [
+            ("copy", "s3://bucket", {"a"}, [("a", None, "dst/a")], {"a", "dst/a"}),
+            ("copy", "s3://bucket/", {"a"}, [("a", None, "dst/a")], {"a", "dst/a"}),
+            ("copy", "bucket//", {"a"}, [("a", None, "dst/a")], {"a", "dst/a"}),
+            ("mv", "s3://bucket", {"a"}, [("a", None, "dst/a")], {"dst/a"}),
+            # The destination of the bucket was another source, the
+            # directory "dst", which raised a conflict before any copy.
+            (
+                "copy",
+                "s3://bucket",
+                {"a", "dst/x"},
+                [("a", None, "dst/a"), ("dst/x", None, "dst/dst/x")],
+                {"a", "dst/a", "dst/dst/x", "dst/x"},
+            ),
+        ],
+    )
+    def test_recursive_copy_of_a_bucket(self, method, path1, keys, copied, stored):
+        # GH-1510: a recursive copy or move of a bucket leaves the bucket out,
+        # as the directories that it expands to, and names the destinations
+        # after the bucket. The bucket was paired as a source, which raised
+        # "Cannot copy buckets."
+        fs = S3FileSystem(
+            key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
+        )
+        store, requests = serve_s3_keys(fs, keys)
+        getattr(fs, method)(path1, "s3://bucket/dst", recursive=True)
+        assert s3_copy_targets(requests) == copied
+        assert store == stored
+
     def test_get_downloads_listed_keys(self, tmp_path):
         # GH-1403: get() downloads each key that a listing returns by its
         # bucket and key to a local path named after the key as it is, and
@@ -4383,16 +4439,6 @@ class TestS3FileSystem:
             with pytest.raises(PermissionError):
                 self._batch(fs, "cat_ranges", 2, on_error=on_error)
 
-    def test_range_read_stopped_sends_no_request(self):
-        # GH-1322 (B2): a range read whose scope has stopped, such as one that
-        # waited behind other requests of a stopped batch, sends no GetObject.
-        file = mock.MagicMock()
-        stop = threading.Event()
-        stop.set()
-        with stop_retries_on(stop), pytest.raises(CancelledError):
-            S3File._get_range(file, S3Path("bucket", "key"), (0, 1), core=file.fs.core)
-        file.fs.core.get_object.assert_not_called()
-
     def test_copy_in_place_does_not_conflict(self):
         # GH-1322: a pair whose destination is its own source rewrites the
         # object in place, such as with MetadataDirective="REPLACE".
@@ -5891,6 +5937,21 @@ class TestS3FileSystem:
             }
         ]
 
+    def test_open_read_reopen_keeps_max_workers(self):
+        # GH-1517: a reopened file keeps the max_workers of the file; it took
+        # that of the filesystem.
+        fs, _ = self._make_object_fs(b"0123456789")
+        with fs.open("s3://bucket/key", "rb", block_size=4, max_workers=2) as f:
+            f.read(3)
+            reopen, args = f.__reduce__()
+        # Unpickled by its class, which pickles by reference.
+        assert pickle.loads(pickle.dumps(reopen)) == reopen
+        with reopen(*args) as g:
+            assert type(g) is S3File
+            assert g.max_workers == 2
+            assert g.tell() == 3
+            assert g.read() == b"3456789"
+
     def test_file_metadata_methods_send_lookup_parameters(self):
         # GH-1334: the metadata methods of a file send its lookup parameters,
         # and setxattr() sends them for both the source and the destination
@@ -6953,6 +7014,112 @@ class TestS3FileSystem:
         assert outfile.getvalue() == data
         if not compressed:
             assert ranges == ["bytes=0-9"]
+
+    @pytest.mark.parametrize("block_size", [0, -1, -2])
+    def test_open_read_non_positive_block_size(self, block_size):
+        # GH-1517: with more than one worker, a block size that is not
+        # positive hung the read; a negative one also made the default
+        # cache read short or divide by zero. Each read is one request,
+        # and the cache reads ahead nothing.
+        data = b"0123456789"
+        fs, ranges = self._make_object_fs(data)
+        with fs.open("s3://bucket/key", "rb", block_size=block_size, max_workers=3) as f:
+            assert f.read(3) == b"012"
+            assert f.read() == b"3456789"
+        assert ranges == ["bytes=0-2", "bytes=3-9"]
+
+    def test_open_read_default_block_size(self):
+        # fsspec's "default" block size of a read is the default of the file.
+        fs, ranges = self._make_object_fs(b"0123456789")
+        fs.default_block_size = 4
+        with fs.open("s3://bucket/key", "rb", block_size="default", max_workers=3) as f:
+            assert f.blocksize == S3File.DEFAULT_BLOCK_SIZE
+            assert f.read() == b"0123456789"
+        assert ranges == ["bytes=0-9"]
+
+    @pytest.mark.parametrize("compressed", [False, True])
+    @pytest.mark.parametrize("returns", ["short", "none", "zero"])
+    def test_get_file_short_writes(self, returns, compressed):
+        # GH-1517: the rest of a body is written again after a write that
+        # takes part of it, and the callback counts what each write takes;
+        # the rest was dropped, and the callback counted all of it. A write
+        # that returns None takes all of it, and one that takes nothing
+        # fails the download.
+        data = b"0123456789"
+        fs, _ = self._make_object_fs(gzip.compress(data) if compressed else data)
+        written = bytearray()
+        taken = []
+
+        class Sink:
+            def write(self, b):
+                if returns == "zero":
+                    return 0
+                count = len(b) if returns == "none" else min(3, len(b))
+                written.extend(bytes(b)[:count])
+                taken.append(count)
+                return None if returns == "none" else count
+
+        updates = []
+
+        class Recording(Callback):
+            def relative_update(self, inc=1):
+                updates.append(inc)
+                super().relative_update(inc)
+
+        kwargs = {"compression": "gzip"} if compressed else {}
+        call = functools.partial(
+            fs.get_file,
+            "s3://bucket/key",
+            outfile=Sink(),
+            callback=Recording(),
+            block_size=4,
+            max_workers=2,
+            **kwargs,
+        )
+        if returns == "zero":
+            with pytest.raises(OSError, match="wrote no bytes"):
+                call()
+            assert updates == []
+        else:
+            call()
+            assert bytes(written) == data
+            assert updates == taken
+            assert max(updates) == (4 if returns == "none" else 3)
+
+    def test_get_file_stopped_after_short_write(self):
+        # GH-1517: once the stop scope is stopped, the rest of a body that a
+        # write took part of is not written.
+        fs, _ = self._make_object_fs(b"0123")
+        stop = threading.Event()
+        written = bytearray()
+
+        class Sink:
+            def write(self, b):
+                written.extend(bytes(b)[:1])
+                stop.set()
+                return 1
+
+        with stop_retries_on(stop), pytest.raises(CancelledError):
+            fs.get_file("s3://bucket/key", outfile=Sink(), block_size=4, max_workers=1)
+        assert bytes(written) == b"0"
+
+    def test_open_readline_negative_block_size(self):
+        # GH-1517: fsspec's readline() reads with the block size of the file,
+        # which stays negative; the read did not end with 0.
+        fs, _ = self._make_object_fs(b"a\nb")
+        with fs.open("s3://bucket/key", "rb", block_size=-1, max_workers=3) as f:
+            assert f.readline() == b"a\n"
+            assert f.readline() == b"b"
+
+    @pytest.mark.parametrize("mode", ["r+b", "rb+", "ab+"])
+    def test_open_unsupported_mode_sends_no_request(self, mode):
+        # GH-1517: an unsupported mode is rejected before the lookups, which
+        # open_async() already did.
+        fs = self._make_fs()
+        fs.default_cache_type = "bytes"
+        with pytest.raises(NotImplementedError, match="File mode not supported"):
+            fs.open("s3://bucket/key", mode)
+        fs.core.call.assert_not_called()
 
     def test_get_file_compression_ignores_cache_type(self):
         # GH-1323: the decompressed download reads one block at a time
@@ -10042,6 +10209,68 @@ class TestS3FileSystem:
             pandas.testing.assert_frame_equal(actual, df)
 
 
+class TestS3FileTarget:
+    @staticmethod
+    def _target(size=None):
+        # The resolved target of an object of the size in s3://bucket/key.
+        return S3FileTarget(
+            path="bucket/key",
+            bucket="bucket",
+            key="key",
+            version_id=None,
+            request_kwargs={},
+            size=size,
+        )
+
+    @pytest.mark.parametrize(
+        ("start", "end", "block_size", "max_workers", "size", "ranges"),
+        [
+            (42, 1337, 999, 1, None, [(42, 1337)]),  # single worker
+            (42, 1337, 999, 2, None, [(42, 42 + 999), (42 + 999, 1337)]),  # more workers
+            (
+                42,
+                1337,
+                333,
+                2,
+                None,
+                [
+                    (42, 42 + 333),
+                    (42 + 333, 42 + 666),
+                    (42 + 666, 42 + 999),
+                    (42 + 999, 1337),
+                ],
+            ),
+            (42, 1337, 1295, 2, None, [(42, 1337)]),  # single block
+            (42, 1337, 1296, 2, None, [(42, 1337)]),  # single block
+            (42, 1337, 1294, 2, None, [(42, 1336), (1336, 1337)]),  # single block too small
+            # The size is an exact multiple of the block size:
+            # no empty trailing range is generated.
+            (0, 10, 5, 2, None, [(0, 5), (5, 10)]),
+            (42, 2632, 1295, 2, None, [(42, 1337), (1337, 2632)]),
+            # GH-1517: a block size that is not positive reads one range; the
+            # split used to never end with more than one worker.
+            (0, 10, 0, 2, None, [(0, 10)]),
+            (0, 10, -1, 2, None, [(0, 10)]),
+            # Clamped to the size of the object.
+            (4, 20, 4, 2, 10, [(4, 8), (8, 10)]),
+            (10, 12, 4, 2, 10, []),
+            (3, 3, 4, 2, 10, []),
+        ],
+    )
+    def test_read_ranges(self, start, end, block_size, max_workers, size, ranges):
+        assert self._target(size).read_ranges(start, end, block_size, max_workers) == ranges
+
+    def test_read_range_stopped_sends_no_request(self):
+        # GH-1322 (B2): a range read whose scope has stopped, such as one that
+        # waited behind other requests of a stopped batch, sends no GetObject.
+        core = mock.MagicMock()
+        stop = threading.Event()
+        stop.set()
+        with stop_retries_on(stop), pytest.raises(CancelledError):
+            self._target(10).read_range(core, (0, 1))
+        core.get_object.assert_not_called()
+
+
 class TestS3File:
     def test_append_to_path_as_it_is(self):
         # GH-1404: a file opened in append mode with an S3Path looks up,
@@ -11132,40 +11361,6 @@ class TestS3File:
         )
         fs.core.complete_multipart_upload.assert_not_called()
         fs.core.put_object.assert_not_called()
-
-    @pytest.mark.parametrize(
-        ("start", "end", "max_workers", "worker_block_size", "ranges"),
-        [
-            (42, 1337, 1, 999, [(42, 1337)]),  # single worker
-            (42, 1337, 2, 999, [(42, 42 + 999), (42 + 999, 1337)]),  # more workers
-            (
-                42,
-                1337,
-                2,
-                333,
-                [
-                    (42, 42 + 333),
-                    (42 + 333, 42 + 666),
-                    (42 + 666, 42 + 999),
-                    (42 + 999, 1337),
-                ],
-            ),
-            (42, 1337, 2, 1295, [(42, 1337)]),  # single block
-            (42, 1337, 2, 1296, [(42, 1337)]),  # single block
-            (42, 1337, 2, 1294, [(42, 1336), (1336, 1337)]),  # single block too small
-            # The size is an exact multiple of the block size:
-            # no empty trailing range is generated.
-            (0, 10, 2, 5, [(0, 5), (5, 10)]),
-            (42, 2632, 2, 1295, [(42, 1337), (1337, 2632)]),
-        ],
-    )
-    def test_get_ranges(self, start, end, max_workers, worker_block_size, ranges):
-        assert (
-            S3File._get_ranges(
-                start, end, max_workers=max_workers, worker_block_size=worker_block_size
-            )
-            == ranges
-        )
 
     @pytest.mark.parametrize("autocommit", [True, False])
     def test_upload_chunk_small_file(self, autocommit):
