@@ -3240,9 +3240,9 @@ class AioS3StreamedFile(AbstractAsyncStreamedFile):
 
         As :meth:`S3File.__reduce__`: the reopened file reads the same object
         from the same position, with the same filesystem, block size,
-        ``max_workers``, and parameters. Unpickling it sends the lookup of
-        the object, which blocks; in a coroutine, unpickle it in a thread,
-        such as with ``asyncio.to_thread()``.
+        ``max_workers``, and parameters. Unpickling it looks up the object,
+        which can send a request and block; in a coroutine, unpickle it in a
+        thread, such as with ``asyncio.to_thread()``.
 
         Returns:
             The reopening function and its arguments.
