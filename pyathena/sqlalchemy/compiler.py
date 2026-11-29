@@ -1174,28 +1174,25 @@ class AthenaStatementCompiler(SQLCompiler):
         return text
 
     @override
-    def visit_alias(
-        self, alias, asfrom=False, ashint=False, iscrud=False, fromhints=None, *args, **kw
-    ):
+    def visit_alias(self, alias, *args, **kw):
         """Render a time-travel hint of an aliased table before the alias.
 
         Athena reads ``FOR ... AS OF`` between a table and its alias, so the
         table renders the hint, keeping its quoting and schema translation.
-        The parameters keep the positions of ``SQLCompiler.visit_alias()``.
+        The arguments are passed on as received, with the hint removed from
+        ``fromhints``.
 
         Args:
             alias: The alias to render.
-            asfrom: Whether the alias is rendered in a FROM clause.
-            ashint: Whether the alias is rendered as the name in a hint.
-            iscrud: Whether the alias is the target of a DML statement.
-            fromhints: The hints of the FROM clause by element.
-            *args: Further positional compiler arguments, passed through.
+            *args: Positional compiler arguments in the order of
+                ``SQLCompiler.visit_alias()``, whose fourth is ``fromhints``.
             **kw: Compiler keyword arguments.
 
         Returns:
             The rendered alias.
         """
-        hint = fromhints.get(alias) if fromhints else None
+        fromhints = (args[3] if len(args) > 3 else kw.get("fromhints")) or {}
+        hint = fromhints.get(alias)
         if hint is not None and hint.upper().startswith(self._TIME_TRAVEL_HINTS):
             element = alias.element
             while isinstance(element, Alias):
@@ -1204,32 +1201,21 @@ class AthenaStatementCompiler(SQLCompiler):
                 # Removed by key: an ORM alias is an annotated copy that is equal to the key.
                 fromhints = dict(fromhints)
                 del fromhints[alias]
+                args, kw = self._with_fromhints(args, kw, fromhints)
                 kw["time_travel_hint"] = hint
-        return super().visit_alias(alias, asfrom, ashint, iscrud, fromhints, *args, **kw)
+        return super().visit_alias(alias, *args, **kw)
 
     @override
-    def visit_table(
-        self,
-        table,
-        asfrom=False,
-        iscrud=False,
-        ashint=False,
-        fromhints=None,
-        *args,
-        time_travel_hint=None,
-        **kw,
-    ):
+    def visit_table(self, table, *args, time_travel_hint=None, **kw):
         """Render a table with the time-travel hint of its alias.
 
-        The parameters keep the positions of ``SQLCompiler.visit_table()``.
+        The arguments are passed on as received, with ``fromhints`` replaced
+        by the hint when one is given.
 
         Args:
             table: The table to render.
-            asfrom: Whether the table is rendered in a FROM clause.
-            iscrud: Whether the table is the target of a DML statement.
-            ashint: Whether the table is rendered as the name in a hint.
-            fromhints: The hints of the FROM clause by element.
-            *args: Further positional compiler arguments, passed through.
+            *args: Positional compiler arguments in the order of
+                ``SQLCompiler.visit_table()``, whose fourth is ``fromhints``.
             time_travel_hint: The time-travel hint of the alias being rendered.
             **kw: Compiler keyword arguments.
 
@@ -1237,8 +1223,25 @@ class AthenaStatementCompiler(SQLCompiler):
             The rendered table.
         """
         if time_travel_hint is not None:
-            fromhints = {table: time_travel_hint}
-        return super().visit_table(table, asfrom, iscrud, ashint, fromhints, *args, **kw)
+            args, kw = self._with_fromhints(args, kw, {table: time_travel_hint})
+        return super().visit_table(table, *args, **kw)
+
+    @staticmethod
+    def _with_fromhints(args, kw, fromhints):
+        """Replace ``fromhints`` where the caller passed it.
+
+        Args:
+            args: Positional arguments of ``visit_alias()`` or ``visit_table()``,
+                whose fourth is ``fromhints``.
+            kw: Keyword arguments of the same call.
+            fromhints: The hints of the FROM clause by element to pass on.
+
+        Returns:
+            The positional and keyword arguments with ``fromhints`` replaced.
+        """
+        if len(args) > 3:
+            return (*args[:3], fromhints, *args[4:]), kw
+        return args, {**kw, "fromhints": fromhints}
 
 
 class AthenaDDLCompiler(DDLCompiler):
