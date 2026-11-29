@@ -582,16 +582,23 @@ class TestAthenaDialect:
         if unexpected is not None:
             assert unexpected not in ddl
 
-    def test_create_table_before_and_after_first_connection(self):
+    @pytest.mark.parametrize(
+        "connection_kwargs",
+        [
+            {"work_group": "primary", "s3_staging_dir": None},
+            {"work_group": "primary", "cursor_kwargs": {"s3_staging_dir": ""}},
+        ],
+        ids=["connection_none", "cursor_kwargs_empty"],
+    )
+    def test_create_table_before_and_after_first_connection(self, monkeypatch, connection_kwargs):
         # Before the engine connects, the URL gives the base, and compiling opens
         # no connection. A connection without a staging directory gives none, even
         # though the URL has one.
+        monkeypatch.delenv("AWS_ATHENA_S3_STAGING_DIR", raising=False)
         connections = []
 
         def creator():
-            connections.append(
-                placeholder_connection(work_group="primary", cursor_kwargs={"s3_staging_dir": ""})
-            )
+            connections.append(placeholder_connection(**connection_kwargs))
             return connections[-1]
 
         engine = create_engine(
@@ -605,6 +612,7 @@ class TestAthenaDialect:
             assert connections == []
             with engine.connect():
                 pass
+            assert engine.dialect.default_s3_staging_dir is None
             with pytest.raises(sqlalchemy.exc.CompileError):
                 CreateTable(table).compile(engine)
         finally:
@@ -629,16 +637,19 @@ class TestAthenaDialect:
             engine.dispose()
         assert "LOCATION 's3://env-b/default/events/'" in ddl
 
-    def test_first_connection_must_expose_staging_dir(self):
+    @pytest.mark.parametrize("missing", ["s3_staging_dir", "catalog_name"])
+    def test_first_connection_must_expose_ddl_options(self, missing):
         # A creator= connection exposes the cursor options that DDL reads. One
         # without them leaves the dialect as it was before the engine connected.
+        attributes = {"s3_staging_dir": "s3://conn-bucket/", "catalog_name": "awsdatacatalog"}
+        del attributes[missing]
         connection = SimpleNamespace(
             cursor=MagicMock,
             close=lambda: None,
             rollback=lambda: None,
             schema_name="tenant",
-            catalog_name="AwsDataCatalog",
             cursor_kwargs={},
+            **attributes,
         )
         engine = create_engine(
             "awsathena+rest://athena.us-west-2.amazonaws.com/default", creator=lambda: connection
