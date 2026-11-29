@@ -2,16 +2,20 @@ import contextlib
 import functools
 import os
 import uuid
+from unittest.mock import patch
 
 import boto3
 import fsspec.config
 import pytest
 import sqlalchemy
+from botocore.client import BaseClient
 from sqlalchemy.ext.asyncio import create_async_engine as _create_async_engine
 
+from pyathena.connection import Connection
+from pyathena.spark.common import SparkBaseCursor
 from tests import ASYNC_SQLALCHEMY_CONNECTION_STRING, ENV, SQLALCHEMY_CONNECTION_STRING
 from tests.pyathena.tables import TABLES, VIEWS, spark_group_by_csv
-from tests.pyathena.util import read_query
+from tests.pyathena.util import placeholder_connection, read_query
 
 
 def pytest_configure(config):
@@ -353,6 +357,45 @@ def empty_table(aws_test_schema):
 
 
 @pytest.fixture
+def offline_connection_class():
+    """Return the class of ``offline_connection``, which a conftest can override.
+
+    Returns:
+        The connection class.
+    """
+    return Connection
+
+
+@pytest.fixture
+def offline_connection(request, offline_connection_class):
+    """Yield a connection whose Athena client fails the test if it is called.
+
+    The connection has placeholder settings and credentials, and an indirect
+    parameter gives more connection arguments. A Spark cursor reports a started
+    session without calling AWS. The Glue and S3 clients are not patched.
+
+    Args:
+        request: The fixture request, whose ``param`` holds connection arguments.
+        offline_connection_class: The connection class.
+
+    Yields:
+        The connection, closed on teardown.
+    """
+    conn = placeholder_connection(offline_connection_class, **getattr(request, "param", {}))
+    try:
+        with (
+            patch.object(
+                conn.client, "_make_api_call", side_effect=AssertionError("unexpected AWS request")
+            ) as aws_request,
+            patch.object(SparkBaseCursor, "_start_session", return_value="session"),
+        ):
+            yield conn
+        aws_request.assert_not_called()
+    finally:
+        conn.close()
+
+
+@pytest.fixture
 def dict_cursor(request, aws_test_schema):
     from pyathena.cursor import DictCursor
 
@@ -459,6 +502,45 @@ def engine(request, aws_test_schema):
             yield engine_, conn
     finally:
         engine_.dispose()
+
+
+@pytest.fixture
+def offline_engine(request):
+    """Yield an engine with placeholder credentials and a connection of it.
+
+    The URL gives the ``s3_staging_dir`` and ``location`` options, as
+    ``create_engine()`` does, and an indirect parameter gives more URL query
+    options. The test fails if any botocore client is called meanwhile.
+
+    Args:
+        request: The fixture request, whose ``param`` holds more URL query options.
+
+    Yields:
+        The engine and the connection.
+    """
+    url = sqlalchemy.engine.URL.create(
+        "awsathena+rest",
+        username="access_key",
+        password="secret_key",
+        host="athena.us-east-1.amazonaws.com",
+        port=443,
+        database="default",
+        query={
+            "s3_staging_dir": "s3://bucket/path/",
+            "location": "s3://bucket/path/",
+            **getattr(request, "param", {}),
+        },
+    )
+    engine_ = sqlalchemy.engine.create_engine(url)
+    with patch.object(
+        BaseClient, "_make_api_call", side_effect=AssertionError("unexpected AWS request")
+    ) as aws_request:
+        try:
+            with engine_.connect() as conn:
+                yield engine_, conn
+        finally:
+            engine_.dispose()
+    aws_request.assert_not_called()
 
 
 @pytest.fixture
