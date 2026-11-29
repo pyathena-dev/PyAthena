@@ -1210,7 +1210,7 @@ class AthenaStatementCompiler(SQLCompiler):
         return text
 
     @override
-    def visit_alias(self, alias, fromhints=None, **kw):
+    def visit_alias(self, alias, *args, **kw):
         """Render a time-travel hint of an aliased table before the alias.
 
         Athena reads ``FOR ... AS OF`` between a table and its alias, so the
@@ -1218,40 +1218,43 @@ class AthenaStatementCompiler(SQLCompiler):
 
         Args:
             alias: The alias to render.
-            fromhints: The hints of the FROM clause by element.
-            **kw: Compiler keyword arguments.
+            *args: Positional compiler arguments, passed through.
+            **kw: Compiler keyword arguments, including ``fromhints``, the
+                hints of the FROM clause by element.
 
         Returns:
             The rendered alias.
         """
-        hint = fromhints.get(alias) if fromhints else None
+        fromhints = kw.get("fromhints") or {}
+        hint = fromhints.get(alias)
         if hint is not None and hint.upper().startswith(self._TIME_TRAVEL_HINTS):
             element = alias.element
             while isinstance(element, Alias):
                 element = element.element
             if isinstance(element, TableClause):
                 # Removed by key: an ORM alias is an annotated copy that is equal to the key.
-                fromhints = dict(fromhints)
-                del fromhints[alias]
+                kw["fromhints"] = dict(fromhints)
+                del kw["fromhints"][alias]
                 kw["time_travel_hint"] = hint
-        return super().visit_alias(alias, fromhints=fromhints, **kw)
+        return super().visit_alias(alias, *args, **kw)
 
     @override
-    def visit_table(self, table, fromhints=None, time_travel_hint=None, **kw):
+    def visit_table(self, table, *args, **kw):
         """Render a table with the time-travel hint of its alias.
 
         Args:
             table: The table to render.
-            fromhints: The hints of the FROM clause by element.
-            time_travel_hint: The time-travel hint of the alias being rendered.
-            **kw: Compiler keyword arguments.
+            *args: Positional compiler arguments, passed through.
+            **kw: Compiler keyword arguments, including ``time_travel_hint``,
+                the time-travel hint of the alias being rendered.
 
         Returns:
             The rendered table.
         """
+        time_travel_hint = kw.pop("time_travel_hint", None)
         if time_travel_hint is not None:
-            fromhints = {table: time_travel_hint}
-        return super().visit_table(table, fromhints=fromhints, **kw)
+            kw["fromhints"] = {table: time_travel_hint}
+        return super().visit_table(table, *args, **kw)
 
 
 class AthenaDDLCompiler(DDLCompiler):

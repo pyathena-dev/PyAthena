@@ -865,9 +865,16 @@ class TestAthenaStatementCompiler:
         table = Table("events", MetaData(), Column("id", Integer))
         subquery = select(table.c.id).subquery("sq")
         statement = select(subquery.c.id).with_hint(subquery, "FOR VERSION AS OF 1")
-        assert "(SELECT events.id AS id FROM events) AS sq" in " ".join(
-            str(statement.compile(dialect=self.dialect)).split()
+        assert " ".join(str(statement.compile(dialect=self.dialect)).split()) == (
+            "SELECT sq.id FROM (SELECT events.id AS id FROM events) AS sq FOR VERSION AS OF 1"
         )
+
+    def test_alias_and_table_visitors_accept_positional_asfrom(self):
+        # Compiler extensions may delegate with SQLAlchemy's positional parameters.
+        compiler = self.dialect.statement_compiler(self.dialect, None)
+        table = Table("events", MetaData(), Column("id", Integer))
+        assert compiler.visit_table(table, True) == "events"
+        assert compiler.visit_alias(table.alias("a"), True) == "events AS a"
 
     def test_time_travel_hint_of_alias_applies_schema_translate_map(self):
         engine, calls = recording_engine()
