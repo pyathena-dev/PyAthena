@@ -441,9 +441,9 @@ fs.cp_file(
 
 A file opened for reading sends its reads on the condition of the ETag looked up when it
 was opened (`IfMatch`), so reading an object replaced since raises `OSError`; an
-`IfMatch` given to `open` is sent instead. A file that fsspec reopens, such as an
-unpickled file, keeps the request parameters of the file, including the
-`SSECustomerKey` of an SSE-C object, and this condition. `metadata()`, `getxattr()`,
+`IfMatch` given to `open` is sent instead. An unpickled file is reopened as a file of
+the same class, with the same `max_workers`, and keeps the request parameters of the
+file, including the `SSECustomerKey` of an SSE-C object, and this condition. `metadata()`, `getxattr()`,
 `url()`, and `setxattr()` of a file send its lookup parameters; `setxattr()` sends them
 also under the names of the copy source. In an append, the existing object is read when
 the file is opened, or copied as parts when its upload starts, on the condition of the
@@ -481,7 +481,9 @@ The common ones are:
   the current one is consumed.
 
 The block size is the `block_size` argument of `open` or the filesystem's
-`default_block_size` (5 MiB by default). Options of the cache, such as `maxblocks`, are
+`default_block_size` (5 MiB by default). With a block size that is not positive, each
+range that the cache requests is read in one request, and `"bytes"` and `"readahead"`
+read nothing beyond each read. Options of the cache, such as `maxblocks`, are
 given in the `cache_options` argument of `open`. See
 [Read Buffering](https://filesystem-spec.readthedocs.io/en/latest/api.html#read-buffering)
 in the fsspec documentation for the other cache types.

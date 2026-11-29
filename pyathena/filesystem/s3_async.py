@@ -19,8 +19,8 @@ import threading
 import warnings
 from collections.abc import Awaitable, Callable, Iterable
 from concurrent.futures import CancelledError, Future, wait
-from io import BytesIO
-from typing import IO, TYPE_CHECKING, Any, ClassVar, cast
+from io import BytesIO, UnsupportedOperation
+from typing import IO, TYPE_CHECKING, Any, ClassVar, NoReturn, cast
 
 from fsspec.asyn import (
     AbstractAsyncStreamedFile,
@@ -1978,6 +1978,8 @@ class AioS3FileSystem(AsyncFileSystem):
         max_workers: int | None = None,
         version_id: str | None = None,
         s3_additional_kwargs: dict[str, Any] | None = None,
+        cache_type: str | None = None,
+        cache_options: dict[Any, Any] | None = None,
         **kwargs,
     ) -> AioS3StreamedFile:
         """Open a file whose reads and writes are coroutines.
@@ -1999,6 +2001,9 @@ class AioS3FileSystem(AsyncFileSystem):
             version_id: The version ID to read.
             s3_additional_kwargs: Additional parameters for the S3 requests of
                 the file, which take precedence over those of the filesystem.
+            cache_type: Not used: the file has no read cache. Accepted as
+                with ``open()``, as s3fs accepts it.
+            cache_options: Not used, as ``cache_type``.
             **kwargs: Additional parameters for the S3 requests of the file,
                 which take precedence over ``s3_additional_kwargs``.
 
@@ -2503,7 +2508,9 @@ class AioS3File(S3File):
     Functionally identical to ``S3File``, whose parallel operations (range
     reads, multipart uploads) it runs in the request pool of the filesystem,
     at most ``max_workers`` of them at once; it exists as a distinct type for
-    ``isinstance`` checks. For
+    ``isinstance`` checks. Its ``fs`` is the internal ``S3FileSystem`` of the
+    ``AioS3FileSystem``, on which an unpickled file is reopened as an
+    ``AioS3File``. For
     reads and writes that are coroutines, see ``AioS3StreamedFile``.
     """
 
@@ -2519,7 +2526,9 @@ class AioS3StreamedFile(AbstractAsyncStreamedFile):
     - A read splits the requested range into ranges of the block size, read
       in parallel. Nothing is cached. As with ``S3File``, the reads are
       conditional on the ETag of the object, and on its version when the
-      filesystem is version-aware.
+      filesystem is version-aware. Only ``read()`` reads: ``readline()``,
+      ``readinto()``, the other line and buffer reads, and iteration raise
+      ``io.UnsupportedOperation``.
     - A write buffers the data, and uploads each full block as a part of a
       multipart upload, with at most ``max_workers`` parts, including the
       part copies of an append, in flight. A write that would submit another
@@ -2584,7 +2593,9 @@ class AioS3StreamedFile(AbstractAsyncStreamedFile):
             block_size: The block size for reads and writes. Must be between
                 ``S3Core.MULTIPART_UPLOAD_MIN_PART_SIZE`` and
                 ``S3Core.MULTIPART_UPLOAD_MAX_PART_SIZE``, inclusive, unless
-                reading.
+                reading. A read with a block size that is not positive reads
+                each requested range in one request; the block size of the
+                file is then 0.
             size: The size of the object to read, if known.
             s3_additional_kwargs: Additional parameters for the S3 requests of
                 the file. Each request receives those that its operation
@@ -2600,8 +2611,6 @@ class AioS3StreamedFile(AbstractAsyncStreamedFile):
             ValueError: If ``max_workers`` is not positive, or the arguments
                 are invalid as for ``S3FileTarget.resolve()``.
         """
-        if mode not in {"rb", "wb", "ab", "xb"}:
-            raise NotImplementedError("File mode not supported")
         # The requests of the file, at most max_workers at once in the
         # request pool of the filesystem. Created first, so that an invalid
         # max_workers raises before the lookups.
@@ -2613,6 +2622,10 @@ class AioS3StreamedFile(AbstractAsyncStreamedFile):
         self._commit_future: Future[None] | None = None
         self._discard_future: Future[None] | None = None
         self._queued: set[Future[None]] = set()
+        # The close in progress, or ended, with its error, if any, which a
+        # concurrent close waits for (created in the event loop, unlike this
+        # initializer).
+        self._closing: asyncio.Future[Exception | None] | None = None
         self.max_workers = max_workers
         # The process that opened the file; a forked child rejects it.
         self._pid = os.getpid()
@@ -2630,11 +2643,15 @@ class AioS3StreamedFile(AbstractAsyncStreamedFile):
         self.version_id = target.version_id
         self.s3_additional_kwargs: dict[str, Any] = target.request_kwargs
         self._details: S3Object | dict[str, Any] = target.details
+        # The object that is read, which splits and sends the range reads;
+        # None when writing.
+        self._target: S3FileTarget | None = target if mode == "rb" else None
         super().__init__(
             fs=fs,
             path=target.path,
             mode=mode,
-            block_size=block_size,
+            # A negative block size reads as 0 does, as with S3File.
+            block_size=max(block_size, 0) if mode == "rb" else block_size,
             cache_type="none",
             size=target.size,
             # Kept as ``self.kwargs``, which fsspec passes to open() when it
@@ -2827,21 +2844,71 @@ class AioS3StreamedFile(AbstractAsyncStreamedFile):
 
         Returns once the requests of the file and its scheduled commit have
         ended, also when the close or an earlier read or flush was
-        cancelled; the event loop runs meanwhile. In a forked child process,
-        a file that the parent opened is only marked closed, without
-        committing or aborting anything.
+        cancelled; the event loop runs meanwhile. A close, or an exit of an
+        ``async with`` block, while another task closes the file waits for
+        that close to end, and raises its error, if any; one after a close
+        has ended returns. In a forked child process, a file that the parent
+        opened is only marked closed, without committing or aborting
+        anything.
         """
-        if self.closed:
-            return
-        if self._inherited():
-            self.closed = True
-            return
+        await self._close_once(self._commit_and_close)
+
+    async def _commit_and_close(self) -> None:
+        """Commit the written data, and wait for the requests of the file; see :meth:`close`."""
         try:
             if self.mode != "rb" and not self.forced:
                 await self.flush(force=True)
         finally:
             self.closed = True
             await self._drain()
+
+    async def _close_once(self, close: Callable[[], Awaitable[None]]) -> None:
+        """Close the file unless it is closed, or wait for the close in progress.
+
+        The first close records its end, with its error, if any, before its
+        first wait, so that a concurrent close waits for it instead of
+        returning while its requests run; the waiting is not cancelled by
+        a cancellation of the waiting task, which is re-raised once the
+        close has ended, as :meth:`_drain` does. A cancellation of the first
+        close is not passed to those that wait for it.
+
+        Args:
+            close: The coroutine function that closes the file:
+                :meth:`_commit_and_close` or :meth:`_close_without_commit`.
+
+        Raises:
+            Exception: The error of the close, also in the closes that waited
+                for it.
+        """
+        closing = self._closing
+        if closing is not None and not closing.done():
+            cancelled = False
+            while not closing.done():
+                try:
+                    # Unlike awaiting it, wait() does not cancel the close
+                    # when this task is cancelled.
+                    await asyncio.wait([closing])
+                except asyncio.CancelledError:
+                    cancelled = True
+            if cancelled:
+                raise asyncio.CancelledError
+            if (failure := closing.result()) is not None:
+                raise failure
+            return
+        if self.closed:
+            return
+        if self._inherited():
+            self.closed = True
+            return
+        closing = self._closing = asyncio.get_running_loop().create_future()
+        error: Exception | None = None
+        try:
+            await close()
+        except Exception as e:
+            error = e
+            raise
+        finally:
+            closing.set_result(error)
 
     async def _drain(self) -> None:
         """Wait, without blocking the event loop, for the requests, commit, and abort of the file.
@@ -2877,12 +2944,10 @@ class AioS3StreamedFile(AbstractAsyncStreamedFile):
             raise asyncio.CancelledError
 
     async def __aexit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
-        if self.closed:
-            return
         if exc_type is not None and self.mode != "rb":
-            await self._close_without_commit()
+            await self._close_once(self._close_without_commit)
         else:
-            await self.close()
+            await self._close_once(self._commit_and_close)
 
     async def _close_without_commit(self) -> None:
         """Close the file without uploading the written data.
@@ -3115,11 +3180,14 @@ class AioS3StreamedFile(AbstractAsyncStreamedFile):
         """Read a byte range of the object with parallel range requests.
 
         The range is clamped to the size of the object, and split into ranges
-        of the block size, read at most ``max_workers`` at once in the
-        request pool of the filesystem. When a read fails, the reads that have
-        not started are cancelled, the running ones make no further attempt,
-        and its error is raised once they have ended, as
-        :meth:`S3File._fetch_range` does; a cancellation does the same.
+        of the block size (see :meth:`S3FileTarget.read_ranges`), read at most
+        ``max_workers`` at once in the request pool of the filesystem. When a
+        read fails, the reads that have not started are cancelled, the
+        running ones make no further attempt, and its error is raised once
+        they have ended, as :meth:`S3File._fetch_range` does; a cancellation
+        does the same. Once an enclosing stop scope is stopped, no further
+        request is sent, as with ``S3File`` (see
+        :func:`~pyathena.filesystem.s3_retry.raise_if_stopped`).
 
         Args:
             start: The offset of the first byte to read.
@@ -3131,26 +3199,125 @@ class AioS3StreamedFile(AbstractAsyncStreamedFile):
         Raises:
             RuntimeError: In a forked child process of the process that
                 opened the file.
+            concurrent.futures.CancelledError: If an enclosing stop scope has
+                been stopped.
         """
         self._check_process()
-        end = min(end, self.size)
-        if start >= end:
+        target = cast(S3FileTarget, self._target)
+        ranges = target.read_ranges(start, end, self.blocksize, self.max_workers)
+        if not ranges:
             return b""
-        ranges = S3File._get_ranges(
-            start, end, max_workers=self.max_workers, worker_block_size=self.blocksize
+        read = functools.partial(
+            target.read_range, self.fs.core, **self._get_request_kwargs("get_object")
         )
-        path = S3Path(self.bucket, self.key, self.version_id)
-        request_kwargs = self._get_request_kwargs("get_object")
         # Not kept by a variable of this frame, which the traceback of a
         # cancellation keeps (F5).
-        return b"".join(
-            cast(
-                list[bytes],
-                (
-                    await self._requests.map_async(
-                        functools.partial(self.fs.core.get_object, path, **request_kwargs),
-                        ranges,
-                    )
-                ).outcomes,
-            )
+        return b"".join(cast(list[bytes], (await self._requests.map_async(read, ranges)).outcomes))
+
+    @override
+    def __reduce__(self) -> tuple[Any, ...]:
+        """Reopen the file, when it is unpickled, as a file of the same class.
+
+        As :meth:`S3File.__reduce__`: the reopened file reads the same object
+        from the same position, with the same filesystem, block size,
+        ``max_workers``, and parameters. Unpickling it sends the lookup of
+        the object, which blocks; in a coroutine, unpickle it in a thread,
+        such as with ``asyncio.to_thread()``.
+
+        Returns:
+            The reopening function and its arguments.
+
+        Raises:
+            RuntimeError: If the file is open for writing.
+        """
+        if self.mode != "rb":
+            raise RuntimeError("Pickling a writeable file is not supported")
+        return type(self)._reopen, (
+            self.fs,
+            self.path,
+            self.blocksize,
+            self.loc,
+            self.size,
+            self.max_workers,
+            self.kwargs,
         )
+
+    @classmethod
+    def _reopen(
+        cls,
+        fs: AioS3FileSystem,
+        path: str,
+        block_size: int,
+        loc: int,
+        size: int | None,
+        max_workers: int,
+        kwargs: dict[str, Any],
+    ) -> AioS3StreamedFile:
+        """Open a file for reading again, as :meth:`__reduce__` returns it.
+
+        Args:
+            fs: The filesystem of the file.
+            path: The path of the file.
+            block_size: The block size of the file.
+            loc: The position of the file.
+            size: The size of the object.
+            max_workers: The number of parallel requests of the file.
+            kwargs: The parameters of the requests of the file.
+
+        Returns:
+            The file, at the position.
+        """
+        file = cls(
+            fs, path, "rb", max_workers=max_workers, block_size=block_size, size=size, **kwargs
+        )
+        if loc > 0:
+            file.seek(loc)
+        return file
+
+    def readinto(self, b: Any) -> NoReturn:
+        """Not supported, since a read is a coroutine.
+
+        Raises:
+            io.UnsupportedOperation: Always; use ``await read()``.
+        """
+        raise UnsupportedOperation("readinto() of AioS3StreamedFile; use 'await read()'.")
+
+    def readinto1(self, b: Any) -> NoReturn:
+        """Not supported, as :meth:`readinto`.
+
+        Raises:
+            io.UnsupportedOperation: Always; use ``await read()``.
+        """
+        raise UnsupportedOperation("readinto1() of AioS3StreamedFile; use 'await read()'.")
+
+    def readuntil(self, char: bytes = b"\n", blocks: int | None = None) -> NoReturn:
+        """Not supported, as :meth:`readinto`.
+
+        Raises:
+            io.UnsupportedOperation: Always; use ``await read()``.
+        """
+        raise UnsupportedOperation("readuntil() of AioS3StreamedFile; use 'await read()'.")
+
+    def readline(self) -> NoReturn:
+        """Not supported, as :meth:`readinto`.
+
+        Raises:
+            io.UnsupportedOperation: Always; use ``await read()``.
+        """
+        raise UnsupportedOperation("readline() of AioS3StreamedFile; use 'await read()'.")
+
+    def readlines(self) -> NoReturn:
+        """Not supported, as :meth:`readinto`.
+
+        Raises:
+            io.UnsupportedOperation: Always; use ``await read()``.
+        """
+        raise UnsupportedOperation("readlines() of AioS3StreamedFile; use 'await read()'.")
+
+    def __next__(self) -> NoReturn:
+        """Not supported, as :meth:`readinto`; the file cannot be iterated.
+
+        Raises:
+            io.UnsupportedOperation: Always; use ``await read()``.
+        """
+        raise UnsupportedOperation("Iteration of AioS3StreamedFile; use 'await read()'.")
