@@ -1,6 +1,7 @@
 import json
 from decimal import Decimal
 
+import numpy as np
 import pytest
 from sqlalchemy import literal, select, types
 
@@ -62,6 +63,12 @@ class TestAthenaFloat:
         assert str(
             statement.compile(dialect=AthenaRestDialect(), compile_kwargs={"literal_binds": True})
         ) == (f"SELECT {expected} AS anon_1")
+
+    def test_float_subclass_literal(self):
+        statement = select(literal(np.float64(0.1), types.Float()))
+        assert str(
+            statement.compile(dialect=AthenaRestDialect(), compile_kwargs={"literal_binds": True})
+        ) == ("SELECT 0.1 AS anon_1")
 
     def test_array_element_literal(self):
         statement = select(literal([float("nan"), float("-inf"), 1e-20], AthenaArray(types.Float)))

@@ -326,7 +326,8 @@ def _float_literal(value: float) -> str:
     """Render a float as an Athena DOUBLE expression.
 
     Args:
-        value: The float to render.
+        value: The float to render, which may be a subclass such as
+            ``numpy.float64``.
 
     Returns:
         The shortest literal that reads back as the same value, such as ``0.1``
@@ -337,7 +338,7 @@ def _float_literal(value: float) -> str:
         return "nan()"
     if math.isinf(value):
         return "infinity()" if value > 0 else "-infinity()"
-    return repr(value)
+    return repr(float(value))
 
 
 def _format_float(formatter: Formatter, escaper: Callable[[str], str], val: float) -> Any:
