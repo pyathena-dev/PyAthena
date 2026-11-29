@@ -846,7 +846,7 @@ inside complex types are **kept as strings** unless `result_set_type_hints` is p
 This change avoids silent misconversion but means existing code that relied on the
 heuristic behavior may see string values where it previously saw integers or floats.
 
-Values read from `GetQueryResultStream` keep their types without hints ({ref}`result-fetchers-stream`).
+Values read from `GetQueryResultStream` are converted by the types that the stream gives them, without hints ({ref}`result-fetchers-stream`).
 
 To restore typed conversion, pass `result_set_type_hints` with the appropriate type
 signatures for the affected columns.
