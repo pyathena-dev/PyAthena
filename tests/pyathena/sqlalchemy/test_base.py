@@ -52,12 +52,14 @@ from pyathena.sqlalchemy.types import (
 from pyathena.util import RetryConfig
 from tests.pyathena.conftest import ENV
 from tests.pyathena.util import (
-    GLOBAL_QMARK_STATEMENTS,
+    DIALECT_EXECUTE_STATEMENTS,
+    answered_requests,
     binary_columns,
     decorated,
     executed_sql,
-    failed_query_start,
+    placeholder_connection,
     recording_engine,
+    started_queries,
     throttle_metadata_api,
 )
 
@@ -218,7 +220,7 @@ class TestAthenaDialect:
 
     @pytest.mark.parametrize("qmark_before_engine", [True, False], ids=["before", "after"])
     @pytest.mark.parametrize(
-        ("statement", "parameters", "options", "expected"), GLOBAL_QMARK_STATEMENTS
+        ("statement", "parameters", "options", "expected"), DIALECT_EXECUTE_STATEMENTS
     )
     def test_global_qmark_runs_statements_in_pyformat(
         self, monkeypatch, qmark_before_engine, statement, parameters, options, expected
@@ -227,27 +229,51 @@ class TestAthenaDialect:
         # it is set before the engine is created or after it has connected.
         if qmark_before_engine:
             monkeypatch.setattr(pyathena, "paramstyle", "qmark")
-        connection = Connection(
-            region_name="us-west-2",
-            s3_staging_dir="s3://bucket/path/",
-            aws_access_key_id="access_key",
-            aws_secret_access_key="secret_key",
-        )
+        connection = placeholder_connection()
         engine = create_engine(
-            "awsathena+rest://athena.us-west-2.amazonaws.com/default",
+            "awsathena+rest://athena.us-east-1.amazonaws.com/default",
             creator=lambda: connection,
         )
         try:
             with engine.connect() as conn:
                 monkeypatch.setattr(pyathena, "paramstyle", "qmark")
                 with (
-                    failed_query_start(connection.client) as requests,
-                    pytest.raises(sqlalchemy.exc.DatabaseError),
+                    answered_requests(connection.client) as requests,
+                    pytest.raises(sqlalchemy.exc.OperationalError),
                 ):
                     conn.execute(statement, parameters, execution_options=options)
         finally:
             engine.dispose()
-        assert requests == [(expected, None)]
+        assert started_queries(requests) == [(expected, None)]
+
+    @pytest.mark.parametrize(
+        ("statement", "parameters", "options"),
+        [case.values[:3] for case in DIALECT_EXECUTE_STATEMENTS],
+        ids=[case.id for case in DIALECT_EXECUTE_STATEMENTS],
+    )
+    def test_execution_option_callback_on_every_execute_path(self, statement, parameters, options):
+        # executemany and the no_parameters option run through their own
+        # do_execute* methods, which pass the callback like do_execute().
+        connection = placeholder_connection()
+        engine = create_engine(
+            "awsathena+rest://athena.us-east-1.amazonaws.com/default",
+            creator=lambda: connection,
+        )
+        query_ids = []
+        try:
+            with (
+                engine.connect() as conn,
+                answered_requests(connection.client),
+                pytest.raises(sqlalchemy.exc.OperationalError),
+            ):
+                conn.execute(
+                    statement,
+                    parameters,
+                    execution_options={**options, "on_start_query_execution": query_ids.append},
+                )
+        finally:
+            engine.dispose()
+        assert query_ids == ["query-id"]
 
     def test_columns_from_information_schema(self):
         # Rows arrive unordered, and Athena reports a missing comment as NULL.

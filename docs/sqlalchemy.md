@@ -207,7 +207,7 @@ Requires `pip install PyAthena[aiosqlalchemy]`.
 
 ### Parameter style
 
-Every dialect compiles statements with `pyformat` placeholders and runs them with the `pyformat` parameter style, whatever `pyathena.paramstyle` is.
+By default, every dialect compiles statements with `pyformat` placeholders and runs them with the `pyformat` parameter style, whatever `pyathena.paramstyle` is.
 The cursor renders the bound values into the statement; they are not sent as Athena execution parameters.
 
 ## Dialect options

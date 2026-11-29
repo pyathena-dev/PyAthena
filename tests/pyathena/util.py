@@ -29,7 +29,6 @@ import pytest
 from botocore.config import Config
 from botocore.exceptions import ClientError
 from botocore.response import StreamingBody
-from botocore.stub import Stubber
 from fsspec.callbacks import Callback
 from fsspec.implementations.dirfs import DirFileSystem
 from fsspec.implementations.local import LocalFileSystem
@@ -1311,40 +1310,13 @@ def decorated(impl):
     return type("Decorated", (types.TypeDecorator,), {"impl": impl, "cache_ok": True})()
 
 
-@contextmanager
-def failed_query_start(client):
-    """Record a client's ``StartQueryExecution`` request and fail it offline.
-
-    Args:
-        client: The Athena client of the connection under test.
-
-    Yields:
-        The list of recorded ``(QueryString, ExecutionParameters)`` pairs, with
-        ``None`` for a request without execution parameters.
-    """
-    requests = []
-
-    def record(params, **kwargs):
-        requests.append((params["QueryString"], params.get("ExecutionParameters")))
-
-    event_name = "provide-client-params.athena.StartQueryExecution"
-    client.meta.events.register(event_name, record)
-    try:
-        with Stubber(client) as stubber:
-            stubber.add_client_error(
-                "start_query_execution", service_error_code="InvalidRequestException"
-            )
-            yield requests
-    finally:
-        client.meta.events.unregister(event_name, record)
-
-
 _EVENTS = Table("events", MetaData(), Column("id", types.Integer), Column("name", types.String))
 
-# Statements that a SQLAlchemy engine runs under ``pyathena.paramstyle = "qmark"``,
-# as (statement, parameters, execution options, the first QueryString sent).
-# The engine renders bound values and sends no execution parameters.
-GLOBAL_QMARK_STATEMENTS = [
+# Statements for each ``do_execute*`` method of the SQLAlchemy dialect, as
+# (statement, parameters, execution options, the first QueryString sent under
+# ``pyathena.paramstyle = "qmark"``). The engine renders bound values and sends
+# no execution parameters.
+DIALECT_EXECUTE_STATEMENTS = [
     pytest.param(
         select(literal_column("'a%b'"))
         .select_from(_EVENTS)
@@ -1370,6 +1342,23 @@ GLOBAL_QMARK_STATEMENTS = [
         id="no-parameters",
     ),
 ]
+
+
+def started_queries(requests):
+    """Select the ``StartQueryExecution`` requests that ``answered_requests`` recorded.
+
+    Args:
+        requests: The recorded ``(operation, parameters)`` pairs.
+
+    Returns:
+        The ``(QueryString, ExecutionParameters)`` pair of each such request, with
+        ``None`` for a request without execution parameters.
+    """
+    return [
+        (parameters["QueryString"], parameters.get("ExecutionParameters"))
+        for operation, parameters in requests
+        if operation == "StartQueryExecution"
+    ]
 
 
 def recording_engine(

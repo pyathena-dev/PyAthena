@@ -30,7 +30,6 @@ from pyathena import (
     ExecuteOptions,
 )
 from pyathena.async_cursor import AsyncCursor
-from pyathena.connection import Connection
 from pyathena.cursor import Cursor, DictCursor
 from pyathena.error import (
     DatabaseError,
@@ -53,9 +52,11 @@ from tests.pyathena.util import (
     EVENT_TIMEOUT,
     QueryExecutionHistory,
     ThrottledOperation,
+    answered_requests,
     cache_search_cursor,
-    failed_query_start,
     interrupt_start_waits,
+    placeholder_connection,
+    started_queries,
     succeeded_query_execution,
     succeeded_query_execution_data,
     throttle_metadata_api,
@@ -596,23 +597,18 @@ class TestCursor:
     def test_explicit_paramstyle_overrides_global_qmark(self, monkeypatch):
         # GH-1485: an explicit pyformat formats the query under the global qmark.
         monkeypatch.setattr(pyathena, "paramstyle", "qmark")
-        connection = Connection(
-            region_name="us-west-2",
-            s3_staging_dir="s3://bucket/path/",
-            aws_access_key_id="access_key",
-            aws_secret_access_key="secret_key",
-        )
+        connection = placeholder_connection()
         try:
             with (
-                failed_query_start(connection.client) as requests,
-                pytest.raises(DatabaseError),
+                answered_requests(connection.client) as requests,
+                pytest.raises(OperationalError),
             ):
                 connection.cursor().execute(
                     "SELECT %(param)s, '100%%'", {"param": "a string"}, paramstyle="pyformat"
                 )
         finally:
             connection.close()
-        assert requests == [("SELECT 'a string', '100%'", None)]
+        assert started_queries(requests) == [("SELECT 'a string', '100%'", None)]
 
     def test_null_param(self, cursor):
         cursor.execute("SELECT %(param)s FROM one_row", {"param": None})
