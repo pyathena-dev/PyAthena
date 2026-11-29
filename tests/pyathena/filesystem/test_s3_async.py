@@ -322,8 +322,12 @@ class TestAioS3FileSystem:
         fs._copy_object_with_multipart_upload = mock.AsyncMock()
 
         await fs._cp_file("s3://bucket/src", "s3://bucket/dst")
-        fs._copy_object_with_multipart_upload.assert_awaited_once()
-        assert fs._sync_fs._info_entry.call_args_list[1].kwargs == {"refresh": True}
+        fs._copy_object_with_multipart_upload.assert_awaited_once_with(
+            S3Path("bucket", "src"), S3Path("bucket", "dst"), max_workers=None, block_size=None
+        )
+        assert fs._sync_fs._info_entry.call_args_list[1] == mock.call(
+            S3Path("bucket", "src"), refresh=True
+        )
 
     @pytest.mark.asyncio
     async def test_copy_object_with_multipart_upload_max_workers(self):

@@ -1545,6 +1545,7 @@ class TestS3Core:
         pinned = expected not in (None, "null")
         assert plan.part_params == ({} if size == 0 or pinned else {"CopySourceIfMatch": '"e"'})
 
+    @pytest.mark.parametrize("given_by", ["params", "request_kwargs"])
     @pytest.mark.parametrize(
         ("condition", "added"),
         [
@@ -1557,11 +1558,13 @@ class TestS3Core:
             ({"CopySourceIfModifiedSince": MODIFIED}, {"CopySourceIfMatch": '"e"'}),
         ],
     )
-    def test_plan_multipart_copy_source_condition(self, condition, added):
-        # GH-1522: a condition given for the source is sent as given, with the
-        # ETag condition of an unversioned source unless S3 would let one
-        # override the other.
-        core, stubber = _make_core()
+    def test_plan_multipart_copy_source_condition(self, condition, added, given_by):
+        # GH-1522: a condition given for the source, with the copy or as a
+        # default of the core, is sent as given, with the ETag condition of an
+        # unversioned source unless S3 would let one override the other.
+        core, stubber = _make_core(
+            request_kwargs=condition if given_by == "request_kwargs" else None
+        )
         self._stub_head(
             stubber, {"ContentLength": core.MULTIPART_UPLOAD_MAX_PART_SIZE + 1, "ETag": '"e"'}
         )
@@ -1572,10 +1575,10 @@ class TestS3Core:
                 MetadataDirective="REPLACE",
                 TaggingDirective="REPLACE",
                 AnnotationDirective="EXCLUDE",
-                **condition,
+                **(condition if given_by == "params" else {}),
             )
         stubber.assert_no_pending_responses()
-        assert plan.part_params == {**condition, **added}
+        assert plan.part_params == {**(condition if given_by == "params" else {}), **added}
 
     @pytest.mark.parametrize("size", [0, S3Core.MULTIPART_UPLOAD_MAX_PART_SIZE])
     def test_plan_multipart_copy_fits_single_request(self, size):

@@ -2171,7 +2171,7 @@ class TestS3FileSystem:
         with pytest.raises(ValueError):  # noqa: PT011
             fs.touch("s3://bucket/key?versionId=v1")
         # GH-1522: nor a bucket, which is not looked up first.
-        with pytest.raises(ValueError, match="bucket"):
+        with pytest.raises(ValueError, match="Cannot touch the bucket"):
             fs.touch("s3://bucket", truncate=False)
         fs.core.call.assert_not_called()
 
@@ -4625,9 +4625,14 @@ class TestS3FileSystem:
             # fails, and another error is raised without a lookup.
             ("InvalidRequest", 1, False),
             ("InvalidRequest", FileNotFoundError("src"), False),
+            (
+                "InvalidRequest",
+                botocore.exceptions.EndpointConnectionError(endpoint_url="x"),
+                False,
+            ),
             ("AccessDenied", None, False),
         ],
-        ids=["outgrown", "small", "lookup_failed", "other_error"],
+        ids=["outgrown", "small", "lookup_failed", "lookup_unreachable", "other_error"],
     )
     def test_cp_file_source_outgrown(self, code, lookup, multipart):
         # GH-1522: the size that chose CopyObject can come from the listing
@@ -4663,11 +4668,13 @@ class TestS3FileSystem:
                 RequestPayer="requester",
             )
         else:
-            with pytest.raises(OSError, match=code):
+            with pytest.raises(OSError, match=code) as raised:
                 fs.cp_file("s3://bucket/src", "s3://bucket/dst", RequestPayer="requester")
+            # CopyObject's own error, not one of the lookup.
+            assert raised.value.__cause__ is error
             fs._copy_object_with_multipart_upload.assert_not_called()
         assert fs._info_entry.call_args_list[1:] == (
-            [mock.call("s3://bucket/src", refresh=True, RequestPayer="requester")]
+            [mock.call(S3Path("bucket", "src"), refresh=True, RequestPayer="requester")]
             if lookup is not None
             else []
         )

@@ -329,8 +329,8 @@ the source and `s3:PutObjectAnnotation` on the destination. A source without a
 from that version, which needs `s3:GetObjectVersion` and, to copy the tags,
 `s3:GetObjectVersionTagging` on the source. A source without a version, or with the
 `null` version, is copied on the condition of the ETag that HeadObject reported: each
-part copy is sent with `CopySourceIfMatch`, and if the source is replaced during the
-copy, the copy fails and its multipart upload is aborted. A `CopySourceIfMatch` or
+part copy is sent with `CopySourceIfMatch`, and a part copy that finds the source
+replaced fails the copy and aborts its multipart upload. A `CopySourceIfMatch` or
 `CopySourceIfUnmodifiedSince` given as a keyword argument is sent instead. The tags are
 read and the annotations listed before anything is written; each annotation is read from
 the source and copied after the upload completes, so the destination exists without them until the last one is
