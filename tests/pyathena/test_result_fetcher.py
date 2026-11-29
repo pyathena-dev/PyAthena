@@ -48,6 +48,7 @@ from pyathena.util import RetryConfig
 from tests.pyathena.util import (
     EVENT_TIMEOUT,
     FAILED_EXECUTION_RESPONSES,
+    answered_result_stream,
     succeeded_query_execution_data,
 )
 
@@ -596,9 +597,8 @@ def test_stream_ignores_type_hints_as_the_cursor_does(cursor_class, result_fetch
         writer.write_batch(batch)
     conn = _connection()
     cursor = conn.cursor(cursor_class)
-    with _answered(
-        conn, None, engine_version=ATHENA_DUCKDB, stream_data=sink.getvalue()
-    ) as requests:
+    # The metadata describes the array, so that the hint resolves for it.
+    with answered_result_stream(conn, [("a", "array")], sink.getvalue()) as requests:
         cursor.execute(
             "SELECT 1",
             result_fetcher=result_fetcher,
