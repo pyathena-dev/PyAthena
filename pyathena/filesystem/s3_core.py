@@ -17,7 +17,7 @@ import traceback
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, ClassVar, cast
-from urllib.parse import urlencode
+from urllib.parse import unquote_plus, urlencode
 
 import botocore.exceptions
 from botocore.client import BaseClient
@@ -101,10 +101,13 @@ class S3MultipartCopyPlan:
     destination: S3Path
     size: int
     ranges: tuple[tuple[int, int], ...] = ()
-    create_params: Mapping[str, Any] = field(default_factory=dict)
-    part_params: Mapping[str, Any] = field(default_factory=dict)
-    complete_params: Mapping[str, Any] = field(default_factory=dict)
-    abort_params: Mapping[str, Any] = field(default_factory=dict)
+    # The parameters are left out of the representation, which logs may
+    # show, as they can hold customer-provided keys (SSECustomerKey,
+    # CopySourceSSECustomerKey).
+    create_params: Mapping[str, Any] = field(default_factory=dict, repr=False)
+    part_params: Mapping[str, Any] = field(default_factory=dict, repr=False)
+    complete_params: Mapping[str, Any] = field(default_factory=dict, repr=False)
+    abort_params: Mapping[str, Any] = field(default_factory=dict, repr=False)
     annotations: tuple[str, ...] = ()
     fits_single_request: bool = False
 
@@ -457,13 +460,14 @@ class S3Core:
             **params: Additional request parameters, sent as given.
 
         Returns:
-            The bucket, with its region if returned.
+            The bucket, with the fields that HeadBucket returned, such as its
+            region.
 
         Raises:
             FileNotFoundError: If the bucket does not exist.
         """
         response = self.call(self._client.head_bucket, Bucket=bucket, **params)
-        return S3Bucket(name=bucket, bucket_region=response.get("BucketRegion"))
+        return S3Bucket.from_head_response(bucket, response)
 
     def get_object(
         self, path: S3Path, range_: tuple[int, int | None] | None = None, **params
@@ -1638,7 +1642,10 @@ class S3Core:
             **params: Additional request parameters, sent as given.
 
         Yields:
-            The pages, until one is not truncated or has no key marker.
+            The pages, until one is not truncated or has no key marker. With
+            ``EncodingType="url"``, in ``params`` or in the core's
+            ``request_kwargs``, S3 encodes the next key marker as it encodes
+            the keys, and it is decoded before it is sent again.
 
         Raises:
             TypeError: If ``params`` has ``KeyMarker`` or ``VersionIdMarker``,
@@ -1660,6 +1667,10 @@ class S3Core:
             if not page.is_truncated or not page.next_key_marker:
                 return
             key_marker = page.next_key_marker
+            if {**self._request_kwargs, **params}.get("EncodingType") == "url":
+                # botocore decodes the keys of a listing only when it sets
+                # EncodingType itself; the request takes the key itself.
+                key_marker = unquote_plus(key_marker)
             version_id_marker = page.next_version_id_marker or ""
 
     def list_multipart_uploads_page(
@@ -1717,7 +1728,10 @@ class S3Core:
             **params: Additional request parameters, sent as given.
 
         Yields:
-            The pages, until one is not truncated or lacks either next marker.
+            The pages, until one is not truncated or has no next key marker.
+            A page with a next key marker but no next upload ID marker, as a
+            directory bucket answers, is followed by the key marker alone,
+            which a directory bucket obfuscates and which is sent as given.
 
         Raises:
             TypeError: If ``params`` has ``KeyMarker`` or ``UploadIdMarker``,
@@ -1736,10 +1750,11 @@ class S3Core:
                 **params,
             )
             yield page
-            if not page.is_truncated or not page.next_key_marker or not page.next_upload_id_marker:
+            if not page.is_truncated or not page.next_key_marker:
                 return
             key_marker = page.next_key_marker
-            upload_id_marker = page.next_upload_id_marker
+            # None sends no upload ID marker.
+            upload_id_marker = page.next_upload_id_marker or None
 
     def list_buckets_page(
         self, continuation_token: str | None = None, **params

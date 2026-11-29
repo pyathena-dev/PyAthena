@@ -454,7 +454,9 @@ the existing object was read or copied. The appended object keeps the attributes
 existing object that neither the call nor the `s3_additional_kwargs` of the filesystem
 give: its system-defined metadata, such as `ContentType`, its user-defined metadata, its
 storage class, and its encryption, unless they give any encryption parameter, such as
-`ServerSideEncryption`. It does not keep the object lock of the existing object. A key that is only a prefix of other keys has no object: reading it raises
+`ServerSideEncryption`. It does not keep the object lock of the existing object, nor an
+`Expires` value that botocore cannot parse as a date, which `S3Metadata.expires_string`
+holds, since botocore sends `Expires` as a date. A key that is only a prefix of other keys has no object: reading it raises
 `FileNotFoundError`, and appending, exclusive creation (`"xb"`), and `pipe`/`put` with
 `mode="create"` write a new object.
 
@@ -603,8 +605,8 @@ time. The copy keeps the system-defined metadata (such as `ContentType` and
 key of the object; parameters given in `copy_kwargs` take precedence over them, and any
 encryption parameter replaces all of the kept encryption settings. HeadObject does not
 return the KMS encryption context, so pass it in `copy_kwargs` together with the other
-encryption parameters. An `Expires` value that botocore cannot parse as a date is not
-kept. A path with a `?versionId=` suffix raises `ValueError`, since the metadata of an
+encryption parameters. An `Expires` value that botocore cannot parse as a date, which
+`S3Metadata.expires_string` holds, is not kept. A path with a `?versionId=` suffix raises `ValueError`, since the metadata of an
 existing version cannot be changed.
 
 ## Multipart upload management
@@ -874,7 +876,9 @@ not have a version ID. The copy retains the content headers (`CacheControl`,
 `WebsiteRedirectLocation`, `StorageClass`, and the `ServerSideEncryption`,
 `SSEKMSKeyId` and `BucketKeyEnabled` of the object. Additional CopyObject parameters
 take precedence over the retained fields, and any encryption parameter replaces all of
-the retained encryption fields. It returns the `S3CopyObject` of the copy.
+the retained encryption fields. An `Expires` value that botocore cannot parse as a date,
+which `S3Metadata.expires_string` holds, is not retained. It returns the `S3CopyObject`
+of the copy.
 
 ```python
 path = S3Path.parse("s3://YOUR_S3_BUCKET/path/to/object")

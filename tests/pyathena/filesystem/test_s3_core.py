@@ -34,6 +34,7 @@ from pyathena.filesystem.s3_object import (
     S3Bucket,
     S3CommonPrefix,
     S3CopyObject,
+    S3DeletedObject,
     S3DeleteError,
     S3DeleteObject,
     S3DeleteResult,
@@ -383,11 +384,26 @@ class TestS3Core:
         ) == ("GOVERNANCE", MODIFIED, "ON")
 
     def test_head_bucket(self):
+        # GH-1527: the bucket keeps the fields that HeadBucket returns.
         core, stubber = _make_core()
-        stubber.add_response("head_bucket", {"BucketRegion": "us-west-2"}, {"Bucket": "bucket"})
+        response = {
+            "BucketRegion": "us-west-2",
+            "BucketArn": "arn:aws:s3:::bucket",
+            "BucketLocationType": "AvailabilityZone",
+            "BucketLocationName": "usw2-az1",
+            "AccessPointAlias": False,
+        }
+        stubber.add_response("head_bucket", response, {"Bucket": "bucket"})
         stubber.add_client_error("head_bucket", service_error_code="404", http_status_code=404)
         with stubber:
-            assert core.head_bucket("bucket") == S3Bucket("bucket", bucket_region="us-west-2")
+            assert core.head_bucket("bucket") == S3Bucket(
+                "bucket",
+                bucket_region="us-west-2",
+                bucket_arn="arn:aws:s3:::bucket",
+                bucket_location_type="AvailabilityZone",
+                bucket_location_name="usw2-az1",
+                access_point_alias=False,
+            )
             with pytest.raises(FileNotFoundError):
                 core.head_bucket("bucket")
 
@@ -834,7 +850,14 @@ class TestS3Core:
         stubber.add_response(
             "list_buckets",
             {
-                "Buckets": [{"Name": "a", "CreationDate": MODIFIED, "BucketRegion": "us-east-1"}],
+                "Buckets": [
+                    {
+                        "Name": "a",
+                        "CreationDate": MODIFIED,
+                        "BucketRegion": "us-east-1",
+                        "BucketArn": "arn:aws:s3:::a",
+                    }
+                ],
                 "ContinuationToken": "t1",
             },
             {},
@@ -847,7 +870,14 @@ class TestS3Core:
         stubber.assert_no_pending_responses()
         assert pages == [
             S3ListBucketsPage(
-                buckets=(S3Bucket("a", creation_date=MODIFIED, bucket_region="us-east-1"),),
+                buckets=(
+                    S3Bucket(
+                        "a",
+                        creation_date=MODIFIED,
+                        bucket_region="us-east-1",
+                        bucket_arn="arn:aws:s3:::a",
+                    ),
+                ),
                 continuation_token="t1",
             ),
             S3ListBucketsPage(buckets=(S3Bucket("b"),)),
@@ -904,16 +934,9 @@ class TestS3Core:
             assert core.list_multipart_uploads_page("bucket", prefix=prefix).uploads == ()
         stubber.assert_no_pending_responses()
 
-    @pytest.mark.parametrize(
-        "markers",
-        [
-            {},
-            {"NextKeyMarker": "a"},
-            {"NextUploadIdMarker": "u1"},
-        ],
-    )
+    @pytest.mark.parametrize("markers", [{}, {"NextUploadIdMarker": "u1"}])
     def test_list_multipart_uploads_stops_without_markers(self, markers):
-        # A truncated page without both next markers is the last one.
+        # A truncated page without a next key marker is the last one.
         core, stubber = _make_core()
         stubber.add_response(
             "list_multipart_uploads",
@@ -922,6 +945,57 @@ class TestS3Core:
         )
         with stubber:
             assert len(list(core.list_multipart_uploads("bucket", prefix="k"))) == 1
+        stubber.assert_no_pending_responses()
+
+    def test_list_multipart_uploads_key_marker_only(self):
+        # GH-1527: a directory bucket pages with NextKeyMarker alone, which
+        # the next request sends without an upload ID marker.
+        core, stubber = _make_core()
+        stubber.add_response(
+            "list_multipart_uploads",
+            {"IsTruncated": True, "NextKeyMarker": "a/1"},
+            {"Bucket": "bucket--usw2-az1--x-s3", "Prefix": "a/"},
+        )
+        stubber.add_response(
+            "list_multipart_uploads",
+            {"IsTruncated": False},
+            {"Bucket": "bucket--usw2-az1--x-s3", "Prefix": "a/", "KeyMarker": "a/1"},
+        )
+        with stubber:
+            pages = list(core.list_multipart_uploads("bucket--usw2-az1--x-s3", prefix="a/"))
+        assert len(pages) == 2
+        stubber.assert_no_pending_responses()
+
+    @pytest.mark.parametrize("given_to", ["call", "core"])
+    def test_list_object_versions_sends_decoded_key_marker(self, given_to):
+        # GH-1527: with an explicit EncodingType="url", given to the call or
+        # in the core's request_kwargs, S3 encodes the next key marker as it
+        # encodes the keys, and botocore leaves it encoded; the next request
+        # sends the key itself.
+        if given_to == "core":
+            core, stubber = _make_core(request_kwargs={"EncodingType": "url"})
+            params = {}
+        else:
+            core, stubber = _make_core()
+            params = {"EncodingType": "url"}
+        stubber.add_response(
+            "list_object_versions",
+            {"IsTruncated": True, "NextKeyMarker": "a%20b%2B%25", "NextVersionIdMarker": "v1"},
+            {"Bucket": "bucket", "Prefix": "", "EncodingType": "url"},
+        )
+        stubber.add_response(
+            "list_object_versions",
+            {"IsTruncated": False},
+            {
+                "Bucket": "bucket",
+                "Prefix": "",
+                "EncodingType": "url",
+                "KeyMarker": "a b+%",
+                "VersionIdMarker": "v1",
+            },
+        )
+        with stubber:
+            assert len(list(core.list_object_versions("bucket", **params))) == 2
         stubber.assert_no_pending_responses()
 
     def test_list_multipart_uploads_from_markers(self):
@@ -1001,12 +1075,14 @@ class TestS3Core:
         )
         with stubber:
             result = core.delete_objects(batch, ExpectedBucketOwner="111122223333")
-        # A 200 response with errors is a result, not an exception.
+        # A 200 response with errors is a result, not an exception. GH-1527:
+        # the deleted objects keep their delete marker fields.
         assert result == S3DeleteResult(
             "bucket",
             deleted=(S3Path("bucket", "a"),),
             errors=(S3DeleteError(S3Path("bucket", "b", "v1"), "AccessDenied", "Denied"),),
         )
+        assert result.deleted_objects == (S3DeletedObject(S3Path("bucket", "a"), True, "m1"),)
 
     def test_delete_objects_quiet(self):
         core, stubber = _make_core()
@@ -2107,3 +2183,20 @@ class TestS3DeleteBatch:
 def test_models_importable_from_s3_core(name):
     # GH-1383: the response models moved to s3_object keep their names here.
     assert getattr(s3_core, name) is getattr(s3_object, name)
+
+
+def test_multipart_copy_plan_repr_leaves_out_parameters():
+    # GH-1527: the representation, which logs may show, leaves out the
+    # request parameters, which can hold customer-provided keys.
+    params = {"SSECustomerKey": "secret-key", "CopySourceSSECustomerKey": "secret-source-key"}
+    plan = S3MultipartCopyPlan(
+        S3Path("bucket", "source"),
+        S3Path("bucket", "destination"),
+        10,
+        create_params=params,
+        part_params=params,
+        complete_params=params,
+        abort_params=params,
+    )
+    assert "secret" not in repr(plan)
+    assert plan.part_params == params

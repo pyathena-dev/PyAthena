@@ -2456,6 +2456,17 @@ class AioS3FileSystem(AsyncFileSystem):
         """
         self._sync_fs._invalidate(path)
 
+    def _invalidate_upload_listings(self, path: S3Path) -> None:
+        """Invalidate the cached listings that the creation or abort of a multipart upload changes.
+
+        See :meth:`S3FileSystem._invalidate_upload_listings`.
+
+        Args:
+            path: The path of an upload that has been created, or whose abort
+                has been sent.
+        """
+        self._sync_fs._invalidate_upload_listings(path)
+
     async def _touch(
         self, path: str | os.PathLike[str], truncate: bool = True, **kwargs
     ) -> dict[str, Any]:
@@ -2940,6 +2951,7 @@ class AioS3StreamedFile(AbstractAsyncStreamedFile):
             await self._wait_ready()
             # Raises the failure of the creation.
             session.check()
+            self.fs._invalidate_upload_listings(S3Path(self.bucket, self.key))
             if self.append_block:
                 size = self._append_size
                 whole_source = size <= self.fs.core.MULTIPART_UPLOAD_MAX_PART_SIZE
@@ -3081,6 +3093,7 @@ class AioS3StreamedFile(AbstractAsyncStreamedFile):
         caller is handling, also when no task waits for the abort any more.
         """
         session = cast(_S3WriteSession, self._session)
+        discarded = session.state is _S3WriteState.ABORTED
         try:
             session.abort()
         except Exception:
@@ -3088,6 +3101,15 @@ class AioS3StreamedFile(AbstractAsyncStreamedFile):
             _logger.exception(
                 f"Failed to abort multipart upload {upload_id} to s3://{self.bucket}/{self.key}."
             )
+        finally:
+            # Unless the write was already discarded, or is committed
+            # instead, as the abort then sends nothing.
+            if (
+                session.multipart
+                and not discarded
+                and session.state not in (_S3WriteState.COMPLETING, _S3WriteState.COMPLETED)
+            ):
+                self.fs._invalidate_upload_listings(S3Path(self.bucket, self.key))
 
     async def _fetch_range(self, start: int, end: int) -> bytes:
         """Read a byte range of the object with parallel range requests.
