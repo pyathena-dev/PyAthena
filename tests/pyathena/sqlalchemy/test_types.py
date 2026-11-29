@@ -47,6 +47,13 @@ class TestAthenaJSON:
 
 
 class TestAthenaFloat:
+    @staticmethod
+    def _literal_sql(expression):
+        statement = select(expression)
+        return str(
+            statement.compile(dialect=AthenaRestDialect(), compile_kwargs={"literal_binds": True})
+        )
+
     @pytest.mark.parametrize("type_", [types.Float(), types.Double(), types.REAL()])
     @pytest.mark.parametrize(
         ("value", "expected"),
@@ -56,6 +63,7 @@ class TestAthenaFloat:
             (float("nan"), "nan()"),
             (float("inf"), "infinity()"),
             (float("-inf"), "-infinity()"),
+            (np.float64(0.1), "0.1"),
             (np.float32("nan"), "nan()"),
             (Decimal("Infinity"), "infinity()"),
             (Decimal("1.50"), "1.50"),
@@ -63,21 +71,11 @@ class TestAthenaFloat:
         ],
     )
     def test_literal(self, type_, value, expected):
-        statement = select(literal(value, type_))
-        assert str(
-            statement.compile(dialect=AthenaRestDialect(), compile_kwargs={"literal_binds": True})
-        ) == (f"SELECT {expected} AS anon_1")
-
-    def test_float_subclass_literal(self):
-        statement = select(literal(np.float64(0.1), types.Float()))
-        assert str(
-            statement.compile(dialect=AthenaRestDialect(), compile_kwargs={"literal_binds": True})
-        ) == ("SELECT 0.1 AS anon_1")
+        assert self._literal_sql(literal(value, type_)) == f"SELECT {expected} AS anon_1"
 
     def test_array_element_literal(self):
-        statement = select(literal([float("nan"), float("-inf"), 1e-20], AthenaArray(types.Float)))
-        compiled = str(
-            statement.compile(dialect=AthenaRestDialect(), compile_kwargs={"literal_binds": True})
+        compiled = self._literal_sql(
+            literal([float("nan"), float("-inf"), 1e-20], AthenaArray(types.Float))
         )
         assert "CAST(ARRAY[nan(), -infinity(), 1e-20] AS ARRAY(REAL))" in compiled
 
