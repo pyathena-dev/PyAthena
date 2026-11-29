@@ -1237,7 +1237,17 @@ class TestS3FileSystem:
         ),
     )
 
-    @pytest.mark.parametrize("write", _EXCLUSIVE_WRITES)
+    @pytest.mark.parametrize(
+        "write",
+        [
+            *_EXCLUSIVE_WRITES,
+            # Only here: #1522 tests the listing case of touch().
+            pytest.param(
+                lambda fs: fs.touch("s3://bucket/d/key", truncate=False),
+                id="touch_no_truncate",
+            ),
+        ],
+    )
     def test_exclusive_write_over_stale_cached_object(self, write):
         # GH-1523: a write that must not replace an object refused to write,
         # from a cached entry, after another client deleted the object.
