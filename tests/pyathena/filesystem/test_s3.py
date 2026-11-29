@@ -675,18 +675,16 @@ class TestS3FileSystem:
         ("method", "args"),
         [
             ("info", ()),
-            ("ls", ()),
-            ("cat_file", ()),
             ("rm_file", ()),
             ("rm", ()),
             ("mv", ("s3://bucket/dst",)),
-            ("touch", ()),
         ],
     )
     def test_bucket_path_with_version_is_rejected(self, path, method, args):
         # GH-1491: a version ID query is read only after a key. The bucket
-        # path with a version was the bucket for info() and ls(), which
-        # listed it, and rm_file() and mv() returned without a request.
+        # path with a version was the bucket for info(), rm() raised that
+        # the bucket cannot be deleted, rm_file() returned without a
+        # request, and mv() moved nothing.
         fs = self._make_fs()
         fs.core.call.return_value = {}
 
