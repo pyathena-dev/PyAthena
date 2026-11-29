@@ -3653,6 +3653,27 @@ class TestS3FileSystem:
             self._batch(fs, "cat", count, on_error="return", batch_size=1)
         assert fs.cat_file.call_count == 1
 
+    @pytest.mark.parametrize("count", [1, 2])
+    def test_cat_in_stopped_scope(self, count):
+        # GH-1472: in an enclosing stop scope that has stopped, cat() reads
+        # nothing and raises CancelledError, also with on_error "return" and
+        # for a single path, which runs in the calling thread.
+        fs = self._make_fs()
+        fs.cat_file = mock.MagicMock(return_value=b"x")
+        stop = threading.Event()
+        stop.set()
+        with stop_retries_on(stop), pytest.raises(CancelledError):
+            self._batch(fs, "cat", count, on_error="return", batch_size=1)
+        fs.cat_file.assert_not_called()
+
+    def test_cat_single_path_raises_cancellation(self):
+        # GH-1472: as in a map, a read of a single path that a stop cancels
+        # is raised also with on_error "return", not returned as its result.
+        fs = self._make_fs()
+        fs.cat_file = mock.MagicMock(side_effect=CancelledError)
+        with pytest.raises(CancelledError):
+            self._batch(fs, "cat", 1, on_error="return", batch_size=1)
+
     def test_cat_interrupted_while_assembling_keeps_no_contents(self):
         # GH-1322 (F5): an interrupt while cat() builds its dict, after the
         # reads have ended, keeps no contents in the traceback.
