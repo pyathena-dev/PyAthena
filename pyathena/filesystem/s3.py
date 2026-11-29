@@ -20,8 +20,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from glob import has_magic
 from io import BufferedRandom, BufferedReader, BufferedWriter, BytesIO, FileIO
-from pathlib import PurePath
-from stat import S_ISREG
+from stat import S_ISDIR, S_ISREG
 from typing import TYPE_CHECKING, Any, BinaryIO, ClassVar, cast
 from urllib.parse import unquote_plus
 
@@ -2991,14 +2990,10 @@ class S3FileSystem(AbstractFileSystem):
         or a ``VersionId`` parameter) names the version of every source, which
         ``get_file()`` downloads as an object, so only a source whose name
         ends in a slash, which names a local directory, is left out as a
-        directory. Before any download, the destinations are checked so that
-        no two downloads write the same local file and no file is written
-        where another destination needs a directory (see
-        :meth:`_check_local_destinations`). A source that the check finds to
-        name a directory, such as a listed folder marker (a key that ends in a
-        slash), or to be one creates its local directory without a call of
-        ``get_file()``, which would download the marker or look the directory
-        up again.
+        directory. The destinations are checked before any download (see
+        :meth:`_check_local_destinations`), and a source that the check finds
+        to be a directory, such as a listed folder marker, creates its local
+        directory without a call of ``get_file()``.
 
         A failed download starts no further one, the running ones read and
         write no further block, and the error is raised once they have ended.
@@ -3047,8 +3042,8 @@ class S3FileSystem(AbstractFileSystem):
             rp, lp = pair
             try:
                 with locked.branched(str(rp), lp) as child:
+                    # A file-like destination may not be hashable.
                     if isinstance(lp, str) and (rp, lp) in directories:
-                        # As get_file() creates it, without looking it up again.
                         os.makedirs(lp, exist_ok=True)
                     else:
                         self.get_file(rp, lp, callback=child, **call_kwargs)
@@ -3155,10 +3150,10 @@ class S3FileSystem(AbstractFileSystem):
     def _check_local_destinations(
         self,
         pairs: list[tuple[str | S3Path, Any]],
-        file_kwargs: Mapping[str, Any] | None = None,
-        limit: int | None = None,
+        file_kwargs: Mapping[str, Any],
+        limit: int,
     ) -> set[tuple[str | S3Path, str]]:
-        """Check that no two downloads of a batch write the same local file.
+        """Check the local destinations of a batch of downloads, and find its directories.
 
         Destinations are compared by the file for existing paths, such as
         hard links to one file, and for the regular files that ``open()``
@@ -3181,8 +3176,7 @@ class S3FileSystem(AbstractFileSystem):
             pairs: The S3 sources and their local paths or file-like objects.
             file_kwargs: The arguments of ``get_file()``, whose requested
                 version (see :meth:`_is_directory_source`) the check follows.
-            limit: The number of lookups that may run at once, by default
-                that of the calls of a batch (see :meth:`_batch_limit`).
+            limit: The number of lookups that may run at once.
 
         Returns:
             The pairs with a local path whose source names or was found to be
@@ -3230,7 +3224,7 @@ class S3FileSystem(AbstractFileSystem):
                     stat: os.stat_result | None = os.stat(path)
                 except OSError:
                     stat = None
-                if stat is not None and os.path.isdir(path):
+                if stat is not None and S_ISDIR(stat.st_mode):
                     # Directories are created, not written.
                     continue
                 resolved = os.path.normcase(os.path.realpath(path))
@@ -3240,12 +3234,17 @@ class S3FileSystem(AbstractFileSystem):
         shared = {key: rpaths for key, rpaths in sources.items() if len(rpaths) > 1}
         if shared.keys() & streams:
             raise ValueError("Cannot get several paths to the same destination.")
-        # The sources of the local paths that other destinations lie below.
-        ancestors = [
-            paths[path]
-            for path in {os.fspath(parent) for path in paths for parent in PurePath(path).parents}
-            & paths.keys()
-        ]
+        # The sources of the local paths that other destinations lie below,
+        # walking up each path until a directory already walked.
+        ancestors: list[list[str | S3Path]] = []
+        walked: set[str] = set()
+        for path in paths:
+            child, parent = path, os.path.dirname(path)
+            while parent != child and parent not in walked:
+                walked.add(parent)
+                if parent in paths:
+                    ancestors.append(paths[parent])
+                child, parent = parent, os.path.dirname(parent)
         # The other sources that the checks depend on, looked up at once, as
         # get_file() looked them up in the batch.
         lookups = list(
@@ -3260,13 +3259,13 @@ class S3FileSystem(AbstractFileSystem):
             outcomes = self._run_batch(
                 functools.partial(self._is_directory_source, file_kwargs=file_kwargs),
                 lookups,
-                min(limit or self._batch_limit(None), len(lookups)),
+                min(limit, len(lookups)),
             ).outcomes
             # A failed lookup raises, so the outcomes are their results.
             directories.update(zip(lookups, cast(list[bool], outcomes), strict=True))
-        if any(not all(directories[rp] for rp in rpaths) for rpaths in shared.values()):
+        if not all(directories[rp] for rpaths in shared.values() for rp in rpaths):
             raise ValueError("Cannot get several paths to the same destination.")
-        if any(not all(directories[rp] for rp in rpaths) for rpaths in ancestors):
+        if not all(directories[rp] for rpaths in ancestors for rp in rpaths):
             raise ValueError("Cannot get paths below the destination of a file.")
         return {(rp, lp) for rp, lp in pairs if isinstance(lp, str) and directories.get(rp)}
 
