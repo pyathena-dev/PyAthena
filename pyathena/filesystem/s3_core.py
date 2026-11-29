@@ -83,8 +83,9 @@ class S3MultipartCopyPlan:
             copy, with an exclusive end, in part-number order.
         create_params: The parameters of CreateMultipartUpload, with the
             metadata and the tags that CopyObject would write.
-        part_params: The parameters of each UploadPartCopy, with
-            ``CopySourceIfMatch`` on the source's ETag unless a condition
+        part_params: The parameters of each UploadPartCopy. For a source
+            without a pinned version whose HeadObject reported an ETag, they
+            include ``CopySourceIfMatch`` on that ETag unless a condition
             that it would override is given (see
             :meth:`S3Core.plan_multipart_copy`). The core adds its
             ``request_kwargs`` when it sends each request.

@@ -2106,15 +2106,15 @@ class TestS3FileSystem:
 
         with pytest.raises(ValueError, match="existing file"):
             fs.touch("s3://bucket/dir/new", truncate=False)
-        head = ("head_object", {"Bucket": "bucket", "Key": "dir/new"})
-        put = ("put_object", {"Bucket": "bucket", "Key": "dir/new", "IfNoneMatch": "*"})
-        assert requests == ([head] if exists else [head, put])
         # The lookup that found the object, or the 412, replaces what the
-        # stale cached listing says.
+        # stale cached listing says; exists() reuses that lookup.
         if exists:
             assert fs.exists("s3://bucket/dir/new")
         else:
             assert fs._listing_cache.get_listing("bucket/dir", "/") is None
+        head = ("head_object", {"Bucket": "bucket", "Key": "dir/new"})
+        put = ("put_object", {"Bucket": "bucket", "Key": "dir/new", "IfNoneMatch": "*"})
+        assert requests == ([head] if exists else [head, put])
 
     def test_touch_no_truncate_folder_marker(self):
         # GH-1372: touch() writes the key as written, so an object at a key
