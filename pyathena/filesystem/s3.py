@@ -4558,13 +4558,10 @@ class S3FileSystem(AbstractFileSystem):
         s3_path = S3Path.parse(path)
         if not s3_path.key:
             raise ValueError("Cannot put tags of a bucket.")
+        if mode not in ("o", "m"):
+            raise ValueError(f"Mode must be {{'o', 'm'}}, not {mode}.")
         with self._evicting_stale(s3_path):
-            if mode == "m":
-                new_tags = {**self.core.get_object_tagging(s3_path), **tags}
-            elif mode == "o":
-                new_tags = tags
-            else:
-                raise ValueError(f"Mode must be {{'o', 'm'}}, not {mode}.")
+            new_tags = {**self.core.get_object_tagging(s3_path), **tags} if mode == "m" else tags
             self.core.put_object_tagging(s3_path, new_tags)
 
     def chmod(
@@ -4606,8 +4603,7 @@ class S3FileSystem(AbstractFileSystem):
             if s3_path.key:
                 return
         if s3_path.key:
-            with self._evicting_stale(s3_path):
-                self.core.put_object_acl(s3_path, acl, **kwargs)
+            self._chmod_object(s3_path, False, acl, **kwargs)
         else:
             self.core.put_bucket_acl(s3_path.bucket, acl, **kwargs)
 
@@ -4818,7 +4814,7 @@ class S3FileSystem(AbstractFileSystem):
 
     @contextlib.contextmanager
     def _evicting_stale(
-        self, path: S3Path, cached_etag: str | None = None
+        self, path: S3Path, if_match_from_lookup: bool = False
     ) -> Generator[None, None, None]:
         """Evict the cached entries of a path that the requests in the block show to be stale.
 
@@ -4831,16 +4827,17 @@ class S3FileSystem(AbstractFileSystem):
         Args:
             path: The path of the object that the requests address, with its
                 version, if any.
-            cached_etag: The ETag of the cached entry that the requests are
-                conditioned on with ``IfMatch``, if any. A ``PreconditionFailed``
-                error then evicts the entries too, so that the next lookup
-                finds the object that replaced it.
+            if_match_from_lookup: Whether the requests are conditioned with
+                ``IfMatch`` on the ETag of the entry looked up for them,
+                possibly in the cache. A ``PreconditionFailed`` error then
+                evicts the entries too, so that the next lookup finds the
+                object that replaced it.
         """
         try:
             yield
         except OSError as e:
             if (isinstance(e, FileNotFoundError) and not S3ClientError.is_no_such_upload(e)) or (
-                cached_etag and S3ClientError.code_of(e) == "PreconditionFailed"
+                if_match_from_lookup and S3ClientError.code_of(e) == "PreconditionFailed"
             ):
                 self._listing_cache.evict_missing(path)
             raise
@@ -5041,9 +5038,10 @@ class S3FileTarget:
         appended: The existing object in append mode, if any.
         append_data: The data of an appended object that the file rewrites
             from its buffer, if any.
-        cached_etag: The ETag of the object looked up for reading, possibly
-            in the listing cache, if the reads are conditioned on it
-            (``IfMatch``); None if they carry the caller's condition or none.
+        if_match_from_lookup: Whether the reads are conditioned with
+            ``IfMatch`` on the ETag of the object looked up for reading,
+            possibly in the listing cache, rather than on the caller's
+            condition or none.
     """
 
     path: str
@@ -5055,7 +5053,7 @@ class S3FileTarget:
     size: int | None = None
     appended: S3Object | None = None
     append_data: bytes | None = None
-    cached_etag: str | None = None
+    if_match_from_lookup: bool = False
 
     @classmethod
     def resolve(
@@ -5154,7 +5152,7 @@ class S3FileTarget:
         details: S3Object | dict[str, Any] = {}
         appended: S3Object | None = None
         append_data: bytes | None = None
-        cached_etag: str | None = None
+        if_match_from_lookup = False
         # The lookups need the parameters of the file on which their
         # authorization depends, such as the customer-provided key.
         lookup_kwargs = fs.core.authorization_params(kwargs)
@@ -5179,8 +5177,7 @@ class S3FileTarget:
                 # A caller's condition is sent as given, so that a read of
                 # another object fails as S3 answers it (412).
                 kwargs.setdefault("IfMatch", etag)
-                if kwargs["IfMatch"] == etag:
-                    cached_etag = etag
+                if_match_from_lookup = kwargs["IfMatch"] == etag
             details = info.copy()
             if size is None:
                 size = info.get("size")
@@ -5242,7 +5239,7 @@ class S3FileTarget:
             size=size,
             appended=appended,
             append_data=append_data,
-            cached_etag=cached_etag,
+            if_match_from_lookup=if_match_from_lookup,
         )
 
 
@@ -5353,7 +5350,7 @@ class S3File(AbstractBufferedFile):
         self.version_id: str | None = target.version_id
         self.s3_additional_kwargs: dict[str, Any] = target.request_kwargs
         self._details: S3Object | dict[str, Any] = target.details
-        self._cached_etag = target.cached_etag
+        self._if_match_from_lookup = target.if_match_from_lookup
 
         self._executor: S3Executor = executor or fs._create_executor(max_workers=max_workers)
         # The requests and the state of the write; None when reading.
@@ -6163,7 +6160,7 @@ class S3File(AbstractBufferedFile):
                 been stopped.
         """
         raise_if_stopped(f"read {path.uri}")
-        with self.fs._evicting_stale(path, cached_etag=self._cached_etag):
+        with self.fs._evicting_stale(path, self._if_match_from_lookup):
             return self.fs.core.get_object(path, range_, **kwargs)
 
     def _download(self, outfile: Any, callback: Callback) -> None:

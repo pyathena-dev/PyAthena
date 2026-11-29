@@ -55,7 +55,6 @@ from pyathena.filesystem.s3 import (
     _handed_over_closes,
 )
 from pyathena.filesystem.s3_core import S3Core, S3DeleteBatch, S3MultipartCopyPlan
-from pyathena.filesystem.s3_errors import S3ClientError
 from pyathena.filesystem.s3_executor import S3Executor, S3ThreadPool, _S3Batch, _S3PoolScope
 from pyathena.filesystem.s3_object import S3MultipartUpload, S3Object, S3ObjectType, S3StorageClass
 from pyathena.filesystem.s3_path import S3Path
@@ -1050,9 +1049,7 @@ class TestS3FileSystem:
         fs = self._make_fs()
         fs.default_cache_type = "none"
         fs._listing_cache.put_lookup(S3Path("bucket", "d/key"), {}, self._looked_up_file("d/key"))
-        self._record_requests(
-            fs, responses={operation: self._missing, "head_object": self._missing}
-        )
+        self._record_requests(fs, exists=False, responses={operation: self._missing})
 
         with pytest.raises(FileNotFoundError):
             request_object(fs)
@@ -1117,46 +1114,44 @@ class TestS3FileSystem:
         assert fs.exists("s3://bucket/key")
         assert requests == []
 
-    @pytest.mark.parametrize(
-        "write",
-        [
-            pytest.param(
-                lambda fs: fs.pipe_file("s3://bucket/d/key", b"aa", mode="create"),
-                id="pipe_file_create",
-            ),
-            pytest.param(
-                lambda fs: TestS3FileSystem._write_file(fs, "s3://bucket/d/key", "xb", 2),
-                id="open_xb",
-            ),
-            pytest.param(
-                lambda fs: fs.touch("s3://bucket/d/key", truncate=False),
-                id="touch_no_truncate",
-            ),
-        ],
+    _EXCLUSIVE_WRITES = (
+        pytest.param(
+            lambda fs: fs.pipe_file("s3://bucket/d/key", b"aa", mode="create"),
+            id="pipe_file_create",
+        ),
+        pytest.param(
+            lambda fs: TestS3FileSystem._write_file(fs, "s3://bucket/d/key", "xb", 2),
+            id="open_xb",
+        ),
+        pytest.param(
+            lambda fs: fs.touch("s3://bucket/d/key", truncate=False), id="touch_no_truncate"
+        ),
     )
-    @pytest.mark.parametrize("cached_exists", [True, False])
-    def test_exclusive_write_checks_without_cache(self, write, cached_exists):
-        # GH-1523: a write that must not replace an object decided from a
-        # cached entry, refusing to write after another client deleted the
-        # object, or writing over an object created after a listing.
+
+    @pytest.mark.parametrize("write", _EXCLUSIVE_WRITES)
+    def test_exclusive_write_over_stale_cached_object(self, write):
+        # GH-1523: a write that must not replace an object refused to write,
+        # from a cached entry, after another client deleted the object.
         fs = self._make_fs()
         fs.default_cache_type = "none"
-        if cached_exists:
-            fs._listing_cache.put_lookup(
-                S3Path("bucket", "d/key"), {}, self._looked_up_file("d/key")
-            )
-        else:
-            fs._listing_cache.put_listing("bucket/d", "/", [self._file_object("d/other")])
-        # The object exists only if the cache says that it does not.
-        requests = self._record_requests(fs, exists=not cached_exists)
+        fs._listing_cache.put_lookup(S3Path("bucket", "d/key"), {}, self._looked_up_file("d/key"))
+        requests = self._record_requests(fs, exists=False)
 
-        if cached_exists:
+        write(fs)
+        assert [name for name, _ in requests] == ["head_object", "put_object"]
+
+    @pytest.mark.parametrize("write", _EXCLUSIVE_WRITES)
+    def test_exclusive_write_under_stale_cached_listing(self, write):
+        # GH-1523: a write that must not replace an object found no object in
+        # a cached listing that predates one created by another client.
+        fs = self._make_fs()
+        fs.default_cache_type = "none"
+        fs._listing_cache.put_listing("bucket/d", "/", [self._file_object("d/other")])
+        requests = self._record_requests(fs)
+
+        with pytest.raises((FileExistsError, ValueError)):
             write(fs)
-            assert [name for name, _ in requests] == ["head_object", "put_object"]
-        else:
-            with pytest.raises((FileExistsError, ValueError)):
-                write(fs)
-            assert [name for name, _ in requests] == ["head_object"]
+        assert [name for name, _ in requests] == ["head_object"]
 
     def test_find_prefix_bypasses_cached_listing(self):
         fs = self._make_fs()
@@ -2819,19 +2814,7 @@ class TestS3FileSystem:
             if name == "get_object":
                 return {"Body": io.BytesIO(b"aa")}
             if precondition_failed and name in {"put_object", "complete_multipart_upload"}:
-                error = botocore.exceptions.ClientError(
-                    {
-                        "Error": {
-                            "Code": "PreconditionFailed",
-                            "Message": "At least one of the pre-conditions you specified "
-                            "did not hold",
-                            "Condition": "If-None-Match",
-                        },
-                        "ResponseMetadata": {"HTTPStatusCode": 412},
-                    },
-                    name,
-                )
-                raise S3ClientError(error).os_error from error
+                raise s3_client_error("PreconditionFailed", 412, condition="If-None-Match")
             if name == "create_multipart_upload":
                 return {"Bucket": request["Bucket"], "Key": request["Key"], "UploadId": "uploadid"}
             return {"ETag": '"e"'}

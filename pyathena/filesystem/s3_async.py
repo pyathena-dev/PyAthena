@@ -2514,7 +2514,7 @@ class AioS3FileSystem(AsyncFileSystem):
         self._sync_fs._invalidate(path)
 
     def _evicting_stale(
-        self, path: S3Path, cached_etag: str | None = None
+        self, path: S3Path, if_match_from_lookup: bool = False
     ) -> contextlib.AbstractContextManager[None]:
         """Evict the cached entries of a path that the requests in the block show to be stale.
 
@@ -2522,13 +2522,13 @@ class AioS3FileSystem(AsyncFileSystem):
 
         Args:
             path: The path of the object that the requests address.
-            cached_etag: The ETag of the cached entry that the requests are
-                conditioned on with ``IfMatch``, if any.
+            if_match_from_lookup: Whether the requests are conditioned with
+                ``IfMatch`` on the ETag of the entry looked up for them.
 
         Returns:
             The context manager.
         """
-        return self._sync_fs._evicting_stale(path, cached_etag)
+        return self._sync_fs._evicting_stale(path, if_match_from_lookup)
 
     async def _touch(
         self, path: str | os.PathLike[str], truncate: bool = True, **kwargs
@@ -2693,7 +2693,7 @@ class AioS3StreamedFile(AbstractAsyncStreamedFile):
         self.version_id = target.version_id
         self.s3_additional_kwargs: dict[str, Any] = target.request_kwargs
         self._details: S3Object | dict[str, Any] = target.details
-        self._cached_etag = target.cached_etag
+        self._if_match_from_lookup = target.if_match_from_lookup
         super().__init__(
             fs=fs,
             path=target.path,
@@ -3200,7 +3200,7 @@ class AioS3StreamedFile(AbstractAsyncStreamedFile):
         )
         path = S3Path(self.bucket, self.key, self.version_id)
         request_kwargs = self._get_request_kwargs("get_object")
-        with self.fs._evicting_stale(path, cached_etag=self._cached_etag):
+        with self.fs._evicting_stale(path, self._if_match_from_lookup):
             # Not kept by a variable of this frame, which the traceback of a
             # cancellation keeps (F5).
             return b"".join(

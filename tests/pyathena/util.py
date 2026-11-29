@@ -543,20 +543,24 @@ def interrupt_each_opcode(target, case, limit=2000):
             return n - 1
 
 
-def s3_client_error(code, status):
+def s3_client_error(code, status, condition=None):
     """Return the error that ``S3Core.call`` raises for an S3 error response.
 
     Args:
         code: The S3 error code, such as ``NoSuchKey``.
         status: The HTTP status code of the response.
+        condition: The ``Condition`` of the error, such as ``If-None-Match``
+            for a write that must not replace an object, if any.
 
     Returns:
         The translated ``OSError``, raised from the botocore ``ClientError``,
         whose code ``S3ClientError.code_of`` reads.
     """
+    error_info = {"Code": code, "Message": code}
+    if condition:
+        error_info["Condition"] = condition
     error = ClientError(
-        {"Error": {"Code": code, "Message": code}, "ResponseMetadata": {"HTTPStatusCode": status}},
-        "operation",
+        {"Error": error_info, "ResponseMetadata": {"HTTPStatusCode": status}}, "operation"
     )
     os_error = S3ClientError(error).os_error
     os_error.__cause__ = error
