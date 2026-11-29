@@ -2584,9 +2584,9 @@ OUTPUTFORMAT 'org.apache.hadoop.hive.ql.io.HiveIgnoreKeyTextOutputFormat'
             == "INPUTFORMAT 'org.apache.hadoop.hive.ql.io.avro.AvroContainerInputFormat' "
             "OUTPUTFORMAT 'org.apache.hadoop.hive.ql.io.avro.AvroContainerOutputFormat'"
         )
-        assert dialect_opts["serdeproperties"]["avro.schema.literal"].replace(
-            "\n", ""
-        ) == textwrap.dedent(
+        # The line breaks are stored as given, and Athena stores a run of spaces as
+        # one space.
+        assert dialect_opts["serdeproperties"]["avro.schema.literal"] == textwrap.dedent(
             """
                 {
                  "type" : "record",
@@ -2599,7 +2599,7 @@ OUTPUTFORMAT 'org.apache.hadoop.hive.ql.io.HiveIgnoreKeyTextOutputFormat'
                  } ]
                 }
                 """
-        ).replace("\n", "")
+        )
         assert dialect_opts["tblproperties"] is not None
 
     def test_create_table_with_comments(self, engine):

@@ -891,9 +891,9 @@ class TestAthenaDDLCompiler:
             "events",
             MetaData(),
             Column("id", Integer),
-            awsathena_location="s3://bucket/o'brien\\x%20y/",
+            awsathena_location="s3://bucket/o'brien\\x%20y\t\n/",
         )
-        assert r"LOCATION 's3://bucket/o\'brien\\x%20y/'" in executed_sql(CreateTable(table))
+        assert r"LOCATION 's3://bucket/o\'brien\\x%20y\t\n/'" in executed_sql(CreateTable(table))
 
     @pytest.mark.parametrize(
         ("option", "clause"),

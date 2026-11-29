@@ -12,7 +12,14 @@ from decimal import Decimal
 import pytest
 
 from pyathena.error import ProgrammingError
-from pyathena.formatter import _ComplexParameter, hive_string_literal, trino_string_literal
+from pyathena.formatter import (
+    _ComplexParameter,
+    date_literal,
+    double_literal,
+    hive_string_literal,
+    timestamp_literal,
+    trino_string_literal,
+)
 
 # A value whose single quote must not be allowed to terminate the string
 # literal. Trino and Athena do not treat a backslash as an escape character
@@ -726,3 +733,21 @@ def test_trino_string_literal(value, expected):
 )
 def test_hive_string_literal(value, expected):
     assert hive_string_literal(value) == expected
+
+
+@pytest.mark.parametrize(
+    ("function", "args", "kwargs", "expected"),
+    [
+        (date_literal, (date(2024, 1, 2),), {}, "DATE '2024-01-02'"),
+        (
+            timestamp_literal,
+            (datetime(2024, 1, 2, 3, 4, 5, 678901),),
+            {"precision": 2},
+            "TIMESTAMP '2024-01-02 03:04:05.67'",
+        ),
+        (double_literal, (0.1,), {}, "0.1"),
+        (double_literal, (float("-inf"),), {}, "-infinity()"),
+    ],
+)
+def test_temporal_and_double_literals(function, args, kwargs, expected):
+    assert function(*args, **kwargs) == expected

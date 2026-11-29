@@ -320,7 +320,7 @@ def _get_escaper(operation: str) -> Callable[[str], str]:
     return trino_string_literal
 
 
-def _escape_hive_or_trino(val: str) -> str:
+def _escape_hive_or_trino(value: str) -> str:
     """Quote a string for a statement that Athena may parse with Trino or Hive.
 
     The value is quoted as ``trino_string_literal()`` quotes it. The Hive
@@ -331,7 +331,7 @@ def _escape_hive_or_trino(val: str) -> str:
     outside a literal.
 
     Args:
-        val: The string to quote.
+        value: The string to quote.
 
     Returns:
         The quoted string literal.
@@ -340,13 +340,13 @@ def _escape_hive_or_trino(val: str) -> str:
         ProgrammingError: If the value has an odd run of backslashes before a
             quote or at its end.
     """
-    if _HIVE_ESCAPED_QUOTE_PATTERN.search(val):
+    if _HIVE_ESCAPED_QUOTE_PATTERN.search(value):
         raise ProgrammingError(
             "A string parameter with an odd number of consecutive backslashes before a quote "
             "or at its end cannot be quoted for a CREATE TABLE statement containing "
             "AS, which Athena may parse as CREATE TABLE AS SELECT or as Hive DDL."
         )
-    return trino_string_literal(val)
+    return trino_string_literal(value)
 
 
 def _format_none(formatter: Formatter, escaper: Callable[[str], str], val: Any) -> Any:
