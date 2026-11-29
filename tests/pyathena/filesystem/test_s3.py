@@ -2310,6 +2310,10 @@ class TestS3FileSystem:
 
         fs.pipe_file("s3://bucket/key", b"data", s3_additional_kwargs=s3_additional_kwargs)
         fs.core.put_object.assert_called_once_with(S3Path("bucket", "key"), b"data", **expected)
+        fs.core.put_object.reset_mock()
+        # The keyword arguments are sent as given, as documented.
+        fs.pipe_file("s3://bucket/key", b"data", ChecksumMode="ENABLED")
+        assert fs.core.put_object.call_args.kwargs["ChecksumMode"] == "ENABLED"
 
     def test_asynchronous_ignored(self):
         # GH-1339: like fsspec's other synchronous filesystems, the registered "s3"
@@ -2586,12 +2590,12 @@ class TestS3FileSystem:
         lpath.write_bytes(b"x")
 
         with fs.open("s3://bucket/key", "wb", s3_additional_kwargs=None) as f:
-            assert f.s3_additional_kwargs == {"ServerSideEncryption": "AES256"}
+            f.write(b"x")
         fs.put_file(str(lpath), "s3://bucket/other", s3_additional_kwargs=None)
-        assert [c.args[0] for c in fs.core.put_object.call_args_list] == [
-            S3Path("bucket", "key"),
-            S3Path("bucket", "other"),
-        ]
+        # Both writes are sent with the parameters of the filesystem.
+        assert [
+            (c.args[0], c.kwargs["ServerSideEncryption"]) for c in fs.core.put_object.call_args_list
+        ] == [(S3Path("bucket", "key"), "AES256"), (S3Path("bucket", "other"), "AES256")]
 
     def test_open_s3_additional_kwargs(self):
         # GH-969: the parameters of the call take precedence over those of
