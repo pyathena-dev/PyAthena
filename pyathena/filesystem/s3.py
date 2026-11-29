@@ -3795,27 +3795,28 @@ class S3FileSystem(AbstractFileSystem):
             raise ValueError("Cannot write to a bucket.")
         kwargs.pop("block_size", None)
         kwargs.pop("max_workers", None)
-        # The keyword arguments are sent as given.
-        request_kwargs = {
-            **self.core.operation_params(
-                "put_object",
-                {**self.s3_additional_kwargs, **(kwargs.pop("s3_additional_kwargs", None) or {})},
-            ),
-            **kwargs,
+        # The s3_additional_kwargs of the filesystem and of the call are the
+        # request_kwargs of the core that sends the request, as for a file,
+        # so that PutObject receives those that it accepts under its own
+        # fields; the keyword arguments are sent as given.
+        additional = {
+            **self.s3_additional_kwargs,
+            **(kwargs.pop("s3_additional_kwargs", None) or {}),
         }
+        core = self.core.with_request_kwargs({**self.core.request_kwargs, **additional})
         if mode == "create":
             # Checked up front, as open() does in "xb" mode, and with
             # IfNoneMatch for an object created since.
-            if self._object_exists(path, self.core.authorization_params(request_kwargs)):
+            if self._object_exists(path, self.core.authorization_params({**additional, **kwargs})):
                 raise FileExistsError(path)
-            request_kwargs["IfNoneMatch"] = "*"
+            kwargs["IfNoneMatch"] = "*"
         if not isinstance(value, bytes):
             # Accept bytes-like values (bytearray, memoryview) as the
             # buffered path does.
             value = bytes(value)
 
         raise_if_stopped(f"put {s3_path.uri}")
-        self.core.put_object(s3_path, value, **request_kwargs)
+        core.put_object(s3_path, value, **kwargs)
         self.invalidate_cache(path)
 
     def cat(self, path, recursive=False, on_error="raise", batch_size=None, **kwargs):
@@ -5476,23 +5477,20 @@ class S3File(AbstractBufferedFile):
         """The bucket, key and version of the object that the file reads or writes."""
         return S3Path(self.bucket, self.key, self.version_id)
 
-    def _get_request_kwargs(self, method: str) -> dict[str, Any]:
-        """Select the parameters of the file that an S3 operation accepts.
+    def _request_core(self) -> S3Core:
+        """Return the core that sends the requests of the file with its parameters as they are now.
 
-        Args:
-            method: The name of the client method, such as ``get_object``.
+        The parameters in ``s3_additional_kwargs`` are the ``request_kwargs``
+        of a copy of the filesystem's core, so that each request receives
+        those that its operation accepts, under the fields that it sets,
+        such as the ``Range`` of a read or the ``VersionId`` of a file with
+        a version (see :meth:`S3Core.with_request_kwargs`).
 
         Returns:
-            The parameters in ``s3_additional_kwargs`` that the operation
-            accepts, without ``VersionId`` when the file has a version, which
-            the requests of the file send.
+            The copy of the core.
         """
-        params = self.fs.core.operation_params(method, self.s3_additional_kwargs)
-        if self.version_id:
-            # The path of the requests carries the version. A VersionId
-            # parameter stays among those of the file for a reopened file.
-            params.pop("VersionId", None)
-        return params
+        core = self.fs.core
+        return core.with_request_kwargs({**core.request_kwargs, **self.s3_additional_kwargs})
 
     def close(self) -> None:
         """Close the file, flushing any written data, and shut down its executor.
@@ -6210,7 +6208,7 @@ class S3File(AbstractBufferedFile):
             start, end, max_workers=self.max_workers, worker_block_size=self.blocksize
         )
         path = S3Path(self.bucket, self.key, self.version_id)
-        request_kwargs = self._get_request_kwargs("get_object")
+        core = self._request_core()
         if len(ranges) > 1:
             # Not kept by a variable of this frame, which the traceback of an
             # interrupt keeps (F5).
@@ -6218,14 +6216,14 @@ class S3File(AbstractBufferedFile):
                 cast(
                     list[bytes],
                     self._executor.map(
-                        functools.partial(self._get_range, path, **request_kwargs),
+                        functools.partial(self._get_range, path, core=core),
                         ranges,
                     ).outcomes,
                 )
             )
-        return self._get_range(path, ranges[0], **request_kwargs)
+        return self._get_range(path, ranges[0], core=core)
 
-    def _get_range(self, path: S3Path, range_: tuple[int, int], **kwargs: Any) -> bytes:
+    def _get_range(self, path: S3Path, range_: tuple[int, int], *, core: S3Core) -> bytes:
         """Read a byte range with GetObject unless the read has been stopped.
 
         A range that waited behind other requests checks the stop scopes of
@@ -6235,7 +6233,7 @@ class S3File(AbstractBufferedFile):
         Args:
             path: The object, with its version ID, if any.
             range_: The range, with an exclusive end.
-            **kwargs: The GetObject parameters.
+            core: The core that sends the request (see :meth:`_request_core`).
 
         Returns:
             The bytes of the range.
@@ -6245,7 +6243,7 @@ class S3File(AbstractBufferedFile):
                 been stopped.
         """
         raise_if_stopped(f"read {path.uri}")
-        return self.fs.core.get_object(path, range_, **kwargs)
+        return core.get_object(path, range_)
 
     def _download(self, outfile: Any, callback: Callback) -> None:
         """Write the whole object into a writable file with parallel range reads.
@@ -6285,7 +6283,7 @@ class S3File(AbstractBufferedFile):
         block = self.blocksize if self.blocksize > 0 else max(size, 1)
         window = min(self.max_workers, self.fs._request_pool.max_workers)
         path = S3Path(self.bucket, self.key, self.version_id)
-        read = functools.partial(self._get_range, path, **self._get_request_kwargs("get_object"))
+        read = functools.partial(self._get_range, path, core=self._request_core())
         wave = window * block
         result: S3MapResult[bytes] | None = None
         try:

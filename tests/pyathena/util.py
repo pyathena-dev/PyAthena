@@ -1979,6 +1979,34 @@ def s3_request_targets(requests):
     return sorted(targets, key=lambda target: (target[0], target[1] or "", target[2] or ""))
 
 
+def answer_s3_requests(fs, answer):
+    """Answer the S3 requests of a filesystem's core with a function.
+
+    The core sends each request itself, with the request_kwargs of the core
+    that sends it, to a client whose methods are named as botocore names
+    them, so that the function sees the request as S3 would.
+
+    Args:
+        fs: The ``S3FileSystem``, or an object with a ``core``.
+        answer: Called with the operation name, such as ``"put_object"``, and
+            the parameters of each request; returns the response or raises.
+    """
+
+    class AnsweringClient:
+        meta = fs.core.client.meta
+
+        def __getattr__(self, name):
+            def method(**request):
+                return answer(name, request)
+
+            method.__name__ = name
+            return method
+
+    # A mock that replaced the core's call(), if any.
+    vars(fs.core).pop("call", None)
+    fs.core._client = AnsweringClient()
+
+
 def serve_s3_keys(fs, keys):
     """Answer the S3 requests of a filesystem from a set of keys of "bucket".
 
@@ -2062,19 +2090,10 @@ def serve_s3_keys(fs, keys):
             requests.append(("generate_presigned_url", {"args": args, **kwargs}))
         return "https://signed"
 
-    class RecordingClient:
-        # The methods of a client, named as botocore names them, so that the
-        # core adds the request_kwargs that each operation accepts.
-        meta = fs.core.client.meta
+    def locked_answer(name, request):
+        with lock:
+            return answer(name, request)
 
-        def __getattr__(self, name):
-            def method(**request):
-                with lock:
-                    return answer(name, request)
-
-            method.__name__ = name
-            return method
-
-    fs.core._client = RecordingClient()
+    answer_s3_requests(fs, locked_answer)
     fs.core.generate_presigned_url = generate_presigned_url
     return store, requests

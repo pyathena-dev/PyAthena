@@ -2718,23 +2718,16 @@ class AioS3StreamedFile(AbstractAsyncStreamedFile):
         """
         raise TypeError("AioS3StreamedFile is asynchronous; use 'async with'.")
 
-    def _get_request_kwargs(self, method: str) -> dict[str, Any]:
-        """Select the parameters of the file that an S3 operation accepts.
+    def _request_core(self) -> S3Core:
+        """Return the core that sends the requests of the file with its parameters as they are now.
 
-        Args:
-            method: The name of the client method, such as ``upload_part``.
+        See :meth:`S3File._request_core`.
 
         Returns:
-            The parameters in ``s3_additional_kwargs`` that the operation
-            accepts, without ``VersionId`` when the file has a version, which
-            the requests of the file send.
+            The copy of the filesystem's core.
         """
-        params = self.fs.core.operation_params(method, self.s3_additional_kwargs)
-        if self.version_id:
-            # The path of the requests carries the version. A VersionId
-            # parameter stays among those of the file for a reopened file.
-            params.pop("VersionId", None)
-        return params
+        core = self.fs.core
+        return core.with_request_kwargs({**core.request_kwargs, **self.s3_additional_kwargs})
 
     async def read(self, length: int = -1) -> bytes:
         """Read bytes from the file.
@@ -3140,7 +3133,7 @@ class AioS3StreamedFile(AbstractAsyncStreamedFile):
             start, end, max_workers=self.max_workers, worker_block_size=self.blocksize
         )
         path = S3Path(self.bucket, self.key, self.version_id)
-        request_kwargs = self._get_request_kwargs("get_object")
+        core = self._request_core()
         # Not kept by a variable of this frame, which the traceback of a
         # cancellation keeps (F5).
         return b"".join(
@@ -3148,7 +3141,7 @@ class AioS3StreamedFile(AbstractAsyncStreamedFile):
                 list[bytes],
                 (
                     await self._requests.map_async(
-                        functools.partial(self.fs.core.get_object, path, **request_kwargs),
+                        functools.partial(core.get_object, path),
                         ranges,
                     )
                 ).outcomes,
