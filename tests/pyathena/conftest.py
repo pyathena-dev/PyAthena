@@ -46,8 +46,8 @@ def pytest_collection_modifyitems(items):
 _SETUP_ERROR = pytest.StashKey[Exception | None]()
 # The removals of the resources that the setup created, run when the session
 # finishes rather than as the fixture's teardown: that teardown is part of the
-# last test's teardown, where pytest-rerunfailures would rerun the test on a
-# failed removal.
+# last test's teardown, where pytest-rerunfailures can rerun the test on a
+# removal failure that matches its rerun filters.
 _SESSION_CLEANUP = pytest.StashKey[contextlib.ExitStack]()
 
 
