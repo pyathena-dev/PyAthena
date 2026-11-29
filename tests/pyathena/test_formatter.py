@@ -51,6 +51,12 @@ TRINO_STATEMENTS = [
     "SHOW VIEWS IN d LIKE %(v)s",
     "show functions like %(v)s",
     "SHOW /* ui */ VIEWS IN d LIKE %(v)s",
+    # A block comment ends at its first */, even when a later one would make
+    # the keywords read as Hive DDL.
+    "CREATE /* job */ TABLE t AS SELECT %(v)s AS /* label */ schema",
+    # Runs of comments are classified in linear time.
+    "SHOW " + "/* c */ " * 40 + "VIEWS LIKE %(v)s",
+    "SHOW " + "-- c\r\n" * 40 + "VIEWS LIKE %(v)s",
 ]
 
 # Statements parsed by the Hive DDL engine, where backslash escaping is correct.
@@ -69,6 +75,7 @@ HIVE_STATEMENTS = [
     "SHOW /* ui */ TBLPROPERTIES t(%(v)s)",
     "CREATE /* a */ EXTERNAL -- b\nTABLE t (c string) LOCATION %(v)s",
     "-- job\rALTER TABLE t SET LOCATION %(v)s",
+    "SHOW -- note\rTBLPROPERTIES t(%(v)s)",
     "DESCRIBE t -- %(v)s",
     "CREATE SCHEMA s LOCATION %(v)s",
     "DROP DATABASE d -- %(v)s",
@@ -647,11 +654,12 @@ class TestDefaultParameterFormatter:
             == f"CREATE TABLE t AS SELECT {expected} AS c"
         )
 
-    def test_placeholder_name_as_is_not_the_as_keyword(self, formatter):
+    @pytest.mark.parametrize("name", ["as", "as-note"])
+    def test_placeholder_name_as_is_not_the_as_keyword(self, formatter, name):
         assert (
             formatter.format(
-                "CREATE TABLE t (c string COMMENT %(as)s) LOCATION %(v)s",
-                {"as": "it's\\", "v": "s3://bucket/path/"},
+                f"CREATE TABLE t (c string COMMENT %({name})s) LOCATION %(v)s",
+                {name: "it's\\", "v": "s3://bucket/path/"},
             )
             == "CREATE TABLE t (c string COMMENT 'it\\'s\\\\') LOCATION 's3://bucket/path/'"
         )
