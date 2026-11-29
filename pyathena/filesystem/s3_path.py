@@ -66,24 +66,23 @@ class S3Path:
     _VERSION_QUERY_SUFFIXES: ClassVar[str] = "|".join(
         n.removeprefix("version") for n in VERSION_QUERY_NAMES
     )
-    # A version ID has a character other than a slash; a query whose ID is
-    # empty or only slashes names no version and is part of the key.
-    _VERSION_ID: ClassVar[str] = r"/*[^?/][^?]*"
-    # Version IDs do not contain "?", so only the last query can be one.
-    # Group 1 captures the suffix of the query name after "version".
+    # Version IDs do not contain "?", so only the last query can be one. A
+    # version ID has a character other than a slash; a query whose ID is
+    # empty or only slashes names no version and is part of the key. Group 1
+    # captures the suffix of the query name after "version".
     VERSION_QUERY: ClassVar[Pattern[str]] = re.compile(
-        rf"\?version({_VERSION_QUERY_SUFFIXES})=(?P<version_id>{_VERSION_ID})\Z"
+        rf"\?version({_VERSION_QUERY_SUFFIXES})=(?P<version_id>/*[^?/][^?]*)\Z"
     )
     # The form of a version ID query at the end of a path, with any ID.
     _VERSION_QUERY_FORM: ClassVar[Pattern[str]] = re.compile(
         rf"\?version(?:{_VERSION_QUERY_SUFFIXES})=[^?]*\Z"
     )
-    # Keys may contain any character, including newlines. A version ID query
-    # is read only after a key, so the key may not be one alone.
+    # Keys may contain any character, including newlines. A bare "/" is tried
+    # before a key so that "bucket/?versionId=..." is the bucket path with a
+    # version, which parse() rejects.
     PATTERN: ClassVar[Pattern[str]] = re.compile(
-        r"(^s3://|^s3a://|^)(?P<bucket>[a-zA-Z0-9.\-_]+)"
-        rf"(/|/(?!\?version(?:{_VERSION_QUERY_SUFFIXES})={_VERSION_ID}\Z)"
-        rf"(?P<key>.+?)({VERSION_QUERY.pattern})?)?\Z",
+        r"(^s3://|^s3a://|^)(?P<bucket>[a-zA-Z0-9.\-_]+)(/|/(?P<key>.+?))?"
+        rf"(\Z|{VERSION_QUERY.pattern})",
         re.DOTALL,
     )
 
@@ -114,7 +113,8 @@ class S3Path:
                 bucket path with a version ID query.
         """
         match = cls.PATTERN.search(path)
-        if not match:
+        # A version ID query is read only after a key.
+        if not match or (match.group("version_id") and not match.group("key")):
             raise ValueError(f"Invalid S3 path format {path}.")
         return cls(match.group("bucket"), match.group("key"), match.group("version_id"))
 

@@ -374,8 +374,10 @@ class S3PathPairing:
         """
         paths = [path] if isinstance(path, str) else list(path)
         for p in paths:
-            # expand_path strips the slashes of "bucket//" to the bucket.
-            if S3Path.parse(p).is_bucket:
+            s3_path = S3Path.parse(p)
+            # expand_path strips the slashes of "bucket//" to the bucket, while
+            # a version, such as one of the key "/", is deleted as given.
+            if s3_path.is_bucket and not s3_path.version_id:
                 raise ValueError("Cannot delete the bucket.")
         return S3Path.partition_by_version(paths)
 
