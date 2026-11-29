@@ -56,6 +56,7 @@ class ResultStreamReader(abc.Iterator):  # type: ignore[type-arg]
         query_execution_id: str,
         retry_config: RetryConfig,
         chunksize: int | None = None,
+        fall_back_on_denial: bool = False,
     ) -> None:
         """Open the result stream of a query and read its first record batch with rows.
 
@@ -65,6 +66,9 @@ class ResultStreamReader(abc.Iterator):  # type: ignore[type-arg]
             retry_config: The retry configuration of the requests.
             chunksize: The number of rows of each table but the last; the whole
                 result in one table if None.
+            fall_back_on_denial: Whether the caller reads the result from
+                ``GetQueryResults`` when the request is denied; see
+                :class:`pyathena.stream.transport.ResultStreamBody`.
 
         Raises:
             ValueError: If ``chunksize`` is not positive, before the request.
@@ -73,7 +77,7 @@ class ResultStreamReader(abc.Iterator):  # type: ignore[type-arg]
         if chunksize is not None and chunksize < 1:
             raise ValueError(f"chunksize must be positive, got {chunksize}.")
         self._chunksize = chunksize
-        self._stream = ResultStream(client, query_execution_id, retry_config)
+        self._stream = ResultStream(client, query_execution_id, retry_config, fall_back_on_denial)
         self._first: RecordBatch | None = None
         self._tables = self._read_tables()
         # Whether the tables have been read from; whether the end of the stream has

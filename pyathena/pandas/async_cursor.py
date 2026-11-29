@@ -243,7 +243,7 @@ class AsyncPandasCursor(AsyncCursor):
             converter=self._converter,
             arraysize=self._arraysize,
             result_set_type_hints=options.result_set_type_hints,
-            **self._result_fetcher_arguments(options),
+            **self._result_fetcher_arguments(options, self._result_set_class),
             keep_default_na=keep_default_na,
             na_values=na_values,
             quoting=quoting,

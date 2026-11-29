@@ -206,7 +206,7 @@ class AioS3FSCursor(WithAsyncFetch):
                     csv_reader=kwargs.pop("csv_reader", self._csv_reader),
                     filesystem_class=AioS3FileSystem,
                     result_set_type_hints=options.result_set_type_hints,
-                    **self._result_fetcher_arguments(options),
+                    **self._result_fetcher_arguments(options, AthenaS3FSResultSet),
                     **kwargs,
                 )
             )

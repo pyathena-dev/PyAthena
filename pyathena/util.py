@@ -12,6 +12,7 @@ from collections.abc import Callable, Iterable, Iterator
 from concurrent.futures import Future, wait
 from contextlib import contextmanager
 from contextvars import ContextVar
+from inspect import CO_VARKEYWORDS, unwrap
 from re import Pattern
 from typing import TYPE_CHECKING, Any, TypeVar
 
@@ -245,6 +246,28 @@ def _without_retries(config: RetryConfig, codes: Iterable[str]) -> RetryConfig:
         max_delay=config.max_delay,
         exponential_base=config.exponential_base,
     )
+
+
+def accepts_keyword(cls: type[Any], name: str) -> bool:
+    """Tell whether the constructor of a class takes a keyword argument.
+
+    Args:
+        cls: The class, such as a cursor or result set class.
+        name: The name of the argument.
+
+    Returns:
+        Whether ``__init__`` takes it by keyword, by name or as any keyword argument.
+        The code of ``__init__`` is read, not its signature, whose annotations Python
+        3.14 can evaluate.
+    """
+    code = getattr(unwrap(cls.__init__), "__code__", None)
+    if code is None:
+        # A constructor without Python code, whose parameters are unknown.
+        return False
+    keyword_names = code.co_varnames[
+        code.co_posonlyargcount : code.co_argcount + code.co_kwonlyargcount
+    ]
+    return name in keyword_names or bool(code.co_flags & CO_VARKEYWORDS)
 
 
 def _get_error_code(ex: BaseException, unwrap_metadata: bool = False) -> str | None:

@@ -897,21 +897,23 @@ class TestEngineResolution:
             assert conn._resolve_engine_profile("wg") is ENGINE_DUCKDB
         assert calls == []
 
-    @pytest.mark.parametrize(
-        ("engine", "expected"),
-        [(ATHENA_DUCKDB, ENGINE_DUCKDB), (ATHENA_ENGINE_VERSION_3, ENGINE_VERSION_3)],
-    )
-    def test_work_group_engine_cached(self, engine, expected):
+    def test_work_group_engine_looked_up_each_time(self):
+        # A change of the workgroup's engine applies to the next lookup.
         conn = _connection(work_group="wg")
         calls = _count_get_work_group(conn)
         with Stubber(conn.client) as stubber:
             stubber.add_response(
-                "get_work_group", _work_group_response(engine), {"WorkGroup": "wg"}
+                "get_work_group", _work_group_response(ATHENA_DUCKDB), {"WorkGroup": "wg"}
             )
-            assert conn._resolve_engine_profile() is expected
-            assert conn._resolve_engine_profile("wg") is expected
+            stubber.add_response(
+                "get_work_group",
+                _work_group_response(ATHENA_ENGINE_VERSION_3),
+                {"WorkGroup": "wg"},
+            )
+            assert conn._resolve_engine_profile() is ENGINE_DUCKDB
+            assert conn._resolve_engine_profile("wg") is ENGINE_VERSION_3
             stubber.assert_no_pending_responses()
-        assert calls == ["wg"]
+        assert calls == ["wg", "wg"]
 
     def test_each_work_group_looked_up(self):
         conn = _connection()
@@ -935,17 +937,20 @@ class TestEngineResolution:
         conn = _connection(work_group="wg")
         calls = _count_get_work_group(conn)
         with Stubber(conn.client) as stubber:
-            stubber.add_response(
-                "get_work_group", _work_group_response(engine), {"WorkGroup": "wg"}
-            )
-            assert conn._resolve_engine_profile() is ENGINE_VERSION_3
-            assert conn._resolve_engine_profile() is ENGINE_VERSION_3
+            for _ in range(2):
+                stubber.add_response(
+                    "get_work_group", _work_group_response(engine), {"WorkGroup": "wg"}
+                )
+            assert conn._lookup_engine_profile() == (ENGINE_VERSION_3, True)
+            assert conn._lookup_engine_profile() == (ENGINE_VERSION_3, True)
             stubber.assert_no_pending_responses()
-        assert calls == ["wg"]
-        assert "engine_version" in caplog.text
+        assert calls == ["wg", "wg"]
+        # Warned on every lookup.
+        warnings = [r for r in caplog.records if "engine_version" in r.getMessage()]
+        assert [r.levelname for r in warnings] == ["WARNING", "WARNING"]
 
     @pytest.mark.parametrize(
-        ("code", "status", "cached"),
+        ("code", "status", "final"),
         [
             ("AccessDeniedException", 400, True),
             ("InvalidRequestException", 400, True),
@@ -954,23 +959,23 @@ class TestEngineResolution:
             ("ExpiredTokenException", 400, False),
         ],
     )
-    def test_failed_lookup_assumes_version_3(self, code, status, cached, caplog):
+    def test_failed_lookup_assumes_version_3(self, code, status, final, caplog):
         conn = _connection(work_group="wg", retry_config=RetryConfig(attempt=1))
         calls = _count_get_work_group(conn)
         with Stubber(conn.client) as stubber:
             stubber.add_client_error(
                 "get_work_group", service_error_code=code, http_status_code=status
             )
-            if not cached:
-                stubber.add_response(
-                    "get_work_group", _work_group_response(ATHENA_DUCKDB), {"WorkGroup": "wg"}
-                )
-            assert conn._resolve_engine_profile() is ENGINE_VERSION_3
-            # A denial or a missing workgroup is not asked again; other failures are.
-            expected = ENGINE_VERSION_3 if cached else ENGINE_DUCKDB
-            assert conn._resolve_engine_profile() is expected
+            stubber.add_response(
+                "get_work_group", _work_group_response(ATHENA_DUCKDB), {"WorkGroup": "wg"}
+            )
+            # A denial or a missing workgroup is a final answer, which the SQLAlchemy
+            # dialect may keep; other failures are not. Either way, the next lookup
+            # asks again, as after the permission is granted.
+            assert conn._lookup_engine_profile() == (ENGINE_VERSION_3, final)
+            assert conn._lookup_engine_profile() == (ENGINE_DUCKDB, True)
             stubber.assert_no_pending_responses()
-        assert calls == (["wg"] if cached else ["wg", "wg"])
+        assert calls == ["wg", "wg"]
         assert "engine_version" in caplog.text
 
     @pytest.mark.parametrize(

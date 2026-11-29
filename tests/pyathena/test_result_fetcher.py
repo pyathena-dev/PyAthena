@@ -15,6 +15,7 @@ from unittest.mock import MagicMock, PropertyMock, patch
 
 import pyarrow as pa
 import pytest
+from botocore.exceptions import ClientError
 from botocore.response import StreamingBody
 
 from pyathena.aio.arrow.cursor import AioArrowCursor
@@ -27,17 +28,20 @@ from pyathena.arrow.async_cursor import AsyncArrowCursor
 from pyathena.arrow.cursor import ArrowCursor
 from pyathena.async_cursor import AsyncCursor, AsyncDictCursor
 from pyathena.connection import Connection
+from pyathena.converter import DefaultTypeConverter
 from pyathena.cursor import Cursor, DictCursor
 from pyathena.engine import ATHENA_DUCKDB, ATHENA_ENGINE_VERSION_3, ENGINE_DUCKDB
 from pyathena.error import OperationalError, ProgrammingError
 from pyathena.options import ExecuteOptions
 from pyathena.pandas.async_cursor import AsyncPandasCursor
+from pyathena.pandas.converter import DefaultPandasTypeConverter
 from pyathena.pandas.cursor import PandasCursor
 from pyathena.polars.async_cursor import AsyncPolarsCursor
 from pyathena.polars.cursor import PolarsCursor
 from pyathena.s3fs.async_cursor import AsyncS3FSCursor
 from pyathena.s3fs.cursor import S3FSCursor
 from pyathena.stream.converter import StreamConverter
+from pyathena.util import RetryConfig
 from tests.pyathena.util import (
     EVENT_TIMEOUT,
     FAILED_EXECUTION_RESPONSES,
@@ -48,6 +52,7 @@ _OUTPUT_LOCATION = "s3://bucket/path/query-id.csv"
 _DDL_OUTPUT_LOCATION = "s3://bucket/path/query-id.txt"
 _LABELS = {"Data": [{"VarCharValue": "a"}]}
 _FALLBACK_WARNING = "Falling back to GetQueryResults API"
+_DENIED_WARNING = "GetQueryResultStream was denied"
 
 # The cursors whose result sets read result files, and so read "S3" and "GetQueryResults".
 _FILE_CURSORS = [S3FSCursor, ArrowCursor, PandasCursor, PolarsCursor]
@@ -144,6 +149,7 @@ def _answered(
     query="SELECT 1",
     engine_version=ATHENA_ENGINE_VERSION_3,
     stream_data=None,
+    stream_errors=(),
 ):
     """Answer the Athena and S3 requests of a connection without AWS, and record them.
 
@@ -154,6 +160,8 @@ def _answered(
         engine_version: The engine that ran the query.
         stream_data: The body of the ``GetQueryResultStream`` responses;
             ``_stream_data()`` if None.
+        stream_errors: The error code of each ``GetQueryResultStream`` request in
+            turn, or None for a response; the requests after them are answered.
 
     Yields:
         The operation name and parameters of each request, in order, with the bodies
@@ -162,10 +170,14 @@ def _answered(
     responses = _responses(output_location, query, engine_version)
     requests = _Requests()
     data = _stream_data() if stream_data is None else stream_data
+    errors = list(stream_errors)
 
     def answer(operation, parameters):
         requests.append((operation, parameters))
         if operation == "GetQueryResultStream":
+            code = errors.pop(0) if errors else None
+            if code is not None:
+                raise ClientError({"Error": {"Code": code, "Message": "no"}}, operation)
             body = io.BytesIO(data)
             requests.bodies.append(body)
             return {
@@ -192,8 +204,8 @@ def _row_source(requests):
 
     Every result set reads its metadata with a ``GetQueryResults`` request of one row,
     or with the first page of its rows. The rows are read from ``GetQueryResults``
-    with pages of 1,000 rows, and from S3 starting with ``HeadObject`` on the result
-    file.
+    with pages of 1,000 rows, from ``GetQueryResultStream`` when a request of it was
+    answered, and from S3 starting with ``HeadObject`` on the result file.
 
     Args:
         requests: The recorded requests.
@@ -203,7 +215,7 @@ def _row_source(requests):
         read from none of them.
     """
     operations = [operation for operation, _ in requests]
-    if "GetQueryResultStream" in operations:
+    if requests.bodies:
         assert "HeadObject" not in operations
         return "GetQueryResultStream"
     pages = [
@@ -344,12 +356,13 @@ def test_dataframe_result_set_reads_get_query_result_stream(cursor_class):
         (AsyncPolarsCursor, [(1,), (2,)]),
     ],
 )
-def test_async_cursor_reads_get_query_result_stream(cursor_class, expected):
+@pytest.mark.parametrize("result_fetcher", ["auto", "GetQueryResultStream"])
+def test_async_cursor_reads_get_query_result_stream(cursor_class, expected, result_fetcher):
     conn = _connection()
     cursor = conn.cursor(cursor_class)
     try:
         with _answered(conn, None, engine_version=ATHENA_DUCKDB) as requests:
-            _, future = cursor.execute("SELECT 1", result_fetcher="GetQueryResultStream")
+            _, future = cursor.execute("SELECT 1", result_fetcher=result_fetcher)
             values = future.result(EVENT_TIMEOUT).fetchall()
     finally:
         cursor.close(wait=True)
@@ -412,15 +425,242 @@ def test_stream_converter_functions_are_looked_up_per_result_set():
         assert cursor.fetchall() == [(100,), (200,)]
 
 
-def test_auto_reads_get_query_results_on_duckdb():
-    # auto does not select the stream yet, even where it could serve the query.
+@pytest.mark.parametrize(
+    ("cursor_class", "source"),
+    [
+        (Cursor, "GetQueryResultStream"),
+        (DictCursor, "GetQueryResultStream"),
+        (ArrowCursor, "GetQueryResultStream"),
+        (PandasCursor, "GetQueryResultStream"),
+        (PolarsCursor, "GetQueryResultStream"),
+        # The S3FS result set does not read the stream.
+        (S3FSCursor, "GetQueryResults"),
+    ],
+)
+def test_auto_reads_get_query_result_stream_on_duckdb(cursor_class, source):
     conn = _connection()
-    cursor = conn.cursor()
+    cursor = conn.cursor(cursor_class)
     with _answered(conn, None, engine_version=ATHENA_DUCKDB) as requests:
         cursor.execute("SELECT 1")
-        values = cursor.fetchall()
+        rows = cursor.fetchall()
+    assert _row_source(requests) == source
+    assert len(rows) == (2 if source == "GetQueryResultStream" else 1)
+
+
+@pytest.mark.parametrize(
+    ("output_location", "engine_version", "source"),
+    [
+        (_OUTPUT_LOCATION, ATHENA_DUCKDB, "S3"),
+        (None, ATHENA_ENGINE_VERSION_3, "GetQueryResults"),
+    ],
+)
+def test_auto_reads_without_the_stream_where_it_does_not_serve(
+    output_location, engine_version, source
+):
+    conn = _connection()
+    cursor = conn.cursor(ArrowCursor)
+    with _answered(conn, output_location, engine_version=engine_version) as requests:
+        cursor.execute("SELECT 1")
+    assert _row_source(requests) == source
+
+
+@contextmanager
+def _without_pyarrow():
+    with patch("pyathena.result_fetcher.version", side_effect=PackageNotFoundError("pyarrow")):
+        yield
+
+
+@contextmanager
+def _without_operation(conn):
+    service_model = MagicMock(operation_names=["StartQueryExecution"])
+    with patch.object(
+        type(conn.client.meta), "service_model", PropertyMock(return_value=service_model)
+    ):
+        yield
+
+
+@pytest.mark.parametrize("missing", ["pyarrow", "operation"])
+def test_auto_reads_get_query_results_without_the_stream_dependencies(missing):
+    # Without them, the stream cannot serve the query, which is read as before.
+    conn = _connection()
+    cursor = conn.cursor()
+    with (
+        _without_pyarrow() if missing == "pyarrow" else _without_operation(conn),
+        _answered(conn, None, engine_version=ATHENA_DUCKDB) as requests,
+    ):
+        cursor.execute("SELECT 1")
+        rows = cursor.fetchall()
     assert _row_source(requests) == "GetQueryResults"
-    assert values == [(1,)]
+    assert rows == [(1,)]
+
+
+@pytest.mark.parametrize("result_fetcher", ["auto", "GetQueryResultStream"])
+@pytest.mark.parametrize(
+    ("connect_kwargs", "cursor_class", "cursor_kwargs", "execute_kwargs", "match"),
+    [
+        ({"converter": DefaultTypeConverter()}, Cursor, {}, {}, "converter of the cursor"),
+        ({}, DictCursor, {"converter": DefaultTypeConverter()}, {}, "converter of the cursor"),
+        ({}, Cursor, {}, {"result_set_type_hints": {"a": "integer"}}, "result_set_type_hints"),
+        ({}, ArrowCursor, {}, {"result_set_type_hints": {0: "integer"}}, "result_set_type_hints"),
+        (
+            {},
+            PandasCursor,
+            {"converter": DefaultPandasTypeConverter()},
+            {},
+            "converter of the cursor",
+        ),
+        # A stream converter does not convert the values of frames.
+        (
+            {"stream_converter": StreamConverter()},
+            PandasCursor,
+            {"converter": DefaultPandasTypeConverter()},
+            {},
+            "converter of the cursor",
+        ),
+        ({}, PandasCursor, {}, {"parse_dates": ["a"]}, "parse_dates"),
+        ({}, PandasCursor, {}, {"na_values": ["NA"]}, "na_values"),
+        ({}, PandasCursor, {}, {"keep_default_na": True}, "keep_default_na"),
+        ({}, PandasCursor, {}, {"quoting": 0}, "quoting"),
+        ({}, PandasCursor, {"engine": "c"}, {}, "engine"),
+        ({}, PolarsCursor, {}, {"separator": ";"}, "separator"),
+    ],
+)
+def test_stream_rejects_settings_it_does_not_apply(
+    result_fetcher, connect_kwargs, cursor_class, cursor_kwargs, execute_kwargs, match
+):
+    # The settings are not ignored: the query is read with GetQueryResults when asked.
+    conn = _connection(**connect_kwargs)
+    cursor = conn.cursor(cursor_class, **cursor_kwargs)
+    with (
+        _answered(conn, None, engine_version=ATHENA_DUCKDB) as requests,
+        pytest.raises(ProgrammingError, match=match) as raised,
+    ):
+        cursor.execute("SELECT 1", result_fetcher=result_fetcher, **execute_kwargs)
+    assert "result_fetcher='GetQueryResults'" in str(raised.value)
+    assert "GetQueryResultStream" not in [operation for operation, _ in requests]
+    with _answered(conn, None, engine_version=ATHENA_DUCKDB) as requests:
+        cursor.execute("SELECT 1", result_fetcher="GetQueryResults", **execute_kwargs)
+    assert _row_source(requests) == "GetQueryResults"
+
+
+@pytest.mark.parametrize(
+    ("cursor_class", "cursor_kwargs", "execute_kwargs"),
+    [
+        # The stream converter converts the values instead of the converter.
+        (Cursor, {"converter": DefaultTypeConverter(), "stream_converter": StreamConverter()}, {}),
+        # The options at their defaults.
+        (PandasCursor, {"engine": "auto"}, {"na_values": [""], "dtype_backend": "pyarrow"}),
+    ],
+)
+def test_auto_reads_get_query_result_stream_with_settings_that_apply(
+    cursor_class, cursor_kwargs, execute_kwargs
+):
+    conn = _connection()
+    cursor = conn.cursor(cursor_class, **cursor_kwargs)
+    with _answered(conn, None, engine_version=ATHENA_DUCKDB) as requests:
+        cursor.execute("SELECT 1", **execute_kwargs)
+    assert _row_source(requests) == "GetQueryResultStream"
+
+
+def test_internal_cursor_reads_with_default_converters():
+    # The converters of the connection do not change the values of PyAthena's own
+    # queries, which read the stream.
+    conn = _connection(
+        converter=DefaultTypeConverter(),
+        stream_converter=StreamConverter({"integer": lambda v: -v}),
+    )
+    cursor = conn._internal_cursor(Cursor)
+    with _answered(conn, None, engine_version=ATHENA_DUCKDB) as requests:
+        cursor.execute("SELECT 1")
+        rows = cursor.fetchall()
+    assert _row_source(requests) == "GetQueryResultStream"
+    assert rows == [(1,), (2,)]
+
+
+_DENIED = "AccessDeniedException"
+
+
+@pytest.mark.parametrize(
+    ("cursor_class", "cursor_kwargs"),
+    [
+        (Cursor, {}),
+        (DictCursor, {}),
+        (ArrowCursor, {}),
+        (PandasCursor, {}),
+        (PandasCursor, {"chunksize": 1}),
+        (PolarsCursor, {}),
+        (PolarsCursor, {"chunksize": 1}),
+    ],
+)
+def test_auto_reads_get_query_results_when_the_stream_is_denied(
+    cursor_class, cursor_kwargs, caplog
+):
+    # The stream is asked for every query, so that a permission granted later applies,
+    # and each denial is logged.
+    conn = _connection()
+    cursor = conn.cursor(cursor_class, **cursor_kwargs)
+    with (
+        caplog.at_level(logging.WARNING),
+        _answered(
+            conn, None, engine_version=ATHENA_DUCKDB, stream_errors=[_DENIED, _DENIED]
+        ) as requests,
+    ):
+        row_counts = []
+        for _ in range(3):
+            cursor.execute("SELECT 1")
+            row_counts.append(len(cursor.fetchall()))
+    # One row from GetQueryResults; two from the stream.
+    assert row_counts == [1, 1, 2]
+    operations = [operation for operation, _ in requests]
+    assert operations.count("GetQueryResultStream") == 3
+    denials = [r for r in caplog.records if _DENIED_WARNING in r.getMessage()]
+    assert [r.levelname for r in denials] == ["WARNING", "WARNING"]
+    # Without a traceback.
+    assert all(r.exc_info is None for r in denials)
+
+
+@pytest.mark.parametrize("cursor_class", [AsyncCursor, AsyncPandasCursor])
+def test_async_cursor_reads_get_query_results_when_the_stream_is_denied(cursor_class):
+    conn = _connection()
+    cursor = conn.cursor(cursor_class)
+    try:
+        with _answered(conn, None, engine_version=ATHENA_DUCKDB, stream_errors=[_DENIED]):
+            _, future = cursor.execute("SELECT 1")
+            rows = future.result(EVENT_TIMEOUT).fetchall()
+    finally:
+        cursor.close(wait=True)
+    assert len(rows) == 1
+
+
+@pytest.mark.parametrize("cursor_class", [AioCursor, AioPandasCursor])
+async def test_aio_cursor_reads_get_query_results_when_the_stream_is_denied(cursor_class):
+    conn = _connection(AioConnection)
+    cursor = conn.cursor(cursor_class)
+    with _answered(conn, None, engine_version=ATHENA_DUCKDB, stream_errors=[_DENIED]):
+        await cursor.execute("SELECT 1")
+        rows = await cursor.fetchall()
+    assert len(rows) == 1
+
+
+@pytest.mark.parametrize(
+    ("result_fetcher", "code"),
+    [
+        # A forced value does not fall back.
+        ("GetQueryResultStream", _DENIED),
+        # Only a denial falls back.
+        ("auto", "InvalidRequestException"),
+    ],
+)
+@pytest.mark.parametrize("cursor_class", [Cursor, ArrowCursor])
+def test_stream_error_raises(result_fetcher, code, cursor_class):
+    conn = _connection(retry_config=RetryConfig(attempt=1))
+    cursor = conn.cursor(cursor_class)
+    with (
+        _answered(conn, None, engine_version=ATHENA_DUCKDB, stream_errors=[code]) as requests,
+        pytest.raises(OperationalError, match=code),
+    ):
+        cursor.execute("SELECT 1", result_fetcher=result_fetcher)
+    assert _row_source(requests) is None
 
 
 def test_get_query_result_stream_reads_one_batch_at_a_time():
@@ -631,11 +871,12 @@ async def test_aio_cursor_rejects_unservable_result_fetcher_before_query_starts(
 @pytest.mark.parametrize(
     "cursor_class", [AioCursor, AioArrowCursor, AioPandasCursor, AioPolarsCursor]
 )
-async def test_aio_cursor_reads_get_query_result_stream(cursor_class):
+@pytest.mark.parametrize("result_fetcher", ["auto", "GetQueryResultStream"])
+async def test_aio_cursor_reads_get_query_result_stream(cursor_class, result_fetcher):
     conn = _connection(AioConnection)
     cursor = conn.cursor(cursor_class)
     with _answered(conn, None, engine_version=ATHENA_DUCKDB) as requests:
-        await cursor.execute("SELECT 1", result_fetcher="GetQueryResultStream")
+        await cursor.execute("SELECT 1", result_fetcher=result_fetcher)
         values = await cursor.fetchall()
     assert _row_source(requests) == "GetQueryResultStream"
     assert values == [(1,), (2,)]

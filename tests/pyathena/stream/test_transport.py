@@ -6,6 +6,7 @@
 # SPDX-License-Identifier: MIT
 
 import io
+import logging
 import threading
 from contextlib import contextmanager
 from unittest.mock import patch
@@ -17,7 +18,7 @@ from botocore.response import StreamingBody
 from urllib3.exceptions import ProtocolError
 
 from pyathena.error import OperationalError
-from pyathena.stream.transport import ResultStream
+from pyathena.stream.transport import ResultStream, _ResultStreamDeniedError
 from pyathena.util import RetryConfig
 from tests.pyathena.util import EVENT_TIMEOUT, placeholder_connection
 
@@ -328,6 +329,50 @@ class TestResultStream:
                 stream.read_next_batch()
         # One request, also when an error of another one was caught.
         assert [c.args[0] for c in request.call_args_list] == ["GetQueryResultStream"]
+
+    @pytest.mark.parametrize(
+        ("fall_back_on_denial", "code", "falls_back"),
+        [
+            (True, "AccessDeniedException", True),
+            # Only a denial falls back, and only for a caller that reads the result
+            # another way.
+            (True, "InvalidRequestException", False),
+            (False, "AccessDeniedException", False),
+        ],
+    )
+    def test_denied_first_request(self, client, fall_back_on_denial, code, falls_back, caplog):
+        error = ClientError({"Error": {"Code": code, "Message": "no"}}, "GetQueryResultStream")
+        stream = ResultStream(
+            client, _QUERY_ID, RetryConfig(attempt=1), fall_back_on_denial=fall_back_on_denial
+        )
+        with (
+            patch.object(client, "_make_api_call", side_effect=error),
+            caplog.at_level(logging.ERROR),
+            pytest.raises(OperationalError, match=code) as raised,
+        ):
+            stream.read_next_batch()
+        assert isinstance(raised.value, _ResultStreamDeniedError) is falls_back
+        # The caller that falls back logs the denial instead.
+        assert ("Failed to get the result stream." in caplog.text) is not falls_back
+
+    def test_denied_range_request_does_not_fall_back(self, client):
+        """Rows have been read from the stream when a resumed request is denied."""
+        data, boundaries = _stream_bytes(_batches())
+        service = _ResultStreamService(data, [(boundaries[1], "error", None)])
+
+        def deny_the_resume():
+            if len(service.requests) == 2:
+                raise ClientError(
+                    {"Error": {"Code": "AccessDeniedException", "Message": "no"}},
+                    "GetQueryResultStream",
+                )
+
+        service.on_request = deny_the_resume
+        stream = ResultStream(client, _QUERY_ID, RetryConfig(), fall_back_on_denial=True)
+        with service.answering(client), pytest.raises(OperationalError) as raised:
+            _read_all(stream)
+        assert not isinstance(raised.value, _ResultStreamDeniedError)
+        assert "Range" in service.requests[1]
 
     def test_closed_stream_is_not_resumed(self, client):
         """A stream closed by another thread, as after a cancelled aio fetch, during a

@@ -51,6 +51,8 @@ class AthenaAioResultSet(AthenaResultSet):
         result_set_type_hints: dict[str | int, str] | None = None,
         result_fetcher: ResultFetcher = "auto",
         stream_converter: StreamConverter | None = None,
+        _converter_given: bool = False,
+        _stream_converter_given: bool = False,
     ) -> None:
         """Initialize the result set without fetching rows; ``create()`` fetches the first page.
 
@@ -67,10 +69,15 @@ class AthenaAioResultSet(AthenaResultSet):
                 :mod:`pyathena.result_fetcher`.
             stream_converter: The converter of the values read from
                 ``GetQueryResultStream``. If None, ``DefaultStreamTypeConverter``.
+            _converter_given: Whether ``converter`` was given to the cursor, rather
+                than made from the cursor class's default.
+            _stream_converter_given: Whether ``stream_converter`` was given to the
+                cursor, rather than made from the cursor class's default.
 
         Raises:
-            ProgrammingError: If ``query_execution`` is not given, or the result
-                fetcher cannot serve the query.
+            ProgrammingError: If ``query_execution`` is not given, the result
+                fetcher cannot serve the query, or the cursor has settings that do
+                not apply to ``GetQueryResultStream`` when it is selected.
         """
         super().__init__(
             connection=connection,
@@ -82,6 +89,8 @@ class AthenaAioResultSet(AthenaResultSet):
             result_set_type_hints=result_set_type_hints,
             result_fetcher=result_fetcher,
             stream_converter=stream_converter,
+            _converter_given=_converter_given,
+            _stream_converter_given=_stream_converter_given,
         )
 
     @classmethod

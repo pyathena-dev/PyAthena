@@ -37,7 +37,7 @@ from botocore.exceptions import (
 from urllib3.exceptions import HTTPError
 
 from pyathena.error import OperationalError
-from pyathena.util import RetryConfig, override, retry_api_call
+from pyathena.util import RetryConfig, _get_error_code, override, retry_api_call
 
 if TYPE_CHECKING:
     from pyarrow import RecordBatch, Schema
@@ -62,6 +62,14 @@ _INTERRUPTIONS: tuple[type[BaseException], ...] = (
 _CONTENT_RANGE_PATTERN = re.compile(r"bytes (\d+)-(\d+)/(\d+)")
 
 
+class _ResultStreamDeniedError(OperationalError):
+    """The first ``GetQueryResultStream`` request of a query was denied.
+
+    Raised, without logging, only for a reader whose caller reads the result from
+    ``GetQueryResults`` instead; see ``fall_back_on_denial`` of :class:`ResultStreamBody`.
+    """
+
+
 class ResultStreamBody(io.RawIOBase):
     """The bytes of the ``GetQueryResultStream`` response of a query.
 
@@ -80,6 +88,7 @@ class ResultStreamBody(io.RawIOBase):
         client: Any,
         query_execution_id: str,
         retry_config: RetryConfig,
+        fall_back_on_denial: bool = False,
     ) -> None:
         """Initialize the body; it sends no request.
 
@@ -88,11 +97,17 @@ class ResultStreamBody(io.RawIOBase):
             query_execution_id: The ID of the query execution whose result to read.
             retry_config: The retry configuration of the requests, and the maximum
                 number of interruptions in a row.
+            fall_back_on_denial: Whether the caller reads the result from
+                ``GetQueryResults`` when the first request is denied with
+                ``AccessDeniedException``; such a denial then raises
+                ``_ResultStreamDeniedError`` without logging. A denied ``Range``
+                request always raises ``OperationalError``.
         """
         super().__init__()
         self._client = client
         self._query_execution_id = query_execution_id
         self._retry_config = retry_config
+        self._fall_back_on_denial = fall_back_on_denial
         self._response_body: Any = None
         # The number of bytes read, which is where a resumed response starts.
         self._position = 0
@@ -168,6 +183,8 @@ class ResultStreamBody(io.RawIOBase):
         """Send the request for the stream, or for its remainder after an interruption.
 
         Raises:
+            _ResultStreamDeniedError: If the first request is denied and the caller
+                falls back on denial.
             OperationalError: If the request fails, the first response has no
                 ``Content-Length``, without which a truncated stream cannot be told
                 from a complete one, or a resumed response does not continue the
@@ -187,6 +204,12 @@ class ResultStreamBody(io.RawIOBase):
                 **request,
             )
         except Exception as e:
+            if (
+                self._fall_back_on_denial
+                and not resuming
+                and _get_error_code(e) == "AccessDeniedException"
+            ):
+                raise _ResultStreamDeniedError(*e.args) from e
             _logger.exception("Failed to get the result stream.")
             raise OperationalError(*e.args) from e
         body = response["Body"]
@@ -312,6 +335,7 @@ class ResultStream:
         client: Any,
         query_execution_id: str,
         retry_config: RetryConfig,
+        fall_back_on_denial: bool = False,
     ) -> None:
         """Initialize the stream; it sends no request.
 
@@ -319,9 +343,12 @@ class ResultStream:
             client: The Athena client of the connection that ran the query.
             query_execution_id: The ID of the query execution whose result to read.
             retry_config: The retry configuration of the requests.
+            fall_back_on_denial: Whether the caller reads the result from
+                ``GetQueryResults`` when the first request is denied; see
+                :class:`ResultStreamBody`.
         """
         self._query_execution_id = query_execution_id
-        self._body = ResultStreamBody(client, query_execution_id, retry_config)
+        self._body = ResultStreamBody(client, query_execution_id, retry_config, fall_back_on_denial)
         self._reader: RecordBatchStreamReader | None = None
 
     def _open(self) -> RecordBatchStreamReader:

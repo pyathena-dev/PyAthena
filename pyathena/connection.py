@@ -8,7 +8,6 @@ import threading
 import time
 from collections.abc import Callable, Iterable
 from functools import partial
-from inspect import CO_VARKEYWORDS, unwrap
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -39,7 +38,13 @@ from pyathena.formatter import Formatter
 from pyathena.glue import GlueMetadataClient
 from pyathena.result_fetcher import ResultFetcher, validate_result_fetcher
 from pyathena.stream.converter import StreamConverter
-from pyathena.util import RetryConfig, _get_error_code, retry_api_call, warn_deprecated
+from pyathena.util import (
+    RetryConfig,
+    _get_error_code,
+    accepts_keyword,
+    retry_api_call,
+    warn_deprecated,
+)
 
 if TYPE_CHECKING:
     from botocore.client import BaseClient
@@ -80,28 +85,6 @@ class _STSCredentialProvider(CredentialProvider):
             The refreshable credentials.
         """
         return self._credentials
-
-
-def _accepts_keyword(cursor: type[Any], name: str) -> bool:
-    """Tell whether the constructor of a cursor class takes a keyword argument.
-
-    Args:
-        cursor: The cursor class.
-        name: The name of the argument.
-
-    Returns:
-        Whether ``__init__`` takes it by keyword, by name or as any keyword argument.
-        The code of ``__init__`` is read, not its signature, whose annotations Python
-        3.14 can evaluate.
-    """
-    code = getattr(unwrap(cursor.__init__), "__code__", None)
-    if code is None:
-        # A constructor without Python code, whose parameters are unknown.
-        return False
-    keyword_names = code.co_varnames[
-        code.co_posonlyargcount : code.co_argcount + code.co_kwonlyargcount
-    ]
-    return name in keyword_names or bool(code.co_flags & CO_VARKEYWORDS)
 
 
 class Connection(Generic[ConnectionCursor]):
@@ -326,7 +309,11 @@ class Connection(Generic[ConnectionCursor]):
                 need them wait.
             duration_seconds: The duration in seconds of the credentials of
                 ``role_arn`` or ``serial_number``. Defaults to 3600.
-            converter: Custom type converter. Uses DefaultTypeConverter if None.
+            converter: Custom type converter. If None, the default of each cursor
+                class. A given converter applies to ``GetQueryResults`` and result
+                files; a query whose rows are read from ``GetQueryResultStream``
+                raises ``ProgrammingError`` with it, unless the row cursor is given a
+                ``stream_converter`` (see :mod:`pyathena.result_fetcher`).
             formatter: Deprecated. A parameter formatter used on every engine.
                 If None, each query uses the formatter of the profile of the
                 engine it runs on: ``DefaultParameterFormatter`` on Athena
@@ -442,11 +429,6 @@ class Connection(Generic[ConnectionCursor]):
             if profile.name in self._engine_profile_overrides:
                 raise ProgrammingError(f"Engine profile {profile.name!r} is given more than once.")
             self._engine_profile_overrides[profile.name] = profile
-        # The engine profile of each workgroup that _resolve_engine_profile()
-        # looked up, keyed by workgroup name.
-        self._engine_profiles: dict[str, EngineProfile] = {}
-        self._engine_profiles_lock = threading.Lock()
-
         if self.s3_staging_dir and not self.s3_staging_dir.endswith("/"):
             self.s3_staging_dir = f"{self.s3_staging_dir}/"
 
@@ -521,16 +503,16 @@ class Connection(Generic[ConnectionCursor]):
         """Return the profile of the engine that a query on a workgroup runs on.
 
         With ``engine_version``, that engine is returned without a request.
-        Otherwise ``GetWorkGroup`` reports the workgroup's effective engine, once
-        per workgroup for the connection; an execution can override the
-        connection's workgroup, so each one is looked up by name.
+        Otherwise ``GetWorkGroup`` reports the workgroup's effective engine on every
+        call, so that a change of the workgroup's engine applies to the next query;
+        an execution can override the connection's workgroup, so each one is looked
+        up by name.
 
         When the engine cannot be determined, Athena engine version 3 is assumed
-        with a warning, so that callers without ``athena:GetWorkGroup`` keep the
-        requests of PyAthena 4.x. This applies when the request is denied, the
-        workgroup does not exist, or the engine name is unknown. Any other
-        failure, such as throttling, a server or credential error, or a network
-        failure, is not cached, so a later call asks again.
+        with a warning on every call, so that callers without ``athena:GetWorkGroup``
+        keep the requests of PyAthena 4.x. This applies when the request fails, such
+        as when it is denied, throttled, or the workgroup does not exist, and when
+        the engine name is unknown.
 
         Args:
             work_group: The workgroup of the query; the connection's workgroup,
@@ -546,8 +528,9 @@ class Connection(Generic[ConnectionCursor]):
         """Return the engine profile as ``_resolve_engine_profile()`` does, and whether it is final.
 
         A profile is final unless a throttled or failed ``GetWorkGroup`` request
-        made it assume Athena engine version 3 for this call only, so that a
-        later call may resolve another engine.
+        made it assume Athena engine version 3, after which a later call may
+        resolve another engine. A denied request, a missing workgroup, and an
+        unknown engine are final answers.
 
         Args:
             work_group: The workgroup of the query; the connection's workgroup,
@@ -558,15 +541,7 @@ class Connection(Generic[ConnectionCursor]):
         """
         if self.engine_version:
             return cast(EngineProfile, self._get_engine_profile(self.engine_version)), True
-        name = work_group or self.work_group or "primary"
-        with self._engine_profiles_lock:
-            profile = self._engine_profiles.get(name)
-            if profile is not None:
-                return profile, True
-            profile, cacheable = self._get_work_group_engine_profile(name)
-            if cacheable:
-                self._engine_profiles[name] = profile
-        return profile, cacheable
+        return self._get_work_group_engine_profile(work_group or self.work_group or "primary")
 
     def _get_view_text(
         self, catalog_name: str | None, schema_name: str | None, view_name: str
@@ -595,7 +570,7 @@ class Connection(Generic[ConnectionCursor]):
 
         Returns:
             The engine profile, Athena engine version 3 if the engine cannot be
-            determined, and whether the result can be cached.
+            determined, and whether it is final; see ``_lookup_engine_profile()``.
         """
         try:
             response = retry_api_call(
@@ -992,7 +967,8 @@ class Connection(Generic[ConnectionCursor]):
             kwargs["result_fetcher"] = result_fetcher
         _cursor = cursor or self.cursor_class
         converter = kwargs.pop("converter", self._converter)
-        if not converter:
+        converter_given = bool(converter)
+        if not converter_given:
             converter = _cursor.get_default_converter(kwargs.get("unload", False))
         # The connection's is passed only to a cursor class that takes it, so that a
         # custom cursor class with the earlier parameters still works without the
@@ -1000,10 +976,10 @@ class Connection(Generic[ConnectionCursor]):
         if (
             "stream_converter" not in kwargs
             and self._stream_converter is not None
-            and _accepts_keyword(_cursor, "stream_converter")
+            and accepts_keyword(_cursor, "stream_converter")
         ):
             kwargs["stream_converter"] = self._stream_converter
-        return _cursor(
+        created = _cursor(
             connection=self,
             converter=converter,
             formatter=kwargs.pop("formatter", self._formatter),
@@ -1024,6 +1000,10 @@ class Connection(Generic[ConnectionCursor]):
             on_poll=kwargs.pop("on_poll", self.on_poll),
             **kwargs,
         )
+        # A converter given to the cursor does not apply to GetQueryResultStream; the
+        # class's default is replaced by its stream converter.
+        created._converter_given = converter_given
+        return created
 
     def _internal_cursor(self, cursor: type[FunctionalCursor]) -> FunctionalCursor:
         """Create a cursor for queries that PyAthena runs on its own behalf.
@@ -1032,8 +1012,10 @@ class Connection(Generic[ConnectionCursor]):
         applied, leaving out options of the default cursor class such as ``unload``
         of a DataFrame cursor. ``arraysize`` is left out too, since a DataFrame
         cursor allows values above this cursor's page size limit. The cursor
-        class's default converter is used, and the ``"auto"`` result fetcher, so that
-        a ``result_fetcher`` that the cursor cannot serve does not fail these queries.
+        class's default converter and stream converter are used, so that the values
+        do not depend on the converters of the connection, and the ``"auto"`` result
+        fetcher, so that a ``result_fetcher`` that the cursor cannot serve does not
+        fail these queries.
 
         Args:
             cursor: The cursor class.
@@ -1043,7 +1025,11 @@ class Connection(Generic[ConnectionCursor]):
         """
         accepted = cursor._constructor_keyword_names() - {"arraysize"}
         kwargs = {k: v for k, v in self.cursor_kwargs.items() if k in accepted}
-        kwargs["converter"] = cursor.get_default_converter()
+        # None stands for the class's default, which is not taken as given, so that
+        # GetQueryResultStream can read the rows.
+        kwargs["converter"] = None
+        if accepts_keyword(cursor, "stream_converter"):
+            kwargs["stream_converter"] = None
         # PyAthena's own queries read their rows wherever they can be read.
         kwargs["result_fetcher"] = "auto"
         return cast(FunctionalCursor, self._cursor(cursor, **kwargs))

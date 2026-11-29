@@ -221,7 +221,7 @@ class S3FSCursor(WithFetch):
                 retry_config=self._retry_config,
                 csv_reader=kwargs.pop("csv_reader", self._csv_reader),
                 result_set_type_hints=options.result_set_type_hints,
-                **self._result_fetcher_arguments(options),
+                **self._result_fetcher_arguments(options, AthenaS3FSResultSet),
                 **kwargs,
             )
         else:
