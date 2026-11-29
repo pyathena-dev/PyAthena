@@ -52,6 +52,7 @@ from pyathena.filesystem.s3 import (
     CompressedBuffer,
     S3File,
     S3FileSystem,
+    S3FileTarget,
     _handed_over_closes,
 )
 from pyathena.filesystem.s3_core import S3Core, S3DeleteBatch, S3MultipartCopyPlan
@@ -8215,6 +8216,96 @@ class TestS3FileSystem:
         assert sorted(aborted) == expected
 
     @pytest.mark.parametrize(
+        ("path", "prefix", "expected"),
+        [
+            ("s3://b--usw2-az1--x-s3/data", None, ["data", "data/part.csv"]),
+            ("s3://b--usw2-az1--x-s3/dir/data", "dir/", ["dir/data", "dir/data/part.csv"]),
+            ("s3://b--usw2-az1--x-s3/dir/data/", "dir/data/", ["dir/data/part.csv"]),
+        ],
+    )
+    def test_list_multipart_uploads_directory_bucket_prefix(self, path, prefix, expected):
+        # GH-1527: a directory bucket accepts only a prefix that ends with
+        # "/", so the uploads under the directory of the key are requested
+        # and filtered as in a general purpose bucket.
+        fs = self._make_fs()
+        keys = [
+            "data",
+            "data.csv",
+            "data/part.csv",
+            "dir/data",
+            "dir/data.csv",
+            "dir/data/part.csv",
+        ]
+        prefixes = []
+
+        def call(method, **request):
+            prefixes.append(request.get("Prefix"))
+            return {
+                "Uploads": [
+                    {"Key": k, "UploadId": f"u-{k}"}
+                    for k in keys
+                    if k.startswith(request.get("Prefix", ""))
+                ],
+                "IsTruncated": False,
+            }
+
+        fs.core.call.side_effect = call
+
+        assert [u.key for u in fs.list_multipart_uploads(path)] == expected
+        assert prefixes == [prefix]
+
+    @pytest.mark.parametrize(
+        ("bucket", "evicted"), [("b--usw2-az1--x-s3", True), ("bucket", False)]
+    )
+    def test_abort_invalidates_directory_bucket_listing(self, bucket, evicted):
+        # GH-1527: a delimited listing of a directory bucket shows the prefix
+        # of a multipart upload in progress, which the abort removes, so the
+        # listings above an aborted upload are invalidated, after
+        # clear_multipart_uploads() as after the discard of a file. Those of
+        # a general purpose bucket do not show uploads and are kept.
+        fs = S3FileSystem(
+            key="dummy",
+            secret="dummy",
+            region_name="us-east-1",
+            max_workers=1,
+            retry_config=RetryConfig(attempt=1),
+            skip_instance_cache=True,
+        )
+        fs.core.MULTIPART_UPLOAD_MIN_PART_SIZE = 4
+        fs.core.MULTIPART_UPLOAD_MAX_PART_SIZE = 8
+        listing = [S3Object.directory(bucket, "dir/upload")]
+
+        def call(method, **request):
+            if method.__name__ == "list_multipart_uploads":
+                return {"Uploads": [{"Key": "dir/upload/key", "UploadId": "u1"}]}
+            if method.__name__ == "create_multipart_upload":
+                return {"Bucket": bucket, "Key": request["Key"], "UploadId": "u2"}
+            if method.__name__ == "upload_part":
+                return {"ETag": '"e"'}
+            return {}
+
+        fs.core.call = mock.MagicMock(side_effect=call)
+        for abort in ("clear", "discard"):
+            fs._listing_cache.put_listing(f"{bucket}/dir", "/", listing)
+            if abort == "clear":
+                fs.clear_multipart_uploads(f"s3://{bucket}/dir/upload/key")
+            else:
+                file = fs.open(f"s3://{bucket}/dir/upload/key", "wb", block_size=4)
+                file.write(b"abcdefgh")
+                file.flush()
+                file.discard()
+                # A discarded write is not committed by the close.
+                with pytest.raises(S3MultipartStateError):
+                    file.close()
+            assert (fs._listing_cache.get_listing(f"{bucket}/dir", "/") is None) is evicted
+        aborted = [
+            c.kwargs["UploadId"]
+            for c in fs.core.call.call_args_list
+            if c.args[0].__name__ == "abort_multipart_upload"
+        ]
+        assert aborted == ["u1", "u2"]
+
+    @pytest.mark.parametrize(
         ("code", "exception"),
         [
             (None, None),
@@ -11685,3 +11776,19 @@ class TestCompressedBuffer:
 
         with mock.patch.dict(compr, {"closing": closing_gzip}):
             assert gzip.decompress(CompressedBuffer.compress(b"a", "closing")) == b"a"
+
+
+def test_file_target_repr_leaves_out_keys_and_data():
+    # GH-1527: the representation, which logs may show, leaves out the
+    # request parameters, which can hold a customer-provided key, and the
+    # buffered data of an append.
+    target = S3FileTarget(
+        path="s3://bucket/key",
+        bucket="bucket",
+        key="key",
+        version_id=None,
+        request_kwargs={"SSECustomerKey": "secret-key"},
+        append_data=b"secret-data",
+    )
+    assert "secret" not in repr(target)
+    assert target.request_kwargs == {"SSECustomerKey": "secret-key"}
