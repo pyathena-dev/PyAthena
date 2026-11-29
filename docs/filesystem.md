@@ -146,9 +146,14 @@ Pairs whose result would depend on the order of the transfers raise `ValueError`
 anything is transferred: two sources of `get`, `put`, `cp`, or `pipe` with the same
 destination, including two paths of one existing local file or one file-like object,
 and a `cp` destination that is another source. A local directory, which `put` skips,
-does not conflict, and neither do two directories that `get` creates at one local path;
-the sources of `get` are looked up for that only when their local paths are the same.
-Local paths that do not exist yet are
+does not conflict, and neither do two directories that `get` creates at one local path.
+A source of `get` that writes a file at a local path that another destination lies below,
+such as the object `key` with the key `key/child`, conflicts; a directory does not. A
+listed key that ends in a slash, such as a folder marker, is a local directory when `get`
+pairs it with a local path, so `get` creates the directory instead of downloading the key;
+into a file-like destination or `outfile`, the key is downloaded. The other sources of `get` are looked up for these checks only when their local paths are
+the same or another destination lies below them, and `get` creates the directories among
+them without looking them up again. Local paths that do not exist yet are
 compared as strings, after `os.path.normcase`, so on a case-insensitive filesystem other
 than Windows, such as the default one of macOS, give `get` destinations that differ by
 more than case. A `cp` of an object onto itself, such as with
@@ -618,11 +623,12 @@ non-empty `VersionId` parameter names when the suffix and `version_id` name none
 names a version, an empty `VersionId` is sent as given, also instead of the version
 that `version_aware` pins. A file opened for writing drops the parameter, which its
 requests do not accept. `get()` passes `version_id` and the parameter to `get_file()`
-for each source, also each one that a glob pattern or `maxdepth` expands, so a source
+for each source that it downloads, also each one that a glob pattern or `maxdepth` expands, so a source
 whose current name is a prefix downloads that version, and one without that version
-raises as `get_file()` does. When one string source is expanded without recursion or
-with `maxdepth`, a name that ends in a slash, such as a folder marker that a glob lists,
-names a local directory and is still left out.
+raises as `get_file()` does. A listed name that ends in a slash, such as a folder marker,
+names a local directory: when one string source is expanded without recursion or with
+`maxdepth`, it is left out, and otherwise `get()` creates its local directory without
+`get_file()` when it pairs it with a local path.
 Only a
 `?versionId=` (or `?versionID=`, `?versionid=`, `?version_id=`) query at the end of a
 path is a version; any other `?` is part of the key. A version ID may end in

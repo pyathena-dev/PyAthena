@@ -47,7 +47,7 @@ from fsspec.implementations.local import LocalFileSystem
 from fsspec.implementations.memory import MemoryFileSystem
 
 import pyathena
-from pyathena.filesystem import register_s3_filesystem
+from pyathena.filesystem import register_s3_filesystem, s3_path_pairing
 from pyathena.filesystem.s3 import (
     CompressedBuffer,
     S3File,
@@ -3710,8 +3710,187 @@ class TestS3FileSystem:
         ):
             fs.get(sources, f"{tmp_path}/out/", recursive=True)
         destinations = {c.args[1] for c in fs.get_file.call_args_list}
-        expected = {f"{tmp_path}/out/{name}" for name in ("data", "f1", "f2")}
+        # GH-1487: the check looked the directories up, so get() creates
+        # their local directory without get_file(), which would look them up
+        # again.
+        expected = {f"{tmp_path}/out/{name}" for name in ("f1", "f2")}
         assert destinations == (set() if conflict else expected)
+        assert (tmp_path / "out" / "data").is_dir() is not conflict
+
+    @pytest.mark.parametrize(
+        ("keys", "rpath", "lpath", "kwargs", "existing"),
+        [
+            # An object and a key below it.
+            ({"k", "k/child"}, "s3://bucket/k", "out/", {"recursive": True}, None),
+            # A key further below, whose parent directory the file would be.
+            ({"k", "k/sub/deep"}, "s3://bucket/k", "out/", {"recursive": True}, None),
+            # The matches of a glob pattern, expanded.
+            ({"k", "k/child"}, "s3://bucket/k*", "out/", {"recursive": True}, None),
+            # Destinations that the caller names, also with a directory
+            # between them that no source names.
+            (
+                {"k", "k/child"},
+                ["s3://bucket/k", "s3://bucket/k/child"],
+                ["out/a", "out/a/b"],
+                {},
+                None,
+            ),
+            (
+                {"k", "k/child"},
+                ["s3://bucket/k", "s3://bucket/k/child"],
+                ["out/a", "out/a/x/b"],
+                {},
+                None,
+            ),
+            # An existing local file at the destination of the object.
+            ({"k", "k/child"}, "s3://bucket/k", "out/", {"recursive": True}, "out/k"),
+            # GH-1467: with a requested version, the directories of a
+            # recursion are downloaded as objects.
+            (
+                {"p/sub/leaf"},
+                "s3://bucket/p",
+                "out/",
+                {"recursive": True, "maxdepth": 1, "version_id": "v1"},
+                None,
+            ),
+        ],
+    )
+    def test_get_file_with_destinations_below_it(
+        self, tmp_path, keys, rpath, lpath, kwargs, existing
+    ):
+        # GH-1487: a download that writes a file at a local path that another
+        # destination lies below raises before any transfer. The downloads
+        # failed midway instead, with FileExistsError or IsADirectoryError
+        # depending on their order.
+        fs = S3FileSystem(
+            key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
+        )
+        _, requests = serve_s3_keys(fs, keys)
+        if existing:
+            (tmp_path / existing).parent.mkdir(parents=True)
+            (tmp_path / existing).write_bytes(b"local")
+        local = (
+            [f"{tmp_path}/{p}" for p in lpath] if isinstance(lpath, list) else f"{tmp_path}/{lpath}"
+        )
+
+        with pytest.raises(ValueError, match="below the destination of a file"):
+            fs.get(rpath, local, **kwargs)
+        assert not [name for name, _ in requests if name == "get_object"]
+        written = sorted(p.relative_to(tmp_path).as_posix() for p in tmp_path.rglob("*"))
+        assert written == (["out", existing] if existing else [])
+        if existing:
+            assert (tmp_path / existing).read_bytes() == b"local"
+
+    @pytest.mark.parametrize(
+        ("keys", "rpath", "local"),
+        [
+            # A folder marker names the local directory of its directory.
+            ({"dir/", "dir/a", "dir/b"}, "s3://bucket/dir", ["dir/", "dir/a", "dir/b"]),
+            ({"dir/", "dir/a", "dir/b"}, "s3://bucket/dir/", ["a", "b"]),
+            # Also a nested one, and the one of an empty directory.
+            (
+                {"dir/", "dir/sub/", "dir/sub/c"},
+                "s3://bucket/dir",
+                ["dir/", "dir/sub/", "dir/sub/c"],
+            ),
+            ({"e/"}, "s3://bucket/e", ["e/"]),
+        ],
+    )
+    def test_get_folder_markers(self, tmp_path, keys, rpath, local):
+        # GH-1487: a listed key that ends in a slash, such as a folder marker
+        # that the S3 console creates, creates its local directory, so it does
+        # not conflict with its directory. It raised "Cannot get several
+        # paths to the same destination.", and for "dir/" IsADirectoryError.
+        fs = S3FileSystem(
+            key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
+        )
+        _, requests = serve_s3_keys(fs, keys)
+
+        fs.get(rpath, f"{tmp_path}/out/", recursive=True)
+        out = tmp_path / "out"
+        assert (
+            sorted(
+                p.relative_to(out).as_posix() + ("/" if p.is_dir() else "") for p in out.rglob("*")
+            )
+            == local
+        )
+        # The markers are not downloaded.
+        assert not [r for name, r in requests if name == "get_object" and r["Key"].endswith("/")]
+
+    def test_get_key_ending_in_a_local_separator(self, tmp_path, monkeypatch):
+        # GH-1487: only a trailing slash makes a listed key a folder marker
+        # in get(), also where the local separator is another character,
+        # such as a backslash on Windows, which names_directory() accepts.
+        monkeypatch.setattr(
+            s3_path_pairing, "trailing_sep", lambda path: path.endswith(("\\", "/"))
+        )
+        fs = S3FileSystem(
+            key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
+        )
+        serve_s3_keys(fs, {"p/name\\"})
+
+        fs.get(
+            "s3://bucket/p",
+            [(tmp_path / "p").as_posix(), (tmp_path / "saved.bin").as_posix()],
+            recursive=True,
+        )
+        assert (tmp_path / "p").is_dir()
+        assert (tmp_path / "saved.bin").read_bytes() == b"aa"
+
+    def test_get_folder_marker_of_an_existing_file(self, tmp_path):
+        # GH-1487: an existing local file and that path with a trailing slash
+        # are one local path, so an object and the folder marker of its name
+        # conflict before the file is overwritten. They were compared as two
+        # destinations, and the marker failed after the download.
+        fs = S3FileSystem(
+            key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
+        )
+        _, requests = serve_s3_keys(fs, {"k", "k/"})
+        (tmp_path / "out").mkdir()
+        (tmp_path / "out" / "k").write_bytes(b"local")
+
+        with pytest.raises(ValueError, match="same destination"):
+            fs.get("s3://bucket/k", f"{tmp_path}/out/", recursive=True)
+        assert not [name for name, _ in requests if name == "get_object"]
+        assert (tmp_path / "out" / "k").read_bytes() == b"local"
+
+    def test_get_versions_of_a_recursion_to_separate_destinations(self, tmp_path):
+        # GH-1467: with a requested version, the directories of a recursion
+        # with maxdepth are downloaded as versions of objects, also to
+        # destinations that the caller names apart.
+        fs = self._make_fs()
+        self._serve_keys(fs, {"p/sub/leaf"})
+        fs.get_file = mock.MagicMock()
+
+        fs.get(
+            "s3://bucket/p",
+            [(tmp_path / "p").as_posix(), (tmp_path / "sub").as_posix()],
+            recursive=True,
+            maxdepth=1,
+            version_id="v1",
+        )
+        assert sorted(
+            (str(c.args[0]), c.args[1], c.kwargs.get("version_id"))
+            for c in fs.get_file.call_args_list
+        ) == [
+            ("bucket/p", (tmp_path / "p").as_posix(), "v1"),
+            ("bucket/p/sub", (tmp_path / "sub").as_posix(), "v1"),
+        ]
+
+    def test_get_looks_up_directories_once(self, tmp_path):
+        # GH-1487: the check looks up the directories that other destinations
+        # lie below, and get() reuses the result instead of letting
+        # get_file() look them up again, so a directory costs the requests
+        # that it did before the check.
+        fs = S3FileSystem(
+            key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
+        )
+        _, requests = serve_s3_keys(fs, {"t/d/f", "t/d/g"})
+
+        fs.get("s3://bucket/t", f"{tmp_path}/out/", recursive=True)
+        lookups = [r["Key"] for name, r in requests if name == "head_object"]
+        assert sorted(k for k in lookups if k in {"t", "t/d"}) == ["t", "t/d"]
+        assert sorted(p.name for p in (tmp_path / "out" / "t" / "d").iterdir()) == ["f", "g"]
 
     @pytest.mark.parametrize(
         "kwargs",
@@ -3742,13 +3921,6 @@ class TestS3FileSystem:
             # which downloads the version of the object of that name. It was
             # left out.
             ("s3://bucket/k*", {"key/child"}, {"version_id": "v1"}, [("bucket/key", "v1")]),
-            # Also the directories of a recursion with maxdepth.
-            (
-                "s3://bucket/p",
-                {"p/sub/leaf"},
-                {"recursive": True, "maxdepth": 1, "version_id": "v1"},
-                [("bucket/p", "v1"), ("bucket/p/sub", "v1")],
-            ),
             # A listed key that ends in a slash, such as a folder marker,
             # names a local directory, which no version is downloaded into.
             ("s3://bucket/**", {"d/"}, {"withdirs": False, "version_id": "v1"}, []),

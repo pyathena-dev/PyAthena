@@ -3474,6 +3474,82 @@ class TestAioS3FileSystem:
         assert not (tmp_path / "unused").exists()
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("keys", "rpath", "lpath", "kwargs"),
+        [
+            # An object and a key below it.
+            ({"k", "k/child"}, "s3://bucket/k", "out/", {"recursive": True}),
+            # Destinations that the caller names.
+            (
+                {"k", "k/child"},
+                ["s3://bucket/k", "s3://bucket/k/child"],
+                ["out/a", "out/a/b"],
+                {},
+            ),
+        ],
+    )
+    async def test_get_file_with_destinations_below_it(self, tmp_path, keys, rpath, lpath, kwargs):
+        # GH-1487: as in S3FileSystem.get(), a download that writes a file at
+        # a local path that another destination lies below raises before any
+        # transfer or local directory. It failed with IsADirectoryError after
+        # creating the directory of the key below the object.
+        fs = AioS3FileSystem(
+            key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
+        )
+        _, requests = serve_s3_keys(fs._sync_fs, keys)
+        local = (
+            [f"{tmp_path}/{p}" for p in lpath] if isinstance(lpath, list) else f"{tmp_path}/{lpath}"
+        )
+
+        with pytest.raises(ValueError, match="below the destination of a file"):
+            await await_bounded(fs._get(rpath, local, **kwargs))
+        assert not [name for name, _ in requests if name == "get_object"]
+        assert list(tmp_path.iterdir()) == []
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("rpath", "local"),
+        [
+            ("s3://bucket/dir", ["dir/", "dir/a", "dir/b"]),
+            ("s3://bucket/dir/", ["a", "b"]),
+        ],
+    )
+    async def test_get_folder_markers(self, tmp_path, rpath, local):
+        # GH-1487: as in S3FileSystem.get(), a folder marker creates the local
+        # directory of its directory, which it does not conflict with. It
+        # raised "Cannot get several paths to the same destination.", and
+        # for "dir/" IsADirectoryError.
+        fs = AioS3FileSystem(
+            key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
+        )
+        _, requests = serve_s3_keys(fs._sync_fs, {"dir/", "dir/a", "dir/b"})
+
+        await await_bounded(fs._get(rpath, f"{tmp_path}/out/", recursive=True))
+        out = tmp_path / "out"
+        assert (
+            sorted(
+                p.relative_to(out).as_posix() + ("/" if p.is_dir() else "") for p in out.rglob("*")
+            )
+            == local
+        )
+        assert not [r for name, r in requests if name == "get_object" and r["Key"].endswith("/")]
+
+    @pytest.mark.asyncio
+    async def test_get_looks_up_directories_once(self, tmp_path):
+        # GH-1487: as in S3FileSystem.get(), _get() reuses the lookups of the
+        # check for the directories instead of letting _get_file() look them
+        # up again.
+        fs = AioS3FileSystem(
+            key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
+        )
+        _, requests = serve_s3_keys(fs._sync_fs, {"t/d/f", "t/d/g"})
+
+        await await_bounded(fs._get("s3://bucket/t", f"{tmp_path}/out/", recursive=True))
+        lookups = [r["Key"] for name, r in requests if name == "head_object"]
+        assert sorted(k for k in lookups if k in {"t", "t/d"}) == ["t", "t/d"]
+        assert sorted(p.name for p in (tmp_path / "out" / "t" / "d").iterdir()) == ["f", "g"]
+
+    @pytest.mark.asyncio
     async def test_get_uncreatable_directory_fails_first(self, tmp_path):
         # GH-1425: as in fsspec's _get(), the parent directories of the local
         # paths are created before any download, so a directory that cannot
