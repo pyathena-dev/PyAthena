@@ -729,15 +729,18 @@ class AioS3FileSystem(AsyncFileSystem):
         no coroutine unawaited. The first failure that counts, in the order
         the tasks end, starts no further task, cancels the running ones once,
         and is raised once they have ended. A task that is cancelled other
-        than by the batch fails with ``asyncio.CancelledError``, which always
-        counts.
+        than by the batch fails with ``asyncio.CancelledError``, and a stop,
+        ``concurrent.futures.CancelledError``, always counts, as in
+        :meth:`S3FileSystem._run_batch`.
 
         A cancellation of the batch cancels the running tasks, except those
         that are already being cancelled, as the shutdown of the event loop
         with ``asyncio.run()`` cancels every task, so that their own waits
         are not stopped, and is raised once they have ended. A cancellation
         during the wait after a failure is raised in its place once the
-        tasks have ended; a repeated cancellation stops the wait.
+        tasks have ended; a repeated cancellation stops the wait. The
+        outcomes are dropped when the batch fails, so that the error does
+        not keep them, such as the bodies of reads.
 
         Args:
             fn: Returns the coroutine of an item.
@@ -750,31 +753,40 @@ class AioS3FileSystem(AsyncFileSystem):
         Returns:
             The outcomes of the items, in their order, with no failure.
         """
+        current = asyncio.current_task()
+        # The cancellations of the calling task before the batch, which a
+        # caller may have handled without uncancel().
+        baseline = current.cancelling() if current is not None else 0
+
+        def retrieve(task: asyncio.Task[T]) -> None:
+            """Retrieve the error of an ended task, so that asyncio does not log it.
+
+            Args:
+                task: The task.
+            """
+            if not task.cancelled():
+                task.exception()
 
         async def end(tasks: list[asyncio.Task[T]]) -> None:
             """Cancel the tasks that have not ended, and wait for them.
 
             Args:
                 tasks: The tasks whose outcomes have not been taken. Their
-                    errors are retrieved, so that asyncio does not log them.
+                    errors are retrieved when they end, also after a
+                    repeated cancellation has stopped the wait.
             """
             for task in tasks:
+                task.add_done_callback(retrieve)
                 if not task.done() and not task.cancelling():
                     task.cancel()
             cancelled: asyncio.CancelledError | None = None
-            try:
-                while pending := [task for task in tasks if not task.done()]:
-                    try:
-                        await asyncio.wait(pending)
-                    except asyncio.CancelledError as e:
-                        current = asyncio.current_task()
-                        if current is None or current.cancelling() > 1:
-                            raise
-                        cancelled = e
-            finally:
-                for task in tasks:
-                    if task.done() and not task.cancelled():
-                        task.exception()
+            while pending := [task for task in tasks if not task.done()]:
+                try:
+                    await asyncio.wait(pending)
+                except asyncio.CancelledError as e:
+                    if current is None or current.cancelling() > baseline + 1:
+                        raise
+                    cancelled = e
             if cancelled is not None:
                 raise cancelled
 
@@ -793,11 +805,15 @@ class AioS3FileSystem(AsyncFileSystem):
                         raise asyncio.CancelledError(f"A task of the batch was cancelled: {task}")
                     error = task.exception()
                     if error is not None and (
-                        not isinstance(error, Exception) or counts is None or counts(error)
+                        not isinstance(error, Exception)
+                        or isinstance(error, CancelledError)
+                        or counts is None
+                        or counts(error)
                     ):
                         raise error
                     outcomes[running.pop(task)] = task.result() if error is None else error
         except BaseException:
+            outcomes.clear()
             await end(list(running))
             raise
         return S3MapResult(outcomes, None)
@@ -876,7 +892,8 @@ class AioS3FileSystem(AsyncFileSystem):
         """Move files from one S3 location to another.
 
         Runs :meth:`_mv`; fsspec does not provide the synchronous wrapper of
-        ``_mv``.
+        ``_mv``. A failed copy starts no further one and is raised once the
+        running copies have ended; nothing is deleted.
 
         Args:
             path1: Source S3 path, glob pattern, or list of paths.
@@ -884,11 +901,13 @@ class AioS3FileSystem(AsyncFileSystem):
                 list.
             recursive: Whether to move the directories with their contents.
             maxdepth: Maximum depth of a recursive move.
-            batch_size: Number of copies to run at the same time.
+            batch_size: Number of copies to run at the same time, as in
+                :meth:`S3FileSystem.mv`.
             **kwargs: Additional S3 copy parameters.
 
         Raises:
-            ValueError: If the move has conflicting paths.
+            ValueError: If the move has conflicting paths, or ``batch_size``
+                is neither positive, -1, nor None, before any request.
             OSError: If bucket versioning cannot be read.
         """
         sync(
@@ -1273,7 +1292,7 @@ class AioS3FileSystem(AsyncFileSystem):
                 request.
         """
         limit = self._sync_fs._batch_limit(batch_size)
-        items = self._sync_fs._pipe_items(path, value)
+        items, _ = self._sync_fs._pipe_items(path, value)
         concurrency = min(limit, len(items))
         pipe_kwargs = self._sync_fs._batch_kwargs(concurrency, kwargs)
 
@@ -1388,8 +1407,8 @@ class AioS3FileSystem(AsyncFileSystem):
 
         Args:
             paths: List of S3 paths.
-            starts: Start offset of each range, as a list, a tuple or
-                another iterable, or one for all of them.
+            starts: Start offset of each range, as a list, a tuple, or
+                another sequence, or one for all of them.
             ends: End offset of each range, as the starts, or one for all of
                 them.
             max_gap: Not supported; must be None.

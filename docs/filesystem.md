@@ -132,7 +132,7 @@ transfer's thread, so a `batch_size` larger than `max_workers` sends that many r
 at once.
 As with fsspec's `AsyncFileSystem`, the mapping of `pipe` may be any object other than a
 string with an `items()` method, such as a `dict` or a `types.MappingProxyType`, and the
-starts and ends of `cat_ranges` may be lists, tuples, or other iterables with one offset
+starts and ends of `cat_ranges` may be lists, tuples, or other sequences with one offset
 per path, or one offset for all of them.
 `cat` of a single path that is not expanded returns its bytes and raises the error of its
 read whatever `on_error` is; a list of one path, or a pattern, returns a dict.

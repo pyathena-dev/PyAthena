@@ -3035,6 +3035,79 @@ class TestAioS3FileSystem:
         assert sorted(name for name, _ in aio_requests) == sorted(name for name, _ in sync_requests)
 
     @pytest.mark.asyncio
+    async def test_batch_failure_wait_outlasts_one_cancellation(self):
+        # GH-1456: a cancellation during the wait for the running calls after
+        # a failure is raised once they have ended; only a repeated one stops
+        # the wait. This holds also in a task that handled an earlier
+        # cancellation without uncancel(), whose cancellations are counted
+        # from the start of the batch.
+        fs = AioS3FileSystem(client=mock_client(), skip_instance_cache=True)
+        started, stopping, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+        ended = []
+
+        async def pipe_file(path, value, **kwargs):
+            if path.endswith("/a"):
+                await started.wait()
+                raise ValueError("failed")
+            started.set()
+            try:
+                await asyncio.sleep(EVENT_TIMEOUT)
+            except asyncio.CancelledError:
+                stopping.set()
+                await release.wait()
+                ended.append(path)
+                raise
+
+        fs._pipe_file = pipe_file
+
+        async def batch():
+            asyncio.current_task().cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await asyncio.sleep(0)
+            await fs._pipe({"s3://bucket/b": b"b", "s3://bucket/a": b"a"})
+
+        task = asyncio.ensure_future(batch())
+        await await_bounded(stopping.wait())
+        task.cancel()
+        done, _ = await asyncio.wait([task], timeout=0.1)
+        assert not done
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await await_bounded(task)
+        assert ended == ["bucket/b"]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("method", "on_error"), [("_cat", "omit"), ("_cat", "return"), ("_cat_ranges", "return")]
+    )
+    async def test_batch_stop_is_not_kept_by_on_error(self, method, on_error):
+        # GH-1456: a stopped call, which raises
+        # concurrent.futures.CancelledError, stops the batch also when
+        # on_error keeps the errors of the reads, as in S3FileSystem.
+        fs = AioS3FileSystem(client=mock_client(), skip_instance_cache=True)
+        paths = ["bucket/a", "bucket/b"]
+        fs._sync_fs._cat_targets = lambda path, recursive=False, **kwargs: (
+            dict(zip(paths, paths, strict=True)),
+            {},
+            True,
+        )
+        reads = []
+
+        async def cat_file(path, start=None, end=None, **kwargs):
+            reads.append(path)
+            raise CancelledError("stopped")
+
+        fs._cat_file = cat_file
+        batch = (
+            fs._cat(paths, on_error=on_error, batch_size=1)
+            if method == "_cat"
+            else fs._cat_ranges(paths, 0, 1, on_error=on_error, batch_size=1)
+        )
+        with pytest.raises(CancelledError, match="stopped"):
+            await batch
+        assert reads == ["bucket/a"]
+
+    @pytest.mark.asyncio
     @pytest.mark.parametrize(
         ("operation", "batch_size"),
         [

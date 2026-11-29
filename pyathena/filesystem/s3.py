@@ -3951,8 +3951,8 @@ class S3FileSystem(AbstractFileSystem):
                 neither positive, -1, nor None.
         """
         limit = self._batch_limit(batch_size)
-        items = self._pipe_items(path, value)
-        if isinstance(stringify_path(path), str):
+        items, mapping = self._pipe_items(path, value)
+        if not mapping:
             # A single path, which is written without a batch.
             self.pipe_file(*items[0], **kwargs)
             return
@@ -3971,7 +3971,7 @@ class S3FileSystem(AbstractFileSystem):
 
         self._run_batch(pipe_item, items, concurrency)
 
-    def _pipe_items(self, path: Any, value: Any = None) -> list[tuple[str, Any]]:
+    def _pipe_items(self, path: Any, value: Any = None) -> tuple[list[tuple[str, Any]], bool]:
         """Return the paths and values that ``pipe()`` writes.
 
         Args:
@@ -3982,7 +3982,8 @@ class S3FileSystem(AbstractFileSystem):
             value: The value of a single path.
 
         Returns:
-            The paths without the protocol, and their values.
+            The paths without the protocol, and their values; and whether
+            ``path`` is a mapping.
 
         Raises:
             ValueError: If ``path`` is neither a path nor a mapping, or two
@@ -3992,11 +3993,11 @@ class S3FileSystem(AbstractFileSystem):
             path = stringify_path(path)
             if not isinstance(path, str):
                 raise ValueError("path must be a str or a mapping")
-            return [(self._strip_protocol(path), value)]
+            return [(self._strip_protocol(path), value)], False
         items = [(self._strip_protocol(k), v) for k, v in path.items()]
         if len({k for k, _ in items}) != len(items):
             raise ValueError("Cannot pipe several values to the same destination.")
-        return items
+        return items, True
 
     def pipe_file(
         self,
@@ -4226,8 +4227,8 @@ class S3FileSystem(AbstractFileSystem):
         """Return the path, start and end of each range that ``cat_ranges()`` reads.
 
         As in fsspec's ``AsyncFileSystem._cat_ranges()``, a start or an end
-        that is not iterable is the same for every path; an iterable one,
-        such as a list or a tuple, gives one for each path.
+        that is not iterable is the same for every path; a sequence, such as
+        a list or a tuple, gives one for each path.
 
         Args:
             paths: The ``paths`` argument of ``cat_ranges()``.
@@ -4263,14 +4264,14 @@ class S3FileSystem(AbstractFileSystem):
         As fsspec's ``cat_ranges()``, except that the ranges are read in
         parallel with ``cat_file()``, as ``copy()`` copies its files, and
         that, as in fsspec's ``AsyncFileSystem._cat_ranges()``, the starts or
-        the ends may be any iterable, such as a tuple. Unless ``on_error`` is
+        the ends may be any sequence, such as a tuple. Unless ``on_error`` is
         ``"return"``, an error starts no further read and is raised once the
         running reads have ended.
 
         Args:
             paths: The S3 paths, one per range.
-            starts: The start offset of each range, as a list, a tuple or
-                another iterable, or one for all of them.
+            starts: The start offset of each range, as a list, a tuple, or
+                another sequence, or one for all of them.
             ends: The end offset of each range, as the starts, or one for
                 all of them.
             max_gap: Not supported; must be None.
