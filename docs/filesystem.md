@@ -313,7 +313,9 @@ use parts large enough to stay within the limit.
 `cp` copies an object larger than 5 GiB with a multipart upload instead of a single
 CopyObject request, with the same result as CopyObject. If HeadObject reports a size
 of at most 5 GiB when the copy starts, for example because the size that `cp` found
-came from a cached listing, the object is copied with CopyObject instead. CopyObject parameters given as
+came from a cached listing, the object is copied with CopyObject instead. If CopyObject
+rejects a source with `InvalidRequest` because it has grown past 5 GiB since its size
+was cached, `cp` looks it up again and copies it with a multipart upload. CopyObject parameters given as
 keyword arguments are sent to the multipart requests that accept them, such as
 `CopySourceIfMatch` to each part copy. With the default `COPY` value of
 `MetadataDirective`, `TaggingDirective`, and `AnnotationDirective`, the content headers
@@ -325,8 +327,13 @@ copying the annotations needs `s3:ListObjectAnnotations` and `s3:GetObjectAnnota
 the source and `s3:PutObjectAnnotation` on the destination. A source without a
 `?versionId=` suffix whose HeadObject reports a version ID other than `null` is copied
 from that version, which needs `s3:GetObjectVersion` and, to copy the tags,
-`s3:GetObjectVersionTagging` on the source. A `null` version is not pinned. The annotations are listed before anything is written and copied after the
-upload completes, so the destination exists without them until the last one is
+`s3:GetObjectVersionTagging` on the source. A source without a version, or with the
+`null` version, is copied on the condition of the ETag that HeadObject reported: each
+part copy is sent with `CopySourceIfMatch`, and a part copy that finds the source
+replaced fails the copy and aborts its multipart upload. A `CopySourceIfMatch` or
+`CopySourceIfUnmodifiedSince` given as a keyword argument is sent instead. The tags are
+read and the annotations listed before anything is written; each annotation is read from
+the source and copied after the upload completes, so the destination exists without them until the last one is
 written. If an annotation fails to copy, the error is raised and the destination is
 kept. A failed part copy aborts the multipart upload. So does an interrupt, or the
 cancellation of an `AioS3FileSystem` copy, including one by the shutdown of the event
@@ -557,8 +564,9 @@ to 24 times before the operation raises the error, or up to 40 times with botoco
 earlier than 1.44.0. The waits of the policy, which add up to 127 seconds plus jitter,
 come on top of botocore's own.
 
-A request body given as a stream, such as `S3Core.put_object(path, Body=file)`, is sent
-from the position where the call found it on each attempt of the policy. A stream whose
+A request body given as a stream, such as `S3Core.put_object(path, Body=file)` or the
+`AnnotationPayload` of a PutObjectAnnotation sent with `S3Core.call()`, is sent from
+the position where the call found it on each attempt of the policy. A stream whose
 position cannot be read with `tell()` and restored with `seek()` is sent without the
 retries of the policy.
 
@@ -967,7 +975,8 @@ make before uploading.
 `copy_object()` copies an object with one CopyObject request, which accepts objects
 up to `MULTIPART_UPLOAD_MAX_PART_SIZE`. For a larger object, `plan_multipart_copy()`
 reads the source and returns an `S3MultipartCopyPlan`: the version to copy, the byte
-ranges of the parts, the parameters of each multipart upload request, and the
+ranges of the parts, the parameters of each multipart upload request (with
+`CopySourceIfMatch` on the ETag of a source without a version to pin), and the
 annotations to copy, so that the multipart upload writes the metadata, tags and
 annotations that CopyObject would. It sends HeadObject, then GetObjectTagging and
 ListObjectAnnotations unless the directives or the source exclude them, and writes

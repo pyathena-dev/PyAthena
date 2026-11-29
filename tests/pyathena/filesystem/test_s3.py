@@ -2206,6 +2206,9 @@ class TestS3FileSystem:
         # A version of an object cannot be written.
         with pytest.raises(ValueError):  # noqa: PT011
             fs.touch("s3://bucket/key?versionId=v1")
+        # GH-1522: nor a bucket, which is not looked up first.
+        with pytest.raises(ValueError, match="Cannot touch the bucket"):
+            fs.touch("s3://bucket", truncate=False)
         fs.core.call.assert_not_called()
 
     def test_touch_no_truncate_lookup(self):
@@ -2227,11 +2230,39 @@ class TestS3FileSystem:
         sse_c = {"SSECustomerAlgorithm": "AES256", "SSECustomerKey": "k" * 32}
 
         fs.touch("s3://bucket/dir", truncate=False, **sse_c)
+        # GH-1522: one HeadObject of the key as written decides.
+        assert [name for name, _ in requests] == ["head_object", "put_object"]
         heads = [request for name, request in requests if name == "head_object"]
-        assert heads
         assert all(request.items() >= sse_c.items() for request in heads)
         (put,) = [request for name, request in requests if name == "put_object"]
-        assert put == {"Bucket": "bucket", "Key": "dir", **sse_c}
+        assert put == {"Bucket": "bucket", "Key": "dir", "IfNoneMatch": "*", **sse_c}
+
+    @pytest.mark.parametrize("exists", [True, False], ids=["existing", "created_after_lookup"])
+    def test_touch_no_truncate_keeps_object(self, exists):
+        # GH-1522: touch(truncate=False) looks the object up without a cached
+        # listing, which can predate an object created since, and sends
+        # PutObject on the condition that no object exists, so that one
+        # created after the lookup is not replaced either.
+        fs = self._make_fs()
+        fs._listing_cache.put_listing("bucket/dir", "/", [self._file_object("dir/other")])
+        requests = self._record_requests(
+            fs,
+            precondition_failed=not exists,
+            exists=exists,
+            responses={"list_objects_v2": lambda request: {"KeyCount": 0}},
+        )
+
+        with pytest.raises(ValueError, match="existing file"):
+            fs.touch("s3://bucket/dir/new", truncate=False)
+        # The lookup that found the object, or the 412, replaces what the
+        # stale cached listing says; exists() reuses that lookup.
+        if exists:
+            assert fs.exists("s3://bucket/dir/new")
+        else:
+            assert fs._listing_cache.get_listing("bucket/dir", "/") is None
+        head = ("head_object", {"Bucket": "bucket", "Key": "dir/new"})
+        put = ("put_object", {"Bucket": "bucket", "Key": "dir/new", "IfNoneMatch": "*"})
+        assert requests == ([head] if exists else [head, put])
 
     def test_touch_no_truncate_folder_marker(self):
         # GH-1372: touch() writes the key as written, so an object at a key
@@ -4572,6 +4603,70 @@ class TestS3FileSystem:
         with pytest.raises(PermissionError):
             fs.cp_file("s3://bucket/src", "s3://bucket/dst")
         assert fs._listing_cache.get_lookup(S3Path("bucket", "dst"), {}) is None
+
+    @pytest.mark.parametrize(
+        ("code", "lookup", "multipart"),
+        [
+            # A source that outgrew CopyObject since its size was cached is
+            # looked up again, without the cache, and copied with parts,
+            ("InvalidRequest", S3Core.MULTIPART_UPLOAD_MAX_PART_SIZE + 1, True),
+            # while another InvalidRequest is raised, also when the lookup
+            # fails, and another error is raised without a lookup.
+            ("InvalidRequest", 1, False),
+            ("InvalidRequest", FileNotFoundError("src"), False),
+            (
+                "InvalidRequest",
+                botocore.exceptions.EndpointConnectionError(endpoint_url="x"),
+                False,
+            ),
+            ("AccessDenied", None, False),
+        ],
+        ids=["outgrown", "small", "lookup_failed", "lookup_unreachable", "other_error"],
+    )
+    def test_cp_file_source_outgrown(self, code, lookup, multipart):
+        # GH-1522: the size that chose CopyObject can come from the listing
+        # cache and predate an overwrite of the source.
+        fs = self._make_fs()
+        cached = self._file_object("src")
+        cached.size = 1
+        lookups = [cached]
+        if isinstance(lookup, int):
+            lookups.append(self._file_object("src"))
+            lookups[1].size = lookup
+        elif lookup is not None:
+            lookups.append(lookup)
+        fs._info_entry = mock.MagicMock(side_effect=lookups)
+        error = botocore.exceptions.ClientError(
+            {"Error": {"Code": code, "Message": code}, "ResponseMetadata": {"HTTPStatusCode": 400}},
+            "CopyObject",
+        )
+
+        def copy_object(*args, **kwargs):
+            raise S3ClientError(error).os_error from error
+
+        fs.core.copy_object = mock.MagicMock(side_effect=copy_object)
+        fs._copy_object_with_multipart_upload = mock.MagicMock()
+
+        if multipart:
+            fs.cp_file("s3://bucket/src", "s3://bucket/dst", RequestPayer="requester")
+            fs._copy_object_with_multipart_upload.assert_called_once_with(
+                S3Path("bucket", "src"),
+                S3Path("bucket", "dst"),
+                max_workers=None,
+                block_size=None,
+                RequestPayer="requester",
+            )
+        else:
+            with pytest.raises(OSError, match=code) as raised:
+                fs.cp_file("s3://bucket/src", "s3://bucket/dst", RequestPayer="requester")
+            # CopyObject's own error, not one of the lookup.
+            assert raised.value.__cause__ is error
+            fs._copy_object_with_multipart_upload.assert_not_called()
+        assert fs._info_entry.call_args_list[1:] == (
+            [mock.call(S3Path("bucket", "src"), refresh=True, RequestPayer="requester")]
+            if lookup is not None
+            else []
+        )
 
     @pytest.mark.parametrize("size", [0, 10])
     def test_copy_object_with_multipart_upload_small_head_object_size(self, size):

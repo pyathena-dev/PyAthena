@@ -21,6 +21,7 @@ from urllib.parse import urlencode
 
 import botocore.exceptions
 from botocore.client import BaseClient
+from botocore.model import OperationModel
 
 from pyathena.filesystem.s3_errors import S3ClientError
 
@@ -82,7 +83,12 @@ class S3MultipartCopyPlan:
             copy, with an exclusive end, in part-number order.
         create_params: The parameters of CreateMultipartUpload, with the
             metadata and the tags that CopyObject would write.
-        part_params: The parameters of each UploadPartCopy.
+        part_params: The parameters of each UploadPartCopy. For a source
+            without a pinned version whose HeadObject reported an ETag, they
+            include ``CopySourceIfMatch`` on that ETag unless a condition
+            that it would override is given (see
+            :meth:`S3Core.plan_multipart_copy`). The core adds its
+            ``request_kwargs`` when it sends each request.
         complete_params: The parameters of CompleteMultipartUpload.
         abort_params: The parameters of AbortMultipartUpload.
         annotations: The names of the annotations to copy; empty if the
@@ -290,11 +296,26 @@ class S3Core:
             that is not an S3 API operation, such as
             ``generate_presigned_url``.
         """
-        operation = self._client.meta.method_to_api_mapping.get(method)
-        if not params or operation is None:
+        model = self._operation_model(method) if params else None
+        if model is None:
             return {}
-        members = self._client.meta.service_model.operation_model(operation).input_shape.members
+        members = model.input_shape.members
         return {k: v for k, v in params.items() if k in members}
+
+    def _operation_model(self, method: str) -> OperationModel | None:
+        """Return the model of the S3 operation of a client method.
+
+        Args:
+            method: The name of the client method, such as ``get_object``.
+
+        Returns:
+            The operation model, or None for a method that is not an S3 API
+            operation, such as ``generate_presigned_url``.
+        """
+        operation = self._client.meta.method_to_api_mapping.get(method)
+        if operation is None:
+            return None
+        return self._client.meta.service_model.operation_model(operation)
 
     def call(self, method: str | Callable[..., Any], **request) -> dict[str, Any]:
         """Send a request with the retry policy and translate its errors.
@@ -306,12 +327,15 @@ class S3Core:
         A callable whose ``__name__`` is not that of a client method is sent
         without them.
 
-        A ``Body`` that is a stream, given to the call or bound by a
-        ``functools.partial``, is sent from the position where the call found
-        it on each attempt of the policy. One whose position cannot be read
-        with ``tell()`` and restored with ``seek()`` is sent once, without the
-        retries of the policy, since a retry would send only the rest of the
-        stream.
+        The streamed payload of the operation, if given as a stream to the
+        call or bound by a ``functools.partial``, is sent from the position
+        where the call found it on each attempt of the policy: the ``Body``
+        of PutObject and UploadPart, the ``AnnotationPayload`` of
+        PutObjectAnnotation, or the ``Body`` of a callable that is not a
+        client method. One whose
+        position cannot be read with ``tell()`` and restored with ``seek()``
+        is sent once, without the retries of the policy, since a retry would
+        send only the rest of the stream.
 
         Args:
             method: The name of the client method, or the method itself.
@@ -339,11 +363,13 @@ class S3Core:
         while isinstance(target, functools.partial):
             bound = {**target.keywords, **bound}
             target = target.func
+        name = getattr(target, "__name__", "")
         if self._request_kwargs:
-            params = self.operation_params(getattr(target, "__name__", ""), self._request_kwargs)
+            params = self.operation_params(name, self._request_kwargs)
             request.update({k: v for k, v in params.items() if k not in request and k not in bound})
         config, send = self._retry_config, func
-        body = request["Body"] if "Body" in request else bound.get("Body")
+        payload = self._streamed_payload_name(name)
+        body = request[payload] if payload in request else bound.get(payload)
         if body is not None and hasattr(body, "read"):
             try:
                 position = body.tell()
@@ -366,13 +392,31 @@ class S3Core:
             raise
         return cast(dict[str, Any], response)
 
+    def _streamed_payload_name(self, method: str) -> str:
+        """Return the name of the streamed payload of a client method.
+
+        Args:
+            method: The name of the client method, such as ``put_object``.
+
+        Returns:
+            The member of the operation's input that botocore streams, such
+            as ``AnnotationPayload`` for PutObjectAnnotation, or ``Body`` for
+            an operation without one or a callable that is not a client
+            method.
+        """
+        model = self._operation_model(method)
+        if model is None or not model.has_streaming_input:
+            return "Body"
+        return cast(str, model.input_shape.serialization["payload"])
+
     @staticmethod
     def _send_rewound(func: Callable[..., Any], body: Any, position: int, **request) -> Any:
-        """Rewind the stream body of a request and send the request.
+        """Rewind the streamed payload of a request and send the request.
 
         Args:
             func: The client method.
-            body: The stream that the request sends as its ``Body``.
+            body: The stream that the request sends as its streamed payload,
+                such as its ``Body``.
             position: The position to rewind the stream to.
             **request: The request parameters.
 
@@ -948,10 +992,16 @@ class S3Core:
         The source is read with HeadObject. Without a version in the path, a
         version ID other than ``null`` that it reports is the version to
         copy, so that the parts, the tags and the annotations come from the
-        same object even if the source is replaced during the copy. A
-        ``null`` version, which a write can replace, is not pinned. If the
-        reported size fits in a single CopyObject request, nothing else is
-        read and the plan says so.
+        same object even if the source is replaced during the copy. Otherwise,
+        including for a ``null`` version, which a write can replace, each part
+        is copied with ``CopySourceIfMatch`` on the ETag that HeadObject
+        reported, so that a part copy that finds the source replaced fails
+        the copy. A
+        ``CopySourceIfMatch`` or ``CopySourceIfUnmodifiedSince`` of
+        ``params`` or ``request_kwargs`` is sent instead. The tags are read and the annotations
+        listed now; :meth:`copy_object_annotation` reads each annotation
+        after the upload completes. If the reported size fits in a single
+        CopyObject request, nothing else is read and the plan says so.
 
         No multipart request accepts the directives of CopyObject, so the
         plan applies them as CopyObject does. With the COPY metadata
@@ -1010,6 +1060,8 @@ class S3Core:
             raise ValueError(f"Invalid AnnotationDirective: {annotation_directive}.")
 
         source_params = self.copy_source_params(params)
+        # The parameters of the copy, and the request_kwargs added to them.
+        given = self._request_kwargs.keys() | params.keys()
         _logger.debug(f"Head object to copy: {source.uri}")
         head = self.head_object(source, **self.operation_params("head_object", source_params))
         if head.content_length is None:
@@ -1066,18 +1118,24 @@ class S3Core:
                 )
             )
             if annotation_directive == "COPY"
-            # The parameters of the copy, or the request_kwargs added to it.
-            and "CopySourceSSECustomerAlgorithm" not in {**self._request_kwargs, **params}
+            and "CopySourceSSECustomerAlgorithm" not in given
             and not source.is_directory_bucket
             else ()
         )
+        part_params = self.operation_params("upload_part_copy", params)
+        if (
+            source.version_id in (None, "null")
+            and head.etag
+            and given.isdisjoint({"CopySourceIfMatch", "CopySourceIfUnmodifiedSince"})
+        ):
+            part_params["CopySourceIfMatch"] = head.etag
         return S3MultipartCopyPlan(
             source=source,
             destination=destination,
             size=head.content_length,
             ranges=ranges,
             create_params=create_params,
-            part_params=self.operation_params("upload_part_copy", params),
+            part_params=part_params,
             complete_params=self.operation_params("complete_multipart_upload", params),
             abort_params=self.operation_params("abort_multipart_upload", params),
             annotations=annotations,
