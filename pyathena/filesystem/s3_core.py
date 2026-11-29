@@ -66,11 +66,13 @@ class S3MultipartCopyPlan:
     """The requests of a copy with a multipart upload, as CopyObject copies.
 
     :meth:`S3Core.plan_multipart_copy` reads the source and builds the plan;
-    the caller schedules the requests: CreateMultipartUpload with
-    ``create_params``, one UploadPartCopy per range with ``part_params``,
-    then CompleteMultipartUpload with ``complete_params``, or
-    AbortMultipartUpload with ``abort_params`` after a failure, and finally
-    the copy of each annotation with :meth:`S3Core.copy_object_annotation`.
+    the caller schedules the requests, through
+    ``core.with_request_kwargs(plan.request_kwargs)``: CreateMultipartUpload
+    with ``create_params``, one UploadPartCopy per range with
+    ``part_params``, then CompleteMultipartUpload with ``complete_params``,
+    or AbortMultipartUpload with ``abort_params`` after a failure, and
+    finally the copy of each annotation with
+    :meth:`S3Core.copy_object_annotation`.
     If ``fits_single_request`` is true, the source is copied with
     :meth:`S3Core.copy_object` instead, and ``ranges``, the parameters and
     ``annotations`` are empty.
@@ -88,14 +90,17 @@ class S3MultipartCopyPlan:
             without a pinned version whose HeadObject reported an ETag, they
             include ``CopySourceIfMatch`` on that ETag unless a condition
             that it would override is given (see
-            :meth:`S3Core.plan_multipart_copy`). The core adds its
-            ``request_kwargs`` when it sends each request.
+            :meth:`S3Core.plan_multipart_copy`).
         complete_params: The parameters of CompleteMultipartUpload.
         abort_params: The parameters of AbortMultipartUpload.
         annotations: The names of the annotations to copy; empty if the
             directive excludes them or the source cannot have any.
         fits_single_request: Whether the source fits in a single CopyObject
             request.
+        request_kwargs: The ``request_kwargs`` of the core that planned the
+            copy, without the fields that the directives copy from the
+            source, for the core that sends the requests of the plan, which
+            adds those that each operation accepts.
     """
 
     source: S3Path
@@ -111,6 +116,7 @@ class S3MultipartCopyPlan:
     abort_params: Mapping[str, Any] = field(default_factory=dict, repr=False)
     annotations: tuple[str, ...] = ()
     fits_single_request: bool = False
+    request_kwargs: Mapping[str, Any] = field(default_factory=dict, repr=False)
 
 
 # The parameters of a copy that authorize the access to its source, and their
@@ -1191,9 +1197,12 @@ class S3Core:
             raise ValueError(f"Cannot write to a version: {destination.uri}.")
         block_size = block_size if block_size else self.MULTIPART_UPLOAD_MAX_PART_SIZE
         self.check_block_size(block_size)
-        metadata_directive = params.get("MetadataDirective", "COPY")
-        tagging_directive = params.get("TaggingDirective", "COPY")
-        annotation_directive = params.get("AnnotationDirective", "COPY")
+        # The parameters of the copy, and the request_kwargs added to them,
+        # as CopyObject would receive them.
+        given = {**self._request_kwargs, **params}
+        metadata_directive = given.get("MetadataDirective", "COPY")
+        tagging_directive = given.get("TaggingDirective", "COPY")
+        annotation_directive = given.get("AnnotationDirective", "COPY")
         if metadata_directive not in ("COPY", "REPLACE"):
             raise ValueError(f"Invalid MetadataDirective: {metadata_directive}.")
         if tagging_directive not in ("COPY", "REPLACE"):
@@ -1201,12 +1210,11 @@ class S3Core:
         if annotation_directive not in ("COPY", "EXCLUDE"):
             raise ValueError(f"Invalid AnnotationDirective: {annotation_directive}.")
 
-        # The parameters of the copy, and the request_kwargs added to them;
-        # the source is read with their copy-source parameters.
-        given = {**self._request_kwargs, **params}
-        source_params = self.copy_source_params(given)
+        # The source is read with the copy-source parameters only, under the
+        # names of the reads, and not with those of the destination.
+        source_core = self.with_request_kwargs(self.copy_source_params(given))
         _logger.debug(f"Head object to copy: {source.uri}")
-        head = self.head_object(source, **self.operation_params("head_object", source_params))
+        head = source_core.head_object(source)
         if head.content_length is None:
             raise ValueError(f"HeadObject reported no size for {source.uri}.")
         if not source.version_id and head.version_id and head.version_id != "null":
@@ -1221,9 +1229,13 @@ class S3Core:
             )
 
         request = dict(params)
+        # The defaults of the requests, without the fields that a COPY
+        # directive takes from the source.
+        defaults = dict(self._request_kwargs)
         if metadata_directive == "COPY":
             for name in self._COPY_METADATA_PARAMS:
                 request.pop(name, None)
+                defaults.pop(name, None)
             copied = {
                 "CacheControl": head.cache_control,
                 "ContentDisposition": head.content_disposition,
@@ -1236,12 +1248,11 @@ class S3Core:
             request.update({k: v for k, v in copied.items() if v is not None})
         if tagging_directive == "COPY":
             request.pop("Tagging", None)
+            defaults.pop("Tagging", None)
             # Directory buckets do not support GetObjectTagging, and their
             # objects have no tags.
             if not source.is_directory_bucket:
-                tags = self.get_object_tagging(
-                    source, **self.operation_params("get_object_tagging", source_params)
-                )
+                tags = source_core.get_object_tagging(source)
                 if tags:
                     request.update({"Tagging": urlencode(tags)})
         copy_params = self.operation_params("copy_object", request)
@@ -1255,11 +1266,7 @@ class S3Core:
         # The annotations are listed before the caller writes anything, so
         # that a missing permission fails first.
         annotations = (
-            tuple(
-                self.list_object_annotations(
-                    source, **self.operation_params("list_object_annotations", source_params)
-                )
-            )
+            tuple(source_core.list_object_annotations(source))
             if annotation_directive == "COPY"
             and "CopySourceSSECustomerAlgorithm" not in given
             and not source.is_directory_bucket
@@ -1282,6 +1289,7 @@ class S3Core:
             complete_params=self.operation_params("complete_multipart_upload", params),
             abort_params=self.operation_params("abort_multipart_upload", params),
             annotations=annotations,
+            request_kwargs=defaults,
         )
 
     def list_object_annotations(self, path: S3Path, **params) -> list[str]:
@@ -1365,13 +1373,12 @@ class S3Core:
         if source.version_id:
             get_request.update({"VersionId": source.version_id})
         _logger.debug(f"Copy object annotation {name} from {source.uri} to {destination.uri}.")
-        response = self.call(
-            self._client.get_object_annotation,
-            **self.operation_params(
-                "get_object_annotation", self.copy_source_params({**self._request_kwargs, **params})
-            ),
-            **get_request,
+        # The source is read with the copy-source parameters only (see
+        # plan_multipart_copy()).
+        source_core = self.with_request_kwargs(
+            self.copy_source_params({**self._request_kwargs, **params})
         )
+        response = source_core.call(source_core.client.get_object_annotation, **get_request)
         put_request: dict[str, Any] = {
             "Bucket": destination.bucket,
             "Key": destination.key,

@@ -3578,7 +3578,9 @@ class S3FileSystem(AbstractFileSystem):
             # The requests run on the executor, so that an interrupt lets the
             # running ones finish and the upload be aborted.
             session = _S3WriteSession(
-                self.core,
+                # The defaults of the plan, which already applied the
+                # directives, instead of those of the core.
+                self.core.with_request_kwargs(plan.request_kwargs),
                 plan.destination,
                 executor,
                 block_size=block_size if block_size else self.core.MULTIPART_UPLOAD_MAX_PART_SIZE,

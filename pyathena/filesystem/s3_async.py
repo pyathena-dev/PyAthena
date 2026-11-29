@@ -1552,7 +1552,8 @@ class AioS3FileSystem(AsyncFileSystem):
         # running. The completion and the abort, which wait for them, run in
         # the threads of the filesystem.
         session = _S3WriteSession(
-            self.core,
+            # See S3FileSystem._copy_object_with_multipart_upload.
+            self.core.with_request_kwargs(plan.request_kwargs),
             plan.destination,
             self._sync_fs._create_executor(max_workers=max_workers),
             block_size=block_size if block_size else self.core.MULTIPART_UPLOAD_MAX_PART_SIZE,

@@ -1851,6 +1851,67 @@ class TestS3Core:
         stubber.assert_no_pending_responses()
         assert plan.annotations == ()
 
+    @pytest.mark.parametrize(
+        ("request_kwargs", "create_params", "defaults", "reads"),
+        [
+            # Under the COPY directives, the metadata and the tags of the
+            # source replace those of the request_kwargs, which the plan's
+            # requests do not get; the destination's owner is not the
+            # source's.
+            (
+                {
+                    "ExpectedBucketOwner": "111111111111",
+                    "Tagging": "tier=hot",
+                    "CacheControl": "max-age=60",
+                },
+                {"ContentType": "text/plain", "Metadata": {}},
+                {"ExpectedBucketOwner": "111111111111"},
+                ["head_object", "get_object_tagging", "list_object_annotations"],
+            ),
+            # The directives of the request_kwargs apply, as with CopyObject.
+            (
+                {
+                    "MetadataDirective": "REPLACE",
+                    "TaggingDirective": "REPLACE",
+                    "AnnotationDirective": "EXCLUDE",
+                    "ContentType": "text/csv",
+                },
+                {},
+                {
+                    "MetadataDirective": "REPLACE",
+                    "TaggingDirective": "REPLACE",
+                    "AnnotationDirective": "EXCLUDE",
+                    "ContentType": "text/csv",
+                },
+                ["head_object"],
+            ),
+        ],
+        ids=["copy", "replace"],
+    )
+    def test_plan_multipart_copy_request_kwargs(
+        self, request_kwargs, create_params, defaults, reads
+    ):
+        # GH-1436: the plan resolves the request_kwargs with the parameters
+        # of the copy, as CopyObject would receive them.
+        core, stubber = _make_core(request_kwargs=request_kwargs)
+        source = {"Bucket": "bucket", "Key": "src"}
+        stubber.add_response(
+            "head_object",
+            {"ContentLength": MULTIPART_COPY_SIZE, "ContentType": "text/plain", "ETag": '"e"'},
+            source,
+        )
+        if "get_object_tagging" in reads:
+            stubber.add_response("get_object_tagging", {"TagSet": []}, source)
+        if "list_object_annotations" in reads:
+            stubber.add_response("list_object_annotations", {"Annotations": []}, source)
+        with stubber:
+            plan = core.plan_multipart_copy(
+                S3Path("bucket", "src"), S3Path("bucket", "dst"), MULTIPART_COPY_BLOCK_SIZE
+            )
+        stubber.assert_no_pending_responses()
+        assert plan.create_params == create_params
+        assert plan.request_kwargs == defaults
+
     def test_plan_multipart_copy_unknown_parameter(self):
         # A parameter that CopyObject does not accept is passed on to
         # CreateMultipartUpload, so that botocore still rejects it.
