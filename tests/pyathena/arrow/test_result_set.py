@@ -4,7 +4,6 @@
 # See LICENSE or https://opensource.org/licenses/MIT.
 #
 # SPDX-License-Identifier: MIT
-import os
 import sys
 from datetime import UTC, datetime, timedelta
 from unittest.mock import MagicMock, patch
@@ -167,6 +166,7 @@ class TestAthenaArrowResultSetMetadataReader:
         ],
         ids=["default", "static", "credential_process", "role_arn"],
     )
+    @pytest.mark.usefixtures("isolated_aws_config")
     def test_create_s3_file_system_uses_session_credentials(
         self, monkeypatch, tmp_path, connection_kwargs, expected_access_key
     ):
@@ -175,9 +175,6 @@ class TestAthenaArrowResultSetMetadataReader:
         No AWS calls; the profiles come from temporary config files, and the role
         assumption is mocked.
         """
-        for key in list(os.environ):
-            if key.startswith("AWS_"):
-                monkeypatch.delenv(key)
         process = tmp_path / "credential_process.py"
         process.write_text(
             'print(\'{"Version": 1, "AccessKeyId": "PROCESSKEY", "SecretAccessKey": "secret"}\')\n'
@@ -189,7 +186,6 @@ class TestAthenaArrowResultSetMetadataReader:
             f'[profile process]\ncredential_process = "{sys.executable}" "{process}"\n'
         )
         monkeypatch.setenv("AWS_CONFIG_FILE", str(config))
-        monkeypatch.setenv("AWS_SHARED_CREDENTIALS_FILE", str(tmp_path / "credentials"))
         role_credentials = {
             "AccessKeyId": "ROLEKEY",
             "SecretAccessKey": "secret",

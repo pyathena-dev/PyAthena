@@ -38,29 +38,60 @@ def pytest_collection_modifyitems(items):
             item.add_marker(pytest.mark.aws)
 
 
+# The removals of the resources that aws_test_schema created, run when the
+# session finishes rather than as the fixture's teardown, which pytest runs as
+# part of the last test's teardown, where pytest-rerunfailures would rerun the
+# test and set up again on a failed removal.
+_session_cleanup = contextlib.ExitStack()
+# The error of a failed setup. pytest reuses it for every test that requests
+# the fixture, but pytest-rerunfailures clears it before a rerun, and the
+# setup is not tried again.
+_setup_error: Exception | None = None
+
+
+def pytest_sessionfinish(session):
+    """Remove the resources that ``aws_test_schema`` created in this process.
+
+    Args:
+        session: The pytest session.
+    """
+    _session_cleanup.close()
+
+
 @pytest.fixture(scope="session")
 def aws_test_schema():
     """Create the test schema, its tables, their data, and the S3 Tables namespace.
 
     Each process that runs a test using AWS creates its own, named ``ENV.schema``;
     with pytest-xdist, that is each worker that gets such a test. The resources
-    are removed at the end of the session, and those already created are also
-    removed when a later step fails; each removal runs even if an earlier one
-    fails.
+    are removed when the session finishes, and those already created are
+    removed at once when a later step fails; each removal runs even if an
+    earlier one fails. A failed setup is not tried again in the process.
 
-    Yields:
+    Returns:
         The schema name.
+
+    Raises:
+        RuntimeError: If the setup failed before in this process.
     """
+    global _setup_error
+    if _setup_error is not None:
+        raise RuntimeError("The AWS test session setup failed.") from _setup_error
     with contextlib.ExitStack() as cleanup:
-        _create_s3tables_namespace()
-        cleanup.callback(_delete_s3tables_namespace)
-        cleanup.callback(_delete_data)
-        _upload_data()
-        cleanup.callback(_drop_database)
-        with contextlib.closing(connect()) as conn, conn.cursor() as cursor:
-            _create_database(cursor)
-            _create_tables(cursor)
-        yield ENV.schema
+        try:
+            _create_s3tables_namespace()
+            cleanup.callback(_delete_s3tables_namespace)
+            cleanup.callback(_delete_data)
+            _upload_data()
+            cleanup.callback(_drop_database)
+            with contextlib.closing(connect()) as conn, conn.cursor() as cursor:
+                _create_database(cursor)
+                _create_tables(cursor)
+        except Exception as e:
+            _setup_error = e
+            raise
+        _session_cleanup.push(cleanup.pop_all())
+    return ENV.schema
 
 
 @functools.cache

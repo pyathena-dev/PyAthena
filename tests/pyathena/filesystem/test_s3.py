@@ -265,6 +265,7 @@ class TestS3FileSystem:
             ({"profile": "other", "profile_name": "default"}, "DEFAULTKEY"),
         ],
     )
+    @pytest.mark.usefixtures("isolated_aws_config")
     def test_get_client_compatible_with_s3fs_profile(self, monkeypatch, tmp_path, kwargs, expected):
         # Only constructs a boto3 client from local profile files; no AWS access.
         config = tmp_path / "config"
@@ -274,14 +275,6 @@ class TestS3FileSystem:
             "[default]\naws_access_key_id = DEFAULTKEY\naws_secret_access_key = secret\n"
             "[other]\naws_access_key_id = OTHERKEY\naws_secret_access_key = secret\n"
         )
-        for name in (
-            "AWS_PROFILE",
-            "AWS_DEFAULT_PROFILE",
-            "AWS_ACCESS_KEY_ID",
-            "AWS_SECRET_ACCESS_KEY",
-            "AWS_SESSION_TOKEN",
-        ):
-            monkeypatch.delenv(name, raising=False)
         monkeypatch.setenv("AWS_CONFIG_FILE", str(config))
         monkeypatch.setenv("AWS_SHARED_CREDENTIALS_FILE", str(credentials))
 
