@@ -12,6 +12,7 @@ from decimal import Decimal
 import pytest
 
 from pyathena.error import ProgrammingError
+from pyathena.formatter import _ComplexParameter
 
 # A value whose single quote must not be allowed to terminate the string
 # literal. Trino and Athena do not treat a backslash as an escape character
@@ -448,12 +449,11 @@ class TestDefaultParameterFormatter:
         assert actual == expected
 
     def test_format_float_list(self, formatter):
-        # default precision is 6
         expected = textwrap.dedent(
             """
             SELECT *
             FROM test_table
-            WHERE col_float IN (0.100000, 0.200000)
+            WHERE col_float IN (0.1, 0.2)
             """
         ).strip()
 
@@ -468,6 +468,25 @@ class TestDefaultParameterFormatter:
             {"param": [0.1, 0.2]},
         )
         assert actual == expected
+
+    @pytest.mark.parametrize(
+        ("value", "expected"),
+        [
+            (0.1234567, "0.1234567"),
+            (1e-20, "1e-20"),
+            (1e22, "1e+22"),
+            (float("nan"), "nan()"),
+            (float("inf"), "infinity()"),
+            (float("-inf"), "-infinity()"),
+        ],
+    )
+    def test_format_float_literal(self, formatter, value, expected):
+        assert formatter.format("SELECT %(v)s", {"v": value}) == f"SELECT {expected}"
+        assert formatter.format("SELECT %(v)s", {"v": [value]}) == f"SELECT ({expected})"
+        assert (
+            formatter.format("SELECT %(v)s", {"v": _ComplexParameter("ARRAY", (value,))})
+            == f"SELECT ARRAY[{expected}]"
+        )
 
     def test_format_decimal_list(self, formatter):
         expected = textwrap.dedent(

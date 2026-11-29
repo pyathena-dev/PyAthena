@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import math
 import re
 import textwrap
 import uuid
@@ -321,6 +322,39 @@ def _format_default(formatter: Formatter, escaper: Callable[[str], str], val: An
     return val
 
 
+def _float_literal(value: float) -> str:
+    """Render a float as an Athena DOUBLE expression.
+
+    Args:
+        value: The float to render.
+
+    Returns:
+        The shortest literal that reads back as the same value, such as ``0.1``
+        or ``1e-20``, or ``nan()``, ``infinity()``, or ``-infinity()`` for a
+        value that is not finite.
+    """
+    if math.isnan(value):
+        return "nan()"
+    if math.isinf(value):
+        return "infinity()" if value > 0 else "-infinity()"
+    return repr(value)
+
+
+def _format_float(formatter: Formatter, escaper: Callable[[str], str], val: float) -> Any:
+    """Format a float parameter.
+
+    Args:
+        formatter: The formatter in use.
+        escaper: The string escaper of the statement, unused.
+        val: The float to format.
+
+    Returns:
+        A finite value unchanged, so that a placeholder such as ``%(x).2f`` can
+        format it, or the expression of ``_float_literal()`` otherwise.
+    """
+    return val if math.isfinite(val) else _float_literal(val)
+
+
 def _date_literal(value: date) -> str:
     """Render a date as an Athena DATE literal.
 
@@ -385,21 +419,12 @@ def _format_seq(formatter: Formatter, escaper: Callable[[str], str], val: Any) -
         if not func:
             raise TypeError(f"{type(v)} is not defined formatter.")
         formatted = func(formatter, escaper, v)
-        if not isinstance(
-            formatted,
-            (str,),
-        ):
-            # force string format
-            if isinstance(
-                formatted,
-                (
-                    float,
-                    Decimal,
-                ),
-            ):
-                formatted = f"{formatted:f}"
-            else:
-                formatted = f"{formatted}"
+        if isinstance(formatted, float):
+            formatted = _float_literal(formatted)
+        elif isinstance(formatted, Decimal):
+            formatted = f"{formatted:f}"
+        elif not isinstance(formatted, str):
+            formatted = f"{formatted}"
         results.append(formatted)
     return f"""({", ".join(results)})"""
 
@@ -431,7 +456,7 @@ _DEFAULT_FORMATTERS: dict[type[Any], Callable[[Formatter, Callable[[str], str], 
     date: _format_date,
     datetime: _format_datetime,
     int: _format_default,
-    float: _format_default,
+    float: _format_float,
     Decimal: _format_decimal,
     bool: _format_bool,
     str: _format_str,

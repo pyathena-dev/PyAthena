@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Any
 from sqlalchemy import types
 from sqlalchemy.sql import sqltypes
 
+from pyathena.formatter import _float_literal
 from pyathena.sqlalchemy.array import ARRAY, AthenaArray
 from pyathena.sqlalchemy.map import MAP, AthenaMap
 from pyathena.sqlalchemy.struct import STRUCT, AthenaStruct
@@ -29,6 +30,7 @@ __all__ = [
     "AthenaArray",
     "AthenaBinary",
     "AthenaDate",
+    "AthenaFloat",
     "AthenaJSON",
     "AthenaMap",
     "AthenaStruct",
@@ -44,6 +46,23 @@ class AthenaBinary(types.LargeBinary):
     def literal_processor(self, dialect: Dialect) -> _LiteralProcessorType[bytes]:
         def process(value: bytes) -> str:
             return f"X'{value.hex()}'"
+
+        return process
+
+
+class AthenaFloat(types.Float):  # type: ignore[type-arg]
+    """SQLAlchemy floating-point type with Athena DOUBLE literals.
+
+    A float value renders as the shortest literal that reads back as the same
+    value, and NaN and infinity render as ``nan()``, ``infinity()``, and
+    ``-infinity()``. Other values, such as an ``int`` or a ``Decimal``, render
+    with ``str()``.
+    """
+
+    @override
+    def literal_processor(self, dialect: Dialect) -> _LiteralProcessorType[Any]:
+        def process(value: Any) -> str:
+            return _float_literal(value) if isinstance(value, float) else str(value)
 
         return process
 

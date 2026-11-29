@@ -1,9 +1,11 @@
 import json
+from decimal import Decimal
 
 import pytest
-from sqlalchemy import types
+from sqlalchemy import literal, select, types
 
 from pyathena.sqlalchemy.rest import AthenaRestDialect
+from pyathena.sqlalchemy.types import AthenaArray
 
 
 class _JSONText(types.TypeDecorator):
@@ -41,3 +43,36 @@ class TestAthenaJSON:
             {"a": 1},
         )
         assert self._process(types.JSON(), {"a": 1}, "json", dialect) == {"a": 1}
+
+
+class TestAthenaFloat:
+    @pytest.mark.parametrize("type_", [types.Float(), types.Double(), types.REAL()])
+    @pytest.mark.parametrize(
+        ("value", "expected"),
+        [
+            (0.1234567, "0.1234567"),
+            (1e-20, "1e-20"),
+            (float("nan"), "nan()"),
+            (float("inf"), "infinity()"),
+            (float("-inf"), "-infinity()"),
+        ],
+    )
+    def test_literal(self, type_, value, expected):
+        statement = select(literal(value, type_))
+        assert str(
+            statement.compile(dialect=AthenaRestDialect(), compile_kwargs={"literal_binds": True})
+        ) == (f"SELECT {expected} AS anon_1")
+
+    def test_array_element_literal(self):
+        statement = select(literal([float("nan"), float("-inf"), 1e-20], AthenaArray(types.Float)))
+        compiled = str(
+            statement.compile(dialect=AthenaRestDialect(), compile_kwargs={"literal_binds": True})
+        )
+        assert "CAST(ARRAY[nan(), -infinity(), 1e-20] AS ARRAY(REAL))" in compiled
+
+    def test_asdecimal_result(self):
+        dialect = AthenaRestDialect()
+        processor = (
+            types.Float(asdecimal=True).dialect_impl(dialect).result_processor(dialect, None)
+        )
+        assert processor(1.5) == Decimal("1.5")
