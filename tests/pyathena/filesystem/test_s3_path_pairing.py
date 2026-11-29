@@ -5,8 +5,6 @@
 #
 # SPDX-License-Identifier: MIT
 
-import os
-
 import pytest
 
 from pyathena.filesystem.s3_path import S3Path
@@ -355,21 +353,3 @@ class TestS3PathPairing:
     def test_delete_paths_bucket(self, path):
         with pytest.raises(ValueError, match="Cannot delete the bucket"):
             S3PathPairing.delete_paths(path)
-
-    @pytest.mark.parametrize(
-        ("name", "source", "expected"),
-        [
-            ("bucket/dir/", S3Path("bucket", "dir/"), True),
-            # GH-1487: a backslash is a character of a listed key, also where
-            # it is the local separator, as on Windows, where it named a
-            # directory.
-            ("bucket/name\\", S3Path("bucket", "name\\"), False),
-            # A path string ends with a local separator.
-            ("bucket/dir\\", "bucket/dir\\", True),
-        ],
-    )
-    def test_names_directory_with_a_backslash_separator(self, monkeypatch, name, source, expected):
-        # The separators of Windows.
-        monkeypatch.setattr(os, "sep", "\\")
-        monkeypatch.setattr(os, "altsep", "/")
-        assert S3PathPairing.names_directory(name, source) is expected

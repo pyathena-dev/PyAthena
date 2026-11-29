@@ -3042,8 +3042,8 @@ class S3FileSystem(AbstractFileSystem):
             rp, lp = pair
             try:
                 with locked.branched(str(rp), lp) as child:
-                    # A file-like destination may not be hashable.
-                    if not isfilelike(lp) and (rp, lp) in directories:
+                    # A file-like or ignored destination may not be hashable.
+                    if directories and not isfilelike(lp) and (rp, lp) in directories:
                         os.makedirs(lp, exist_ok=True)
                     else:
                         self.get_file(rp, lp, callback=child, **call_kwargs)
@@ -3183,7 +3183,7 @@ class S3FileSystem(AbstractFileSystem):
         Returns:
             The pairs with a local path whose source names or was found to be
             a directory, whose local directory :meth:`get` creates instead of
-            ``get_file()``; every other source writes a file.
+            ``get_file()``.
 
         Raises:
             ValueError: If two downloads write the same file, one creates
