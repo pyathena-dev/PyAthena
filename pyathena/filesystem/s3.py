@@ -6021,8 +6021,10 @@ class S3File(AbstractBufferedFile):
                 committing it.
             RuntimeError: In a forked child process of the process that
                 opened the file.
-            S3MultipartStateError: If the write was discarded.
-            ValueError: If the file is not open for writing.
+            S3MultipartStateError: If the write was committed after
+                ``flush(force=True)``.
+            ValueError: If the file is not open for writing, also after
+                :meth:`discard`.
         """
         self._check_process()
         if self._session is not None and not self.closed:
@@ -6043,15 +6045,22 @@ class S3File(AbstractBufferedFile):
         does not mask the error that the caller is handling; the upload is
         then kept, so that :meth:`discard` can abort it. The executor is shut
         down here, as fsspec does not close a closed file again when it is
-        garbage collected.
+        garbage collected. In a forked child process of the process that
+        opened the file, the file is only marked closed, as :meth:`close`
+        does, since the upload is the parent's.
         """
         if self.buffer is None and getattr(self, "closed", False):
             return
         self.buffer = None
         self.closed = True
+        if self._inherited():
+            return
         try:
             if self._wait_for_close_later():
-                self.discard()
+                # The abort of discard(); the file is closed above, and its
+                # executor shut down below.
+                if self._session is not None:
+                    self._abort_write()
             else:
                 # The handed-over close, which cannot be waited for here,
                 # discards the write once it ends.
@@ -6253,17 +6262,19 @@ class S3File(AbstractBufferedFile):
             self.fs._invalidate(S3Path(self.bucket, self.key))
 
     def discard(self) -> None:
-        """Discard the written data, and abort the multipart upload, if any.
+        """Discard the written data, close the file, and abort the multipart upload, if any.
 
+        The buffered data is dropped and the file is closed, so that a later
+        :meth:`close`, also at the end of a ``with`` block, commits nothing.
         The part requests that have not started are cancelled, and the
         running ones make no further attempt and are waited for before the
         abort, whose own retries are not stopped. If the abort fails or is
         interrupted, the upload is kept, and calling this again retries the
         abort. Afterwards, :meth:`commit` raises
-        :class:`~pyathena.filesystem.s3_writer.S3MultipartStateError`. Does
-        nothing for a committed file or a file opened for reading. Waits
-        first for a close of the file that was handed over to another thread
-        (see :meth:`close`).
+        :class:`~pyathena.filesystem.s3_writer.S3MultipartStateError`. A
+        committed file is only closed, and a file opened for reading is left
+        unchanged. Waits first for a close of the file that was handed over
+        to another thread (see :meth:`close`).
 
         Raises:
             RuntimeError: In a forked child process of the process that
@@ -6273,20 +6284,36 @@ class S3File(AbstractBufferedFile):
         """
         self._check_process()
         self._raise_unless_closed_later()
-        if self._session is not None:
-            discarded = self._session.state is _S3WriteState.ABORTED
-            try:
-                self._session.abort()
-            finally:
-                # Unless the write was already discarded, or is committed
-                # instead, as the abort then sends nothing.
-                if (
-                    self._session.multipart
-                    and not discarded
-                    and self._session.state
-                    not in (_S3WriteState.COMPLETING, _S3WriteState.COMPLETED)
-                ):
-                    self.fs._invalidate_upload_listings(S3Path(self.bucket, self.key))
+        if self._session is None:
+            return
+        self.buffer = None
+        self.closed = True
+        try:
+            self._abort_write()
+        finally:
+            # The abort has waited for the running parts, unless an interrupt
+            # stopped that wait, which this does not repeat.
+            self._executor.shutdown(wait=False)
+
+    def _abort_write(self) -> None:
+        """Abort the write, and invalidate the cached listings that the abort changes.
+
+        The abort of :meth:`discard`, which :meth:`_close_without_commit`
+        also runs for a file that it has closed itself.
+        """
+        session = cast(_S3WriteSession, self._session)
+        discarded = session.state is _S3WriteState.ABORTED
+        try:
+            session.abort()
+        finally:
+            # Unless the write was already discarded, or is committed
+            # instead, as the abort then sends nothing.
+            if (
+                session.multipart
+                and not discarded
+                and session.state not in (_S3WriteState.COMPLETING, _S3WriteState.COMPLETED)
+            ):
+                self.fs._invalidate_upload_listings(S3Path(self.bucket, self.key))
 
     def _lookup_kwargs(self) -> dict[str, Any]:
         """Select the parameters of the file on which the access to its object depends.
