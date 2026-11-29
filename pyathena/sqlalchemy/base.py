@@ -29,6 +29,7 @@ from sqlalchemy.sql.compiler import (
 import pyathena
 from pyathena.connection import Connection as AthenaConnection
 from pyathena.cursor import Cursor
+from pyathena.formatter import trino_string_literal
 from pyathena.sqlalchemy.compiler import (
     AthenaDDLCompiler,
     AthenaStatementCompiler,
@@ -729,13 +730,13 @@ class AthenaDialect(DefaultDialect):
         # Athena resolves identifiers case-insensitively and information_schema
         # reports lowercase names; plain equality keeps the filter pushed down.
         # The answer must reflect the catalog now, so query result reuse is off.
-        schema = str(schema).lower().replace("'", "''")
-        table_name = table_name.lower().replace("'", "''")
+        schema_literal = trino_string_literal(str(schema).lower())
+        table_literal = trino_string_literal(table_name.lower())
         with self._internal_cursor(raw_connection) as cursor:
             cursor.execute(
                 "SELECT ordinal_position, column_name, data_type, comment, extra_info "
                 "FROM information_schema.columns "
-                f"WHERE table_schema = '{schema}' AND table_name = '{table_name}'",
+                f"WHERE table_schema = {schema_literal} AND table_name = {table_literal}",
                 result_reuse_enable=False,
             )
             rows = cursor.fetchall()

@@ -12,7 +12,7 @@ from decimal import Decimal
 import pytest
 
 from pyathena.error import ProgrammingError
-from pyathena.formatter import _ComplexParameter
+from pyathena.formatter import _ComplexParameter, hive_string_literal, trino_string_literal
 
 # A value whose single quote must not be allowed to terminate the string
 # literal. Trino and Athena do not treat a backslash as an escape character
@@ -700,3 +700,34 @@ class TestDefaultParameterFormatter:
 def test_backslash_before_quote_stays_literal_in_trino_statement(formatter):
     # A backslash is not an escape character in Trino/Presto; it stays literal.
     assert formatter.format("SELECT %(v)s", {"v": "a\\'b"}) == "SELECT 'a\\''b'"
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        ("", "''"),
+        ("it's", "'it''s'"),
+        ("a\\'b", "'a\\''b'"),
+        ("a\r\n\tb", "'a\r\n\tb'"),
+        ("50%", "'50%'"),
+        ("日本語", "'日本語'"),
+    ],
+)
+def test_trino_string_literal(value, expected):
+    assert trino_string_literal(value) == expected
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        ("", "''"),
+        ("it's", "'it\\'s'"),
+        ("a\\b\\", "'a\\\\b\\\\'"),
+        ("a\rb\nc\td", "'a\\rb\\nc\\td'"),
+        ("a\\nb", "'a\\\\nb'"),
+        ("50%", "'50%'"),
+        ("日本語", "'日本語'"),
+    ],
+)
+def test_hive_string_literal(value, expected):
+    assert hive_string_literal(value) == expected

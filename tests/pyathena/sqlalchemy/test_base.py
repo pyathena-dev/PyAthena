@@ -1,6 +1,5 @@
 import contextlib
 import importlib.metadata
-import re
 import runpy
 import textwrap
 import uuid
@@ -2532,6 +2531,22 @@ OUTPUTFORMAT 'org.apache.hadoop.hive.ql.io.HiveIgnoreKeyTextOutputFormat'
         engine, conn = engine
         table_name = "test_create_table_avro"
         column_name = "col"
+        avro_schema = textwrap.dedent(
+            """
+            {
+             "type" : "record",
+             "name" : "test_create_table_avro",
+             "namespace" : "default",
+             "fields" : [ {
+              "name" : "col",
+              "type" : [ "null", "string" ],
+              "default" : null
+             } ]
+            }
+            """
+        )
+        # Hive DDL writes a line feed in a string literal as \n.
+        avro_schema_literal = "'" + avro_schema.replace("\n", "\\n") + "'"
         table = Table(
             table_name,
             MetaData(schema=ENV.schema),
@@ -2540,22 +2555,7 @@ OUTPUTFORMAT 'org.apache.hadoop.hive.ql.io.HiveIgnoreKeyTextOutputFormat'
             awsathena_location=f"{ENV.s3_staging_dir}{ENV.schema}/{table_name}/",
             awsathena_file_format="AVRO",
             awsathena_row_format="SERDE 'org.apache.hadoop.hive.serde2.avro.AvroSerDe'",
-            awsathena_serdeproperties={
-                "avro.schema.literal": textwrap.dedent(
-                    """
-                    {
-                     "type" : "record",
-                     "name" : "test_create_table_avro",
-                     "namespace" : "default",
-                     "fields" : [ {
-                      "name" : "col",
-                      "type" : [ "null", "string" ],
-                      "default" : null
-                     } ]
-                    }
-                    """
-                ),
-            },
+            awsathena_serdeproperties={"avro.schema.literal": avro_schema},
         )
         ddl = CreateTable(table).compile(bind=conn)
         table.create(bind=conn)
@@ -2571,18 +2571,7 @@ OUTPUTFORMAT 'org.apache.hadoop.hive.ql.io.HiveIgnoreKeyTextOutputFormat'
             )
             ROW FORMAT SERDE 'org.apache.hadoop.hive.serde2.avro.AvroSerDe'
             WITH SERDEPROPERTIES (
-            \t'avro.schema.literal' = '
-            {{
-             "type" : "record",
-             "name" : "test_create_table_avro",
-             "namespace" : "default",
-             "fields" : [ {{
-              "name" : "col",
-              "type" : [ "null", "string" ],
-              "default" : null
-             }} ]
-            }}
-            '
+            \t'avro.schema.literal' = {avro_schema_literal}
             )
             STORED AS AVRO
             LOCATION '{ENV.s3_staging_dir}{ENV.schema}/{table_name}/'
@@ -2642,20 +2631,15 @@ OUTPUTFORMAT 'org.apache.hadoop.hive.ql.io.HiveIgnoreKeyTextOutputFormat'
             CREATE EXTERNAL TABLE {ENV.schema}.{table_name} (
             \t{column_name} VARCHAR(10) COMMENT '{column_comment}'
             )
-            COMMENT '
-            table comment
-
-            multiline table comment
-            '
+            COMMENT '\\ntable comment\\n\\nmultiline table comment\\n'
             STORED AS PARQUET
             LOCATION '{ENV.s3_staging_dir}{ENV.schema}/{table_name}/'
             """
         )
         assert actual.c[column_name].comment == column_comment
-        # The AWS API seems to return comments with squashed whitespace and line breaks.
-        # assert actual.comment == table.comment
-        assert actual.comment
-        assert actual.comment.strip() == re.sub(r"\s+", " ", table_comment.strip())
+        # Written as \n, the line breaks, including the blank line, are stored as
+        # given. Athena would merge the blank line if they were written raw.
+        assert actual.comment == table_comment
 
     def test_create_table_with_special_character_comments(self, engine):
         engine, conn = engine

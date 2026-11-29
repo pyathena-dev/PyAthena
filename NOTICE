@@ -19,10 +19,10 @@ parts were compared with the contemporaneous PyHive revision
 ae3c9a9645ebd3dc962060d498df73e96498d615.
 Parts that remain recognizable in PyAthena:
 
-- pyathena/formatter.py: the string escape rules of `_escape_trino`
+- pyathena/formatter.py: the string escape rules of `trino_string_literal`
   follow PyHive's `ParamEscaper.escape_string`
-  (pyhive/common.py), and `_escape_hive` follows PyHive's `HiveParamEscaper`
-  (pyhive/hive.py).
+  (pyhive/common.py), and `hive_string_literal` follows PyHive's
+  `HiveParamEscaper` (pyhive/hive.py).
 - pyathena/sqlalchemy/compiler.py: `visit_char_length_func`, which renders
   `char_length` as `length`, follows PyHive's `PrestoCompiler`
   (pyhive/sqlalchemy_presto.py).

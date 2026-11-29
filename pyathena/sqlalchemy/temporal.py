@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING, Any
 from sqlalchemy import types
 from sqlalchemy.sql.type_api import TypeEngine
 
-from pyathena.formatter import _date_literal, _escape_trino, _timestamp_literal
+from pyathena.formatter import date_literal, timestamp_literal, trino_string_literal
 from pyathena.util import override
 
 if TYPE_CHECKING:
@@ -110,7 +110,7 @@ class AthenaTimestamp(TypeEngine[datetime]):
     @staticmethod
     def process(
         value: datetime | Any | None,
-        quote: Callable[[str], str] = _escape_trino,
+        quote: Callable[[str], str] = trino_string_literal,
         precision: int | None = None,
     ) -> str:
         """Render a value as an Athena TIMESTAMP literal.
@@ -125,7 +125,7 @@ class AthenaTimestamp(TypeEngine[datetime]):
             The TIMESTAMP literal.
         """
         if isinstance(value, datetime):
-            return _timestamp_literal(value, precision)
+            return timestamp_literal(value, precision)
         return f"TIMESTAMP {quote(str(value))}"
 
     @override
@@ -170,7 +170,7 @@ class AthenaDate(TypeEngine[date]):
         return date
 
     @staticmethod
-    def process(value: date | Any, quote: Callable[[str], str] = _escape_trino) -> str:
+    def process(value: date | Any, quote: Callable[[str], str] = trino_string_literal) -> str:
         """Render a value as an Athena DATE literal.
 
         Args:
@@ -183,7 +183,7 @@ class AthenaDate(TypeEngine[date]):
         # datetime is a subclass of date, so this branch also covers datetime,
         # which is truncated to its date part.
         if isinstance(value, date):
-            return _date_literal(value)
+            return date_literal(value)
         return f"DATE {quote(str(value))}"
 
     @override
@@ -210,4 +210,4 @@ def _string_quote(dialect: Dialect) -> Callable[[str], str]:
     Returns:
         A function rendering a string as a quoted SQL literal.
     """
-    return types.String().literal_processor(dialect) or _escape_trino
+    return types.String().literal_processor(dialect) or trino_string_literal
