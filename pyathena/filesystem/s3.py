@@ -155,10 +155,8 @@ class S3CompressedFile(BufferedIOBase):
     commits a written file, unless the file belongs to a transaction, which
     commits it afterwards. If closing the stream of a written file fails,
     the file is discarded instead, so that no object is committed without
-    the end of its compressed data. In a thread of an
-    :class:`S3ThreadPool`, the close of the file is handed over to another
-    thread, as when the file is finalized there (see :meth:`S3File.__del__`).
-    Other attributes are those of the stream.
+    the end of its compressed data. Other attributes are those of the
+    stream.
 
     Args:
         stream: The stream of the codec, which reads from or writes to the
@@ -220,13 +218,7 @@ class S3CompressedFile(BufferedIOBase):
         except BaseException:
             self._release(self._file)
             raise
-        if S3ThreadPool.in_pool_thread() and not self._file.closed:
-            # As S3File.__del__ does: the close could wait forever for a part
-            # of the file that is queued behind this thread, such as when a
-            # text wrapper is finalized here.
-            self._file._close_later()
-        else:
-            self._file.close()
+        self._file.close()
 
     @override
     def __del__(self) -> None:
@@ -6274,8 +6266,8 @@ class S3File(AbstractBufferedFile):
         down here, as fsspec does not close a closed file again when it is
         garbage collected. In a forked child process of the process that
         opened the file, the buffered data is dropped and the file is marked
-        closed without aborting anything or shutting the executor down, as
-        :meth:`close` does there, since the upload is the parent's.
+        closed, without aborting anything or shutting the executor down,
+        since the upload is the parent's.
         """
         if self.buffer is None and getattr(self, "closed", False):
             return
