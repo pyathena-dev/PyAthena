@@ -2847,11 +2847,12 @@ class AioS3StreamedFile(AbstractAsyncStreamedFile):
         cancelled; the event loop runs meanwhile. A close, or an exit of an
         ``async with`` block, while another task closes the file waits for
         that close to end, and raises its error, if any, unless the waiting
-        task was cancelled. An exit with an exception does not wait for it:
-        unless the file is closed, it aborts the write unless its commit has
-        been reserved. One after a close has ended returns. In a forked child
-        process, a file that the parent opened is only marked closed, without
-        committing or aborting anything.
+        task was cancelled. An exit with an exception from a file opened for
+        writing does not wait for it: unless the file is closed, it aborts
+        the write unless its commit has been reserved. One after a close has
+        ended returns. In a forked child process, a file that the parent
+        opened is only marked closed, without committing or aborting
+        anything.
         """
         await self._close_once(self._commit_and_close)
 
@@ -2911,7 +2912,7 @@ class AioS3StreamedFile(AbstractAsyncStreamedFile):
                     # when this task is cancelled.
                     await asyncio.wait([closing])
                 except asyncio.CancelledError as e:
-                    cancellation = e
+                    cancellation = cancellation or e
             if cancellation is not None:
                 raise cancellation
             if (failure := closing.result()) is not None:
