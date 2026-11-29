@@ -372,7 +372,7 @@ def column_values(array: Array) -> list[Any]:
     except the values of ``TIMESTAMP_NS``, ``TIMESTAMPTZ_NS``, and ``TIME_NS``, which
     Python cannot hold: they are DuckDB's text, as the row cursors give them by
     default, also in arrays, maps, and structs. A run-end-encoded column is read
-    with ``to_pylist()`` alone, which truncates or rejects such values.
+    with ``to_pylist()`` alone, so that pyarrow determines its values.
 
     Args:
         array: The array of a column of a table that :func:`normalize_table` made for

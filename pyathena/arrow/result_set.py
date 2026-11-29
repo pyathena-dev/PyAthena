@@ -248,7 +248,7 @@ class AthenaArrowResultSet(AthenaResultSet):
                 those that :ref:`result_stream_frames` lists, such as
                 ``decimal256(39, 0)`` for ``HUGEINT``; the fetch methods return its
                 values without the converter, and those of the nanosecond types as
-                DuckDB's text.
+                DuckDB's text, unless the column is run-end-encoded.
             stream_converter: Not used: the cursors pass it with
                 ``result_fetcher="GetQueryResultStream"``, and the values of the
                 stream are read as :ref:`result_stream_frames` describes.
