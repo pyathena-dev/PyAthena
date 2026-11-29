@@ -3168,8 +3168,10 @@ class S3FileSystem(AbstractFileSystem):
         an object ``key`` with the key ``key/child``.
 
         A listed key that ends in a slash, such as a folder marker, names a
-        local directory, also with a requested version, as
-        :meth:`S3PathPairing.names_directory` tells, and is not looked up.
+        local directory, also with a requested version, and is not looked
+        up. Only the slash, the separator of S3 keys, counts, also where
+        :meth:`S3PathPairing.names_directory` takes another local separator
+        for one, such as a backslash on Windows.
         The other sources are looked up only when their local path is shared
         or another destination lies below it, at most ``limit`` at once, and
         the first one that is not a directory stops the lookups.
@@ -3191,11 +3193,7 @@ class S3FileSystem(AbstractFileSystem):
                 file at a local path that another destination lies below.
         """
         # The listed keys that name a local directory.
-        markers = {
-            rp
-            for rp, _ in pairs
-            if isinstance(rp, S3Path) and S3PathPairing.names_directory(rp.name, rp)
-        }
+        markers = {rp for rp, _ in pairs if isinstance(rp, S3Path) and rp.name.endswith("/")}
         sources: dict[tuple[Any, ...], list[str | S3Path]] = {}
         # The keys of file-like objects, which get_file() writes into
         # whatever the source.

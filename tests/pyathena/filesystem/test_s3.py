@@ -47,7 +47,7 @@ from fsspec.implementations.local import LocalFileSystem
 from fsspec.implementations.memory import MemoryFileSystem
 
 import pyathena
-from pyathena.filesystem import register_s3_filesystem
+from pyathena.filesystem import register_s3_filesystem, s3_path_pairing
 from pyathena.filesystem.s3 import (
     CompressedBuffer,
     S3File,
@@ -3821,6 +3821,26 @@ class TestS3FileSystem:
         )
         # The markers are not downloaded.
         assert not [r for name, r in requests if name == "get_object" and r["Key"].endswith("/")]
+
+    def test_get_key_ending_in_a_local_separator(self, tmp_path, monkeypatch):
+        # GH-1487: only a trailing slash makes a listed key a folder marker
+        # in get(), also where the local separator is another character,
+        # such as a backslash on Windows, which names_directory() accepts.
+        monkeypatch.setattr(
+            s3_path_pairing, "trailing_sep", lambda path: path.endswith(("\\", "/"))
+        )
+        fs = S3FileSystem(
+            key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
+        )
+        serve_s3_keys(fs, {"p/name\\"})
+
+        fs.get(
+            "s3://bucket/p",
+            [(tmp_path / "p").as_posix(), (tmp_path / "saved.bin").as_posix()],
+            recursive=True,
+        )
+        assert (tmp_path / "p").is_dir()
+        assert (tmp_path / "saved.bin").read_bytes() == b"aa"
 
     def test_get_folder_marker_of_an_existing_file(self, tmp_path):
         # GH-1487: an existing local file and that path with a trailing slash
