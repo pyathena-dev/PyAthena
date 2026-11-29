@@ -334,7 +334,8 @@ class S3Path:
         """Return the path with another version ID.
 
         Args:
-            version_id: The version ID, or None for the path without a version.
+            version_id: The version ID, or None or an empty string for the
+                path without a version.
 
         Returns:
             The path with the version ID.
