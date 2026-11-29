@@ -2058,6 +2058,9 @@ class TestS3FileSystem:
         # A version of an object cannot be written.
         with pytest.raises(ValueError):  # noqa: PT011
             fs.touch("s3://bucket/key?versionId=v1")
+        # GH-1522: nor a bucket, which is not looked up first.
+        with pytest.raises(ValueError, match="bucket"):
+            fs.touch("s3://bucket", truncate=False)
         fs.core.call.assert_not_called()
 
     def test_touch_no_truncate_lookup(self):
@@ -2113,6 +2116,9 @@ class TestS3FileSystem:
         assert puts == (
             [] if exists else [{"Bucket": "bucket", "Key": "dir/new", "IfNoneMatch": "*"}]
         )
+        if precondition_failed:
+            # The 412 shows that the cached listing predates the object.
+            assert fs._listing_cache.get_listing("bucket/dir", "/") is None
 
     def test_touch_no_truncate_folder_marker(self):
         # GH-1372: touch() writes the key as written, so an object at a key
@@ -4439,10 +4445,13 @@ class TestS3FileSystem:
             # A source that outgrew CopyObject since its size was cached is
             # looked up again and copied with parts,
             ("InvalidRequest", S3Core.MULTIPART_UPLOAD_MAX_PART_SIZE + 1, True),
-            # while another InvalidRequest, or another error, is raised.
+            # while another InvalidRequest, or another error, is raised, also
+            # when the lookup fails.
             ("InvalidRequest", 1, False),
+            ("InvalidRequest", FileNotFoundError("src"), False),
             ("AccessDenied", None, False),
         ],
+        ids=["outgrown", "small", "lookup_failed", "other_error"],
     )
     def test_cp_file_source_outgrown(self, code, size, multipart):
         # GH-1522: the size that chose CopyObject can come from the listing
@@ -4451,7 +4460,9 @@ class TestS3FileSystem:
         entries = [self._file_object("src"), self._file_object("src")]
         entries[0].size = 1
         entries[1].size = size
-        fs._info_entry = mock.MagicMock(side_effect=entries)
+        fs._info_entry = mock.MagicMock(
+            side_effect=[entries[0], size if isinstance(size, Exception) else entries[1]]
+        )
         error = botocore.exceptions.ClientError(
             {"Error": {"Code": code, "Message": code}, "ResponseMetadata": {"HTTPStatusCode": 400}},
             "CopyObject",
@@ -8821,9 +8832,6 @@ class TestS3FileSystem:
         with pytest.raises(ValueError, match="Cannot touch"):
             fs.touch(path, truncate=False)
         assert fs.size(path) == 4
-        # GH-1522: without truncate, PutObject is sent with IfNoneMatch="*".
-        fs.touch(f"{path}-new", truncate=False)
-        assert fs.size(f"{path}-new") == 0
 
     @pytest.mark.parametrize(
         ("base", "exp"),

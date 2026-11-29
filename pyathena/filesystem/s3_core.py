@@ -21,6 +21,7 @@ from urllib.parse import urlencode
 
 import botocore.exceptions
 from botocore.client import BaseClient
+from botocore.model import OperationModel
 
 from pyathena.filesystem.s3_errors import S3ClientError
 
@@ -292,11 +293,26 @@ class S3Core:
             that is not an S3 API operation, such as
             ``generate_presigned_url``.
         """
-        operation = self._client.meta.method_to_api_mapping.get(method)
-        if not params or operation is None:
+        model = self._operation_model(method) if params else None
+        if model is None:
             return {}
-        members = self._client.meta.service_model.operation_model(operation).input_shape.members
+        members = model.input_shape.members
         return {k: v for k, v in params.items() if k in members}
+
+    def _operation_model(self, method: str) -> OperationModel | None:
+        """Return the model of the S3 operation of a client method.
+
+        Args:
+            method: The name of the client method, such as ``get_object``.
+
+        Returns:
+            The operation model, or None for a method that is not an S3 API
+            operation, such as ``generate_presigned_url``.
+        """
+        operation = self._client.meta.method_to_api_mapping.get(method)
+        if operation is None:
+            return None
+        return self._client.meta.service_model.operation_model(operation)
 
     def call(self, method: str | Callable[..., Any], **request) -> dict[str, Any]:
         """Send a request with the retry policy and translate its errors.
@@ -308,11 +324,12 @@ class S3Core:
         A callable whose ``__name__`` is not that of a client method is sent
         without them.
 
-        A streamed payload that is a stream, given to the call or bound by a
-        ``functools.partial``, is sent from the position where the call found
-        it on each attempt of the policy: the ``Body`` of PutObject and
-        UploadPart, the ``AnnotationPayload`` of PutObjectAnnotation, or the
-        ``Body`` of a callable that is not a client method. One whose
+        The streamed payload of the operation, if given as a stream to the
+        call or bound by a ``functools.partial``, is sent from the position
+        where the call found it on each attempt of the policy: the ``Body``
+        of PutObject and UploadPart, the ``AnnotationPayload`` of
+        PutObjectAnnotation, or the ``Body`` of a callable that is not a
+        client method. One whose
         position cannot be read with ``tell()`` and restored with ``seek()``
         is sent once, without the retries of the policy, since a retry would
         send only the rest of the stream.
@@ -384,21 +401,19 @@ class S3Core:
             an operation without one or a callable that is not a client
             method.
         """
-        operation = self._client.meta.method_to_api_mapping.get(method)
-        if operation is None:
-            return "Body"
-        model = self._client.meta.service_model.operation_model(operation)
-        if not model.has_streaming_input:
+        model = self._operation_model(method)
+        if model is None or not model.has_streaming_input:
             return "Body"
         return cast(str, model.input_shape.serialization.get("payload", "Body"))
 
     @staticmethod
     def _send_rewound(func: Callable[..., Any], body: Any, position: int, **request) -> Any:
-        """Rewind the stream body of a request and send the request.
+        """Rewind the streamed payload of a request and send the request.
 
         Args:
             func: The client method.
-            body: The stream that the request sends as its ``Body``.
+            body: The stream that the request sends as its streamed payload,
+                such as its ``Body``.
             position: The position to rewind the stream to.
             **request: The request parameters.
 
@@ -979,10 +994,14 @@ class S3Core:
         replace, is copied on the condition of the ETag that HeadObject
         reported instead: each part is copied with ``CopySourceIfMatch``, so
         that a source replaced during the copy fails it rather than mixing
-        parts of two objects, unless ``params`` give a ``CopySourceIf*``
-        condition, which is sent as given. The tags and the annotations are
-        read once, when the copy is planned. If the reported size fits in a
-        single CopyObject request, nothing else is read and the plan says so.
+        parts of two objects, unless ``params`` give ``CopySourceIfMatch``,
+        or ``CopySourceIfUnmodifiedSince``, which S3 ignores when
+        ``CopySourceIfMatch`` holds. The tags are read and the annotations
+        listed when the copy is planned; :meth:`copy_object_annotation` reads
+        each annotation from the source as it is after the upload completes,
+        since GetObjectAnnotation takes no condition. If the reported size
+        fits in a single CopyObject request, nothing else is read and the
+        plan says so.
 
         No multipart request accepts the directives of CopyObject, so the
         plan applies them as CopyObject does. With the COPY metadata
@@ -1106,7 +1125,9 @@ class S3Core:
         if (
             source.version_id in (None, "null")
             and head.etag
-            and not any(k.startswith("CopySourceIf") for k in {**self._request_kwargs, **params})
+            and not {"CopySourceIfMatch", "CopySourceIfUnmodifiedSince"}.intersection(
+                {**self._request_kwargs, **params}
+            )
         ):
             part_params["CopySourceIfMatch"] = head.etag
         return S3MultipartCopyPlan(
