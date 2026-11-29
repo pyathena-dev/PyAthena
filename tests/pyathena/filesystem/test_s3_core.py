@@ -1070,8 +1070,8 @@ class TestS3Core:
             "bucket",
             deleted=(S3Path("bucket", "a"),),
             errors=(S3DeleteError(S3Path("bucket", "b", "v1"), "AccessDenied", "Denied"),),
-            deleted_objects=(S3DeletedObject(S3Path("bucket", "a"), True, "m1"),),
         )
+        assert result.deleted_objects == (S3DeletedObject(S3Path("bucket", "a"), True, "m1"),)
 
     def test_delete_objects_quiet(self):
         core, stubber = _make_core()

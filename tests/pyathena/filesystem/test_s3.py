@@ -8009,7 +8009,7 @@ class TestS3FileSystem:
                 assert (fs._listing_cache.get_listing(f"{bucket}/dir", "/") is None) is evicted
                 # Discarding again aborts nothing and keeps the listings.
                 fs._listing_cache.put_listing(f"{bucket}/dir", "/", listing)
-                file.discard()
+                call_bounded(file.discard)
                 assert fs._listing_cache.get_listing(f"{bucket}/dir", "/") == listing
                 # A discarded write is not committed by the close.
                 with pytest.raises(S3MultipartStateError):
