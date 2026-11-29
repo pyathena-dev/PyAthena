@@ -352,7 +352,7 @@ class _S3Batch(Generic[ItemT, T]):
 
     @staticmethod
     def _error(future: Future[Any]) -> BaseException | None:
-        """Return the failure of a call that has ended, or None if it succeeded.
+        """Return the error of a call that has ended, or None if it succeeded.
 
         Args:
             future: The future of the call.
