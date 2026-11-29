@@ -839,7 +839,14 @@ class TestS3Core:
         stubber.add_response(
             "list_buckets",
             {
-                "Buckets": [{"Name": "a", "CreationDate": MODIFIED, "BucketRegion": "us-east-1"}],
+                "Buckets": [
+                    {
+                        "Name": "a",
+                        "CreationDate": MODIFIED,
+                        "BucketRegion": "us-east-1",
+                        "BucketArn": "arn:aws:s3:::a",
+                    }
+                ],
                 "ContinuationToken": "t1",
             },
             {},
@@ -852,7 +859,14 @@ class TestS3Core:
         stubber.assert_no_pending_responses()
         assert pages == [
             S3ListBucketsPage(
-                buckets=(S3Bucket("a", creation_date=MODIFIED, bucket_region="us-east-1"),),
+                buckets=(
+                    S3Bucket(
+                        "a",
+                        creation_date=MODIFIED,
+                        bucket_region="us-east-1",
+                        bucket_arn="arn:aws:s3:::a",
+                    ),
+                ),
                 continuation_token="t1",
             ),
             S3ListBucketsPage(buckets=(S3Bucket("b"),)),
@@ -941,11 +955,18 @@ class TestS3Core:
         assert len(pages) == 2
         stubber.assert_no_pending_responses()
 
-    def test_list_object_versions_sends_decoded_key_marker(self):
-        # GH-1527: with an explicit EncodingType="url", S3 encodes the next key
-        # marker as it encodes the keys, and botocore leaves it encoded; the
-        # next request sends the key itself.
-        core, stubber = _make_core()
+    @pytest.mark.parametrize("given_to", ["call", "core"])
+    def test_list_object_versions_sends_decoded_key_marker(self, given_to):
+        # GH-1527: with an explicit EncodingType="url", given to the call or
+        # in the core's request_kwargs, S3 encodes the next key marker as it
+        # encodes the keys, and botocore leaves it encoded; the next request
+        # sends the key itself.
+        if given_to == "core":
+            core, stubber = _make_core(request_kwargs={"EncodingType": "url"})
+            params = {}
+        else:
+            core, stubber = _make_core()
+            params = {"EncodingType": "url"}
         stubber.add_response(
             "list_object_versions",
             {"IsTruncated": True, "NextKeyMarker": "a%20b%2B%25", "NextVersionIdMarker": "v1"},
@@ -963,7 +984,7 @@ class TestS3Core:
             },
         )
         with stubber:
-            assert len(list(core.list_object_versions("bucket", EncodingType="url"))) == 2
+            assert len(list(core.list_object_versions("bucket", **params))) == 2
         stubber.assert_no_pending_responses()
 
     def test_list_multipart_uploads_from_markers(self):

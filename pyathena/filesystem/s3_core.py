@@ -1585,8 +1585,9 @@ class S3Core:
 
         Yields:
             The pages, until one is not truncated or has no key marker. With
-            ``EncodingType="url"``, S3 encodes the next key marker as it
-            encodes the keys, and it is decoded before it is sent again.
+            ``EncodingType="url"``, in ``params`` or in the core's
+            ``request_kwargs``, S3 encodes the next key marker as it encodes
+            the keys, and it is decoded before it is sent again.
 
         Raises:
             TypeError: If ``params`` has ``KeyMarker`` or ``VersionIdMarker``,
@@ -1608,7 +1609,7 @@ class S3Core:
             if not page.is_truncated or not page.next_key_marker:
                 return
             key_marker = page.next_key_marker
-            if params.get("EncodingType") == "url":
+            if {**self._request_kwargs, **params}.get("EncodingType") == "url":
                 # botocore decodes the keys of a listing only when it sets
                 # EncodingType itself; the request takes the key itself.
                 key_marker = unquote_plus(key_marker)

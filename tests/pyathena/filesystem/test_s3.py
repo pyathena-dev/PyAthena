@@ -7926,6 +7926,8 @@ class TestS3FileSystem:
             ("s3://b--usw2-az1--x-s3/data", None, ["data", "data/part.csv"]),
             ("s3://b--usw2-az1--x-s3/dir/data", "dir/", ["dir/data", "dir/data/part.csv"]),
             ("s3://b--usw2-az1--x-s3/dir/data/", "dir/data/", ["dir/data/part.csv"]),
+            # The key /data starts with the delimiter.
+            ("s3://b--usw2-az1--x-s3//data", "/", ["/data"]),
         ],
     )
     def test_list_multipart_uploads_directory_bucket_prefix(self, path, prefix, expected):
@@ -7934,6 +7936,7 @@ class TestS3FileSystem:
         # and filtered as in a general purpose bucket.
         fs = self._make_fs()
         keys = [
+            "/data",
             "data",
             "data.csv",
             "data/part.csv",
@@ -8012,6 +8015,13 @@ class TestS3FileSystem:
             if c.args[0].__name__ == "abort_multipart_upload"
         ]
         assert aborted == ["u1", "u2"]
+        # A committed write keeps the listings when it is discarded, as the
+        # discard aborts nothing.
+        with fs.open(f"s3://{bucket}/dir/upload/key", "wb", block_size=4) as file:
+            file.write(b"abcdefgh")
+        fs._listing_cache.put_listing(f"{bucket}/dir", "/", listing)
+        file.discard()
+        assert fs._listing_cache.get_listing(f"{bucket}/dir", "/") == listing
 
     @pytest.mark.parametrize(
         ("code", "exception"),

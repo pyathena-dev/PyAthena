@@ -3154,7 +3154,8 @@ class AioS3StreamedFile(AbstractAsyncStreamedFile):
                 f"Failed to abort multipart upload {upload_id} to s3://{self.bucket}/{self.key}."
             )
         finally:
-            if session.multipart:
+            # Not for a committed write, whose upload the abort leaves.
+            if session.multipart and session.state is not _S3WriteState.COMPLETED:
                 self.fs._invalidate_upload_listings(S3Path(self.bucket, self.key))
 
     async def _fetch_range(self, start: int, end: int) -> bytes:
