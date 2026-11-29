@@ -1239,7 +1239,8 @@ SELECT
   '{"a": 1}'::JSON AS j, INTERVAL '1 year 2 months 3 days 04:05:06.789' AS iv,
   '101'::BIT AS bit, (-256)::BIGNUM AS bn, 'POINT(1 2)'::GEOMETRY AS g,
   [1::HUGEINT, NULL] AS l, {'u': '6fa459ea-ee8a-3ca4-894e-db77e160355e'::UUID, 'b': true} AS st,
-  MAP {'k': 1::HUGEINT} AS m
+  MAP {'k': 1::HUGEINT} AS m,
+  TIMESTAMP_NS '2024-01-02 03:04:05.123456789' AS ts_ns, TIME_NS '00:00:00.000000001' AS t_ns
 """
 RESULT_STREAM_FRAME_COLUMNS = [
     "bo",
@@ -1260,7 +1261,12 @@ RESULT_STREAM_FRAME_COLUMNS = [
     "l",
     "st",
     "m",
+    "ts_ns",
+    "t_ns",
 ]
+# The nanoseconds of the TIMESTAMP_NS and TIME_NS values of RESULT_STREAM_FRAME_QUERY.
+RESULT_STREAM_FRAME_TS_NS = 1_704_164_645_123_456_789
+RESULT_STREAM_FRAME_T_NS = 1
 # The text values of RESULT_STREAM_FRAME_QUERY, as DuckDB writes them.
 RESULT_STREAM_FRAME_TEXT = {
     "tz": "03:04:05.123456+05:30",

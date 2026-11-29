@@ -41,7 +41,9 @@ from tests.pyathena.util import (
     RESULT_STREAM_FRAME_COLUMNS,
     RESULT_STREAM_FRAME_POINT,
     RESULT_STREAM_FRAME_QUERY,
+    RESULT_STREAM_FRAME_T_NS,
     RESULT_STREAM_FRAME_TEXT,
+    RESULT_STREAM_FRAME_TS_NS,
     cached_file_systems,
     requires_duckdb,
 )
@@ -1193,6 +1195,9 @@ class TestPolarsCursorAthenaDuckDB:
             "g": pl.Binary,
         }
         assert schema["l"] == pl.List(pl.Int128)
+        assert (schema["ts_ns"], schema["t_ns"]) == (pl.Datetime("ns"), pl.Time)
+        assert df["ts_ns"].cast(pl.Int64).to_list() == [RESULT_STREAM_FRAME_TS_NS]
+        assert df["t_ns"].cast(pl.Int64).to_list() == [RESULT_STREAM_FRAME_T_NS]
         assert {k: row[k] for k in ("hi", "uhi", "dec", "iv", "g", "l")} == {
             "hi": DUCKDB_HUGEINT_MAX,
             "uhi": DUCKDB_UHUGEINT_MAX,

@@ -38,6 +38,7 @@ from tests.pyathena.util import (
     RESULT_STREAM_FRAME_POINT,
     RESULT_STREAM_FRAME_QUERY,
     RESULT_STREAM_FRAME_TEXT,
+    RESULT_STREAM_FRAME_TS_NS,
     LocalBucketFileSystem,
     cached_file_systems,
     query_results_response,
@@ -1974,7 +1975,12 @@ class TestPandasCursorAthenaDuckDB:
             "l": "object",
             "st": "object",
             "m": "object",
+            "ts_ns": "datetime64[ns]",
+            # pandas holds no nanoseconds in a time.
+            "t_ns": "str",
         }
+        assert row["ts_ns"] == pd.Timestamp(RESULT_STREAM_FRAME_TS_NS)
+        assert row["t_ns"] == "00:00:00.000000001"
         assert {k: row[k] for k in ("hi", "uhi", "dec", "dt", "ts", "tstz", "iv", "g")} == {
             "hi": Decimal(DUCKDB_HUGEINT_MAX),
             "uhi": Decimal(DUCKDB_UHUGEINT_MAX),

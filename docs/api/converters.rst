@@ -62,11 +62,17 @@ then convert the Arrow types as they do:
 - ``INTERVAL``: kept in Arrow; DuckDB's text in pandas and Polars. A time that
   DuckDB's writer wrapped around raises ``DataError`` when it is not whole
   microseconds, and otherwise goes unnoticed.
+- ``TIME_NS``: kept in Arrow and Polars; DuckDB's text in pandas, whose times hold
+  no nanoseconds
 - ``GEOMETRY`` and other extension types: kept in Arrow; their storage type, such
   as ``binary``, in pandas and Polars
 
 pandas converts the tables as ``pandas.read_parquet()`` converts an UNLOAD result,
 so that, without ``dtype_backend``, integers with NULL become ``float64``.
+
+The fetch methods of ``ArrowCursor`` return the values of its table, except those of
+``TIMESTAMP_NS``, ``TIMESTAMPTZ_NS``, and ``TIME_NS``, which Python cannot hold: they
+are DuckDB's text, as the row cursors return them by default.
 
 Parameter Formatters
 --------------------

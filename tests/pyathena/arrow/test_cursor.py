@@ -36,7 +36,9 @@ from tests.pyathena.util import (
     RESULT_STREAM_FRAME_COLUMNS,
     RESULT_STREAM_FRAME_POINT,
     RESULT_STREAM_FRAME_QUERY,
+    RESULT_STREAM_FRAME_T_NS,
     RESULT_STREAM_FRAME_TEXT,
+    RESULT_STREAM_FRAME_TS_NS,
     requires_duckdb,
 )
 
@@ -1071,6 +1073,7 @@ class TestArrowCursorAthenaDuckDB:
             cursor.execute(RESULT_STREAM_FRAME_QUERY, result_fetcher="GetQueryResultStream")
             table = cursor.as_arrow()
             df = cursor.as_polars()
+            row = dict(zip(RESULT_STREAM_FRAME_COLUMNS, cursor.fetchone(), strict=True))
         assert table.column_names == RESULT_STREAM_FRAME_COLUMNS
         types = dict(zip(table.column_names, table.schema.types, strict=True))
         assert types["l"].value_type == pa.decimal256(39, 0)
@@ -1088,8 +1091,20 @@ class TestArrowCursorAthenaDuckDB:
             **dict.fromkeys(RESULT_STREAM_FRAME_TEXT, pa.string()),
             "iv": pa.month_day_nano_interval(),
             "g": pa.binary(),
+            "ts_ns": pa.timestamp("ns"),
+            "t_ns": pa.time64("ns"),
         }
-        assert table.to_pylist() == [
+        assert table.column("ts_ns").cast(pa.int64()).to_pylist() == [RESULT_STREAM_FRAME_TS_NS]
+        assert table.column("t_ns").cast(pa.int64()).to_pylist() == [RESULT_STREAM_FRAME_T_NS]
+        # The fetch methods return the nanosecond values as DuckDB's text.
+        assert (row["ts_ns"], row["t_ns"]) == (
+            "2024-01-02 03:04:05.123456789",
+            "00:00:00.000000001",
+        )
+        nanosecond_columns = ("ts_ns", "t_ns")
+        assert [
+            {k: v for k, v in r.items() if k not in nanosecond_columns} for r in table.to_pylist()
+        ] == [
             {
                 "bo": True,
                 "n": None,
