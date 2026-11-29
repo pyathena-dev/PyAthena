@@ -753,8 +753,9 @@ class _S3WriteSession:
         committed, or has been discarded. Another call that is aborting the
         upload is waited for, unless a second interrupt may have ended that
         call before it recorded its outcome: interrupts reach the main thread
-        only, so this call takes the abort over from a call in the main
-        thread, in the calling thread, or in a thread that has ended.
+        only, so this call takes the abort over from a call in the calling
+        thread, in a thread that has ended, or, from another thread, in the
+        main thread.
         Finishes an abort begun by :meth:`begin_abort`.
 
         Raises:
@@ -1194,8 +1195,9 @@ class _S3WriteSession:
         main thread only. The caller takes over from a call in the calling
         thread, which is not inside it, and from one in a thread that has
         ended. It also takes over from a call in the main thread when it runs
-        in another thread, since one write is not used by two threads at
-        once, so that call has ended.
+        in another thread: the callers do not abort one write from two
+        threads at once, and the async files and copies abort in threads of
+        their pools, so that call has ended.
 
         Returns:
             Whether the caller takes the abort over.
