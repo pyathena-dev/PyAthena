@@ -634,6 +634,14 @@ class _AthenaLambda(types.String):
         return process
 
 
+class _TimeTravelHint(str):
+    """The time-travel hint of an alias, passed to the visit of its table.
+
+    The type tells the hint that ``AthenaStatementCompiler.visit_alias()``
+    passes on from any value a caller gives under the same keyword.
+    """
+
+
 class AthenaStatementCompiler(SQLCompiler):
     """SQL statement compiler for Amazon Athena queries.
 
@@ -1238,29 +1246,30 @@ class AthenaStatementCompiler(SQLCompiler):
                 fromhints = dict(fromhints)
                 del fromhints[alias]
                 args, kw = self._with_fromhints(args, kw, fromhints)
-                kw["athena_time_travel_hint"] = hint
+                kw["athena_time_travel_hint"] = _TimeTravelHint(hint)
         return super().visit_alias(alias, *args, **kw)
 
     @override
-    def visit_table(self, table, *args, athena_time_travel_hint=None, **kw):
+    def visit_table(self, table, *args, **kw):
         """Render a table with the time-travel hint of its alias.
 
-        The arguments are passed on as received, with ``fromhints`` replaced
-        by the hint when one is given.
+        The arguments are passed on as received. When ``visit_alias()`` passes
+        a time-travel hint in ``athena_time_travel_hint``, the keyword is
+        removed and ``fromhints`` is replaced by the hint.
 
         Args:
             table: The table to render.
             *args: Positional compiler arguments in the order of
                 ``SQLCompiler.visit_table()``, whose fourth is ``fromhints``.
-            athena_time_travel_hint: The time-travel hint of the alias being
-                rendered.
             **kw: Compiler keyword arguments.
 
         Returns:
             The rendered table.
         """
-        if athena_time_travel_hint is not None:
-            args, kw = self._with_fromhints(args, kw, {table: athena_time_travel_hint})
+        hint = kw.get("athena_time_travel_hint")
+        if isinstance(hint, _TimeTravelHint):
+            del kw["athena_time_travel_hint"]
+            args, kw = self._with_fromhints(args, kw, {table: str(hint)})
         return super().visit_table(table, *args, **kw)
 
     @staticmethod
