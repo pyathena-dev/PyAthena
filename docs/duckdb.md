@@ -74,7 +74,8 @@ The connection and cursor settings are left out rather than rejected, so one con
 Encrypt the results of an Athena DuckDB workgroup through the workgroup's configuration.
 
 Managed query results have no output location that the cursors could read a result file from.
-With the default `result_fetcher="auto"`, the cursors that read the stream read them from `GetQueryResultStream` when PyArrow 22.0.0 or later and a botocore with the operation are installed, and the others from `GetQueryResults`, as for a version 3 workgroup with {ref}`managed query result storage <managed-query-result-storage>` ({ref}`result-fetchers`).
+With the default `result_fetcher="auto"`, the cursors that read the stream, all but the S3FS cursors, read them from `GetQueryResultStream` when PyArrow 22.0.0 or later and a botocore with the operation are installed.
+Otherwise the cursors read them from `GetQueryResults`, as for a version 3 workgroup with {ref}`managed query result storage <managed-query-result-storage>` ({ref}`result-fetchers`).
 The stream rejects the cursor settings that apply only to `GetQueryResults`, such as a custom `converter` ({ref}`result-fetchers-stream-settings`).
 When the workgroup has an output location, Athena DuckDB writes a CSV result file there, and the cursors that read result files read it as on version 3.
 
