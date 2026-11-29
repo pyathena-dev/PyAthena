@@ -83,9 +83,8 @@ class S3MultipartCopyPlan:
             copy, with an exclusive end, in part-number order.
         create_params: The parameters of CreateMultipartUpload, with the
             metadata and the tags that CopyObject would write.
-        part_params: The parameters of each UploadPartCopy, with
-            ``CopySourceIfMatch`` set to the ETag of the source when it has
-            no version to pin (see :meth:`S3Core.plan_multipart_copy`).
+        part_params: The parameters of each UploadPartCopy, with the
+            condition on the source (see :meth:`S3Core.plan_multipart_copy`).
         complete_params: The parameters of CompleteMultipartUpload.
         abort_params: The parameters of AbortMultipartUpload.
         annotations: The names of the annotations to copy; empty if the
@@ -398,7 +397,7 @@ class S3Core:
         model = self._operation_model(method)
         if model is None or not model.has_streaming_input:
             return "Body"
-        return cast(str, model.input_shape.serialization.get("payload", "Body"))
+        return cast(str, model.input_shape.serialization["payload"])
 
     @staticmethod
     def _send_rewound(func: Callable[..., Any], body: Any, position: int, **request) -> Any:
@@ -990,19 +989,15 @@ class S3Core:
         The source is read with HeadObject. Without a version in the path, a
         version ID other than ``null`` that it reports is the version to
         copy, so that the parts, the tags and the annotations come from the
-        same object even if the source is replaced during the copy. A source
-        without a version, or with the ``null`` version, which a write can
-        replace, is copied on the condition of the ETag that HeadObject
-        reported instead: each part is copied with ``CopySourceIfMatch``, so
-        that a source replaced during the copy fails it rather than mixing
-        parts of two objects, unless ``params`` give ``CopySourceIfMatch``,
-        or ``CopySourceIfUnmodifiedSince``, which S3 ignores when
-        ``CopySourceIfMatch`` holds. The tags are read and the annotations
-        listed when the copy is planned; :meth:`copy_object_annotation` reads
-        each annotation from the source as it is after the upload completes,
-        since GetObjectAnnotation takes no condition. If the reported size
-        fits in a single CopyObject request, nothing else is read and the
-        plan says so.
+        same object even if the source is replaced during the copy. Otherwise,
+        including for a ``null`` version, which a write can replace, each part
+        is copied with ``CopySourceIfMatch`` on the ETag that HeadObject
+        reported, so that a replaced source fails the copy. A
+        ``CopySourceIfMatch`` or ``CopySourceIfUnmodifiedSince`` of
+        ``params`` is sent instead. The tags are read and the annotations
+        listed now; :meth:`copy_object_annotation` reads each annotation
+        after the upload completes. If the reported size fits in a single
+        CopyObject request, nothing else is read and the plan says so.
 
         No multipart request accepts the directives of CopyObject, so the
         plan applies them as CopyObject does. With the COPY metadata
@@ -1061,6 +1056,8 @@ class S3Core:
             raise ValueError(f"Invalid AnnotationDirective: {annotation_directive}.")
 
         source_params = self.copy_source_params(params)
+        # The parameters of the copy, and the request_kwargs added to them.
+        given = self._request_kwargs.keys() | params.keys()
         _logger.debug(f"Head object to copy: {source.uri}")
         head = self.head_object(source, **self.operation_params("head_object", source_params))
         if head.content_length is None:
@@ -1117,8 +1114,7 @@ class S3Core:
                 )
             )
             if annotation_directive == "COPY"
-            # The parameters of the copy, or the request_kwargs added to it.
-            and "CopySourceSSECustomerAlgorithm" not in {**self._request_kwargs, **params}
+            and "CopySourceSSECustomerAlgorithm" not in given
             and not source.is_directory_bucket
             else ()
         )
@@ -1126,9 +1122,7 @@ class S3Core:
         if (
             source.version_id in (None, "null")
             and head.etag
-            and not {"CopySourceIfMatch", "CopySourceIfUnmodifiedSince"}.intersection(
-                {**self._request_kwargs, **params}
-            )
+            and given.isdisjoint({"CopySourceIfMatch", "CopySourceIfUnmodifiedSince"})
         ):
             part_params["CopySourceIfMatch"] = head.etag
         return S3MultipartCopyPlan(
