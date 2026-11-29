@@ -143,8 +143,8 @@ just lint
 just test offline
 ```
 
-The recipe first syncs the environment as `uv run` would.
-It then unsets every `AWS_*` and `FSSPEC_*` variable, including those of a loaded `.env` file, and the proxy variables, keeps uv from loading a `.env` file, and sets:
+The recipe first syncs the environment as `uv run` does.
+It then unsets every `AWS_*` and `FSSPEC_*` variable, including those of a loaded `.env` file, bypasses every proxy, keeps uv from loading a `.env` file, and sets:
 
 - placeholder values for the four settings that `tests/__init__.py` requires;
 - placeholder credentials that no AWS account accepts, empty AWS, boto, and fsspec configuration, and `AWS_EC2_METADATA_DISABLED=true`, so that no request made by accident is authorized;

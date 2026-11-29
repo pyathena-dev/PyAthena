@@ -51,18 +51,19 @@ _test-help:
 _test-pyathena: lint
     uv run pytest -n 8 {{PYTEST_RERUN}} --cov pyathena --cov-report html --cov-report term tests/pyathena/
 
-# Sync the environment first, as uv run would, with the developer's settings.
-# Then unset every AWS and fsspec setting and the proxy settings, and give the
-# four settings that tests/__init__.py requires placeholder values. A request
-# made by accident carries credentials that no account accepts, and the clients
-# that read AWS_ENDPOINT_URL send it to a reserved name that does not resolve
-# (RFC 6761), with one attempt. uv must not load a .env file back.
+# Sync the environment first, as uv run does, with the developer's settings.
+# Then unset every AWS and fsspec setting, bypass every proxy, and give the four
+# settings that tests/__init__.py requires placeholder values. A request made by
+# accident carries credentials that no account accepts, and the clients that
+# read AWS_ENDPOINT_URL send it to a reserved name that does not resolve
+# (RFC 6761), without retries. uv must not load a .env file back.
 _test-offline:
     #!/usr/bin/env bash
     set -euo pipefail
-    uv sync --inexact
+    uv run --no-env-file true
     for name in $(compgen -e AWS_) $(compgen -e FSSPEC_); do unset "$name"; done
     unset HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy
+    export NO_PROXY='*' no_proxy='*'
     export AWS_DEFAULT_REGION=us-west-2
     export AWS_ATHENA_S3_STAGING_DIR=s3://pyathena-offline-placeholder/
     export AWS_ATHENA_WORKGROUP=offline AWS_ATHENA_SPARK_WORKGROUP=offline
