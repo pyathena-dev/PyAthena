@@ -586,6 +586,17 @@ or `table_name$history` metadata. Again the hint goes after the select statement
     SELECT * FROM table_name FOR VERSION AS OF 949530903748831860
 ```
 
+To query an aliased table, pass the alias to `with_hint()`. The hint is rendered between the table name and the alias.
+
+```python
+    snapshot = table.alias("snapshot")
+    select(snapshot.c).with_hint(snapshot, "FOR VERSION AS OF 949530903748831860")
+```
+
+```sql
+    SELECT * FROM table_name FOR VERSION AS OF 949530903748831860 AS snapshot
+```
+
 (sqlalchemy-query-execution-callback)=
 
 ## Query Execution Callback
