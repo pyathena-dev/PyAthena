@@ -941,7 +941,8 @@ class AthenaDialect(DefaultDialect):
     def do_execute_no_params(self, cursor, statement, context=None):
         """Execute a statement without parameters with the DB API cursor.
 
-        SQLAlchemy calls this for the ``no_parameters`` execution option.
+        SQLAlchemy calls this for a statement without parameters under the
+        ``no_parameters`` execution option.
 
         Args:
             cursor: The DB API cursor.
