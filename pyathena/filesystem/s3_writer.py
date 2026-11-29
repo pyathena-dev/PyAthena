@@ -375,13 +375,14 @@ class _S3WriteSession:
             max_workers: The number of part requests in flight after which
                 :meth:`ready` waits for one of them to finish.
             request_kwargs: Parameters inherited by each request that accepts
-                them. The mapping is read when each request is sent, so later
-                changes to it apply to the requests that follow.
-            prepared_params: The parameters of the requests of some
+                them, which the core adds under the fields of the request
+                (see :meth:`S3Core.with_request_kwargs`). The mapping is read
+                when each request is sent, so later changes to it apply to
+                the requests that follow.
+            prepared_params: The explicit parameters of the requests of some
                 operations, by client method name, such as
-                ``create_multipart_upload``. They are sent as given, instead
-                of those selected from ``request_kwargs``, so that botocore
-                rejects one that the operation does not accept.
+                ``create_multipart_upload``. They are sent as given, so that
+                botocore rejects one that the operation does not accept.
 
         Raises:
             ValueError: If the destination, the block size, or
