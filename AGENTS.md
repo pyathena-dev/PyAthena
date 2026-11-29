@@ -60,7 +60,7 @@ just test sqla        # SQLAlchemy compliance suite
 just test sqla-async  # SQLAlchemy async compliance suite
 ```
 
-Run `just test offline` first; it needs no AWS and cannot be authorized by an account. When a change affects a request to AWS or how a result from AWS is read, also run the affected `aws` tests (`-m aws` with a path) against AWS.
+Run `just test offline` first; it needs no AWS credentials, and the testing guide's [offline section](docs/testing.md#run-the-tests-that-need-no-aws) describes its guard. When a change affects a request to AWS or how a result from AWS is read, also run the affected `aws` tests (`-m aws` with a path) against AWS.
 
 Tests that use AWS require AWS environment variables. Use a `.env` file (gitignored):
 
