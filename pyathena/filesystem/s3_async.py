@@ -2847,12 +2847,11 @@ class AioS3StreamedFile(AbstractAsyncStreamedFile):
         cancelled; the event loop runs meanwhile. A close, or an exit of an
         ``async with`` block, while another task closes the file waits for
         that close to end, and raises its error, if any, unless the waiting
-        task was cancelled. An exit with an exception instead first aborts
-        the write unless its commit has been reserved, and then waits for
-        that close without raising its error. One after a close has ended
-        returns. In a forked child process, a file that the parent
-        opened is only marked closed, without committing or aborting
-        anything.
+        task was cancelled. An exit with an exception does not wait for it:
+        unless the file is closed, it aborts the write unless its commit has
+        been reserved. One after a close has ended returns. In a forked child
+        process, a file that the parent opened is only marked closed, without
+        committing or aborting anything.
         """
         await self._close_once(self._commit_and_close)
 
@@ -2875,21 +2874,21 @@ class AioS3StreamedFile(AbstractAsyncStreamedFile):
         waiting task, which is re-raised once the close has ended, instead
         of the error of the close, as :meth:`_drain` does. A cancellation of
         the first close is not passed to those that wait for it. A close
-        without commit, such as an exit of an ``async with`` block with an
-        exception, first aborts the write unless its commit has been
-        reserved, as it did before the waiting, and does not raise the
-        error of the close that it waits for, which may come from that
-        abort. The close in progress itself, such as a final flush that
-        fails and closes the file without committing it, runs ``close``
-        without waiting for itself.
+        without commit while another task closes the file, such as an exit
+        of an ``async with`` block with an exception, does not wait: unless
+        the file is closed, it aborts the write unless its commit has been
+        reserved, and waits for the requests of the file, as without the
+        other close. The close in progress itself, such as a final flush
+        that fails and closes the file without committing it, runs
+        ``close`` without waiting for itself.
 
         Args:
             close: The coroutine function that closes the file:
                 :meth:`_commit_and_close` or :meth:`_discard_and_drain`.
 
         Raises:
-            Exception: The error of the close, also in the closes with
-                commit that waited for it.
+            Exception: The error of the close, also in the closes that
+                waited for it.
         """
         if self._inherited():
             # The close of the parent, if any, is not this process's.
@@ -2900,26 +2899,22 @@ class AioS3StreamedFile(AbstractAsyncStreamedFile):
             if not self.closed:
                 await close()
             return
+        if closing is not None and close == self._discard_and_drain:
+            if not self.closed:
+                await close()
+            return
         if closing is not None:
-            discard = close == self._discard_and_drain
             cancellation: asyncio.CancelledError | None = None
-            if discard and self._discard_future is None:
-                # Aborts unless the commit has been reserved, or waits for
-                # the abort that another close without commit has begun.
-                try:
-                    await close()
-                except asyncio.CancelledError as e:
-                    cancellation = e
             while not closing.done():
                 try:
                     # Unlike awaiting it, wait() does not cancel the close
                     # when this task is cancelled.
                     await asyncio.wait([closing])
                 except asyncio.CancelledError as e:
-                    cancellation = cancellation or e
+                    cancellation = e
             if cancellation is not None:
                 raise cancellation
-            if not discard and (failure := closing.result()) is not None:
+            if (failure := closing.result()) is not None:
                 raise failure
             return
         if self.closed:
@@ -2985,8 +2980,10 @@ class AioS3StreamedFile(AbstractAsyncStreamedFile):
 
         Drops the buffered data, and discards the write (see
         :meth:`_discard`), unless its commit has been reserved, which runs
-        on. A close that another task runs is waited for, as in
-        :meth:`close`.
+        on. When no other task closes the file, a close in another task
+        meanwhile waits for this one, as in :meth:`close`; while another task
+        closes it, this does not wait for that close (see
+        :meth:`_close_once`).
         """
         await self._close_once(self._discard_and_drain)
 
