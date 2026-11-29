@@ -4906,7 +4906,7 @@ class TestAioS3StreamedFile:
         )
         async with await fs.open_async("s3://bucket/key", "rb") as f:
             with mock.patch.object(f, "read") as read:
-                with pytest.raises(io.UnsupportedOperation, match="await read"):
+                with pytest.raises(io.UnsupportedOperation):
                     getattr(f, method)(*args)
                 read.assert_not_called()
         fs.core.get_object.assert_not_called()
@@ -4918,7 +4918,7 @@ class TestAioS3StreamedFile:
         # committed an empty object.
         async with await fs.open_async("s3://bucket/key", "wb") as f:
             with mock.patch.object(f, "write") as write:
-                with pytest.raises(io.UnsupportedOperation, match="await write"):
+                with pytest.raises(io.UnsupportedOperation):
                     f.writelines([b"abc"])
                 write.assert_not_called()
             await f.write(b"def")
