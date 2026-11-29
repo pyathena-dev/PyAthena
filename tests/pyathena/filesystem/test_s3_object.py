@@ -945,8 +945,8 @@ _NOW = datetime(2026, 1, 1)
 )
 def test_models_read_the_response_fields(build, expected):
     # GH-1527: the fields that the models used to drop are read from the
-    # responses. An Expires header that botocore cannot parse is kept as
-    # botocore keeps it.
+    # responses, such as the ExpiresString that botocore returns with an
+    # Expires header, the only field that holds one it cannot parse.
     actual = build()
     assert {name: getattr(actual, name) for name in expected} == expected
 
