@@ -171,6 +171,7 @@ class TestAsyncCursor:
         assert result_set.fetchmany() == []
         assert result_set.fetchall() == []
 
+    @pytest.mark.usefixtures("offline_aws_config")
     def test_open_close(self):
         with (
             contextlib.closing(placeholder_connection(pyathena.connect)) as conn,

@@ -367,16 +367,19 @@ def offline_connection_class():
 
 
 @pytest.fixture
-def offline_connection(request, offline_connection_class):
+def offline_connection(request, offline_connection_class, offline_aws_config):
     """Yield a connection whose Athena client fails the test if it is called.
 
-    The connection has placeholder settings and credentials, and an indirect
-    parameter gives more connection arguments. A Spark cursor reports a started
-    session without calling AWS. The Glue and S3 clients are not patched.
+    The connection has placeholder settings and credentials, under
+    ``offline_aws_config``, and an indirect parameter gives more connection
+    arguments. A Spark cursor reports a started session without calling AWS.
+    The Glue and S3 clients are not patched; their requests go to the endpoint
+    that ``offline_aws_config`` sets.
 
     Args:
         request: The fixture request, whose ``param`` holds connection arguments.
         offline_connection_class: The connection class.
+        offline_aws_config: Replaces the AWS settings of the environment.
 
     Yields:
         The connection, closed on teardown.
@@ -505,15 +508,17 @@ def engine(request, aws_test_schema):
 
 
 @pytest.fixture
-def offline_engine(request):
+def offline_engine(request, offline_aws_config):
     """Yield an engine with placeholder credentials and a connection of it.
 
     The URL gives the ``s3_staging_dir`` and ``location`` options, as
     ``create_engine()`` does, and an indirect parameter gives more URL query
-    options. The test fails if any botocore client is called meanwhile.
+    options, under ``offline_aws_config``. The test fails if any botocore client
+    is called meanwhile.
 
     Args:
         request: The fixture request, whose ``param`` holds more URL query options.
+        offline_aws_config: Replaces the AWS settings of the environment.
 
     Yields:
         The engine and the connection.
@@ -577,6 +582,27 @@ def isolated_aws_config(monkeypatch, tmp_path):
     monkeypatch.setenv("BOTO_CONFIG", str(tmp_path / "boto"))
     monkeypatch.setattr(fsspec.config, "conf", {})
     monkeypatch.setenv("AWS_EC2_METADATA_DISABLED", "true")
+
+
+@pytest.fixture
+def offline_aws_config(isolated_aws_config, monkeypatch):
+    """Hide the AWS settings of the environment and send boto3 requests elsewhere.
+
+    As in the offline test target, ``AWS_ENDPOINT_URL`` is
+    ``https://offline.invalid``, whose name does not resolve (RFC 6761), so
+    that a request that a boto3 client that uses ``AWS_ENDPOINT_URL`` sends by
+    accident fails without reaching AWS, and ``AWS_MAX_ATTEMPTS`` is 1 for the
+    clients without their own retry setting.
+    The ``S3FileSystem`` that PyAthena creates for PyArrow does not read
+    ``AWS_ENDPOINT_URL``; the placeholder credentials of the offline fixtures
+    get its requests rejected.
+
+    Args:
+        isolated_aws_config: Hides the AWS settings of the environment.
+        monkeypatch: The pytest monkeypatch fixture.
+    """
+    monkeypatch.setenv("AWS_ENDPOINT_URL", "https://offline.invalid")
+    monkeypatch.setenv("AWS_MAX_ATTEMPTS", "1")
 
 
 @pytest.fixture

@@ -718,6 +718,7 @@ class TestCursor:
                 lambda: cursor.execute("SELECT * FROM one_row", {"foo": {"bar": 1}}),
             )
 
+    @pytest.mark.usefixtures("offline_aws_config")
     def test_open_close(self):
         with contextlib.closing(placeholder_connection(pyathena.connect)):
             pass
@@ -788,8 +789,10 @@ class TestCursor:
         assert cursor.output_location == f"{ENV.s3_staging_dir}{cursor.query_id}.csv"
 
     def test_query_execution_initial(self, offline_connection):
-        # The cursor's work group is not the query's until a query runs.
-        with offline_connection.cursor(Cursor, work_group="primary") as cursor:
+        # The work group of the connection and the cursor is not the query's
+        # until a query runs.
+        offline_connection.work_group = "primary"
+        with offline_connection.cursor(Cursor) as cursor:
             assert not cursor.has_result_set
             assert cursor.rownumber is None
             assert cursor.rowcount == -1
