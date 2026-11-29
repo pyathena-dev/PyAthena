@@ -3164,9 +3164,10 @@ class S3FileSystem(AbstractFileSystem):
         share a local path, and other destinations may lie below it, while
         a file may not be written at a local path that another destination
         lies below, such as an object ``key`` with the key ``key/child``.
-        Local paths are compared by their resolved paths for this, and the
+        Local paths are compared by their resolved paths for this. The
         sources are looked up only when their local path is shared or
-        another destination lies below it.
+        another destination lies below it, and those lookups run at once,
+        as many at a time as the calls of a batch.
 
         Args:
             pairs: The S3 sources and their local paths or file-like objects.
@@ -3189,23 +3190,6 @@ class S3FileSystem(AbstractFileSystem):
         # The sources of each resolved local path that is not an existing
         # directory, to find the destinations that others lie below.
         paths: dict[str, list[str | S3Path]] = {}
-        # Whether each looked-up source is a directory, as a source can be
-        # looked up for both checks.
-        directories: dict[str | S3Path, bool] = {}
-
-        def is_directory(rpath: str | S3Path) -> bool:
-            """Return whether a source is a directory, looking it up once.
-
-            Args:
-                rpath: The S3 source.
-
-            Returns:
-                Whether ``get_file()`` creates a local directory for it.
-            """
-            if rpath not in directories:
-                directories[rpath] = self._is_directory_source(rpath, file_kwargs)
-            return directories[rpath]
-
         for rpath, destination in pairs:
             key: tuple[Any, ...]
             if isfilelike(destination):
@@ -3236,18 +3220,35 @@ class S3FileSystem(AbstractFileSystem):
                     key = ("file", stat.st_dev, stat.st_ino)
                 paths.setdefault(resolved, []).append(rpath)
             sources.setdefault(key, []).append(rpath)
-        for key, rpaths in sources.items():
-            if len(rpaths) > 1 and (key in streams or not all(is_directory(rp) for rp in rpaths)):
-                raise ValueError("Cannot get several paths to the same destination.")
-        # The local paths that other destinations lie below, in order, so
-        # that the lookups are made in order.
-        ancestors = sorted(
-            {os.fspath(parent) for path in paths for parent in PurePath(path).parents}
-            & paths.keys()
+        shared = [rpaths for key, rpaths in sources.items() if len(rpaths) > 1]
+        if any(key in streams for key, rpaths in sources.items() if len(rpaths) > 1):
+            raise ValueError("Cannot get several paths to the same destination.")
+        # The local paths that other destinations lie below.
+        ancestors = [
+            paths[path]
+            for path in sorted(
+                {os.fspath(parent) for path in paths for parent in PurePath(path).parents}
+                & paths.keys()
+            )
+        ]
+        # The sources that the checks depend on, looked up at once, as many at
+        # a time as get_file() would look them up in a batch.
+        lookups = list(dict.fromkeys(rp for rpaths in [*shared, *ancestors] for rp in rpaths))
+        outcomes = (
+            self._run_batch(
+                functools.partial(self._is_directory_source, file_kwargs=file_kwargs),
+                lookups,
+                min(self._batch_limit(None), len(lookups)),
+            ).outcomes
+            if lookups
+            else []
         )
-        for ancestor in ancestors:
-            if not all(is_directory(rp) for rp in paths[ancestor]):
-                raise ValueError("Cannot get paths below the destination of a file.")
+        # A failed lookup raises, so the outcomes are its results.
+        directories = dict(zip(lookups, outcomes, strict=True))
+        if any(not all(directories[rp] for rp in rpaths) for rpaths in shared):
+            raise ValueError("Cannot get several paths to the same destination.")
+        if any(not all(directories[rp] for rp in rpaths) for rpaths in ancestors):
+            raise ValueError("Cannot get paths below the destination of a file.")
         return {(rp, lp) for rp, lp in pairs if isinstance(lp, str) and directories.get(rp)}
 
     def _is_directory_source(
