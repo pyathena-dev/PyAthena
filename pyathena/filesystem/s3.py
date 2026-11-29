@@ -2063,7 +2063,7 @@ class S3FileSystem(AbstractFileSystem):
             names.add(name)
 
         for p in paths:
-            if not assume_literal and has_magic(p):
+            if not assume_literal and S3Path.is_glob(p):
                 matches = cast(
                     dict[str, S3Object], self.glob(p, maxdepth=maxdepth, detail=True, **kwargs)
                 )

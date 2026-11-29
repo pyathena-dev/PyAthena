@@ -656,7 +656,14 @@ names a local directory: when one string source is expanded without recursion or
 `get_file()` when it pairs it with a local path.
 Only a
 `?versionId=` (or `?versionID=`, `?versionid=`, `?version_id=`) query at the end of a
-path is a version; any other `?` is part of the key. A version ID may end in
+path, after a key, is a version; any other `?` is part of the key. A query whose ID is
+empty or has only slashes, such as `?versionId=` or `?versionId=/`, names no version:
+it is part of the key, which `rm()`, `copy()`, `mv()`, `cat()`, `get()` and
+`expand_path()` do not read as a glob pattern: `rm("s3://YOUR_S3_BUCKET/key?versionId=")`
+deletes only the key `key?versionId=`.
+A bucket path with a version, such as `s3://YOUR_S3_BUCKET?versionId=v1` or
+`s3://YOUR_S3_BUCKET/?versionId=v1`, raises `ValueError`, while
+`s3://YOUR_S3_BUCKET//?versionId=v1` is version `v1` of the key `/`. A version ID may end in
 slashes, which a path string keeps after it: `s3://YOUR_S3_BUCKET/key?versionId=v1/`
 is version `v1/` of `key`, also when a file of that version is reopened (e.g., when it is
 unpickled). In a `glob()` pattern, where `?` matches any character, a trailing

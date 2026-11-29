@@ -27,9 +27,13 @@ class S3Path:
     Paths are parsed from strings such as ``s3://bucket/key``,
     ``s3a://bucket/key`` or ``bucket/key``, optionally followed by a version
     ID query (``?versionId=``, ``?versionID=``, ``?versionid=`` or
-    ``?version_id=``). Only a query at the end of the path is a version ID;
-    any other ``?`` is part of the key. The root path, which names no bucket,
-    is not an ``S3Path``.
+    ``?version_id=``). Only a query at the end of the path that follows a key
+    is a version ID; any other ``?`` is part of the key, as is a query whose
+    ID is empty or has only slashes (``key?versionId=/`` names the key
+    ``key?versionId=/``). A bucket path with a version ID query, such as
+    ``bucket?versionId=v1`` or ``bucket/?versionId=v1``, is not an S3 path,
+    while ``bucket//?versionId=v1`` names the version ``v1`` of the key
+    ``/``. The root path, which names no bucket, is not an ``S3Path``.
 
     Attributes:
         bucket: The name of the bucket.
@@ -58,17 +62,28 @@ class S3Path:
         "versionid",
         "version_id",
     )
-    # Version IDs do not contain "?", so only the last query can be one.
-    VERSION_QUERY: ClassVar[Pattern[str]] = re.compile(
-        # The group keeps capturing the suffix after "version", as before.
-        rf"\?version({'|'.join(n.removeprefix('version') for n in VERSION_QUERY_NAMES)})"
-        r"=(?P<version_id>[^?]+)\Z"
+    # The alternatives of the query name after "version".
+    _VERSION_QUERY_SUFFIXES: ClassVar[str] = "|".join(
+        n.removeprefix("version") for n in VERSION_QUERY_NAMES
     )
-    # Keys may contain any character, including newlines. A bare "/" is tried
-    # before a key so that "bucket/?versionId=..." names the bucket.
+    # A version ID has a character other than a slash; a query whose ID is
+    # empty or only slashes names no version and is part of the key.
+    _VERSION_ID: ClassVar[str] = r"/*[^?/][^?]*"
+    # Version IDs do not contain "?", so only the last query can be one.
+    # Group 1 captures the suffix of the query name after "version".
+    VERSION_QUERY: ClassVar[Pattern[str]] = re.compile(
+        rf"\?version({_VERSION_QUERY_SUFFIXES})=(?P<version_id>{_VERSION_ID})\Z"
+    )
+    # The form of a version ID query at the end of a path, with any ID.
+    _VERSION_QUERY_FORM: ClassVar[Pattern[str]] = re.compile(
+        rf"\?version(?:{_VERSION_QUERY_SUFFIXES})=[^?]*\Z"
+    )
+    # Keys may contain any character, including newlines. A version ID query
+    # is read only after a key, so the key may not be one alone.
     PATTERN: ClassVar[Pattern[str]] = re.compile(
-        r"(^s3://|^s3a://|^)(?P<bucket>[a-zA-Z0-9.\-_]+)(/|/(?P<key>.+?))?"
-        rf"(\Z|{VERSION_QUERY.pattern})",
+        r"(^s3://|^s3a://|^)(?P<bucket>[a-zA-Z0-9.\-_]+)"
+        rf"(/|/(?!\?version(?:{_VERSION_QUERY_SUFFIXES})={_VERSION_ID}\Z)"
+        rf"(?P<key>.+?)({VERSION_QUERY.pattern})?)?\Z",
         re.DOTALL,
     )
 
@@ -95,7 +110,8 @@ class S3Path:
             ``bucket/``), and keeps a trailing slash otherwise.
 
         Raises:
-            ValueError: If the string is not a valid S3 path.
+            ValueError: If the string is not a valid S3 path, such as a
+                bucket path with a version ID query.
         """
         match = cls.PATTERN.search(path)
         if not match:
@@ -199,15 +215,21 @@ class S3Path:
 
     @classmethod
     def is_glob(cls, path: str) -> bool:
-        """Return whether a path string is a glob pattern; a version ID query is not one.
+        """Return whether a path string is a glob pattern.
+
+        A path that ends in the form of a version ID query is not one, also
+        when its ID is empty or has only slashes and the query is part of the
+        key: the ``?`` of ``key?versionId=`` names that character of the key,
+        not any character.
 
         Args:
             path: The path string.
 
         Returns:
-            True if the path has glob characters and no version ID query.
+            True if the path has glob characters and does not end in the form
+            of a version ID query.
         """
-        return has_magic(path) and not cls.has_version_id(path)
+        return has_magic(path) and not cls._VERSION_QUERY_FORM.search(path)
 
     @classmethod
     def partition_by_version(cls, paths: Iterable[str]) -> tuple[list[str], list[str]]:

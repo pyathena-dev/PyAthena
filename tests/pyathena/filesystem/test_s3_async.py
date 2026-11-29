@@ -1256,7 +1256,7 @@ class TestAioS3FileSystem:
             pytest.param("bucket/x?versionId=v1", "version", set(), id="version"),
             # put_file() writes nothing to a destination without a key, so two
             # of them are no conflict.
-            pytest.param("bucket?versionId=v1", None, {"ok"}, id="no-key"),
+            pytest.param("bucket", None, {"ok"}, id="no-key"),
         ],
     )
     @pytest.mark.asyncio
@@ -1271,7 +1271,7 @@ class TestAioS3FileSystem:
         for name in ("a", "b", "c"):
             (tmp_path / name).write_bytes(b"x")
             sources.append(str(tmp_path / name))
-        args = (sources, ["bucket/ok", destination, "bucket/?versionId=v1"])
+        args = (sources, ["bucket/ok", destination, "bucket/"])
 
         async def transfer():
             if run == "sync":

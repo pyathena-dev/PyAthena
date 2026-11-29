@@ -520,12 +520,6 @@ class TestS3FileSystem:
                 S3Path("bucket", "a/c.txt", "v1/"),
                 id="s3://bucket/a/c.txt?versionId=v1/-cache_key5",
             ),
-            # Without a version ID after it, the query is part of the key.
-            pytest.param(
-                "s3://bucket/a/c.txt?versionId=/",
-                S3Path("bucket", "a/c.txt?versionId="),
-                id="s3://bucket/a/c.txt?versionId=/-bucket/a/c.txt?versionId=",
-            ),
         ],
     )
     def test_invalidate_cache_version_drops_object_path(self, path, cache_key):
@@ -541,6 +535,23 @@ class TestS3FileSystem:
         kept = [("lookup", S3Path("bucket", "a/c.txt", "v2"))]
         self._cache(fs, *invalidated, *kept)
         fs.invalidate_cache(path)
+        assert self._cached(fs, invalidated + kept) == kept
+
+    def test_invalidate_cache_query_without_version(self):
+        # GH-1491: without a version ID after it, the query is part of the
+        # key, also in the spelling with the trailing slash, which named the
+        # version "/" of a/c.txt and invalidated its lookup.
+        fs = self._make_fs()
+        cache_key = S3Path("bucket", "a/c.txt?versionId=")
+        invalidated = [
+            ("lookup", cache_key),
+            ("lookups", cache_key),
+            ("listing", "bucket/a", "/"),
+            ("listing", "bucket", "/"),
+        ]
+        kept = [("lookup", S3Path("bucket", "a/c.txt"))]
+        self._cache(fs, *invalidated, *kept)
+        fs.invalidate_cache("s3://bucket/a/c.txt?versionId=/")
         assert self._cached(fs, invalidated + kept) == kept
 
     def test_invalidate_cache_version_ending_in_a_slash(self):
@@ -646,7 +657,6 @@ class TestS3FileSystem:
         [
             "s3://bucket",
             "s3://bucket/",
-            "s3://bucket?versionId=v1",
             # expand_path strips the slashes to the bucket.
             "s3://bucket//",
             ["s3://bucket/a", "s3://bucket"],
@@ -659,6 +669,78 @@ class TestS3FileSystem:
         with pytest.raises(ValueError, match="Cannot delete the bucket"):
             fs.rm(path, recursive=True)
         fs.core.call.assert_not_called()
+
+    @pytest.mark.parametrize("path", ["s3://bucket?versionId=v1", "s3://bucket/?versionId=v1"])
+    @pytest.mark.parametrize(
+        ("method", "args"),
+        [
+            ("info", ()),
+            ("ls", ()),
+            ("cat_file", ()),
+            ("rm_file", ()),
+            ("rm", ()),
+            ("mv", ("s3://bucket/dst",)),
+            ("touch", ()),
+        ],
+    )
+    def test_bucket_path_with_version_is_rejected(self, path, method, args):
+        # GH-1491: a version ID query is read only after a key. The bucket
+        # path with a version was the bucket for info() and ls(), which
+        # listed it, and rm_file() and mv() returned without a request.
+        fs = self._make_fs()
+        fs.core.call.return_value = {}
+
+        with pytest.raises(ValueError, match="Invalid S3 path format"):
+            getattr(fs, method)(path, *args)
+        fs.core.call.assert_not_called()
+
+    @pytest.mark.parametrize(
+        ("path", "deleted"),
+        [
+            # GH-1491: a query that names no version is part of the key, and
+            # its "?" is no glob character, which also deleted keyXversionId=.
+            ("s3://bucket/key?versionId=", ("key?versionId=", None)),
+            # Also with a trailing slash, which named the version "/" of key.
+            ("s3://bucket/key?versionId=/", ("key?versionId=", None)),
+            # A version ID that ends in a slash names that version.
+            ("s3://bucket/key?versionId=v1/", ("key", "v1/")),
+        ],
+    )
+    def test_rm_version_query_shape(self, path, deleted):
+        fs = S3FileSystem(
+            key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
+        )
+        _, requests = serve_s3_keys(fs, {"key", "key?versionId=", "keyXversionId="})
+
+        fs.rm(path)
+        assert s3_request_targets(requests) == [("delete_objects", *deleted)]
+
+    @pytest.mark.parametrize(
+        ("path", "copied"),
+        [
+            # GH-1491: as with rm(), the query that names no version is part
+            # of the key; both keys were moved into dst/.
+            ("s3://bucket/key?versionId=", ("key?versionId=", None)),
+            ("s3://bucket/key?versionId=/", ("key?versionId=", None)),
+            # The key "/" may have a version.
+            ("s3://bucket//?versionId=v1", ("/", "v1")),
+        ],
+    )
+    def test_mv_version_query_shape(self, path, copied):
+        fs = S3FileSystem(
+            key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
+        )
+        store, requests = serve_s3_keys(fs, {"/", "key?versionId=", "keyXversionId="})
+
+        fs.mv(path, "s3://bucket/dst")
+        sources = [
+            (r["CopySource"]["Key"], r["CopySource"].get("VersionId"))
+            for name, r in requests
+            if name == "copy_object"
+        ]
+        assert sources == [copied]
+        assert "dst" in store
+        assert "keyXversionId=" in store
 
     def test_rm_errors(self):
         # GH-971: S3 reports the objects it could not delete in a successful
@@ -925,7 +1007,7 @@ class TestS3FileSystem:
             fs.ls("s3://bucket/dir")
         assert fs.core.call.call_args_list[0].args[0] is fs.core.client.list_objects_v2
 
-    @pytest.mark.parametrize("path", ["s3://bucket", "s3://bucket/?versionId=v1"])
+    @pytest.mark.parametrize("path", ["s3://bucket", "s3://bucket/"])
     def test_ls_empty_bucket(self, path):
         # An existing bucket without objects is listed as empty, unlike a key
         # path that matches nothing.

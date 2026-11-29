@@ -33,7 +33,15 @@ class TestS3Path:
             ("bucket/obj?versionID=v1", S3Path("bucket", "obj", "v1")),
             ("bucket/obj?versionid=v1", S3Path("bucket", "obj", "v1")),
             ("bucket/obj?version_id=v1", S3Path("bucket", "obj", "v1")),
-            ("bucket?versionId=v1", S3Path("bucket", None, "v1")),
+            # GH-1491: a version ID may end in a slash, and one that has only
+            # slashes names no version: the query is part of the key.
+            ("bucket/obj?versionId=v1/", S3Path("bucket", "obj", "v1/")),
+            ("bucket/obj?versionId=/v1", S3Path("bucket", "obj", "/v1")),
+            ("bucket/obj?versionId=/", S3Path("bucket", "obj?versionId=/")),
+            ("bucket/obj?version_id=//", S3Path("bucket", "obj?version_id=//")),
+            ("bucket/?versionId=/", S3Path("bucket", "?versionId=/")),
+            # GH-1491: the key "/" may have a version.
+            ("bucket//?versionId=v1", S3Path("bucket", "/", "v1")),
             # Only a trailing version ID query is a version; any other "?" is
             # part of the key.
             ("bucket/dir/what?.txt", S3Path("bucket", "dir/what?.txt")),
@@ -44,8 +52,6 @@ class TestS3Path:
             ("bucket/obj?versionId=", S3Path("bucket", "obj?versionId=")),
             ("bucket/obj?versionId=a?versionId=b", S3Path("bucket", "obj?versionId=a", "b")),
             ("bucket/?", S3Path("bucket", "?")),
-            # A version right after the bucket names a version of the bucket path.
-            ("bucket/?versionId=v1", S3Path("bucket", None, "v1")),
             # Keys may contain newlines, also at the end.
             ("bucket/a\nb", S3Path("bucket", "a\nb")),
             ("bucket/a\n", S3Path("bucket", "a\n")),
@@ -98,6 +104,13 @@ class TestS3Path:
             "s3://bucket?foo=bar",
             "s3a://bucket?",
             "s3a://bucket?foo=bar",
+            # GH-1491: a version ID query is read only after a key. A bucket
+            # path with one parsed as a version of the bucket.
+            "bucket?versionId=v1",
+            "s3://bucket?versionId=v1",
+            "s3://bucket/?versionId=v1",
+            "bucket/?versionId=v1/",
+            "bucket?versionId=/",
         ],
     )
     def test_parse_invalid(self, path):
@@ -184,12 +197,33 @@ class TestS3Path:
             ("bucket/key", False),
             ("bucket/key?versionId=v1", True),
             ("bucket/what?.txt", False),
+            # GH-1491: an ID of only slashes names no version.
+            ("bucket/key?versionId=/", False),
+            ("bucket/key?versionId=v1/", True),
             (Path("bucket/key"), False),
             (Path("bucket/key?version_id=v1"), True),
         ],
     )
     def test_has_version_id(self, path, expected):
         assert S3Path.has_version_id(path) is expected
+
+    @pytest.mark.parametrize(
+        ("path", "expected"),
+        [
+            ("bucket/key*", True),
+            ("bucket/key?", True),
+            ("bucket/key?versionId=?", True),
+            ("bucket/key", False),
+            ("bucket/key?versionId=v1", False),
+            # GH-1491: nor is a path that ends in a query that names no
+            # version, whose "?" is a character of the key.
+            ("bucket/key?versionId=", False),
+            ("bucket/key?versionId=/", False),
+            ("bucket/a*/key?version_id=", False),
+        ],
+    )
+    def test_is_glob(self, path, expected):
+        assert S3Path.is_glob(path) is expected
 
     def test_with_version_id(self):
         path = S3Path("bucket", "key", "v1")
