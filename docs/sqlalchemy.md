@@ -566,11 +566,11 @@ To query an aliased table, pass the alias to `with_hint()`. The hint is rendered
 
 ```python
     snapshot = table.alias("snapshot")
-    select(snapshot.c).with_hint(snapshot, "FOR VERSION AS OF 949530903748831860")
+    select(snapshot.c.id).with_hint(snapshot, "FOR VERSION AS OF 949530903748831860")
 ```
 
 ```sql
-    SELECT * FROM table_name FOR VERSION AS OF 949530903748831860 AS snapshot
+    SELECT snapshot.id FROM table_name FOR VERSION AS OF 949530903748831860 AS snapshot
 ```
 
 (sqlalchemy-query-execution-callback)=
