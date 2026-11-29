@@ -2312,8 +2312,9 @@ class TestCursorAthenaDuckDB:
     )
     @pytest.mark.parametrize("cursor_class", [ArrowCursor, PandasCursor, PolarsCursor])
     def test_dataframe_cursor_converters(self, work_group, result_fetcher, cursor_class):
-        # The DataFrame cursors read CSV: PyAthena writes it from GetQueryResults for
-        # managed results, and Athena writes the result file in the S3 workgroup.
+        # ArrowCursor, PandasCursor, and PolarsCursor read CSV: PyAthena writes it
+        # from GetQueryResults for managed results, and Athena writes the result file
+        # in the S3 workgroup.
         with _duckdb_cursor(work_group, cursor_class=cursor_class) as cursor:
             cursor.execute(
                 f"""

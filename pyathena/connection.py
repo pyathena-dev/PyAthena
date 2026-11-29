@@ -312,7 +312,8 @@ class Connection(Generic[ConnectionCursor]):
             converter: Custom type converter. If None, the default of each cursor
                 class. A given converter applies to ``GetQueryResults`` and result
                 files; a query whose rows are read from ``GetQueryResultStream``
-                raises ``ProgrammingError`` with it, unless the row cursor is given a
+                raises ``ProgrammingError`` with it, unless a ``Cursor`` or
+                ``DictCursor``, or one of their variants, is given a
                 ``stream_converter`` (see :mod:`pyathena.result_fetcher`).
             formatter: Deprecated. A parameter formatter used on every engine.
                 If None, each query uses the formatter of the profile of the
@@ -1023,8 +1024,9 @@ class Connection(Generic[ConnectionCursor]):
 
         Only the connection's ``cursor_kwargs`` that the cursor class accepts are
         applied, leaving out options of the default cursor class such as ``unload``
-        of a DataFrame cursor. ``arraysize`` is left out too, since a DataFrame
-        cursor allows values above this cursor's page size limit. The cursor
+        of ``ArrowCursor``, ``PandasCursor``, or ``PolarsCursor``. ``arraysize`` is
+        left out too, since those cursors allow values above this cursor's page size
+        limit. The cursor
         class's default converter and stream converter are used, so that the values
         do not depend on the converters of the connection, and the ``"auto"`` result
         fetcher, so that a ``result_fetcher`` that the cursor cannot serve does not

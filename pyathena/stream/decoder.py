@@ -13,7 +13,8 @@ whose values Python cannot hold, and decodes the values that DuckDB stores in it
 own binary layouts (``arrow.opaque``) to plain Python values, which the converters
 of :mod:`pyathena.stream.converter` receive. It also writes the text that DuckDB
 writes for the values that have no Python or Arrow type of their own, which
-:mod:`pyathena.stream.util` puts in the tables of the DataFrame cursors.
+:mod:`pyathena.stream.util` puts in the tables of ``ArrowCursor``, ``PandasCursor``,
+and ``PolarsCursor``.
 """
 
 from __future__ import annotations

@@ -413,10 +413,10 @@ Based on the cursor behaviors documented above:
    - Use `ArrowCursor` with `unload=True`
    - On Athena DuckDB, use `ArrowCursor` with `result_fetcher="GetQueryResultStream"` and managed query results
 
-4. **For data pipelines and ETL with DataFrame cursors:**
+4. **For data pipelines and ETL with `ArrowCursor`, `PandasCursor`, or `PolarsCursor`:**
 
    - Prefer `PolarsCursor` (works correctly without unload)
-   - Or use `unload=True` with any DataFrame cursor
+   - Or use `unload=True` with any of them
 
 5. **If performance is critical and NULL/empty distinction is not important:**
 

@@ -1224,7 +1224,7 @@ ORDER BY col_int
 """
 
 
-# Athena DuckDB values of the types that the DataFrame cursors read from
+# Athena DuckDB values of the types that ArrowCursor, PandasCursor, and PolarsCursor read from
 # GetQueryResultStream into types other than those of the stream, and of some that
 # they keep, in the columns of the query. The columns are listed in
 # RESULT_STREAM_FRAME_COLUMNS.

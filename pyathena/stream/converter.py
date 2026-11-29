@@ -295,7 +295,7 @@ class StreamConverter:
 
 
 class DefaultStreamTypeConverter(StreamConverter):
-    """The default converter of ``GetQueryResultStream`` values for the row cursors.
+    """The default converter of ``GetQueryResultStream`` values for ``Cursor`` and ``DictCursor``.
 
     A scalar value is the Python value that
     :class:`~pyathena.converter.DefaultTypeConverter` makes of the ``GetQueryResults``

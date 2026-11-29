@@ -1510,7 +1510,7 @@ class TestSQLAlchemyAthena:
             conn.execute(text(f"DROP TABLE IF EXISTS {schema}.{table_name}"))
 
     # Reflection reads these rows through the dialect's own API cursor, which
-    # every cursor type shares, so one DataFrame cursor with UNLOAD stands for
+    # every cursor type shares, so PandasCursor with UNLOAD stands for
     # all of them. The Glue fallback is off so that a throttled lookup in
     # AwsDataCatalog reaches information_schema.
     @pytest.mark.parametrize(
@@ -1591,12 +1591,12 @@ class TestSQLAlchemyAthena:
         ]
 
     # The definition is read through the dialect's own API cursor, which every
-    # cursor type shares, so one DataFrame cursor with UNLOAD stands for all of them.
+    # cursor type shares, so PandasCursor with UNLOAD stands for all of them.
     @pytest.mark.parametrize("engine", [{"driver": "pandas", "unload": "true"}], indirect=True)
     def test_get_view_definition_with_unload_cursor(self, engine):
         engine, conn = engine
         # Athena formats this definition with a blank line. Read through a
-        # DataFrame cursor those rows arrive as NaN, as an empty string, or not
+        # PandasCursor those rows arrive as NaN, as an empty string, or not
         # at all, so the definition came back corrupted or raised TypeError.
         view_name = f"test_view_definition_{uuid.uuid4().hex[:8]}"
         conn.execute(
