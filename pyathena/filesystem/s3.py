@@ -4623,7 +4623,9 @@ class S3FileSystem(AbstractFileSystem):
                 "s3://bucket/prefix"). If the path contains a key, only the
                 uploads to that key and to the keys under ``key/`` are
                 listed, not those to sibling keys that merely start with the
-                same characters (e.g., ``prefix2/a``).
+                same characters (e.g., ``prefix2/a``). In a directory bucket,
+                which accepts only a prefix that ends with ``/``, the uploads
+                under the directory of the key are requested and filtered.
 
         Returns:
             List of S3MultipartUpload instances describing the in-progress
@@ -4632,9 +4634,15 @@ class S3FileSystem(AbstractFileSystem):
         path = stringify_path(path)
         s3_path = S3Path.parse(path)
         _logger.debug(f"List multipart uploads: {s3_path.uri}")
+        prefix = s3_path.key or None
+        if prefix is not None and s3_path.is_directory_bucket and not prefix.endswith("/"):
+            # The directory of the key, or the whole bucket for a key
+            # without one.
+            directory, _, _ = prefix.rpartition("/")
+            prefix = f"{directory}/" if directory else None
         return [
             upload
-            for page in self.core.list_multipart_uploads(s3_path.bucket, prefix=s3_path.key or None)
+            for page in self.core.list_multipart_uploads(s3_path.bucket, prefix=prefix)
             for upload in page.uploads
             if upload.key is not None and s3_path.covers(upload.key)
         ]
@@ -4718,16 +4726,35 @@ class S3FileSystem(AbstractFileSystem):
         # A caller that stopped during the listing, such as a cancelled
         # _clear_multipart_uploads() of AioS3FileSystem, aborts nothing.
         raise_if_stopped("abort the listed multipart uploads")
-        # Every abort runs also after another failed, and an interrupt cancels
-        # those that have not started.
-        results = self._map(
-            self.core.abort_multipart_upload,
-            uploads,
-            stop_on_failure=False,
-            counts=lambda e: not S3ClientError.is_no_such_upload(e),
-        )
+        try:
+            # Every abort runs also after another failed, and an interrupt
+            # cancels those that have not started.
+            results = self._map(
+                self.core.abort_multipart_upload,
+                uploads,
+                stop_on_failure=False,
+                counts=lambda e: not S3ClientError.is_no_such_upload(e),
+            )
+        finally:
+            for upload in uploads:
+                self._invalidate_upload_listings(S3Path(cast(str, upload.bucket), upload.key))
         if results.failure is not None:
             raise results.failure
+
+    def _invalidate_upload_listings(self, path: S3Path) -> None:
+        """Invalidate the cached listings that may show an aborted multipart upload.
+
+        A delimited listing of a directory bucket includes the prefix of a
+        multipart upload in progress, which an abort removes, so the path and
+        the directories above it are invalidated. The listings of a general
+        purpose bucket do not show uploads.
+
+        Args:
+            path: The path of an upload whose abort has been sent, whatever
+                its outcome.
+        """
+        if path.is_directory_bucket:
+            self._invalidate(path)
 
     def created(self, path: str | os.PathLike[str]) -> datetime | None:
         """Return the creation time of the path.
@@ -4997,11 +5024,14 @@ class S3FileTarget:
     bucket: str
     key: str
     version_id: str | None
-    request_kwargs: dict[str, Any]
+    # Left out of the representation, which logs may show: the parameters
+    # can hold a customer-provided key (SSECustomerKey), and the data is
+    # the buffered content of the object.
+    request_kwargs: dict[str, Any] = field(repr=False)
     details: S3Object | dict[str, Any] = field(default_factory=dict)
     size: int | None = None
     appended: S3Object | None = None
-    append_data: bytes | None = None
+    append_data: bytes | None = field(default=None, repr=False)
 
     @classmethod
     def resolve(
@@ -5919,7 +5949,11 @@ class S3File(AbstractBufferedFile):
         self._check_process()
         self._raise_unless_closed_later()
         if self._session is not None:
-            self._session.abort()
+            try:
+                self._session.abort()
+            finally:
+                if self._session.multipart:
+                    self.fs._invalidate_upload_listings(S3Path(self.bucket, self.key))
 
     def _lookup_kwargs(self) -> dict[str, Any]:
         """Select the parameters of the file on which the access to its object depends.
