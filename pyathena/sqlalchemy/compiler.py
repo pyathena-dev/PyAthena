@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import contextlib
+import operator
 import os
 import re
 from collections.abc import Mapping
@@ -1390,21 +1392,23 @@ class AthenaDDLCompiler(DDLCompiler):
 
         Args:
             name: The option name to report in the error.
-            value: A positive ``int`` (not ``bool``), or a string of ASCII decimal
-                digits, the form that the connection URL gives.
+            value: A positive integer of any integer type except ``bool``, or a
+                string of ASCII decimal digits, the form that the connection URL
+                gives.
 
         Returns:
-            The positive integer.
+            The positive integer, as an ``int``.
 
         Raises:
             exc.CompileError: If the value is anything else, including ``None``.
         """
-        if isinstance(value, str) and value.isascii() and value.isdigit():
-            number = int(value)
-        elif isinstance(value, int) and not isinstance(value, bool):
-            number = value
-        else:
-            number = 0
+        number = 0
+        if isinstance(value, str):
+            if value.isascii() and value.isdigit():
+                number = int(value)
+        elif not isinstance(value, bool):
+            with contextlib.suppress(TypeError):
+                number = operator.index(value)
         if number <= 0:
             raise exc.CompileError(f"`{name}` must be a positive integer, not {value!r}")
         return number
@@ -1415,7 +1419,8 @@ class AthenaDDLCompiler(DDLCompiler):
         """Return the number of buckets of a clustered table.
 
         A table ``awsathena_bucket_count`` that is set is used, and validated,
-        even when it is falsy; otherwise the connection's ``bucket_count`` is.
+        even when it is falsy such as ``0``; otherwise the connection's
+        ``bucket_count`` is. ``None`` and ``""`` leave an option unset.
 
         Args:
             dialect_opts: The table's ``awsathena_*`` dialect options.
@@ -1427,12 +1432,12 @@ class AthenaDDLCompiler(DDLCompiler):
         Raises:
             exc.CompileError: If the option used is not a positive integer.
         """
-        if dialect_opts["bucket_count"] is not None:
-            return self._get_positive_integer(
-                "awsathena_bucket_count", dialect_opts["bucket_count"]
-            )
-        if connect_opts.get("bucket_count") is not None:
-            return self._get_positive_integer("bucket_count", connect_opts["bucket_count"])
+        for name, value in (
+            ("awsathena_bucket_count", dialect_opts["bucket_count"]),
+            ("bucket_count", connect_opts.get("bucket_count")),
+        ):
+            if value is not None and value != "":
+                return self._get_positive_integer(name, value)
         return None
 
     def _get_file_format_specification(
@@ -1795,13 +1800,15 @@ class AthenaDDLCompiler(DDLCompiler):
 
         if partition_transform:
             if AthenaPartitionTransform.is_valid(partition_transform):
-                if partition_transform == AthenaPartitionTransform.PARTITION_TRANSFORM_BUCKET:
+                # is_valid() ignores case, so the transform is compared in lower case.
+                transform = partition_transform.lower()
+                if transform == AthenaPartitionTransform.PARTITION_TRANSFORM_BUCKET:
                     bucket_count = self._get_positive_integer(
                         "awsathena_partition_transform_bucket_count",
                         column_dialect_opts["partition_transform_bucket_count"],
                     )
                     transform_column = f"{bucket_count}, {column_name}"
-                elif partition_transform == AthenaPartitionTransform.PARTITION_TRANSFORM_TRUNCATE:
+                elif transform == AthenaPartitionTransform.PARTITION_TRANSFORM_TRUNCATE:
                     truncate_length = self._get_positive_integer(
                         "awsathena_partition_transform_truncate_length",
                         column_dialect_opts["partition_transform_truncate_length"],
@@ -1889,7 +1896,10 @@ class AthenaDDLCompiler(DDLCompiler):
             text.append(")")
 
         # The bucket count is read, and validated, only for a clustered table.
-        bucket_count = self._get_bucket_count(dialect_opts, connect_opts) if buckets else None
+        try:
+            bucket_count = self._get_bucket_count(dialect_opts, connect_opts) if buckets else None
+        except exc.CompileError as e:
+            raise exc.CompileError(f"(in table '{table.description}'): {e.args[0]}") from e
         if bucket_count:
             text.append("CLUSTERED BY (")
             text.append(",\n".join(buckets))

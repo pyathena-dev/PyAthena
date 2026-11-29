@@ -364,7 +364,7 @@ bucket_count
   Used only when a column is clustered.
 
   Value: Positive integer, or a string of decimal digits, the form that the connection string gives.
-  Another value raises `CompileError`.
+  An empty string leaves it unset; another value raises `CompileError`.
 
   Example:
 
