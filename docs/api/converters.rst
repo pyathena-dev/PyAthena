@@ -67,8 +67,8 @@ then convert the Arrow types as they do:
 - ``GEOMETRY`` and other extension types: kept in Arrow; their storage type, such
   as ``binary``, in pandas and Polars
 
-Dictionary-encoded and run-end-encoded columns are decoded when their values are
-replaced, and for the libraries that do not read them as they are.
+A dictionary-encoded column is decoded when its values are replaced, and in
+Polars when its values are not text. Run-end-encoded columns are not decoded.
 
 pandas converts the tables as ``pandas.read_parquet()`` converts an UNLOAD result,
 so that, without ``dtype_backend``, integers with NULL become ``float64``.

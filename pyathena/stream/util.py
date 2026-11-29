@@ -67,7 +67,12 @@ def normalize_table(table: Table, target: FrameLibrary) -> Table:
     For pandas and Polars, the names of extension types that pyarrow does not
     register, such as ``geoarrow.wkb`` on a ``geometry`` field, are removed from the
     field metadata, so that Polars 2 does not read such a column as an extension
-    type. The columns that hold none of these types are kept as they are, without
+    type.
+
+    A dictionary-encoded column is decoded when its values have one of these types,
+    and for Polars when its values are not text, as Polars would decode it; pandas
+    gets signed indices, which pyarrow 22 requires. Run-end encoding is not decoded.
+    The other columns that hold none of these types are kept as they are, without
     copies.
 
     Args:
@@ -124,21 +129,11 @@ def _normalize(array: Array, target: FrameLibrary) -> Array | None:
         of the types that are replaced.
     """
     import pyarrow as pa
-    import pyarrow.compute as pc
 
     t = pa.types
     data_type = array.type
     if t.is_dictionary(data_type):
         return _normalize_dictionary(array, target)
-    if t.is_run_end_encoded(data_type):
-        # Polars does not read run-end encoding, nor pandas the values that Arrow
-        # keeps for itself alone, such as nanosecond times; Arrow keeps it unless its
-        # values are replaced.
-        if target == "arrow" and _normalize(pa.nulls(0, data_type.value_type), target) is None:
-            return None
-        decoded = pc.run_end_decode(array)
-        normalized = _normalize(decoded, target)
-        return decoded if normalized is None else normalized
     if isinstance(data_type, pa.Bool8Type):
         return array.storage.cast(pa.bool_())
     if isinstance(data_type, pa.UuidType):
@@ -239,7 +234,7 @@ def _normalize_dictionary(array: Array, target: FrameLibrary) -> Array | None:
     data_type = array.type
     value_type = data_type.value_type
     if _normalize(pa.nulls(0, value_type), target) is not None or (
-        target == "polars" and not (t.is_string(value_type) or t.is_large_string(value_type))
+        target == "polars" and not _is_text(value_type)
     ):
         decoded = array.dictionary_decode()
         normalized = _normalize(decoded, target)
@@ -248,6 +243,16 @@ def _normalize_dictionary(array: Array, target: FrameLibrary) -> Array | None:
         index_type = {8: pa.int16(), 16: pa.int32()}.get(data_type.index_type.bit_width, pa.int64())
         return array.cast(pa.dictionary(index_type, value_type, data_type.ordered))
     return None
+
+
+def _is_text(data_type: DataType) -> bool:
+    """Whether a type is one of Arrow's string types, which Polars reads as categories."""
+    import pyarrow as pa
+
+    t = pa.types
+    return bool(
+        t.is_string(data_type) or t.is_large_string(data_type) or t.is_string_view(data_type)
+    )
 
 
 def _normalize_opaque(array: Array, target: FrameLibrary) -> Array | None:
@@ -375,11 +380,6 @@ def column_values(array: Array) -> list[Any]:
     Returns:
         The values.
     """
-    import pyarrow as pa
-    import pyarrow.compute as pc
-
-    if pa.types.is_run_end_encoded(array.type):
-        array = pc.run_end_decode(array)
     format_ = _nanosecond_formatter(array.type)
     if format_ is None:
         return cast(list[Any], array.to_pylist())
@@ -401,7 +401,7 @@ def _nanosecond_formatter(data_type: DataType) -> Callable[[Any], Any] | None:
     import pyarrow as pa
 
     t = pa.types
-    if t.is_dictionary(data_type) or t.is_run_end_encoded(data_type):
+    if t.is_dictionary(data_type):
         return _nanosecond_formatter(data_type.value_type)
     if t.is_timestamp(data_type) and data_type.unit == "ns":
         return format_timestamp_ns if data_type.tz is None else format_timestamptz_ns

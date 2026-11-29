@@ -299,7 +299,6 @@ class TestAthenaArrowResultSetResultStream:
                 ("t", pa.list_(pa.time64("ns"))),
                 ("m", ns_map),
                 ("p", pa.map_(pa.string(), pa.int64())),
-                ("r", pa.run_end_encoded(pa.int32(), pa.time64("ns"))),
             ]
         )
         data = result_stream_data(
@@ -310,9 +309,6 @@ class TestAthenaArrowResultSetResultStream:
                 pa.array([[1], None], pa.list_(pa.time64("ns"))),
                 pa.array([[("k", 1)], None], ns_map),
                 pa.array([[("k", 1)], []], pa.map_(pa.string(), pa.int64())),
-                pa.RunEndEncodedArray.from_arrays(
-                    pa.array([2], pa.int32()), pa.array([1], pa.time64("ns"))
-                ),
             ],
         )
         columns = [
@@ -321,7 +317,6 @@ class TestAthenaArrowResultSetResultStream:
             ("t", "array"),
             ("m", "map"),
             ("p", "map"),
-            ("r", "time_ns"),
         ]
         with answered_result_stream(conn, columns, data):
             cursor.execute("SELECT 1", result_fetcher="GetQueryResultStream")
@@ -335,9 +330,8 @@ class TestAthenaArrowResultSetResultStream:
                 ["00:00:00.000000001"],
                 [("k", "1970-01-01 00:00:00.000000001")],
                 [("k", 1)],
-                "00:00:00.000000001",
             ),
-            (None, None, None, None, [], "00:00:00.000000001"),
+            (None, None, None, None, []),
         ]
 
     def test_fetches_rows_without_columns(self):

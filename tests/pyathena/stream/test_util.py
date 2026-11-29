@@ -410,8 +410,9 @@ def test_normalize_table_decodes_dictionaries_of_replaced_types(target, expected
 
 
 @pytest.mark.parametrize("target", ["arrow", "pandas", "polars"])
-def test_normalize_table_keeps_dictionaries_of_text(target):
-    column = pa.array(["a", None, "a"]).dictionary_encode()
+@pytest.mark.parametrize("text_type", [pa.string(), pa.large_string(), pa.string_view()])
+def test_normalize_table_keeps_dictionaries_of_text(target, text_type):
+    column = pa.array(["a", None, "a"], text_type).dictionary_encode()
     assert normalize_table(_table(column), target).column("c").type == column.type
 
 
@@ -426,24 +427,6 @@ def test_normalize_table_gives_pandas_signed_dictionary_indices(target, index_ty
         pa.dictionary(index_type, pa.string()),
         ["red", None],
     )
-
-
-@pytest.mark.parametrize("target", ["arrow", "pandas", "polars"])
-def test_normalize_table_decodes_run_end_encoding(target):
-    # Kept for Arrow, which reads it; pandas fails on the nanoseconds of the time, and
-    # Polars does not read run-end encoding.
-    column = pa.RunEndEncodedArray.from_arrays(
-        pa.array([2, 3], pa.int32()), pa.array([1, None], pa.time64("ns"))
-    )
-    data_type, values = _column(normalize_table(_table(column), target))
-    expected_type = {
-        "arrow": column.type,
-        "pandas": pa.string(),
-        "polars": pa.time64("ns"),
-    }[target]
-    assert data_type == expected_type
-    if target == "pandas":
-        assert values == ["00:00:00.000000001", "00:00:00.000000001", None]
 
 
 def test_to_polars_keeps_null_maps_of_dictionaries():
