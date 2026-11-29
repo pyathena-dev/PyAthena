@@ -443,6 +443,22 @@ class TestAthenaTableMetadata:
         actual = AthenaTableMetadata(response)
         assert actual.compression is None
 
+    def test_serde_properties_remove_only_the_leading_prefix(self):
+        # A SerDe property whose own name contains the prefix keeps that part,
+        # so it stays distinct from the property named by the rest.
+        response = copy.deepcopy(self._create_table_metadata())
+        response["TableMetadata"]["Parameters"] = {
+            "serde.param.field.delim": ",",
+            "serde.param.serde.param.field.delim": "|",
+            "serde.param.custom.serde.param.tag": "a",
+        }
+        actual = AthenaTableMetadata(response)
+        assert actual.serde_properties == {
+            "field.delim": ",",
+            "serde.param.field.delim": "|",
+            "custom.serde.param.tag": "a",
+        }
+
     def test_init_orc(self):
         response = copy.deepcopy(self._create_table_metadata())
         parameters = copy.deepcopy(self._create_table_metadata_parameters_orc())
