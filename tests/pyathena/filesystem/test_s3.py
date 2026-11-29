@@ -1619,6 +1619,37 @@ class TestS3FileSystem:
         assert s3_copy_targets(requests) == copied
         assert [t for t in s3_request_targets(requests) if t[0] == "delete_objects"] == deleted
 
+    @pytest.mark.parametrize(
+        ("method", "path1", "keys", "copied", "stored"),
+        [
+            ("copy", "s3://bucket", {"a"}, [("a", None, "dst/a")], {"a", "dst/a"}),
+            ("copy", "s3://bucket/", {"a"}, [("a", None, "dst/a")], {"a", "dst/a"}),
+            ("copy", "bucket//", {"a"}, [("a", None, "dst/a")], {"a", "dst/a"}),
+            ("mv", "s3://bucket", {"a"}, [("a", None, "dst/a")], {"dst/a"}),
+            # The destination of the bucket was another source, the
+            # directory "dst", which raised a conflict before any copy.
+            (
+                "copy",
+                "s3://bucket",
+                {"a", "dst/x"},
+                [("a", None, "dst/a"), ("dst/x", None, "dst/dst/x")],
+                {"a", "dst/a", "dst/dst/x", "dst/x"},
+            ),
+        ],
+    )
+    def test_recursive_copy_of_a_bucket(self, method, path1, keys, copied, stored):
+        # GH-1510: a recursive copy or move of a bucket leaves the bucket out,
+        # as the directories that it expands to, and names the destinations
+        # after the bucket. The bucket was paired as a source, which raised
+        # "Cannot copy buckets."
+        fs = S3FileSystem(
+            key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
+        )
+        store, requests = serve_s3_keys(fs, keys)
+        getattr(fs, method)(path1, "s3://bucket/dst", recursive=True)
+        assert s3_copy_targets(requests) == copied
+        assert store == stored
+
     def test_get_downloads_listed_keys(self, tmp_path):
         # GH-1403: get() downloads each key that a listing returns by its
         # bucket and key to a local path named after the key as it is, and

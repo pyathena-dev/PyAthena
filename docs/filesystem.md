@@ -1034,8 +1034,9 @@ destination is named after its key.
 A source may also be an `S3Path`, as the filesystems pass the keys that their listings
 return. It names its bucket and key as they are, also a key that ends in what looks
 like a version ID query, such as `a/x?versionId=null`, and its destination is named
-after that key. `s3_copy_pairs()` pairs the sources as `copy_pairs()` does, and returns
-the S3 destination of an `S3Path` source as an `S3Path`. `conflict_candidates()` returns
+after that key. `s3_copy_pairs()` pairs the sources as `copy_pairs()` does, leaves out
+the bucket that the sources of a recursive copy expand to, and returns the S3
+destination of an `S3Path` source as an `S3Path`. `conflict_candidates()` returns
 the candidates of `S3Path` sources as `S3Path` objects, and `missing` accepts them.
 
 A pairing is a frozen dataclass of `path1`, `path2`, `recursive` and `maxdepth`, and
