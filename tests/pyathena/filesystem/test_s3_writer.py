@@ -599,8 +599,9 @@ class TestS3WriteSession:
     def test_interrupt_while_creation_is_waited_for(self, abort_fails):
         # GH-1526: an interrupt while the abort waits for a running creation
         # does not stop the wait, so that the upload is recovered and
-        # aborted, and it is raised once the abort ends, also when the abort
-        # request fails.
+        # aborted, and it is raised once the upload is aborted. A failed
+        # abort raises its failure instead, which the callers log with the
+        # upload ID.
         creation_gate = threading.Event()
         interrupted = []
 
@@ -622,26 +623,28 @@ class TestS3WriteSession:
             # The wait of the abort for the creation; no public seam observes it.
             with (
                 mock.patch("pyathena.filesystem.s3_writer.wait", side_effect=interrupted_wait),
-                pytest.raises(KeyboardInterrupt) as info,
+                pytest.raises(PermissionError if abort_fails else KeyboardInterrupt) as info,
             ):
                 session.abort()
         assert interrupted == [True]
-        assert str(info.value) == "interrupt"
         assert requests.aborts == 1
         if abort_fails:
-            assert isinstance(info.value.__cause__, PermissionError)
             assert session.state is _S3WriteState.ABORT_FAILED
             assert session.upload is not None
         else:
+            assert str(info.value) == "interrupt"
             assert session.state is _S3WriteState.ABORTED
             assert session.upload is None
 
-    def test_abort_after_two_interrupts(self):
+    @pytest.mark.parametrize("retried_in", ["same thread", "another thread"])
+    def test_abort_after_two_interrupts(self, retried_in):
         # GH-1526: an interrupt of the abort's wait for the parts, and a
         # second one at any point of the abort, such as one that stops the
         # handling of the first before it records the outcome, leave a
-        # session that a later abort() in the same thread aborts instead of
-        # waiting for the interrupted call forever.
+        # session that a later abort() aborts instead of waiting for the
+        # interrupted call forever: in the same thread, or in another thread,
+        # such as that of a close handed over by a garbage collection, while
+        # the interrupted main thread lives on.
         attempts = []
 
         def case(interrupter):
@@ -671,12 +674,21 @@ class TestS3WriteSession:
                 interrupted_twice = not first_call[0] and interrupter.fired
                 first_call[0] = False
                 gate.set()
-                session.abort()
+                if retried_in == "same thread":
+                    session.abort()
+                else:
+                    call_bounded(session.abort)
             attempts.append(interrupted_twice)
             assert session.state is _S3WriteState.ABORTED
             assert session.upload is None
             assert requests.aborts == 1
 
-        assert call_bounded(interrupt_each_opcode, _S3WriteSession.abort, case, timeout=120) > 0
+        if retried_in == "same thread":
+            # Bounded, as the retry runs in the thread of the interrupted call.
+            assert call_bounded(interrupt_each_opcode, _S3WriteSession.abort, case, timeout=120) > 0
+        else:
+            # Interrupts reach the main thread only.
+            assert threading.current_thread() is threading.main_thread()
+            assert interrupt_each_opcode(_S3WriteSession.abort, case) > 0
         # Some attempts interrupted the handling of the first interrupt.
         assert any(attempts)
