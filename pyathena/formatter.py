@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import math
+import numbers
 import re
 import textwrap
 import uuid
@@ -13,7 +14,7 @@ from copy import deepcopy
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from decimal import Decimal
-from typing import Any, Literal, SupportsFloat
+from typing import Any, Literal
 
 from pyathena.error import ProgrammingError
 from pyathena.model import AthenaCompression, AthenaFileFormat
@@ -322,25 +323,49 @@ def _format_default(formatter: Formatter, escaper: Callable[[str], str], val: An
     return val
 
 
-def _float_literal(value: SupportsFloat) -> str:
-    """Render a number as an Athena DOUBLE expression.
+def _non_finite_literal(value: object) -> str | None:
+    """Render NaN or infinity as an Athena DOUBLE expression.
 
     Args:
-        value: The number to render, converted with ``float()``: a ``float``,
-            a subclass such as ``numpy.float64``, another real number such as
-            ``numpy.float32``, or a ``Decimal``.
+        value: Any value. A ``Decimal`` is classified with its own methods, and
+            another real number that is not an integer, such as a ``float`` or
+            ``numpy.float32``, by its ``float()`` value.
 
     Returns:
-        The shortest literal that reads back as the same double, such as
-        ``0.1`` or ``1e-20``, or ``nan()``, ``infinity()``, or ``-infinity()``
-        for a value that is not finite.
+        ``nan()``, ``infinity()``, or ``-infinity()`` for a NaN or an infinite
+        value, or ``None`` for any other value, including every integer.
     """
-    value = float(value)
-    if math.isnan(value):
-        return "nan()"
-    if math.isinf(value):
-        return "infinity()" if value > 0 else "-infinity()"
-    return repr(value)
+    if isinstance(value, Decimal):
+        if value.is_nan():
+            return "nan()"
+        if value.is_infinite():
+            return "-infinity()" if value.is_signed() else "infinity()"
+        return None
+    if isinstance(value, numbers.Real) and not isinstance(value, numbers.Integral):
+        try:
+            number = float(value)
+        except OverflowError:
+            return None
+        if math.isnan(number):
+            return "nan()"
+        if math.isinf(number):
+            return "infinity()" if number > 0 else "-infinity()"
+    return None
+
+
+def _float_literal(value: float) -> str:
+    """Render a float as an Athena DOUBLE expression.
+
+    Args:
+        value: The float to render, which may be a subclass such as
+            ``numpy.float64``.
+
+    Returns:
+        The ``repr()`` of its float value, which reads back as the same double,
+        such as ``0.1``, ``1e-20``, or ``1e+22``, or the expression of
+        ``_non_finite_literal()`` for NaN or infinity.
+    """
+    return _non_finite_literal(value) or repr(float(value))
 
 
 def _format_float(formatter: Formatter, escaper: Callable[[str], str], val: float) -> Any:
@@ -418,9 +443,9 @@ def _format_binary(
 def _format_seq(formatter: Formatter, escaper: Callable[[str], str], val: Any) -> Any:
     """Format a list, set, or tuple parameter as a parenthesized list.
 
-    Each element is formatted with the function for its type. A ``Decimal``
-    result is written in fixed-point notation, and any other result that is
-    not a string with ``str()``, which writes a float as its shortest literal.
+    Each element is formatted with the function for its type. A float result
+    is written by ``_float_literal()``, a ``Decimal`` result in fixed-point
+    notation, and any other result that is not a string with ``str()``.
 
     Args:
         formatter: The formatter in use.
@@ -439,7 +464,9 @@ def _format_seq(formatter: Formatter, escaper: Callable[[str], str], val: Any) -
         if not func:
             raise TypeError(f"{type(v)} is not defined formatter.")
         formatted = func(formatter, escaper, v)
-        if isinstance(formatted, Decimal):
+        if isinstance(formatted, float):
+            formatted = _float_literal(formatted)
+        elif isinstance(formatted, Decimal):
             formatted = f"{formatted:f}"
         elif not isinstance(formatted, str):
             formatted = f"{formatted}"

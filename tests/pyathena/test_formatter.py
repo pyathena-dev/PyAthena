@@ -488,6 +488,14 @@ class TestDefaultParameterFormatter:
             == f"SELECT ARRAY[{expected}]"
         )
 
+    def test_format_float_subclass_list(self, formatter):
+        class Reading(float):
+            def __format__(self, spec):
+                return float.__format__(self, spec or ".1f")
+
+        formatter.set(Reading, formatter.get(1.0))
+        assert formatter.format("SELECT %(v)s", {"v": [Reading(1.234)]}) == "SELECT (1.234)"
+
     def test_format_decimal_list(self, formatter):
         expected = textwrap.dedent(
             """

@@ -604,16 +604,15 @@ class TestCursor:
     def test_float_parameter(self, cursor):
         # A float keeps its value in a sequence, and NaN and infinity are values.
         cursor.execute(
-            "SELECT %(x)s IN %(xs)s, is_nan(%(nan)s), %(inf)s, %(ninf)s",
+            "SELECT 0.1234567 IN %(xs)s, 1e-20 IN %(xs)s, is_nan(%(nan)s), %(inf)s, %(ninf)s",
             {
-                "x": 0.1234567,
                 "xs": [0.1234567, 1e-20],
                 "nan": float("nan"),
                 "inf": float("inf"),
                 "ninf": float("-inf"),
             },
         )
-        assert cursor.fetchall() == [(True, True, float("inf"), float("-inf"))]
+        assert cursor.fetchall() == [(True, True, True, float("inf"), float("-inf"))]
 
     def test_query_with_parameter_qmark(self, cursor):
         cursor.execute(

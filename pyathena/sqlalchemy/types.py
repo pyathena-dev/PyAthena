@@ -6,15 +6,12 @@ so existing ``pyathena.sqlalchemy.types`` imports remain supported.
 
 from __future__ import annotations
 
-import math
-import numbers
-from decimal import Decimal
 from typing import TYPE_CHECKING, Any
 
 from sqlalchemy import types
 from sqlalchemy.sql import sqltypes
 
-from pyathena.formatter import _float_literal
+from pyathena.formatter import _float_literal, _non_finite_literal
 from pyathena.sqlalchemy.array import ARRAY, AthenaArray
 from pyathena.sqlalchemy.map import MAP, AthenaMap
 from pyathena.sqlalchemy.struct import STRUCT, AthenaStruct
@@ -66,10 +63,10 @@ class AthenaFloat(types.Float):  # type: ignore[type-arg]
         """Return a processor that renders a value as an Athena DOUBLE literal.
 
         A float, including a subclass such as ``numpy.float64``, renders as the
-        shortest literal that reads back as the same value. NaN and infinity,
-        also of another real number or a ``Decimal``, render as ``nan()``,
-        ``infinity()``, and ``-infinity()``. Other values, such as an ``int``
-        or a finite ``Decimal``, render with ``str()``.
+        ``repr()`` of its value, which reads back as the same double. NaN and
+        infinity, also of another real number or a ``Decimal``, render as
+        ``nan()``, ``infinity()``, and ``-infinity()``. Other values, such as an
+        ``int`` or a finite ``Decimal``, render with ``str()``.
 
         Args:
             dialect: The dialect rendering the value.
@@ -79,11 +76,9 @@ class AthenaFloat(types.Float):  # type: ignore[type-arg]
         """
 
         def process(value: Any) -> str:
-            if isinstance(value, float) or (
-                isinstance(value, (numbers.Real, Decimal)) and not math.isfinite(value)
-            ):
+            if isinstance(value, float):
                 return _float_literal(value)
-            return str(value)
+            return _non_finite_literal(value) or str(value)
 
         return process
 

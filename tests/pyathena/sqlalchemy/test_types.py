@@ -67,7 +67,10 @@ class TestAthenaFloat:
             (np.float32("nan"), "nan()"),
             (Decimal("Infinity"), "infinity()"),
             (Decimal("1.50"), "1.50"),
+            (Decimal("1E+400"), "1E+400"),
+            (Decimal("sNaN"), "nan()"),
             (1, "1"),
+            pytest.param(10**400, str(10**400), id="large-int"),
         ],
     )
     def test_literal(self, type_, value, expected):
@@ -84,7 +87,9 @@ class TestAthenaFloat:
         processor = (
             types.Float(asdecimal=True).dialect_impl(dialect).result_processor(dialect, None)
         )
-        assert processor(1.5) == Decimal("1.5")
+        result = processor(1.5)
+        assert isinstance(result, Decimal)
+        assert result == Decimal("1.5")
 
 
 class _DoubleDescriptor(types.TypeDecorator):

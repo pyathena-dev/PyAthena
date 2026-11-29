@@ -811,7 +811,7 @@ An `AthenaStruct` without fields raises `CompileError` in both.
 Athena `FLOAT` and `REAL` are the same 32-bit floating-point type, which keeps about seven significant digits.
 Use `Double` for 64-bit values.
 `Float(precision)` does not change the Athena type.
-A `float` value rendered inline, as with `literal_binds`, `literal_execute`, or in an ARRAY literal, is written as the shortest literal that reads back as the same value, and NaN and infinity as `nan()`, `infinity()`, and `-infinity()`.
+A `float` value rendered inline, as with `literal_binds`, `literal_execute`, or in an ARRAY literal, is written with Python's `repr()`, which reads back as the same value, and NaN and infinity, also of a `Decimal` or a NumPy value, as `nan()`, `infinity()`, and `-infinity()`.
 
 ## Division
 
