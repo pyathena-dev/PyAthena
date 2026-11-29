@@ -149,8 +149,9 @@ and a `cp` destination that is another source. A local directory, which `put` sk
 does not conflict, and neither do two directories that `get` creates at one local path.
 A source of `get` that writes a file at a local path that another destination lies below,
 such as the object `key` with the key `key/child`, conflicts; a directory does not. A
-listed key that ends in a slash, such as a folder marker, is a local directory for `get`.
-The other sources of `get` are looked up for these checks only when their local paths are
+listed key that ends in a slash, such as a folder marker, is a local directory when `get`
+pairs it with a local path, so `get` creates the directory instead of downloading the key;
+into a file-like destination or `outfile`, the key is downloaded. The other sources of `get` are looked up for these checks only when their local paths are
 the same or another destination lies below them, and `get` creates the directories among
 them without looking them up again. Local paths that do not exist yet are
 compared as strings, after `os.path.normcase`, so on a case-insensitive filesystem other
@@ -624,9 +625,10 @@ that `version_aware` pins. A file opened for writing drops the parameter, which 
 requests do not accept. `get()` passes `version_id` and the parameter to `get_file()`
 for each source, also each one that a glob pattern or `maxdepth` expands, so a source
 whose current name is a prefix downloads that version, and one without that version
-raises as `get_file()` does. When one string source is expanded without recursion or
-with `maxdepth`, a name that ends in a slash, such as a folder marker that a glob lists,
-names a local directory and is still left out.
+raises as `get_file()` does. A listed name that ends in a slash, such as a folder marker,
+names a local directory: when one string source is expanded without recursion or with
+`maxdepth`, it is left out, and otherwise `get()` creates its local directory without
+`get_file()` when it pairs it with a local path.
 Only a
 `?versionId=` (or `?versionID=`, `?versionid=`, `?version_id=`) query at the end of a
 path is a version; any other `?` is part of the key. A version ID may end in

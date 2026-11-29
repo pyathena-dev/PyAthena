@@ -3529,7 +3529,9 @@ class TestAioS3FileSystem:
         await await_bounded(fs._get(rpath, f"{tmp_path}/out/", recursive=True))
         out = tmp_path / "out"
         assert (
-            sorted(str(p.relative_to(out)) + ("/" if p.is_dir() else "") for p in out.rglob("*"))
+            sorted(
+                p.relative_to(out).as_posix() + ("/" if p.is_dir() else "") for p in out.rglob("*")
+            )
             == local
         )
         assert not [r for name, r in requests if name == "get_object" and r["Key"].endswith("/")]

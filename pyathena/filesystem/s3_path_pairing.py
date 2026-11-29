@@ -403,7 +403,8 @@ class S3PathPairing:
         """Return whether the name of an expanded source ends with a directory separator.
 
         A listed entry (an ``S3Path``) is named after its key, whose trailing
-        slash names a directory; a path string as
+        slash names a directory, also where the local separator is another
+        character, such as a backslash on Windows; a path string as
         :meth:`ends_with_separator` tells.
 
         Args:
@@ -414,7 +415,7 @@ class S3PathPairing:
             Whether the name ends with a separator.
         """
         if isinstance(source, S3Path):
-            return bool(trailing_sep(name))
+            return name.endswith("/")
         return cls.ends_with_separator(name)
 
     @staticmethod
