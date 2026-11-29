@@ -4838,7 +4838,10 @@ class TestAioS3StreamedFile:
         # coroutine here, and failed with a TypeError, leaving the coroutine
         # unawaited.
         self._serve(fs, b"0123456789")
-        args = (bytearray(4),) if method.startswith("readinto") else ()
+        # With the size arguments of io, which fsspec's readline() lacks.
+        args = {"readinto": (bytearray(4),), "readinto1": (bytearray(4),)}.get(
+            method, (5,) if method in ("readline", "readlines") else ()
+        )
         async with await fs.open_async("s3://bucket/key", "rb") as f:
             with pytest.raises(io.UnsupportedOperation, match="await read"):
                 getattr(f, method)(*args)
@@ -4873,6 +4876,41 @@ class TestAioS3StreamedFile:
             await read
         finally:
             release.set()
+
+    @pytest.mark.asyncio
+    async def test_close_waits_for_the_abort_of_a_failed_write(self, fs):
+        # GH-1517: a write that finds a failed part closes the file without
+        # committing it; a close in another task meanwhile waits for that
+        # abort instead of returning while it runs.
+        block_size = S3Core.MULTIPART_UPLOAD_MIN_PART_SIZE
+        aborting, release = threading.Event(), threading.Event()
+        aborted = []
+
+        def abort_multipart_upload(*args, **kwargs):
+            aborting.set()
+            release.wait(EVENT_TIMEOUT)
+            aborted.append(True)
+
+        fs.core.upload_part = mock.MagicMock(side_effect=PermissionError("Access Denied"))
+        fs.core.abort_multipart_upload = mock.MagicMock(side_effect=abort_multipart_upload)
+        f = await fs.open_async("s3://bucket/key", "wb", block_size=block_size, max_workers=1)
+        await f.write(b"a" * block_size)
+        # Resolves once the part has failed, with max_workers=1.
+        await asyncio.wrap_future(f._session.ready())
+        write = asyncio.ensure_future(f.write(b"a"))
+        try:
+            assert await asyncio.to_thread(aborting.wait, EVENT_TIMEOUT)
+            close = asyncio.ensure_future(f.close())
+            await asyncio.sleep(0.1)
+            assert not close.done()
+            release.set()
+            await await_bounded(close)
+            assert aborted == [True]
+            with pytest.raises(PermissionError, match="Access Denied"):
+                await write
+        finally:
+            release.set()
+        fs.core.complete_multipart_upload.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_concurrent_close_raises_the_error_of_the_first(self, fs):
