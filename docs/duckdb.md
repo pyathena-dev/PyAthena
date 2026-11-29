@@ -48,7 +48,7 @@ When the answer does not name an engine that PyAthena knows, the connection assu
 
 Any other failure, such as throttling after the retries, a server or credential error, or a network failure, also assumes version 3 for that query and logs a warning.
 These cases differ only for the SQLAlchemy dialect, which keeps the engine of its first connection ({ref}`sqlalchemy-duckdb-engine`).
-A throttled request is retried under the connection's `retry_config` before version 3 is assumed, so it can delay `execute()`.
+A throttled request is retried as the connection's `retry_config` allows before version 3 is assumed, so it can delay `execute()`.
 
 An assumed version 3 on a workgroup that runs Athena DuckDB sends the requests of version 3, which Athena DuckDB rejects or reads differently (see {ref}`duckdb-results` and {ref}`duckdb-parameters`).
 Set `engine_version` where the identity cannot call `GetWorkGroup`; it also saves a request per query.
@@ -74,7 +74,7 @@ The connection and cursor settings are left out rather than rejected, so one con
 Encrypt the results of an Athena DuckDB workgroup through the workgroup's configuration.
 
 Managed query results have no output location that the cursors could read a result file from.
-With the default `result_fetcher="auto"`, the cursors that read the stream, all but the S3FS cursors, read them from `GetQueryResultStream` when PyArrow 22.0.0 or later and a botocore with the operation are installed.
+With the default `result_fetcher="auto"`, the cursors that read the stream, all but the S3FS cursors, read them from `GetQueryResultStream` when the connection's profile of the engine has `supports_result_stream`, as the built-in profile does ({ref}`duckdb-custom-formatters` shows how `engine_profiles` replaces it), and PyArrow 22.0.0 or later and a botocore with the operation are installed.
 Otherwise the cursors read them from `GetQueryResults`, as for a version 3 workgroup with {ref}`managed query result storage <managed-query-result-storage>` ({ref}`result-fetchers`).
 The stream rejects the cursor settings that apply only to `GetQueryResults`, such as a custom `converter` ({ref}`result-fetchers-stream-settings`).
 When the workgroup has an output location, Athena DuckDB writes a CSV result file there, and the cursors that read result files read it as on version 3.
@@ -88,7 +88,7 @@ Athena DuckDB needs the permissions that version 3 needs, and these depending on
 | Action | Needed when |
 |---|---|
 | `athena:GetWorkGroup` | The connection has no `engine_version`. A denied request assumes Athena engine version 3 for that query, with a warning ({ref}`duckdb-engine-selection`). |
-| `athena:GetQueryResultStream` | A query reads its rows from the stream, which `"auto"` does for managed query results. Under `"auto"`, a denied request reads the rows from `GetQueryResults` with a warning for every query; with `result_fetcher="GetQueryResultStream"`, it raises `OperationalError`. `athena:GetQueryResults` is still needed, because the column metadata comes from it. |
+| `athena:GetQueryResultStream` | A query reads its rows from the stream, which `"auto"` does for managed query results. Under `"auto"`, a denied first request of a query reads the rows from `GetQueryResults` with a warning for every query; a denied resumed request, and any denied request with `result_fetcher="GetQueryResultStream"`, raises `OperationalError`. `athena:GetQueryResults` is still needed, because the column metadata comes from it. |
 | `glue:GetTable` | The SQLAlchemy dialect reads the definition of a view on Athena DuckDB ({ref}`sqlalchemy-duckdb-views`). |
 
 (duckdb-limitations)=
@@ -127,6 +127,8 @@ A `Decimal` keeps its precision on Athena DuckDB because a `DECIMAL '...'` liter
 A finite `float` in a `%(name)s` placeholder is written as its `repr()` on both engines; Athena DuckDB reads such a literal without an exponent as a `DECIMAL`, and with one as a `DOUBLE`.
 
 When the connection assumes Athena engine version 3 ({ref}`duckdb-engine-selection`), the queries use the version 3 formatter even on an Athena DuckDB workgroup; `engine_version` avoids this.
+
+(duckdb-custom-formatters)=
 
 ### Custom formatters per engine
 
