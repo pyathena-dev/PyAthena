@@ -8257,12 +8257,13 @@ class TestS3FileSystem:
     @pytest.mark.parametrize(
         ("bucket", "evicted"), [("b--usw2-az1--x-s3", True), ("bucket", False)]
     )
-    def test_abort_invalidates_directory_bucket_listing(self, bucket, evicted):
+    def test_upload_invalidates_directory_bucket_listing(self, bucket, evicted):
         # GH-1527: a delimited listing of a directory bucket shows the prefix
-        # of a multipart upload in progress, which the abort removes, so the
-        # listings above an aborted upload are invalidated, after
-        # clear_multipart_uploads() as after the discard of a file. Those of
-        # a general purpose bucket do not show uploads and are kept.
+        # of a multipart upload in progress, which the creation adds and the
+        # abort removes, so the listings above the upload are invalidated:
+        # after the creation of a file's upload, after its discard, and after
+        # clear_multipart_uploads(). Those of a general purpose bucket do not
+        # show uploads and are kept.
         fs = S3FileSystem(
             key="dummy",
             secret="dummy",
@@ -8293,6 +8294,8 @@ class TestS3FileSystem:
                 file = fs.open(f"s3://{bucket}/dir/upload/key", "wb", block_size=4)
                 file.write(b"abcdefgh")
                 file.flush()
+                assert (fs._listing_cache.get_listing(f"{bucket}/dir", "/") is None) is evicted
+                fs._listing_cache.put_listing(f"{bucket}/dir", "/", listing)
                 file.discard()
                 # A discarded write is not committed by the close.
                 with pytest.raises(S3MultipartStateError):

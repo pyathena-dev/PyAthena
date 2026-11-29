@@ -964,37 +964,29 @@ class TestS3Core:
         assert len(pages) == 2
         stubber.assert_no_pending_responses()
 
-    @pytest.mark.parametrize(
-        ("method", "next_markers", "next_request"),
-        [
-            (
-                "list_object_versions",
-                {"NextVersionIdMarker": "v1"},
-                {"Prefix": "", "VersionIdMarker": "v1"},
-            ),
-            ("list_multipart_uploads", {"NextUploadIdMarker": "u1"}, {"UploadIdMarker": "u1"}),
-        ],
-    )
-    def test_listing_sends_decoded_key_marker(self, method, next_markers, next_request):
+    def test_list_object_versions_sends_decoded_key_marker(self):
         # GH-1527: with an explicit EncodingType="url", S3 encodes the next key
         # marker as it encodes the keys, and botocore leaves it encoded; the
         # next request sends the key itself.
         core, stubber = _make_core()
-        first = {"Bucket": "bucket", "EncodingType": "url"}
-        if method == "list_object_versions":
-            first["Prefix"] = ""
         stubber.add_response(
-            method,
-            {"IsTruncated": True, "NextKeyMarker": "a%20b%2B%25", **next_markers},
-            first,
+            "list_object_versions",
+            {"IsTruncated": True, "NextKeyMarker": "a%20b%2B%25", "NextVersionIdMarker": "v1"},
+            {"Bucket": "bucket", "Prefix": "", "EncodingType": "url"},
         )
         stubber.add_response(
-            method,
+            "list_object_versions",
             {"IsTruncated": False},
-            {"Bucket": "bucket", "EncodingType": "url", "KeyMarker": "a b+%", **next_request},
+            {
+                "Bucket": "bucket",
+                "Prefix": "",
+                "EncodingType": "url",
+                "KeyMarker": "a b+%",
+                "VersionIdMarker": "v1",
+            },
         )
         with stubber:
-            assert len(list(getattr(core, method)("bucket", EncodingType="url"))) == 2
+            assert len(list(core.list_object_versions("bucket", EncodingType="url"))) == 2
         stubber.assert_no_pending_responses()
 
     def test_list_multipart_uploads_from_markers(self):

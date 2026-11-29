@@ -1665,7 +1665,11 @@ class S3Core:
             yield page
             if not page.is_truncated or not page.next_key_marker:
                 return
-            key_marker = self._next_key_marker(page.next_key_marker, params)
+            key_marker = page.next_key_marker
+            if params.get("EncodingType") == "url":
+                # botocore decodes the keys of a listing only when it sets
+                # EncodingType itself; the request takes the key itself.
+                key_marker = unquote_plus(key_marker)
             version_id_marker = page.next_version_id_marker or ""
 
     def list_multipart_uploads_page(
@@ -1725,9 +1729,8 @@ class S3Core:
         Yields:
             The pages, until one is not truncated or has no next key marker.
             A page with a next key marker but no next upload ID marker, as a
-            directory bucket answers, is followed by the key marker alone.
-            With ``EncodingType="url"``, the next key marker is decoded
-            before it is sent again.
+            directory bucket answers, is followed by the key marker alone,
+            which a directory bucket obfuscates and which is sent as given.
 
         Raises:
             TypeError: If ``params`` has ``KeyMarker`` or ``UploadIdMarker``,
@@ -1748,29 +1751,9 @@ class S3Core:
             yield page
             if not page.is_truncated or not page.next_key_marker:
                 return
-            key_marker = self._next_key_marker(page.next_key_marker, params)
+            key_marker = page.next_key_marker
             # None sends no upload ID marker.
             upload_id_marker = page.next_upload_id_marker or None
-
-    @staticmethod
-    def _next_key_marker(next_key_marker: str, params: Mapping[str, Any]) -> str:
-        """Return the key marker to send for the next page of a listing.
-
-        botocore decodes the keys of a listing only when it sets
-        ``EncodingType`` itself, so the next key marker of a listing with an
-        explicit ``EncodingType="url"`` is URL-encoded, as its keys are; the
-        request takes the key itself.
-
-        Args:
-            next_key_marker: The ``NextKeyMarker`` of the page.
-            params: The request parameters of the listing.
-
-        Returns:
-            The key marker, decoded if the listing is URL-encoded.
-        """
-        if params.get("EncodingType") == "url":
-            return unquote_plus(next_key_marker)
-        return next_key_marker
 
     def list_buckets_page(
         self, continuation_token: str | None = None, **params

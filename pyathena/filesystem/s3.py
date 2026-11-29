@@ -4869,22 +4869,23 @@ class S3FileSystem(AbstractFileSystem):
                 counts=lambda e: not S3ClientError.is_no_such_upload(e),
             )
         finally:
-            for upload in uploads:
-                self._invalidate_upload_listings(S3Path(cast(str, upload.bucket), upload.key))
+            if S3Path.parse(stringify_path(path)).is_directory_bucket:
+                for key in {upload.key for upload in uploads}:
+                    self._invalidate_upload_listings(S3Path(cast(str, uploads[0].bucket), key))
         if results.failure is not None:
             raise results.failure
 
     def _invalidate_upload_listings(self, path: S3Path) -> None:
-        """Invalidate the cached listings that may show an aborted multipart upload.
+        """Invalidate the cached listings that the creation or abort of a multipart upload changes.
 
         A delimited listing of a directory bucket includes the prefix of a
-        multipart upload in progress, which an abort removes, so the path and
-        the directories above it are invalidated. The listings of a general
-        purpose bucket do not show uploads.
+        multipart upload in progress, which its creation adds and its abort
+        removes, so the path and the directories above it are invalidated.
+        The listings of a general purpose bucket do not show uploads.
 
         Args:
-            path: The path of an upload whose abort has been sent, whatever
-                its outcome.
+            path: The path of an upload that has been created, or whose abort
+                has been sent, whatever its outcome.
         """
         if path.is_directory_bucket:
             self._invalidate(path)
@@ -5929,6 +5930,7 @@ class S3File(AbstractBufferedFile):
             session.wait_ready()
             # Raises the failure of the creation.
             session.check()
+            self.fs._invalidate_upload_listings(S3Path(self.bucket, self.key))
             if self.append_block:
                 # The size of the object looked up when opening, which the
                 # part copies are conditional on.

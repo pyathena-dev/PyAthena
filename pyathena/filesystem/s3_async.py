@@ -2477,12 +2477,13 @@ class AioS3FileSystem(AsyncFileSystem):
         self._sync_fs._invalidate(path)
 
     def _invalidate_upload_listings(self, path: S3Path) -> None:
-        """Invalidate the cached listings that may show an aborted multipart upload.
+        """Invalidate the cached listings that the creation or abort of a multipart upload changes.
 
         See :meth:`S3FileSystem._invalidate_upload_listings`.
 
         Args:
-            path: The path of an upload whose abort has been sent.
+            path: The path of an upload that has been created, or whose abort
+                has been sent.
         """
         self._sync_fs._invalidate_upload_listings(path)
 
@@ -2958,6 +2959,7 @@ class AioS3StreamedFile(AbstractAsyncStreamedFile):
             await self._wait_ready()
             # Raises the failure of the creation.
             session.check()
+            self.fs._invalidate_upload_listings(S3Path(self.bucket, self.key))
             if self.append_block:
                 size = self._append_size
                 whole_source = size <= self.fs.core.MULTIPART_UPLOAD_MAX_PART_SIZE
