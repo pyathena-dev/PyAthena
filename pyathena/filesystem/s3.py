@@ -4449,8 +4449,6 @@ class S3FileSystem(AbstractFileSystem):
             # The size of the decompressed data is unknown.
             callback.set_size(None)
             while data := reader.read(remote.blocksize):
-                # A block read when the stop came is not written.
-                raise_if_stopped(f"write the contents of {rpath}")
                 remote._write_all(outfile, data, callback)
 
     def checksum(self, path: str | os.PathLike[str], **kwargs):
@@ -5439,9 +5437,9 @@ class S3File(AbstractBufferedFile):
                 ``S3Core.MULTIPART_UPLOAD_MAX_PART_SIZE``, inclusive, unless
                 reading. A read with a block size that is not positive reads
                 each range that its cache requests in one request, and the
-                ``"bytes"`` and ``"readahead"`` caches read ahead nothing; the
-                block size of the file is then 0, which the ``"blockcache"``,
-                ``"mmap"``, and ``"background"`` caches do not support.
+                ``"bytes"`` and ``"readahead"`` caches read ahead nothing;
+                the ``"blockcache"``, ``"mmap"``, and ``"background"`` caches
+                need a positive block size.
             cache_type: The fsspec cache type for reads; see
                 ``S3FileSystem.__init__()``.
             autocommit: Whether to commit the written data when the file is
@@ -5510,16 +5508,15 @@ class S3File(AbstractBufferedFile):
                 # sent, as before; a mapping assigned later is not read.
                 request_kwargs=self.s3_additional_kwargs,
             )
+        negative_read_block = mode == "rb" and isinstance(block_size, int) and block_size < 0
         super().__init__(
             fs=fs,
             path=target.path,
             mode=mode,
-            # A negative block size reads as 0 does: fsspec's caches, such as
-            # "bytes" and "readahead", would read short or divide by zero.
-            # fsspec replaces "default" and None.
-            block_size=(
-                0 if mode == "rb" and isinstance(block_size, int) and block_size < 0 else block_size
-            ),
+            # The cache of a negative block size reads ahead nothing, as that
+            # of 0: fsspec's caches, such as "bytes" and "readahead", would read
+            # short or divide by zero. fsspec replaces "default" and None.
+            block_size=0 if negative_read_block else block_size,
             autocommit=autocommit,
             cache_type=cache_type,
             cache_options=cache_options,
@@ -5530,6 +5527,10 @@ class S3File(AbstractBufferedFile):
             # up, so that the reopened file reads the same object or fails.
             **(target.request_kwargs if mode == "rb" else {}),
         )
+        if negative_read_block:
+            # Kept for the reads that take the block size as their length,
+            # such as fsspec's readline(), which reads the rest with it.
+            self.blocksize = block_size
 
         self.append_block = False
         # The size of the appended object, as looked up when opening.
@@ -5586,7 +5587,8 @@ class S3File(AbstractBufferedFile):
             raise RuntimeError("Pickling a writeable file is not supported")
         options = {
             "block_size": self.blocksize,
-            "cache_type": self.cache.name if self.cache else "none",
+            # An empty cache, such as one that has read nothing, is false.
+            "cache_type": self.cache.name if self.cache is not None else "none",
             "size": self.size,
             "max_workers": self.max_workers,
         }
@@ -6396,8 +6398,6 @@ class S3File(AbstractBufferedFile):
                 )
                 bodies = result.outcomes
                 for i in range(len(bodies)):
-                    # A body read when the stop came is not written.
-                    raise_if_stopped(f"write the contents of {self.path}")
                     self._write_all(outfile, cast(bytes, bodies[i]), callback)
                     # Not kept while the next one is written or read.
                     bodies[i] = b""
@@ -6412,7 +6412,9 @@ class S3File(AbstractBufferedFile):
         The rest of the data is written again after a write that returns a
         smaller count, as a raw file may; a write that returns None, as many
         file-like objects do, wrote all of it, so a non-blocking raw file,
-        whose write returns None when it would block, is not supported.
+        whose write returns None when it would block, is not supported. Once
+        an enclosing stop scope is stopped, nothing more is written, so that
+        data read when the stop came is not written.
 
         Args:
             outfile: The writable file-like object.
@@ -6421,10 +6423,13 @@ class S3File(AbstractBufferedFile):
                 each write.
 
         Raises:
+            concurrent.futures.CancelledError: If an enclosing stop scope has
+                been stopped.
             OSError: If a write returns 0 for data that is not empty.
         """
         rest: bytes | memoryview = data
         while rest:
+            raise_if_stopped(f"write the contents of {self.path}")
             written = outfile.write(rest)
             if written is None:
                 written = len(rest)

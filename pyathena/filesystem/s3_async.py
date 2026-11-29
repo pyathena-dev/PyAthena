@@ -2846,8 +2846,10 @@ class AioS3StreamedFile(AbstractAsyncStreamedFile):
         ended, also when the close or an earlier read or flush was
         cancelled; the event loop runs meanwhile. A close, or an exit of an
         ``async with`` block, while another task closes the file waits for
-        that close to end, and raises its error, if any; one after a close
-        has ended returns. In a forked child process, a file that the parent
+        that close to end, and raises its error, if any, unless the waiting
+        task was cancelled; an exit with an exception first aborts the write
+        unless its commit has been reserved. One after a close has ended
+        returns. In a forked child process, a file that the parent
         opened is only marked closed, without committing or aborting
         anything.
         """
@@ -2869,26 +2871,38 @@ class AioS3StreamedFile(AbstractAsyncStreamedFile):
         its end, with its error, if any, before its first wait, so that a
         concurrent close waits for it instead of returning while its
         requests run; the waiting is not cancelled by a cancellation of the
-        waiting task, which is re-raised once the close has ended, as
-        :meth:`_drain` does. A cancellation of the first close is not passed
-        to those that wait for it. The close in progress itself, such as a
-        final flush that fails and closes the file without committing it,
-        runs ``close`` without waiting for itself.
+        waiting task, which is re-raised once the close has ended, instead
+        of the error of the close, as :meth:`_drain` does. A cancellation of
+        the first close is not passed to those that wait for it. A close
+        without commit, such as an exit of an ``async with`` block with an
+        exception, first aborts the write unless its commit has been
+        reserved, as it did before the waiting, and does not raise the
+        error of the close that it waits for, which may come from that
+        abort. The close in progress itself, such as a final flush that
+        fails and closes the file without committing it, runs ``close``
+        without waiting for itself.
 
         Args:
             close: The coroutine function that closes the file:
                 :meth:`_commit_and_close` or :meth:`_discard_and_drain`.
 
         Raises:
-            Exception: The error of the close, also in the closes that waited
-                for it.
+            Exception: The error of the close, also in the closes with
+                commit that waited for it.
         """
+        if self._inherited():
+            # The close of the parent, if any, is not this process's.
+            self.closed = True
+            return
         closing = self._closing
         if closing is not None and self._closing_task is asyncio.current_task():
             if not self.closed:
                 await close()
             return
         if closing is not None:
+            discard = close == self._discard_and_drain
+            if discard:
+                await close()
             cancelled = False
             while not closing.done():
                 try:
@@ -2899,18 +2913,17 @@ class AioS3StreamedFile(AbstractAsyncStreamedFile):
                     cancelled = True
             if cancelled:
                 raise asyncio.CancelledError
-            if (failure := closing.result()) is not None:
+            if not discard and (failure := closing.result()) is not None:
                 raise failure
             return
         if self.closed:
             return
-        if self._inherited():
-            self.closed = True
-            return
-        closing = self._closing = asyncio.get_running_loop().create_future()
-        self._closing_task = asyncio.current_task()
         error: Exception | None = None
+        closing = asyncio.get_running_loop().create_future()
         try:
+            # Published within the try block, so that an interrupt cannot
+            # leave it unresolved.
+            self._closing, self._closing_task = closing, asyncio.current_task()
             await close()
         except Exception as e:
             error = e
