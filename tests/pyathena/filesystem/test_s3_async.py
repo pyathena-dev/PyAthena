@@ -4878,8 +4878,15 @@ class TestAioS3StreamedFile:
             second = asyncio.ensure_future(f.close())
             await asyncio.sleep(0.1)
             assert not second.done()
+            # A cancellation of the waiting close does not stop it waiting.
+            second.cancel()
+            await asyncio.sleep(0.1)
+            assert not second.done()
             release.set()
-            await await_bounded(asyncio.gather(first, second))
+            with pytest.raises(asyncio.CancelledError):
+                await await_bounded(second)
+            assert first.done()
+            await await_bounded(first)
             assert finished == [(0, 10)]
             await read
         finally:
@@ -4952,11 +4959,50 @@ class TestAioS3StreamedFile:
             release.set()
             with pytest.raises(ValueError, match="failed"):
                 await await_bounded(exit_)
-            await await_bounded(asyncio.wait([close]))
+            # The exit returns only after the close that it waits for, which
+            # fails to submit the last byte of the aborted upload.
+            assert close.done()
+            with pytest.raises(S3MultipartStateError):
+                await close
         finally:
             release.set()
         fs.core.complete_multipart_upload.assert_not_called()
         fs.core.put_object.assert_not_called()
+        fs.core.abort_multipart_upload.assert_called_once()
+
+    @pytest.mark.asyncio
+    async def test_concurrent_exits_with_exception_abort_once(self, fs):
+        # GH-1517: an exit with an exception while another one aborts the
+        # upload waits for that abort instead of returning or sending
+        # another one, also when the abort fails.
+        block_size = S3Core.MULTIPART_UPLOAD_MIN_PART_SIZE
+        aborting, release = threading.Event(), threading.Event()
+
+        def abort_multipart_upload(*args, **kwargs):
+            aborting.set()
+            release.wait(EVENT_TIMEOUT)
+            raise PermissionError("Access Denied")
+
+        fs.core.abort_multipart_upload = mock.MagicMock(side_effect=abort_multipart_upload)
+        f = await fs.open_async("s3://bucket/key", "wb", block_size=block_size)
+        await f.write(b"a" * block_size * 2)
+
+        async def fail():
+            async with f:
+                raise ValueError("failed")
+
+        first = asyncio.ensure_future(fail())
+        try:
+            assert await asyncio.to_thread(aborting.wait, EVENT_TIMEOUT)
+            second = asyncio.ensure_future(fail())
+            await asyncio.sleep(0.1)
+            assert not second.done()
+            release.set()
+            results = await await_bounded(asyncio.gather(first, second, return_exceptions=True))
+        finally:
+            release.set()
+        # Each exit raises the error of its block.
+        assert [type(r) for r in results] == [ValueError, ValueError]
         fs.core.abort_multipart_upload.assert_called_once()
 
     @forking
