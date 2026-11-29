@@ -3713,12 +3713,13 @@ class S3FileSystem(AbstractFileSystem):
                 one created during the write, which is not replaced.
             **kwargs: Additional parameters passed to the PutObject API
                 (e.g., ContentType, StorageClass) on the single-request
-                path. The ``block_size``, ``max_workers``, and
-                ``s3_additional_kwargs`` parameters of the ``open()`` path
-                are also accepted, and so is ``compression``: the codec of
-                ``open()`` to compress the value with before it is
-                uploaded, or ``"infer"`` to take it from the extension of
-                the path.
+                path, as given. The ``block_size``, ``max_workers``,
+                ``s3_additional_kwargs`` and ``compression`` parameters of
+                ``open()`` are also accepted; ``compression`` is the codec
+                to compress the value with before it is uploaded, or
+                ``"infer"`` to take it from the extension of the path. On
+                the single-request path, PutObject receives the
+                ``s3_additional_kwargs`` that it accepts.
 
         Raises:
             FileExistsError: If the mode is "create" and the path already
@@ -3794,9 +3795,12 @@ class S3FileSystem(AbstractFileSystem):
             raise ValueError("Cannot write to a bucket.")
         kwargs.pop("block_size", None)
         kwargs.pop("max_workers", None)
+        # The keyword arguments are sent as given.
         request_kwargs = {
-            **self.core.operation_params("put_object", self.s3_additional_kwargs),
-            **kwargs.pop("s3_additional_kwargs", {}),
+            **self.core.operation_params(
+                "put_object",
+                {**self.s3_additional_kwargs, **(kwargs.pop("s3_additional_kwargs", None) or {})},
+            ),
             **kwargs,
         }
         if mode == "create":
@@ -4336,7 +4340,7 @@ class S3FileSystem(AbstractFileSystem):
         block_size = kwargs.pop("block_size", None) or self.default_block_size
         max_workers = kwargs.pop("max_workers", self.max_workers)
         # The other parameters are S3 request parameters, as in pipe_file().
-        s3_additional_kwargs = {**kwargs.pop("s3_additional_kwargs", {}), **kwargs}
+        s3_additional_kwargs = {**(kwargs.pop("s3_additional_kwargs", None) or {}), **kwargs}
         self.core.check_multipart_upload_size(size, block_size)
         callback.set_size(size)
         if "ContentType" not in {**self.s3_additional_kwargs, **s3_additional_kwargs}:
@@ -5052,7 +5056,7 @@ class S3FileSystem(AbstractFileSystem):
         # filesystem; the caller's dictionary is not modified.
         s3_additional_kwargs = {
             **self.s3_additional_kwargs,
-            **kwargs.pop("s3_additional_kwargs", {}),
+            **(kwargs.pop("s3_additional_kwargs", None) or {}),
         }
 
         return S3File(

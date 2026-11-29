@@ -152,9 +152,12 @@ class S3Core:
 
     The ``**params`` of an operation are sent with the fields that the
     operation sets from its other arguments; a field given in both raises
-    ``TypeError``, except where a method says otherwise, such as the
-    ``CreateBucketConfiguration`` of :meth:`create_bucket` and the checksum
-    configuration of a multipart upload. ``request_kwargs`` yield to both.
+    ``TypeError``, except where a method says otherwise: the
+    ``CreateBucketConfiguration`` of :meth:`create_bucket`, the checksum
+    configuration of a multipart upload, the retained fields of
+    :meth:`replace_object_metadata`, which ``params`` replace, and the
+    ``Key`` of :meth:`generate_presigned_url` for a bucket path.
+    ``request_kwargs`` yield to both.
 
     Example:
         >>> core = S3Core(boto3.client("s3"))
@@ -1033,8 +1036,11 @@ class S3Core:
                 :meth:`part_ranges`.
             **params: The CopyObject parameters of the copy. Each request
                 receives those that it accepts; CreateMultipartUpload also
-                receives those that CopyObject does not accept either, so
-                that botocore rejects them as it would for CopyObject.
+                receives those that neither it nor CopyObject accepts, which
+                botocore rejects as it would for CopyObject. One that
+                CreateMultipartUpload accepts and CopyObject does not, such
+                as ``ChecksumType``, reaches CreateMultipartUpload, while
+                :meth:`copy_object` of a smaller source rejects it.
 
         Returns:
             The plan.
@@ -1063,9 +1069,10 @@ class S3Core:
         if annotation_directive not in ("COPY", "EXCLUDE"):
             raise ValueError(f"Invalid AnnotationDirective: {annotation_directive}.")
 
-        source_params = self.copy_source_params(params)
-        # The parameters of the copy, and the request_kwargs added to them.
-        given = self._request_kwargs.keys() | params.keys()
+        # The parameters of the copy, and the request_kwargs added to them;
+        # the source is read with their copy-source parameters.
+        given = {**self._request_kwargs, **params}
+        source_params = self.copy_source_params(given)
         _logger.debug(f"Head object to copy: {source.uri}")
         head = self.head_object(source, **self.operation_params("head_object", source_params))
         if head.content_length is None:
@@ -1108,8 +1115,8 @@ class S3Core:
         copy_params = self.operation_params("copy_object", request)
         create_params = {
             **self.operation_params("create_multipart_upload", request),
-            # A parameter that CopyObject does not accept either is sent as
-            # is, so that botocore rejects it as it does for CopyObject.
+            # A parameter that neither request accepts is sent as is, so
+            # that botocore rejects it as it does for CopyObject.
             **{k: v for k, v in request.items() if k not in copy_params},
         }
         ranges = tuple(self.part_ranges(head.content_length, block_size))
@@ -1130,7 +1137,7 @@ class S3Core:
         if (
             source.version_id in (None, "null")
             and head.etag
-            and given.isdisjoint({"CopySourceIfMatch", "CopySourceIfUnmodifiedSince"})
+            and given.keys().isdisjoint({"CopySourceIfMatch", "CopySourceIfUnmodifiedSince"})
         ):
             part_params["CopySourceIfMatch"] = head.etag
         return S3MultipartCopyPlan(
@@ -1228,7 +1235,9 @@ class S3Core:
         _logger.debug(f"Copy object annotation {name} from {source.uri} to {destination.uri}.")
         response = self.call(
             self._client.get_object_annotation,
-            **self.operation_params("get_object_annotation", self.copy_source_params(params)),
+            **self.operation_params(
+                "get_object_annotation", self.copy_source_params({**self._request_kwargs, **params})
+            ),
             **get_request,
         )
         put_request: dict[str, Any] = {
@@ -1351,8 +1360,9 @@ class S3Core:
         versioned bucket. With that directive, S3 does not copy what the
         request omits, so the request also sends the content headers,
         ``Expires``, ``WebsiteRedirectLocation`` and ``StorageClass`` of
-        ``head``, and, unless ``params`` set an encryption parameter, its
-        ``ServerSideEncryption``, ``SSEKMSKeyId`` and ``BucketKeyEnabled``.
+        ``head``, and, unless ``params`` or ``request_kwargs`` set an
+        encryption parameter, its ``ServerSideEncryption``, ``SSEKMSKeyId``
+        and ``BucketKeyEnabled``.
         Fields that are None in ``head`` are not sent; note that
         :class:`~pyathena.filesystem.s3_object.S3Metadata` reports
         ``STANDARD`` when HeadObject omits the storage class. HeadObject does
@@ -1391,7 +1401,7 @@ class S3Core:
             "WebsiteRedirectLocation": head.website_redirect_location,
             "StorageClass": head.storage_class,
         }
-        if not self._SSE_COPY_PARAMS.intersection(params):
+        if self._SSE_COPY_PARAMS.isdisjoint(self._request_kwargs.keys() | params.keys()):
             retained.update(
                 {
                     "ServerSideEncryption": head.server_side_encryption,

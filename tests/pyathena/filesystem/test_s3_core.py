@@ -1671,7 +1671,18 @@ class TestS3Core:
                 "CopySourceSSECustomerKey": "k" * 32,
             }
         )
-        stubber.add_response("head_object", {"ContentLength": MULTIPART_COPY_SIZE})
+        # GH-1528: the source is read with that key, under the names of the
+        # requests that read it, as with one given to the copy.
+        stubber.add_response(
+            "head_object",
+            {"ContentLength": MULTIPART_COPY_SIZE},
+            {
+                "Bucket": "bucket",
+                "Key": "src",
+                "SSECustomerAlgorithm": "AES256",
+                "SSECustomerKey": "k" * 32,
+            },
+        )
         with stubber:
             plan = core.plan_multipart_copy(
                 S3Path("bucket", "src"),
@@ -1776,6 +1787,49 @@ class TestS3Core:
             )
         stubber.assert_no_pending_responses()
         assert payload.closed
+
+    @pytest.mark.parametrize(
+        ("params", "source_owner"),
+        # The copy's own source owner takes precedence over the core's.
+        [({}, "222222222222"), ({"ExpectedSourceBucketOwner": "333333333333"}, "333333333333")],
+        ids=["request_kwargs", "params_win"],
+    )
+    def test_copy_object_annotation_request_kwargs(self, params, source_owner):
+        # GH-1528: the source is read with the copy-source parameters of the
+        # request_kwargs, under the names of the read, ahead of the
+        # destination's own.
+        core, stubber = _make_core(
+            request_kwargs={
+                "ExpectedBucketOwner": "111111111111",
+                "ExpectedSourceBucketOwner": "222222222222",
+            }
+        )
+        stubber.add_response(
+            "get_object_annotation",
+            {"AnnotationPayload": StreamingBody(io.BytesIO(b"payload"), 7)},
+            {
+                "Bucket": "bucket",
+                "Key": "src",
+                "AnnotationName": "a1",
+                "ExpectedBucketOwner": source_owner,
+            },
+        )
+        stubber.add_response(
+            "put_object_annotation",
+            {},
+            {
+                "Bucket": "bucket",
+                "Key": "dst",
+                "AnnotationName": "a1",
+                "AnnotationPayload": b"payload",
+                "ExpectedBucketOwner": "111111111111",
+            },
+        )
+        with stubber:
+            core.copy_object_annotation(
+                "a1", S3Path("bucket", "src"), S3Path("bucket", "dst"), None, None, **params
+            )
+        stubber.assert_no_pending_responses()
 
     def test_copy_object_annotation_payload_read_failure(self):
         # A payload shorter than its length fails to read; it is closed, the
@@ -2035,6 +2089,31 @@ class TestS3Core:
                 ContentType="text/plain",
                 SSECustomerAlgorithm="AES256",
             )
+        stubber.assert_no_pending_responses()
+
+    def test_replace_object_metadata_request_kwargs_encryption(self):
+        # GH-1528: an encryption of the request_kwargs, which the copy adds,
+        # replaces all the retained encryption, as one given to the call does,
+        # rather than sending AES256 with the retained KMS key and bucket key.
+        core, stubber = _make_core(request_kwargs={"ServerSideEncryption": "AES256"})
+        stubber.add_response(
+            "copy_object",
+            {},
+            {
+                "CopySource": {"Bucket": "bucket", "Key": "key"},
+                "Bucket": "bucket",
+                "Key": "key",
+                "Metadata": {},
+                "MetadataDirective": "REPLACE",
+                "StorageClass": "STANDARD",
+                "ServerSideEncryption": "AES256",
+            },
+        )
+        head = S3Metadata(
+            {"ServerSideEncryption": "aws:kms", "SSEKMSKeyId": "key", "BucketKeyEnabled": True}
+        )
+        with stubber:
+            core.replace_object_metadata(S3Path("bucket", "key"), head, {})
         stubber.assert_no_pending_responses()
 
     @pytest.mark.parametrize(

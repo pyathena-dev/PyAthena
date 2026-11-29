@@ -2324,6 +2324,33 @@ class TestS3FileSystem:
             ContentType="text/plain",
         )
 
+    @pytest.mark.parametrize(
+        ("s3_additional_kwargs", "expected"),
+        [
+            # GH-1528: the s3_additional_kwargs of the call are selected for
+            # PutObject, as open() selects them, so a read parameter is not
+            # sent,
+            (
+                {"ChecksumMode": "ENABLED", "StorageClass": "STANDARD_IA"},
+                {"ServerSideEncryption": "AES256", "StorageClass": "STANDARD_IA"},
+            ),
+            # and None means none, as in open().
+            (None, {"ServerSideEncryption": "AES256"}),
+        ],
+        ids=["read_parameter", "none"],
+    )
+    def test_pipe_file_small_s3_additional_kwargs(self, s3_additional_kwargs, expected):
+        fs = self._make_fs()
+        fs.s3_additional_kwargs = {"ServerSideEncryption": "AES256", "ChecksumMode": "ENABLED"}
+        fs.core.put_object = mock.MagicMock()
+
+        fs.pipe_file("s3://bucket/key", b"data", s3_additional_kwargs=s3_additional_kwargs)
+        fs.core.put_object.assert_called_once_with(S3Path("bucket", "key"), b"data", **expected)
+        fs.core.put_object.reset_mock()
+        # The keyword arguments are sent as given, as documented.
+        fs.pipe_file("s3://bucket/key", b"data", ChecksumMode="ENABLED")
+        assert fs.core.put_object.call_args.kwargs["ChecksumMode"] == "ENABLED"
+
     def test_asynchronous_ignored(self):
         # GH-1339: like fsspec's other synchronous filesystems, the registered "s3"
         # filesystem accepts asynchronous=True and stays synchronous, so that callers
@@ -2587,6 +2614,24 @@ class TestS3FileSystem:
             "ExpectedBucketOwner": "444455556666",
             "RequestPayer": "requester",
         }
+
+    def test_s3_additional_kwargs_none(self, tmp_path):
+        # GH-1528: s3_additional_kwargs=None means none, as in open_async(),
+        # for open() and put_file() as for pipe_file().
+        fs = self._make_fs()
+        fs.default_cache_type = "bytes"
+        fs.s3_additional_kwargs = {"ServerSideEncryption": "AES256"}
+        fs.core.put_object = mock.MagicMock()
+        lpath = tmp_path / "data"
+        lpath.write_bytes(b"x")
+
+        with fs.open("s3://bucket/key", "wb", s3_additional_kwargs=None) as f:
+            f.write(b"x")
+        fs.put_file(str(lpath), "s3://bucket/other", s3_additional_kwargs=None)
+        # Both writes are sent with the parameters of the filesystem.
+        assert [
+            (c.args[0], c.kwargs["ServerSideEncryption"]) for c in fs.core.put_object.call_args_list
+        ] == [(S3Path("bucket", "key"), "AES256"), (S3Path("bucket", "other"), "AES256")]
 
     def test_open_s3_additional_kwargs(self):
         # GH-969: the parameters of the call take precedence over those of
@@ -10853,9 +10898,12 @@ class TestS3File:
                 "SSECustomerAlgorithm": "AES256",
                 "SSECustomerKey": "key",
             }
-        assert fs.core.complete_multipart_upload.call_args.kwargs == fs.core.operation_params(
-            "complete_multipart_upload", kwargs
-        )
+        # Those of the parameters that CompleteMultipartUpload accepts.
+        assert fs.core.complete_multipart_upload.call_args.kwargs == {
+            "RequestPayer": "requester",
+            "SSECustomerAlgorithm": "AES256",
+            "SSECustomerKey": "key",
+        }
 
     def test_append_discard(self):
         # Rolling back an append aborts its multipart upload without the

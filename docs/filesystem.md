@@ -381,9 +381,10 @@ can be given to `open`, `pipe`, and `put` as keyword arguments or in
 of `S3FileSystem`. The parameters of a call take precedence over those of the
 filesystem. A file sends each of its requests only the parameters that the S3 operation
 accepts, so, for example, `ServerSideEncryption` for writes is not sent with reads. A
-`pipe` of data up to the block size sends its parameters with a single PutObject
-request as given. `put` sets `ContentType` from the file extension unless the call or
-the filesystem gives one.
+`pipe` of data up to the block size outside a transaction sends a single PutObject
+request with the `s3_additional_kwargs` that PutObject accepts and its keyword arguments
+as given, except that `mode="create"` sends `IfNoneMatch="*"`. `put` sets `ContentType` from the file extension unless the call or the
+filesystem gives one.
 
 The parameters in the `s3_additional_kwargs` argument of `S3FileSystem` that authorize
 the access to the objects, `RequestPayer`, `ExpectedBucketOwner`, and the `SSECustomer*`
@@ -396,6 +397,7 @@ writes is: a call that asks for another encryption with `ServerSideEncryption` s
 which S3 rejects. `sign` signs only the parameters given to it.
 
 ```python
+sse_c = {"SSECustomerAlgorithm": "AES256", "SSECustomerKey": YOUR_32_BYTE_KEY}
 fs = S3FileSystem(s3_additional_kwargs={"RequestPayer": "requester", **sse_c})
 data = fs.cat_file("s3://YOUR_S3_BUCKET/path/to/encrypted.csv")
 ```
@@ -657,7 +659,7 @@ path. They look the version up as `info()` does: if HeadObject reports it missin
 as the `400 Bad Request` of a version ID that the bucket rejects, are raised.
 
 ```python
-fs = S3FileSystem(
+fs = s3_filesystem(
     connect(s3_staging_dir="s3://YOUR_S3_BUCKET/path/to/", region_name="us-west-2"),
     version_aware=True,
 )
@@ -753,7 +755,7 @@ default: `mkdir`/`makedirs` and `rmdir` raise `PermissionError` when they would
 create or delete a bucket. Pass the opt-in flags to enable them:
 
 ```python
-fs = S3FileSystem(
+fs = s3_filesystem(
     connect(s3_staging_dir="s3://YOUR_S3_BUCKET/path/to/", region_name="us-west-2"),
     allow_bucket_creation=True,
     allow_bucket_deletion=True,
@@ -803,8 +805,10 @@ Requests sent through `fs.core` do not invalidate the filesystem's cache: call
 `fs.invalidate_cache()` after a change, or make it through the filesystem.
 The keyword parameters of an operation are sent with the fields that it sets from its
 other arguments, such as the `Bucket` and `Key` of a path; a field given in both raises
-`TypeError`, except for the `CreateBucketConfiguration` of `create_bucket()` and the
-checksum configuration of a multipart upload, described below.
+`TypeError`, except for the `CreateBucketConfiguration` of `create_bucket()`, the
+checksum configuration of a multipart upload, described below, the retained fields of
+`replace_object_metadata()`, which the parameters replace, and the `Key` of
+`generate_presigned_url()` for a bucket path.
 
 ```python
 import boto3
@@ -916,7 +920,7 @@ create a directory bucket, pass its `Location` and `Bucket` in
 ### Multipart writer
 
 `S3MultipartWriter` provides synchronous multipart requests and part planning without fsspec.
-It is the writer used by `S3File`; applications can also construct it on an `S3Core`.
+It plans and sends the parts of the write session of `S3File` and `AioS3StreamedFile`; applications can also construct it on an `S3Core`.
 The constructor validates the destination and block size without sending a request.
 The caller owns the buffer and executor, collects part results in number order, and waits for running requests before completing or aborting.
 Serialize initiation and finalization; part requests can run in parallel after initiation.
@@ -964,7 +968,7 @@ An additional interruption outside that wait can stop cleanup; once the upload i
 An abort failure retains the upload identity for `discard()` to retry.
 An abort answered with `NoSuchUpload` discards the write, since the upload no longer exists; after a completion that took effect although it failed, such as one whose response was lost, the object holds the written data.
 A failed multipart `commit()` also closes the file without its buffered data and aborts the upload; a later `commit()` raises `S3MultipartStateError`.
-Cancelling an async buffered write through `asyncio.to_thread` still allows its writer thread to finish.
+Cancelling a `write()` of a file from `open_async()` while it waits to submit a part closes the file without committing and aborts its multipart upload after the running part requests finish; a commit that `close()` or `flush(force=True)` has already queued still completes.
 
 ### Multipart requests
 
