@@ -23,6 +23,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock, patch
+from urllib.parse import parse_qsl
 from zoneinfo import ZoneInfo
 
 import pytest
@@ -918,22 +919,27 @@ COMPLETED_CALCULATION_RESPONSES = {
 }
 
 
-def placeholder_connection(connection_class=Connection):
+def placeholder_connection(connection_class=Connection, **kwargs):
     """Build a connection with placeholder settings and credentials.
 
-    Building it sends no request to AWS.
+    Building it sends no request to AWS, unless ``kwargs`` ask for one, as
+    ``role_arn`` does.
 
     Args:
         connection_class: The connection class, such as ``AioConnection``.
+        **kwargs: Connection arguments that replace or add to the placeholders.
 
     Returns:
         The connection.
     """
     return connection_class(
-        region_name="us-east-1",
-        s3_staging_dir="s3://bucket/path/",
-        aws_access_key_id="access_key",
-        aws_secret_access_key="secret_key",
+        **{
+            "region_name": "us-east-1",
+            "s3_staging_dir": "s3://bucket/path/",
+            "aws_access_key_id": "access_key",
+            "aws_secret_access_key": "secret_key",
+            **kwargs,
+        }
     )
 
 
@@ -1375,7 +1381,10 @@ def recording_engine(
         rows: Result rows that each ``execute()`` returns, as tuples of the
             values Athena returns. By default, a statement returns no rows.
         cursor_kwargs: The connection's ``cursor_kwargs``. The connection's
-            ``schema_name`` is ``default``, the URL database.
+            ``schema_name`` is ``default``, the URL database, and its
+            ``s3_staging_dir`` and ``catalog_name`` are those of the URL query
+            (the environment variable is not read), else ``None`` and
+            ``awsdatacatalog``.
         **kwargs: Additional keyword arguments for ``create_engine``.
 
     Returns:
@@ -1384,6 +1393,7 @@ def recording_engine(
     """
     calls = []
     counts = iter(rowcounts or ())
+    query_options = dict(parse_qsl(query))
 
     class RecordingCursor:
         description = None
@@ -1416,6 +1426,8 @@ def recording_engine(
         commit=lambda: None,
         rollback=lambda: None,
         schema_name="default",
+        s3_staging_dir=query_options.get("s3_staging_dir"),
+        catalog_name=query_options.get("catalog_name", "awsdatacatalog"),
         cursor_kwargs=cursor_kwargs or {},
     )
     url = f"awsathena+rest://athena.us-west-2.amazonaws.com/default?{query}"
