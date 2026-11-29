@@ -90,6 +90,7 @@ from tests.pyathena.util import (
     serve_s3_keys,
     shutdown_bounded,
     sigint_when,
+    store_s3_objects,
     stub_move_with_source_params,
     stub_multipart_copy,
 )
@@ -3353,6 +3354,53 @@ class TestS3FileSystem:
         assert [name for name, request in requests if request.get("IfNoneMatch") == "*"] == [
             conditional
         ]
+
+    @staticmethod
+    def _make_storing_fs():
+        # A filesystem whose objects a dict holds, with parts of at least 4
+        # bytes, so that a write of a few bytes is uploaded as parts.
+        fs = S3FileSystem(
+            key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
+        )
+        fs.core.MULTIPART_UPLOAD_MIN_PART_SIZE = 4
+        fs.core.MULTIPART_UPLOAD_MAX_PART_SIZE = 1024
+        objects, requests = store_s3_objects(fs)
+        return fs, objects, requests
+
+    @pytest.mark.parametrize(
+        "size", [pytest.param(3, id="buffered"), pytest.param(9, id="multipart")]
+    )
+    def test_transaction_commits_open_file(self, size):
+        # GH-1518: a transaction commits the files that it opened, also one
+        # that was not closed. The commit closes it first, so that all its data
+        # is committed; (a commit that refused an open file would have failed
+        # the transaction, and fsspec would have discarded its other files).
+        fs, objects, _ = self._make_storing_fs()
+
+        with fs.transaction:
+            f = fs.open("s3://bucket/key", "wb", block_size=4)
+            f.write(b"x" * size)
+
+        assert f.closed
+        assert objects["key"] == b"x" * size
+
+    def test_failed_commit_inside_with(self):
+        # GH-1518: a commit() inside the with block of a file that fails, such
+        # as an exclusive write whose object was created since the file was
+        # opened, raises its error and closes the file, whose exit returns
+        # quietly. The exit used to commit again and raise
+        # S3MultipartStateError over the error of the commit.
+        fs, objects, _ = self._make_storing_fs()
+
+        def write():
+            with fs.open("s3://bucket/key", "xb", block_size=4) as f:
+                f.write(b"ab")
+                objects["key"] = b"other"
+                f.commit()
+
+        with pytest.raises(FileExistsError):
+            write()
+        assert objects["key"] == b"other"
 
     def test_cp_file_directory(self):
         # GH-1008: recursive copy() passes the directories, which used to be
@@ -11604,6 +11652,55 @@ class TestS3File:
         assert waited_for == [True]
         assert events == ["part 1 ended", "abort"]
         file.fs.core.upload_part.assert_called_once()
+
+    @pytest.mark.parametrize(
+        ("mode", "existing", "writes", "autocommit"),
+        [
+            pytest.param("wb", b"", [b"ab"], False, id="buffered"),
+            # The tail after the first part stays in the buffer until the
+            # final flush.
+            pytest.param("wb", b"", [b"abcd", b"Z"], False, id="tail"),
+            pytest.param("ab", b"a" * 6, [], False, id="append"),
+            pytest.param("wb", b"", [b"abcd", b"Z"], True, id="autocommit"),
+        ],
+    )
+    def test_commit_open_file(self, mode, existing, writes, autocommit):
+        # GH-1518: commit() of a file that was still open committed what had
+        # been uploaded so far: an object opened for appending and committed
+        # at once was replaced with an empty object, and the buffered tail of
+        # a multipart write was left out. It closes the file first, so that
+        # the final flush uploads the rest, and commits all the data once.
+        fs = self._make_append_fs(existing)
+        file = S3File(fs, "s3://bucket/key.txt", mode=mode, block_size=4, autocommit=autocommit)
+        for data in writes:
+            file.write(data)
+
+        file.commit()
+
+        assert file.closed
+        assert self._uploaded_object(fs, existing) == existing + b"".join(writes)
+        # A later close or commit sends nothing.
+        file.close()
+        file.commit()
+        assert fs.core.put_object.call_count + fs.core.complete_multipart_upload.call_count == 1
+
+    def test_failed_put_closes_file(self):
+        # GH-1518: as a failed completion does, a failed PutObject closes the
+        # file without committing it. The file used to stay open with its
+        # buffer, although its write could not be committed again.
+        fs = self._make_append_fs(b"")
+        fs.core.put_object.side_effect = OSError("put failed")
+        file = S3File(fs, "s3://bucket/key.txt", mode="wb", block_size=4, autocommit=False)
+        file.write(b"ab")
+        file.flush(force=True)
+
+        with pytest.raises(OSError, match="put failed"):
+            file.commit()
+        assert file.closed
+        assert file.buffer is None
+        with pytest.raises(S3MultipartStateError):
+            file.commit()
+        fs.core.put_object.assert_called_once()
 
     @pytest.mark.parametrize(
         "data", [pytest.param(b"ab", id="buffered"), pytest.param(b"x" * 9, id="multipart")]

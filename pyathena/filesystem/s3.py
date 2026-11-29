@@ -5968,11 +5968,14 @@ class S3File(AbstractBufferedFile):
         return data
 
     def flush(self, force: bool = False) -> None:
-        """Upload the buffered data as a part once a block is full, or all of it with ``force``.
+        """Upload the buffered data as a part once a block is full; ``force`` ends the writing.
 
         Args:
-            force: Whether to upload the remaining data and commit the file,
-                after which it cannot be written.
+            force: Whether this is the final flush, after which the file
+                cannot be written: the remaining data is uploaded as parts,
+                or kept for the PutObject of :meth:`commit` if no multipart
+                upload was needed, and the file is committed if
+                ``autocommit`` is set.
 
         Raises:
             RuntimeError: In a forked child process of the process that
@@ -6185,7 +6188,7 @@ class S3File(AbstractBufferedFile):
         if not self.append_block and self.tell() < self.blocksize:
             # Files smaller than block size in size cannot be multipart uploaded.
             if self.autocommit and final:
-                self.commit()
+                self._commit()
             return not final
 
         session = cast(_S3WriteSession, self._session)
@@ -6203,26 +6206,30 @@ class S3File(AbstractBufferedFile):
             raise
 
         if self.autocommit and final:
-            self.commit()
+            self._commit()
         return not final
 
     def commit(self) -> None:
         """Commit the written data.
 
-        Creates an empty object if nothing was written, uploads the buffered
-        data with PutObject if no multipart upload was started, and otherwise
-        completes the multipart upload once its parts have been uploaded. A
-        failed part is raised as soon as it fails, without waiting for the
-        parts before it. If a part or the completion fails or is interrupted,
-        the file is closed without committing it, and its upload is aborted;
+        A file that is still open is closed first, which uploads the rest of
+        the written data, including the parts that an append copies (see
+        :meth:`close`); with ``autocommit``, the close commits the file
+        itself. A file flushed with ``flush(force=True)`` is committed
+        without being closed. Creates an empty object if nothing was
+        written, uploads the buffered data with PutObject if no multipart
+        upload was started, and otherwise completes the multipart upload
+        once its parts have been uploaded. A failed part is raised as soon as
+        it fails, without waiting for the parts before it. If the commit
+        fails or is interrupted, the file is closed without committing it,
+        its buffer is dropped, and its multipart upload, if any, is aborted;
         if the abort also fails, the upload is kept so that :meth:`discard`
         can abort it. Committing again after a successful commit sends no
         request. Invalidates the cache of the path afterwards, also when the
         commit fails, since a request whose response is lost, such as the
         completion, may have committed the object. Does nothing for a file
-        opened for reading. Waits first
-        for a close of the file that was handed over to another thread (see
-        :meth:`close`).
+        opened for reading. Waits first for a close of the file that was
+        handed over to another thread (see :meth:`close`).
 
         Raises:
             FileExistsError: If an object was created at the path after the
@@ -6239,7 +6246,23 @@ class S3File(AbstractBufferedFile):
         if self._session is None:
             # A file opened for reading has nothing to commit.
             return
-        session = self._session
+        if not self.closed and not self.forced:
+            # The final flush of the close uploads the rest of the data, and
+            # commits the file if autocommit is set; fsspec sets forced
+            # before it, so that a commit from it does not close again.
+            self.close()
+            # A close during a garbage collection is handed over, and waited
+            # for here unless this cannot wait.
+            self._raise_unless_closed_later()
+        self._commit()
+
+    def _commit(self) -> None:
+        """Send the commit of the written data, whose upload the final flush has prepared.
+
+        The part of :meth:`commit` that the final flush of an ``autocommit``
+        file also runs. See :meth:`commit`.
+        """
+        session = cast(_S3WriteSession, self._session)
         try:
             if not session.multipart:
                 body = None
@@ -6249,13 +6272,13 @@ class S3File(AbstractBufferedFile):
                 # None writes an empty object.
                 session.put(body)
             else:
-                try:
-                    session.complete()
-                except BaseException:
-                    # Closed without the buffer, which holds only the data of
-                    # the last part.
-                    self._close_without_commit()
-                    raise
+                session.complete()
+        except BaseException:
+            # Closed without the buffer, which a failed write cannot commit
+            # again; for a multipart upload, it holds only the data of the
+            # last part.
+            self._close_without_commit()
+            raise
         finally:
             # Also after a failure, which may have committed the object, and
             # after a 412, which shows that an object exists.
