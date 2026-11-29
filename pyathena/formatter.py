@@ -370,7 +370,7 @@ def _float_literal(value: float) -> str:
     if math.isnan(value):
         return "nan()"
     if math.isinf(value):
-        return "infinity()" if value > 0 else "-infinity()"
+        return "infinity()" if math.copysign(1.0, value) > 0 else "-infinity()"
     return float.__repr__(value)
 
 
