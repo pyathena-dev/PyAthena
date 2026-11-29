@@ -311,7 +311,9 @@ use parts large enough to stay within the limit.
 `cp` copies an object larger than 5 GiB with a multipart upload instead of a single
 CopyObject request, with the same result as CopyObject. If HeadObject reports a size
 of at most 5 GiB when the copy starts, for example because the size that `cp` found
-came from a cached listing, the object is copied with CopyObject instead. CopyObject parameters given as
+came from a cached listing, the object is copied with CopyObject instead. If CopyObject
+rejects a source with `InvalidRequest` because it has grown past 5 GiB since its size
+was cached, `cp` looks it up again and copies it with a multipart upload. CopyObject parameters given as
 keyword arguments are sent to the multipart requests that accept them, such as
 `CopySourceIfMatch` to each part copy. With the default `COPY` value of
 `MetadataDirective`, `TaggingDirective`, and `AnnotationDirective`, the content headers
@@ -323,7 +325,12 @@ copying the annotations needs `s3:ListObjectAnnotations` and `s3:GetObjectAnnota
 the source and `s3:PutObjectAnnotation` on the destination. A source without a
 `?versionId=` suffix whose HeadObject reports a version ID other than `null` is copied
 from that version, which needs `s3:GetObjectVersion` and, to copy the tags,
-`s3:GetObjectVersionTagging` on the source. A `null` version is not pinned. The annotations are listed before anything is written and copied after the
+`s3:GetObjectVersionTagging` on the source. A source without a version, or with the
+`null` version, is copied on the condition of the ETag that HeadObject reported: each
+part copy is sent with `CopySourceIfMatch`, and if the source is replaced during the
+copy, the copy fails and its multipart upload is aborted. A `CopySourceIf*` condition
+given as a keyword argument is sent instead. The tags and the
+annotations are read once, when the copy starts. The annotations are listed before anything is written and copied after the
 upload completes, so the destination exists without them until the last one is
 written. If an annotation fails to copy, the error is raised and the destination is
 kept. A failed part copy aborts the multipart upload. So does an interrupt, or the

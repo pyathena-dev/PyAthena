@@ -2610,7 +2610,10 @@ class S3FileSystem(AbstractFileSystem):
         Raises:
             TypeError: If kwargs has ``Body``, ``Bucket`` or ``Key``.
             ValueError: If the path has a version ID, is a bucket, or exists
-                while ``truncate`` is False.
+                while ``truncate`` is False. Without ``truncate``, the object
+                is looked up without the listing cache, and PutObject is sent
+                with ``IfNoneMatch="*"``, so that an object created after the
+                lookup is not replaced either.
         """
         path = stringify_path(path)
         s3_path = S3Path.parse(path)
@@ -2618,14 +2621,21 @@ class S3FileSystem(AbstractFileSystem):
             raise ValueError("Cannot touch the file with the version specified.")
         if "Body" in kwargs:
             raise TypeError("touch() creates an empty object; use pipe_file() to write data.")
-        if not truncate and self._key_exists(s3_path, self.core.authorization_params(kwargs)):
-            raise ValueError("Cannot touch the existing file without specifying truncate.")
+        if not truncate:
+            if self._key_exists(s3_path, self.core.authorization_params(kwargs)):
+                raise ValueError("Cannot touch the existing file without specifying truncate.")
+            kwargs = {"IfNoneMatch": "*", **kwargs}
         if not s3_path.key:
             raise ValueError("Cannot touch the bucket.")
 
-        response = self.core.call(
-            self.core.client.put_object, Bucket=s3_path.bucket, Key=s3_path.key, **kwargs
-        )
+        try:
+            response = self.core.call(
+                self.core.client.put_object, Bucket=s3_path.bucket, Key=s3_path.key, **kwargs
+            )
+        except FileExistsError as e:
+            if truncate:
+                raise
+            raise ValueError("Cannot touch the existing file without specifying truncate.") from e
         self.invalidate_cache(path)
         return response
 
@@ -3403,20 +3413,48 @@ class S3FileSystem(AbstractFileSystem):
         try:
             if size1 <= self.core.MULTIPART_UPLOAD_MAX_PART_SIZE:
                 raise_if_stopped(f"copy {source.uri} to {destination.uri}")
-                self.core.copy_object(source, destination, **kwargs)
-            else:
-                self._copy_object_with_multipart_upload(
-                    source,
-                    destination,
-                    max_workers=max_workers,
-                    block_size=block_size,
-                    **kwargs,
-                )
+                try:
+                    self.core.copy_object(source, destination, **kwargs)
+                    return True
+                except OSError as e:
+                    if not self._copy_source_outgrown(e, path1, kwargs):
+                        raise
+            self._copy_object_with_multipart_upload(
+                source,
+                destination,
+                max_workers=max_workers,
+                block_size=block_size,
+                **kwargs,
+            )
         finally:
             # A multipart copy that fails to copy an annotation has already
             # written the destination.
             self._invalidate(destination)
         return True
+
+    def _copy_source_outgrown(
+        self, error: OSError, path: str | S3Path, kwargs: Mapping[str, Any]
+    ) -> bool:
+        """Tell whether CopyObject failed because the source outgrew it since it was cached.
+
+        The size that chose CopyObject can come from the listing cache, and
+        predate an overwrite that made the source larger than CopyObject
+        copies, which S3 answers with ``InvalidRequest``. The source is then
+        looked up again, without the cache.
+
+        Args:
+            error: The error that CopyObject raised.
+            path: The path of the source.
+            kwargs: The CopyObject parameters of the copy.
+
+        Returns:
+            True if the error is ``InvalidRequest`` and the source is now
+            larger than a single CopyObject request copies.
+        """
+        if S3ClientError.code_of(error) != "InvalidRequest":
+            return False
+        info = self._info_entry(path, refresh=True, **self.core.copy_source_params(kwargs))
+        return bool(info.get("size", 0) > self.core.MULTIPART_UPLOAD_MAX_PART_SIZE)
 
     def _copy_object_with_multipart_upload(
         self,
@@ -4799,7 +4837,9 @@ class S3FileSystem(AbstractFileSystem):
         """Check whether an object exists at the key of the path as written.
 
         Unlike :meth:`_object_exists`, a key that ends in a slash, such as a
-        folder marker, is looked up as it is, for a write of that key.
+        folder marker, is looked up as it is, for a write of that key. The
+        object is looked up without the listing cache, which can predate an
+        object created or deleted since.
 
         Args:
             path: The path of the object.
@@ -4810,14 +4850,16 @@ class S3FileSystem(AbstractFileSystem):
             True if an object exists at the key.
         """
         if not (path.key or "").endswith("/"):
-            return self._object_exists(path, lookup_kwargs)
+            return self._object_exists(path, lookup_kwargs, refresh=True)
         try:
             self.core.head_object(path, **lookup_kwargs)
         except FileNotFoundError:
             return False
         return True
 
-    def _object_exists(self, path: str | S3Path, lookup_kwargs: Mapping[str, Any]) -> bool:
+    def _object_exists(
+        self, path: str | S3Path, lookup_kwargs: Mapping[str, Any], refresh: bool = False
+    ) -> bool:
         """Check whether an object exists at the path, for a write that must not replace one.
 
         A key that is only a prefix of other keys has no object, as when
@@ -4827,12 +4869,13 @@ class S3FileSystem(AbstractFileSystem):
             path: S3 path (s3://bucket/key).
             lookup_kwargs: The lookup parameters (see :meth:`S3Core.authorization_params`)
                 to send with the requests.
+            refresh: If True, look the object up without the listing cache.
 
         Returns:
             True if an object exists at the path.
         """
         try:
-            info = self._info_entry(path, **lookup_kwargs)
+            info = self._info_entry(path, refresh=refresh, **lookup_kwargs)
         except FileNotFoundError:
             return False
         return bool(info.get("type") != S3ObjectType.S3_OBJECT_TYPE_DIRECTORY)

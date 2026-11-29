@@ -82,7 +82,9 @@ class S3MultipartCopyPlan:
             copy, with an exclusive end, in part-number order.
         create_params: The parameters of CreateMultipartUpload, with the
             metadata and the tags that CopyObject would write.
-        part_params: The parameters of each UploadPartCopy.
+        part_params: The parameters of each UploadPartCopy, with
+            ``CopySourceIfMatch`` set to the ETag of the source when it has
+            no version to pin (see :meth:`S3Core.plan_multipart_copy`).
         complete_params: The parameters of CompleteMultipartUpload.
         abort_params: The parameters of AbortMultipartUpload.
         annotations: The names of the annotations to copy; empty if the
@@ -306,12 +308,14 @@ class S3Core:
         A callable whose ``__name__`` is not that of a client method is sent
         without them.
 
-        A ``Body`` that is a stream, given to the call or bound by a
+        A streamed payload that is a stream, given to the call or bound by a
         ``functools.partial``, is sent from the position where the call found
-        it on each attempt of the policy. One whose position cannot be read
-        with ``tell()`` and restored with ``seek()`` is sent once, without the
-        retries of the policy, since a retry would send only the rest of the
-        stream.
+        it on each attempt of the policy: the ``Body`` of PutObject and
+        UploadPart, the ``AnnotationPayload`` of PutObjectAnnotation, or the
+        ``Body`` of a callable that is not a client method. One whose
+        position cannot be read with ``tell()`` and restored with ``seek()``
+        is sent once, without the retries of the policy, since a retry would
+        send only the rest of the stream.
 
         Args:
             method: The name of the client method, or the method itself.
@@ -339,11 +343,13 @@ class S3Core:
         while isinstance(target, functools.partial):
             bound = {**target.keywords, **bound}
             target = target.func
+        name = getattr(target, "__name__", "")
         if self._request_kwargs:
-            params = self.operation_params(getattr(target, "__name__", ""), self._request_kwargs)
+            params = self.operation_params(name, self._request_kwargs)
             request.update({k: v for k, v in params.items() if k not in request and k not in bound})
         config, send = self._retry_config, func
-        body = request["Body"] if "Body" in request else bound.get("Body")
+        payload = self._streamed_payload_name(name)
+        body = request[payload] if payload in request else bound.get(payload)
         if body is not None and hasattr(body, "read"):
             try:
                 position = body.tell()
@@ -365,6 +371,26 @@ class S3Core:
                 raise ValueError(str(e)) from e
             raise
         return cast(dict[str, Any], response)
+
+    def _streamed_payload_name(self, method: str) -> str:
+        """Return the name of the streamed payload of a client method.
+
+        Args:
+            method: The name of the client method, such as ``put_object``.
+
+        Returns:
+            The member of the operation's input that botocore streams, such
+            as ``AnnotationPayload`` for PutObjectAnnotation, or ``Body`` for
+            an operation without one or a callable that is not a client
+            method.
+        """
+        operation = self._client.meta.method_to_api_mapping.get(method)
+        if operation is None:
+            return "Body"
+        model = self._client.meta.service_model.operation_model(operation)
+        if not model.has_streaming_input:
+            return "Body"
+        return cast(str, model.input_shape.serialization.get("payload", "Body"))
 
     @staticmethod
     def _send_rewound(func: Callable[..., Any], body: Any, position: int, **request) -> Any:
@@ -948,10 +974,15 @@ class S3Core:
         The source is read with HeadObject. Without a version in the path, a
         version ID other than ``null`` that it reports is the version to
         copy, so that the parts, the tags and the annotations come from the
-        same object even if the source is replaced during the copy. A
-        ``null`` version, which a write can replace, is not pinned. If the
-        reported size fits in a single CopyObject request, nothing else is
-        read and the plan says so.
+        same object even if the source is replaced during the copy. A source
+        without a version, or with the ``null`` version, which a write can
+        replace, is copied on the condition of the ETag that HeadObject
+        reported instead: each part is copied with ``CopySourceIfMatch``, so
+        that a source replaced during the copy fails it rather than mixing
+        parts of two objects, unless ``params`` give a ``CopySourceIf*``
+        condition, which is sent as given. The tags and the annotations are
+        read once, when the copy is planned. If the reported size fits in a
+        single CopyObject request, nothing else is read and the plan says so.
 
         No multipart request accepts the directives of CopyObject, so the
         plan applies them as CopyObject does. With the COPY metadata
@@ -1071,13 +1102,20 @@ class S3Core:
             and not source.is_directory_bucket
             else ()
         )
+        part_params = self.operation_params("upload_part_copy", params)
+        if (
+            source.version_id in (None, "null")
+            and head.etag
+            and not any(k.startswith("CopySourceIf") for k in {**self._request_kwargs, **params})
+        ):
+            part_params["CopySourceIfMatch"] = head.etag
         return S3MultipartCopyPlan(
             source=source,
             destination=destination,
             size=head.content_length,
             ranges=ranges,
             create_params=create_params,
-            part_params=self.operation_params("upload_part_copy", params),
+            part_params=part_params,
             complete_params=self.operation_params("complete_multipart_upload", params),
             abort_params=self.operation_params("abort_multipart_upload", params),
             annotations=annotations,
