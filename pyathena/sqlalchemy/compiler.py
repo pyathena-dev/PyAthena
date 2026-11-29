@@ -6,7 +6,7 @@ import operator
 import re
 from collections.abc import Mapping
 from itertools import product
-from typing import TYPE_CHECKING, Any, ClassVar, cast
+from typing import TYPE_CHECKING, Any, ClassVar, NamedTuple, cast
 
 from sqlalchemy import exc, select, type_coerce, types, util
 from sqlalchemy.sql import operators, visitors
@@ -634,12 +634,17 @@ class _AthenaLambda(types.String):
         return process
 
 
-class _TimeTravelHint(str):
+class _TimeTravelHint(NamedTuple):
     """The time-travel hint of an alias, passed to the visit of its table.
 
     The type tells the hint that ``AthenaStatementCompiler.visit_alias()``
     passes on from any value a caller gives under the same keyword.
+
+    Attributes:
+        text: The hint as given to ``with_hint()``, unchanged.
     """
+
+    text: Any
 
 
 class AthenaStatementCompiler(SQLCompiler):
@@ -1269,7 +1274,7 @@ class AthenaStatementCompiler(SQLCompiler):
         hint = kw.get("athena_time_travel_hint")
         if isinstance(hint, _TimeTravelHint):
             del kw["athena_time_travel_hint"]
-            args, kw = self._with_fromhints(args, kw, {table: str(hint)})
+            args, kw = self._with_fromhints(args, kw, {table: hint.text})
         return super().visit_table(table, *args, **kw)
 
     @staticmethod

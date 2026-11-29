@@ -8,6 +8,7 @@
 import warnings
 from datetime import date, datetime
 from decimal import Decimal
+from enum import Enum
 
 import numpy as np
 import pytest
@@ -80,6 +81,10 @@ DIFFICULT_PARAMETER_NAMES = [
     "1param",
     "1col:on",
 ]
+
+
+class _VersionHint(str, Enum):
+    VERSION = "FOR VERSION AS OF 1"
 
 
 class _FormattedInt(int):
@@ -820,6 +825,7 @@ class TestAthenaStatementCompiler:
             (("a",), "for version as of 1", " for version as of 1 AS a"),
             (("a", "b"), "FOR VERSION AS OF 1", " FOR VERSION AS OF 1 AS b"),
             (("a",), "TABLESAMPLE BERNOULLI (50)", " AS a TABLESAMPLE BERNOULLI (50)"),
+            (("a",), _VersionHint.VERSION, " FOR VERSION AS OF 1 AS a"),
         ],
         ids=[
             "version",
@@ -829,6 +835,7 @@ class TestAthenaStatementCompiler:
             "lower_case",
             "nested_alias",
             "other_hint_follows_alias",
+            "str_enum",
         ],
     )
     def test_time_travel_hint_precedes_alias(self, aliases, hint, expected):
