@@ -1398,6 +1398,85 @@ class TestS3FileSystem:
             ("bucket/a/d", [], ["e"]),
         ]
 
+    def test_walk_calls_on_error_while_handling_the_error(self):
+        # GH-1519: as in fsspec, so that the error is also the one that is
+        # handled, which a bare raise in on_error raises again.
+        fs = S3FileSystem(
+            key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
+        )
+        serve_s3_keys(fs, set())
+        seen = []
+
+        def on_error(e):
+            seen.append((e, sys.exc_info()[1]))
+
+        assert list(fs.walk("s3://bucket/missing", on_error=on_error)) == []
+        [(error, handled)] = seen
+        assert isinstance(error, FileNotFoundError)
+        assert handled is error
+
+    def test_walk_raises_the_listing_error_in_its_context(self):
+        # GH-1519: the error that on_error="raise" raises keeps the context
+        # that it was raised in, also when the walk runs in an except block.
+        fs = S3FileSystem(
+            key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
+        )
+        serve_s3_keys(fs, {"a/x"})
+        serve = fs.core.call
+
+        def call(method, **request):
+            if getattr(method, "__name__", method) == "list_objects_v2":
+                try:
+                    raise LookupError("cause")
+                except LookupError:
+                    raise PermissionError("a/") from None
+            return serve(method, **request)
+
+        fs.core.call = call
+
+        def walk_while_handling_another_error():
+            try:
+                raise ValueError("unrelated")
+            except ValueError:
+                return list(fs.walk("s3://bucket/a", on_error="raise"))
+
+        with pytest.raises(PermissionError) as excinfo:
+            walk_while_handling_another_error()
+        assert isinstance(excinfo.value.__context__, LookupError)
+
+    def test_walk_skips_directories_removed_from_the_names(self):
+        # GH-1519: as in fsspec, a directory that the caller removes from the
+        # names of a directory yielded before those below it is not walked.
+        fs = S3FileSystem(
+            key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
+        )
+        _, requests = serve_s3_keys(fs, {"a/b/x", "a/c/y"})
+        steps = []
+        for step in fs.walk("s3://bucket/a"):
+            steps.append(step)
+            if step[0] == "bucket/a":
+                step[1].remove("b")
+        assert steps == [("bucket/a", ["c"], []), ("bucket/a/c", [], ["y"])]
+        assert [r["Prefix"] for _, r in requests] == ["a/", "a/c/"]
+
+    @pytest.mark.parametrize(
+        ("path", "kwargs", "expected"),
+        [
+            pytest.param("s3://bucket/missing", {"yield_failed": True}, [], id="yield_failed"),
+            pytest.param(
+                "s3://bucket/a", {"directory": "x"}, [("bucket/a", [], ["x"])], id="directory"
+            ),
+        ],
+    )
+    def test_walk_ignores_other_keyword_arguments(self, path, kwargs, expected):
+        # GH-1519: the keyword arguments of walk() other than those of ls()
+        # that it uses are ignored, as fsspec's ls() ignores them.
+        fs = S3FileSystem(
+            key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
+        )
+        serve_s3_keys(fs, {"a/x"})
+        assert list(fs.walk(path, **kwargs)) == expected
+
     # The key "a/x" and a key that a string path would name as its version.
     LITERAL_KEYS = ("a/x", "a/x?versionId=v1")
 

@@ -17,7 +17,7 @@ import logging
 import os
 import threading
 import warnings
-from collections.abc import AsyncIterator, Awaitable, Callable, Iterable
+from collections.abc import Awaitable, Callable, Iterable
 from concurrent.futures import CancelledError, Future, wait
 from io import BytesIO
 from typing import IO, TYPE_CHECKING, Any, ClassVar, cast
@@ -1676,18 +1676,13 @@ class AioS3FileSystem(AsyncFileSystem):
             on_error: ``"omit"``, ``"raise"``, or a callable that receives the
                 error of the listing of the path, as in
                 :meth:`S3FileSystem.walk`.
-            **kwargs: Additional arguments passed to ``ls()``.
+            **kwargs: As in :meth:`S3FileSystem.walk`.
 
         Yields:
             Tuples of a directory path, its directories, and its files.
         """
         yield from self._sync_fs._walk_tree(
-            self._strip_protocol(path),
-            maxdepth=maxdepth,
-            topdown=topdown,
-            on_error=on_error,
-            yield_failed=True,
-            **kwargs,
+            self._strip_protocol(path), maxdepth, topdown, on_error, True, kwargs
         )
 
     async def _walk(self, path, maxdepth=None, topdown=True, on_error="omit", **kwargs):
@@ -1709,7 +1704,7 @@ class AioS3FileSystem(AsyncFileSystem):
             on_error: ``"omit"``, ``"raise"``, or a callable that receives the
                 error of the listing of the path, as in
                 :meth:`S3FileSystem.walk`.
-            **kwargs: Additional arguments passed to ``ls()``.
+            **kwargs: As in :meth:`S3FileSystem.walk`.
 
         Yields:
             Tuples of a directory path, its directories, and its files.
@@ -1717,73 +1712,34 @@ class AioS3FileSystem(AsyncFileSystem):
         Raises:
             ValueError: If ``maxdepth`` is less than 1.
         """
-        async for step in self._walk_directory(
-            self._strip_protocol(path), None, maxdepth, topdown, on_error, **kwargs
-        ):
-            yield step
-
-    async def _walk_directory(
-        self,
-        path: str,
-        directory: S3Object | None,
-        maxdepth: int | None,
-        topdown: bool,
-        on_error: Any,
-        **kwargs,
-    ) -> AsyncIterator[tuple[str, Any, Any]]:
-        """Walk a path, or a listed directory by its key prefix, as :meth:`_walk` describes.
-
-        Args:
-            path: The path to walk, without the protocol, or the name of
-                ``directory``.
-            directory: The listed directory to walk, or None to list
-                ``path`` with ``ls()``.
-            maxdepth: Maximum number of levels to walk, at least 1.
-            topdown: Whether to yield a directory before those below it.
-            on_error: What to do with an error of the listing of the path.
-            **kwargs: Additional arguments passed to ``ls()``.
-
-        Yields:
-            Tuples of a directory path, its directories, and its files.
-
-        Raises:
-            ValueError: If ``maxdepth`` is less than 1.
-        """
-        if maxdepth is not None and maxdepth < 1:
-            raise ValueError("maxdepth must be at least 1")
-        detail = kwargs.pop("detail", False)
-        try:
-            listing = await self._thread_pool.run(
-                self._sync_fs._walk_listing, path, directory, **kwargs
-            )
-        except (FileNotFoundError, OSError) as e:
-            if on_error == "raise":
-                raise
-            if callable(on_error):
-                on_error(e)
-            yield path, {} if detail else [], {} if detail else []
-            return
-        dirs, files = self._sync_fs._walk_entries(path, listing)
-        # The copies are yielded, and the listed entries are walked.
-        names: Any = {k: v.copy() for k, v in dirs.items()} if detail else list(dirs)
-        listed: Any = {k: v.copy() for k, v in files.items()} if detail else list(files)
-
-        if topdown:
-            yield path, names, listed
-        if maxdepth is not None:
-            maxdepth -= 1
-            if maxdepth < 1:
-                if not topdown:
-                    yield path, names, listed
+        steps = self._sync_fs._walk_steps(
+            self._strip_protocol(path),
+            None,
+            maxdepth,
+            topdown,
+            on_error,
+            True,
+            kwargs.get("detail", False),
+        )
+        reply: list[S3Object] | OSError | None = None
+        while True:
+            try:
+                step = steps.send(reply)
+            except StopIteration:
                 return
-        for d in names:
-            # As in fsspec, on_error applies to the path itself.
-            async for step in self._walk_directory(
-                dirs[d].name, dirs[d], maxdepth, topdown, "omit", detail=detail, **kwargs
-            ):
+            if isinstance(step, tuple):
+                reply = None
                 yield step
-        if not topdown:
-            yield path, names, listed
+                continue
+            try:
+                reply = await self._thread_pool.run(
+                    self._sync_fs._walk_listing,
+                    step,
+                    kwargs.get("refresh", False),
+                    kwargs.get("versions", False),
+                )
+            except OSError as e:
+                reply = e
 
     async def _tree(
         self,

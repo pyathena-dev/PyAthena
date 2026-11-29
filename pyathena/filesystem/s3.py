@@ -281,10 +281,7 @@ class _S3TreeListing:
             A new list of the entries, which fsspec's ``tree()`` sorts in place.
         """
         directory = self._directories.get(path)
-        if directory is None:
-            files = list(self._fs._ls_entries(path))
-        else:
-            files = self._fs._ls_directory(directory)
+        files = list(self._fs._walk_listing(path if directory is None else directory))
         for f in files:
             if f.type == S3ObjectType.S3_OBJECT_TYPE_DIRECTORY:
                 self._directories[f.name] = f
@@ -1505,9 +1502,9 @@ class S3FileSystem(AbstractFileSystem):
                 nothing if it fails, ``"raise"`` to raise its error, or a
                 callable that receives the error. As in fsspec, a directory
                 below the path whose listing fails is skipped.
-            **kwargs: Additional arguments passed to ``ls()``, such as
-                ``refresh`` and ``versions``; ``detail=True`` yields copies
-                of the entries by name instead of the names.
+            **kwargs: ``refresh`` and ``versions``, as in ``ls()``, and
+                ``detail=True`` to yield copies of the entries by name
+                instead of the names. Other arguments are ignored.
 
         Yields:
             Tuples of a directory path, its directories, and its files.
@@ -1516,38 +1513,32 @@ class S3FileSystem(AbstractFileSystem):
             ValueError: If ``maxdepth`` is less than 1.
         """
         yield from self._walk_tree(
-            self._strip_protocol(path),
-            maxdepth=maxdepth,
-            topdown=topdown,
-            on_error=on_error,
-            **kwargs,
+            self._strip_protocol(path), maxdepth, topdown, on_error, False, kwargs
         )
 
     def _walk_tree(
         self,
         path: str,
-        maxdepth: int | None = None,
-        topdown: bool = True,
-        on_error: Any = "omit",
-        directory: S3Object | None = None,
-        yield_failed: bool = False,
-        **kwargs,
+        maxdepth: int | None,
+        topdown: bool,
+        on_error: Any,
+        yield_failed: bool,
+        options: dict[str, Any],
     ) -> Generator[tuple[str, Any, Any], None, None]:
-        """Walk a path, or a listed directory by its key prefix, as :meth:`walk` describes.
+        """Walk a path as :meth:`walk` describes, listing in the calling thread.
+
+        Runs :meth:`_walk_steps` and lists what it asks for.
 
         Args:
-            path: The path to walk, without the protocol, or the name of
-                ``directory``.
+            path: The path to walk, without the protocol.
             maxdepth: Maximum number of levels to walk, at least 1.
             topdown: Whether to yield a directory before those below it.
             on_error: What to do with an error of the listing of the path,
                 as in :meth:`walk`.
-            directory: The listed directory to walk, or None to list
-                ``path`` with ``ls()``.
             yield_failed: Whether to yield a directory whose listing failed
                 with no entries, as fsspec's ``_walk()`` does.
-            **kwargs: Additional arguments passed to ``ls()``, as in
-                :meth:`walk`.
+            options: The keyword arguments of :meth:`walk`, of which
+                ``detail``, ``refresh`` and ``versions`` are used.
 
         Yields:
             Tuples of a directory path, its directories, and its files.
@@ -1555,20 +1546,86 @@ class S3FileSystem(AbstractFileSystem):
         Raises:
             ValueError: If ``maxdepth`` is less than 1.
         """
+        steps = self._walk_steps(
+            path, None, maxdepth, topdown, on_error, yield_failed, options.get("detail", False)
+        )
+        reply: list[S3Object] | OSError | None = None
+        while True:
+            try:
+                step = steps.send(reply)
+            except StopIteration:
+                return
+            if isinstance(step, tuple):
+                reply = None
+                yield step
+                continue
+            try:
+                reply = self._walk_listing(
+                    step, options.get("refresh", False), options.get("versions", False)
+                )
+            except OSError as e:
+                reply = e
+
+    def _walk_steps(
+        self,
+        path: str,
+        directory: S3Object | None,
+        maxdepth: int | None,
+        topdown: bool,
+        on_error: Any,
+        yield_failed: bool,
+        detail: bool,
+    ) -> Generator[tuple[str, Any, Any] | str | S3Object, list[S3Object] | OSError | None, None]:
+        """Walk a path, or a listed directory, as :meth:`walk` describes, without listing.
+
+        The walk of :meth:`walk` and of ``AioS3FileSystem._walk()``. Before
+        it yields the tuples of a directory, the generator yields what to
+        list, the path or the listed directory (see :meth:`_walk_listing`),
+        and is sent the entries, or the ``OSError`` of the listing. A tuple
+        is sent None, and the directories that the caller removes from the
+        names of a tuple yielded before those below it are not walked.
+
+        Args:
+            path: The path to walk, without the protocol, or the name of
+                ``directory``.
+            directory: The listed directory to walk, or None to list
+                ``path`` with ``ls()``.
+            maxdepth: Maximum number of levels to walk, at least 1.
+            topdown: Whether to yield a directory before those below it.
+            on_error: What to do with an error of the listing of the path,
+                as in :meth:`walk`.
+            yield_failed: Whether to yield a directory whose listing failed
+                with no entries, as fsspec's ``_walk()`` does.
+            detail: Whether to yield copies of the entries by name instead of
+                the names.
+
+        Yields:
+            What to list, and the tuples of a directory path, its
+            directories, and its files.
+
+        Raises:
+            ValueError: If ``maxdepth`` is less than 1.
+        """
         if maxdepth is not None and maxdepth < 1:
             raise ValueError("maxdepth must be at least 1")
-        detail = kwargs.pop("detail", False)
-        try:
-            listing = self._walk_listing(path, directory, **kwargs)
-        except (FileNotFoundError, OSError) as e:
-            if on_error == "raise":
-                raise
-            if callable(on_error):
-                on_error(e)
+        listing = yield path if directory is None else directory
+        if isinstance(listing, OSError):
+            # As in fsspec, on_error runs while the error is handled, so that
+            # a bare raise in it raises the error again. Raising it here
+            # would replace the context that it was raised in.
+            context = listing.__context__
+            try:
+                raise listing
+            except OSError:
+                listing.__context__ = context
+                if on_error == "raise":
+                    raise
+                if callable(on_error):
+                    on_error(listing)
             if yield_failed:
                 yield path, {} if detail else [], {} if detail else []
             return
-        dirs, files = self._walk_entries(path, listing)
+        dirs, files = self._walk_entries(path, cast(list[S3Object], listing))
         # The copies are yielded, and the listed entries are walked.
         names: Any = {k: v.copy() for k, v in dirs.items()} if detail else list(dirs)
         listed: Any = {k: v.copy() for k, v in files.items()} if detail else list(files)
@@ -1583,41 +1640,35 @@ class S3FileSystem(AbstractFileSystem):
                 return
         for d in names:
             # As in fsspec, on_error applies to the path itself, and the
-            # failed listings of the directories below it are skipped.
-            yield from self._walk_tree(
-                dirs[d].name,
-                maxdepth=maxdepth,
-                topdown=topdown,
-                directory=dirs[d],
-                yield_failed=yield_failed,
-                detail=detail,
-                **kwargs,
+            # failed listings of the directories below it are omitted.
+            yield from self._walk_steps(
+                dirs[d].name, dirs[d], maxdepth, topdown, "omit", yield_failed, detail
             )
         if not topdown:
             yield path, names, listed
 
-    def _walk_listing(self, path: str, directory: S3Object | None, **kwargs) -> list[S3Object]:
-        """List a directory of a walk.
+    def _walk_listing(
+        self, target: str | S3Object, refresh: bool = False, versions: bool = False
+    ) -> list[S3Object]:
+        """List a directory of a walk or of a tree.
 
         Args:
-            path: The path to list, without the protocol, when ``directory``
-                is None.
-            directory: The listed directory to list by its key prefix, or
-                None.
-            **kwargs: Additional arguments passed to ``ls()``, of which a
-                listed directory uses ``refresh`` and ``versions``.
+            target: The path to list as ``ls()`` does, or a directory that
+                a listing returned, which is listed by its key prefix (see
+                :meth:`S3Object.listing_prefix`).
+            refresh: If True, bypass the cache and list from S3.
+            versions: Whether to list the versions of the objects.
 
         Returns:
             The entries of the directory.
 
         Raises:
             FileNotFoundError: If nothing exists at the path, or nothing is
-                listed under the directory.
+                listed under the key prefix of a directory.
         """
-        refresh, versions = kwargs.get("refresh", False), kwargs.get("versions", False)
-        if directory is None:
-            return self._ls_entries(path, refresh=refresh, versions=versions)
-        return self._ls_directory(directory, refresh=refresh, versions=versions)
+        if isinstance(target, S3Object):
+            return self._ls_directory(target, refresh=refresh, versions=versions)
+        return self._ls_entries(target, refresh=refresh, versions=versions)
 
     @staticmethod
     def _walk_entries(
