@@ -1402,7 +1402,7 @@ class TestAthenaDDLCompiler:
         ],
     )
     def test_create_table_rejects_invalid_bucket_count(self, table_kwargs, connect_opts, option):
-        with pytest.raises(exc.CompileError, match=f"`{option}`"):
+        with pytest.raises(exc.CompileError, match=rf"\b{option}\b"):
             self._bucketed_ddl(table_kwargs, connect_opts)
 
     def _iceberg_partition_table(self, transform, option=None, value=None):
@@ -1459,14 +1459,14 @@ class TestAthenaDDLCompiler:
         # zero one left the column out of PARTITIONED BY, or rendered the
         # transform without its argument when it was not in lower case.
         table = self._iceberg_partition_table(transform, option, value)
-        with pytest.raises(exc.CompileError, match=f"`awsathena_{option}`"):
+        with pytest.raises(exc.CompileError, match=rf"\bawsathena_{option}\b"):
             CreateTable(table).compile(dialect=AthenaDialect())
 
     @pytest.mark.parametrize("transform", ["bukcet", "identity"])
     def test_create_iceberg_table_rejects_unknown_partition_transform(self, transform):
         # Before, the column was left out of PARTITIONED BY.
         table = self._iceberg_partition_table(transform)
-        with pytest.raises(exc.CompileError, match="`awsathena_partition_transform`"):
+        with pytest.raises(exc.CompileError, match=r"\bawsathena_partition_transform\b"):
             CreateTable(table).compile(dialect=AthenaDialect())
 
     def test_create_hive_table_ignores_partition_transform(self):
