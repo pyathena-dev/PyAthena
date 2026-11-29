@@ -1259,6 +1259,83 @@ class TestS3Core:
             )
         assert (completed.etag, completed.version_id) == ('"dst"', "v-dst")
 
+    def test_payload_request_kwargs(self):
+        # GH-1436: request_kwargs that describe a payload describe the whole
+        # object that they were given for, so they reach PutObject and the
+        # completion of a full-object upload, and not the parts or a tagging
+        # request, whose payloads differ; a parameter of a request is sent.
+        defaults = {
+            "ContentMD5": "whole==",
+            "ChecksumCRC32": "AAAAAA==",
+            "RequestPayer": "requester",
+        }
+        core, stubber = _make_core(request_kwargs=defaults)
+        stubber.add_response(
+            "put_object",
+            {},
+            {"Bucket": "bucket", "Key": "key", "Body": b"x", **defaults},
+        )
+        stubber.add_response(
+            "upload_part",
+            {"ETag": '"e1"'},
+            {
+                "Bucket": "bucket",
+                "Key": "key",
+                "UploadId": "u",
+                "PartNumber": 1,
+                "Body": b"x",
+                "ContentMD5": "part==",
+                "RequestPayer": "requester",
+            },
+        )
+        stubber.add_response(
+            "put_object_tagging",
+            {},
+            {
+                "Bucket": "bucket",
+                "Key": "key",
+                "Tagging": {"TagSet": [{"Key": "t", "Value": "1"}]},
+                "RequestPayer": "requester",
+            },
+        )
+        part = {"ETag": '"e1"', "PartNumber": 1, "ChecksumCRC32": "AAAAAQ=="}
+        for checksum_type, checksum in [
+            ("FULL_OBJECT", {"ChecksumCRC32": "AAAAAA=="}),
+            ("COMPOSITE", {}),
+        ]:
+            stubber.add_response(
+                "complete_multipart_upload",
+                {},
+                {
+                    "Bucket": "bucket",
+                    "Key": "key",
+                    "UploadId": "u",
+                    "MultipartUpload": {"Parts": [part]},
+                    "ChecksumType": checksum_type,
+                    "RequestPayer": "requester",
+                    **checksum,
+                },
+            )
+        with stubber:
+            core.put_object(S3Path("bucket", "key"), b"x")
+            upload = S3MultipartUpload({"Bucket": "bucket", "Key": "key", "UploadId": "u"})
+            core.upload_part(upload, 1, b"x", ContentMD5="part==")
+            core.put_object_tagging(S3Path("bucket", "key"), {"t": "1"})
+            for checksum_type in ("FULL_OBJECT", "COMPOSITE"):
+                core.complete_multipart_upload(
+                    S3MultipartUpload(
+                        {
+                            "Bucket": "bucket",
+                            "Key": "key",
+                            "UploadId": "u",
+                            "ChecksumAlgorithm": "CRC32",
+                            "ChecksumType": checksum_type,
+                        }
+                    ),
+                    [S3MultipartUploadPart(1, part)],
+                )
+        stubber.assert_no_pending_responses()
+
     def test_abort_multipart_upload(self):
         core, stubber = _make_core()
         stubber.add_response(

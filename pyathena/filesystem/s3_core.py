@@ -348,8 +348,12 @@ class S3Core:
         """Send a request with the retry policy and translate its errors.
 
         ``request_kwargs`` that the operation accepts are added; a parameter
-        of the request takes precedence. The operation is identified by the
-        name of the method; a ``functools.partial`` is identified by the
+        of the request takes precedence. Those that describe a payload (see
+        :meth:`_payload_members`), such as ``ContentMD5``, are not added:
+        they describe the object that the defaults were given for, which
+        :meth:`put_object` and :meth:`complete_multipart_upload` send. The
+        operation is identified by the name of the method; a
+        ``functools.partial`` is identified by the
         method it wraps, and its bound keywords are parameters of the request.
         A callable whose ``__name__`` is not that of a client method is sent
         without them.
@@ -393,7 +397,8 @@ class S3Core:
         name = getattr(target, "__name__", "")
         if self._request_kwargs:
             params = self.operation_params(name, self._request_kwargs)
-            request.update({k: v for k, v in params.items() if k not in request and k not in bound})
+            excluded = request.keys() | bound.keys() | self._payload_members(name)
+            request.update({k: v for k, v in params.items() if k not in excluded})
         config, send = self._retry_config, func
         payload = self._streamed_payload_name(name)
         body = request[payload] if payload in request else bound.get(payload)
@@ -418,6 +423,54 @@ class S3Core:
                 raise ValueError(str(e)) from e
             raise
         return cast(dict[str, Any], response)
+
+    def _payload_members(self, method: str) -> frozenset[str]:
+        """Return the input members of an S3 operation that describe its payload.
+
+        They are the members that botocore's model serializes as the
+        ``Content-MD5`` or ``Content-Length`` header, or as the checksum
+        header of an algorithm of ``ChecksumAlgorithm``, such as
+        ``x-amz-checksum-crc32``; not ``ChecksumAlgorithm``,
+        ``ChecksumType`` or ``ChecksumMode``.
+
+        Args:
+            method: The name of the client method, such as ``upload_part``.
+
+        Returns:
+            The names of the members, such as ``ContentMD5`` and
+            ``ChecksumCRC32``; empty for a callable that is not a client
+            method.
+        """
+        model = self._operation_model(method)
+        if model is None:
+            return frozenset()
+        algorithms = self._client.meta.service_model.shape_for("ChecksumAlgorithm").enum
+        headers = {
+            "content-md5",
+            "content-length",
+            *(f"x-amz-checksum-{a.lower()}" for a in algorithms),
+        }
+        return frozenset(
+            name
+            for name, shape in model.input_shape.members.items()
+            if shape.serialization.get("location") == "header"
+            and str(shape.serialization.get("name", "")).lower() in headers
+        )
+
+    def _payload_defaults(self, method: str, params: Mapping[str, Any]) -> dict[str, Any]:
+        """Select the request_kwargs that describe the payload of a request.
+
+        Args:
+            method: The name of the client method of a request that writes
+                the object that ``request_kwargs`` describe.
+            params: The parameters of the request, which take precedence.
+
+        Returns:
+            The ``request_kwargs`` among :meth:`_payload_members` that
+            ``params`` do not set.
+        """
+        members = self._payload_members(method)
+        return {k: v for k, v in self._request_kwargs.items() if k in members and k not in params}
 
     def _streamed_payload_name(self, method: str) -> str:
         """Return the name of the streamed payload of a client method.
@@ -572,7 +625,14 @@ class S3Core:
         if body:
             request.update({"Body": body})
         _logger.debug(f"Put object: {path.uri}")
-        response = self.call(self._client.put_object, **request, **params)
+        response = self.call(
+            self._client.put_object,
+            **request,
+            # The values of request_kwargs that describe a payload, such as
+            # ContentMD5, describe the object that PutObject writes.
+            **self._payload_defaults("put_object", params),
+            **params,
+        )
         return S3PutObject(response)
 
     def create_bucket(
@@ -837,7 +897,10 @@ class S3Core:
                 algorithm selects the matching part checksum, and its checksum
                 type is sent when present, instead of a ``ChecksumType`` of
                 ``params``. Without an algorithm, only the ETag and part
-                number are sent, even if the SDK added a part checksum.
+                number are sent, even if the SDK added a part checksum. For a
+                ``FULL_OBJECT`` upload, the checksums of ``request_kwargs``,
+                which describe the whole object, are sent too; for another
+                upload they are not.
             parts: The uploaded parts, in part-number order.
             **params: Additional request parameters, sent as given.
 
@@ -855,6 +918,10 @@ class S3Core:
             # S3 requires the type of the upload, which replaces an inherited
             # one.
             params = {**params, "ChecksumType": upload.checksum_type}
+        if upload.checksum_type == "FULL_OBJECT":
+            # A checksum of request_kwargs describes the whole object, which
+            # S3 verifies on the completion of a full-object upload.
+            params = {**self._payload_defaults("complete_multipart_upload", params), **params}
         request["MultipartUpload"] = {
             "Parts": [
                 {key: value for key, value in part.to_api_repr().items() if key in part_fields}
