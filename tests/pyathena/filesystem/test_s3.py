@@ -25,6 +25,7 @@ import urllib.request
 import uuid
 import warnings
 import weakref
+import zlib
 from base64 import b64encode
 from concurrent.futures import CancelledError, Future, ThreadPoolExecutor, wait
 from datetime import UTC, datetime
@@ -50,6 +51,7 @@ import pyathena
 from pyathena.filesystem import register_s3_filesystem, s3_path_pairing
 from pyathena.filesystem.s3 import (
     CompressedBuffer,
+    S3CompressedFile,
     S3File,
     S3FileSystem,
     S3FileTarget,
@@ -3401,6 +3403,92 @@ class TestS3FileSystem:
         with pytest.raises(FileExistsError):
             write()
         assert objects["key"] == b"other"
+
+    @pytest.mark.parametrize("mode", ["xb", "xt"])
+    def test_open_compressed_write_raises_commit_failure(self, mode):
+        # GH-1518: the close of a compressed file, also through its text
+        # wrapper, commits the file of the object and raises the failure of
+        # the commit. fsspec's open() returned the stream of the codec, which
+        # left the file to be committed when it was finalized, where the
+        # failure is logged.
+        fs, objects, _ = self._make_storing_fs()
+
+        f = fs.open("s3://bucket/key.gz", mode, compression="infer", block_size=4)
+        f.write(b"data" if mode == "xb" else "data")
+        # Another client creates the object before the commit.
+        objects["key.gz"] = b"other"
+
+        with pytest.raises(FileExistsError):
+            f.close()
+
+        assert objects["key.gz"] == b"other"
+
+    def test_open_compressed_write_in_transaction(self):
+        # GH-1518: a compressed file of a transaction is committed with the
+        # end of its compressed data once it is closed; its file of the object
+        # joins the transaction, as with fsspec's open().
+        fs, objects, _ = self._make_storing_fs()
+
+        with fs.transaction:
+            with fs.open("s3://bucket/key", "wb", compression="gzip", block_size=4) as f:
+                f.write(b"x" * 200)
+            assert "key" not in objects
+
+        assert gzip.decompress(objects["key"]) == b"x" * 200
+
+    def test_open_compressed_flush_arguments(self):
+        # GH-1518: flush() passes the arguments of the codec, such as the mode
+        # of GzipFile.flush(), as the stream of the codec that fsspec returned
+        # did.
+        fs, objects, _ = self._make_storing_fs()
+
+        with fs.open("s3://bucket/key", "wb", compression="gzip", block_size=512) as f:
+            f.write(b"a")
+            f.flush(zlib.Z_SYNC_FLUSH)
+            f.write(b"b")
+
+        assert gzip.decompress(objects["key"]) == b"ab"
+
+    def test_open_compressed_read(self):
+        # GH-1518: closing a compressed file that reads also closes the file
+        # of the object, which the stream of the codec left open.
+        fs, objects, _ = self._make_storing_fs()
+        objects["key"] = gzip.compress(b"data")
+
+        with fs.open("s3://bucket/key", "rb", compression="gzip") as f:
+            assert f.read() == b"data"
+
+        assert isinstance(f, S3CompressedFile)
+        assert f.file.closed
+
+    def test_open_compressed_codec_failure(self, monkeypatch):
+        # GH-1518: if the codec fails to finish the compressed data, the
+        # written file is discarded rather than committed without its end.
+        class FailingCodec:
+            def __init__(self, file, mode):
+                self.file = file
+
+            def writable(self):
+                return True
+
+            def write(self, data):
+                return self.file.write(data)
+
+            def close(self):
+                raise OSError("codec failed")
+
+        monkeypatch.setitem(compr, "failing", FailingCodec)
+        fs, objects, requests = self._make_storing_fs()
+
+        with (
+            pytest.raises(OSError, match="codec failed"),
+            fs.open("s3://bucket/key", "wb", compression="failing", block_size=4) as f,
+        ):
+            f.write(b"x" * 9)
+
+        assert f.file.closed
+        assert objects == {}
+        assert requests[-1] == "abort_multipart_upload"
 
     def test_cp_file_directory(self):
         # GH-1008: recursive copy() passes the directories, which used to be
@@ -11933,7 +12021,7 @@ class TestS3File:
         assert all(closed.wait(EVENT_TIMEOUT) for closed in pending)
 
     @staticmethod
-    def _finalize_unclosed_file(fs, where, *, text=False):
+    def _finalize_unclosed_file(fs, where, *, text=False, compressed=False):
         # Write a multipart file without closing it, and finalize it in the
         # given place, using the only thread of the request pool:
         # - "last reference": its last reference is dropped in a user thread;
@@ -11943,6 +12031,8 @@ class TestS3File:
         # - "own part": the collector runs inside that first part;
         # - "last reference in pool": its last reference is dropped in the
         #   thread of the pool, while the first part is queued behind it.
+        # With `compressed`, the file is written through a gzip
+        # S3CompressedFile, which is finalized instead.
         # The user thread is a daemon, so that a finalizer that waits forever
         # fails the test instead of hanging it. Checks that a close handed
         # over during a collection starts once the collection has ended, and
@@ -12026,6 +12116,9 @@ class TestS3File:
                 if text:
                     holder.append(io.TextIOWrapper(file, encoding="utf-8"))
                     holder[0].write("abcde")
+                elif compressed:
+                    holder.append(S3CompressedFile.open(file, "gzip"))
+                    holder[0].write(b"abcde")
                 else:
                     holder.append(file)
                     file.write(b"abcde")
@@ -12092,6 +12185,30 @@ class TestS3File:
         # The close is handed over once, also when the finalizer of a text
         # wrapper closes the file before the finalizer of the file runs.
         assert len(finalization.closes) == (0 if where == "last reference" else 1)
+
+    @pytest.mark.parametrize("where", ["last reference", "last reference in pool"])
+    @pytest.mark.usefixtures("handed_over_closes_end")
+    def test_finalized_unclosed_compressed_file(self, where):
+        # GH-1518: an unclosed compressed file that is finalized writes the end
+        # of the compressed data and leaves its S3 file to the finalizer of
+        # that file, which commits it from a new thread when it is finalized
+        # in a thread of the request pool. Closing the S3 file in that thread
+        # would wait forever for a part queued behind it.
+        fs = self._make_append_fs(b"")
+        fs._request_pool = S3ThreadPool(1)
+        completed = threading.Event()
+
+        def complete(*args, **kwargs):
+            completed.set()
+            return mock.DEFAULT
+
+        fs.core.complete_multipart_upload.side_effect = complete
+        try:
+            self._finalize_unclosed_file(fs, where, compressed=True)
+            assert completed.wait(EVENT_TIMEOUT)
+        finally:
+            shutdown_bounded(fs._request_pool)
+        assert gzip.decompress(self._uploaded_object(fs, b"")) == b"abcde"
 
     @pytest.mark.usefixtures("handed_over_closes_end")
     def test_finalized_unclosed_file_with_finalized_buffer(self, caplog):

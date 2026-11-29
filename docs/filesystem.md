@@ -203,6 +203,12 @@ With the `compression` argument (a codec of fsspec, or `"infer"` from the extens
 the path), `pipe`/`pipe_file` compress the data before uploading it, and the sizes in
 this section apply to the compressed data.
 
+A binary file that `open` returns with a codec, given as `compression` or inferred from
+the extension of the path, is an `S3CompressedFile`, which reads or writes the object
+through the codec, and a text file wraps one. Its close also closes the file of the
+object, so that a written file is committed when it is closed, unless `autocommit` is
+False, as inside a transaction, which commits it.
+
 A multipart write of a file returned by `open` keeps at most `max_workers` parts in
 flight, counting the parts of the written data and the parts copied from the existing
 object in an append, and waits for one of them to finish before it submits another. The

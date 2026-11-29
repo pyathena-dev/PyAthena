@@ -20,7 +20,7 @@ from copy import deepcopy
 from dataclasses import dataclass, field
 from datetime import datetime
 from glob import has_magic
-from io import BufferedRandom, BufferedReader, BufferedWriter, BytesIO, FileIO
+from io import BufferedIOBase, BufferedRandom, BufferedReader, BufferedWriter, BytesIO, FileIO
 from stat import S_ISDIR, S_ISREG
 from typing import TYPE_CHECKING, Any, BinaryIO, ClassVar, cast
 from urllib.parse import unquote_plus
@@ -145,6 +145,170 @@ class CompressedBuffer(BytesIO):
         with compr[compression](buffer, mode="w") as f:
             f.write(value)
         return buffer.getvalue()
+
+
+class S3CompressedFile(BufferedIOBase):
+    """A file of ``open()`` that reads or writes its object through a codec of fsspec.
+
+    The stream of a codec does not close the file that it reads from or
+    writes to. Closing this closes the stream and then the file, which
+    commits a written file, unless the file belongs to a transaction, which
+    commits it afterwards. If closing the stream of a written file fails,
+    the file is discarded instead, so that no object is committed without
+    the end of its compressed data. Other attributes are those of the
+    stream.
+
+    Args:
+        stream: The stream of the codec, which reads from or writes to the
+            file. The streams of the codecs share no common base class.
+        file: The file of the object.
+    """
+
+    def __init__(self, stream: Any, file: S3File) -> None:
+        """Initialize the file.
+
+        Args:
+            stream: The stream of the codec, which reads from or writes to
+                the file.
+            file: The file of the object.
+        """
+        super().__init__()
+        self._stream = stream
+        self._file = file
+        self._closed = False
+
+    @classmethod
+    def open(cls, file: S3File, compression: str) -> S3CompressedFile:
+        """Read or write a file through a codec of fsspec.
+
+        Args:
+            file: The file of the object, opened in a binary mode.
+            compression: Name of a codec in ``fsspec.compression.compr``.
+
+        Returns:
+            The file that reads or writes through the codec.
+        """
+        try:
+            stream = compr[compression](file, mode=file.mode[0])
+        except BaseException:
+            cls._release(file)
+            raise
+        return cls(stream, file)
+
+    @property
+    def file(self) -> S3File:
+        """The file of the object, which the codec reads from or writes to."""
+        return self._file
+
+    @property
+    @override
+    def closed(self) -> bool:
+        return self._closed
+
+    @override
+    def close(self) -> None:
+        if self._closed:
+            # Waits for a close of the file that was handed over to another
+            # thread (see S3File.close()).
+            self._file.close()
+            return
+        self._closed = True
+        try:
+            self._stream.close()
+        except BaseException:
+            self._release(self._file)
+            raise
+        self._file.close()
+
+    @override
+    def __del__(self) -> None:
+        """Close nothing when the file is finalized without having been closed.
+
+        The stream of the codec and the file of the object are finalized
+        themselves, as without this file: the stream writes the end of the
+        compressed data, and the file, which commits the data then, hands
+        its close over to another thread where a wait could last forever,
+        such as during a garbage collection or in a thread of an
+        :class:`S3ThreadPool` (see :meth:`S3File.__del__`). Closing them
+        here, as ``IOBase`` does, would close the file in this thread.
+        """
+
+    @staticmethod
+    def _release(file: S3File) -> None:
+        """Release a file whose codec failed: close it, or discard it if it is written.
+
+        A failure is logged instead of raised, so that it does not mask the
+        error of the codec.
+
+        Args:
+            file: The file of the object.
+        """
+        try:
+            if "r" in file.mode:
+                file.close()
+            else:
+                file.discard()
+        except Exception:
+            _logger.exception(f"Failed to release s3://{file.path}.")
+
+    @override
+    def readable(self) -> bool:
+        return bool(self._stream.readable())
+
+    @override
+    def writable(self) -> bool:
+        return bool(self._stream.writable())
+
+    @override
+    def seekable(self) -> bool:
+        return bool(self._stream.seekable())
+
+    @override
+    def read(self, size: int | None = -1) -> bytes:
+        return cast(bytes, self._stream.read(size))
+
+    @override
+    def read1(self, size: int = -1) -> bytes:
+        read1 = getattr(self._stream, "read1", None)
+        return cast(bytes, read1(size) if read1 is not None else self._stream.read(size))
+
+    @override
+    def readinto(self, buffer: Any) -> int:
+        return cast(int, self._stream.readinto(buffer))
+
+    @override
+    def write(self, data: Any) -> int:
+        return cast(int, self._stream.write(data))
+
+    @override
+    def flush(self, *args: Any, **kwargs: Any) -> None:
+        # Passes the arguments of a codec, such as the mode of GzipFile.flush().
+        self._stream.flush(*args, **kwargs)
+
+    @override
+    def seek(self, offset: int, whence: int = 0) -> int:
+        return cast(int, self._stream.seek(offset, whence))
+
+    @override
+    def tell(self) -> int:
+        return cast(int, self._stream.tell())
+
+    def __getattr__(self, name: str) -> Any:
+        """Look up the other attributes on the stream of the codec.
+
+        Args:
+            name: The name of the attribute.
+
+        Returns:
+            The attribute of the stream.
+
+        Raises:
+            AttributeError: If the stream has no such attribute.
+        """
+        if name in {"_stream", "_file", "_closed"}:
+            # Not set yet, such as during initialization.
+            raise AttributeError(name)
+        return getattr(self._stream, name)
 
 
 class _S3LockedCallback(Callback):
@@ -5065,6 +5229,52 @@ class S3FileSystem(AbstractFileSystem):
                 a key path does not contain the path.
         """
         return self._listing_cache.get_entries(path)
+
+    def open(
+        self,
+        path: Any,
+        mode: str = "rb",
+        block_size: int | None = None,
+        cache_options: dict[Any, Any] | None = None,
+        compression: str | None = None,
+        **kwargs,
+    ) -> Any:
+        """Open a file, as fsspec's ``open()`` does.
+
+        With ``compression``, a binary file is returned as an
+        :class:`S3CompressedFile`, whose close also closes the file of the
+        object, so that a written file is committed when it is closed, or,
+        in a transaction, can be committed afterwards. fsspec's ``open()``
+        returns the stream of the codec, whose close leaves that file open.
+        A text file wraps it, as in fsspec.
+
+        Args:
+            path: S3 path (s3://bucket/key).
+            mode: The mode, as in fsspec's ``open()``.
+            block_size: The block size, as in fsspec's ``open()``.
+            cache_options: The options of the cache, as in fsspec's ``open()``.
+            compression: A codec of fsspec, or ``"infer"`` to infer it from
+                the extension of the path.
+            **kwargs: The other arguments of ``open()``.
+
+        Returns:
+            The file.
+        """
+        if compression is None or "b" not in mode:
+            # A text file reopens the path in binary mode through this method.
+            return super().open(
+                path,
+                mode,
+                block_size=block_size,
+                cache_options=cache_options,
+                compression=compression,
+                **kwargs,
+            )
+        codec = get_compression(self._strip_protocol(path), compression)
+        file = super().open(
+            path, mode, block_size=block_size, cache_options=cache_options, **kwargs
+        )
+        return S3CompressedFile.open(file, codec) if codec is not None else file
 
     def _open_path(self, path: str | os.PathLike[str] | S3Path, mode: str, **kwargs) -> S3File:
         """Open a binary file as ``open()`` does, also for an ``S3Path``.
