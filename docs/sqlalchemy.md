@@ -208,7 +208,7 @@ Requires `pip install PyAthena[aiosqlalchemy]`.
 ### Parameter style
 
 Every dialect compiles statements with `pyformat` placeholders and runs statements passed to a SQLAlchemy connection's `execute()` or `exec_driver_sql()` with the `pyformat` parameter style, whatever `pyathena.paramstyle` is.
-Pass `exec_driver_sql()` parameters as a dict for `%(name)s` placeholders.
+Pass `exec_driver_sql()` parameters as a dict, or a list of dicts for several executions, for `%(name)s` placeholders.
 The cursor renders the bound values into the statement; they are not sent as Athena execution parameters.
 
 ## Dialect options
