@@ -3731,11 +3731,19 @@ class TestS3FileSystem:
             ({"k", "k/sub/deep"}, "s3://bucket/k", "out/", {"recursive": True}, None),
             # The matches of a glob pattern, expanded.
             ({"k", "k/child"}, "s3://bucket/k*", "out/", {"recursive": True}, None),
-            # Destinations that the caller names.
+            # Destinations that the caller names, also with a directory
+            # between them that no source names.
             (
                 {"k", "k/child"},
                 ["s3://bucket/k", "s3://bucket/k/child"],
                 ["out/a", "out/a/b"],
+                {},
+                None,
+            ),
+            (
+                {"k", "k/child"},
+                ["s3://bucket/k", "s3://bucket/k/child"],
+                ["out/a", "out/a/x/b"],
                 {},
                 None,
             ),
@@ -3773,7 +3781,7 @@ class TestS3FileSystem:
         with pytest.raises(ValueError, match="below the destination of a file"):
             fs.get(rpath, local, **kwargs)
         assert not [name for name, _ in requests if name == "get_object"]
-        written = sorted(str(p.relative_to(tmp_path)) for p in tmp_path.rglob("*"))
+        written = sorted(p.relative_to(tmp_path).as_posix() for p in tmp_path.rglob("*"))
         assert written == (["out", existing] if existing else [])
 
     @pytest.mark.parametrize(
@@ -3804,11 +3812,50 @@ class TestS3FileSystem:
         fs.get(rpath, f"{tmp_path}/out/", recursive=True)
         out = tmp_path / "out"
         assert (
-            sorted(str(p.relative_to(out)) + ("/" if p.is_dir() else "") for p in out.rglob("*"))
+            sorted(
+                p.relative_to(out).as_posix() + ("/" if p.is_dir() else "") for p in out.rglob("*")
+            )
             == local
         )
         # The markers are not downloaded.
         assert not [r for name, r in requests if name == "get_object" and r["Key"].endswith("/")]
+
+    def test_get_folder_marker_of_an_existing_file(self, tmp_path):
+        # GH-1487: an existing local file and that path with a trailing slash
+        # are one local path, so an object and the folder marker of its name
+        # conflict before the file is overwritten. They were compared as two
+        # destinations, and the marker failed after the download.
+        fs = S3FileSystem(
+            key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
+        )
+        _, requests = serve_s3_keys(fs, {"k", "k/"})
+        (tmp_path / "out").mkdir()
+        (tmp_path / "out" / "k").write_bytes(b"local")
+
+        with pytest.raises(ValueError, match="same destination"):
+            fs.get("s3://bucket/k", f"{tmp_path}/out/", recursive=True)
+        assert not [name for name, _ in requests if name == "get_object"]
+        assert (tmp_path / "out" / "k").read_bytes() == b"local"
+
+    def test_get_versions_of_a_recursion_to_separate_destinations(self, tmp_path):
+        # GH-1467: with a requested version, the directories of a recursion
+        # with maxdepth are downloaded as versions of objects, also to
+        # destinations that the caller names apart.
+        fs = self._make_fs()
+        self._serve_keys(fs, {"p/sub/leaf"})
+        fs.get_file = mock.MagicMock()
+
+        fs.get(
+            "s3://bucket/p",
+            [f"{tmp_path}/p", f"{tmp_path}/sub"],
+            recursive=True,
+            maxdepth=1,
+            version_id="v1",
+        )
+        assert sorted(
+            (str(c.args[0]), c.args[1], c.kwargs.get("version_id"))
+            for c in fs.get_file.call_args_list
+        ) == [("bucket/p", f"{tmp_path}/p", "v1"), ("bucket/p/sub", f"{tmp_path}/sub", "v1")]
 
     def test_get_looks_up_directories_once(self, tmp_path):
         # GH-1487: the check looks up the directories that other destinations

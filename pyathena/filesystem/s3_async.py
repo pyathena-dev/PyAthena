@@ -15,7 +15,6 @@ import contextvars
 import functools
 import logging
 import os
-import sys
 import threading
 import warnings
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterable
@@ -963,16 +962,18 @@ class AioS3FileSystem(AsyncFileSystem):
         # string returns.
         source_is_str = isinstance(rpath, str)
         # The lookups of the check run at most as many at once as the
-        # downloads, whose batch size is resolved, and rejected, as there.
-        batch_size, _ = self._transfer_kwargs(
-            sys.maxsize, kwargs.get("batch_size", self.batch_size), {}
-        )
+        # downloads of a positive batch size, and as the thread pool, which
+        # runs the downloads. The batch size is checked with the downloads.
+        batch_size = kwargs.get("batch_size", self.batch_size)
+        limit = self._sync_fs.max_workers
+        if isinstance(batch_size, int) and batch_size > 0:
+            limit = min(limit, batch_size)
         pairs, directories = await self._thread_pool.run(
             self._sync_fs._checked_get_pairs,
             rpath,
             lpath,
             kwargs,
-            sys.maxsize if batch_size == -1 else batch_size,
+            limit,
             recursive=recursive,
             maxdepth=maxdepth,
             **kwargs,
@@ -990,16 +991,12 @@ class AioS3FileSystem(AsyncFileSystem):
             # the local paths are absolute. _get_file() writes into a
             # file-like destination instead, as into an outfile, so no
             # directory is created for them.
-            # The directories that the check found are created here too.
-            for rp, lp in pairs:
+            for _, lp in pairs:
                 if not isfilelike(lp):
-                    lp = cast(str, lp)
-                    os.makedirs(
-                        lp if (rp, lp) in directories else os.path.dirname(lp), exist_ok=True
-                    )
+                    os.makedirs(os.path.dirname(cast(str, lp)), exist_ok=True)
 
         async def get_file(rp: str | S3Path, lp: Any, **file_kwargs: Any) -> Any:
-            """Download a pair, unless the check found its source to be a directory.
+            """Download a pair, or create the directory that the check found.
 
             Args:
                 rp: The S3 source.
@@ -1011,7 +1008,9 @@ class AioS3FileSystem(AsyncFileSystem):
                 :meth:`_get_file` returns for it.
             """
             # A file-like destination may not be hashable.
-            if isinstance(lp, str) and (rp, lp) in directories:
+            if not isfilelike(lp) and (rp, lp) in directories:
+                # As _get_file() creates it, without looking it up again.
+                os.makedirs(lp, exist_ok=True)
                 return None
             return await self._get_file(rp, lp, **file_kwargs)
 
