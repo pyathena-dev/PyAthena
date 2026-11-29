@@ -620,7 +620,7 @@ key of the object; parameters given in `copy_kwargs` take precedence over them, 
 encryption parameter replaces all of the kept encryption settings. HeadObject does not
 return the KMS encryption context, so pass it in `copy_kwargs` together with the other
 encryption parameters. An `Expires` value that botocore cannot parse as a date, which
-`S3Metadata.expires_string` holds, is not kept. A path with a `?versionId=` suffix raises `ValueError`, since the metadata of an
+`S3Metadata.expires_string` holds, is not kept. A path with a version ID raises `ValueError`, since the metadata of an
 existing version cannot be changed.
 
 ## Multipart upload management
@@ -665,7 +665,8 @@ not a glob pattern for `rm()`, `copy()`, `mv()`, `cat()`, `get()` and `expand_pa
 also where `*`, `?` or `[` occur before the query: `rm("s3://YOUR_S3_BUCKET/key?versionId=")`
 deletes only the key `key?versionId=`.
 A bucket path with a version, such as `s3://YOUR_S3_BUCKET?versionId=v1` or
-`s3://YOUR_S3_BUCKET/?versionId=v1`, raises `ValueError`, while
+`s3://YOUR_S3_BUCKET/?versionId=v1`, is not an S3 path: the methods that read it raise
+`ValueError`, and `isfile()` returns `False`, as for any invalid path. In contrast,
 `s3://YOUR_S3_BUCKET//?versionId=v1` is version `v1` of the key `/`. A version ID may end in
 slashes, which a path string keeps after it: `s3://YOUR_S3_BUCKET/key?versionId=v1/`
 is version `v1/` of `key`, also when a file of that version is reopened (e.g., when it is
@@ -751,7 +752,8 @@ act on the keys that they list in the same way. `put()` writes a local file to t
 named after the file, also when its name ends in such a query. The names that these
 methods return are strings, so the name of such a key, passed back to a method as a
 path string, names the version, or raises `ValueError` for a key at the root of the
-bucket, such as `?versionId=v1`, whose name is a bucket path with a version. The same holds for the compositions that pass path
+bucket, such as `?versionId=v1`, whose name is a bucket path with a version. The same
+holds for the compositions that pass path
 strings, such as `fsspec.open()`, `fsspec.open_files()` and `get_mapper()` (`FSMap`).
 `FSMap` removes a trailing slash from its keys, so a version ID that ends in a slash
 cannot be named through `get_mapper()`.
@@ -1049,7 +1051,9 @@ return. It names its bucket and key as they are, also a key that ends in what lo
 like a version ID query, such as `a/x?versionId=null`, and its destination is named
 after that key. `s3_copy_pairs()` pairs the sources as `copy_pairs()` does, leaves out
 the bucket that the sources of a recursive copy expand to, and returns the S3
-destination of an `S3Path` source as an `S3Path`. `conflict_candidates()` returns
+destination of an `S3Path` source as an `S3Path`, as well as that of a string source
+whose destination string would name another path, such as `k` copied into the directory
+`b?versionId=/`, whose destination is the key `b?versionId=/k`. `conflict_candidates()` returns
 the candidates of `S3Path` sources as `S3Path` objects, and `missing` accepts them.
 
 A pairing is a frozen dataclass of `path1`, `path2`, `recursive` and `maxdepth`, and

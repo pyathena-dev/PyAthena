@@ -180,6 +180,25 @@ class TestS3PathPairing:
                     ),
                 ],
             ),
+            # GH-1491: a string source copied into a directory whose name ends
+            # in a query that names no version; the destination string was
+            # parsed as the version "/k" of "key".
+            (
+                "s3://bucket/k",
+                "s3://bucket/key?versionId=/",
+                ["bucket/k"],
+                True,
+                [("bucket/k", S3Path("bucket", "key?versionId=/k"))],
+            ),
+            # GH-1491: a version of a key that ends in a query, named after
+            # that key, which was parsed as the version v1 of "out/a".
+            (
+                "s3://bucket/a?versionId=v1?versionId=v2",
+                "s3://bucket/out/",
+                ["bucket/a?versionId=v1?versionId=v2"],
+                None,
+                [("bucket/a?versionId=v1?versionId=v2", S3Path("bucket", "out/a?versionId=v1"))],
+            ),
         ],
     )
     def test_s3_copy_pairs(self, path1, path2, sources, destination_is_dir, expected):
@@ -202,16 +221,6 @@ class TestS3PathPairing:
             # A list of sources without recursion keeps the bucket, which
             # cp_file() rejects.
             (["s3://bucket"], ["bucket"], False, [("bucket", "s3://bucket/dst/bucket")]),
-            # A bucket with a version, which cp_file() rejects, is paired.
-            (
-                ["s3://bucket?versionId=v1", "s3://bucket/a"],
-                ["bucket/a", "bucket?versionId=v1"],
-                True,
-                [
-                    ("bucket/a", "s3://bucket/dst/a"),
-                    ("bucket?versionId=v1", "s3://bucket/dst/bucket"),
-                ],
-            ),
         ],
     )
     def test_s3_copy_pairs_bucket(self, path1, sources, recursive, expected):
@@ -219,6 +228,23 @@ class TestS3PathPairing:
         # expand to, which has no object to copy.
         pairing = S3PathPairing(path1, "s3://bucket/dst", recursive=recursive)
         assert pairing.s3_copy_pairs(sources, False) == expected
+
+    def test_s3_copy_pairs_bucket_with_version(self):
+        # GH-1491: a bucket path with a version is no source; it was paired,
+        # and cp_file() rejected it.
+        pairing = S3PathPairing(
+            ["s3://bucket?versionId=v1", "s3://bucket/a"], "s3://bucket/dst", recursive=True
+        )
+        with pytest.raises(ValueError, match="Invalid S3 path format"):
+            pairing.s3_copy_pairs(["bucket/a", "bucket?versionId=v1"], False)
+
+    def test_s3_copy_pairs_bucket_destination_with_version(self):
+        # GH-1491: a destination named below a bucket path with a version is
+        # rejected, as the bucket path is. The source was named below it as
+        # the key "?versionId=v1/key?versionId=".
+        pairing = S3PathPairing(["s3://bucket/key?versionId="], "s3://bucket/?versionId=v1")
+        with pytest.raises(ValueError, match="Invalid S3 path format"):
+            pairing.s3_copy_pairs(["bucket/key?versionId="])
 
     def test_s3_copy_pairs_versioned_destination(self):
         pairing = S3PathPairing("s3://bucket/d", "s3://bucket/out?versionId=v1", recursive=True)

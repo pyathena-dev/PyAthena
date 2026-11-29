@@ -546,10 +546,14 @@ class TestS3FileSystem:
         invalidated = [
             ("lookup", cache_key),
             ("lookups", cache_key),
+            ("lookup", S3Path("bucket", "a/c.txt?versionId=/")),
             ("listing", "bucket/a", "/"),
             ("listing", "bucket", "/"),
         ]
-        kept = [("lookup", S3Path("bucket", "a/c.txt"))]
+        kept = [
+            ("lookup", S3Path("bucket", "a/c.txt")),
+            ("lookup", S3Path("bucket", "a/c.txt", "v2")),
+        ]
         self._cache(fs, *invalidated, *kept)
         fs.invalidate_cache("s3://bucket/a/c.txt?versionId=/")
         assert self._cached(fs, invalidated + kept) == kept
@@ -675,15 +679,15 @@ class TestS3FileSystem:
         [
             ("info", ()),
             ("rm_file", ()),
-            ("rm", ()),
             ("mv", ("s3://bucket/dst",)),
+            ("expand_path", ()),
         ],
     )
     def test_bucket_path_with_version_is_rejected(self, method, args):
         # GH-1491: a version ID query is read only after a key. The bucket
-        # path with a version was the bucket for info(), rm() raised that
-        # the bucket cannot be deleted, rm_file() returned without a
-        # request, and mv() moved nothing.
+        # path with a version was the bucket for info(), rm_file() returned
+        # without a request, mv() moved nothing, and expand_path() returned
+        # it.
         fs = self._make_fs()
 
         with pytest.raises(ValueError, match="Invalid S3 path format"):
@@ -1979,6 +1983,41 @@ class TestS3FileSystem:
         self._cache(fs, cache_key)
         fs.invalidate_cache(path)
         assert self._cached(fs, [cache_key]) == []
+
+    def test_invalidate_cache_root_key_keeps_other_spellings(self):
+        # GH-1491: the listed name of a key at the bucket root that looks like
+        # a version is no version of the bucket, so the keys of the other
+        # spellings of its query stay cached.
+        fs = self._make_fs()
+        other = ("lookup", S3Path("bucket", "?versionID=v1"))
+        self._cache(fs, ("lookup", S3Path("bucket", "?versionId=v1")), other)
+        fs.invalidate_cache("s3://bucket/?versionId=v1")
+        assert self._cached(fs, [other]) == [other]
+
+    def test_copy_into_directory_named_with_a_query(self):
+        # GH-1491: a directory whose name ends in a query that names no
+        # version is written below as a key; the copy raised that it cannot
+        # copy to a versioned file.
+        fs = S3FileSystem(
+            key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
+        )
+        store, requests = serve_s3_keys(fs, {"k"})
+
+        fs.copy("s3://bucket/k", "s3://bucket/key?versionId=/")
+        assert s3_copy_targets(requests) == [("k", None, "key?versionId=/k")]
+        assert store == {"k", "key?versionId=/k"}
+
+    def test_mv_into_bucket_path_with_version_keeps_source(self):
+        # GH-1491: the destination is rejected before anything is copied or
+        # deleted, also for a list of sources named below it.
+        fs = S3FileSystem(
+            key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
+        )
+        store, _ = serve_s3_keys(fs, {"key?versionId="})
+
+        with pytest.raises(ValueError, match="Invalid S3 path format"):
+            fs.mv(["s3://bucket/key?versionId="], "s3://bucket/?versionId=v1")
+        assert store == {"key?versionId="}
 
     def test_lookups_keep_versions_apart_from_listed_keys(self):
         # GH-1402: the lookup of a version is cached apart from that of a key
