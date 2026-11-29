@@ -9,7 +9,6 @@
 
 from __future__ import annotations
 
-import contextlib
 import enum
 import threading
 from collections.abc import Callable, Iterator, Mapping, Sequence
@@ -502,8 +501,10 @@ class _S3WriteSession:
                 )
         except BaseException as e:
             # Recorded before the cancellation, which would record its own.
-            with self._update():
+            with self._lock:
                 self._fail(e, raised=True)
+                waiters = self._publish()
+            self._notify(waiters)
             # A creation that was not scheduled never runs.
             creation.cancel()
             raise
@@ -690,7 +691,7 @@ class _S3WriteSession:
         nothing if no commit is reserved, or once :meth:`put` or
         :meth:`complete` has taken the reservation, whose commit runs on.
         """
-        with self._update():
+        with self._lock:
             if self._state is not _S3WriteState.COMPLETING or self._reservation is None:
                 return
             # Failed first, so that an interrupt in between never leaves a
@@ -703,6 +704,8 @@ class _S3WriteSession:
                 raised=True,
             )
             self._reservation = None
+            waiters = self._publish()
+        self._notify(waiters)
 
     def begin_abort(self) -> bool:
         """Begin discarding the write without blocking.
@@ -898,8 +901,10 @@ class _S3WriteSession:
                 self._executor.submit_to(request, self._send_part, fn, **kwargs)
         except BaseException as e:
             # Recorded before the cancellation, which would record its own.
-            with self._update():
+            with self._lock:
                 self._fail(e, raised=True)
+                waiters = self._publish()
+            self._notify(waiters)
             # A request that was not scheduled never runs. A started one is
             # tracked until it settles.
             request.cancel()
@@ -974,14 +979,18 @@ class _S3WriteSession:
                     reserved = True
                     self._state = _S3WriteState.COMPLETING
             result = send()
-            with self._update():
+            with self._lock:
                 # The result first, as the state publishes it.
                 self._result = cast(S3PutObject | S3CompleteMultipartUpload, result)
                 self._state = _S3WriteState.COMPLETED
+                waiters = self._publish()
+            self._notify(waiters)
         except BaseException as e:
             if reserved and self._state is not _S3WriteState.COMPLETED:
-                with self._update():
+                with self._lock:
                     self._fail(e, raised=True)
+                    waiters = self._publish()
+                self._notify(waiters)
             raise
         return result
 
@@ -1020,8 +1029,10 @@ class _S3WriteSession:
         Args:
             creation: The finished future of the creation.
         """
-        with self._update():
+        with self._lock:
             self._consume_creation(creation)
+            waiters = self._publish()
+        self._notify(waiters)
 
     def _on_part_done(self, request: Future[S3MultipartUploadPart]) -> None:
         """Consume a finished part request; the done callback of its future.
@@ -1029,8 +1040,10 @@ class _S3WriteSession:
         Args:
             request: The finished future of the part request.
         """
-        with self._update():
+        with self._lock:
             self._consume(request)
+            waiters = self._publish()
+        self._notify(waiters)
 
     def _consume_finished(self) -> None:
         """Consume the requests that have finished; called with the lock held.
@@ -1114,21 +1127,21 @@ class _S3WriteSession:
         if self._state in _WRITABLE_STATES or (raised and self._state is _S3WriteState.COMPLETING):
             self._state = _S3WriteState.FAILED
 
-    @contextlib.contextmanager
-    def _update(self) -> Iterator[None]:
-        """Change the session with the lock held, and notify the waits.
+    def _publish(self) -> list[Future[None]]:
+        """Notify the waits of a change; called with the lock held.
 
-        The waiters of :meth:`ready` are resolved after the lock is released,
-        as their callbacks run in this thread.
+        Every change takes the lock with a ``with`` statement of the lock
+        itself, which CPython releases whatever interrupts it, and calls this
+        before it releases the lock. A context manager whose generator held
+        the lock across its ``yield`` would keep the lock held, by the
+        suspended generator, after an interrupt as it handed the lock over.
 
-        Yields:
-            Nothing; the body changes the session.
+        Returns:
+            The waiters of :meth:`ready` to resolve with :meth:`_notify` once
+            the lock is released, as their callbacks run in this thread.
         """
-        with self._lock:
-            yield
-            self._changed.notify_all()
-            waiters = self._take_waiters()
-        self._notify(waiters)
+        self._changed.notify_all()
+        return self._take_waiters()
 
     def _refuse_unless(self, *states: _S3WriteState, operation: str) -> None:
         """Raise unless the write is in one of the states without a failure.
@@ -1188,13 +1201,6 @@ class _S3WriteSession:
     def _end_abort(self, state: _S3WriteState) -> None:
         """Record the outcome of the abort that this call owns, and notify the waits.
 
-        The lock is taken by a ``with`` statement of its own, not by
-        :meth:`_update`: CPython releases a lock that such a statement has
-        acquired whatever interrupts it, while an interrupt as the generator
-        of :meth:`_update` hands over the lock would leave the lock held by
-        the suspended generator, which a later abort in this thread would
-        wait for forever.
-
         Args:
             state: ABORTED, or ABORT_FAILED for an abort that failed or was
                 interrupted.
@@ -1207,8 +1213,7 @@ class _S3WriteSession:
                 # was discarded after.
                 self._failure = None
                 self._parts.clear()
-            self._changed.notify_all()
-            waiters = self._take_waiters()
+            waiters = self._publish()
         self._notify(waiters)
 
     def _stop_requests(self) -> None:
@@ -1241,13 +1246,16 @@ class _S3WriteSession:
             A future whose result is None.
         """
         waiter: Future[None] = Future()
-        with self._update():
+        with self._lock:
             self._consume_finished()
             self._drop_cancelled_waiters()
-            if not self._is_ready(limit):
+            ready = self._is_ready(limit)
+            if not ready:
                 self._waiters.append((waiter, limit))
-                return waiter
-        waiter.set_result(None)
+            waiters = self._publish()
+        self._notify(waiters)
+        if ready:
+            waiter.set_result(None)
         return waiter
 
     def _is_ready(self, limit: int) -> bool:
