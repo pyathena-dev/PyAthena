@@ -5584,27 +5584,21 @@ class S3File(AbstractBufferedFile):
         """
         if self.mode != "rb":
             raise RuntimeError("Pickling a writeable file is not supported")
-        return type(self)._reopen, (
-            self.fs,
-            self.path,
-            self.blocksize,
-            self.loc,
-            self.size,
-            self.cache.name if self.cache else "none",
-            self.max_workers,
-            self.kwargs,
-        )
+        options = {
+            "block_size": self.blocksize,
+            "cache_type": self.cache.name if self.cache else "none",
+            "size": self.size,
+            "max_workers": self.max_workers,
+        }
+        return type(self)._reopen, (self.fs, self.path, self.loc, options, self.kwargs)
 
     @classmethod
     def _reopen(
         cls,
         fs: S3FileSystem,
         path: str,
-        block_size: int,
         loc: int,
-        size: int | None,
-        cache_type: str,
-        max_workers: int,
+        options: dict[str, Any],
         kwargs: dict[str, Any],
     ) -> S3File:
         """Open a file for reading again, as :meth:`__reduce__` returns it.
@@ -5612,26 +5606,15 @@ class S3File(AbstractBufferedFile):
         Args:
             fs: The filesystem of the file.
             path: The path of the file.
-            block_size: The block size of the file.
             loc: The position of the file.
-            size: The size of the object.
-            cache_type: The name of the cache of the file.
-            max_workers: The number of parallel requests of the file.
+            options: The block size, cache type, size, and ``max_workers`` of
+                the file.
             kwargs: The parameters of the requests of the file.
 
         Returns:
             The file, at the position.
         """
-        file = cls(
-            fs,
-            path,
-            "rb",
-            max_workers=max_workers,
-            block_size=block_size,
-            cache_type=cache_type,
-            size=size,
-            **kwargs,
-        )
+        file = cls(fs, path, "rb", **options, **kwargs)
         if loc > 0:
             file.seek(loc)
         return file
@@ -6395,6 +6378,8 @@ class S3File(AbstractBufferedFile):
         """
         target = cast(S3FileTarget, self._target)
         size = cast(int, self.size)
+        # A positive block for the arithmetic of the waves; read_ranges()
+        # reads a non-positive block size in one range as well.
         block = self.blocksize if self.blocksize > 0 else max(size, 1)
         window = min(self.max_workers, self.fs._request_pool.max_workers)
         read = functools.partial(
@@ -6447,7 +6432,7 @@ class S3File(AbstractBufferedFile):
                 raise OSError(f"The destination of {self.path} wrote no bytes.")
             callback.relative_update(written)
             # A view of the rest after a short write, not a copy.
-            rest = memoryview(rest)[written:]
+            rest = memoryview(rest)[written:] if written < len(rest) else b""
 
 
 gc.callbacks.append(S3File._track_collection)

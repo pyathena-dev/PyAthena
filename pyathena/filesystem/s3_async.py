@@ -2594,8 +2594,7 @@ class AioS3StreamedFile(AbstractAsyncStreamedFile):
                 ``S3Core.MULTIPART_UPLOAD_MIN_PART_SIZE`` and
                 ``S3Core.MULTIPART_UPLOAD_MAX_PART_SIZE``, inclusive, unless
                 reading. A read with a block size that is not positive reads
-                each requested range in one request; the block size of the
-                file is then 0.
+                each requested range in one request.
             size: The size of the object to read, if known.
             s3_additional_kwargs: Additional parameters for the S3 requests of
                 the file. Each request receives those that its operation
@@ -2652,10 +2651,7 @@ class AioS3StreamedFile(AbstractAsyncStreamedFile):
             fs=fs,
             path=target.path,
             mode=mode,
-            # A negative block size reads as 0 does, as with S3File.
-            block_size=(
-                0 if mode == "rb" and isinstance(block_size, int) and block_size < 0 else block_size
-            ),
+            block_size=block_size,
             cache_type="none",
             size=target.size,
             # Kept as ``self.kwargs``, which fsspec passes to open() when it
@@ -2921,8 +2917,10 @@ class AioS3StreamedFile(AbstractAsyncStreamedFile):
             raise
         finally:
             closing.set_result(error)
-            # Not kept with the error once the waiting closes have it.
+            # Not kept with the error once the waiting closes have it, by the
+            # file or by this frame, which the traceback of the error keeps.
             self._closing = self._closing_task = None
+            del closing, error
 
     async def _drain(self) -> None:
         """Wait, without blocking the event loop, for the requests, commit, and abort of the file.
@@ -2961,7 +2959,7 @@ class AioS3StreamedFile(AbstractAsyncStreamedFile):
         if exc_type is not None and self.mode != "rb":
             await self._close_without_commit()
         else:
-            await self._close_once(self._commit_and_close)
+            await self.close()
 
     async def _close_without_commit(self) -> None:
         """Close the file without uploading the written data.
@@ -3246,25 +3244,16 @@ class AioS3StreamedFile(AbstractAsyncStreamedFile):
         """
         if self.mode != "rb":
             raise RuntimeError("Pickling a writeable file is not supported")
-        return type(self)._reopen, (
-            self.fs,
-            self.path,
-            self.blocksize,
-            self.loc,
-            self.size,
-            self.max_workers,
-            self.kwargs,
-        )
+        options = {"block_size": self.blocksize, "size": self.size, "max_workers": self.max_workers}
+        return type(self)._reopen, (self.fs, self.path, self.loc, options, self.kwargs)
 
     @classmethod
     def _reopen(
         cls,
         fs: AioS3FileSystem,
         path: str,
-        block_size: int,
         loc: int,
-        size: int | None,
-        max_workers: int,
+        options: dict[str, Any],
         kwargs: dict[str, Any],
     ) -> AioS3StreamedFile:
         """Open a file for reading again, as :meth:`__reduce__` returns it.
@@ -3272,66 +3261,27 @@ class AioS3StreamedFile(AbstractAsyncStreamedFile):
         Args:
             fs: The filesystem of the file.
             path: The path of the file.
-            block_size: The block size of the file.
             loc: The position of the file.
-            size: The size of the object.
-            max_workers: The number of parallel requests of the file.
+            options: The block size, size, and ``max_workers`` of the file.
             kwargs: The parameters of the requests of the file.
 
         Returns:
             The file, at the position.
         """
-        file = cls(
-            fs, path, "rb", max_workers=max_workers, block_size=block_size, size=size, **kwargs
-        )
+        file = cls(fs, path, "rb", **options, **kwargs)
         if loc > 0:
             file.seek(loc)
         return file
 
-    def readinto(self, b: Any) -> NoReturn:
+    def _unsupported_read(self, *args: Any, **kwargs: Any) -> NoReturn:
         """Not supported, since a read is a coroutine.
 
         Raises:
             io.UnsupportedOperation: Always; use ``await read()``.
         """
-        raise UnsupportedOperation("readinto() of AioS3StreamedFile; use 'await read()'.")
+        raise UnsupportedOperation(
+            "AioS3StreamedFile reads only with 'await read()': its line and buffer "
+            "reads and iteration are not supported."
+        )
 
-    def readinto1(self, b: Any) -> NoReturn:
-        """Not supported, as :meth:`readinto`.
-
-        Raises:
-            io.UnsupportedOperation: Always; use ``await read()``.
-        """
-        raise UnsupportedOperation("readinto1() of AioS3StreamedFile; use 'await read()'.")
-
-    def readuntil(self, char: bytes = b"\n", blocks: int | None = None) -> NoReturn:
-        """Not supported, as :meth:`readinto`.
-
-        Raises:
-            io.UnsupportedOperation: Always; use ``await read()``.
-        """
-        raise UnsupportedOperation("readuntil() of AioS3StreamedFile; use 'await read()'.")
-
-    def readline(self, size: int = -1) -> NoReturn:
-        """Not supported, as :meth:`readinto`.
-
-        Raises:
-            io.UnsupportedOperation: Always; use ``await read()``.
-        """
-        raise UnsupportedOperation("readline() of AioS3StreamedFile; use 'await read()'.")
-
-    def readlines(self, hint: int = -1) -> NoReturn:
-        """Not supported, as :meth:`readinto`.
-
-        Raises:
-            io.UnsupportedOperation: Always; use ``await read()``.
-        """
-        raise UnsupportedOperation("readlines() of AioS3StreamedFile; use 'await read()'.")
-
-    def __next__(self) -> NoReturn:
-        """Not supported, as :meth:`readinto`; the file cannot be iterated.
-
-        Raises:
-            io.UnsupportedOperation: Always; use ``await read()``.
-        """
-        raise UnsupportedOperation("Iteration of AioS3StreamedFile; use 'await read()'.")
+    readinto = readinto1 = readuntil = readline = readlines = __next__ = _unsupported_read
