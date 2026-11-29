@@ -692,18 +692,19 @@ class _S3WriteSession:
         :meth:`complete` has taken the reservation, whose commit runs on.
         """
         with self._lock:
-            if self._state is not _S3WriteState.COMPLETING or self._reservation is None:
-                return
-            # Failed first, so that an interrupt in between never leaves a
-            # COMPLETING state without its reservation, which abort() leaves
-            # to a commit that nothing sends.
-            self._fail(
-                S3MultipartStateError(
-                    f"The commit of the write to {self._path.uri} was withdrawn."
-                ),
-                raised=True,
-            )
-            self._reservation = None
+            if self._state is _S3WriteState.COMPLETING and self._reservation is not None:
+                # Failed first, so that an interrupt in between never leaves
+                # a COMPLETING state without its reservation, which abort()
+                # leaves to a commit that nothing sends.
+                self._fail(
+                    S3MultipartStateError(
+                        f"The commit of the write to {self._path.uri} was withdrawn."
+                    ),
+                    raised=True,
+                )
+                self._reservation = None
+            # Also without a reservation, for a call that an interrupt kept
+            # from notifying the waits of the withdrawal.
             waiters = self._publish()
         self._notify(waiters)
 

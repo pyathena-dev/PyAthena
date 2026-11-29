@@ -35,7 +35,13 @@ from pyathena.filesystem.s3_writer import (
     _S3WriteState,
 )
 from pyathena.util import RetryConfig, stop_retries_on
-from tests.pyathena.util import call_bounded, interrupt_each_opcode, poll_until
+from tests.pyathena.util import (
+    call_bounded,
+    forking,
+    interrupt_each_opcode,
+    poll_until,
+    run_in_forked_child,
+)
 
 
 def _make_writer(block_size=4, **kwargs):
@@ -618,12 +624,14 @@ class TestS3WriteSession:
         def interrupt_once():
             if not interrupted:
                 interrupted.append(True)
-                creation_gate.set()
                 raise KeyboardInterrupt("interrupt")
 
         def interrupted_wait(futures):
             if interrupted_at == "wait":
                 interrupt_once()
+            # The creation finishes only if the wait goes on after the
+            # interrupt.
+            creation_gate.set()
             return wait(futures)
 
         with S3ThreadPool(max_workers=1) as executor:
@@ -665,6 +673,7 @@ class TestS3WriteSession:
             assert session.upload is None
 
     # The code whose interrupt points take the second interrupt.
+    @forking
     @pytest.mark.parametrize("target", ["abort", "_end_abort"])
     @pytest.mark.parametrize("retried_in", ["same thread", "another thread"])
     def test_abort_after_two_interrupts(self, retried_in, target):
@@ -714,20 +723,17 @@ class TestS3WriteSession:
             assert requests.aborts == 1
 
         def run():
-            if retried_in == "another thread":
-                # The interrupted calls run in the thread that interrupts
-                # reach, which is the main thread outside this test; the run
-                # is bounded, as the retry runs in that thread.
-                with mock.patch.object(
-                    threading, "main_thread", return_value=threading.current_thread()
-                ):
-                    return interrupt_each_opcode(code, case)
-            return interrupt_each_opcode(code, case)
+            # Some attempts interrupted the handling of the first interrupt.
+            return interrupt_each_opcode(code, case) > 0 and any(attempts)
 
-        interrupted = call_bounded(run, timeout=120)
-        assert interrupted > 0
-        # Some attempts interrupted the handling of the first interrupt.
-        assert any(attempts)
+        if retried_in == "another thread":
+            # The interrupted calls run in the main thread, which interrupts
+            # reach; a forked child, whose main thread is the forking one,
+            # bounds the run, as the retry runs in that thread.
+            assert threading.current_thread() is threading.main_thread()
+            assert run_in_forked_child(run, timeout=120) == 0
+        else:
+            assert call_bounded(run, timeout=120)
 
     def test_abort_in_another_thread_during_main_thread_abort(self):
         # GH-1526: a call in another thread, such as a close that a garbage
