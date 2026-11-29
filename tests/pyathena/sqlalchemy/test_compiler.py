@@ -847,12 +847,26 @@ class TestAthenaStatementCompiler:
             "SELECT sq.id FROM (SELECT events.id AS id FROM events) AS sq FOR VERSION AS OF 1"
         )
 
-    def test_alias_and_table_visitors_accept_positional_asfrom(self):
+    def test_time_travel_hint_with_positional_delegation(self):
         # Compiler extensions may delegate with SQLAlchemy's positional parameters.
-        compiler = self.dialect.statement_compiler(self.dialect, None)
-        table = Table("events", MetaData(), Column("id", Integer))
-        assert compiler.visit_table(table, True) == "events"
-        assert compiler.visit_alias(table.alias("a"), True) == "events AS a"
+        class AliasDelegatingCompiler(self.dialect.statement_compiler):
+            def visit_alias(
+                self, alias, asfrom=False, ashint=False, iscrud=False, fromhints=None, **kw
+            ):
+                return super().visit_alias(alias, asfrom, ashint, iscrud, fromhints, **kw)
+
+        class TableDelegatingCompiler(self.dialect.statement_compiler):
+            def visit_table(
+                self, table, asfrom=False, iscrud=False, ashint=False, fromhints=None, **kw
+            ):
+                return super().visit_table(table, asfrom, iscrud, ashint, fromhints, **kw)
+
+        alias = Table("events", MetaData(), Column("id", Integer)).alias("a")
+        statement = select(alias.c.id).with_hint(alias, "FOR VERSION AS OF 1")
+        for compiler in (AliasDelegatingCompiler, TableDelegatingCompiler):
+            assert compiler(self.dialect, statement).string.endswith(
+                "\nFROM events FOR VERSION AS OF 1 AS a"
+            )
 
     def test_time_travel_hint_of_alias_applies_schema_translate_map(self):
         engine, calls = recording_engine()
