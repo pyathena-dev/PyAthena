@@ -2,13 +2,12 @@
 
 from __future__ import annotations
 
-import contextlib
 import operator
 import os
 import re
 from collections.abc import Mapping
 from itertools import product
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, ClassVar, cast
 
 from sqlalchemy import exc, select, type_coerce, types, util
 from sqlalchemy.sql import operators, visitors
@@ -1266,6 +1265,15 @@ class AthenaDDLCompiler(DDLCompiler):
         https://docs.aws.amazon.com/athena/latest/ug/create-table.html
     """
 
+    # The column option that gives the argument of each Iceberg partition
+    # transform that takes one.
+    _PARTITION_TRANSFORM_ARGUMENTS: ClassVar[Mapping[str, str]] = {
+        AthenaPartitionTransform.PARTITION_TRANSFORM_BUCKET: "partition_transform_bucket_count",
+        AthenaPartitionTransform.PARTITION_TRANSFORM_TRUNCATE: (
+            "partition_transform_truncate_length"
+        ),
+    }
+
     @property  # type: ignore[explicit-override]  # python/mypy#15900
     @override
     def preparer(self) -> IdentifierPreparer:
@@ -1402,13 +1410,15 @@ class AthenaDDLCompiler(DDLCompiler):
         Raises:
             exc.CompileError: If the value is anything else, including ``None``.
         """
-        number = 0
         if isinstance(value, str):
-            if value.isascii() and value.isdigit():
-                number = int(value)
-        elif not isinstance(value, bool):
-            with contextlib.suppress(TypeError):
+            number = int(value) if value.isascii() and value.isdigit() else 0
+        elif isinstance(value, bool):
+            number = 0
+        else:
+            try:
                 number = operator.index(value)
+            except TypeError:
+                number = 0
         if number <= 0:
             raise exc.CompileError(f"`{name}` must be a positive integer, not {value!r}")
         return number
@@ -1800,20 +1810,13 @@ class AthenaDDLCompiler(DDLCompiler):
 
         if partition_transform:
             if AthenaPartitionTransform.is_valid(partition_transform):
-                # is_valid() ignores case, so the transform is compared in lower case.
-                transform = partition_transform.lower()
-                if transform == AthenaPartitionTransform.PARTITION_TRANSFORM_BUCKET:
-                    bucket_count = self._get_positive_integer(
-                        "awsathena_partition_transform_bucket_count",
-                        column_dialect_opts["partition_transform_bucket_count"],
+                # is_valid() ignores case, so the transform is looked up in lower case.
+                option = self._PARTITION_TRANSFORM_ARGUMENTS.get(partition_transform.lower())
+                if option:
+                    argument = self._get_positive_integer(
+                        f"awsathena_{option}", column_dialect_opts[option]
                     )
-                    transform_column = f"{bucket_count}, {column_name}"
-                elif transform == AthenaPartitionTransform.PARTITION_TRANSFORM_TRUNCATE:
-                    truncate_length = self._get_positive_integer(
-                        "awsathena_partition_transform_truncate_length",
-                        column_dialect_opts["partition_transform_truncate_length"],
-                    )
-                    transform_column = f"{truncate_length}, {column_name}"
+                    transform_column = f"{argument}, {column_name}"
                 else:
                     transform_column = column_name
                 partitions.append(f"\t{partition_transform}({transform_column})")
@@ -1895,7 +1898,6 @@ class AthenaDDLCompiler(DDLCompiler):
             text.append(",\n".join(partitions))
             text.append(")")
 
-        # The bucket count is read, and validated, only for a clustered table.
         try:
             bucket_count = self._get_bucket_count(dialect_opts, connect_opts) if buckets else None
         except exc.CompileError as e:
