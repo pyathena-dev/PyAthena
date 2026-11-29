@@ -49,8 +49,12 @@ _session_cleanup = contextlib.ExitStack()
 _setup_error: Exception | None = None
 
 
+@pytest.hookimpl(trylast=True)
 def pytest_sessionfinish(session):
     """Remove the resources that ``aws_test_schema`` created in this process.
+
+    It runs after pytest has torn down the fixtures that a stopped session
+    left, such as ``empty_table``, which drop their tables in the schema.
 
     Args:
         session: The pytest session.
