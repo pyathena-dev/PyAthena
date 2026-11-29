@@ -228,8 +228,9 @@ class _S3Batch(Generic[ItemT, T]):
         # make no request and the running ones make no further attempt.
         self.stop = threading.Event()
         self._failure: BaseException | None = None
-        # The error that aborted the batch.
-        self._aborted: BaseException | None = None
+        # The error that the batch raises once it has stopped: the first
+        # failure that stops it, or the error that aborts it.
+        self._raised: BaseException | None = None
         self._lock = threading.Lock()
         # The identities of the futures whose failure has been classified,
         # which a done callback that runs after clear() still finds, without
@@ -322,10 +323,8 @@ class _S3Batch(Generic[ItemT, T]):
                 # the callback that records it; exception() would wait for a
                 # call that has not ended.
                 self._record(future, self._outcome(future))
-        if self._aborted is not None:
-            raise self._aborted
-        if self._stopped_by_failure():
-            raise cast(BaseException, self._failure)
+        if self._raised is not None:
+            raise self._raised
         result = S3MapResult(
             [e if (e := self._outcome(f)) is not None else f.result() for f in self.futures],
             self._failure,
@@ -435,17 +434,9 @@ class _S3Batch(Generic[ItemT, T]):
         """Return whether the batch has stopped with an error that it raises.
 
         Returns:
-            Whether the batch has been aborted or a failure has stopped it.
+            Whether a failure has stopped the batch or an error has aborted it.
         """
-        return self._aborted is not None or self._stopped_by_failure()
-
-    def _stopped_by_failure(self) -> bool:
-        """Return whether a failure has stopped the batch.
-
-        Returns:
-            Whether a failure that counts has stopped the batch.
-        """
-        return self._stop_on_failure and self._failure is not None
+        return self._raised is not None
 
     def _call(self, future: Future[T], item: ItemT) -> T:
         """Run the callable for an item unless the batch or an enclosing stop scope has stopped.
@@ -483,8 +474,8 @@ class _S3Batch(Generic[ItemT, T]):
         """Record the failure of a call whose future has been set, as its done callback.
 
         A done callback must not raise, which would skip the callbacks after
-        it, such as the one that wakes an asyncio map, so an error that it
-        raises is the failure.
+        it, such as the one that wakes an asyncio map, so an error that
+        interrupts it is recorded as the failure.
 
         Args:
             future: The future of the call.
@@ -542,8 +533,8 @@ class _S3Batch(Generic[ItemT, T]):
             error: The error.
         """
         with self._lock:
-            if self._aborted is None and not self._stopped_by_failure():
-                self._aborted = error
+            if self._raised is None:
+                self._raised = error
         self.stop.set()
         self._end()
 
@@ -556,6 +547,8 @@ class _S3Batch(Generic[ItemT, T]):
         with self._lock:
             if self._failure is None:
                 self._failure = error
+            if self._stop_on_failure and self._raised is None:
+                self._raised = error
         if self._stop_on_failure:
             # Also for a later failure, which resumes a signal that an
             # interrupt stopped.
@@ -796,8 +789,8 @@ class S3Executor(metaclass=ABCMeta):
             counts: Whether a failure counts, by default every one. A failure
                 that does not count neither stops the batch nor becomes
                 :attr:`S3MapResult.failure`. It is called at most once for
-                each failure, while no other failure is classified, and not
-                for a ``CancelledError``, which always counts.
+                each failure, and not for a ``CancelledError``, which always
+                counts.
 
         Returns:
             The outcomes of the calls.

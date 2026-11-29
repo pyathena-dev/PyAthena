@@ -8,7 +8,6 @@
 import asyncio
 import contextlib
 import contextvars
-import functools
 import gc
 import sys
 import threading
@@ -33,6 +32,7 @@ from pyathena.filesystem.s3_retry import retry_api_call
 from pyathena.util import RetryConfig, override, stop_retries_on, unstoppable_retries
 from tests.pyathena.util import (
     EVENT_TIMEOUT,
+    ImmediateExecutor,
     OpcodeInterrupter,
     ThrottledOperation,
     await_bounded,
@@ -1033,6 +1033,37 @@ class _RejectingExecutor(S3Executor):
         pass
 
 
+@contextlib.contextmanager
+def _late_callbacks():
+    """Run the callbacks of the futures that the batches create only once the block has ended.
+
+    A future wakes its waiters before it runs its callbacks; this widens that
+    window. The deferred callbacks have run when the block exits.
+
+    Yields:
+        None.
+    """
+    release = threading.Event()
+    threads: list[threading.Thread] = []
+
+    class LateCallbacks(Future):
+        def _invoke_callbacks(self):
+            def invoke():
+                release.wait(EVENT_TIMEOUT)
+                Future._invoke_callbacks(self)
+
+            threads.append(threading.Thread(target=invoke, daemon=True))
+            threads[-1].start()
+
+    try:
+        with mock.patch("pyathena.filesystem.s3_executor.Future", LateCallbacks):
+            yield
+    finally:
+        release.set()
+        for thread in threads:
+            thread.join(EVENT_TIMEOUT)
+
+
 class TestS3Executor:
     def test_submit_context(self):
         # GH-1203: a callable runs with a copy of the context of its submitter,
@@ -1363,24 +1394,8 @@ class TestS3Executor:
         # GH-1332: a future wakes its waiters before it runs its callbacks, so
         # the map records a failure that it sees, also before the callback
         # that would record it has run.
-        release = threading.Event()
-
-        class LateCallbacks(Future):
-            def _invoke_callbacks(self):
-                def invoke():
-                    release.wait(EVENT_TIMEOUT)
-                    Future._invoke_callbacks(self)
-
-                threading.Thread(target=invoke, daemon=True).start()
-
-        try:
-            with (
-                mock.patch("pyathena.filesystem.s3_executor.Future", LateCallbacks),
-                pytest.raises(RuntimeError, match="cannot start"),
-            ):
-                call_bounded(_RejectingExecutor().map, str, range(1))
-        finally:
-            release.set()
+        with _late_callbacks(), pytest.raises(RuntimeError, match="cannot start"):
+            call_bounded(_RejectingExecutor().map, str, range(1))
 
     def test_map_interrupted_in_counts(self):
         # GH-1332 (B3): an interrupt of the waiting thread while it evaluates
@@ -1388,16 +1403,7 @@ class TestS3Executor:
         # waiting thread classifies the failure that the executor reports
         # when it sees the future end before the callback that would
         # classify it has run (GH-1472).
-        release = threading.Event()
         waiting = []
-
-        class LateCallbacks(Future):
-            def _invoke_callbacks(self):
-                def invoke():
-                    release.wait(EVENT_TIMEOUT)
-                    Future._invoke_callbacks(self)
-
-                threading.Thread(target=invoke, daemon=True).start()
 
         def counts(error):
             if threading.get_ident() in waiting:
@@ -1408,14 +1414,8 @@ class TestS3Executor:
             waiting.append(threading.get_ident())
             return _RejectingExecutor().map(str, range(1), stop_on_failure=False, counts=counts)
 
-        try:
-            with (
-                mock.patch("pyathena.filesystem.s3_executor.Future", LateCallbacks),
-                pytest.raises(KeyboardInterrupt),
-            ):
-                call_bounded(run)
-        finally:
-            release.set()
+        with _late_callbacks(), pytest.raises(KeyboardInterrupt):
+            call_bounded(run)
 
     @pytest.mark.asyncio
     async def test_map_async_deferred_cancellation_stops_batch(self):
@@ -1616,19 +1616,17 @@ class TestS3Executor:
             stop_retries_on(stop),
             unstoppable_retries() if unstoppable else contextlib.nullcontext(),
         ):
-            map_in_context = functools.partial(
-                call_bounded,
-                contextvars.copy_context().run,
-                pool.map,
-                call,
-                items(),
-                stop_on_failure=False,
-            )
+
+            def run():
+                return call_bounded(
+                    contextvars.copy_context().run, pool.map, call, items(), stop_on_failure=False
+                )
+
             if unstoppable:
-                assert map_in_context().outcomes == [0, 1, 2]
+                assert run().outcomes == [0, 1, 2]
             else:
                 with pytest.raises(CancelledError):
-                    map_in_context()
+                    run()
         assert taken == ([0, 1, 2] if unstoppable else [])
         assert sorted(called) == taken
 
@@ -1666,32 +1664,17 @@ class TestS3Executor:
         # GH-1472: a failure that the waiting thread classified, because the
         # done callback of its future had not run, is not classified again
         # when that callback runs after the map has returned.
-        release = threading.Event()
-        callbacks: list[threading.Thread] = []
         classified = []
-
-        class LateCallbacks(Future):
-            def _invoke_callbacks(self):
-                def invoke():
-                    release.wait(EVENT_TIMEOUT)
-                    Future._invoke_callbacks(self)
-
-                callbacks.append(threading.Thread(target=invoke, daemon=True))
-                callbacks[-1].start()
 
         def counts(error):
             classified.append(error)
             return True
 
-        try:
-            with mock.patch("pyathena.filesystem.s3_executor.Future", LateCallbacks):
-                result = call_bounded(
-                    _RejectingExecutor().map, str, range(1), stop_on_failure=False, counts=counts
-                )
-        finally:
-            release.set()
-        for callback in callbacks:
-            callback.join(EVENT_TIMEOUT)
+        with _late_callbacks():
+            result = call_bounded(
+                _RejectingExecutor().map, str, range(1), stop_on_failure=False, counts=counts
+            )
+        # The deferred callbacks have run.
         assert classified == result.outcomes
 
     @pytest.mark.parametrize("failure", ["call", "executor"])
@@ -1734,17 +1717,8 @@ class TestS3Executor:
         # item, such as from a generator that lists them.
         taken = []
 
-        class Inline(S3Executor):
-            @override
-            def submit(self, fn, *args, **kwargs):
-                future: Future[Any] = Future()
-                future.set_running_or_notify_cancel()
-                future.set_result(fn(*args, **kwargs))
-                return future
-
-            @override
-            def shutdown(self, wait=True):
-                pass
+        class Inline(ImmediateExecutor, S3Executor):
+            pass
 
         def items():
             for i in range(3):
