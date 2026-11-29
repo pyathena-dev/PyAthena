@@ -2339,8 +2339,11 @@ class AthenaPandasResultSet(AthenaResultSet):
             "keep_default_na": self._keep_default_na is not False,
             # Read without consuming a one-shot iterable, which counts as given; a
             # string is one value, as for pandas.
-            "na_values": self._na_values != ""
-            and (not isinstance(self._na_values, Collection) or tuple(self._na_values) != ("",)),
+            "na_values": (
+                self._na_values != ""
+                if isinstance(self._na_values, str)
+                else not isinstance(self._na_values, Collection) or tuple(self._na_values) != ("",)
+            ),
             "quoting": self._quoting != 1,
             "engine": self._engine != "auto",
         }

@@ -13,6 +13,7 @@ from datetime import UTC, datetime
 from importlib.metadata import PackageNotFoundError
 from unittest.mock import MagicMock, PropertyMock, patch
 
+import pandas as pd
 import pyarrow as pa
 import pytest
 from botocore.exceptions import ClientError
@@ -570,7 +571,7 @@ def test_auto_reads_get_query_result_stream_with_a_converter_and_a_stream_conver
     assert rows == [(-1,), (-2,)]
 
 
-@pytest.mark.parametrize("na_values", [[""], ""])
+@pytest.mark.parametrize("na_values", [[""], "", ("",), pd.Series([""])])
 def test_auto_reads_get_query_result_stream_with_pandas_options_that_apply(na_values):
     # The CSV options at their defaults, also as a string, as pandas reads one, and
     # dtype_backend, which the stream applies.
