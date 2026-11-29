@@ -143,13 +143,13 @@ just lint
 just test offline
 ```
 
-The recipe unsets every `AWS_*` variable, including those of a loaded `.env` file, keeps uv from loading a `.env` file, and sets:
+The recipe first syncs the environment as `uv run` would.
+It then unsets every `AWS_*` and `FSSPEC_*` variable, including those of a loaded `.env` file, and the proxy variables, keeps uv from loading a `.env` file, and sets:
 
 - placeholder values for the four settings that `tests/__init__.py` requires;
-- placeholder credentials that no AWS account accepts, empty AWS config and credentials files, and `AWS_EC2_METADATA_DISABLED=true`, so that no request made by accident is authorized;
-- `AWS_ENDPOINT_URL=https://offline.invalid`, a reserved name that does not resolve, excluded from any proxy, and `AWS_MAX_ATTEMPTS=1`, so that a request that boto3 makes by accident fails at once without reaching AWS.
-  Polars also sends its requests there, but retries them for about 30 seconds before it fails.
-  PyArrow's S3 client does not read `AWS_ENDPOINT_URL`; its requests reach AWS and are rejected for the placeholder credentials.
+- placeholder credentials that no AWS account accepts, empty AWS, boto, and fsspec configuration, and `AWS_EC2_METADATA_DISABLED=true`, so that no request made by accident is authorized;
+- `AWS_ENDPOINT_URL=https://offline.invalid`, a reserved name that does not resolve, with `AWS_MAX_ATTEMPTS=1` and `POLARS_CLOUD_MAX_RETRIES=0`, so that a request that boto3 or Polars makes by accident fails at once without reaching AWS.
+  The `S3FileSystem` that PyAthena creates for PyArrow does not read `AWS_ENDPOINT_URL`; its requests reach AWS and are rejected for the placeholder credentials.
 
 The recipe also runs without the rerun plugin, whose reruns cover only service-side errors of Athena and S3.
 A test that reaches AWS in `just test offline` gets a connection error or a rejected request; make it request `aws_test_schema`, as described above, which also gives it the `aws` mark.
