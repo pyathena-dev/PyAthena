@@ -9,6 +9,7 @@ import gzip
 import io
 import os
 import pickle
+import sys
 import threading
 import time
 import traceback
@@ -866,6 +867,68 @@ class TestAioS3FileSystem:
             ("bucket/missing", [], [])
         ]
         assert list(fs.walk("s3://bucket/missing")) == [("bucket/missing", [], [])]
+
+    @pytest.mark.asyncio
+    async def test_walk_skips_directories_removed_from_the_names(self):
+        # GH-1519: as in fsspec, a directory that the caller removes from the
+        # names of a directory yielded before those below it is not walked.
+        fs = AioS3FileSystem(
+            key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
+        )
+        _, requests = serve_s3_keys(fs._sync_fs, {"a/b/x", "a/c/y"})
+        steps = []
+        async for step in fs._walk("s3://bucket/a"):
+            steps.append(step)
+            if step[0] == "bucket/a":
+                step[1].remove("b")
+        assert steps == [("bucket/a", ["c"], []), ("bucket/a/c", [], ["y"])]
+        assert [r["Prefix"] for _, r in requests] == ["a/", "a/c/"]
+
+    @pytest.mark.parametrize(
+        ("path", "kwargs", "expected"),
+        [
+            pytest.param(
+                "s3://bucket/missing",
+                {"yield_failed": False},
+                [("bucket/missing", [], [])],
+                id="yield_failed",
+            ),
+            pytest.param(
+                "s3://bucket/a", {"directory": "x"}, [("bucket/a", [], ["x"])], id="directory"
+            ),
+        ],
+    )
+    @pytest.mark.asyncio
+    async def test_walk_ignores_other_keyword_arguments(self, path, kwargs, expected):
+        # GH-1519: as S3FileSystem.walk() does, in both forms.
+        fs = AioS3FileSystem(
+            key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
+        )
+        serve_s3_keys(fs._sync_fs, {"a/x"})
+        assert [step async for step in fs._walk(path, **kwargs)] == expected
+        assert list(fs.walk(path, **kwargs)) == expected
+
+    @pytest.mark.asyncio
+    async def test_walk_calls_on_error_while_handling_the_error(self):
+        # GH-1519: as in fsspec, so that the error is also the one that is
+        # handled, which a bare raise in on_error raises again.
+        fs = AioS3FileSystem(
+            key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
+        )
+        serve_s3_keys(fs._sync_fs, set())
+        seen = []
+
+        def on_error(e):
+            seen.append((e, sys.exc_info()[1]))
+
+        assert [s async for s in fs._walk("s3://bucket/missing", on_error=on_error)] == [
+            ("bucket/missing", [], [])
+        ]
+        assert list(fs.walk("s3://bucket/missing", on_error=on_error)) == [
+            ("bucket/missing", [], [])
+        ]
+        assert len(seen) == 2
+        assert all(isinstance(e, FileNotFoundError) and handled is e for e, handled in seen)
 
     @pytest.mark.asyncio
     async def test_walk_reports_errors_in_the_event_loop(self):
