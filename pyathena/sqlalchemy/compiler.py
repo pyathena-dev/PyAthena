@@ -1446,7 +1446,7 @@ class AthenaDDLCompiler(DDLCompiler):
             ("awsathena_bucket_count", dialect_opts["bucket_count"]),
             ("bucket_count", connect_opts.get("bucket_count")),
         ):
-            if value is not None and value != "":
+            if value is not None and not (isinstance(value, str) and not value):
                 return self._get_positive_integer(name, value)
         return None
 
@@ -1809,17 +1809,21 @@ class AthenaDDLCompiler(DDLCompiler):
         partitions = []
 
         if partition_transform:
-            if AthenaPartitionTransform.is_valid(partition_transform):
-                # is_valid() ignores case, so the transform is looked up in lower case.
-                option = self._PARTITION_TRANSFORM_ARGUMENTS.get(partition_transform.lower())
-                if option:
-                    argument = self._get_positive_integer(
-                        f"awsathena_{option}", column_dialect_opts[option]
-                    )
-                    transform_column = f"{argument}, {column_name}"
-                else:
-                    transform_column = column_name
-                partitions.append(f"\t{partition_transform}({transform_column})")
+            if not AthenaPartitionTransform.is_valid(partition_transform):
+                raise exc.CompileError(
+                    "`awsathena_partition_transform` is not a supported partition transform: "
+                    f"{partition_transform!r}"
+                )
+            # is_valid() ignores case, so the transform is looked up in lower case.
+            option = self._PARTITION_TRANSFORM_ARGUMENTS.get(partition_transform.lower())
+            if option:
+                argument = self._get_positive_integer(
+                    f"awsathena_{option}", column_dialect_opts[option]
+                )
+                transform_column = f"{argument}, {column_name}"
+            else:
+                transform_column = column_name
+            partitions.append(f"\t{partition_transform}({transform_column})")
         else:
             partitions.append(f"\t{column_name}")
 

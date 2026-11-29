@@ -358,13 +358,13 @@ tblproperties
   ```
 
 bucket_count
-: Type: `int`
+: Type: `int` or `str`
 
   Description: The number of buckets for bucketing your data.
   Used only when a column is clustered.
 
-  Value: Positive integer, or a string of decimal digits, the form that the connection string gives.
-  An empty string leaves it unset; another value raises `CompileError`.
+  Value: Positive integer, or a string of ASCII decimal digits, the form that the connection string gives.
+  `None` or an empty string leaves it unset; another value, including zero, raises `CompileError`.
 
   Example:
 
@@ -423,6 +423,8 @@ partition_transform
 - bucket
 - truncate
 
+  The name is matched case-insensitively; another value raises `CompileError`.
+
   Example:
 
   ```python
@@ -430,13 +432,13 @@ partition_transform
   ```
 
 partition_transform_bucket_count
-: Type: `int`
+: Type: `int` or `str`
 
   Description: Used for N in the bucket partition transform function, partitions by hashed value mod N buckets.
   Only has an effect for ICEBERG tables and when partition is set to true and
   when the partition transform is set to 'bucket' for the column.
 
-  Value: Positive integer, or a string of decimal digits.
+  Value: Positive integer, or a string of ASCII decimal digits.
   Required for the 'bucket' transform; a missing or other value raises `CompileError`.
 
   Example:
@@ -446,13 +448,13 @@ partition_transform_bucket_count
   ```
 
 partition_transform_truncate_length
-: Type: `int`
+: Type: `int` or `str`
 
   Description: Used for L in the truncate partition transform function, partitions by value truncated to L.
   Only has an effect for ICEBERG tables and when partition is set to true and
   when the partition transform is set to 'truncate' for the column.
 
-  Value: Positive integer, or a string of decimal digits.
+  Value: Positive integer, or a string of ASCII decimal digits.
   Required for the 'truncate' transform; a missing or other value raises `CompileError`.
 
   Example:

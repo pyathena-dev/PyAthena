@@ -1349,7 +1349,13 @@ class TestAthenaDDLCompiler:
             ({"awsathena_bucket_count": _FormattedInt(4)}, {}, True, ") INTO 4 BUCKETS\n"),
             # The URL gives the connection option as a string of digits.
             ({}, {"bucket_count": "08"}, True, ") INTO 8 BUCKETS\n"),
-            ({"awsathena_bucket_count": 4}, {"bucket_count": "8"}, True, ") INTO 4 BUCKETS\n"),
+            # A table count is used without reading the connection's.
+            (
+                {"awsathena_bucket_count": 4},
+                {"bucket_count": "bad"},
+                True,
+                ") INTO 4 BUCKETS\n",
+            ),
             # An empty option is unset, as for the other table options.
             ({"awsathena_bucket_count": ""}, {"bucket_count": "8"}, True, ") INTO 8 BUCKETS\n"),
             ({}, {"bucket_count": ""}, True, None),
@@ -1393,6 +1399,11 @@ class TestAthenaDDLCompiler:
                 {},
                 "`awsathena_bucket_count` must be a positive integer, not True",
             ),
+            (
+                {"awsathena_bucket_count": 1.5},
+                {},
+                "`awsathena_bucket_count` must be a positive integer, not 1.5",
+            ),
             # str.isdigit() accepts it, but int() does not.
             (
                 {"awsathena_bucket_count": "\u00b2"},
@@ -1405,15 +1416,26 @@ class TestAthenaDDLCompiler:
                 "`bucket_count` must be a positive integer, not '4 BUCKETS --'",
             ),
         ],
-        ids=["table-text", "table-zero", "table-bool", "table-superscript", "connection-text"],
+        ids=[
+            "table-text",
+            "table-zero",
+            "table-bool",
+            "table-float",
+            "table-superscript",
+            "connection-text",
+        ],
     )
     def test_create_table_rejects_invalid_bucket_count(self, table_kwargs, connect_opts, message):
         with pytest.raises(exc.CompileError) as raised:
             self._bucketed_ddl(table_kwargs, connect_opts)
         assert str(raised.value) == f"(in table 'tbl'): {message}"
 
-    def _iceberg_partition_table(self, transform, option, value):
-        """Build an Iceberg table whose ``id`` column is partitioned by a transform."""
+    def _iceberg_partition_table(self, transform, option=None, value=None):
+        """Build an Iceberg table whose ``id`` column is partitioned by a transform.
+
+        The transform argument option is left out when ``value`` is ``None``.
+        """
+        argument = {} if value is None else {f"awsathena_{option}": value}
         return Table(
             "tbl",
             MetaData(),
@@ -1422,7 +1444,7 @@ class TestAthenaDDLCompiler:
                 Integer,
                 awsathena_partition=True,
                 awsathena_partition_transform=transform,
-                **{f"awsathena_{option}": value},
+                **argument,
             ),
             awsathena_location="s3://bucket/path/to/",
             awsathena_tblproperties={"table_type": "ICEBERG"},
@@ -1432,9 +1454,9 @@ class TestAthenaDDLCompiler:
         ("transform", "option", "value", "expected"),
         [
             ("bucket", "partition_transform_bucket_count", 16, "bucket(16, id)"),
-            ("bucket", "partition_transform_bucket_count", "16", "bucket(16, id)"),
+            ("bucket", "partition_transform_bucket_count", "016", "bucket(16, id)"),
             ("BUCKET", "partition_transform_bucket_count", 16, "BUCKET(16, id)"),
-            ("truncate", "partition_transform_truncate_length", "4", "truncate(4, id)"),
+            ("truncate", "partition_transform_truncate_length", "04", "truncate(4, id)"),
         ],
         ids=["bucket-int", "bucket-string", "bucket-upper-case", "truncate"],
     )
@@ -1458,14 +1480,26 @@ class TestAthenaDDLCompiler:
     def test_create_iceberg_table_rejects_invalid_partition_transform_argument(
         self, transform, option, value
     ):
-        # Before, an invalid argument was copied into the statement and a missing
-        # or zero one dropped the partition column.
+        # Before, an invalid argument was copied into the statement; a missing or
+        # zero one dropped the partition column, or the argument when the
+        # transform was not in lower case.
         table = self._iceberg_partition_table(transform, option, value)
         with pytest.raises(exc.CompileError) as raised:
             CreateTable(table).compile(dialect=AthenaDialect())
         assert str(raised.value) == (
             "(in table 'tbl', column 'id'): "
             f"`awsathena_{option}` must be a positive integer, not {value!r}"
+        )
+
+    @pytest.mark.parametrize("transform", ["bukcet", "identity"])
+    def test_create_iceberg_table_rejects_unknown_partition_transform(self, transform):
+        # Before, the partition column was dropped from the statement.
+        table = self._iceberg_partition_table(transform)
+        with pytest.raises(exc.CompileError) as raised:
+            CreateTable(table).compile(dialect=AthenaDialect())
+        assert str(raised.value) == (
+            "(in table 'tbl', column 'id'): "
+            f"`awsathena_partition_transform` is not a supported partition transform: {transform!r}"
         )
 
     def test_create_table_renders_hive_struct_syntax(self):
