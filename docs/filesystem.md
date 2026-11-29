@@ -483,7 +483,8 @@ The common ones are:
 The block size is the `block_size` argument of `open` or the filesystem's
 `default_block_size` (5 MiB by default). With a block size that is not positive, each
 range that the cache requests is read in one request, and `"bytes"` and `"readahead"`
-read nothing beyond each read. Options of the cache, such as `maxblocks`, are
+read nothing beyond each read; `"blockcache"`, `"mmap"`, and `"background"` need a
+positive block size. Options of the cache, such as `maxblocks`, are
 given in the `cache_options` argument of `open`. See
 [Read Buffering](https://filesystem-spec.readthedocs.io/en/latest/api.html#read-buffering)
 in the fsspec documentation for the other cache types.

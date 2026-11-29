@@ -5438,8 +5438,10 @@ class S3File(AbstractBufferedFile):
                 ``S3Core.MULTIPART_UPLOAD_MIN_PART_SIZE`` and
                 ``S3Core.MULTIPART_UPLOAD_MAX_PART_SIZE``, inclusive, unless
                 reading. A read with a block size that is not positive reads
-                each requested range in one request, and its cache reads
-                ahead nothing; the block size of the file is then 0.
+                each range that its cache requests in one request, and the
+                ``"bytes"`` and ``"readahead"`` caches read ahead nothing; the
+                block size of the file is then 0, which the ``"blockcache"``,
+                ``"mmap"``, and ``"background"`` caches do not support.
             cache_type: The fsspec cache type for reads; see
                 ``S3FileSystem.__init__()``.
             autocommit: Whether to commit the written data when the file is
@@ -5514,7 +5516,10 @@ class S3File(AbstractBufferedFile):
             mode=mode,
             # A negative block size reads as 0 does: fsspec's caches, such as
             # "bytes" and "readahead", would read short or divide by zero.
-            block_size=max(block_size, 0) if mode == "rb" else block_size,
+            # fsspec replaces "default" and None.
+            block_size=(
+                0 if mode == "rb" and isinstance(block_size, int) and block_size < 0 else block_size
+            ),
             autocommit=autocommit,
             cache_type=cache_type,
             cache_options=cache_options,
@@ -6420,8 +6425,9 @@ class S3File(AbstractBufferedFile):
         """Write data read from the object into a writable file, all of it.
 
         The rest of the data is written again after a write that returns a
-        smaller count, as a raw or non-blocking file may; a write that
-        returns None, as many file-like objects do, wrote all of it.
+        smaller count, as a raw file may; a write that returns None, as many
+        file-like objects do, wrote all of it, so a non-blocking raw file,
+        whose write returns None when it would block, is not supported.
 
         Args:
             outfile: The writable file-like object.
@@ -6432,15 +6438,16 @@ class S3File(AbstractBufferedFile):
         Raises:
             OSError: If a write returns 0 for data that is not empty.
         """
-        while data:
-            written = outfile.write(data)
+        rest: bytes | memoryview = data
+        while rest:
+            written = outfile.write(rest)
             if written is None:
-                written = len(data)
+                written = len(rest)
             if written <= 0:
                 raise OSError(f"The destination of {self.path} wrote no bytes.")
             callback.relative_update(written)
-            # Copied only after a short write.
-            data = data[written:]
+            # A view of the rest after a short write, not a copy.
+            rest = memoryview(rest)[written:]
 
 
 gc.callbacks.append(S3File._track_collection)

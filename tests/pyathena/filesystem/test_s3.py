@@ -5759,6 +5759,8 @@ class TestS3FileSystem:
         with fs.open("s3://bucket/key", "rb", block_size=4, max_workers=2) as f:
             f.read(3)
             reopen, args = f.__reduce__()
+        # Unpickled by its class, which pickles by reference.
+        assert pickle.loads(pickle.dumps(reopen)) == reopen
         with reopen(*args) as g:
             assert type(g) is S3File
             assert g.max_workers == 2
@@ -6826,6 +6828,14 @@ class TestS3FileSystem:
             assert f.read(3) == b"012"
             assert f.read() == b"3456789"
         assert ranges == ["bytes=0-2", "bytes=3-9"]
+
+    def test_open_read_default_block_size(self):
+        # fsspec's "default" block size of a read is the default of the file.
+        fs, ranges = self._make_object_fs(b"0123456789")
+        with fs.open("s3://bucket/key", "rb", block_size="default", max_workers=3) as f:
+            assert f.blocksize == S3File.DEFAULT_BLOCK_SIZE
+            assert f.read() == b"0123456789"
+        assert ranges == ["bytes=0-9"]
 
     @pytest.mark.parametrize("compressed", [False, True])
     @pytest.mark.parametrize("returns", ["short", "zero"])
