@@ -23,6 +23,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 from zoneinfo import ZoneInfo
 
+import pyarrow as pa
 import pytest
 from botocore.config import Config
 from botocore.exceptions import ClientError
@@ -33,7 +34,7 @@ from jinja2 import Environment, FileSystemLoader
 from sqlalchemy import cast, create_engine, engine_from_config, literal, types
 
 from pyathena.connection import Connection
-from pyathena.engine import ENGINE_VERSION_3
+from pyathena.engine import ATHENA_DUCKDB, ENGINE_VERSION_3
 from pyathena.error import ProgrammingError
 from pyathena.filesystem.s3 import S3FileSystem
 from pyathena.filesystem.s3_async import AioS3FileSystem
@@ -1223,6 +1224,64 @@ ORDER BY col_int
 """
 
 
+# Athena DuckDB values of the types that the DataFrame cursors read from
+# GetQueryResultStream into types other than those of the stream, and of some that
+# they keep, in the columns of the query. The columns are listed in
+# RESULT_STREAM_FRAME_COLUMNS.
+RESULT_STREAM_FRAME_QUERY = """
+SELECT
+  true AS bo, NULL::INTEGER AS n,
+  CAST('170141183460469231731687303715884105727' AS HUGEINT) AS hi,
+  CAST('340282366920938463463374607431768211455' AS UHUGEINT) AS uhi,
+  12.34::DECIMAL(10, 2) AS dec, DATE '2024-01-02' AS dt,
+  TIMESTAMP '2024-01-02 03:04:05.123456' AS ts, TIMESTAMPTZ '2024-01-02 03:04:05+00' AS tstz,
+  TIMETZ '03:04:05.123456+05:30' AS tz, '6fa459ea-ee8a-3ca4-894e-db77e160355e'::UUID AS u,
+  '{"a": 1}'::JSON AS j, INTERVAL '1 year 2 months 3 days 04:05:06.789' AS iv,
+  '101'::BIT AS bit, (-256)::BIGNUM AS bn, 'POINT(1 2)'::GEOMETRY AS g,
+  [1::HUGEINT, NULL] AS l, {'u': '6fa459ea-ee8a-3ca4-894e-db77e160355e'::UUID, 'b': true} AS st,
+  MAP {'k': 1::HUGEINT} AS m,
+  TIMESTAMP_NS '2024-01-02 03:04:05.123456789' AS ts_ns, TIME_NS '00:00:00.000000001' AS t_ns
+"""
+RESULT_STREAM_FRAME_COLUMNS = [
+    "bo",
+    "n",
+    "hi",
+    "uhi",
+    "dec",
+    "dt",
+    "ts",
+    "tstz",
+    "tz",
+    "u",
+    "j",
+    "iv",
+    "bit",
+    "bn",
+    "g",
+    "l",
+    "st",
+    "m",
+    "ts_ns",
+    "t_ns",
+]
+# The nanoseconds of the TIMESTAMP_NS and TIME_NS values of RESULT_STREAM_FRAME_QUERY.
+RESULT_STREAM_FRAME_TS_NS = 1_704_164_645_123_456_789
+RESULT_STREAM_FRAME_T_NS = 1
+# The text values of RESULT_STREAM_FRAME_QUERY, as DuckDB writes them.
+RESULT_STREAM_FRAME_TEXT = {
+    "tz": "03:04:05.123456+05:30",
+    "u": "6fa459ea-ee8a-3ca4-894e-db77e160355e",
+    "j": '{"a": 1}',
+    "bit": "101",
+    "bn": "-256",
+}
+# The WKB of POINT(1 2), as the GEOMETRY value of RESULT_STREAM_FRAME_QUERY.
+RESULT_STREAM_FRAME_POINT = bytes.fromhex("0101000000000000000000f03f0000000000000040")
+# The rows of a query of 5,000 rows, which span three record batches of the stream,
+# since DuckDB writes them with 2,048 rows each.
+RESULT_STREAM_CHUNKS_QUERY = "SELECT i FROM range(0, 5000) t(i) ORDER BY i"
+
+
 # A Spark job whose executor tasks sleep, so that StopCalculationExecution can cancel it.
 CANCELABLE_SPARK_JOB = """
 import time
@@ -1773,3 +1832,149 @@ class LocalBucketFileSystem(DirFileSystem):
 
     def close(self):
         """Do nothing, as PyAthena's filesystems release their idle threads here."""
+
+
+def result_stream_data(schema, *batches):
+    """Serialize an Arrow IPC stream, as ``GetQueryResultStream`` returns it.
+
+    Args:
+        schema: The schema of the stream.
+        *batches: The columns of each record batch, as arrays.
+
+    Returns:
+        The stream.
+    """
+    sink = io.BytesIO()
+    with pa.ipc.new_stream(sink, schema) as writer:
+        for columns in batches:
+            writer.write_batch(pa.record_batch(columns, schema=schema))
+    return sink.getvalue()
+
+
+class ResultStreamRequests(list):
+    """The requests of a query read from a result stream, and the bodies of its responses."""
+
+    def __init__(self):
+        super().__init__()
+        self.bodies = []
+
+
+@contextmanager
+def answered_result_stream(connection, columns, data):
+    """Answer the requests of an Athena DuckDB query with managed query results.
+
+    The query succeeds without an output location; ``GetQueryResults`` returns the
+    metadata of the columns, and ``GetQueryResultStream`` the stream.
+
+    Args:
+        connection: The connection.
+        columns: The (name, Athena type) pairs of the result columns.
+        data: The body of the ``GetQueryResultStream`` responses; see
+            :func:`result_stream_data`.
+
+    Yields:
+        The operation name and parameters of each request, in order, with the bodies
+        of the ``GetQueryResultStream`` responses in ``bodies``.
+    """
+    query_execution = succeeded_query_execution_data("query-id", "SELECT 1", datetime.now(UTC))
+    query_execution["EngineVersion"] = {"EffectiveEngineVersion": ATHENA_DUCKDB}
+    responses = {
+        **FAILED_EXECUTION_RESPONSES,
+        "GetQueryExecution": {"QueryExecution": query_execution},
+        "GetQueryResults": query_results_response(columns),
+    }
+    requests = ResultStreamRequests()
+
+    def answer(operation, parameters):
+        requests.append((operation, parameters))
+        if operation == "GetQueryResultStream":
+            body = io.BytesIO(data)
+            requests.bodies.append(body)
+            return {
+                "Body": StreamingBody(body, len(data)),
+                "ResponseMetadata": {"HTTPHeaders": {"content-length": str(len(data))}},
+            }
+        return responses[operation]
+
+    with patch.object(connection.client, "_make_api_call", side_effect=answer):
+        yield requests
+
+
+# DuckDB values in the storage of their arrow.opaque layouts, as GetQueryResultStream
+# sends them: HUGEINT as 16 bytes, little-endian.
+DUCKDB_HUGEINT_MAX_BYTES = b"\xff" * 15 + b"\x7f"
+DUCKDB_HUGEINT_MIN_BYTES = b"\x00" * 15 + b"\x80"
+DUCKDB_MINUS_ONE_BYTES = b"\xff" * 16
+DUCKDB_TWO_BYTES = b"\x02" + b"\x00" * 15
+
+
+def duckdb_opaque(type_name, storage_type, values):
+    """An ``arrow.opaque`` array of DuckDB values, as GetQueryResultStream sends it."""
+    return pa.ExtensionArray.from_storage(
+        pa.opaque(storage_type, type_name, "DuckDB"), pa.array(list(values), storage_type)
+    )
+
+
+def duckdb_uuid(*values):
+    """An ``arrow.uuid`` array of the UUIDs in hexadecimal, or None."""
+    return pa.ExtensionArray.from_storage(
+        pa.uuid(), pa.array([v and bytes.fromhex(v) for v in values], pa.binary(16))
+    )
+
+
+def duckdb_bool8(*values):
+    """An ``arrow.bool8`` array of the int8 values, or None."""
+    return pa.ExtensionArray.from_storage(pa.bool8(), pa.array(list(values), pa.int8()))
+
+
+def nested_stream_table():
+    """A table of DuckDB types in nested types, sliced from its second row, with NULLs.
+
+    Its columns ``l`` (a list), ``s`` (a struct), ``m`` (a map), and ``f`` (a
+    fixed-size list) hold HUGEINT values, and ``s`` UUID and BOOLEAN values too.
+    """
+    hugeint = duckdb_opaque(
+        "hugeint",
+        pa.binary(16),
+        [
+            DUCKDB_MINUS_ONE_BYTES,
+            DUCKDB_HUGEINT_MAX_BYTES,
+            None,
+            DUCKDB_TWO_BYTES,
+            DUCKDB_TWO_BYTES,
+            DUCKDB_TWO_BYTES,
+        ],
+    )
+    columns = {
+        "l": pa.ListArray.from_arrays(
+            pa.array([0, 1, 3, 3, 4], pa.int32()),
+            hugeint.slice(0, 4),
+            mask=pa.array([False, False, True, False]),
+        ),
+        "s": pa.StructArray.from_arrays(
+            [
+                duckdb_uuid("00" * 16, "b07395cd80b543ec9f4f41a5b7f06d25", None, None),
+                duckdb_bool8(1, 0, 1, None),
+                duckdb_opaque(
+                    "hugeint",
+                    pa.binary(16),
+                    [DUCKDB_TWO_BYTES, DUCKDB_MINUS_ONE_BYTES, DUCKDB_TWO_BYTES, None],
+                ),
+            ],
+            names=["u", "b", "h"],
+            mask=pa.array([False, False, True, False]),
+        ),
+        "m": pa.MapArray.from_arrays(
+            pa.array([0, 1, 3, 3, 4], pa.int32()),
+            pa.array(["a", "b", "c", "d"]),
+            hugeint.slice(0, 4),
+            mask=pa.array([False, False, True, False]),
+        ),
+        "f": pa.FixedSizeListArray.from_arrays(
+            duckdb_opaque(
+                "hugeint", pa.binary(16), [*[DUCKDB_TWO_BYTES] * 6, DUCKDB_HUGEINT_MAX_BYTES, None]
+            ),
+            2,
+        ),
+    }
+    return pa.table(columns).slice(1)

@@ -41,6 +41,7 @@ from pyathena.result_set import (
     AthenaResultSet,
     AthenaUnloadResultSetMetadataReader,
 )
+from pyathena.stream.util import normalize_table
 from pyathena.util import RetryConfig, override, parse_output_location
 
 if TYPE_CHECKING:
@@ -50,6 +51,8 @@ if TYPE_CHECKING:
     from pyarrow.parquet import FileMetaData
 
     from pyathena.connection import Connection
+    from pyathena.stream.converter import StreamConverter
+    from pyathena.stream.reader import ResultStreamReader
 
 _logger = logging.getLogger(__name__)
 
@@ -58,6 +61,8 @@ _READ_FAILED_MESSAGE = "PandasDataFrameIterator cannot be read after a failed re
 # The Athena types whose CSV text AthenaPandasResultSet reads as text and converts after
 # reading; see _TemporalConverter.
 _CSV_TEMPORAL_TYPES = ("timestamp", "date", "timestamp with time zone", "time")
+# The dtype_backend values of pandas, the only option for reading GetQueryResultStream.
+_DTYPE_BACKENDS = ("numpy_nullable", "pyarrow")
 # The Athena binary types whose NULL and empty values the CSV stream keeps apart.
 _BINARY_TYPES = frozenset({"varbinary", "blob"})
 # A timestamp's text up to its sixth fractional digit, for years of four digits.
@@ -581,6 +586,7 @@ class PandasDataFrameIterator(abc.Iterator):  # type: ignore[type-arg]
         csv_stream: IOBase | None = None,
         fetch_types: Mapping[Any, str] | None = None,
         closed: threading.Event | None = None,
+        stream_reader: ResultStreamReader | None = None,
     ) -> None:
         """Initialize the iterator.
 
@@ -594,6 +600,8 @@ class PandasDataFrameIterator(abc.Iterator):  # type: ignore[type-arg]
                 for NaT, instead of pandas ``Timestamp`` values.
             closed: Set when the result set that created the iterator is closed,
                 after which reads raise ``ProgrammingError``.
+            stream_reader: Optional reader of the result stream whose tables
+                ``reader`` converts, owned and closed by this iterator.
         """
         from pandas import DataFrame
 
@@ -603,6 +611,7 @@ class PandasDataFrameIterator(abc.Iterator):  # type: ignore[type-arg]
             self._reader = reader
         self._trunc_date = trunc_date
         self._csv_stream = csv_stream
+        self._stream_reader = stream_reader
         self._fetch_types: dict[Any, str] = dict(fetch_types or {})
         self._closed = closed
         # Whether a read raised, after which the position of the next chunk is unknown.
@@ -672,12 +681,18 @@ class PandasDataFrameIterator(abc.Iterator):  # type: ignore[type-arg]
 
         reader, self._reader = self._reader, iter(())
         csv_stream, self._csv_stream = self._csv_stream, None
+        stream_reader, self._stream_reader = self._stream_reader, None
         try:
             if isinstance(reader, (TextFileReader, GeneratorType)):
                 reader.close()
         finally:
-            if csv_stream is not None:
-                csv_stream.close()
+            try:
+                if csv_stream is not None:
+                    csv_stream.close()
+            finally:
+                # A generator that has not started does not close it.
+                if stream_reader is not None:
+                    stream_reader.close()
 
     def iterrows(self) -> Iterator[tuple[int, dict[str, Any]]]:
         """Iterate over rows as (index, row_dict) tuples.
@@ -1161,7 +1176,9 @@ class AthenaPandasResultSet(AthenaResultSet):
     _metadata_reader_class: ClassVar[type[AthenaPandasResultSetMetadataReader]] = (
         AthenaPandasResultSetMetadataReader
     )
-    _result_fetchers: ClassVar[frozenset[ResultFetcher]] = frozenset({"GetQueryResults", "S3"})
+    _result_fetchers: ClassVar[frozenset[ResultFetcher]] = frozenset(
+        {"GetQueryResults", "GetQueryResultStream", "S3"}
+    )
 
     # File size thresholds and chunking configuration - Public for user customization
     PYARROW_MIN_FILE_SIZE_BYTES: int = 100
@@ -1229,6 +1246,7 @@ class AthenaPandasResultSet(AthenaResultSet):
         auto_optimize_chunksize: bool = False,
         result_set_type_hints: dict[str | int, str] | None = None,
         result_fetcher: ResultFetcher = "auto",
+        stream_converter: StreamConverter | None = None,
         **kwargs,
     ) -> None:
         """Initialize AthenaPandasResultSet with pandas-specific configurations.
@@ -1267,8 +1285,21 @@ class AthenaPandasResultSet(AthenaResultSet):
                 keyed by column name (case-insensitive) or zero-based column index.
             result_fetcher: Where to read the rows from; see
                 :mod:`pyathena.result_fetcher`. The rows from ``GetQueryResults`` are
-                not read in chunks.
+                not read in chunks. A result read from ``GetQueryResultStream`` is
+                converted from its record batches as ``pandas.read_parquet()``
+                converts an UNLOAD result, after the types of :ref:`result_stream_frames` replace
+                the Arrow types that pandas does not read; the converter does not
+                apply. With ``chunksize``, the dtypes of a chunk, such as ``float64``
+                for integers with NULL, can differ between chunks unless
+                ``dtype_backend`` is given.
+            stream_converter: Not used: the cursors pass it with
+                ``result_fetcher="GetQueryResultStream"``, and the values of the
+                stream are read as :ref:`result_stream_frames` describes.
             **kwargs: Additional arguments passed to pandas.read_csv/read_parquet.
+                Only ``dtype_backend`` applies to ``GetQueryResultStream``; the others
+                raise ``ProgrammingError``. The CSV options above, such as
+                ``na_values`` and ``engine``, which always have values, do not apply
+                to it either.
                 ``coerce_int96_timestamp_unit=None`` is the same as no
                 ``coerce_int96_timestamp_unit`` for an UNLOAD result.
                 A given ``storage_options``, even None, replaces PyAthena's S3 filesystem
@@ -1315,12 +1346,21 @@ class AthenaPandasResultSet(AthenaResultSet):
         )
         self._metadata_reader = reader
         self._kwargs = reader.read_kwargs
+        if self._result_fetcher == "GetQueryResultStream":
+            self._check_stream_options()
+        # The names of the columns of the DataFrames read from the result stream, and
+        # the datetime columns that the fetch methods return as datetime or date.
+        self._stream_column_names: list[str] | None = None
+        self._stream_fetch_types: dict[Any, str] = {}
         self._fs = reader.filesystem
         # The whole-result dtypes of the columns of a chunked UNLOAD result that hold NULL,
         # which the reader adds from the footers that it reads.
         # The whole-result dtypes of the columns of a chunked UNLOAD result that hold NULL.
         self._parquet_null_dtypes: dict[str, Any] = {}
         self._csv_stream: IOBase | None = None
+        # The reader of the result stream that the chunks read; None without chunks
+        # of the stream.
+        self._stream_reader: ResultStreamReader | None = None
         # The converters of the json columns that _read_csv() reads as text, keyed by label.
         self._csv_json_converters: dict[Any, _JSONConverter] = {}
         # The converters of the temporal columns that _read_csv() reads as text, keyed by
@@ -1341,7 +1381,11 @@ class AthenaPandasResultSet(AthenaResultSet):
         # The whole result when it was not read in chunks.
         self._df: DataFrame | None = None
         if self.state == AthenaQueryExecution.STATE_SUCCEEDED:
-            if self._result_file_location:
+            if self._result_fetcher == "GetQueryResultStream":
+                result = self._read_stream()
+                # _convert_stream_table() finishes the DataFrames.
+                trunc_date = _no_trunc_date
+            elif self._result_file_location:
                 result = self._as_pandas()
                 trunc_date = (
                     self._finish_parquet_frame if self.is_unload else self._finish_csv_frame
@@ -1358,7 +1402,12 @@ class AthenaPandasResultSet(AthenaResultSet):
                 self._df = trunc_date(result)
             else:
                 self._df_iter = PandasDataFrameIterator(
-                    result, trunc_date, self._csv_stream, self._fetch_types, self._closed_event
+                    result,
+                    trunc_date,
+                    self._csv_stream,
+                    self._fetch_types,
+                    self._closed_event,
+                    stream_reader=self._stream_reader,
                 )
         else:
             self._fetch_types = {}
@@ -1491,10 +1540,20 @@ class AthenaPandasResultSet(AthenaResultSet):
         Returns:
             List of column names.
         """
+        description = self.description if self.description else []
+        return self._get_header_names([d[0] for d in description])
+
+    def _get_header_names(self, names: list[Any]) -> list[Any]:
+        """Rename columns with the same name as pandas renames them in a CSV header.
+
+        Args:
+            names: The names of the columns.
+
+        Returns:
+            The names, such as ``x`` and ``x.1`` for two columns named ``x``.
+        """
         import pandas as pd
 
-        description = self.description if self.description else []
-        names = [d[0] for d in description]
         if len(set(names)) == len(names):
             return names
         return self._resolve_csv_column_names(names, {}, pd.read_csv)[0]
@@ -1556,9 +1615,16 @@ class AthenaPandasResultSet(AthenaResultSet):
         ``coerce_int96_timestamp_unit`` given to ``execute()`` set their dtypes.
         Columns that ``parse_dates`` given to ``execute()`` parsed keep pandas' values.
 
+        The columns of a result read from ``GetQueryResultStream`` are its date and
+        timestamp columns, by their Arrow types, except nanosecond timestamps, whose
+        pandas ``Timestamp`` values hold the nanoseconds, unless ``dtype_backend``
+        sets their dtypes.
+
         Returns:
             ``"datetime"`` or ``"date"``, keyed by column label.
         """
+        if self._result_fetcher == "GetQueryResultStream":
+            return {} if "dtype_backend" in self._kwargs else self._stream_fetch_types
         if not self.is_unload:
             return {
                 label: "date" if converter.type == "date" else "datetime"
@@ -2246,6 +2312,116 @@ class AthenaPandasResultSet(AthenaResultSet):
             _logger.exception(f"Failed to read {self.output_location}.")
             raise OperationalError(*e.args) from e
 
+    def _check_stream_options(self) -> None:
+        """Reject the options given to ``execute()`` that do not apply to the result stream.
+
+        Raises:
+            ProgrammingError: If an option other than ``dtype_backend`` is given, or
+                ``dtype_backend`` is not a value of pandas.
+        """
+        options = sorted(self._kwargs.keys() - {"dtype_backend"})
+        if options:
+            raise ProgrammingError(
+                f"The options {', '.join(options)} do not apply to "
+                "result_fetcher='GetQueryResultStream'; only dtype_backend does."
+            )
+        dtype_backend = self._kwargs.get("dtype_backend", _DTYPE_BACKENDS[0])
+        if dtype_backend not in _DTYPE_BACKENDS:
+            raise ProgrammingError(
+                f"Unknown dtype_backend {dtype_backend!r}; expected one of "
+                f"{', '.join(repr(v) for v in _DTYPE_BACKENDS)}."
+            )
+
+    def _read_stream(self) -> DataFrame | Iterator[DataFrame]:
+        """Read the result stream into a DataFrame, or into chunks of ``chunksize`` rows.
+
+        A result without rows is a DataFrame of its columns, also with ``chunksize``.
+
+        Returns:
+            The DataFrame, or an iterator of the chunks.
+
+        Raises:
+            OperationalError: If reading the stream fails.
+            DataError: If a value cannot be converted; see
+                :func:`pyathena.stream.util.normalize_table`.
+        """
+        import pyarrow as pa
+
+        if self._chunksize is not None and self._chunksize < 1:
+            raise ProgrammingError(f"chunksize must be a positive number, not {self._chunksize}.")
+        # Before the stream is opened, so that nothing between the two keeps it open.
+        names = self._get_column_names()
+        reader = self._open_stream_reader(self._chunksize)
+        try:
+            schema = reader.schema
+            # The columns of the stream, if the metadata of GetQueryResults describes
+            # others.
+            if len(names) != len(schema):
+                names = self._get_header_names(schema.names)
+            self._stream_column_names = names
+            self._stream_fetch_types = {
+                name: "date" if pa.types.is_date(field.type) else "datetime"
+                for name, field in zip(names, schema, strict=True)
+                if pa.types.is_date(field.type)
+                or (pa.types.is_timestamp(field.type) and field.type.unit != "ns")
+            }
+            if self._chunksize is None or reader.is_empty:
+                return self._convert_stream_table(reader.read_all(), 0)
+        except BaseException:
+            # No result set or iterator has it to close.
+            reader.close()
+            raise
+        # The DataFrame iterator closes it.
+        self._stream_reader = reader
+        return self._iter_stream_chunks(reader)
+
+    def _iter_stream_chunks(self, reader: ResultStreamReader) -> Iterator[DataFrame]:
+        """Convert the tables of the result stream, of ``chunksize`` rows.
+
+        Args:
+            reader: The reader of the stream, which is closed when the chunks end, also
+                on an exception.
+
+        Yields:
+            The DataFrames of the chunks, indexed from the position of their first row.
+        """
+        start = 0
+        with reader:
+            for table in reader:
+                df = self._convert_stream_table(table, start)
+                start += len(df)
+                yield df
+
+    def _convert_stream_table(self, table: Table, start: int) -> DataFrame:
+        """Convert a table of the result stream as ``pandas.read_parquet()`` converts one.
+
+        Without ``dtype_backend``, ``date`` columns, which pyarrow reads as ``date``
+        objects, become ``datetime64[us]``, as from a CSV or UNLOAD result.
+
+        Args:
+            table: The rows, with the Arrow types of the stream.
+            start: The index of the first row in the result.
+
+        Returns:
+            The DataFrame, whose columns are named as those of a CSV result, or as
+            those of the stream if the metadata describes another number of columns.
+        """
+        import pandas as pd
+        import pyarrow as pa
+        from pandas.io._util import arrow_table_to_pandas
+
+        table = normalize_table(table, "pandas")
+        renamed = table.rename_columns(cast(list[str], self._stream_column_names))
+        if "dtype_backend" in self._kwargs:
+            df = arrow_table_to_pandas(renamed, dtype_backend=self._kwargs["dtype_backend"])
+        else:
+            df = arrow_table_to_pandas(renamed)
+            for i, field in enumerate(table.schema):
+                if pa.types.is_date(field.type) and df.dtypes.iloc[i].kind == "O":
+                    df.isetitem(i, df.iloc[:, i].astype("datetime64[us]"))
+        df.index = pd.RangeIndex(start, start + len(df))
+        return df
+
     def _iter_parquet_chunks(self) -> Iterator[DataFrame]:
         """Read the UNLOAD result in DataFrames of ``chunksize`` rows.
 
@@ -2413,6 +2589,9 @@ class AthenaPandasResultSet(AthenaResultSet):
         yields the entire result as a single DataFrame, and the fetch methods keep
         their position.
 
+        A result read from ``GetQueryResultStream`` with chunksize is read in chunks
+        too, from its record batches as the chunks are read.
+
         Returns:
             PandasDataFrameIterator that yields pandas DataFrames for each chunk
             of rows, or the entire DataFrame if the result was not read in chunks.
@@ -2448,6 +2627,7 @@ class AthenaPandasResultSet(AthenaResultSet):
         super().close()
         self._closed_event.set()
         self._df_iter.close()
+        self._stream_reader = None
         # Ends the idle threads of the request pool of the filesystem, which
         # a read that is still running keeps until it ends.
         if (fs := getattr(self, "_fs", None)) is not None:

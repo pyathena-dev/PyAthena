@@ -5,270 +5,212 @@
 #
 # SPDX-License-Identifier: MIT
 
-"""The Arrow layout of the values that Athena DuckDB sends in a result stream.
-
-Internal to :mod:`pyathena.stream`. This module knows how values are stored in
-Arrow, not how they are converted: it names the Athena type of a field, casts the
-types whose values Python cannot hold, and decodes the values that DuckDB stores in
-its own binary layouts (``arrow.opaque``) to plain Python values. The converters of
-:mod:`pyathena.stream.converter` receive these plain values.
-"""
+"""Readers of ``GetQueryResultStream`` results."""
 
 from __future__ import annotations
 
-from collections.abc import Callable
-from datetime import time, timedelta, timezone
+import contextlib
+from collections import abc
+from collections.abc import Generator
 from typing import TYPE_CHECKING, Any
 
-from pyathena.converter import _canonicalize_type_name
+from pyathena.arrow.util import get_chunks
+from pyathena.error import OperationalError
+from pyathena.stream.transport import ResultStream
+from pyathena.util import override
 
 if TYPE_CHECKING:
-    from pyarrow import DataType, Field
+    from pyarrow import RecordBatch, Schema, Table
 
-# The field metadata that holds the DuckDB type name of a column or a nested value.
-ATHENA_TYPE_KEY = b"ATHENA:type"
-
-# The offset of a DuckDB TIME WITH TIME ZONE is stored as this bound minus the
-# offset in seconds, in the low 24 bits; the microseconds of the day are above it.
-_TIME_TZ_MAX_OFFSET = 16 * 60 * 60 - 1
-
-# The Athena type names of the arrow.opaque types that DuckDB sends.
-_OPAQUE_TYPE_NAMES: dict[str, str] = {
-    "hugeint": "hugeint",
-    "uhugeint": "uhugeint",
-    "time_tz": "time with time zone",
-    "bit": "bit",
-    "bignum": "bignum",
-}
+    from pyathena.util import RetryConfig
 
 
-def type_name(field: Field) -> str | None:
-    """Get the Athena type name of a field, canonicalized as ``GetQueryResults`` names.
+class ResultStreamReader(abc.Iterator):  # type: ignore[type-arg]
+    """Iterator over a ``GetQueryResultStream`` result as Arrow tables.
 
-    The name comes from the ``ATHENA:type`` metadata that Athena DuckDB puts on every
-    field, nested ones too; a field without it is named after its Arrow type.
+    The record batches of the stream are read as the tables are read, so that,
+    while the tables of a ``chunksize`` are read one by one, memory use depends on
+    the chunk size and on one record batch, not on the size of the result. With ``chunksize``, every
+    table has ``chunksize`` rows except the last, which has the remaining rows;
+    rows carry over from one record batch to the next. Without it, the whole
+    result is one table, and a result without rows has none; :meth:`read_all`
+    reads it into a table without rows. The tables have the Arrow types of the
+    stream (see :mod:`pyathena.stream.util` for the types that pandas and Polars do
+    not read).
 
-    Args:
-        field: The Arrow field.
+    Unlike :class:`~pyathena.arrow.reader.ParquetChunkReader`, the reader sends its
+    request when it is created, and reads the schema and the first record batch
+    with rows, so that a failed request raises there and a result without rows is
+    known (:attr:`is_empty`). The stream is closed once its end is read, on an
+    exception, and by :meth:`close`.
 
-    Returns:
-        The name, such as ``hugeint``, ``array``, or ``time with time zone``; None for
-        an Arrow type without an Athena name.
+    Example:
+        >>> with ResultStreamReader(client, query_id, retry_config, chunksize=10_000) as reader:
+        ...     for table in reader:
+        ...         process(table)
     """
-    name = (field.metadata or {}).get(ATHENA_TYPE_KEY)
-    if name:
-        return _canonicalize_type_name(name.decode())
-    return _arrow_type_name(field.type)
 
+    def __init__(
+        self,
+        client: Any,
+        query_execution_id: str,
+        retry_config: RetryConfig,
+        chunksize: int | None = None,
+    ) -> None:
+        """Open the result stream of a query and read its first record batch with rows.
 
-def _arrow_type_name(data_type: DataType) -> str | None:
-    """Name an Arrow type as Athena DuckDB names the type that it sends as it.
+        Args:
+            client: The Athena client of the connection that ran the query.
+            query_execution_id: The ID of the query execution whose result to read.
+            retry_config: The retry configuration of the requests.
+            chunksize: The number of rows of each table but the last; the whole
+                result in one table if None.
 
-    Args:
-        data_type: The Arrow type.
+        Raises:
+            ValueError: If ``chunksize`` is not positive, before the request.
+            OperationalError: If the request or reading the stream fails.
+        """
+        if chunksize is not None and chunksize < 1:
+            raise ValueError(f"chunksize must be positive, got {chunksize}.")
+        self._chunksize = chunksize
+        self._stream = ResultStream(client, query_execution_id, retry_config)
+        self._first: RecordBatch | None = None
+        self._tables = self._read_tables()
+        # Whether the tables have been read from; whether the end of the stream has
+        # been read; whether the reader is closed.
+        self._started = False
+        self._ended = False
+        self._closed = False
+        try:
+            self._schema = self._stream.schema
+            self._first = self._read_batch()
+        except BaseException:
+            self.close()
+            raise
+        self._is_empty = self._first is None
 
-    Returns:
-        The Athena type name, or None.
-    """
-    import pyarrow as pa
+    @property
+    def schema(self) -> Schema:
+        """The Arrow schema of the stream."""
+        return self._schema
 
-    t = pa.types
-    if t.is_dictionary(data_type):
-        return _arrow_type_name(data_type.value_type)
-    if isinstance(data_type, pa.Bool8Type) or t.is_boolean(data_type):
-        return "boolean"
-    if isinstance(data_type, pa.UuidType):
-        return "uuid"
-    if isinstance(data_type, pa.JsonType):
-        return "json"
-    if isinstance(data_type, pa.OpaqueType):
-        return _OPAQUE_TYPE_NAMES.get(data_type.type_name)
-    if isinstance(data_type, pa.BaseExtensionType):
+    @property
+    def is_empty(self) -> bool:
+        """Whether the result has no rows."""
+        return self._is_empty
+
+    @override
+    def __next__(self) -> Table:
+        """Read the next table.
+
+        Returns:
+            The next ``chunksize`` rows, the remaining rows at the end, or the whole
+            result without ``chunksize``.
+
+        Raises:
+            StopIteration: When every row has been read, or the reader is closed.
+            OperationalError: If reading the stream fails.
+        """
+        if self._closed:
+            raise StopIteration
+        self._started = True
+        try:
+            return next(self._tables)
+        except BaseException:
+            # The end of the rows too.
+            self.close()
+            raise
+
+    @override
+    def __iter__(self) -> ResultStreamReader:
+        """Return the reader itself."""
+        return self
+
+    def __enter__(self) -> ResultStreamReader:
+        """Return the reader, which the context closes."""
+        return self
+
+    def __exit__(self, exc_type: Any, exc_value: Any, traceback: Any) -> None:
+        """Close the reader."""
+        self.close()
+
+    def read_all(self) -> Table:
+        """Read the rows that have not been read into one table, and close the reader.
+
+        Before any table is read, the record batches of the stream that have rows
+        are read into the table as they are, without ``chunksize``; after, the remaining tables of
+        ``chunksize`` rows are joined.
+
+        Returns:
+            The table, without rows at the end of the result.
+
+        Raises:
+            OperationalError: If reading the stream fails, or the reader was closed
+                before the end of the stream was read, so that rows can be missing.
+        """
+        import pyarrow as pa
+
+        with self:
+            if self._started or self._closed:
+                tables = [pa.Table.from_batches([], schema=self._schema), *self]
+                table = pa.concat_tables(tables)
+            else:
+                self._started = True
+                table = pa.Table.from_batches(list(self._read_batches()), schema=self._schema)
+        if not self._ended:
+            raise OperationalError("The result stream was closed before its end was read.")
+        return table
+
+    def close(self) -> None:
+        """Close the stream, releasing the connection of its response; later reads read nothing.
+
+        The stream can be closed from another thread while a table is read, which
+        then fails or is the last one.
+        """
+        self._closed = True
+        self._first = None
+        self._stream.close()
+        # Releases the rows that the tables hold, unless another thread reads them.
+        with contextlib.suppress(ValueError):
+            self._tables.close()
+
+    def _read_batch(self) -> RecordBatch | None:
+        """Read the next record batch with rows.
+
+        Returns:
+            The batch, or None at the end of the stream.
+        """
+        while (batch := self._stream.read_next_batch()) is not None:
+            # The Arrow IPC format allows empty batches between others.
+            if batch.num_rows:
+                return batch
+        # Released as soon as the end is read, also while rows are left to return.
+        self._ended = True
+        self._stream.close()
         return None
-    names: list[tuple[Callable[[DataType], bool], str]] = [
-        (t.is_int8, "tinyint"),
-        (t.is_int16, "smallint"),
-        (t.is_int32, "integer"),
-        (t.is_int64, "bigint"),
-        (t.is_uint8, "utinyint"),
-        (t.is_uint16, "usmallint"),
-        (t.is_uint32, "uinteger"),
-        (t.is_uint64, "ubigint"),
-        (t.is_float32, "float"),
-        (t.is_float64, "double"),
-        (t.is_decimal, "decimal"),
-        (t.is_string, "varchar"),
-        (t.is_large_string, "varchar"),
-        (t.is_binary, "blob"),
-        (t.is_large_binary, "blob"),
-        (t.is_date, "date"),
-        (t.is_interval, "interval"),
-        (t.is_list, "array"),
-        (t.is_large_list, "array"),
-        (t.is_fixed_size_list, "array"),
-        (t.is_struct, "struct"),
-        (t.is_map, "map"),
-    ]
-    for is_type, name in names:
-        if is_type(data_type):
-            return name
-    if t.is_time(data_type):
-        return "time_ns" if data_type.unit == "ns" else "time"
-    if t.is_timestamp(data_type):
-        if data_type.tz is None:
-            return "timestamp_ns" if data_type.unit == "ns" else "timestamp"
-        return "timestamptz_ns" if data_type.unit == "ns" else "timestamp with time zone"
-    return None
 
+    def _read_batches(self) -> Generator[RecordBatch]:
+        """Read the record batches with rows, from the first one.
 
-def readable_type(data_type: DataType) -> DataType:
-    """Get the type to cast an array to before ``to_pylist()``.
+        Yields:
+            The record batches.
+        """
+        batch, self._first = self._first, None
+        while batch is not None:
+            yield batch
+            batch = self._read_batch()
 
-    Nanosecond timestamps and times, which Python cannot hold, are read as their
-    int64 values; a dictionary is decoded when its values need that cast.
+    def _read_tables(self) -> Generator[Table]:
+        """Read the tables of ``chunksize`` rows, or the whole result in one table.
 
-    Args:
-        data_type: The Arrow type.
+        Yields:
+            The tables.
+        """
+        import pyarrow as pa
 
-    Returns:
-        The type to cast to, or ``data_type`` if no cast is needed.
-    """
-    import pyarrow as pa
-
-    t = pa.types
-    if (t.is_timestamp(data_type) or t.is_time(data_type)) and data_type.unit == "ns":
-        return pa.int64()
-    if t.is_dictionary(data_type):
-        value_type = readable_type(data_type.value_type)
-        return data_type if value_type == data_type.value_type else value_type
-    if t.is_list(data_type):
-        return pa.list_(data_type.value_field.with_type(readable_type(data_type.value_type)))
-    if t.is_large_list(data_type):
-        return pa.large_list(data_type.value_field.with_type(readable_type(data_type.value_type)))
-    if t.is_fixed_size_list(data_type):
-        return pa.list_(
-            data_type.value_field.with_type(readable_type(data_type.value_type)),
-            data_type.list_size,
-        )
-    if t.is_struct(data_type):
-        return pa.struct(
-            [
-                data_type.field(i).with_type(readable_type(data_type.field(i).type))
-                for i in range(data_type.num_fields)
-            ]
-        )
-    if t.is_map(data_type):
-        return pa.map_(
-            data_type.key_field.with_type(readable_type(data_type.key_type)),
-            data_type.item_field.with_type(readable_type(data_type.item_type)),
-        )
-    return data_type
-
-
-def decoder(data_type: DataType) -> Callable[[Any], Any] | None:
-    """Get the function that decodes the values that DuckDB stores in its own layout.
-
-    ``to_pylist()`` reads an ``arrow.opaque`` value as the bytes of its storage. The
-    decoder makes the plain Python value of each:
-
-    - ``HUGEINT`` and ``UHUGEINT``: ``int``
-    - ``TIME WITH TIME ZONE``: an aware ``time``
-    - ``BIT``: its text, such as ``"101"``
-    - ``BIGNUM``: ``int``
-
-    Args:
-        data_type: The Arrow type of a value, not a container.
-
-    Returns:
-        The decoder, or None for a value that ``to_pylist()`` reads as it is.
-    """
-    import pyarrow as pa
-
-    if pa.types.is_dictionary(data_type):
-        return decoder(data_type.value_type)
-    if isinstance(data_type, pa.OpaqueType):
-        return _OPAQUE_DECODERS.get(data_type.type_name)
-    return None
-
-
-def value_type(data_type: DataType) -> DataType:
-    """Get the Arrow type of the values of a dictionary type, or the type itself.
-
-    Args:
-        data_type: The Arrow type.
-
-    Returns:
-        The type of the values.
-    """
-    import pyarrow as pa
-
-    while pa.types.is_dictionary(data_type):
-        data_type = data_type.value_type
-    return data_type
-
-
-def _decode_hugeint(value: bytes) -> int:
-    return int.from_bytes(value, "little", signed=True)
-
-
-def _decode_uhugeint(value: bytes) -> int:
-    return int.from_bytes(value, "little", signed=False)
-
-
-def _decode_time_tz(value: bytes) -> time:
-    """Decode a DuckDB TIME WITH TIME ZONE.
-
-    Args:
-        value: The 8 bytes of the value, little-endian: the microseconds of the day
-            in the high 40 bits, and the offset in the low 24.
-
-    Returns:
-        The time with a fixed-offset ``tzinfo``.
-    """
-    bits = int.from_bytes(value, "little")
-    offset = _TIME_TZ_MAX_OFFSET - (bits & 0xFFFFFF)
-    seconds, microsecond = divmod(bits >> 24, 1_000_000)
-    minutes, second = divmod(seconds, 60)
-    hour, minute = divmod(minutes, 60)
-    # DuckDB's 24:00:00, the end of the day, is midnight, as Python reads the text.
-    return time(hour % 24, minute, second, microsecond, tzinfo=timezone(timedelta(seconds=offset)))
-
-
-def _decode_bit(value: bytes) -> str:
-    """Decode a DuckDB BIT.
-
-    Args:
-        value: The bytes of the value: the number of padding bits, then the bits,
-            which start with the padding.
-
-    Returns:
-        The bits as ``0`` and ``1``.
-    """
-    return "".join(f"{b:08b}" for b in value[1:])[value[0] :]
-
-
-def _decode_bignum(value: bytes) -> int:
-    """Decode a DuckDB BIGNUM.
-
-    Args:
-        value: The bytes of the value: a 3-byte header whose top bit is set for a
-            positive number, then the magnitude, big-endian. A negative number has
-            every byte inverted.
-
-    Returns:
-        The number.
-    """
-    negative = not value[0] & 0x80
-    if negative:
-        value = bytes(~b & 0xFF for b in value)
-    magnitude = int.from_bytes(value[3:], "big")
-    return -magnitude if negative else magnitude
-
-
-_OPAQUE_DECODERS: dict[str, Callable[[Any], Any]] = {
-    "hugeint": _decode_hugeint,
-    "uhugeint": _decode_uhugeint,
-    "time_tz": _decode_time_tz,
-    "bit": _decode_bit,
-    "bignum": _decode_bignum,
-}
+        if self._chunksize is None:
+            batches = list(self._read_batches())
+            if batches:
+                yield pa.Table.from_batches(batches, schema=self._schema)
+            return
+        yield from get_chunks(self._read_batches(), self._chunksize)

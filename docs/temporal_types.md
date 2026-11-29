@@ -16,6 +16,10 @@ This section documents how each cursor returns the Athena temporal types:
 The asynchronous and aio variants of each cursor return the same types as the cursor.
 `SparkCursor` and its variants are not covered.
 
+This page describes the results read from `GetQueryResults` and S3.
+The types of the results read from `GetQueryResultStream` come from the Arrow stream and depend on the cursor:
+see the stream converters in {ref}`api_converters` for the row cursors, and {ref}`result_stream_frames` for the Arrow, pandas, and Polars cursors.
+
 ## Types by Cursor
 
 | Athena type | Fetch methods | `PandasCursor` | `ArrowCursor` | `PolarsCursor` |

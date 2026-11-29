@@ -10,11 +10,12 @@ import random
 import string
 import time
 from concurrent.futures import ThreadPoolExecutor
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from decimal import Decimal
 from unittest.mock import MagicMock, patch
 
 import pandas as pd
+import polars as pl
 import pyarrow as pa
 import pytest
 
@@ -25,13 +26,20 @@ from pyathena.error import DatabaseError, DataError, ProgrammingError
 from pyathena.model import AthenaQueryExecution
 from pyathena.util import RetryConfig
 from tests import ENV
-from tests.pyathena import temporal
+from tests.pyathena import DUCKDB_HUGEINT_MAX, DUCKDB_UHUGEINT_MAX, temporal
 from tests.pyathena.conftest import connect
 from tests.pyathena.util import (
     AMBIGUOUS_TIME_ZONE_QUERY,
     CONVERTED_VALUES_QUERY,
     CONVERTED_VALUES_ROW,
     RESULT_FILE_VALUES_QUERY,
+    RESULT_STREAM_FRAME_COLUMNS,
+    RESULT_STREAM_FRAME_POINT,
+    RESULT_STREAM_FRAME_QUERY,
+    RESULT_STREAM_FRAME_T_NS,
+    RESULT_STREAM_FRAME_TEXT,
+    RESULT_STREAM_FRAME_TS_NS,
+    requires_duckdb,
 )
 
 
@@ -1053,3 +1061,72 @@ class TestArrowCursor:
         kwargs = result_set_class.call_args.kwargs
         expected = {**cursor_kwargs, **execute_kwargs}
         assert {key: kwargs[key] for key in expected} == expected
+
+
+class TestArrowCursorAthenaDuckDB:
+    @requires_duckdb
+    def test_get_query_result_stream(self):
+        with (
+            contextlib.closing(connect(work_group=ENV.duckdb_work_group)) as conn,
+            conn.cursor(ArrowCursor) as cursor,
+        ):
+            cursor.execute(RESULT_STREAM_FRAME_QUERY, result_fetcher="GetQueryResultStream")
+            table = cursor.as_arrow()
+            df = cursor.as_polars()
+            row = dict(zip(RESULT_STREAM_FRAME_COLUMNS, cursor.fetchone(), strict=True))
+        assert table.column_names == RESULT_STREAM_FRAME_COLUMNS
+        types = dict(zip(table.column_names, table.schema.types, strict=True))
+        assert types["l"].value_type == pa.decimal256(39, 0)
+        assert types["st"].field("u").type == pa.string()
+        assert types["m"].item_type == pa.decimal256(39, 0)
+        assert {k: v for k, v in types.items() if k not in ("l", "st", "m")} == {
+            "bo": pa.bool_(),
+            "n": pa.int32(),
+            "hi": pa.decimal256(39, 0),
+            "uhi": pa.decimal256(39, 0),
+            "dec": pa.decimal128(10, 2),
+            "dt": pa.date32(),
+            "ts": pa.timestamp("us"),
+            "tstz": pa.timestamp("us", tz="UTC"),
+            **dict.fromkeys(RESULT_STREAM_FRAME_TEXT, pa.string()),
+            "iv": pa.month_day_nano_interval(),
+            "g": pa.binary(),
+            "ts_ns": pa.timestamp("ns"),
+            "t_ns": pa.time64("ns"),
+        }
+        assert table.column("ts_ns").cast(pa.int64()).to_pylist() == [RESULT_STREAM_FRAME_TS_NS]
+        assert table.column("t_ns").cast(pa.int64()).to_pylist() == [RESULT_STREAM_FRAME_T_NS]
+        # The fetch methods return the nanosecond values as DuckDB's text.
+        assert (row["ts_ns"], row["t_ns"]) == (
+            "2024-01-02 03:04:05.123456789",
+            "00:00:00.000000001",
+        )
+        nanosecond_columns = ("ts_ns", "t_ns")
+        assert [
+            {k: v for k, v in r.items() if k not in nanosecond_columns} for r in table.to_pylist()
+        ] == [
+            {
+                "bo": True,
+                "n": None,
+                "hi": Decimal(DUCKDB_HUGEINT_MAX),
+                "uhi": Decimal(DUCKDB_UHUGEINT_MAX),
+                "dec": Decimal("12.34"),
+                "dt": date(2024, 1, 2),
+                "ts": datetime(2024, 1, 2, 3, 4, 5, 123456),
+                "tstz": datetime(2024, 1, 2, 3, 4, 5, tzinfo=UTC),
+                **RESULT_STREAM_FRAME_TEXT,
+                "iv": pa.MonthDayNano([14, 3, 14706789000000]),
+                "g": RESULT_STREAM_FRAME_POINT,
+                "l": [Decimal(1), None],
+                "st": {"u": RESULT_STREAM_FRAME_TEXT["u"], "b": True},
+                "m": [("k", Decimal(1))],
+            }
+        ]
+        # The DataFrame of as_polars() has the types of PolarsCursor.
+        assert (df.schema["hi"], df.schema["uhi"], df.schema["iv"], df.schema["l"]) == (
+            pl.Int128,
+            pl.UInt128,
+            pl.String,
+            pl.List(pl.Int128),
+        )
+        assert df.row(0, named=True)["iv"] == "1 year 2 months 3 days 04:05:06.789"

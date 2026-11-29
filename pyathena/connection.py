@@ -372,7 +372,8 @@ class Connection(Generic[ConnectionCursor]):
             stream_converter: Converter of the values that the cursors read from
                 ``GetQueryResultStream`` (see :mod:`pyathena.stream.converter`). If
                 None, the default of each cursor class. ``cursor()`` can override
-                it.
+                it. The Arrow, pandas, and Polars cursors do not use it; their frames
+                are built as :ref:`result_stream_frames` describes.
             **kwargs: Additional arguments passed to boto3 Session and client.
 
         Raises:

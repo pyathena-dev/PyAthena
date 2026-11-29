@@ -152,8 +152,8 @@ class Cursor(WithFetch):
                 For example:
                 ``{"tags": "array(varchar)", "metadata": "map(varchar, integer)"}``
             result_fetcher: Where to read the rows from: ``"auto"``,
-                ``"GetQueryResults"``, or ``"S3"`` (see :mod:`pyathena.result_fetcher`);
-                the cursor's setting if None.
+                ``"GetQueryResults"``, or ``"GetQueryResultStream"`` (see
+                :mod:`pyathena.result_fetcher`); the cursor's setting if None.
             options: Shared execution options as an
                 :class:`~pyathena.options.ExecuteOptions` instance. Individual
                 keyword arguments take precedence over ``options`` fields.

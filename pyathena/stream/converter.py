@@ -12,8 +12,8 @@ A :class:`StreamConverter` converts the values of a result stream as a
 with conversion functions keyed by the Athena type name, which comes from the
 ``ATHENA:type`` metadata of each Arrow field, canonicalized as the type names of
 ``cursor.description`` are. A function receives a value that is never None: the
-Python value that pyarrow reads, or the plain value that the stream reader decodes
-from DuckDB's own layout (see :func:`pyathena.stream.reader.decoder`):
+Python value that pyarrow reads, or the plain value that :mod:`pyathena.stream.decoder`
+decodes from DuckDB's own layout (see :func:`pyathena.stream.decoder.get_decoder`):
 
 ====================================  =========================================
 Athena type                           Value that the function receives
@@ -45,23 +45,27 @@ import json
 import struct
 from collections.abc import Callable
 from copy import deepcopy
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from decimal import ROUND_CEILING, ROUND_FLOOR, Context, Decimal, localcontext
 from typing import TYPE_CHECKING, Any, cast
 
-from pyathena.error import DataError
-from pyathena.stream.reader import decoder, readable_type, type_name, value_type
+from pyathena.stream.decoder import (
+    format_digits,
+    format_interval,
+    format_time_ns,
+    format_timestamp_ns,
+    format_timestamptz_ns,
+    get_decoder,
+    readable_type,
+    type_name,
+    value_type,
+)
 
 if TYPE_CHECKING:
     from pyarrow import Array, Field
 
 # A function that converts a value of a result stream, never None.
 StreamConversion = Callable[[Any], Any]
-
-_EPOCH = datetime(1970, 1, 1)
-
-# DuckDB's infinite timestamps, which it writes as infinity and -infinity.
-_INFINITE_TIMESTAMPS: dict[int, str] = {2**63 - 1: "infinity", -(2**63 - 1): "-infinity"}
 
 # The Athena types whose default conversions give distinct, hashable values, and so
 # can be the keys of a dict. A TIME WITH TIME ZONE cannot: aware times at the same
@@ -107,9 +111,8 @@ class StreamConverter:
 
     The conversion functions of ``mappings`` are keyed by Athena type name, as
     those of :class:`~pyathena.converter.Converter` are; see the module docstring for
-    the value that each receives. A type without a function keeps the value that the
-    stream reader reads. Pass a converter to ``connect()`` or ``cursor()`` as
-    ``stream_converter``.
+    the value that each receives. A type without a function keeps that value. Pass a
+    converter to ``connect()`` or ``cursor()`` as ``stream_converter``.
 
     Example:
         >>> converter = DefaultStreamTypeConverter()
@@ -248,7 +251,7 @@ class StreamConverter:
         elif t.is_map(data_type):
             container = self._map_converter(data_type)
         else:
-            container = decoder(data_type)
+            container = get_decoder(data_type)
         mapping = self.get(name) if name else None
         if mapping is None or mapping is _identity:
             return container
@@ -314,7 +317,7 @@ class DefaultStreamTypeConverter(StreamConverter):
     - ``TIMESTAMP WITH TIME ZONE``: with ``datetime.UTC``
     - ``GEOMETRY``: DuckDB's escaped text of its bytes
 
-    ``TIME WITH TIME ZONE`` and ``BIT`` keep the values that the reader decodes, and
+    ``TIME WITH TIME ZONE`` and ``BIT`` keep the values that the decoders give, and
     the other types those of pyarrow. Values in arrays, maps, and structs are
     converted the same way and keep their types, unlike the text of
     ``GetQueryResults``.
@@ -331,30 +334,6 @@ def _identity(value: Any) -> Any:
 
 def _to_decimal(value: int) -> Decimal:
     return Decimal(value)
-
-
-def _to_digits(value: int) -> str:
-    """Write an int in decimal, beyond the digit limit of ``str(int)``.
-
-    ``str()`` refuses ints of more than 4,300 digits by default, and so does
-    ``Decimal(int)`` where the pure Python ``decimal`` module serves it.
-
-    Args:
-        value: The int.
-
-    Returns:
-        The decimal text.
-    """
-    sign, value = ("-", -value) if value < 0 else ("", value)
-    chunks = []
-    while value >= _DIGITS_CHUNK:
-        value, chunk = divmod(value, _DIGITS_CHUNK)
-        chunks.append(f"{chunk:018d}")
-    chunks.append(str(value))
-    return sign + "".join(reversed(chunks))
-
-
-_DIGITS_CHUNK = 10**18
 
 
 def _to_uuid_text(value: Any) -> str:
@@ -378,72 +357,6 @@ def _escape_blob(value: Any) -> Any:
 
 # The bytes that DuckDB writes as themselves in the text of a BLOB.
 _BLOB_TEXT_BYTES: frozenset[int] = frozenset(range(0x20, 0x7F)) - {0x22, 0x27, 0x5C}
-
-
-def _format_fraction(nanoseconds: int) -> str:
-    """Format the fraction of a second as DuckDB writes it: without trailing zeros."""
-    if not nanoseconds:
-        return ""
-    return "." + f"{nanoseconds:09d}".rstrip("0")
-
-
-def _format_timestamp_ns(value: int) -> str:
-    if value in _INFINITE_TIMESTAMPS:
-        return _INFINITE_TIMESTAMPS[value]
-    seconds, nanoseconds = divmod(value, 1_000_000_000)
-    moment = _EPOCH + timedelta(seconds=seconds)
-    return f"{moment:%Y-%m-%d %H:%M:%S}{_format_fraction(nanoseconds)}"
-
-
-def _format_timestamptz_ns(value: int) -> str:
-    if value in _INFINITE_TIMESTAMPS:
-        return _INFINITE_TIMESTAMPS[value]
-    return _format_timestamp_ns(value) + "+00"
-
-
-def _format_time_ns(value: int) -> str:
-    seconds, nanoseconds = divmod(value, 1_000_000_000)
-    minutes, second = divmod(seconds, 60)
-    hour, minute = divmod(minutes, 60)
-    return f"{hour:02d}:{minute:02d}:{second:02d}{_format_fraction(nanoseconds)}"
-
-
-def _format_interval(value: Any) -> str:
-    """Format an interval as DuckDB writes it, such as ``1 year 2 months 3 days 04:05:06``.
-
-    Args:
-        value: The ``MonthDayNano`` of the interval.
-
-    Returns:
-        The text.
-    """
-    months, days, nanoseconds = value.months, value.days, value.nanoseconds
-    if nanoseconds % 1000:
-        # DuckDB intervals hold microseconds, which the Arrow writer multiplies into
-        # a signed 64-bit count of nanoseconds; beyond about 2,562,047 hours, the
-        # product wraps around.
-        raise DataError(
-            f"The interval {value!r} exceeds the time that an Arrow interval holds, "
-            "about 2,562,047 hours; read it with result_fetcher='GetQueryResults'."
-        )
-    # Years and months are split as C divides, toward zero.
-    years = int(months / 12)
-    months -= years * 12
-    parts = [
-        f"{n} {unit}{'' if abs(n) == 1 else 's'}"
-        for n, unit in ((years, "year"), (months, "month"), (days, "day"))
-        if n
-    ]
-    if nanoseconds or not parts:
-        sign = "-" if nanoseconds < 0 else ""
-        # DuckDB intervals hold microseconds.
-        seconds, microsecond = divmod(abs(nanoseconds) // 1000, 1_000_000)
-        minutes, second = divmod(seconds, 60)
-        hours, minute = divmod(minutes, 60)
-        parts.append(
-            f"{sign}{hours:02d}:{minute:02d}:{second:02d}{_format_fraction(microsecond * 1000)}"
-        )
-    return " ".join(parts)
 
 
 def _to_shortest_float32(value: float) -> float:
@@ -525,13 +438,13 @@ def _to_utc(value: datetime) -> datetime:
 _DEFAULT_STREAM_CONVERTERS: dict[str, StreamConversion] = {
     "hugeint": _to_decimal,
     "uhugeint": _to_decimal,
-    "bignum": _to_digits,
+    "bignum": format_digits,
     "uuid": _to_uuid_text,
     "json": json.loads,
-    "interval": _format_interval,
-    "timestamp_ns": _format_timestamp_ns,
-    "timestamptz_ns": _format_timestamptz_ns,
-    "time_ns": _format_time_ns,
+    "interval": format_interval,
+    "timestamp_ns": format_timestamp_ns,
+    "timestamptz_ns": format_timestamptz_ns,
+    "time_ns": format_time_ns,
     "float": _to_shortest_float32,
     "timestamp with time zone": _to_utc,
     "geometry": _escape_blob,

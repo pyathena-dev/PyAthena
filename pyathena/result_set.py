@@ -22,6 +22,7 @@ from pyathena.error import DataError, OperationalError, ProgrammingError
 from pyathena.model import AthenaQueryExecution
 from pyathena.result_fetcher import ResultFetcher, select_result_fetcher
 from pyathena.stream.converter import DefaultStreamTypeConverter, StreamConverter
+from pyathena.stream.reader import ResultStreamReader
 from pyathena.stream.transport import ResultStream
 from pyathena.util import RetryConfig, override, parse_output_location, retry_api_call
 
@@ -1270,6 +1271,23 @@ class AthenaResultSet(CursorIterator):
         stream, self._result_stream = self._result_stream, None
         if stream is not None:
             stream.close()
+
+    def _open_stream_reader(self, chunksize: int | None = None) -> ResultStreamReader:
+        """Open a reader of the result stream, for a result set that reads its tables.
+
+        Args:
+            chunksize: The number of rows of each table; the whole result in one
+                table if None.
+
+        Returns:
+            The reader, which has read the schema and the first record batch with rows.
+
+        Raises:
+            OperationalError: If reading the stream fails.
+        """
+        return ResultStreamReader(
+            self.connection.client, cast(str, self.query_id), self._retry_config, chunksize
+        )
 
     def _get_stream_rows(
         self, columns: list[list[Any]]

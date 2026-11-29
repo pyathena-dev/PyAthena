@@ -13,17 +13,24 @@ from typing import Any
 from unittest.mock import MagicMock, patch
 
 import polars as pl
+import pyarrow as pa
 import pytest
 from botocore.exceptions import ProfileNotFound
 from fsspec.implementations.local import LocalFileSystem
 
 from pyathena.converter import _to_date, _to_default
-from pyathena.error import OperationalError, ProgrammingError
+from pyathena.error import DataError, OperationalError, ProgrammingError
 from pyathena.model import AthenaQueryExecution
 from pyathena.polars.converter import DefaultPolarsTypeConverter
+from pyathena.polars.cursor import PolarsCursor
 from pyathena.polars.result_set import AthenaPolarsResultSet, PolarsDataFrameIterator
 from pyathena.util import RetryConfig
-from tests.pyathena.util import assert_fetches_fail
+from tests.pyathena.util import (
+    answered_result_stream,
+    assert_fetches_fail,
+    placeholder_connection,
+    result_stream_data,
+)
 
 _ROWS_BEFORE_FAILURE = 300_000
 # A timestamp column of a CSV result file with 12 fractional digits and NULL, as text and
@@ -623,3 +630,185 @@ class TestPolarsDataFrameIterator:
         assert inspect.getgeneratorstate(reader) == inspect.GEN_CLOSED
         with pytest.raises(ProgrammingError, match=r"cannot be read after a failed read\."):
             next(df_iter)
+
+
+_STREAM_COLUMNS = [("i", "integer"), ("h", "uhugeint"), ("iv", "interval")]
+_STREAM_SCHEMA = pa.schema(
+    [
+        ("i", pa.int32()),
+        ("h", pa.opaque(pa.binary(16), "uhugeint", "DuckDB")),
+        ("iv", pa.month_day_nano_interval()),
+    ]
+)
+
+
+def _stream_data(*batches):
+    """A stream of ``_STREAM_SCHEMA`` with record batches of the given rows."""
+    columns = []
+    for rows in batches:
+        i, h, iv = zip(*rows, strict=True) if rows else ((), (), ())
+        columns.append(
+            [
+                pa.array(i, pa.int32()),
+                pa.ExtensionArray.from_storage(
+                    _STREAM_SCHEMA.field("h").type, pa.array(h, pa.binary(16))
+                ),
+                pa.array(iv, pa.month_day_nano_interval()),
+            ]
+        )
+    return result_stream_data(_STREAM_SCHEMA, *columns)
+
+
+_STREAM_ROWS = [
+    (1, b"\xff" * 16, pa.MonthDayNano([0, 1, 0])),
+    (None, None, None),
+    (3, b"\x02" + b"\x00" * 15, None),
+]
+
+
+# The nanoseconds of an interval of 3,000,000 hours, which DuckDB's writer wraps around
+# the signed 64-bit nanoseconds of Arrow, leaving a count that is not whole microseconds.
+_WRAPPED_INTERVAL = pa.MonthDayNano([0, 0, 3_000_000 * 3_600 * 10**9 - 2**64])
+
+
+class TestAthenaPolarsResultSetResultStream:
+    def test_reads_the_stream(self):
+        conn = placeholder_connection()
+        cursor = conn.cursor(PolarsCursor)
+        data = _stream_data(_STREAM_ROWS[:2], [], _STREAM_ROWS[2:])
+        with answered_result_stream(conn, _STREAM_COLUMNS, data) as requests:
+            cursor.execute("SELECT 1", result_fetcher="GetQueryResultStream")
+            df = cursor.as_polars()
+            rows = cursor.fetchall()
+        assert df.schema == pl.Schema({"i": pl.Int32, "h": pl.UInt128, "iv": pl.String})
+        expected = [(1, 2**128 - 1, "1 day"), (None, None, None), (3, 2, None)]
+        assert df.rows() == expected
+        assert rows == expected
+        assert [body.closed for body in requests.bodies] == [True]
+
+    def test_reads_chunks_across_record_batches(self):
+        conn = placeholder_connection()
+        cursor = conn.cursor(PolarsCursor, chunksize=2)
+        data = _stream_data(_STREAM_ROWS[:1], [], _STREAM_ROWS[1:])
+        with answered_result_stream(conn, _STREAM_COLUMNS, data) as requests:
+            cursor.execute("SELECT 1", result_fetcher="GetQueryResultStream")
+            chunks = list(cursor.iter_chunks())
+        assert [chunk.rows() for chunk in chunks] == [
+            [(1, 2**128 - 1, "1 day"), (None, None, None)],
+            [(3, 2, None)],
+        ]
+        assert all(chunk.schema["h"] == pl.UInt128 for chunk in chunks)
+        assert [body.closed for body in requests.bodies] == [True]
+
+    def test_close_releases_the_unread_stream(self):
+        conn = placeholder_connection()
+        cursor = conn.cursor(PolarsCursor, chunksize=1)
+        with answered_result_stream(conn, _STREAM_COLUMNS, _stream_data(_STREAM_ROWS)) as requests:
+            cursor.execute("SELECT 1", result_fetcher="GetQueryResultStream")
+            # The chunks that are kept have not started to read the stream.
+            chunks = cursor.iter_chunks()
+            assert [body.closed for body in requests.bodies] == [False]
+            cursor.close()
+        assert [body.closed for body in requests.bodies] == [True]
+        del chunks
+
+    def test_reads_the_stream_as_the_chunks_are_read(self):
+        conn = placeholder_connection()
+        cursor = conn.cursor(PolarsCursor, chunksize=1)
+        # The stream ends inside its second record batch.
+        data = _stream_data(_STREAM_ROWS[:1], _STREAM_ROWS[1:2])[:-20]
+        with answered_result_stream(conn, _STREAM_COLUMNS, data) as requests:
+            cursor.execute("SELECT 1", result_fetcher="GetQueryResultStream")
+            chunks = cursor.iter_chunks()
+            assert next(chunks).rows() == [(1, 2**128 - 1, "1 day")]
+            with pytest.raises(OperationalError):
+                next(chunks)
+            # The failed read releases the response.
+            assert [body.closed for body in requests.bodies] == [True]
+
+    def test_failed_chunk_releases_the_stream(self):
+        conn = placeholder_connection()
+        cursor = conn.cursor(PolarsCursor, chunksize=1)
+        data = _stream_data(_STREAM_ROWS[:1], [(2, None, _WRAPPED_INTERVAL)], _STREAM_ROWS[2:])
+        with answered_result_stream(conn, _STREAM_COLUMNS, data) as requests:
+            cursor.execute("SELECT 1", result_fetcher="GetQueryResultStream")
+            chunks = cursor.iter_chunks()
+            next(chunks)
+            with pytest.raises(DataError):
+                next(chunks)
+            assert [body.closed for body in requests.bodies] == [True]
+
+    def test_rejects_chunksize_without_rows(self):
+        conn = placeholder_connection()
+        cursor = conn.cursor(PolarsCursor, chunksize=0)
+        with (
+            answered_result_stream(conn, _STREAM_COLUMNS, _stream_data(_STREAM_ROWS)) as requests,
+            pytest.raises(ProgrammingError),
+        ):
+            cursor.execute("SELECT 1", result_fetcher="GetQueryResultStream")
+        assert requests.bodies == []
+
+    def test_closing_the_chunks_releases_the_stream(self):
+        conn = placeholder_connection()
+        cursor = conn.cursor(PolarsCursor, chunksize=1)
+        with answered_result_stream(conn, _STREAM_COLUMNS, _stream_data(_STREAM_ROWS)) as requests:
+            cursor.execute("SELECT 1", result_fetcher="GetQueryResultStream")
+            # Closed before its first chunk, while the cursor is open.
+            cursor.result_set.iter_chunks().close()
+            assert [body.closed for body in requests.bodies] == [True]
+
+    def test_result_without_rows_has_its_columns(self):
+        conn = placeholder_connection()
+        cursor = conn.cursor(PolarsCursor, chunksize=2)
+        with answered_result_stream(conn, _STREAM_COLUMNS, _stream_data([])):
+            cursor.execute("SELECT 1", result_fetcher="GetQueryResultStream")
+            chunks = list(cursor.iter_chunks())
+        assert [chunk.schema for chunk in chunks] == [
+            pl.Schema({"i": pl.Int32, "h": pl.UInt128, "iv": pl.String})
+        ]
+        assert cursor.fetchall() == []
+
+    def test_columns_with_the_same_name(self):
+        conn = placeholder_connection()
+        cursor = conn.cursor(PolarsCursor)
+        schema = pa.schema([("x", pa.int32()), ("x", pa.int32())])
+        data = result_stream_data(schema, [pa.array([1], pa.int32()), pa.array([2], pa.int32())])
+        with answered_result_stream(conn, [("x", "integer"), ("x", "integer")], data):
+            cursor.execute("SELECT 1", result_fetcher="GetQueryResultStream")
+            df = cursor.as_polars()
+        # As Polars names them in a CSV result.
+        assert df.columns == ["x", "x_duplicated_0"]
+        assert df.rows() == [(1, 2)]
+
+    def test_rejects_options(self):
+        conn = placeholder_connection()
+        cursor = conn.cursor(PolarsCursor)
+        with (
+            answered_result_stream(conn, _STREAM_COLUMNS, _stream_data(_STREAM_ROWS)) as requests,
+            pytest.raises(ProgrammingError),
+        ):
+            cursor.execute("SELECT 1", result_fetcher="GetQueryResultStream", new_columns=["a"])
+        assert "GetQueryResultStream" not in [operation for operation, _ in requests]
+
+    @pytest.mark.parametrize("chunksize", [None, 1])
+    def test_columns_of_the_stream_without_metadata(self, chunksize):
+        # The metadata of GetQueryResults can describe no columns, as for DDL and DML.
+        conn = placeholder_connection()
+        cursor = conn.cursor(PolarsCursor, chunksize=chunksize)
+        schema = pa.schema([("Count", pa.int64())])
+        data = result_stream_data(schema, [pa.array([3], pa.int64())])
+        with answered_result_stream(conn, [], data):
+            cursor.execute("SELECT 1", result_fetcher="GetQueryResultStream")
+            rows = cursor.fetchall()
+        assert rows == [(3,)]
+
+    def test_columns_of_the_stream_with_the_same_name(self):
+        conn = placeholder_connection()
+        cursor = conn.cursor(PolarsCursor)
+        schema = pa.schema([("x", pa.int64()), ("x", pa.int64())])
+        data = result_stream_data(schema, [pa.array([1], pa.int64()), pa.array([2], pa.int64())])
+        with answered_result_stream(conn, [], data):
+            cursor.execute("SELECT 1", result_fetcher="GetQueryResultStream")
+            df = cursor.as_polars()
+        assert df.columns == ["x", "x_duplicated_0"]
+        assert df.rows() == [(1, 2)]
