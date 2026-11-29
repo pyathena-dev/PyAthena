@@ -69,14 +69,19 @@ class S3MultipartWriter:
         if path.version_id:
             raise ValueError(f"Cannot write to a version: {path.uri}.")
         core.check_block_size(block_size)
-        self._core = core
+        # The inherited parameters are the request_kwargs of the core that
+        # sends the requests, so that they yield to the fields of a request.
+        self._core = (
+            core.with_request_kwargs({**core.request_kwargs, **request_kwargs})
+            if request_kwargs
+            else core
+        )
         self._path = path
         self._block_size = block_size
-        self._request_kwargs = dict(request_kwargs or {})
         self.upload: S3MultipartUpload | None = None
 
     def _params(self, method: str, params: Mapping[str, Any]) -> dict[str, Any]:
-        return self._core.operation_params(method, {**self._request_kwargs, **params})
+        return self._core.operation_params(method, params)
 
     def _require_upload(self) -> S3MultipartUpload:
         if self.upload is None:
@@ -392,9 +397,9 @@ class _S3WriteSession:
             request_kwargs if request_kwargs is not None else {}
         )
         self._prepared_params = dict(prepared_params or {})
-        # The requests pass the parameters themselves, as the writer would
-        # copy the mapping that they are read from.
+        # Plans the parts; the session sends the requests itself.
         self._writer = S3MultipartWriter(core, path, block_size=block_size)
+        self._upload: S3MultipartUpload | None = None
         self._lock = threading.Lock()
         # Notified whenever a request settles or the state changes.
         self._changed = threading.Condition(self._lock)
@@ -440,7 +445,7 @@ class _S3WriteSession:
     @property
     def upload(self) -> S3MultipartUpload | None:
         """The multipart upload, from its creation until it is aborted."""
-        return self._writer.upload
+        return self._upload
 
     @property
     def completed_parts(self) -> tuple[S3MultipartUploadPart, ...]:
@@ -497,7 +502,10 @@ class _S3WriteSession:
         try:
             with stop_retries_on(self._stop):
                 self._executor.submit_to(
-                    creation, self._initiate, self._params("create_multipart_upload")
+                    creation,
+                    self._initiate,
+                    self._request_core(),
+                    self._params("create_multipart_upload"),
                 )
         except BaseException as e:
             # Recorded before the cancellation, which would record its own.
@@ -582,7 +590,8 @@ class _S3WriteSession:
             ValueError: If the part number is not the next one.
         """
         self._submit(
-            self._writer.upload_part,
+            self._request_core().upload_part,
+            upload=self._upload,
             part_number=part_number,
             body=body,
             **self._params("upload_part"),
@@ -606,7 +615,8 @@ class _S3WriteSession:
             ValueError: If the part number is not the next one.
         """
         self._submit(
-            self._writer.upload_part_copy,
+            self._request_core().upload_part_copy,
+            upload=self._upload,
             part_number=part_number,
             source=source,
             range_=range_,
@@ -809,12 +819,16 @@ class _S3WriteSession:
                     self._changed.wait(_RECHECK_INTERVAL)
                     self._consume_finished()
             try:
-                self._writer.abort(**self._params("abort_multipart_upload"))
+                if self._upload is not None:
+                    self._request_core().abort_multipart_upload(
+                        self._upload, **self._params("abort_multipart_upload")
+                    )
             except FileNotFoundError as e:
                 if not S3ClientError.is_no_such_upload(e):
                     raise
-                # The upload no longer exists, so there is nothing to abort.
-                self._writer.upload = None
+            # Cleared after a successful abort, or after S3 reported that the
+            # upload no longer exists; a failed abort retains it to retry.
+            self._upload = None
             self._end_abort(_S3WriteState.ABORTED)
         except BaseException:
             if owned:
@@ -826,21 +840,29 @@ class _S3WriteSession:
             raise interrupt
 
     def _params(self, method: str) -> dict[str, Any]:
-        """Select the parameters of a request of an S3 operation.
+        """Return the explicit parameters of a request of an S3 operation.
 
         Args:
             method: The name of the client method, such as ``upload_part``.
 
         Returns:
-            The prepared parameters of the operation, if any, else the
-            inherited parameters that it accepts.
+            The prepared parameters of the operation, sent as given, or none.
         """
-        prepared = self._prepared_params.get(method)
-        if prepared is not None:
-            return dict(prepared)
-        return self._core.operation_params(method, self._request_kwargs)
+        return dict(self._prepared_params.get(method) or {})
 
-    def _initiate(self, params: Mapping[str, Any]) -> S3MultipartUpload:
+    def _request_core(self) -> S3Core:
+        """Return the core that sends a request with the inherited parameters as they are now.
+
+        Returns:
+            The core, with the inherited parameters added to its
+            ``request_kwargs``, so that they yield to the fields of the
+            request, or the core itself if there are none.
+        """
+        if not self._request_kwargs:
+            return self._core
+        return self._core.with_request_kwargs({**self._core.request_kwargs, **self._request_kwargs})
+
+    def _initiate(self, core: S3Core, params: Mapping[str, Any]) -> S3MultipartUpload:
         """Create the multipart upload unless the write has been stopped meanwhile.
 
         The request of the creation. Sent through the core, as the writer
@@ -850,10 +872,11 @@ class _S3WriteSession:
         :meth:`_send_part` does.
 
         Args:
-            params: The parameters of the request, sent as given.
+            core: The core that sends the request (see :meth:`_request_core`).
+            params: The explicit parameters of the request, sent as given.
 
         Returns:
-            The upload, stored in the writer before this method returns, as
+            The upload, stored in the session before this method returns, as
             :meth:`S3MultipartWriter.initiate` stores it.
 
         Raises:
@@ -861,8 +884,8 @@ class _S3WriteSession:
                 been stopped.
         """
         raise_if_stopped(f"create a multipart upload to {self._path.uri}")
-        self._writer.upload = self._core.create_multipart_upload(self._path, **params)
-        return self._writer.upload
+        self._upload = core.create_multipart_upload(self._path, **params)
+        return self._upload
 
     def _submit(self, fn: Callable[..., S3MultipartUploadPart], **kwargs: Any) -> None:
         """Track a part request and schedule it.
@@ -932,6 +955,7 @@ class _S3WriteSession:
                 been stopped.
         """
         raise_if_stopped(f"upload part {kwargs['part_number']} to {self._path.uri}")
+        self._writer._check_part_number(kwargs["part_number"])
         return fn(**kwargs)
 
     def _put_object(self, body: bytes | None) -> S3PutObject:
@@ -948,7 +972,7 @@ class _S3WriteSession:
                 been stopped.
         """
         raise_if_stopped(f"put {self._path.uri}")
-        return self._core.put_object(self._path, body, **self._params("put_object"))
+        return self._request_core().put_object(self._path, body, **self._params("put_object"))
 
     def _commit(self, state: _S3WriteState, send: Callable[[], T]) -> T:
         """Reserve the commit, send its request, and record the outcome.
@@ -1022,7 +1046,11 @@ class _S3WriteSession:
         # commit, so that a stopped completion leaves the write failed for
         # the caller to abort.
         raise_if_stopped(f"complete the multipart upload to {self._path.uri}")
-        return self._writer.complete(parts, **self._params("complete_multipart_upload"))
+        return self._request_core().complete_multipart_upload(
+            cast(S3MultipartUpload, self._upload),
+            parts,
+            **self._params("complete_multipart_upload"),
+        )
 
     def _on_created(self, creation: Future[S3MultipartUpload]) -> None:
         """Consume the finished creation; the done callback of its future.

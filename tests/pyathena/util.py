@@ -1982,8 +1982,10 @@ def s3_request_targets(requests):
 def serve_s3_keys(fs, keys):
     """Answer the S3 requests of a filesystem from a set of keys of "bucket".
 
-    The requests may come from several threads at once. Signing sends no
-    request, so the arguments of a presigned URL are recorded as one.
+    The requests may come from several threads at once. They are recorded
+    as the core sends them to the client, with the request_kwargs of the core
+    that sends them. Signing sends no request, so the arguments of a
+    presigned URL are recorded as one.
 
     Args:
         fs: The ``S3FileSystem``.
@@ -1996,10 +1998,6 @@ def serve_s3_keys(fs, keys):
     store = set(keys)
     requests = []
     lock = threading.Lock()
-
-    def call(method, **request):
-        with lock:
-            return answer(method if isinstance(method, str) else method.__name__, request)
 
     def answer(name, request):
         requests.append((name, request))
@@ -2035,9 +2033,13 @@ def serve_s3_keys(fs, keys):
             }
         if name == "copy_object" and request["CopySource"]["Key"] not in store:
             raise FileNotFoundError(request["CopySource"]["Key"])
-        if name in {"put_object", "copy_object"}:
+        if name in {"put_object", "copy_object", "complete_multipart_upload"}:
             store.add(key)
             return {"ETag": '"e"'}
+        if name == "create_multipart_upload":
+            return {"Bucket": request["Bucket"], "Key": key, "UploadId": "u"}
+        if name == "upload_part":
+            return {"ETag": f'"p{request["PartNumber"]}"'}
         if name == "delete_object":
             store.discard(key)
         if name == "delete_objects":
@@ -2060,6 +2062,19 @@ def serve_s3_keys(fs, keys):
             requests.append(("generate_presigned_url", {"args": args, **kwargs}))
         return "https://signed"
 
-    fs.core.call = call
+    class RecordingClient:
+        # The methods of a client, named as botocore names them, so that the
+        # core adds the request_kwargs that each operation accepts.
+        meta = fs.core.client.meta
+
+        def __getattr__(self, name):
+            def method(**request):
+                with lock:
+                    return answer(name, request)
+
+            method.__name__ = name
+            return method
+
+    fs.core._client = RecordingClient()
     fs.core.generate_presigned_url = generate_presigned_url
     return store, requests

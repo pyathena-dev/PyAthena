@@ -2621,7 +2621,7 @@ class TestS3FileSystem:
         fs = self._make_fs()
         fs.default_cache_type = "bytes"
         fs.s3_additional_kwargs = {"ServerSideEncryption": "AES256"}
-        fs.core.put_object = mock.MagicMock()
+        requests = self._record_requests(fs)
         lpath = tmp_path / "data"
         lpath.write_bytes(b"x")
 
@@ -2630,8 +2630,10 @@ class TestS3FileSystem:
         fs.put_file(str(lpath), "s3://bucket/other", s3_additional_kwargs=None)
         # Both writes are sent with the parameters of the filesystem.
         assert [
-            (c.args[0], c.kwargs["ServerSideEncryption"]) for c in fs.core.put_object.call_args_list
-        ] == [(S3Path("bucket", "key"), "AES256"), (S3Path("bucket", "other"), "AES256")]
+            (request["Key"], request["ServerSideEncryption"])
+            for name, request in requests
+            if name == "put_object"
+        ] == [("key", "AES256"), ("other", "AES256")]
 
     def test_open_s3_additional_kwargs(self):
         # GH-969: the parameters of the call take precedence over those of
@@ -2649,8 +2651,9 @@ class TestS3FileSystem:
                 key="key",
             )
         )
-        fs.core.get_object = mock.MagicMock(return_value=b"abc")
-        fs.core.put_object = mock.MagicMock()
+        requests = self._record_requests(
+            fs, responses={"get_object": lambda request: {"Body": io.BytesIO(b"abc")}}
+        )
         kwargs = {"StorageClass": "GLACIER_IR", "ExpectedBucketOwner": "111122223333"}
 
         with fs.open("s3://bucket/key", "rb", s3_additional_kwargs=kwargs) as f:
@@ -2661,17 +2664,30 @@ class TestS3FileSystem:
             f.write(b"x")
 
         assert kwargs == {"StorageClass": "GLACIER_IR", "ExpectedBucketOwner": "111122223333"}
-        fs.core.get_object.assert_called_once_with(
-            S3Path("bucket", "key"), (0, 3), ExpectedBucketOwner="111122223333", IfMatch='"e"'
-        )
-        fs.core.put_object.assert_called_once_with(
-            S3Path("bucket", "key"),
-            b"x",
-            ServerSideEncryption="AES256",
-            StorageClass="GLACIER_IR",
-            ExpectedBucketOwner="111122223333",
-            ContentType="text/csv",
-        )
+        assert requests == [
+            (
+                "get_object",
+                {
+                    "Bucket": "bucket",
+                    "Key": "key",
+                    "Range": "bytes=0-2",
+                    "ExpectedBucketOwner": "111122223333",
+                    "IfMatch": '"e"',
+                },
+            ),
+            (
+                "put_object",
+                {
+                    "Bucket": "bucket",
+                    "Key": "key",
+                    "Body": b"x",
+                    "ServerSideEncryption": "AES256",
+                    "StorageClass": "GLACIER_IR",
+                    "ExpectedBucketOwner": "111122223333",
+                    "ContentType": "text/csv",
+                },
+            ),
+        ]
 
     @pytest.mark.parametrize("transaction", [False, True])
     def test_pipe_file_buffered_s3_parameters(self, transaction):
@@ -2680,29 +2696,21 @@ class TestS3FileSystem:
         fs = S3FileSystem(
             key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
         )
-        fs.core.create_multipart_upload = mock.MagicMock(
-            return_value=S3MultipartUpload(
-                {"Bucket": "bucket", "Key": "key", "UploadId": "uploadid"}
-            )
-        )
-        fs.core.upload_part = mock.MagicMock(
-            side_effect=lambda **kw: SimpleNamespace(etag='"e"', part_number=kw["part_number"])
-        )
-        fs.core.complete_multipart_upload = mock.MagicMock()
-        fs.core.put_object = mock.MagicMock()
+        _, requests = serve_s3_keys(fs, set())
         data = b"x" * (fs.core.MULTIPART_UPLOAD_MIN_PART_SIZE + 1)
 
         if transaction:
             with fs.transaction:
                 fs.pipe_file("s3://bucket/key", b"x", ContentType="text/csv")
-            fs.core.put_object.assert_called_once_with(
-                S3Path("bucket", "key"), b"x", ContentType="text/csv"
-            )
+            assert [(n, r.get("ContentType")) for n, r in requests] == [("put_object", "text/csv")]
         else:
             fs.pipe_file("s3://bucket/key", data, ContentType="text/csv")
-            fs.core.create_multipart_upload.assert_called_once_with(
-                S3Path("bucket", "key"), ContentType="text/csv"
-            )
+            # Only the creation accepts the content type.
+            assert [(n, r.get("ContentType")) for n, r in requests] == [
+                ("create_multipart_upload", "text/csv"),
+                ("upload_part", None),
+                ("complete_multipart_upload", None),
+            ]
 
     def test_put_file_open_parameters(self, tmp_path):
         # GH-969: the open() parameters of put_file() go to open(), and the
@@ -2764,16 +2772,15 @@ class TestS3FileSystem:
 
     @staticmethod
     def _record_requests(fs, precondition_failed=False, exists=True, responses=None):
-        # Record the S3 requests of the filesystem by operation name, with an
-        # object of 2 bytes at every key if it exists. With
-        # precondition_failed, the conditional writes fail as S3 fails them
-        # when an object exists. responses maps an operation name to a
-        # function that answers its request instead.
+        # Record the S3 requests of the filesystem by operation name, as the
+        # core sends them to the client, with the request_kwargs of the core
+        # that sends them, and with an object of 2 bytes at every key if it
+        # exists. With precondition_failed, the conditional writes fail as S3
+        # fails them when an object exists. responses maps an operation name
+        # to a function that answers its request instead.
         requests = []
 
-        def call(method, **request):
-            name = method if isinstance(method, str) else method._extract_mock_name()
-            name = name.split(".")[-1]
+        def answer(name, request):
             requests.append((name, request))
             if responses and name in responses:
                 return responses[name](request)
@@ -2801,7 +2808,21 @@ class TestS3FileSystem:
                 return {"Bucket": request["Bucket"], "Key": request["Key"], "UploadId": "uploadid"}
             return {"ETag": '"e"'}
 
-        fs.core.call.side_effect = call
+        class RecordingClient:
+            # The methods of a client, named as botocore names them, so that
+            # the core adds the request_kwargs that each operation accepts.
+            meta = fs.core.client.meta
+
+            def __getattr__(self, name):
+                def method(**request):
+                    return answer(name, request)
+
+                method.__name__ = name
+                return method
+
+        # The core sends the requests itself, to the recording client.
+        del fs.core.call
+        fs.core._client = RecordingClient()
         return requests
 
     @pytest.mark.parametrize(
@@ -5965,19 +5986,24 @@ class TestS3FileSystem:
         fs = self._make_fs()
         fs.default_cache_type = "bytes"
         fs._listing_cache.put_listing("bucket", "/", [self._file_object("key")])
-        fs.core.call.return_value = {
-            "ContentLength": 2,
-            "ContentType": "text/plain",
-            "Metadata": {"k": "v"},
-        }
+        requests = self._record_requests(
+            fs,
+            responses={
+                "head_object": lambda request: {
+                    "ContentLength": 2,
+                    "ContentType": "text/plain",
+                    "Metadata": {"k": "v"},
+                }
+            },
+        )
         fs.cat_file = mock.MagicMock(return_value=b"aa")
-        fs.core.put_object = mock.MagicMock()
 
         with fs.open("s3://bucket/key", "ab") as f:
             f.write(b"bb")
-        fs.core.call.assert_called_once_with(fs.core.client.head_object, Bucket="bucket", Key="key")
-        (_, body), request = fs.core.put_object.call_args
-        assert (body, request["ContentType"], request["Metadata"]) == (
+        (head_name, head), (put_name, put) = requests
+        assert (head_name, head) == ("head_object", {"Bucket": "bucket", "Key": "key"})
+        assert (put_name, put["Body"], put["ContentType"], put["Metadata"]) == (
+            "put_object",
             b"aabb",
             "text/plain",
             {"k": "v"},
@@ -6023,25 +6049,31 @@ class TestS3FileSystem:
         # object that the caller does not give, but not its object lock.
         fs = self._make_fs()
         fs.default_cache_type = "bytes"
-        fs.core.call.return_value = {
-            "ContentLength": 2,
-            "ContentType": "text/plain",
-            "Metadata": {"k": "v"},
-            "StorageClass": "STANDARD_IA",
-            "ServerSideEncryption": "aws:kms",
-            "SSEKMSKeyId": "key-1",
-            "ObjectLockMode": "COMPLIANCE",
-            "ObjectLockRetainUntilDate": datetime(2030, 1, 1, tzinfo=UTC),
-            "ObjectLockLegalHoldStatus": "ON",
-        }
+        requests = self._record_requests(
+            fs,
+            responses={
+                "head_object": lambda request: {
+                    "ContentLength": 2,
+                    "ContentType": "text/plain",
+                    "Metadata": {"k": "v"},
+                    "StorageClass": "STANDARD_IA",
+                    "ServerSideEncryption": "aws:kms",
+                    "SSEKMSKeyId": "key-1",
+                    "ObjectLockMode": "COMPLIANCE",
+                    "ObjectLockRetainUntilDate": datetime(2030, 1, 1, tzinfo=UTC),
+                    "ObjectLockLegalHoldStatus": "ON",
+                }
+            },
+        )
         fs.cat_file = mock.MagicMock(return_value=b"aa")
-        fs.core.put_object = mock.MagicMock()
 
         with fs.open("s3://bucket/key", "ab", **kwargs) as f:
             f.write(b"bb")
-        (_, body), request = fs.core.put_object.call_args
-        assert body == b"aabb"
-        assert {k: v for k, v in request.items() if k != "IfMatch"} == expected
+        ((_, request),) = [(n, r) for n, r in requests if n == "put_object"]
+        assert request["Body"] == b"aabb"
+        assert {
+            k: v for k, v in request.items() if k not in {"Bucket", "Key", "Body", "IfMatch"}
+        } == expected
 
     def test_open_append_lookup_failure(self, monkeypatch):
         # GH-976: an append whose lookup of the existing object fails leaves
@@ -10265,6 +10297,11 @@ class TestS3File:
             "complete_multipart_upload",
         ):
             setattr(fs.core, name, mock.MagicMock())
+        # The requests of a file are sent through a copy of the core with the
+        # file's parameters as its request_kwargs (GH-1436); the copy is the
+        # core itself, so that the mocks above see its requests, and the
+        # parameters that each copy was given are recorded.
+        fs.core.with_request_kwargs = mock.MagicMock(return_value=fs.core)
         # The request pool, whose scopes the files take by default.
         fs.max_workers = 4
         fs._request_pool = S3ThreadPool(fs.max_workers)
@@ -10409,7 +10446,7 @@ class TestS3File:
             f.s3_additional_kwargs["Metadata"]["k"] = "sent"
             assert f.details["metadata"] == {"k": "details"}
             f.write(b"d")
-        assert fs.core.put_object.call_args.kwargs["Metadata"] == {"k": "sent"}
+        assert fs.core.with_request_kwargs.call_args.args[0]["Metadata"] == {"k": "sent"}
         assert looked_up["size"] == 3
         assert looked_up["metadata"] == {"k": "v"}
 
@@ -10517,9 +10554,13 @@ class TestS3File:
             assert ranges[0][0] == 0
             assert ranges[-1][1] == len(existing)
             assert all(a[1] == b[0] for a, b in itertools.pairwise(ranges))
-        for c in copies:
+        # Each copy is sent with the parameters of the file, which the core
+        # adds to the request (GH-1436).
+        inherited = fs.core.with_request_kwargs.call_args_list
+        assert len(inherited) >= len(copies)
+        for c in inherited:
             assert {
-                k: c.kwargs[k]
+                k: c.args[0][k]
                 for k in (
                     "CopySourceIfMatch",
                     "ExpectedSourceBucketOwner",
@@ -10888,22 +10929,16 @@ class TestS3File:
             f.s3_additional_kwargs["ContentType"] = "text/csv"
             f.write(b"x" * 8)
 
-        fs.core.create_multipart_upload.assert_called_once_with(
-            S3Path("bucket", "key.txt"), **kwargs
-        )
+        # GH-1436: each request is sent through a core whose request_kwargs
+        # are the parameters of the file, as they are when it is sent; the
+        # core adds those that the operation accepts, under the fields of
+        # the request.
+        fs.core.create_multipart_upload.assert_called_once_with(S3Path("bucket", "key.txt"))
         assert fs.core.upload_part.call_count == 2
         for c in fs.core.upload_part.call_args_list:
-            assert {k: v for k, v in c.kwargs.items() if k[0].isupper()} == {
-                "RequestPayer": "requester",
-                "SSECustomerAlgorithm": "AES256",
-                "SSECustomerKey": "key",
-            }
-        # Those of the parameters that CompleteMultipartUpload accepts.
-        assert fs.core.complete_multipart_upload.call_args.kwargs == {
-            "RequestPayer": "requester",
-            "SSECustomerAlgorithm": "AES256",
-            "SSECustomerKey": "key",
-        }
+            assert {k for k in c.kwargs if k[0].isupper()} == set()
+        assert fs.core.complete_multipart_upload.call_args.kwargs == {}
+        assert [c.args[0] for c in fs.core.with_request_kwargs.call_args_list] == [kwargs] * 4
 
     def test_append_discard(self):
         # Rolling back an append aborts its multipart upload without the
@@ -10924,12 +10959,17 @@ class TestS3File:
         f.discard()
 
         fs.core.call.assert_called_once_with(
-            S3_CLIENT.abort_multipart_upload,
-            Bucket="bucket",
-            Key="key.txt",
-            UploadId="uploadid",
-            RequestPayer="requester",
-            ExpectedBucketOwner="123",
+            S3_CLIENT.abort_multipart_upload, Bucket="bucket", Key="key.txt", UploadId="uploadid"
+        )
+        # GH-1436: through a core whose request_kwargs are the parameters of
+        # the file, of which the core adds those that AbortMultipartUpload
+        # accepts, and not the existing object's metadata.
+        assert (
+            fs.core.with_request_kwargs.call_args.args[0].items()
+            >= {
+                "RequestPayer": "requester",
+                "ExpectedBucketOwner": "123",
+            }.items()
         )
         fs.core.complete_multipart_upload.assert_not_called()
         fs.core.put_object.assert_not_called()

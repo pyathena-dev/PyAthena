@@ -2434,7 +2434,7 @@ class TestAioS3FileSystem:
         fs = AioS3FileSystem(
             key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
         )
-        put_object = fs._sync_fs.core.put_object = mock.MagicMock()
+        _, requests = serve_s3_keys(fs._sync_fs, set())
         local = tmp_path / "local.txt"
         local.write_bytes(b"local")
 
@@ -2442,20 +2442,21 @@ class TestAioS3FileSystem:
             with fs.transaction:
                 fs.pipe_file("s3://bucket/k1", b"data")
                 fs.put_file(str(local), "s3://bucket/k2")
-                put_object.assert_not_called()
+                assert requests == []
                 if not commit:
                     raise RuntimeError("rollback")
 
         if commit:
             write()
-            assert [
-                (c.args[0].key, c.args[1], c.kwargs.get("ContentType"))
-                for c in put_object.call_args_list
-            ] == [("k1", b"data", None), ("k2", b"local", "text/plain")]
+            assert sorted(
+                (r["Key"], r["Body"], r.get("ContentType"))
+                for n, r in requests
+                if n == "put_object"
+            ) == [("k1", b"data", None), ("k2", b"local", "text/plain")]
         else:
             with pytest.raises(RuntimeError, match="rollback"):
                 write()
-            put_object.assert_not_called()
+            assert requests == []
 
     def test_transaction_pipe_put_file_create_existing(self, tmp_path):
         # GH-972: in a transaction, put_file(mode="create") also raises, when
