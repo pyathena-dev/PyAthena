@@ -8,7 +8,7 @@ import logging
 import sys
 import threading
 from collections import abc
-from collections.abc import Callable, Iterable, Iterator, Mapping
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from contextvars import copy_context
@@ -1248,7 +1248,7 @@ class AthenaPandasResultSet(AthenaResultSet):
         result_set_type_hints: dict[str | int, str] | None = None,
         result_fetcher: ResultFetcher = "auto",
         stream_converter: StreamConverter | None = None,
-        _converter_given: bool = False,
+        _converter_given: bool | None = None,
         _stream_converter_given: bool = False,
         **kwargs,
     ) -> None:
@@ -1298,8 +1298,8 @@ class AthenaPandasResultSet(AthenaResultSet):
             stream_converter: Not used: the values of the stream are read as
                 :ref:`result_stream_frames` describes.
             _converter_given: Whether ``converter`` was given to the cursor, rather
-                than made from the cursor class's default; it does not apply to
-                ``GetQueryResultStream``.
+                than made from the cursor class's default, or None if unknown; see
+                :class:`~pyathena.result_set.AthenaResultSet`.
             _stream_converter_given: Not used, as ``stream_converter``.
             **kwargs: Additional arguments passed to pandas.read_csv/read_parquet.
                 Only ``dtype_backend`` applies to ``GetQueryResultStream``; the others
@@ -2337,7 +2337,9 @@ class AthenaPandasResultSet(AthenaResultSet):
         """
         csv_options = {
             "keep_default_na": self._keep_default_na is not False,
-            "na_values": self._na_values is None or tuple(self._na_values) != ("",),
+            # Read without consuming a one-shot iterable, which counts as given.
+            "na_values": not isinstance(self._na_values, Collection)
+            or tuple(self._na_values) != ("",),
             "quoting": self._quoting != 1,
             "engine": self._engine != "auto",
         }

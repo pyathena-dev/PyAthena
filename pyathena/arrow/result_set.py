@@ -222,7 +222,7 @@ class AthenaArrowResultSet(AthenaResultSet):
         result_set_type_hints: dict[str | int, str] | None = None,
         result_fetcher: ResultFetcher = "auto",
         stream_converter: StreamConverter | None = None,
-        _converter_given: bool = False,
+        _converter_given: bool | None = None,
         _stream_converter_given: bool = False,
         **kwargs,
     ) -> None:
@@ -255,8 +255,8 @@ class AthenaArrowResultSet(AthenaResultSet):
             stream_converter: Not used: the values of the stream are read as
                 :ref:`result_stream_frames` describes.
             _converter_given: Whether ``converter`` was given to the cursor, rather
-                than made from the cursor class's default; it does not apply to
-                ``GetQueryResultStream``.
+                than made from the cursor class's default, or None if unknown; see
+                :class:`~pyathena.result_set.AthenaResultSet`.
             _stream_converter_given: Not used, as ``stream_converter``.
             **kwargs: Additional keyword arguments, which are ignored.
 

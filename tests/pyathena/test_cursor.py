@@ -2306,7 +2306,8 @@ class TestCursorAthenaDuckDB:
             pytest.param(
                 ENV.duckdb_work_group, "GetQueryResults", id="managed", marks=requires_duckdb
             ),
-            pytest.param(ENV.duckdb_s3_work_group, "S3", id="s3", marks=requires_duckdb_s3),
+            # "auto" reads the result file of a query with an output location.
+            pytest.param(ENV.duckdb_s3_work_group, "auto", id="s3", marks=requires_duckdb_s3),
         ],
     )
     @pytest.mark.parametrize("cursor_class", [ArrowCursor, PandasCursor, PolarsCursor])

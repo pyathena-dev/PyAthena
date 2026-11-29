@@ -967,7 +967,7 @@ class Connection(Generic[ConnectionCursor]):
             kwargs["result_fetcher"] = result_fetcher
         _cursor = cursor or self.cursor_class
         converter = kwargs.pop("converter", self._converter)
-        converter_given = bool(converter)
+        converter_given = converter is not None
         if not converter_given:
             converter = _cursor.get_default_converter(kwargs.get("unload", False))
         # The connection's is passed only to a cursor class that takes it, so that a

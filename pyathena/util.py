@@ -248,19 +248,22 @@ def _without_retries(config: RetryConfig, codes: Iterable[str]) -> RetryConfig:
     )
 
 
-def accepts_keyword(cls: type[Any], name: str) -> bool:
-    """Tell whether the constructor of a class takes a keyword argument.
+def accepts_keyword(func: Callable[..., Any], name: str) -> bool:
+    """Tell whether a function, or the constructor of a class, takes a keyword argument.
 
     Args:
-        cls: The class, such as a cursor or result set class.
+        func: The function or method, or the class, such as a cursor or result set
+            class, whose ``__init__`` is read.
         name: The name of the argument.
 
     Returns:
-        Whether ``__init__`` takes it by keyword, by name or as any keyword argument.
-        The code of ``__init__`` is read, not its signature, whose annotations Python
-        3.14 can evaluate.
+        Whether it takes the argument by keyword, by name or as any keyword argument.
+        The code is read, not the signature, whose annotations Python 3.14 can
+        evaluate.
     """
-    code = getattr(unwrap(cls.__init__), "__code__", None)
+    cls: type[Any] | None = func if isinstance(func, type) else None
+    target = cls.__init__ if cls is not None else func
+    code = getattr(unwrap(target), "__code__", None)
     if code is None:
         # A constructor without Python code, whose parameters are unknown.
         return False

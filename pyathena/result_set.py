@@ -426,7 +426,7 @@ class AthenaResultSet(CursorIterator):
         result_set_type_hints: dict[str | int, str] | None = None,
         result_fetcher: ResultFetcher = "auto",
         stream_converter: StreamConverter | None = None,
-        _converter_given: bool = False,
+        _converter_given: bool | None = None,
         _stream_converter_given: bool = False,
     ) -> None:
         """Initialize the result set and fetch the first page if the query succeeded.
@@ -449,7 +449,9 @@ class AthenaResultSet(CursorIterator):
             stream_converter: The converter of the values read from
                 ``GetQueryResultStream``. If None, ``DefaultStreamTypeConverter``.
             _converter_given: Whether ``converter`` was given to the cursor, rather
-                than made from the cursor class's default.
+                than made from the cursor class's default; None if unknown, as for a
+                result set class with the earlier parameters, which ``"auto"`` then
+                does not read from ``GetQueryResultStream``.
             _stream_converter_given: Whether ``stream_converter`` was given to the
                 cursor, rather than made from the cursor class's default.
 
@@ -507,7 +509,11 @@ class AthenaResultSet(CursorIterator):
             self._result_fetcher = select_result_fetcher(
                 self._query_execution,
                 result_fetcher,
-                self._result_fetchers,
+                # Without the settings of the cursor, "auto" cannot tell whether its
+                # converter applies to the stream.
+                self._result_fetchers
+                if _converter_given is not None or result_fetcher != "auto"
+                else self._result_fetchers - {"GetQueryResultStream"},
                 engine=connection._get_engine_profile(
                     self._query_execution.effective_engine_version
                 ),
@@ -515,7 +521,7 @@ class AthenaResultSet(CursorIterator):
             )
             if self._result_fetcher == "GetQueryResultStream":
                 self._check_stream_settings(
-                    result_set_type_hints, _converter_given, _stream_converter_given
+                    result_set_type_hints, bool(_converter_given), _stream_converter_given
                 )
             self._rownumber = 0
             if _pre_fetch:
@@ -886,7 +892,7 @@ class AthenaResultSet(CursorIterator):
                 "Pass result_fetcher='GetQueryResults' to read them with GetQueryResults"
                 + (
                     ", or a stream_converter to convert the values of the stream."
-                    if self._reads_stream_converter and "converter" in settings
+                    if self._reads_stream_converter and settings == ["converter"]
                     else "."
                 )
             )
@@ -1307,7 +1313,8 @@ class AthenaResultSet(CursorIterator):
                     [
                         read(c)
                         for read, c in zip(self._stream_readers(batch), batch.columns, strict=True)
-                    ]
+                    ],
+                    batch.schema.names,
                 )
                 if batch is not None
                 else []
@@ -1374,12 +1381,13 @@ class AthenaResultSet(CursorIterator):
             return None
 
     def _get_stream_rows(
-        self, columns: list[list[Any]]
+        self, columns: list[list[Any]], names: list[str]
     ) -> list[tuple[Any | None, ...] | dict[Any, Any | None]]:
         """Build the rows of a record batch of the result stream.
 
         Args:
             columns: The values of each column of the batch.
+            names: The names of the columns of the stream.
 
         Returns:
             The rows as tuples.
@@ -1601,10 +1609,16 @@ class AthenaDictResultSet(AthenaResultSet):
 
     @override
     def _get_stream_rows(
-        self, columns: list[list[Any]]
+        self, columns: list[list[Any]], names: list[str]
     ) -> list[tuple[Any | None, ...] | dict[Any, Any | None]]:
-        names = self._column_names or ()
-        return [self.dict_type(zip(names, row, strict=False)) for row in zip(*columns, strict=True)]
+        # The names of the GetQueryResults metadata, unless it describes other columns
+        # than the stream, as it can describe none for a statement without rows.
+        keys = (
+            self._column_names
+            if self._column_names and len(self._column_names) == len(columns)
+            else names
+        )
+        return [self.dict_type(zip(keys, row, strict=True)) for row in zip(*columns, strict=True)]
 
 
 class WithResultSet:

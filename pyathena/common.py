@@ -411,20 +411,21 @@ class BaseCursor(metaclass=ABCMeta):
         )
 
     def _result_fetcher_arguments(
-        self, options: ExecuteOptions, result_set_class: type[Any]
+        self, options: ExecuteOptions, *receivers: Callable[..., Any]
     ) -> dict[str, Any]:
         """Get the arguments of a result set that tell it where to read the rows from.
 
         ``result_fetcher`` is left out for ``"auto"``, the default of the result sets.
         The arguments for ``GetQueryResultStream``, which are ``stream_converter`` and
         whether the converters were given, are passed with ``"GetQueryResultStream"``,
-        and with ``"auto"`` to a result set class that takes them. A custom result set
-        class with the earlier parameters therefore still serves the queries that do
-        not choose a result fetcher.
+        and with ``"auto"`` when every receiver takes them. A custom result set class
+        with the earlier parameters therefore still serves the queries that do not
+        choose a result fetcher.
 
         Args:
             options: The execution options of the query.
-            result_set_class: The class of the result set.
+            *receivers: The result set class, and the factory that passes the
+                arguments to it, if any.
 
         Returns:
             The keyword arguments.
@@ -436,7 +437,7 @@ class BaseCursor(metaclass=ABCMeta):
         if result_fetcher == "GetQueryResultStream" or (
             result_fetcher == "auto"
             and "GetQueryResultStream" in self._result_fetchers
-            and accepts_keyword(result_set_class, "_converter_given")
+            and all(accepts_keyword(r, "_converter_given") for r in receivers)
         ):
             arguments.update(
                 stream_converter=self._stream_converter,
