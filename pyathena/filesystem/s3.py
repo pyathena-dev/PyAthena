@@ -4285,8 +4285,8 @@ class S3FileSystem(AbstractFileSystem):
         ``open()``, so that an object replaced during the download fails it
         instead of mixing two objects, unless the download reads a version
         other than ``null``, which a replacement does not change. An
-        ``IfMatch`` given is sent instead, and the size of the download
-        still comes from the lookup. A failed
+        ``IfMatch`` given is sent instead, without changing the size of the
+        download. A failed
         download leaves the part written so far in a local file ``lpath``,
         as fsspec's ``AbstractFileSystem.get_file()`` does.
 

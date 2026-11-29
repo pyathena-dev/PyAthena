@@ -1169,18 +1169,27 @@ class TestS3FileSystem:
         fs._listing_cache.put_lookup(S3Path("bucket", "key"), {}, self._looked_up_file("key"))
         fs._listing_cache.put_lookup(S3Path("bucket", "key", "v1"), {}, self._looked_up_file("key"))
 
-        def missing_version(request):
-            # Only the version is missing, if the request names it.
-            if request.get("VersionId") == "v1":
-                raise s3_client_error("NoSuchVersion", 404)
-            return {"ContentLength": 2, "ETag": '"e"'}
+        def missing_version(code):
+            def respond(request):
+                # Only the version is missing, if the request names it.
+                if request.get("VersionId") == "v1":
+                    raise s3_client_error(code, 404)
+                return {"ContentLength": 2, "ETag": '"e"'}
+
+            return respond
 
         requests = self._record_requests(
-            fs, responses={operation: missing_version, "head_object": missing_version}
+            fs,
+            responses={
+                # HeadObject has no body, so botocore reports the status code.
+                "head_object": missing_version("404"),
+                "put_object_acl": missing_version("NoSuchVersion"),
+            },
         )
 
         with pytest.raises(FileNotFoundError):
             request_version(fs)
+        assert operation in [name for name, _ in requests]
         requests.clear()
         assert fs.exists("s3://bucket/key")
         assert requests == []
