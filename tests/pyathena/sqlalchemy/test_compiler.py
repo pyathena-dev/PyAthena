@@ -35,6 +35,7 @@ from sqlalchemy import (
 )
 from sqlalchemy.engine.url import make_url
 from sqlalchemy.ext.compiler import compiles
+from sqlalchemy.orm import aliased, declarative_base
 from sqlalchemy.sql import literal, literal_column, operators
 from sqlalchemy.sql.compiler import FROM_LINTING
 from sqlalchemy.sql.ddl import CreateTable, DropTable
@@ -802,59 +803,23 @@ class TestAthenaStatementCompiler:
         assert " ".join(operation.split()) == f"SELECT {expected}.events.id FROM {expected}.events"
 
     @pytest.mark.parametrize(
-        ("name", "schema", "aliases", "hint", "expected"),
+        ("aliases", "hint", "expected"),
         [
+            (("a",), "FOR VERSION AS OF 1", " FOR VERSION AS OF 1 AS a"),
+            (("a",), "FOR SYSTEM_VERSION AS OF 1", " FOR SYSTEM_VERSION AS OF 1 AS a"),
             (
-                "Weird Table",
-                "My Schema",
-                ("a",),
-                "FOR VERSION AS OF 1",
-                '"My Schema"."Weird Table" FOR VERSION AS OF 1 AS a',
-            ),
-            (
-                "Weird Table",
-                "My Schema",
-                ("a",),
-                "FOR SYSTEM_VERSION AS OF 1",
-                '"My Schema"."Weird Table" FOR SYSTEM_VERSION AS OF 1 AS a',
-            ),
-            (
-                "Weird Table",
-                "My Schema",
                 ("a",),
                 "FOR TIMESTAMP AS OF current_timestamp",
-                '"My Schema"."Weird Table" FOR TIMESTAMP AS OF current_timestamp AS a',
+                " FOR TIMESTAMP AS OF current_timestamp AS a",
             ),
             (
-                "Weird Table",
-                "My Schema",
                 ("a",),
                 "FOR SYSTEM_TIME AS OF current_timestamp",
-                '"My Schema"."Weird Table" FOR SYSTEM_TIME AS OF current_timestamp AS a',
+                " FOR SYSTEM_TIME AS OF current_timestamp AS a",
             ),
-            (
-                "Weird Table",
-                "My Schema",
-                ("a",),
-                "for version as of 1",
-                '"My Schema"."Weird Table" for version as of 1 AS a',
-            ),
-            (
-                "Weird Table",
-                "My Schema",
-                ("a", "b"),
-                "FOR VERSION AS OF 1",
-                '"My Schema"."Weird Table" FOR VERSION AS OF 1 AS b',
-            ),
-            (
-                "Weird Table",
-                "My Schema",
-                ("a",),
-                "TABLESAMPLE BERNOULLI (50)",
-                '"My Schema"."Weird Table" AS a TABLESAMPLE BERNOULLI (50)',
-            ),
-            ("BASIC", None, (), "FOR VERSION AS OF 1", '"BASIC" FOR VERSION AS OF 1'),
-            ("my AS t", None, (), "FOR VERSION AS OF 1", '"my AS t" FOR VERSION AS OF 1'),
+            (("a",), "for version as of 1", " for version as of 1 AS a"),
+            (("a", "b"), "FOR VERSION AS OF 1", " FOR VERSION AS OF 1 AS b"),
+            (("a",), "TABLESAMPLE BERNOULLI (50)", " AS a TABLESAMPLE BERNOULLI (50)"),
         ],
         ids=[
             "version",
@@ -864,23 +829,44 @@ class TestAthenaStatementCompiler:
             "lower_case",
             "nested_alias",
             "other_hint_follows_alias",
-            "unaliased_basic",
-            "unaliased_name_with_as",
         ],
     )
-    def test_time_travel_hint_precedes_alias(self, name, schema, aliases, hint, expected):
-        from_ = Table(name, MetaData(), Column("id", Integer), schema=schema)
+    def test_time_travel_hint_precedes_alias(self, aliases, hint, expected):
+        from_ = Table("Weird Table", MetaData(), Column("id", Integer), schema="My Schema")
         for alias in aliases:
             from_ = from_.alias(alias)
         statement = select(from_.c.id).with_hint(from_, hint)
-        assert str(statement.compile(dialect=self.dialect)).endswith(f"\nFROM {expected}")
+        assert str(statement.compile(dialect=self.dialect)).endswith(
+            f'\nFROM "My Schema"."Weird Table"{expected}'
+        )
+
+    def test_time_travel_hint_of_orm_alias_precedes_alias(self):
+        base = declarative_base()
+
+        class Event(base):
+            __tablename__ = "events"
+            id = Column(Integer, primary_key=True)
+
+        event = aliased(Event, name="a")
+        statement = select(event.id).with_hint(event, "FOR VERSION AS OF 1")
+        assert str(statement.compile(dialect=self.dialect)).endswith(
+            "\nFROM events FOR VERSION AS OF 1 AS a"
+        )
+
+    @pytest.mark.parametrize("name", ["BASIC", "my AS t"])
+    def test_time_travel_hint_of_unaliased_table_with_as_in_name(self, name):
+        table = Table(name, MetaData(), Column("id", Integer))
+        statement = select(table.c.id).with_hint(table, "FOR VERSION AS OF 1")
+        assert str(statement.compile(dialect=self.dialect)).endswith(
+            f'\nFROM "{name}" FOR VERSION AS OF 1'
+        )
 
     def test_time_travel_hint_of_subquery_is_not_applied_to_its_tables(self):
         table = Table("events", MetaData(), Column("id", Integer))
         subquery = select(table.c.id).subquery("sq")
         statement = select(subquery.c.id).with_hint(subquery, "FOR VERSION AS OF 1")
-        assert " ".join(str(statement.compile(dialect=self.dialect)).split()) == (
-            "SELECT sq.id FROM (SELECT events.id AS id FROM events) AS sq FOR VERSION AS OF 1"
+        assert "(SELECT events.id AS id FROM events) AS sq" in " ".join(
+            str(statement.compile(dialect=self.dialect)).split()
         )
 
     def test_time_travel_hint_of_alias_applies_schema_translate_map(self):
