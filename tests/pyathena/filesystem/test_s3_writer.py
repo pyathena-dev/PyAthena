@@ -657,7 +657,7 @@ class TestS3WriteSession:
                 mock.patch("pyathena.filesystem.s3_writer.wait", side_effect=interrupted_wait),
                 pytest.raises(PermissionError if abort_fails else KeyboardInterrupt) as info,
             ):
-                session.abort()
+                call_bounded(session.abort)
         assert interrupted == [True]
         assert requests.aborts == 1
         if abort_fails:
@@ -722,14 +722,11 @@ class TestS3WriteSession:
             # Some attempts interrupted the handling of the first interrupt.
             return interrupt_each_opcode(code, case) > 0 and any(attempts)
 
-        if retried_in == "another thread":
-            # The interrupted calls run in the main thread, which interrupts
-            # reach; a forked child, whose main thread is the forking one,
-            # bounds the run, as the retry runs in that thread.
-            assert threading.current_thread() is threading.main_thread()
-            assert run_in_forked_child(run, timeout=120) == 0
-        else:
-            assert call_bounded(run, timeout=120)
+        # The interrupted calls run in the main thread, which interrupts
+        # reach; a forked child, whose main thread is the forking one, bounds
+        # the run, as the retries run in that thread.
+        assert threading.current_thread() is threading.main_thread()
+        assert run_in_forked_child(run, timeout=120) == 0
 
     def test_abort_in_another_thread_during_main_thread_abort(self):
         # GH-1526: a call in another thread, such as a close that a garbage
