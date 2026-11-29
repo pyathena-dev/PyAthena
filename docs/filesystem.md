@@ -564,8 +564,9 @@ to 24 times before the operation raises the error, or up to 40 times with botoco
 earlier than 1.44.0. The waits of the policy, which add up to 127 seconds plus jitter,
 come on top of botocore's own.
 
-A request body given as a stream, such as `S3Core.put_object(path, Body=file)`, is sent
-from the position where the call found it on each attempt of the policy. A stream whose
+A request body given as a stream, such as `S3Core.put_object(path, Body=file)` or the
+`AnnotationPayload` of a PutObjectAnnotation sent with `S3Core.call()`, is sent from
+the position where the call found it on each attempt of the policy. A stream whose
 position cannot be read with `tell()` and restored with `seek()` is sent without the
 retries of the policy.
 
@@ -971,7 +972,8 @@ make before uploading.
 `copy_object()` copies an object with one CopyObject request, which accepts objects
 up to `MULTIPART_UPLOAD_MAX_PART_SIZE`. For a larger object, `plan_multipart_copy()`
 reads the source and returns an `S3MultipartCopyPlan`: the version to copy, the byte
-ranges of the parts, the parameters of each multipart upload request, and the
+ranges of the parts, the parameters of each multipart upload request (with
+`CopySourceIfMatch` on the ETag of a source without a version to pin), and the
 annotations to copy, so that the multipart upload writes the metadata, tags and
 annotations that CopyObject would. It sends HeadObject, then GetObjectTagging and
 ListObjectAnnotations unless the directives or the source exclude them, and writes
