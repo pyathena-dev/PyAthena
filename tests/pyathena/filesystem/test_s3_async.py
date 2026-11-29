@@ -1973,6 +1973,45 @@ class TestAioS3FileSystem:
         assert operation.calls == 1
 
     @pytest.mark.asyncio
+    async def test_copy_object_with_multipart_upload_annotations_retry_after_stop(self):
+        # GH-1472: as in S3FileSystem, the annotations of a committed
+        # multipart copy are copied to the end also once an enclosing stop
+        # scope has stopped, retries included.
+        fs = AioS3FileSystem(client=mock_client(), skip_instance_cache=True)
+        sync_fs = fs._sync_fs
+        stop = threading.Event()
+        plan = S3MultipartCopyPlan(
+            source=S3Path("bucket", "src"),
+            destination=S3Path("bucket", "dst"),
+            size=1,
+            ranges=((0, 1),),
+            annotations=("a",),
+        )
+        sync_fs.core.plan_multipart_copy = mock.MagicMock(return_value=plan)
+        sync_fs.core.create_multipart_upload = mock.MagicMock(
+            return_value=S3MultipartUpload({"Bucket": "bucket", "Key": "dst", "UploadId": "id"})
+        )
+        sync_fs.core.upload_part_copy = mock.MagicMock(
+            side_effect=lambda **kw: SimpleNamespace(etag='"e"', part_number=kw["part_number"])
+        )
+
+        def complete(*args, **kwargs):
+            # The scope stops once the object is committed.
+            stop.set()
+            return SimpleNamespace(version_id="v1", etag='"e"')
+
+        sync_fs.core.complete_multipart_upload = mock.MagicMock(side_effect=complete)
+        operation = ThrottledOperation(failures=1, operation_name="PutObjectAnnotation")
+        sync_fs.core.copy_object_annotation = retried(
+            operation, RetryConfig(attempt=2, multiplier=0)
+        )
+        with stop_retries_on(stop):
+            await await_bounded(
+                fs._copy_object_with_multipart_upload(plan.source, plan.destination)
+            )
+        assert operation.calls == 2
+
+    @pytest.mark.asyncio
     async def test_copy_object_with_multipart_upload_cancelled_annotation_copy(self):
         # GH-1332 (B6): a cancelled copy raises once its running annotation
         # copy has ended, which used to run on after the cancellation.

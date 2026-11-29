@@ -51,7 +51,7 @@ from pyathena.filesystem.s3_object import (
     S3ObjectVersion,
 )
 from pyathena.filesystem.s3_path import S3Path
-from pyathena.filesystem.s3_retry import retries_stopped
+from pyathena.filesystem.s3_retry import retries_stopped, unstoppable_retries
 from pyathena.filesystem.s3_writer import _S3WriteSession, _S3WriteState
 from pyathena.filesystem.util import create_in_thread, override
 
@@ -1617,19 +1617,22 @@ class AioS3FileSystem(AsyncFileSystem):
             await self._thread_pool.run_shielded(_abort)
             raise
 
-        # At most max_workers copies at once in the request pool.
-        await self._map_async(
-            lambda name: self.core.copy_object_annotation(
-                name,
-                plan.source,
-                plan.destination,
-                completed.version_id,
-                completed.etag,
-                **kwargs,
-            ),
-            plan.annotations,
-            max_workers=max_workers,
-        )
+        # At most max_workers copies at once in the request pool. The
+        # destination is committed, so, as in S3FileSystem, an enclosing stop
+        # scope does not stop its annotation copies.
+        with unstoppable_retries():
+            await self._map_async(
+                lambda name: self.core.copy_object_annotation(
+                    name,
+                    plan.source,
+                    plan.destination,
+                    completed.version_id,
+                    completed.etag,
+                    **kwargs,
+                ),
+                plan.annotations,
+                max_workers=max_workers,
+            )
 
     async def _find(
         self,
