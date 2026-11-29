@@ -5871,6 +5871,9 @@ class TestAioS3StreamedFile:
 
         assert fs.core.get_object.call_count == 4
         assert state["peak"] == 2
+        # GH-1436: through a core whose request_kwargs pin the ETag, and not
+        # with another IfMatch of the read.
+        assert all(c.kwargs == {} for c in fs.core.get_object.call_args_list)
         assert [r for name, r in fs.core_requests if name == "get_object"] == [
             {"IfMatch": '"etag"'}
         ] * 4
@@ -5937,7 +5940,9 @@ class TestAioS3StreamedFile:
         if size < S3Core.MULTIPART_UPLOAD_MIN_PART_SIZE:
             fs.core.put_object.assert_called_once()
             assert fs.core.put_object.call_args.args == (S3Path("bucket", "key"), b"aaab")
-            # The rewritten object keeps the metadata of the existing one.
+            # The rewritten object keeps the metadata of the existing one,
+            # which the core sends as its request_kwargs.
+            assert fs.core.put_object.call_args.kwargs == {}
             assert [r["ContentType"] for name, r in fs.core_requests if name == "put_object"] == [
                 "text/plain"
             ]

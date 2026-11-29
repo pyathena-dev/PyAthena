@@ -11013,6 +11013,89 @@ class TestS3File:
         ]
         assert all(r == kwargs for _, r in fs.core_requests)
 
+    def test_multipart_write_parameters_when_sent(self):
+        # GH-1436: a part request takes the parameters of the file as they are
+        # when it is sent, also after it waited behind another request.
+        fs = self._make_append_fs(b"")
+        started = threading.Event()
+        release = threading.Event()
+
+        def part(**kw):
+            if kw["part_number"] == 1:
+                started.set()
+                assert release.wait(EVENT_TIMEOUT)
+            return SimpleNamespace(etag=f'"e{kw["part_number"]}"', part_number=kw["part_number"])
+
+        fs.core.upload_part.side_effect = part
+        # One thread, so that part 2 waits behind part 1.
+        executor = S3ThreadPool(max_workers=1)
+        f = S3File(
+            fs,
+            "s3://bucket/key.txt",
+            mode="wb",
+            block_size=4,
+            max_workers=2,
+            executor=executor,
+            ExpectedBucketOwner="111111111111",
+        )
+        try:
+            # Two parts in flight: part 1 runs, and part 2 waits.
+            f.write(b"x" * 8)
+            assert started.wait(EVENT_TIMEOUT)
+            assert fs.core.upload_part.call_count == 1
+            f.s3_additional_kwargs["ExpectedBucketOwner"] = "222222222222"
+            release.set()
+            f.close()
+        finally:
+            release.set()
+            executor.shutdown()
+
+        assert [
+            (name, r["ExpectedBucketOwner"])
+            for name, r in fs.core_requests
+            if name in ("create_multipart_upload", "upload_part")
+        ] == [
+            ("create_multipart_upload", "111111111111"),
+            ("upload_part", "111111111111"),
+            ("upload_part", "222222222222"),
+        ]
+
+    def test_download_parameters_per_wave(self):
+        # GH-1436: each wave of a download is read with the parameters of the
+        # file as they are when it is read.
+        fs = self._make_mock_fs()
+        fs.version_aware = False
+        fs._info_entry.return_value = S3Object(
+            init={"ContentLength": 4, "ETag": '"e"'},
+            type=S3ObjectType.S3_OBJECT_TYPE_FILE,
+            bucket="bucket",
+            key="key.txt",
+        )
+        f = S3File(
+            fs,
+            "s3://bucket/key.txt",
+            mode="rb",
+            block_size=2,
+            max_workers=1,
+            ExpectedBucketOwner="111111111111",
+        )
+
+        def get_object(path, range_):
+            f.s3_additional_kwargs["ExpectedBucketOwner"] = "222222222222"
+            return b"a" * (range_[1] - range_[0])
+
+        fs.core.get_object = mock.MagicMock(side_effect=get_object)
+        outfile = io.BytesIO()
+        f._download(outfile, Callback())
+
+        assert outfile.getvalue() == b"aaaa"
+        assert [
+            r["ExpectedBucketOwner"] for name, r in fs.core_requests if name == "get_object"
+        ] == [
+            "111111111111",
+            "222222222222",
+        ]
+
     def test_append_discard(self):
         # Rolling back an append aborts its multipart upload without the
         # existing object's metadata, which AbortMultipartUpload rejects,

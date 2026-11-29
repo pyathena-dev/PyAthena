@@ -6,6 +6,7 @@
 # SPDX-License-Identifier: MIT
 
 import asyncio
+import copy
 import dis
 import gc
 import io
@@ -2031,7 +2032,8 @@ def record_core_requests(core):
     def recording(name, mocked, derived):
         def send(*args, **kwargs):
             with lock:
-                requests.append((name, derived.request_kwargs))
+                # A copy, which later changes to the mapping do not reach.
+                requests.append((name, copy.deepcopy(derived.request_kwargs)))
             return mocked(*args, **kwargs)
 
         send.mocked = mocked
@@ -2041,6 +2043,9 @@ def record_core_requests(core):
         def with_request_kwargs(request_kwargs):
             derived = type(base).with_request_kwargs(base, request_kwargs)
             for name, attr in list(vars(derived).items()):
+                if name.startswith("_"):
+                    # Not a request method, such as a mocked client.
+                    continue
                 # A mock of the core, or one that a copy already records.
                 mocked = attr if isinstance(attr, Mock) else getattr(attr, "mocked", None)
                 if mocked is not None:
