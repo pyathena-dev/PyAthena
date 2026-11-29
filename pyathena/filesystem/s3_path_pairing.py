@@ -189,7 +189,7 @@ class S3PathPairing:
                 that of an ``S3Path`` source, and ``path2`` is not an S3 path
                 or names a version, which cannot be written. The destination
                 of a string source that is ``path2`` itself, without a
-                suffix, is checked when it is written.
+                suffix, is not parsed here.
         """
         pairs = self.copy_pairs(sources, destination_is_dir)
         if self.recursive and self.expands:

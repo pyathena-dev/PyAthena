@@ -666,8 +666,9 @@ also where `*`, `?` or `[` occur before the query: `rm("s3://YOUR_S3_BUCKET/key?
 deletes only the key `key?versionId=`.
 A bucket path with a version, such as `s3://YOUR_S3_BUCKET?versionId=v1` or
 `s3://YOUR_S3_BUCKET/?versionId=v1`, is not an S3 path: as for any invalid path, the
-methods that read it raise `ValueError`, except that `isfile()` returns `False` and
-`cat_ranges()` handles the error as its `on_error` says. `invalidate_cache()` invalidates
+methods that read it as a path raise `ValueError`, except that `isfile()` returns `False`
+and `cat_ranges()` handles the error as its `on_error` says, while `glob()` reads it as a
+pattern. `invalidate_cache()` invalidates
 `s3://YOUR_S3_BUCKET/?versionId=v1` as the listed name of the key `?versionId=v1` at the
 root of the bucket. In contrast,
 `s3://YOUR_S3_BUCKET//?versionId=v1` is version `v1` of the key `/`. A version ID may end in
@@ -757,11 +758,8 @@ methods return are strings, so the name of such a key, passed back to a method a
 path string, names the version, or raises `ValueError` for a key at the root of the
 bucket, such as `?versionId=v1`, whose name is a bucket path with a version. The same
 holds for the compositions that pass path strings, such as `fsspec.open()`,
-`fsspec.open_files()` and `get_mapper()` (`FSMap`), except where fsspec expands a path as
-a glob pattern: `fsspec.open_files()` expands a string that contains `*`, and, in a read
-mode with `expand=True` (its default), each path of a list that contains `*`, `?` or `[`;
-`fsspec.open()` passes its path in a list when `expand=True` or fsspec's `open_expand`
-setting is on.
+`fsspec.open_files()` and `get_mapper()` (`FSMap`), where fsspec does not expand the path
+as a glob pattern.
 `FSMap` removes a trailing slash from its keys, so a version ID that ends in a slash
 cannot be named through `get_mapper()`.
 
