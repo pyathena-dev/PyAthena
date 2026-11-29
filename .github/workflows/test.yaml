@@ -68,6 +68,8 @@ jobs:
   # Python version (the last of PYTHON_VERSIONS below).
   offline:
     runs-on: ubuntu-latest
+    # The AWS suites wait for this job.
+    timeout-minutes: 20
     permissions:
       contents: read
     steps:
@@ -97,10 +99,10 @@ jobs:
   # and pyathena.aio, or the shared test fixtures change. Pull requests and the
   # schedule test the newest Python version; a dispatch tests the requested
   # versions or every version, and the Release workflow every version.
-  # The AWS suites wait for the offline tests, so a change that fails them
+  # The AWS suites wait for the offline checks, so a change that fails them
   # does not run the AWS suites.
   changes:
-    needs: offline
+    needs: [lint, offline]
     if: >-
       github.event_name != 'pull_request' ||
       (!github.event.pull_request.draft &&
