@@ -2548,10 +2548,11 @@ class AioS3StreamedFile(AbstractAsyncStreamedFile):
       part copies of an append, in flight. A write that would submit another
       part waits for one of them to finish first. A request found failed by
       the next write, or before a part is submitted, stops the write with its
-      error. Only ``write()`` writes: ``writelines()`` raises
-      ``io.UnsupportedOperation``.
+      error.
       An append copies an existing object with ``UploadPartCopy``, or
       rewrites one smaller than a part from the buffer, as ``S3File`` does.
+      Only ``write()`` writes: ``writelines()`` raises
+      ``io.UnsupportedOperation``.
     - Closing the file commits the written data, as ``S3File.close()`` does:
       with PutObject if no part was uploaded, otherwise by completing the
       multipart upload, which is aborted if the completion fails.
