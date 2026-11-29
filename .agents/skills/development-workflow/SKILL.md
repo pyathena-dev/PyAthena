@@ -55,7 +55,7 @@ Prefer existing fixtures and integration classes; do not build a parallel mock f
 | Agent skills | `just docs lint`; inspect links and walk through realistic workflow scenarios |
 | Dependency, packaging, or CI configuration | Affected build/install checks and supported Python/dependency combinations from `pyproject.toml`, `uv.lock`, and CI |
 
-The `tests/pyathena/` directory includes AWS integration tests despite the recipe's "unit tests" label.
+The `tests/pyathena/` directory includes AWS integration tests; `just test offline` runs its tests that need no AWS without credentials, and `-m aws` with a path selects the AWS tests that a change affects.
 Before a live AWS run or CI retry, inspect active Test workflows with `gh run list --workflow test.yaml` and check known local test runs.
 Separate worktrees do not isolate AWS accounts, quotas, or shared test resources.
 When runs overlap, serialize live validation and use targeted `-n 1` runs while iterating; complete the required suite coverage before Ready.

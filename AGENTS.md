@@ -54,12 +54,15 @@ just lint   # Python lint, format check, mypy, CloudFormation validation, and li
 
 ```bash
 # ALWAYS run `just lint` first — tests will fail if lint doesn't pass
+just test offline     # PyAthena tests that need no AWS, with no AWS credentials or .env
 just test pyathena    # PyAthena tests, including AWS integration (runs lint first)
 just test sqla        # SQLAlchemy compliance suite
 just test sqla-async  # SQLAlchemy async compliance suite
 ```
 
-Tests require AWS environment variables. Use a `.env` file (gitignored):
+Run `just test offline` first; it needs no AWS credentials, and the testing guide's [offline section](docs/testing.md#run-the-tests-that-need-no-aws) describes its guard. When a change affects a request to AWS or how a result from AWS is read, also run the affected `aws` tests (`-m aws` with a path) against AWS.
+
+Tests that use AWS require AWS environment variables. Use a `.env` file (gitignored):
 
 ```bash
 AWS_DEFAULT_REGION=<region>
