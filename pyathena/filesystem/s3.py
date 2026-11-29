@@ -1689,8 +1689,15 @@ class S3FileSystem(AbstractFileSystem):
     def du(self, path, total=True, maxdepth=None, withdirs=False, **kwargs):
         """Return the sizes of the objects below a path, as fsspec's ``du()`` does.
 
-        Unlike fsspec, each entry that ``find()`` returns is looked up by its
-        bucket and key (see :meth:`S3Object.to_path`), never by parsing its name.
+        Unlike fsspec, which looks up each path that ``find()`` returns, the
+        sizes are those of the entries that ``find()`` lists, as a cached
+        listing holds them, with no further request. Each entry is named by
+        its bucket and key without a version (see :meth:`S3Object.to_path`):
+        an object by the name that ``info()`` gives it, also the version that
+        the path names, and a directory such as ``bucket/d/`` of the keys
+        ``d//x`` by its key, or by its bucket if its key is empty. The sizes
+        of the entries of one name, such as an object and the key prefix of
+        the same name, are added.
 
         Args:
             path: The path to search under.
@@ -1703,15 +1710,15 @@ class S3FileSystem(AbstractFileSystem):
             **kwargs: Additional arguments passed to ``find()``.
 
         Returns:
-            The total size, or the sizes by the names that ``info()`` gives.
+            The total size, or the sizes by name.
         """
         sizes: dict[str, int] = {}
         if withdirs and self.isdir(path):
             info = self._info_entry(path)
             sizes[info["name"]] = info["size"]
-        for _, target in self._find_paths(path, maxdepth=maxdepth, withdirs=withdirs, **kwargs):
-            info = self._info_entry(target)
-            sizes[info["name"]] = info["size"]
+        for entry in self._find(path, maxdepth=maxdepth, withdirs=withdirs, **kwargs):
+            name = entry.to_path().name
+            sizes[name] = sizes.get(name, 0) + entry["size"]
         return sum(sizes.values()) if total else sizes
 
     def glob(self, path, maxdepth=None, **kwargs):
