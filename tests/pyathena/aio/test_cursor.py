@@ -615,6 +615,7 @@ class TestAioCursor:
                 await aio_cursor._cancel(query_ids[-1])
                 await aio_cursor._poll(query_ids[-1])
 
+    @pytest.mark.usefixtures("aws_test_schema")
     async def test_aio_connect(self):
         from pyathena import aio_connect
 

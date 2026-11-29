@@ -76,7 +76,7 @@ Make an order-dependent case deterministic with a fixed schedule that keeps any 
 With the agreed design, write down the expected difference of each intended row: its result, exception, and requests.
 Rerun the check after the implementation and after every repair.
 Every expected difference must appear; any other difference, including an extra one in an intended row, is a defect to fix or a design change to agree, not a review finding to wait for.
-The harness is a temporary comparison tool, not a test suite: keep it in a per-task OS temporary directory, run it without the test suite's session hooks, which create AWS resources, record its matrix and result in the PR, and give the matrix to reviewers.
+The harness is a temporary comparison tool, not a test suite: keep it in a per-task OS temporary directory, run it without the test suite's AWS session setup (the `aws_test_schema` fixture), which creates AWS resources, record its matrix and result in the PR, and give the matrix to reviewers.
 Regression tests still follow the rules above for every behavior that the change adds, changes, or restores.
 
 ## Freeze review scope and preserve evidence
