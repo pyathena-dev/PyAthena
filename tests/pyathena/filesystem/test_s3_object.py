@@ -1076,3 +1076,9 @@ def test_delete_result_compares_as_before():
     )
     assert actual == S3DeleteResult("b", (path,))
     assert actual.deleted_objects == (S3DeletedObject(path, True),)
+    # A replaced field is taken as given.
+    assert dataclasses.replace(actual, deleted=()).deleted == ()
+    # Nor does RequestCharged distinguish the listing pages, as keys too.
+    charged = {"RequestCharged": "requester"}
+    for page in (S3ListObjectsPage, S3ListObjectVersionsPage, S3ListMultipartUploadsPage):
+        assert page.from_response("b", charged) in {page.from_response("b", {})}

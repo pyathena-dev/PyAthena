@@ -156,14 +156,20 @@ class TestAioS3FileSystem:
 
         fs.core.call = mock.MagicMock(side_effect=call)
         cache.put_listing(f"{bucket}/dir", "/", listing)
-        file = await fs.open_async(f"s3://{bucket}/dir/upload/key", "wb", block_size=4)
-        await file.write(b"abcdefgh")
-        await file.flush()
-        assert (cache.get_listing(f"{bucket}/dir", "/") is None) is evicted
-        cache.put_listing(f"{bucket}/dir", "/", listing)
-        with pytest.raises(PermissionError):
-            await await_bounded(file.close())
-        assert (cache.get_listing(f"{bucket}/dir", "/") is None) is evicted
+        evictions = []
+
+        async def write_and_fail():
+            file = await fs.open_async(f"s3://{bucket}/dir/upload/key", "wb", block_size=4)
+            await file.write(b"abcdefgh")
+            await file.flush()
+            evictions.append(cache.get_listing(f"{bucket}/dir", "/") is None)
+            cache.put_listing(f"{bucket}/dir", "/", listing)
+            with pytest.raises(PermissionError):
+                await file.close()
+            evictions.append(cache.get_listing(f"{bucket}/dir", "/") is None)
+
+        await await_bounded(write_and_fail())
+        assert evictions == [evicted, evicted]
         assert [
             c.kwargs["UploadId"]
             for c in fs.core.call.call_args_list
