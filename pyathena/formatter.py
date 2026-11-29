@@ -224,7 +224,7 @@ _HIVE_STATEMENT_PATTERN = re.compile(
         | CREATE\s+EXTERNAL\s+TABLE\b
         | DROP\s+(?:DATABASE|SCHEMA|TABLE)\b
         | MSCK\s+REPAIR\b
-        | SHOW\s+(?:COLUMNS|CREATE\s+TABLE|DATABASES|PARTITIONS|SCHEMAS|TABLES|TBLPROPERTIES)\b
+        | SHOW\s+(?:DATABASES|PARTITIONS|SCHEMAS|TABLES|TBLPROPERTIES)\b
         | DESC(?:RIBE)?\b
     )""",
     re.IGNORECASE | re.VERBOSE | re.DOTALL,
@@ -236,10 +236,11 @@ _HIVE_STATEMENT_PATTERN = re.compile(
 _CREATE_TABLE_PATTERN = re.compile(r"^CREATE\s+TABLE\b", re.IGNORECASE)
 _AS_KEYWORD_PATTERN = re.compile(r"\bAS\b", re.IGNORECASE)
 
-# An odd run of backslashes before a quote or at the end of a string. In a
-# literal written by _escape_trino(), the Hive lexer reads the last backslash
-# of such a run as an escape of the next quote, and ends the literal at a
-# different quote from Trino.
+# An odd run of backslashes before a quote or at the end of a string. The Hive
+# lexer reads a literal written by _escape_trino() as one or more adjacent
+# string literals over the same text, unless the value has such a run: then
+# it reads the last backslash as an escape of the next quote, and part of the
+# value or of the statement after it falls outside a string literal.
 _HIVE_ESCAPED_QUOTE_PATTERN = re.compile(r"(?<!\\)(?:\\\\)*\\(?='|\Z)")
 
 
@@ -270,9 +271,11 @@ def _get_escaper(operation: str) -> Callable[[str], str]:
 def _escape_hive_or_trino(val: str) -> str:
     """Quote a string for a statement that Athena may parse with Trino or Hive.
 
-    The value is quoted as ``_escape_trino()`` quotes it. Both lexers end that
-    literal at the same quote unless the value has an odd run of backslashes
-    before a quote or at its end, which the Hive lexer reads as an escape.
+    The value is quoted as ``_escape_trino()`` quotes it. The Hive lexer reads
+    that text as one or more adjacent string literals, which Hive DDL rejects
+    when there are several, unless the value has an odd run of backslashes
+    before a quote or at its end: the Hive lexer reads the last backslash as an
+    escape, so part of the value or of the statement falls outside a literal.
 
     Args:
         val: The string to quote.
