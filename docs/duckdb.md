@@ -1,0 +1,195 @@
+<!--
+Copyright 2026 The PyAthena authors
+
+Licensed under the MIT License.
+See LICENSE or https://opensource.org/licenses/MIT.
+
+SPDX-License-Identifier: MIT
+-->
+
+(duckdb)=
+
+# Athena DuckDB
+
+Amazon Athena runs queries on Athena engine version 3, whose SQL is Trino's, and on Athena DuckDB, whose SQL is DuckDB's.
+The SQL cursors of PyAthena run queries on both engines; the Spark cursors run calculations, not SQL queries.
+Before a query starts, PyAthena determines the engine that it runs on, because Athena DuckDB rejects some request parameters that version 3 accepts and reads some parameter literals differently.
+PyAthena does not translate SQL between the two dialects: each query must be written in the SQL of its engine.
+The SQLAlchemy dialect is the exception, as it compiles statements for the engine of its connections ({ref}`sqlalchemy-duckdb`).
+
+(duckdb-engine-selection)=
+
+## Choosing the engine
+
+The engine of a query is the engine of its workgroup, unless the connection names another one with `engine_version`:
+
+```python
+from pyathena import connect
+
+cursor = connect(work_group="YOUR_WORK_GROUP",
+                 engine_version="DuckDB",
+                 region_name="us-west-2").cursor()
+cursor.execute("SELECT 1")
+print(cursor.effective_engine_version)  # DuckDB
+```
+
+`engine_version` takes `"DuckDB"` or `"Athena engine version 3"`, which are case-sensitive; `pyathena.engine.ATHENA_DUCKDB` and `pyathena.engine.ATHENA_ENGINE_VERSION_3` hold them.
+PyAthena sends it as the `EngineVersion` of each `StartQueryExecution` request, so Athena runs the query on that engine whatever the workgroup's engine is.
+Another name, including `AUTO`, raises `ProgrammingError` at `connect()`.
+A botocore whose Athena model does not define `EngineVersion` raises `NotSupportedError` at `connect()` when `engine_version` is given.
+
+Without `engine_version`, the connection asks Athena for the engine of the workgroup that a query targets: the workgroup given to `execute()`, else the cursor's, else `primary`.
+It sends one `GetWorkGroup` request per workgroup and keeps its answer for the life of the connection.
+When the answer does not name an engine that PyAthena knows, the connection assumes Athena engine version 3, logs a warning on the `pyathena.connection` logger, and keeps that assumption for the workgroup:
+
+- the request is denied (`AccessDeniedException`);
+- Athena rejects the request with `InvalidRequestException`, as for a workgroup that does not exist;
+- the workgroup reports no engine, `AUTO`, or an engine name that PyAthena does not know.
+
+Any other failure, such as throttling after the retries, a server or credential error, or a network failure, also assumes version 3 and logs a warning, but only for that query, so the next query asks again.
+
+An assumed version 3 on a workgroup that runs Athena DuckDB sends the requests of version 3, which Athena DuckDB rejects or reads differently (see {ref}`duckdb-results` and {ref}`duckdb-parameters`).
+Set `engine_version` where the identity cannot call `GetWorkGroup`; it also saves the request.
+
+With `engine_version`, every query of the connection runs on that engine, so use one connection per engine to run queries on both.
+Without it, a connection runs each query on the engine of its workgroup.
+Choose the workgroup on the connection or the cursor rather than per query with `execute(work_group=...)`, so that the queries of a cursor run on one engine.
+
+(duckdb-results)=
+
+## Query results on Athena DuckDB
+
+Athena DuckDB writes the results of a query where its workgroup sends them: to managed query results, or to the workgroup's output location.
+A query cannot choose a result location or its encryption, so on Athena DuckDB:
+
+| Setting | Behavior |
+|---|---|
+| `s3_staging_dir` of the connection or the cursor, including `AWS_ATHENA_S3_STAGING_DIR` | Left out of the request |
+| A non-empty `execute(s3_staging_dir=...)` | Raises `ProgrammingError` |
+| `encryption_option` or `kms_key` | Raises `ProgrammingError` at `execute()`, so that the requested encryption is not dropped silently |
+
+The connection and cursor settings are left out rather than rejected, so one connection with an `s3_staging_dir` can run queries on both engines.
+Encrypt the results of an Athena DuckDB workgroup through the workgroup's configuration.
+
+Managed query results have no output location that the cursors could read a result file from.
+The cursors read them from `GetQueryResults`, as for a version 3 workgroup with {ref}`managed query result storage <managed-query-result-storage>`, or from `GetQueryResultStream` with `result_fetcher="GetQueryResultStream"` ({ref}`result-fetchers`).
+When the workgroup has an output location, Athena DuckDB writes a CSV result file there, and the cursors that read result files read it as on version 3.
+
+(duckdb-iam)=
+
+## IAM permissions
+
+Athena DuckDB needs the permissions that version 3 needs, and these depending on the features used:
+
+| Action | Needed when |
+|---|---|
+| `athena:GetWorkGroup` | The connection has no `engine_version`. A denied request assumes Athena engine version 3 ({ref}`duckdb-engine-selection`). |
+| `athena:GetQueryResultStream` | A query reads its rows with `result_fetcher="GetQueryResultStream"`. `athena:GetQueryResults` is still needed, because the column metadata comes from it. |
+| `glue:GetTable` | The SQLAlchemy dialect reads the definition of a view on Athena DuckDB ({ref}`sqlalchemy-duckdb-views`). |
+
+(duckdb-limitations)=
+
+## Limitations
+
+The following Athena DuckDB behaviors differ from Athena engine version 3 for PyAthena users:
+
+- **One statement per query.** Athena DuckDB rejects a request with more than one statement. PyAthena sends the query as given and does not split it on semicolons.
+- **No execution parameters.** Athena DuckDB rejects `ExecutionParameters`, so the `qmark` paramstyle with parameters raises `NotSupportedError` before the query starts. A `qmark` query without parameters runs. Use the default `pyformat` paramstyle ({ref}`duckdb-parameters`).
+- **No UNLOAD.** The `unload=True` option of the Arrow, pandas, and Polars cursors raises `NotSupportedError` before the query starts, whatever the statement. Other configuration errors can raise `ProgrammingError` first, such as a cursor without the `s3_staging_dir` that the option requires.
+- **No client-side result reuse.** `cache_size` and `cache_expiration_time` reuse an earlier execution only when Athena reports its `StatementType` as `DML` and its `EffectiveEngineVersion` equals the engine of the query. Athena DuckDB does not report a `StatementType` for its queries, so they are not reused, although the search still sends its `ListQueryExecutions` requests, and `BatchGetQueryExecution` requests for the executions they list. Athena's server-side result reuse (`result_reuse_enable`) is a separate option.
+- **ENUM results.** A query whose result has an `ENUM` column fails with managed query results.
+
+The SQLAlchemy dialect has its own limitations on Athena DuckDB, such as views over Hive tables only ({ref}`sqlalchemy-duckdb`).
+
+(duckdb-parameters)=
+
+## Query parameters
+
+Athena DuckDB has no execution parameters, so PyAthena formats `pyformat` parameters as SQL literals on the client, with the formatter of the query's engine: `DefaultParameterFormatter` on Athena engine version 3 and `DuckDBParameterFormatter` on Athena DuckDB.
+They differ as follows:
+
+| Python value | Athena engine version 3 | Athena DuckDB |
+|---|---|---|
+| `str` | `'it''s'`; in statements that run on the Hive DDL engine, such as `SHOW` and `ALTER TABLE`, backslash escapes | `'it''s'` in every statement; a backslash is an ordinary character |
+| `Decimal("1.2345")` | `DECIMAL '1.2345'` | `CAST('1.2345' AS DECIMAL(5,4))`; a NaN or an infinity raises `ProgrammingError` |
+| `float` NaN or infinity | `nan`, `inf` | `CAST('nan' AS DOUBLE)`, `CAST('inf' AS DOUBLE)` |
+| `float` in a `list`, `tuple`, or `set` | Six fractional digits, such as `0.000000` for `1e-10` | `repr()`, such as `1e-10` |
+| naive `datetime` | `TIMESTAMP` with three or six fractional digits | `TIMESTAMP` with the digits of `isoformat()` |
+| aware `datetime` | `TIMESTAMP` of its wall time; the offset is dropped | `TIMESTAMPTZ` with its offset |
+| `time` | Not supported (`TypeError`) | `TIME`, or `TIMETZ` for an aware value |
+
+Other values, such as `None`, `bool`, `int`, `date`, and `bytes`, are formatted the same way.
+A `Decimal` keeps its precision on Athena DuckDB because a `DECIMAL '...'` literal there is a `DECIMAL(18,3)`, which would round `1.2345` to `1.235`.
+A finite `float` in a `%(name)s` placeholder is written as its `repr()` on both engines; Athena DuckDB reads such a literal without an exponent as a `DECIMAL`, and with one as a `DOUBLE`.
+
+When the connection assumes Athena engine version 3 ({ref}`duckdb-engine-selection`), the queries use the version 3 formatter even on an Athena DuckDB workgroup; `engine_version` avoids this.
+
+### Custom formatters per engine
+
+`engine_profiles` replaces the built-in profile of an engine, and with it the formatter of the queries on that engine:
+
+```python
+from dataclasses import replace
+
+from pyathena import connect
+from pyathena.engine import ENGINE_DUCKDB
+from pyathena.formatter import DuckDBParameterFormatter
+
+
+class MyDuckDBFormatter(DuckDBParameterFormatter):
+    ...
+
+
+conn = connect(work_group="YOUR_WORK_GROUP",
+               region_name="us-west-2",
+               engine_profiles=[replace(ENGINE_DUCKDB, formatter=MyDuckDBFormatter())])
+```
+
+The connection uses a given profile wherever it would use the built-in profile of the same engine: with `engine_version`, after `GetWorkGroup`, and as the assumed version 3.
+A profile of an unknown engine name, or two profiles of one engine, raise `ProgrammingError`.
+The built-in profiles `ENGINE_VERSION_3` and `ENGINE_DUCKDB` and their formatters are shared by every connection, so pass a new formatter instance rather than changing the shared one.
+
+The `formatter` argument of `connect()`, `cursor()`, and `cursor_kwargs` is deprecated and issues a `DeprecationWarning`.
+A formatter given there is used on every engine ({ref}`upgrading-formatter`).
+
+(duckdb-types)=
+
+## Result types
+
+Athena DuckDB reports DuckDB's type names in uppercase, with the details of parameterized types, such as `DECIMAL(10,2)`, `INTEGER[]`, and `STRUCT(a INTEGER)`.
+PyAthena reduces them to lowercase base names in `cursor.description` and for the converters: `decimal`, `array`, `struct`, and `map`.
+The DB API type objects `STRING`, `BINARY`, `NUMBER`, and `DATETIME` also compare equal to the DuckDB names: `struct`, `uuid`, `interval`, and `bit` are `STRING`; `blob` is `BINARY`; the unsigned and 128-bit integers are `NUMBER`; and `timestamp_s`, `timestamp_ms`, and `timestamp_ns` are `DATETIME`.
+
+With `GetQueryResults`, the default cursor converts the DuckDB types as follows; the types that Athena engine version 3 also has convert as they do there.
+
+| Athena DuckDB type | Python value |
+|---|---|
+| `HUGEINT`, `UHUGEINT` | `Decimal` |
+| `UTINYINT`, `USMALLINT`, `UINTEGER`, `UBIGINT` | `int` |
+| `BLOB` | `bytes` |
+| `TIMESTAMP_S`, `TIMESTAMP_MS` | `datetime` |
+| `TIMESTAMPTZ` | `datetime` with its UTC offset |
+| `TIMETZ` | `time` with its UTC offset, including seconds of the offset |
+| `STRUCT` | `dict` with text values, as an untyped `ROW` on version 3 |
+| `JSON` | Decoded JSON |
+| `TIMESTAMP_NS`, `TIME_NS`, `TIMESTAMPTZ_NS`, `INTERVAL`, `UUID`, `BIT`, `BIGNUM`, `GEOMETRY` | `str`, DuckDB's text |
+
+The scalar values in `MAP` and `STRUCT` values stay text, as on version 3; a `STRUCT` in a `STRUCT` field becomes a `dict`, and a NULL field `None`.
+DuckDB's end of the day, `TIME` or `TIMETZ` `24:00:00`, reads as midnight.
+
+The Arrow, pandas, and Polars cursors read the same text, from the result file or from `GetQueryResults`, and give the DuckDB types these Arrow types, pandas dtypes or values, and Polars types:
+
+| Athena DuckDB type | Arrow | pandas | Polars |
+|---|---|---|---|
+| `UTINYINT` ... `UBIGINT` | `uint8` ... `uint64` | `UInt8` ... `UInt64` | `UInt8` ... `UInt64` |
+| `HUGEINT`, `UHUGEINT` | `string`, as `DECIMAL`; `Decimal` in the fetch methods | `Decimal` objects | `String`; `Decimal` in the fetch methods |
+| `TIMESTAMP_S`, `TIMESTAMP_MS`, `TIMESTAMP_NS` | `timestamp[s]`, `timestamp[ms]`, `timestamp[ns]` | `datetime`, `datetime`, `pandas.Timestamp` with nanoseconds | `Datetime("us")`, `Datetime("ms")`, `Datetime("ns")` |
+| `BLOB` | As `VARBINARY` | As `VARBINARY` | As `VARBINARY` |
+| `STRUCT`, `BIT` | Text | Text | Text |
+
+An empty `BLOB` and a NULL `BLOB` stay distinct, as for `VARBINARY`.
+The values read from `GetQueryResultStream` are described in {ref}`result-fetchers-stream`, and the types of the Arrow, pandas, and Polars cursors in {ref}`result_stream_frames`.
+
+## SQLAlchemy
+
+The SQLAlchemy dialect compiles statements for Athena DuckDB on a connection to it, including `CREATE TABLE`, reflection, views, and DML; see {ref}`sqlalchemy-duckdb`.

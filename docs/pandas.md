@@ -614,6 +614,7 @@ With `storage_options` given to `execute()`, or `filesystem` for an UNLOAD resul
 ### Unload options
 
 PandasCursor also supports the unload option, as does {ref}`arrow-cursor`.
+Athena DuckDB has no `UNLOAD`, so the option raises `NotSupportedError` there ({ref}`duckdb-limitations`).
 Reading the unloaded Parquet files requires PyArrow (`pip install PyAthena[Pandas,Arrow]`), and `engine` must be `auto` or `pyarrow`.
 Timestamps are read at microseconds, as `datetime64[us]`, and dates as `datetime64[us]`, as from CSV results.
 With `coerce_int96_timestamp_unit` or `dtype_backend` given to `execute()`, the columns have the dtypes that these options give, and the fetch methods return their values as pandas holds them.

@@ -220,6 +220,7 @@ and the `types` setting of the Converter class is not used.
 ### Unload Options
 
 PolarsCursor supports the unload option, as does {ref}`arrow-cursor`.
+Athena DuckDB has no `UNLOAD`, so the option raises `NotSupportedError` there ({ref}`duckdb-limitations`).
 
 See {ref}`arrow-unload-options` for more information.
 

@@ -401,15 +401,17 @@ Based on the cursor behaviors documented above:
 
    - Use the default `Cursor` or `DictCursor` (API-based, most reliable)
    - Or use `PolarsCursor` or `S3FSCursor` (works correctly even with CSV)
-   - Or use any cursor with `unload=True` (Parquet format)
+   - Or use any cursor with `unload=True` (Parquet format), on Athena engine version 3; Athena DuckDB has no `UNLOAD`
 
 2. **If you need pandas DataFrame and NULL/empty string distinction:**
 
    - Use `PandasCursor` with `unload=True`
+   - On Athena DuckDB, which has no `UNLOAD`, use `PandasCursor` with `result_fetcher="GetQueryResultStream"` and managed query results ({ref}`result-fetchers-stream`)
 
 3. **If you need Arrow Table and NULL/empty string distinction:**
 
    - Use `ArrowCursor` with `unload=True`
+   - On Athena DuckDB, use `ArrowCursor` with `result_fetcher="GetQueryResultStream"` and managed query results
 
 4. **For data pipelines and ETL with DataFrame cursors:**
 
@@ -425,8 +427,8 @@ Based on the cursor behaviors documented above:
 | Use Case | Recommended Cursor |
 | --- | --- |
 | Need NULL/empty distinction with tuples | `Cursor`, `DictCursor`, or `S3FSCursor` |
-| Need pandas DataFrame with NULL/empty distinction | `PandasCursor` with `unload=True` |
-| Need Arrow Table with NULL/empty distinction | `ArrowCursor` with `unload=True` |
+| Need pandas DataFrame with NULL/empty distinction | `PandasCursor` with `unload=True`, or with `result_fetcher="GetQueryResultStream"` on Athena DuckDB with managed query results |
+| Need Arrow Table with NULL/empty distinction | `ArrowCursor` with `unload=True`, or with `result_fetcher="GetQueryResultStream"` on Athena DuckDB with managed query results |
 | Need Polars DataFrame (any case) | `PolarsCursor` (works with or without unload) |
 | Don't care about NULL/empty distinction | Any cursor (choose based on performance needs) |
 

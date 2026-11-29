@@ -85,6 +85,18 @@ Tests of managed query result storage need a workgroup with managed storage enab
 AWS_ATHENA_MANAGED_WORKGROUP=your-managed-workgroup
 ```
 
+### Athena DuckDB
+
+Tests on Athena DuckDB use a workgroup whose engine is DuckDB with managed query result storage, and another one with an S3 output location:
+
+```ini
+AWS_ATHENA_DUCKDB_WORKGROUP=your-duckdb-workgroup
+AWS_ATHENA_DUCKDB_S3_WORKGROUP=your-duckdb-s3-workgroup
+```
+
+Each test skips when the variable that it needs is absent.
+The SQLAlchemy compliance suite on Athena DuckDB requires `AWS_ATHENA_DUCKDB_WORKGROUP` instead ({ref}`testing-sqlalchemy-suites`).
+
 ### Amazon S3 Tables
 
 SQLAlchemy tests of Amazon S3 Tables need a table bucket integrated with the AWS analytics services and its registered catalog:
@@ -189,9 +201,17 @@ leave buckets behind; remove only the buckets created by that run.
 Ordinary CI does not enable these tests. Its state-specific mock regression tests
 and existing AWS suite still run; report the opt-in results separately.
 
+(testing-sqlalchemy-suites)=
+
 ### SQLAlchemy suites
 
 The SQLAlchemy compliance suites under `tests/sqlalchemy/` run with different configurations: use `sqla` for synchronous dialects and `sqla-async` for native asyncio dialects.
+`sqla-duckdb` runs the synchronous suite on `AWS_ATHENA_DUCKDB_WORKGROUP` with `engine_version=DuckDB`:
+
+```bash
+uv run --env-file .env just test sqla-duckdb
+```
+
 They do not run PyAthena's own dialect regression tests under `tests/pyathena/sqlalchemy/` and `tests/pyathena/aio/sqlalchemy/`.
 Run the relevant PyAthena tests too, either through `just test pyathena` or a focused selection during development:
 
@@ -206,6 +226,8 @@ To invoke the configured tox environments locally:
 ```bash
 uv run --env-file .env just tox
 ```
+
+The tox environments include the `sqla_duckdb` environments, such as `py311-sqla_duckdb`, which need `AWS_ATHENA_DUCKDB_WORKGROUP`.
 
 ### Record results
 
