@@ -68,8 +68,9 @@ class S3Path:
     )
     # Version IDs do not contain "?", so only the last query can be one. A
     # version ID has a character other than a slash; a query whose ID is
-    # empty or only slashes names no version and is part of the key. Group 1
-    # captures the suffix of the query name after "version".
+    # empty or only slashes names no version and is part of the key. Group 1,
+    # the suffix of the query name after "version", is kept for callers of
+    # this public pattern.
     VERSION_QUERY: ClassVar[Pattern[str]] = re.compile(
         rf"\?version({_VERSION_QUERY_SUFFIXES})=(?P<version_id>/*[^?/][^?]*)\Z"
     )
@@ -252,8 +253,12 @@ class S3Path:
 
     @property
     def is_bucket(self) -> bool:
-        """Whether the path names the bucket: it has no key, or a key of only slashes."""
-        return not self.key or not self.key.strip("/")
+        """Whether the path names the bucket.
+
+        It has no version, and no key or a key of only slashes: a version of
+        the key ``/`` (``bucket//?versionId=v1``) names an object.
+        """
+        return not self.version_id and (not self.key or not self.key.strip("/"))
 
     @property
     def is_directory_bucket(self) -> bool:

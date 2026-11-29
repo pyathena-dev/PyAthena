@@ -685,7 +685,6 @@ class TestS3FileSystem:
         # the bucket cannot be deleted, rm_file() returned without a
         # request, and mv() moved nothing.
         fs = self._make_fs()
-        fs.core.call.return_value = {}
 
         with pytest.raises(ValueError, match="Invalid S3 path format"):
             getattr(fs, method)("s3://bucket?versionId=v1", *args)
@@ -732,19 +731,10 @@ class TestS3FileSystem:
         store, requests = serve_s3_keys(fs, {"/", "key?versionId=", "keyXversionId="})
 
         fs.mv(path, "s3://bucket/dst")
-        sources = [
-            (r["CopySource"]["Key"], r["CopySource"].get("VersionId"))
-            for name, r in requests
-            if name == "copy_object"
+        assert s3_copy_targets(requests) == [(*copied, "dst")]
+        assert [t for t in s3_request_targets(requests) if t[0] == "delete_objects"] == [
+            ("delete_objects", *copied)
         ]
-        deleted = [
-            (target[1], target[2])
-            for target in s3_request_targets(requests)
-            if target[0].startswith("delete")
-        ]
-        assert sources == [copied]
-        assert deleted == [copied]
-        assert "dst" in store
         assert "keyXversionId=" in store
 
     def test_rm_errors(self):
