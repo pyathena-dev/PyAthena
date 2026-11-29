@@ -187,9 +187,9 @@ class S3PathPairing:
             ValueError: If ``sources`` or ``destination_is_dir`` is needed and
                 None, or if a destination is named below ``path2`` or is
                 that of an ``S3Path`` source, and ``path2`` is not an S3 path
-                or names a version, which cannot be written. A destination
-                that is ``path2`` itself, without a suffix, is checked when
-                it is written.
+                or names a version, which cannot be written. The destination
+                of a string source that is ``path2`` itself, without a
+                suffix, is checked when it is written.
         """
         pairs = self.copy_pairs(sources, destination_is_dir)
         if self.recursive and self.expands:
