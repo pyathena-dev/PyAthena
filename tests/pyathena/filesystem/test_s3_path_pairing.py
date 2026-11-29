@@ -188,6 +188,38 @@ class TestS3PathPairing:
         pairing = S3PathPairing(path1, path2, recursive=True)
         assert pairing.s3_copy_pairs(sources, destination_is_dir) == expected
 
+    @pytest.mark.parametrize(
+        ("path1", "sources", "recursive", "expected"),
+        [
+            # Left out after the destinations are named after the bucket, so
+            # its only object is copied below the destination.
+            (
+                "s3://bucket",
+                ["bucket", S3Path("bucket", "a")],
+                True,
+                [(S3Path("bucket", "a"), S3Path("bucket", "dst/a"))],
+            ),
+            # A list of sources without recursion keeps the bucket, which
+            # cp_file() rejects.
+            (["s3://bucket"], ["bucket"], False, [("bucket", "s3://bucket/dst/bucket")]),
+            # A bucket with a version, which cp_file() rejects, is paired.
+            (
+                ["s3://bucket?versionId=v1", "s3://bucket/a"],
+                ["bucket/a", "bucket?versionId=v1"],
+                True,
+                [
+                    ("bucket/a", "s3://bucket/dst/a"),
+                    ("bucket?versionId=v1", "s3://bucket/dst/bucket"),
+                ],
+            ),
+        ],
+    )
+    def test_s3_copy_pairs_bucket(self, path1, sources, recursive, expected):
+        # GH-1510: a recursive copy leaves out the bucket that its sources
+        # expand to, which has no object to copy.
+        pairing = S3PathPairing(path1, "s3://bucket/dst", recursive=recursive)
+        assert pairing.s3_copy_pairs(sources, False) == expected
+
     def test_s3_copy_pairs_versioned_destination(self):
         pairing = S3PathPairing("s3://bucket/d", "s3://bucket/out?versionId=v1", recursive=True)
         with pytest.raises(ValueError, match="versioned"):
@@ -256,6 +288,14 @@ class TestS3PathPairing:
             (
                 [("s3://bucket/b", "s3://bucket/z"), ("s3://bucket/z", "s3://bucket/n")],
                 "another path that is moved",
+            ),
+            # GH-1509: a path with an empty version ID names its key.
+            (
+                [
+                    (S3Path("bucket", "a"), S3Path("bucket", "k", "")),
+                    (S3Path("bucket", "b"), S3Path("bucket", "k")),
+                ],
+                "same destination",
             ),
         ],
     )

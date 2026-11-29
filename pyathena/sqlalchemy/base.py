@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import logging
+import os
 import re
 from collections.abc import Mapping, MutableMapping
 from re import Pattern
@@ -26,6 +27,7 @@ from sqlalchemy.sql.compiler import (
 )
 
 import pyathena
+from pyathena.connection import Connection as AthenaConnection
 from pyathena.cursor import Cursor
 from pyathena.sqlalchemy.compiler import (
     AthenaDDLCompiler,
@@ -38,6 +40,8 @@ from pyathena.sqlalchemy.types import (
     AthenaArray,
     AthenaBinary,
     AthenaDate,
+    AthenaDouble,
+    AthenaFloat,
     AthenaJSON,
     AthenaMap,
     AthenaStruct,
@@ -244,6 +248,8 @@ class AthenaDialect(DefaultDialect):
         types.ARRAY: AthenaArray,
         types.Date: AthenaDate,
         types.DateTime: AthenaTimestamp,
+        types.Double: AthenaDouble,
+        types.Float: AthenaFloat,
         types.JSON: AthenaJSON,
     }
 
@@ -284,6 +290,11 @@ class AthenaDialect(DefaultDialect):
         self._explicit_engine_options = frozenset(
             name for name in self._URL_ENGINE_OPTIONS if name in kwargs
         )
+        # The cursor options of the engine's first connection, read in
+        # initialize().
+        self._connected = False
+        self._connection_s3_staging_dir: str | None = None
+        self._connection_catalog_name: str | None = None
 
     @classmethod
     @override
@@ -380,6 +391,95 @@ class AthenaDialect(DefaultDialect):
     def _cursor_option(raw_connection: PoolProxiedConnection, name: str) -> Any:
         """Return a cursor option, letting ``cursor_kwargs`` override the connection default."""
         return raw_connection.cursor_kwargs.get(name, getattr(raw_connection, name))
+
+    def _connect_cursor_option(self, name: str, default: Any = None) -> Any:
+        """Return a cursor option that the connection options give.
+
+        This is the value before the engine connects. The ``cursor_kwargs`` of
+        the connection options override the option itself, as they do on a
+        connection.
+
+        Args:
+            name: The cursor option name.
+            default: The value when the connection options do not set the
+                option, or set it to ``None``.
+
+        Returns:
+            The value from ``cursor_kwargs``, else the option's, else ``default``.
+        """
+        cursor_kwargs = cast(Mapping[str, Any], self._connect_options.get("cursor_kwargs") or {})
+        value = self._connect_options.get(name)
+        return cursor_kwargs.get(name, default if value is None else value)
+
+    @override
+    def initialize(self, connection: Connection) -> None:
+        # SQLAlchemy calls this on an engine's first connection, and again on the
+        # next one if it raised. From then on, DDL uses that
+        # connection's staging directory and catalog, which its cursor_kwargs
+        # override, also when creator= or a do_connect handler returns a
+        # connection that differs from the connection options. They are read
+        # first, so that a connection without them changes no dialect state.
+        raw_connection = self._raw_connection(connection)
+        s3_staging_dir = self._cursor_option(raw_connection, "s3_staging_dir") or None
+        catalog_name = self._cursor_option(raw_connection, "catalog_name")
+        super().initialize(connection)
+        self._connection_s3_staging_dir = s3_staging_dir
+        self._connection_catalog_name = catalog_name
+        self._connected = True
+
+    @property
+    def default_s3_staging_dir(self) -> str | None:
+        """The S3 staging directory of the cursors that run the engine's statements.
+
+        It is the first connection's once the engine has connected. Before
+        that, it comes from the connection options (the URL query and
+        ``connect_args``), else from the ``AWS_ATHENA_S3_STAGING_DIR``
+        environment variable, and an empty string disables it. A dialect
+        without connection options, such as one that no engine created or a
+        mock engine's, has none.
+
+        Returns:
+            The staging directory, or ``None`` when there is none.
+        """
+        if self._connected:
+            return self._connection_s3_staging_dir
+        # A dialect that no engine created has no connection options, and the
+        # environment variable alone does not give it a staging directory.
+        if not self._connect_options:
+            return None
+        return (
+            self._connect_cursor_option(
+                "s3_staging_dir", os.getenv(AthenaConnection._ENV_S3_STAGING_DIR)
+            )
+            or None
+        )
+
+    @property
+    def default_catalog_name(self) -> str | None:
+        """The catalog of the cursors that run the engine's statements.
+
+        It is the first connection's once the engine has connected, and comes
+        from the connection options (the URL query and ``connect_args``) before
+        that.
+
+        Returns:
+            The catalog name, or ``None`` when none is given, such as before
+            the engine connects without a ``catalog_name`` option, or when
+            ``cursor_kwargs`` set it to ``None``.
+        """
+        if self._connected:
+            return self._connection_catalog_name
+        return cast(str | None, self._connect_cursor_option("catalog_name"))
+
+    @property
+    def _ddl_schema_name(self) -> str:
+        """The schema in the location of a table that DDL leaves without one.
+
+        It is ``default_schema_name`` once the engine has connected. Before
+        that, it comes from the connection options' ``schema_name``, which
+        ``cursor_kwargs`` override, or is Athena's ``default`` database.
+        """
+        return self.default_schema_name or self._connect_cursor_option("schema_name") or "default"
 
     @classmethod
     def _reflection_schema(cls, raw_connection: PoolProxiedConnection, schema: str | None) -> str:

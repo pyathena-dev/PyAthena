@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Any
 from sqlalchemy import types
 from sqlalchemy.sql import sqltypes
 
+from pyathena.formatter import _float_literal, _non_finite_literal
 from pyathena.sqlalchemy.array import ARRAY, AthenaArray
 from pyathena.sqlalchemy.map import MAP, AthenaMap
 from pyathena.sqlalchemy.struct import STRUCT, AthenaStruct
@@ -29,6 +30,8 @@ __all__ = [
     "AthenaArray",
     "AthenaBinary",
     "AthenaDate",
+    "AthenaDouble",
+    "AthenaFloat",
     "AthenaJSON",
     "AthenaMap",
     "AthenaStruct",
@@ -46,6 +49,46 @@ class AthenaBinary(types.LargeBinary):
             return f"X'{value.hex()}'"
 
         return process
+
+
+class AthenaFloat(types.Float):  # type: ignore[type-arg]
+    """SQLAlchemy floating-point type with Athena DOUBLE literals.
+
+    The dialect adapts ``Float`` and its subclasses other than ``Double`` to
+    this type, and ``Double`` to ``AthenaDouble``.
+    """
+
+    @override
+    def literal_processor(self, dialect: Dialect) -> _LiteralProcessorType[Any]:
+        """Return a processor that renders a value as an Athena DOUBLE literal.
+
+        A float, including a subclass such as ``numpy.float64``, renders as the
+        ``repr()`` of its value, which reads back as the same double. NaN and
+        infinity, also of another real number or a ``Decimal``, render as
+        ``nan()``, ``infinity()``, and ``-infinity()``. Other values, such as an
+        ``int`` or a finite ``Decimal``, render with ``str()``.
+
+        Args:
+            dialect: The dialect rendering the value.
+
+        Returns:
+            The processor.
+        """
+
+        def process(value: Any) -> str:
+            if isinstance(value, float):
+                return _float_literal(value)
+            return _non_finite_literal(value) or str(value)
+
+        return process
+
+
+class AthenaDouble(AthenaFloat, types.Double):  # type: ignore[type-arg]
+    """SQLAlchemy double-precision type with Athena DOUBLE literals.
+
+    The dialect adapts ``Double`` and its subclasses to this type, which
+    renders literals as ``AthenaFloat`` does and is still a ``Double``.
+    """
 
 
 class AthenaJSON(types.JSON):

@@ -10,6 +10,7 @@ import sqlalchemy
 from botocore.stub import Stubber
 from sqlalchemy import select, text, types
 from sqlalchemy.ext.asyncio import create_async_engine
+from sqlalchemy.sql.ddl import CreateTable
 from sqlalchemy.sql.schema import Column, MetaData, Table
 from sqlalchemy.util.concurrency import greenlet_spawn
 
@@ -139,6 +140,24 @@ class TestAthenaAioDialect:
         finally:
             await engine.dispose()
         assert started_queries(requests) == [(expected, None)]
+
+    async def test_create_table_takes_staging_dir_from_connection(self, monkeypatch):
+        # GH-1499: the async adapter exposes the staging directory that the
+        # connection read from the environment when it was created.
+        monkeypatch.setenv("AWS_ATHENA_S3_STAGING_DIR", "s3://env-a/")
+        engine = create_async_engine(
+            "awsathena+aiorest://access_key:secret_key@athena.us-west-2.amazonaws.com/default"
+        )
+        table = Table("events", MetaData(), Column("id", types.Integer))
+        try:
+            monkeypatch.setenv("AWS_ATHENA_S3_STAGING_DIR", "s3://env-b/")
+            async with engine.connect():
+                pass
+            monkeypatch.setenv("AWS_ATHENA_S3_STAGING_DIR", "s3://env-c/")
+            ddl = str(CreateTable(table).compile(dialect=engine.dialect))
+        finally:
+            await engine.dispose()
+        assert "LOCATION 's3://env-b/default/events/'" in ddl
 
     async def test_default_schema_name_is_cursor_database(self):
         # The async adapter exposes the cursor options that decide the default schema.

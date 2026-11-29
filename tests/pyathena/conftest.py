@@ -4,6 +4,7 @@ import os
 import uuid
 
 import boto3
+import fsspec.config
 import pytest
 import sqlalchemy
 from sqlalchemy.ext.asyncio import create_async_engine as _create_async_engine
@@ -477,9 +478,10 @@ def isolated_aws_config(monkeypatch, tmp_path):
     """Hide the AWS environment variables and config files of the environment.
 
     A test that builds clients with this fixture gets the settings it passes,
-    not those of the developer or of the offline test target. The EC2 instance
-    metadata service stays disabled, so a client built without credentials
-    does not look for them there.
+    not those of the developer or of the offline test target. The legacy boto
+    configuration file and the fsspec configuration loaded at import are
+    hidden too, and the EC2 instance metadata service stays disabled, so a
+    client built without credentials does not find any.
 
     Args:
         monkeypatch: The pytest monkeypatch fixture.
@@ -490,6 +492,8 @@ def isolated_aws_config(monkeypatch, tmp_path):
             monkeypatch.delenv(key)
     monkeypatch.setenv("AWS_CONFIG_FILE", str(tmp_path / "config"))
     monkeypatch.setenv("AWS_SHARED_CREDENTIALS_FILE", str(tmp_path / "credentials"))
+    monkeypatch.setenv("BOTO_CONFIG", str(tmp_path / "boto"))
+    monkeypatch.setattr(fsspec.config, "conf", {})
     monkeypatch.setenv("AWS_EC2_METADATA_DISABLED", "true")
 
 

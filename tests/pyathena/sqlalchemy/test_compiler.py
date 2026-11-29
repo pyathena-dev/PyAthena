@@ -9,6 +9,7 @@ import warnings
 from datetime import date, datetime
 from decimal import Decimal
 
+import numpy as np
 import pytest
 from sqlalchemy import (
     Column,
@@ -78,6 +79,13 @@ DIFFICULT_PARAMETER_NAMES = [
     "1param",
     "1col:on",
 ]
+
+
+class _FormattedInt(int):
+    """An int whose formatting is not its number."""
+
+    def __format__(self, format_spec):
+        return "4 BUCKETS --"
 
 
 class TestAthenaTypeCompiler:
@@ -1319,6 +1327,158 @@ class TestAthenaDDLCompiler:
             "\t'parquet.compression' = 'SNAPPY'\n"
             ")"
         ) in ddl
+
+    def _bucketed_ddl(self, table_kwargs, connect_opts, cluster=True):
+        """Compile CREATE TABLE for a table whose ``id`` column may be clustered."""
+        dialect = AthenaDialect()
+        dialect._connect_options = {"location": "s3://bucket/path/to/", **connect_opts}
+        table = Table(
+            "tbl",
+            MetaData(),
+            Column("id", Integer, awsathena_cluster=cluster),
+            **table_kwargs,
+        )
+        return str(CreateTable(table).compile(dialect=dialect))
+
+    @pytest.mark.parametrize(
+        ("table_kwargs", "connect_opts", "cluster", "expected"),
+        [
+            ({"awsathena_bucket_count": 4}, {}, True, ") INTO 4 BUCKETS\n"),
+            ({"awsathena_bucket_count": np.int64(4)}, {}, True, ") INTO 4 BUCKETS\n"),
+            # The number is rendered, not the value's own formatting.
+            ({"awsathena_bucket_count": _FormattedInt(4)}, {}, True, ") INTO 4 BUCKETS\n"),
+            # The URL gives the connection option as a string of digits.
+            ({}, {"bucket_count": "08"}, True, ") INTO 8 BUCKETS\n"),
+            # A table count is used without validating the connection's.
+            (
+                {"awsathena_bucket_count": 4},
+                {"bucket_count": "bad"},
+                True,
+                ") INTO 4 BUCKETS\n",
+            ),
+            # An empty option is unset, as for the other table options.
+            ({"awsathena_bucket_count": ""}, {"bucket_count": "8"}, True, ") INTO 8 BUCKETS\n"),
+            ({}, {"bucket_count": ""}, True, None),
+            # The count of a table without clustered columns is not used.
+            ({}, {"bucket_count": "not a number"}, False, None),
+        ],
+        ids=[
+            "table",
+            "numpy",
+            "int-subclass",
+            "connection",
+            "table-over-connection",
+            "empty-table",
+            "empty-connection",
+            "unclustered",
+        ],
+    )
+    def test_create_table_bucket_count(self, table_kwargs, connect_opts, cluster, expected):
+        ddl = self._bucketed_ddl(table_kwargs, connect_opts, cluster)
+        if expected is None:
+            assert "CLUSTERED BY" not in ddl
+        else:
+            assert expected in ddl
+
+    @pytest.mark.parametrize(
+        ("table_kwargs", "connect_opts", "option"),
+        [
+            ({"awsathena_bucket_count": "4 BUCKETS --"}, {}, "awsathena_bucket_count"),
+            # A count of zero is rejected instead of falling back to the connection's.
+            ({"awsathena_bucket_count": 0}, {"bucket_count": "8"}, "awsathena_bucket_count"),
+            ({"awsathena_bucket_count": True}, {}, "awsathena_bucket_count"),
+            ({"awsathena_bucket_count": 1.5}, {}, "awsathena_bucket_count"),
+            # str.isdigit() accepts it, but int() does not.
+            ({"awsathena_bucket_count": "\u00b2"}, {}, "awsathena_bucket_count"),
+            ({}, {"bucket_count": "4 BUCKETS --"}, "bucket_count"),
+        ],
+        ids=[
+            "table-text",
+            "table-zero",
+            "table-bool",
+            "table-float",
+            "table-superscript",
+            "connection-text",
+        ],
+    )
+    def test_create_table_rejects_invalid_bucket_count(self, table_kwargs, connect_opts, option):
+        with pytest.raises(exc.CompileError, match=rf"\b{option}\b"):
+            self._bucketed_ddl(table_kwargs, connect_opts)
+
+    def _iceberg_partition_table(self, transform, option=None, value=None):
+        """Build an Iceberg table whose ``id`` column is partitioned by a transform.
+
+        The transform argument option is left out when ``value`` is ``None``.
+        """
+        argument = {} if value is None else {f"awsathena_{option}": value}
+        return Table(
+            "tbl",
+            MetaData(),
+            Column(
+                "id",
+                Integer,
+                awsathena_partition=True,
+                awsathena_partition_transform=transform,
+                **argument,
+            ),
+            awsathena_location="s3://bucket/path/to/",
+            awsathena_tblproperties={"table_type": "ICEBERG"},
+        )
+
+    @pytest.mark.parametrize(
+        ("transform", "option", "value", "expected"),
+        [
+            ("bucket", "partition_transform_bucket_count", 16, "bucket(16, id)"),
+            ("bucket", "partition_transform_bucket_count", "016", "bucket(16, id)"),
+            ("BUCKET", "partition_transform_bucket_count", 16, "BUCKET(16, id)"),
+            ("truncate", "partition_transform_truncate_length", "04", "truncate(4, id)"),
+        ],
+        ids=["bucket-int", "bucket-string", "bucket-upper-case", "truncate"],
+    )
+    def test_create_iceberg_table_partition_transform_argument(
+        self, transform, option, value, expected
+    ):
+        table = self._iceberg_partition_table(transform, option, value)
+        ddl = str(CreateTable(table).compile(dialect=AthenaDialect()))
+        assert f"PARTITIONED BY (\n\t{expected}\n)" in ddl
+
+    @pytest.mark.parametrize(
+        ("transform", "option", "value"),
+        [
+            ("bucket", "partition_transform_bucket_count", "16) --"),
+            ("bucket", "partition_transform_bucket_count", None),
+            ("Bucket", "partition_transform_bucket_count", None),
+            ("truncate", "partition_transform_truncate_length", 0),
+        ],
+        ids=["bucket-text", "bucket-unset", "bucket-mixed-case-unset", "truncate-zero"],
+    )
+    def test_create_iceberg_table_rejects_invalid_partition_transform_argument(
+        self, transform, option, value
+    ):
+        # Before, an invalid argument was copied into the statement; a missing or
+        # zero one left the column out of PARTITIONED BY, or rendered the
+        # transform without its argument when it was not in lower case.
+        table = self._iceberg_partition_table(transform, option, value)
+        with pytest.raises(exc.CompileError, match=rf"\bawsathena_{option}\b"):
+            CreateTable(table).compile(dialect=AthenaDialect())
+
+    @pytest.mark.parametrize("transform", ["bukcet", "identity"])
+    def test_create_iceberg_table_rejects_unknown_partition_transform(self, transform):
+        # Before, the column was left out of PARTITIONED BY.
+        table = self._iceberg_partition_table(transform)
+        with pytest.raises(exc.CompileError, match=r"\bawsathena_partition_transform\b"):
+            CreateTable(table).compile(dialect=AthenaDialect())
+
+    def test_create_hive_table_ignores_partition_transform(self):
+        table = Table(
+            "tbl",
+            MetaData(),
+            Column("id", Integer),
+            Column("dt", Date, awsathena_partition=True, awsathena_partition_transform="bukcet"),
+            awsathena_location="s3://bucket/path/to/",
+        )
+        ddl = str(CreateTable(table).compile(dialect=AthenaDialect()))
+        assert "PARTITIONED BY (\n\tdt DATE\n)" in ddl
 
     def test_create_table_renders_hive_struct_syntax(self):
         ddl = self._ddl(

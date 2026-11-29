@@ -11,13 +11,22 @@ import pickle
 from datetime import datetime
 from types import MappingProxyType
 
+import botocore.session
 import pytest
+from botocore import xform_name
 
 from pyathena.filesystem.s3_object import (
+    S3Bucket,
+    S3CommonPrefix,
     S3CompleteMultipartUpload,
     S3CopyObject,
+    S3DeletedObject,
     S3DeleteError,
     S3DeleteObject,
+    S3DeleteResult,
+    S3ListMultipartUploadsPage,
+    S3ListObjectsPage,
+    S3ListObjectVersionsPage,
     S3Metadata,
     S3MultipartUpload,
     S3MultipartUploadPart,
@@ -27,6 +36,7 @@ from pyathena.filesystem.s3_object import (
     S3ObjectVersion,
     S3Owner,
     S3PutObject,
+    S3RestoreStatus,
     S3StorageClass,
 )
 from pyathena.filesystem.s3_path import S3Path
@@ -188,23 +198,78 @@ class TestS3Object:
         actual["name"] = "renamed"
         assert expected.name == "test-bucket/path/to/object"
 
-    def test_copy_method_copies_metadata(self):
-        # GH-1382: the user metadata of a copy is its own.
+    @pytest.mark.parametrize("func", [copy.copy, lambda obj: obj.copy()], ids=["copy", "method"])
+    def test_copy_method_copies_metadata(self, func):
+        # GH-1382: the user metadata of a copy is its own; GH-1527: also of
+        # copy.copy().
         expected = S3Object(
             init={"Metadata": {"k": "v"}},
             type=S3ObjectType.S3_OBJECT_TYPE_FILE,
             bucket="test-bucket",
             key="path/to/object",
         )
-        actual = expected.copy()
+        actual = func(expected)
         actual["metadata"]["k"] = "changed"
         assert expected["metadata"] == {"k": "v"}
         # Also a mapping that copy.copy() cannot copy.
         backing = {"k": "v"}
         expected["metadata"] = MappingProxyType(backing)
-        actual = expected.copy()
+        actual = func(expected)
         backing["k"] = "changed"
         assert actual["metadata"] == {"k": "v"}
+
+    def test_init_without_response(self):
+        # GH-1527: S3Object() and fromkeys() work, with the fields that the
+        # constructor sets for an empty response.
+        defaults = {
+            "content_length": 0,
+            "name": None,
+            "size": 0,
+            "storage_class": S3StorageClass.S3_STORAGE_CLASS_STANDARD,
+        }
+        assert S3Object() == defaults
+        actual = S3Object.fromkeys(["x"], "v")
+        assert isinstance(actual, S3Object)
+        assert actual == {**defaults, "x": "v"}
+
+    def test_to_api_repr_copies_metadata(self):
+        # GH-1527: the parameters do not share the metadata of the entry.
+        entry = S3Object(init={"Metadata": {"k": "v"}}, bucket="b", key="k")
+        entry.to_api_repr()["Metadata"]["k"] = "changed"
+        assert entry["metadata"] == {"k": "v"}
+
+    @pytest.mark.parametrize(
+        ("build", "keys"),
+        [
+            (
+                lambda: S3Object.from_metadata(S3Metadata({"ETag": '"e"'}, path=S3Path("b", "k"))),
+                {"bucket", "content_length", "etag", "key", "metadata", "name", "size"},
+            ),
+            (lambda: S3Object.directory("b", "d"), None),
+            (lambda: S3Object.from_bucket(S3Bucket("b")), None),
+            (S3Object.root, None),
+        ],
+        ids=["from_metadata", "directory", "from_bucket", "root"],
+    )
+    def test_entry_keys(self, build, keys):
+        # GH-1527: the keys of the entries. An entry from HeadObject leaves out
+        # the fields that the response does not have, while the entries of
+        # directories, buckets and the root have every field of an object,
+        # None where they have no value, so that entry["etag"] does not raise
+        # KeyError (GH-1382).
+        common = {"storage_class", "type", "version_id"}
+        if keys is None:
+            keys = {
+                "bucket",
+                "content_length",
+                "content_type",
+                "etag",
+                "key",
+                "last_modified",
+                "name",
+                "size",
+            }
+        assert build().keys() == keys | common
 
     @pytest.mark.parametrize(
         "listed",
@@ -446,6 +511,7 @@ class TestS3PutObject:
             "sse_kms_encryption_context",
             "bucket_key_enabled",
             "request_charged",
+            "size",
         }
 
     def test_equality(self):
@@ -714,6 +780,38 @@ _CHECKSUMS = {
 }
 
 
+_S3_MODEL = botocore.session.get_session().get_service_model("s3")
+
+
+def _output_members(operation, *path):
+    """Return the members of an output shape of an S3 operation, or of a shape nested in it.
+
+    Args:
+        operation: The name of the operation, such as ``HeadObject``.
+        *path: The members to follow, such as ``"Contents"``; a list
+            follows to its member shape.
+
+    Returns:
+        The names of the members.
+    """
+    shape = _S3_MODEL.operation_model(operation).output_shape
+    for name in path:
+        shape = shape.members[name]
+        if shape.type_name == "list":
+            shape = shape.member
+    return set(shape.members)
+
+
+# The members whose field names differ from botocore's xform_name(), such as
+# e_tag for ETag.
+_FIELD_NAMES = {
+    "ETag": "etag",
+    "SSEKMSKeyId": "sse_kms_key_id",
+    "SSEKMSEncryptionContext": "sse_kms_encryption_context",
+    **_CHECKSUMS,
+}
+
+
 @pytest.mark.parametrize(
     ("model", "result_key"),
     [
@@ -733,6 +831,191 @@ def test_checksums(model, result_key):
         name: f"value of {key}" for key, name in _CHECKSUMS.items()
     }
     assert actual.checksum_type == "FULL_OBJECT"
+
+
+@pytest.mark.parametrize(
+    ("model", "members", "omitted"),
+    [
+        # Metadata is the mapping of the model; ExpiresString is the member
+        # that botocore adds for an Expires header that it cannot parse.
+        (S3Metadata, _output_members("HeadObject") | {"ExpiresString"}, {"Metadata"}),
+        (S3PutObject, _output_members("PutObject"), set()),
+        (S3DeleteObject, _output_members("DeleteObject"), set()),
+        (S3ObjectSummary, _output_members("ListObjectsV2", "Contents"), set()),
+        (
+            S3ObjectVersion,
+            _output_members("ListObjectVersions", "Versions")
+            | _output_members("ListObjectVersions", "DeleteMarkers"),
+            set(),
+        ),
+        (
+            S3Bucket,
+            _output_members("ListBuckets", "Buckets") | _output_members("HeadBucket"),
+            set(),
+        ),
+        # The path holds the key and the version ID of these entries.
+        (S3DeletedObject, _output_members("DeleteObjects", "Deleted"), {"Key", "VersionId"}),
+        (S3DeleteError, _output_members("DeleteObjects", "Errors"), {"Key", "VersionId"}),
+        (S3MultipartUpload, _output_members("ListMultipartUploads", "Uploads"), set()),
+        (S3RestoreStatus, _output_members("ListObjectsV2", "Contents", "RestoreStatus"), set()),
+        # The pages and the result of DeleteObjects omit the echoes of their
+        # requests; the bucket is given to their constructors.
+        (
+            S3ListObjectsPage,
+            _output_members("ListObjectsV2"),
+            {"Contents", "Name", "Prefix", "Delimiter", "MaxKeys", "EncodingType"}
+            | {"ContinuationToken", "StartAfter"},
+        ),
+        (
+            S3ListObjectVersionsPage,
+            _output_members("ListObjectVersions"),
+            {"Name", "Prefix", "Delimiter", "MaxKeys", "EncodingType", "KeyMarker"}
+            | {"VersionIdMarker"},
+        ),
+        (
+            S3ListMultipartUploadsPage,
+            _output_members("ListMultipartUploads"),
+            {"Prefix", "Delimiter", "MaxUploads", "EncodingType", "KeyMarker", "UploadIdMarker"},
+        ),
+        (S3DeleteResult, _output_members("DeleteObjects"), set()),
+        # The checksums of the results of copies are in CopyObjectResult.
+        (S3CopyObject, _output_members("CopyObject", "CopyObjectResult"), set()),
+        (S3CompleteMultipartUpload, _output_members("CompleteMultipartUpload"), set()),
+    ],
+    ids=lambda value: value.__name__ if isinstance(value, type) else None,
+)
+def test_models_have_the_response_fields(model, members, omitted):
+    # GH-1527: the models keep the fields that botocore returns for their
+    # entries and responses (GH-1383 for the checksums), as fields named
+    # after them. A library comparison, as "as botocore defines them" is the
+    # contract; the members that a model holds in another form are omitted.
+    # A botocore version that adds a member fails this test until the model
+    # keeps it.
+    fields = {f.name for f in dataclasses.fields(model)}
+    expected = {_FIELD_NAMES.get(m, xform_name(m)) for m in members - omitted}
+    assert expected <= fields, sorted(expected - fields)
+
+
+_NOW = datetime(2026, 1, 1)
+
+
+@pytest.mark.parametrize(
+    ("build", "expected"),
+    [
+        (
+            lambda: S3Metadata(
+                {
+                    "ExpiresString": "never",
+                    "Restore": 'ongoing-request="true"',
+                    "ArchiveStatus": "ARCHIVE_ACCESS",
+                    "PartsCount": 3,
+                    "ReplicationStatus": "COMPLETED",
+                    "TagCount": 2,
+                    "SSECustomerKeyMD5": "md5",
+                    "RequestCharged": "requester",
+                    "AcceptRanges": "bytes",
+                    "MissingMeta": 1,
+                    "ContentRange": "bytes 0-1/2",
+                    "DeleteMarker": False,
+                    "ObjectLockEventHold": "ON",
+                    "ObjectLockEventHoldDurationDays": 1,
+                    "ObjectLockEventHoldDurationYears": 2,
+                }
+            ),
+            {
+                "expires": None,
+                "expires_string": "never",
+                "restore": 'ongoing-request="true"',
+                "archive_status": "ARCHIVE_ACCESS",
+                "parts_count": 3,
+                "replication_status": "COMPLETED",
+                "tag_count": 2,
+                "sse_customer_key_md5": "md5",
+                "request_charged": "requester",
+                "accept_ranges": "bytes",
+                "missing_meta": 1,
+                "content_range": "bytes 0-1/2",
+                "delete_marker": False,
+                "object_lock_event_hold": "ON",
+                "object_lock_event_hold_duration_days": 1,
+                "object_lock_event_hold_duration_years": 2,
+            },
+        ),
+        (lambda: S3PutObject({"Size": 4}), {"size": 4}),
+        (lambda: S3DeleteObject({"RequestCharged": "requester"}), {"request_charged": "requester"}),
+        (
+            lambda: S3ObjectSummary.from_response(
+                "b",
+                {
+                    "Key": "k",
+                    "Owner": {"ID": "i"},
+                    "RestoreStatus": {"IsRestoreInProgress": False, "RestoreExpiryDate": _NOW},
+                },
+            ),
+            {"owner": S3Owner({"ID": "i"}), "restore_status": S3RestoreStatus(False, _NOW)},
+        ),
+        (
+            lambda: S3ObjectVersion(
+                "b", False, {"Key": "k", "RestoreStatus": {"IsRestoreInProgress": True}}
+            ),
+            {"restore_status": S3RestoreStatus(True)},
+        ),
+        (lambda: S3ObjectSummary.from_response("b", {"Key": "k"}), {"restore_status": None}),
+        (
+            lambda: S3ListMultipartUploadsPage.from_response(
+                "b", {"CommonPrefixes": [{"Prefix": "p/"}], "RequestCharged": "requester"}
+            ),
+            {"common_prefixes": (S3CommonPrefix("b", "p/"),), "request_charged": "requester"},
+        ),
+        (
+            lambda: S3ListObjectsPage.from_response("b", {"RequestCharged": "requester"}),
+            {"request_charged": "requester"},
+        ),
+        (
+            lambda: S3ListObjectVersionsPage.from_response("b", {"RequestCharged": "requester"}),
+            {"request_charged": "requester"},
+        ),
+        (
+            lambda: S3DeleteResult.from_response("b", {"RequestCharged": "requester"}),
+            {"request_charged": "requester"},
+        ),
+    ],
+    ids=[
+        "head_object",
+        "put_object",
+        "delete_object",
+        "list_objects",
+        "list_object_versions",
+        "no_restore_status",
+        "list_multipart_uploads",
+        "list_objects_page",
+        "list_object_versions_page",
+        "delete_objects",
+    ],
+)
+def test_models_read_the_response_fields(build, expected):
+    # GH-1527: the fields that the models used to drop are read from the
+    # responses, such as the ExpiresString that botocore returns with an
+    # Expires header, the only field that holds one it cannot parse.
+    actual = build()
+    assert {name: getattr(actual, name) for name in expected} == expected
+
+
+@pytest.mark.parametrize(
+    ("model", "args", "added"),
+    [
+        (S3Metadata, ({"ExpiresString": "never"},), "expires_string"),
+        (S3PutObject, ({"Size": 4},), "size"),
+        (S3DeleteObject, ({"RequestCharged": "requester"},), "request_charged"),
+        (S3ObjectVersion, ("b", False, {"Key": "k"}), "restore_status"),
+    ],
+)
+def test_pickle_without_added_field(model, args, added):
+    # GH-1527: an instance pickled before a field was added restores with
+    # the field None.
+    instance = model(*args)
+    del vars(instance)[added]
+    assert getattr(pickle.loads(pickle.dumps(instance)), added) is None
 
 
 @pytest.mark.parametrize("model", [S3PutObject, S3MultipartUpload])
@@ -772,3 +1055,22 @@ def test_models_set_every_field(model, args):
     for restored in (copy.copy(actual), pickle.loads(pickle.dumps(actual))):
         assert type(restored) is model
         assert vars(restored) == vars(actual)
+
+
+def test_delete_result_compares_as_before():
+    # GH-1527: the delete marker fields and RequestCharged take no part in
+    # the equality of results, so that a result built from the paths, as
+    # before they were kept, equals the result of the response.
+    path = S3Path("b", "k")
+    actual = S3DeleteResult.from_response(
+        "b",
+        {"Deleted": [{"Key": "k", "DeleteMarker": True}], "RequestCharged": "requester"},
+    )
+    assert actual == S3DeleteResult("b", (path,))
+    assert actual.deleted_objects == (S3DeletedObject(path, True),)
+    # A replaced field is taken as given.
+    assert dataclasses.replace(actual, deleted=()).deleted == ()
+    # Nor does RequestCharged distinguish the listing pages, as keys too.
+    charged = {"RequestCharged": "requester"}
+    for page in (S3ListObjectsPage, S3ListObjectVersionsPage, S3ListMultipartUploadsPage):
+        assert page.from_response("b", charged) in {page.from_response("b", {})}

@@ -302,7 +302,9 @@ blocks them:
   copies and their annotation copies, the DeleteObjects batches of `_rm()`, and the
   range reads and parts of the files of `open()` and `open_async()`. A file or a copy
   runs at most its own `max_workers` requests at once, and all of them together run at
-  most the `max_workers` of the filesystem.
+  most the `max_workers` of the filesystem. A request submitted from a thread of the
+  request pool runs in that thread without counting toward the limit of its file or
+  copy.
 
 `max_workers` defaults to the `max_pool_connections` of the S3 client, 10 unless
 configured, as for `S3FileSystem`.
@@ -426,8 +428,12 @@ async with await fs.open_async("s3://my-bucket/data/file.bin", "rb") as f:
 ```
 
 - A read splits the requested range into ranges of the block size, and reads them in
-  parallel. When a range fails, the reads that have not finished are cancelled, and the
-  running ones make no further attempt. The file has no read cache.
+  parallel, or reads it in one request if the block size is not positive. When a range
+  fails, the reads that have not finished are cancelled, and the running ones make no
+  further attempt. The file has no read cache, and the `cache_type` and `cache_options`
+  arguments of `open_async()` are not used.
+- Only `read()` reads. `readline()`, `readlines()`, `readuntil()`, `readinto()`,
+  `readinto1()`, and iteration raise `io.UnsupportedOperation`.
 - A write uploads each full block as a part of a multipart upload, with at most
   `max_workers` parts, including the parts copied from the existing object in an
   append, in flight. A write that would upload another part awaits one of them, so the
@@ -452,6 +458,14 @@ async with await fs.open_async("s3://my-bucket/data/file.bin", "rb") as f:
   the multipart upload incomplete; the close still does not wait forever.
 - Closing a file, or leaving its `async with` block, waits for its range reads, commit,
   and abort, also if the task is cancelled, and raises the cancellation after they end.
+  A close while another task closes the file waits for that close, also if the task is
+  cancelled, and raises its error, if any, unless the task was cancelled. Leaving the
+  `async with` block of a file opened for writing with an exception meanwhile does not
+  wait for that close: it aborts the upload unless its commit has begun, as without the
+  other close, and returns at once if the file is already closed.
+- An unpickled file is an `AioS3StreamedFile` with the same `max_workers`. Unpickling it
+  looks up the object, which can send a request and block; in a coroutine, unpickle it
+  in a thread, such as with `asyncio.to_thread()`.
 - A file opened for writing must be closed with `await f.close()` or an `async with`
   block. A file that is garbage collected before it is closed or its commit has begun
   is not committed: it emits a `ResourceWarning`, and its multipart upload is aborted.

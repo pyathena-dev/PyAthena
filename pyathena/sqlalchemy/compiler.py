@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
-import os
+import operator
 import re
 from collections.abc import Mapping
 from itertools import product
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, ClassVar, cast
 
 from sqlalchemy import exc, select, type_coerce, types, util
 from sqlalchemy.sql import operators, visitors
@@ -32,7 +32,6 @@ from sqlalchemy.sql.elements import (
 from sqlalchemy.sql.schema import Column
 from sqlalchemy.sql.selectable import CompoundSelect, ScalarSelect
 
-from pyathena.connection import Connection
 from pyathena.model import (
     AthenaFileFormat,
     AthenaPartitionTransform,
@@ -1264,6 +1263,15 @@ class AthenaDDLCompiler(DDLCompiler):
         https://docs.aws.amazon.com/athena/latest/ug/create-table.html
     """
 
+    # The column option that gives the argument of each Iceberg partition
+    # transform that takes one.
+    _PARTITION_TRANSFORM_ARGUMENTS: ClassVar[Mapping[str, str]] = {
+        AthenaPartitionTransform.PARTITION_TRANSFORM_BUCKET: "partition_transform_bucket_count",
+        AthenaPartitionTransform.PARTITION_TRANSFORM_TRUNCATE: (
+            "partition_transform_truncate_length"
+        ),
+    }
+
     @property  # type: ignore[explicit-override]  # python/mypy#15900
     @override
     def preparer(self) -> IdentifierPreparer:
@@ -1367,67 +1375,96 @@ class AthenaDDLCompiler(DDLCompiler):
             return [self._get_property_specification(k, v) for k, v in properties.items()]
         return [properties]
 
+    def _get_table_option(
+        self, name: str, dialect_opts: _DialectArgDict, connect_opts: Mapping[str, Any]
+    ) -> Any:
+        """Return a table option: the table's ``awsathena_<name>``, else the connection's.
+
+        A table option that is unset or empty, such as ``""`` or ``{}``, falls back
+        to the connection option of the same name.
+
+        Args:
+            name: The option name without the ``awsathena_`` prefix.
+            dialect_opts: The table's ``awsathena_*`` dialect options.
+            connect_opts: The connection options, used for unset dialect options.
+
+        Returns:
+            The option value, or ``None`` when neither gives one.
+        """
+        return dialect_opts[name] or connect_opts.get(name)
+
+    def _get_positive_integer(self, name: str, value: Any) -> int:
+        """Convert an integer DDL option to the number written into the statement.
+
+        Args:
+            name: The option name to report in the error.
+            value: A positive integer of any integer type except ``bool``, or a
+                string of ASCII decimal digits, the form that the connection URL
+                gives.
+
+        Returns:
+            The positive integer, as an ``int``.
+
+        Raises:
+            exc.CompileError: If the value is anything else, including ``None``.
+        """
+        if isinstance(value, str):
+            number = int(value) if value.isascii() and value.isdigit() else 0
+        elif isinstance(value, bool):
+            number = 0
+        else:
+            try:
+                number = operator.index(value)
+            except TypeError:
+                number = 0
+        if number <= 0:
+            raise exc.CompileError(f"`{name}` must be a positive integer, not {value!r}")
+        return number
+
     def _get_bucket_count(
         self, dialect_opts: _DialectArgDict, connect_opts: Mapping[str, Any]
-    ) -> str | None:
-        if dialect_opts["bucket_count"]:
-            bucket_count = dialect_opts["bucket_count"]
-        elif connect_opts:
-            bucket_count = connect_opts.get("bucket_count")
-        else:
-            bucket_count = None
-        return cast(str, bucket_count) if bucket_count is not None else None
+    ) -> int | None:
+        """Return the number of buckets of a clustered table.
 
-    def _get_file_format(
-        self, dialect_opts: _DialectArgDict, connect_opts: Mapping[str, Any]
-    ) -> str | None:
-        if dialect_opts["file_format"]:
-            file_format = dialect_opts["file_format"]
-        elif connect_opts:
-            file_format = connect_opts.get("file_format")
-        else:
-            file_format = None
-        return cast(str | None, file_format)
+        A table ``awsathena_bucket_count`` that is set is used, and validated,
+        even when it is falsy such as ``0``; otherwise the connection's
+        ``bucket_count`` is. ``None`` and ``""`` leave an option unset.
+
+        Args:
+            dialect_opts: The table's ``awsathena_*`` dialect options.
+            connect_opts: The connection options.
+
+        Returns:
+            The number of buckets, or ``None`` when neither option is set.
+
+        Raises:
+            exc.CompileError: If the option used is not a positive integer.
+        """
+        for name, value in (
+            ("awsathena_bucket_count", dialect_opts["bucket_count"]),
+            ("bucket_count", connect_opts.get("bucket_count")),
+        ):
+            if value is not None and not (isinstance(value, str) and not value):
+                return self._get_positive_integer(name, value)
+        return None
 
     def _get_file_format_specification(
         self, dialect_opts: _DialectArgDict, connect_opts: Mapping[str, Any]
     ) -> str:
-        file_format = self._get_file_format(dialect_opts, connect_opts)
+        file_format = self._get_table_option("file_format", dialect_opts, connect_opts)
         text = []
         if file_format:
             text.append(f"STORED AS {file_format}")
         return "\n".join(text)
 
-    def _get_row_format(
-        self, dialect_opts: _DialectArgDict, connect_opts: Mapping[str, Any]
-    ) -> str | None:
-        if dialect_opts["row_format"]:
-            row_format = dialect_opts["row_format"]
-        elif connect_opts:
-            row_format = connect_opts.get("row_format")
-        else:
-            row_format = None
-        return cast(str | None, row_format)
-
     def _get_row_format_specification(
         self, dialect_opts: _DialectArgDict, connect_opts: Mapping[str, Any]
     ) -> str:
-        row_format = self._get_row_format(dialect_opts, connect_opts)
+        row_format = self._get_table_option("row_format", dialect_opts, connect_opts)
         text = []
         if row_format:
             text.append(f"ROW FORMAT {row_format}")
         return "\n".join(text)
-
-    def _get_serde_properties(
-        self, dialect_opts: _DialectArgDict, connect_opts: Mapping[str, Any]
-    ) -> str | dict[str, Any] | None:
-        if dialect_opts["serdeproperties"]:
-            serde_properties = dialect_opts["serdeproperties"]
-        elif connect_opts:
-            serde_properties = connect_opts.get("serdeproperties")
-        else:
-            serde_properties = None
-        return cast(str | None, serde_properties)
 
     def _get_serde_properties_specification(
         self, dialect_opts: _DialectArgDict, connect_opts: Mapping[str, Any]
@@ -1444,7 +1481,7 @@ class AthenaDDLCompiler(DDLCompiler):
             The WITH SERDEPROPERTIES clause, or an empty string if there are no
             properties.
         """
-        serde_properties = self._get_serde_properties(dialect_opts, connect_opts)
+        serde_properties = self._get_table_option("serdeproperties", dialect_opts, connect_opts)
         text = []
         if serde_properties:
             text.append("WITH SERDEPROPERTIES (")
@@ -1452,29 +1489,8 @@ class AthenaDDLCompiler(DDLCompiler):
             text.append(")")
         return "\n".join(text)
 
-    @staticmethod
-    def _get_cursor_option(
-        connect_opts: Mapping[str, Any], name: str, connection_value: Any
-    ) -> Any:
-        """Return an option of the cursor that runs the statement.
-
-        The connection's ``cursor_kwargs`` override the connection's value, as
-        they do for the cursors that run SQLAlchemy statements.
-
-        Args:
-            connect_opts: The dialect connection options.
-            name: The cursor option name.
-            connection_value: The connection's value of the option.
-
-        Returns:
-            The value from ``cursor_kwargs``, or ``connection_value`` without one.
-        """
-        cursor_kwargs = cast(Mapping[str, Any], connect_opts.get("cursor_kwargs") or {})
-        return cursor_kwargs.get(name, connection_value)
-
-    @classmethod
-    def _is_s3_tables_catalog(cls, connect_opts: Mapping[str, Any]) -> bool:
-        """Return whether the connection targets an Amazon S3 Tables catalog.
+    def _is_s3_tables_catalog(self) -> bool:
+        """Return whether the engine's connections target an Amazon S3 Tables catalog.
 
         S3 Tables are queried by setting the connection ``catalog_name`` to
         ``s3tablescatalog/<table-bucket>`` and using the namespace as the table
@@ -1483,19 +1499,11 @@ class AthenaDDLCompiler(DDLCompiler):
         must be selected at the connection level. Such tables use managed
         storage, so their CREATE TABLE statement must omit the LOCATION clause.
 
-        Args:
-            connect_opts: The dialect connection options.
-
         Returns:
-            True if the cursor's ``catalog_name``, which ``cursor_kwargs`` can
-            override, names an S3 Tables catalog.
+            True if the dialect's ``default_catalog_name`` names an S3 Tables
+            catalog.
         """
-        if not connect_opts:
-            return False
-        catalog = (
-            cls._get_cursor_option(connect_opts, "catalog_name", connect_opts.get("catalog_name"))
-            or ""
-        )
+        catalog = cast("AthenaDialect", self.dialect).default_catalog_name or ""
         # Athena resolves catalog names case-insensitively.
         return catalog.lower().startswith(S3_TABLES_CATALOG_PREFIX)
 
@@ -1512,7 +1520,7 @@ class AthenaDDLCompiler(DDLCompiler):
             True if the ``table_type`` property is ``ICEBERG``, compared
             case-insensitively. Other properties do not affect the result.
         """
-        properties = self._get_table_properties(dialect_opts, connect_opts)
+        properties = self._get_table_option("tblproperties", dialect_opts, connect_opts)
         if not properties:
             return False
         if isinstance(properties, dict):
@@ -1554,28 +1562,6 @@ class AthenaDDLCompiler(DDLCompiler):
                 "remove the dialect keyword argument `awsathena_location`"
             )
 
-    @classmethod
-    def _get_s3_staging_dir(cls, connect_opts: Mapping[str, Any]) -> str | None:
-        """Return the S3 staging directory of the cursor that runs the statement.
-
-        The connection falls back to the ``AWS_ATHENA_S3_STAGING_DIR``
-        environment variable when ``s3_staging_dir`` is not given, and
-        ``cursor_kwargs`` override the connection's value.
-
-        Args:
-            connect_opts: The dialect connection options.
-
-        Returns:
-            The staging directory, or ``None`` when the cursor has none.
-        """
-        s3_staging_dir = connect_opts.get("s3_staging_dir")
-        if s3_staging_dir is None:
-            s3_staging_dir = os.getenv(Connection._ENV_S3_STAGING_DIR)
-        return (
-            cast(str | None, cls._get_cursor_option(connect_opts, "s3_staging_dir", s3_staging_dir))
-            or None
-        )
-
     def _get_table_location(
         self, table: Table, dialect_opts: _DialectArgDict, connect_opts: Mapping[str, Any]
     ) -> str | None:
@@ -1583,11 +1569,11 @@ class AthenaDDLCompiler(DDLCompiler):
 
         The dialect keyword argument ``awsathena_location`` gives the location.
         Without it, the location is ``<base>/<schema>/<table>/``, where the base
-        is the ``location`` connection option or the S3 staging directory, and
-        the schema is the table's schema after the ``schema_translate_map``.
-        For a table left without a schema, or mapped to ``None``, it is the
-        dialect's default schema: the database that the engine's first
-        connection runs unqualified statements in.
+        is the ``location`` connection option or the dialect's
+        ``default_s3_staging_dir``, and the schema is the table's schema after
+        the ``schema_translate_map``. For a table left without a schema, or
+        mapped to ``None``, it is the dialect's default schema: the database
+        that the engine's first connection runs unqualified statements in.
         Before the engine connects, the dialect has no default schema, so a
         table left without a schema uses the ``schema_name`` of the connection
         options, taken from ``cursor_kwargs`` over the connection, or Athena's
@@ -1601,12 +1587,13 @@ class AthenaDDLCompiler(DDLCompiler):
         Returns:
             The location, or ``None`` when no option gives one.
         """
+        dialect = cast("AthenaDialect", self.dialect)
         if dialect_opts["location"]:
             location = cast(str, dialect_opts["location"])
             location += "/" if not location.endswith("/") else ""
-        elif connect_opts:
-            base_location = cast(str | None, connect_opts.get("location")) or (
-                self._get_s3_staging_dir(connect_opts)
+        else:
+            base_location = (
+                cast(str | None, connect_opts.get("location")) or dialect.default_s3_staging_dir
             )
             if not base_location:
                 return None
@@ -1617,17 +1604,8 @@ class AthenaDDLCompiler(DDLCompiler):
             # The location of a table left without a schema, or mapped to None,
             # names the default schema; SQLAlchemy qualifies a None target with
             # the same name.
-            schema = (
-                schema
-                or self.dialect.default_schema_name
-                or self._get_cursor_option(
-                    connect_opts, "schema_name", connect_opts.get("schema_name")
-                )
-                or "default"
-            )
+            schema = schema or dialect._ddl_schema_name
             location = f"{base_location}{schema}/{table.name}/"
-        else:
-            location = None
         return location
 
     def _get_table_location_specification(
@@ -1640,35 +1618,14 @@ class AthenaDDLCompiler(DDLCompiler):
         else:
             if connect_opts:
                 raise exc.CompileError(
-                    "`location` or `s3_staging_dir` parameter is required in the connection string"
+                    "The table needs a location: specify `awsathena_location`, the "
+                    "`location` connection option, or an S3 staging directory"
                 )
             raise exc.CompileError(
                 "The location of the table should be specified "
                 "by the dialect keyword argument `awsathena_location`"
             )
         return "\n".join(text)
-
-    def _get_table_properties(
-        self, dialect_opts: _DialectArgDict, connect_opts: Mapping[str, Any]
-    ) -> dict[str, str] | str | None:
-        if dialect_opts["tblproperties"]:
-            table_properties = cast(str, dialect_opts["tblproperties"])
-        elif connect_opts:
-            table_properties = cast(str, connect_opts.get("tblproperties"))
-        else:
-            table_properties = None
-        return table_properties
-
-    def _get_compression(
-        self, dialect_opts: _DialectArgDict, connect_opts: Mapping[str, Any]
-    ) -> str | None:
-        if dialect_opts["compression"]:
-            compression = cast(str, dialect_opts["compression"])
-        elif connect_opts:
-            compression = cast(str, connect_opts.get("compression"))
-        else:
-            compression = None
-        return compression
 
     def _get_compression_property(
         self, dialect_opts: _DialectArgDict, connect_opts: Mapping[str, Any]
@@ -1690,8 +1647,8 @@ class AthenaDDLCompiler(DDLCompiler):
             The property name, or ``None`` if neither the file format nor the row
             format is set.
         """
-        file_format = self._get_file_format(dialect_opts, connect_opts)
-        row_format = self._get_row_format(dialect_opts, connect_opts)
+        file_format = self._get_table_option("file_format", dialect_opts, connect_opts)
+        row_format = self._get_table_option("row_format", dialect_opts, connect_opts)
         if not file_format and not row_format:
             return None
         if file_format and AthenaFileFormat.is_parquet(file_format):
@@ -1722,8 +1679,8 @@ class AthenaDDLCompiler(DDLCompiler):
         Returns:
             The TBLPROPERTIES clause, or an empty string if there are no properties.
         """
-        properties = self._get_table_properties(dialect_opts, connect_opts)
-        compression = self._get_compression(dialect_opts, connect_opts)
+        properties = self._get_table_option("tblproperties", dialect_opts, connect_opts)
+        compression = self._get_table_option("compression", dialect_opts, connect_opts)
         key = self._get_compression_property(dialect_opts, connect_opts) if compression else None
         if key and isinstance(properties, dict):
             properties = {k: v for k, v in properties.items() if str(k) != key}
@@ -1788,25 +1745,25 @@ class AthenaDDLCompiler(DDLCompiler):
         partition_transform = column_dialect_opts["partition_transform"]
 
         column_name = self.preparer.format_column(column)
-        transform_column = None
 
         partitions = []
 
         if partition_transform:
-            if AthenaPartitionTransform.is_valid(partition_transform):
-                if partition_transform == AthenaPartitionTransform.PARTITION_TRANSFORM_BUCKET:
-                    bucket_count = column_dialect_opts["partition_transform_bucket_count"]
-                    if bucket_count:
-                        transform_column = f"{bucket_count}, {column_name}"
-                elif partition_transform == AthenaPartitionTransform.PARTITION_TRANSFORM_TRUNCATE:
-                    truncate_length = column_dialect_opts["partition_transform_truncate_length"]
-                    if truncate_length:
-                        transform_column = f"{truncate_length}, {column_name}"
-                else:
-                    transform_column = column_name
-
-                if transform_column:
-                    partitions.append(f"\t{partition_transform}({transform_column})")
+            if not AthenaPartitionTransform.is_valid(partition_transform):
+                raise exc.CompileError(
+                    "`awsathena_partition_transform` is not a supported partition transform: "
+                    f"{partition_transform!r}"
+                )
+            # is_valid() ignores case, so the transform is looked up in lower case.
+            option = self._PARTITION_TRANSFORM_ARGUMENTS.get(partition_transform.lower())
+            if option:
+                argument = self._get_positive_integer(
+                    f"awsathena_{option}", column_dialect_opts[option]
+                )
+                transform_column = f"{argument}, {column_name}"
+            else:
+                transform_column = column_name
+            partitions.append(f"\t{partition_transform}({transform_column})")
         else:
             partitions.append(f"\t{column_name}")
 
@@ -1885,8 +1842,11 @@ class AthenaDDLCompiler(DDLCompiler):
             text.append(",\n".join(partitions))
             text.append(")")
 
-        bucket_count = self._get_bucket_count(dialect_opts, connect_opts)
-        if buckets and bucket_count:
+        try:
+            bucket_count = self._get_bucket_count(dialect_opts, connect_opts) if buckets else None
+        except exc.CompileError as e:
+            raise exc.CompileError(f"(in table '{table.description}'): {e.args[0]}") from e
+        if bucket_count:
             text.append("CLUSTERED BY (")
             text.append(",\n".join(buckets))
             text.append(f") INTO {bucket_count} BUCKETS")
@@ -1899,7 +1859,7 @@ class AthenaDDLCompiler(DDLCompiler):
         dialect_opts: _DialectArgDict = table.dialect_options["awsathena"]
         dialect = cast("AthenaDialect", self.dialect)
         connect_opts = dialect._connect_options
-        if self._is_s3_tables_catalog(connect_opts):
+        if self._is_s3_tables_catalog():
             # S3 Tables are managed Iceberg tables: ROW FORMAT, SERDEPROPERTIES,
             # STORED AS, and LOCATION are not accepted, so emit only TBLPROPERTIES.
             self._validate_s3_tables_create_table(dialect_opts, connect_opts)
