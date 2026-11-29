@@ -429,6 +429,11 @@ class Connection(Generic[ConnectionCursor]):
             if profile.name in self._engine_profile_overrides:
                 raise ProgrammingError(f"Engine profile {profile.name!r} is given more than once.")
             self._engine_profile_overrides[profile.name] = profile
+        # The engine profile of each workgroup that _resolve_engine_profile()
+        # looked up, keyed by workgroup name.
+        self._engine_profiles: dict[str, EngineProfile] = {}
+        self._engine_profiles_lock = threading.Lock()
+
         if self.s3_staging_dir and not self.s3_staging_dir.endswith("/"):
             self.s3_staging_dir = f"{self.s3_staging_dir}/"
 
@@ -503,16 +508,16 @@ class Connection(Generic[ConnectionCursor]):
         """Return the profile of the engine that a query on a workgroup runs on.
 
         With ``engine_version``, that engine is returned without a request.
-        Otherwise ``GetWorkGroup`` reports the workgroup's effective engine on every
-        call, so that a change of the workgroup's engine applies to the next query;
-        an execution can override the connection's workgroup, so each one is looked
-        up by name.
+        Otherwise ``GetWorkGroup`` reports the workgroup's effective engine, once
+        per workgroup for the connection; an execution can override the
+        connection's workgroup, so each one is looked up by name.
 
         When the engine cannot be determined, Athena engine version 3 is assumed
-        with a warning on every call, so that callers without ``athena:GetWorkGroup``
-        keep the requests of PyAthena 4.x. This applies when the request fails, such
-        as when it is denied, throttled, or the workgroup does not exist, and when
-        the engine name is unknown.
+        with a warning, so that callers without ``athena:GetWorkGroup`` keep the
+        requests of PyAthena 4.x. This applies when the request is denied, the
+        workgroup does not exist, or the engine name is unknown. Any other
+        failure, such as throttling, a server or credential error, or a network
+        failure, is not cached, so a later call asks again.
 
         Args:
             work_group: The workgroup of the query; the connection's workgroup,
@@ -528,9 +533,8 @@ class Connection(Generic[ConnectionCursor]):
         """Return the engine profile as ``_resolve_engine_profile()`` does, and whether it is final.
 
         A profile is final unless a throttled or failed ``GetWorkGroup`` request
-        made it assume Athena engine version 3, after which a later call may
-        resolve another engine. A denied request, a missing workgroup, and an
-        unknown engine are final answers.
+        made it assume Athena engine version 3 for this call only, so that a
+        later call may resolve another engine.
 
         Args:
             work_group: The workgroup of the query; the connection's workgroup,
@@ -541,7 +545,15 @@ class Connection(Generic[ConnectionCursor]):
         """
         if self.engine_version:
             return cast(EngineProfile, self._get_engine_profile(self.engine_version)), True
-        return self._get_work_group_engine_profile(work_group or self.work_group or "primary")
+        name = work_group or self.work_group or "primary"
+        with self._engine_profiles_lock:
+            profile = self._engine_profiles.get(name)
+            if profile is not None:
+                return profile, True
+            profile, cacheable = self._get_work_group_engine_profile(name)
+            if cacheable:
+                self._engine_profiles[name] = profile
+        return profile, cacheable
 
     def _get_view_text(
         self, catalog_name: str | None, schema_name: str | None, view_name: str
@@ -570,7 +582,7 @@ class Connection(Generic[ConnectionCursor]):
 
         Returns:
             The engine profile, Athena engine version 3 if the engine cannot be
-            determined, and whether it is final; see ``_lookup_engine_profile()``.
+            determined, and whether the result can be cached.
         """
         try:
             response = retry_api_call(

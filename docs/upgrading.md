@@ -17,10 +17,10 @@ This page lists the changes that can affect code written for PyAthena 4.x.
 
 (upgrading-engine-lookup)=
 
-## A GetWorkGroup request per query
+## A GetWorkGroup request per workgroup
 
-A connection without `engine_version` now sends a `GetWorkGroup` request for every query, to the workgroup that the query targets, and needs the IAM action `athena:GetWorkGroup` for it.
-When the request is denied, the connection logs a warning on the `pyathena.connection` logger at every query and treats the query as one on Athena engine version 3, as PyAthena 4.x treats every query; the rows are then read as the engine that ran the query allows ({ref}`result-fetchers`).
+A connection without `engine_version` now sends a `GetWorkGroup` request for each workgroup that its queries target, at the first query on that workgroup, and needs the IAM action `athena:GetWorkGroup` for it.
+When the request is denied, the connection logs a warning on the `pyathena.connection` logger and treats the queries on that workgroup as ones on Athena engine version 3, as PyAthena 4.x treats every query; the rows are then read as the engine that ran each query allows ({ref}`result-fetchers`).
 Set `engine_version` to skip the request:
 
 ```python
@@ -33,15 +33,14 @@ conn = connect(work_group="YOUR_WORK_GROUP",
 
 `engine_version` needs a botocore whose Athena model defines the `EngineVersion` request parameter; with an older one, `connect()` raises `NotSupportedError`.
 
-A throttled or otherwise failed request also assumes Athena engine version 3 for that query and logs a warning; a throttled request is first retried as the connection's `retry_config` allows, which can delay `execute()`.
-{ref}`duckdb-engine-selection` has the details.
+A throttled or otherwise failed request, other than a denial or `InvalidRequestException`, also assumes Athena engine version 3 for that query, logs a warning, and is sent again at the next query; {ref}`duckdb-engine-selection` has the details.
 An empty query still fails without a request, but other formatting errors, such as a missing parameter, now come after it.
 
 (upgrading-sqlalchemy)=
 
 ## SQLAlchemy connections
 
-The SQLAlchemy dialect compiles statements for the engine of its connections, so without `engine_version` in the URL or the connect arguments, each new DB API connection sends a `GetWorkGroup` request when it opens, in addition to the one of each statement.
+The SQLAlchemy dialect compiles statements for the engine of its connections, so without `engine_version` in the URL or the connect arguments, each new DB API connection sends its `GetWorkGroup` request when it opens, rather than at its first query.
 A pooled connection used only for reflection or a ping therefore sends it too.
 
 A failed request now fails the connection instead of assuming an engine for the life of the SQLAlchemy engine:

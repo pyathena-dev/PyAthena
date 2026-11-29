@@ -370,8 +370,8 @@ class BaseCursor(metaclass=ABCMeta):
     def _resolve_engine_profile(self, work_group: str | None = None) -> EngineProfile:
         """Return the engine that a query of the cursor runs on.
 
-        See ``Connection._resolve_engine_profile()``; it sends a ``GetWorkGroup``
-        request unless the connection has ``engine_version``.
+        See ``Connection._resolve_engine_profile()``; it may send a
+        ``GetWorkGroup`` request the first time for a workgroup.
 
         The workgroup is the one that the request targets: the query's, the
         cursor's, or ``primary``, which Athena uses without one.
