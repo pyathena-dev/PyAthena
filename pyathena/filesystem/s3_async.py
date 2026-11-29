@@ -926,6 +926,9 @@ class AioS3FileSystem(AsyncFileSystem):
         sources, directories included, or the batch size when it is smaller
         (see :meth:`_transfer_kwargs`). With ``outfile``, the files are written to it one after
         another, in order, and ``n`` is 1.
+        A source that the check finds to be a directory creates its local
+        directory without a call of ``_get_file()``, as in
+        :meth:`S3FileSystem.get`.
 
         Args:
             rpath: Source S3 path, glob pattern, or list of them.
@@ -951,14 +954,16 @@ class AioS3FileSystem(AsyncFileSystem):
 
         Raises:
             ValueError: If a destination named after a source lies outside
-                ``lpath``, or two downloads write the same local file.
+                ``lpath``, two downloads write the same local file, or a
+                download writes a file at a local path that another
+                destination lies below.
         """
         rpath = self._sync_fs._stringify_paths(rpath)
         # A source converted to a string, such as a path-like one, is paired
         # as its string, as in the other methods, so it returns what its
         # string returns.
         source_is_str = isinstance(rpath, str)
-        pairs = await self._thread_pool.run(
+        pairs, directories = await self._thread_pool.run(
             self._sync_fs._checked_get_pairs,
             rpath,
             lpath,
@@ -983,9 +988,26 @@ class AioS3FileSystem(AsyncFileSystem):
             for _, lp in pairs:
                 if not isfilelike(lp):
                     os.makedirs(os.path.dirname(cast(str, lp)), exist_ok=True)
-        return await _S3BatchTasks().run(
-            self._transfer_pairs(self._get_file, pairs, callback, **kwargs)
-        )
+
+        async def get_file(rp: str | S3Path, lp: Any, **file_kwargs: Any) -> Any:
+            """Download a pair, or create the directory that the check found.
+
+            Args:
+                rp: The S3 source.
+                lp: The local destination.
+                **file_kwargs: Passed to :meth:`_get_file`.
+
+            Returns:
+                The result of :meth:`_get_file`, or None for a directory, as
+                :meth:`_get_file` returns for it.
+            """
+            if isinstance(lp, str) and (rp, lp) in directories:
+                # As _get_file() creates it, without looking it up again.
+                os.makedirs(lp, exist_ok=True)
+                return None
+            return await self._get_file(rp, lp, **file_kwargs)
+
+        return await _S3BatchTasks().run(self._transfer_pairs(get_file, pairs, callback, **kwargs))
 
     async def _put(
         self,
