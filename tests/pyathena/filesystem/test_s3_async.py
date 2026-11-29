@@ -4621,11 +4621,11 @@ class TestAioS3StreamedFile:
 
         def get_object(path, range_, **kwargs):
             started.set()
-            release.wait(EVENT_TIMEOUT)
+            assert release.wait(EVENT_TIMEOUT)
             if kwargs.get("IfMatch") == '"e"':
                 # The cached ETag, of the object that has been replaced.
                 raise s3_client_error("PreconditionFailed", 412)
-            return b"bbbb"
+            return b"bb"
 
         fs._sync_fs.core.get_object = mock.MagicMock(side_effect=get_object)
         f = await fs.open_async("s3://bucket/key", "rb")
@@ -4635,10 +4635,8 @@ class TestAioS3StreamedFile:
         task.cancel()
         release.set()
         with pytest.raises(asyncio.CancelledError):
+            # The cancelled read waits for its running range.
             await task
-        # The range may end in a thread of the filesystem after the read.
-        cache = fs._sync_fs._listing_cache
-        await wait_until(lambda: cache.get_lookup(S3Path("bucket", "key"), {}) is None)
         await f.close()
         assert (await fs._info("s3://bucket/key"))["size"] == 4
 
