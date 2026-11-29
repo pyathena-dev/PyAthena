@@ -20,7 +20,7 @@ VERSIONING_TEST_KEYS = ("sync", "async", "async-wrapper")
 
 
 @pytest.fixture(scope="session")
-def versioning_buckets():
+def versioning_buckets(aws_test_schema):
     """Share temporary buckets across the sync and async opt-in move tests."""
     if os.getenv("AWS_ATHENA_S3_VERSIONING_TESTS") != "1":
         pytest.skip("Set AWS_ATHENA_S3_VERSIONING_TESTS=1 to create versioning test buckets.")

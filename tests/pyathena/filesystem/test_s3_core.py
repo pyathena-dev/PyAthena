@@ -180,6 +180,7 @@ class TestS3Core:
                 core.head_object(S3Path("bucket", "key"))
             stubber.assert_no_pending_responses()
 
+    @pytest.mark.usefixtures("isolated_aws_config")
     @pytest.mark.parametrize("bound", [False, True], ids=["request", "partial"])
     @pytest.mark.parametrize("seekable", [True, False], ids=["seekable", "unseekable"])
     def test_call_retries_stream_body(self, seekable, bound):

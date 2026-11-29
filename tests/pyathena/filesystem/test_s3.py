@@ -232,6 +232,7 @@ class TestS3FileSystem:
                 gc.enable()
         assert remaining == [0]
 
+    @pytest.mark.usefixtures("isolated_aws_config")
     def test_get_client_compatible_with_s3fs(self):
         # Only constructs a boto3 client; no AWS access.
         fs = S3FileSystem(
@@ -2310,6 +2311,7 @@ class TestS3FileSystem:
         )
         assert pairs == expected
 
+    @pytest.mark.usefixtures("isolated_aws_config")
     def test_requester_pays(self):
         # GH-969: RequestPayer is sent only with the operations that accept
         # it, and one given to a call does not conflict with it (GH-946).
@@ -7898,7 +7900,7 @@ class TestS3FileSystem:
             stubber.assert_no_pending_responses()
 
     @pytest.fixture(scope="class")
-    def fs(self, request):
+    def fs(self, request, aws_test_schema):
         if not hasattr(request, "param"):
             request.param = {}
         return s3_filesystem(connect(), **request.param)
@@ -9155,6 +9157,7 @@ class TestS3FileSystem:
             # A recursive call must validate before applying any ACL.
             fs.chmod(f"s3://{ENV.s3_staging_bucket}", "bucket-owner-full-control", recursive=True)
 
+    @pytest.mark.usefixtures("aws_test_schema")
     def test_error_translation_permission_error(self):
         # Unsigned access to a private object: 403 -> PermissionError.
         anon_fs = S3FileSystem(anon=True, skip_instance_cache=True)
@@ -9306,6 +9309,7 @@ class TestS3FileSystem:
                 f.setxattr(attr2="value2")
             f.write(data)
 
+    @pytest.mark.usefixtures("aws_test_schema")
     def test_pandas_read_csv(self):
         import pandas
 
@@ -9328,6 +9332,7 @@ class TestS3FileSystem:
             # (6 * (2**20),),  # 12MB
         ],
     )
+    @pytest.mark.usefixtures("aws_test_schema")
     def test_pandas_write_csv(self, line_count):
         import pandas
 

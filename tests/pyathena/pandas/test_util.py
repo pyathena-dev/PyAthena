@@ -554,6 +554,7 @@ class SpawnProcessPoolExecutor(ProcessPoolExecutor):
         (ThreadPoolExecutor, {"role_arn": "arn:aws:iam::123456789012:role/unused"}),
     ],
 )
+@pytest.mark.usefixtures("aws_test_schema")
 def test_to_sql_session_credentials_and_s3_config(monkeypatch, executor_class, connect_kwargs):
     # GH-1067: the upload workers used the default credential chain instead of
     # the credentials of connect(session=...), and no S3 request used s3_config.

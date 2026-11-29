@@ -93,7 +93,7 @@ SQLAlchemy tests of Amazon S3 Tables need a table bucket integrated with the AWS
 AWS_ATHENA_S3_TABLES_CATALOG=s3tablescatalog/your-table-bucket
 ```
 
-Each test process creates its own namespace in the table bucket, named like its schema, and deletes it with any remaining tables at the end; with pytest-xdist that is each worker, not the controller.
+Each test process that runs a test using AWS creates its own namespace in the table bucket, named like its schema, and deletes it with any remaining tables at the end; with pytest-xdist that is each such worker, not the controller.
 The test identity needs `s3tables:CreateNamespace`, `s3tables:DeleteNamespace`, `s3tables:ListTables`, and `s3tables:DeleteTable` on the table bucket.
 A session that stops early leaves its namespace behind; `scripts/sweep_databases.py` removes such namespaces once they are more than one day old.
 It also removes the database and namespace of a session still running after one day, if they are in the account, region, and table bucket that the sweep covers.
@@ -104,9 +104,11 @@ If a change affects one of these features, configure and run its tests; a skip d
 
 ## Run tests
 
-The test session hooks upload fixture data to S3 and create and remove Athena/Glue databases and tables.
-Selecting a single test under `tests/pyathena/` still invokes the session setup, even when the test itself uses only mocks or pure Python logic.
-Do not assume that `-k` or a single test path makes this suite offline.
+The `aws_test_schema` session fixture uploads fixture data to S3, creates the Athena/Glue database, tables, and views, and removes them at the end of the session.
+It runs only when a selected test uses AWS.
+Such tests carry the `aws` mark, which pytest adds from the fixtures that a test requests, so `-m aws` selects them and `-m "not aws"` leaves them out.
+A test that reaches AWS without a cursor, engine, or filesystem fixture requests `aws_test_schema` with `@pytest.mark.usefixtures`.
+A selection without `aws` tests creates nothing, but nothing stops its tests from using the AWS credentials in the environment.
 
 Run the suites relevant to the change:
 
@@ -119,7 +121,7 @@ uv run --env-file .env just test sqla-async
 Despite the recipe's "unit tests" label, `just test pyathena` includes AWS integration tests.
 The recipes use eight pytest workers, so check your account's Athena concurrency quotas.
 They also rerun a failed test once when its failure message is an Athena internal error or `Invalid S3 request`, and report the first attempt's traceback.
-Failures in the session setup hooks are not rerun, and a direct `pytest` invocation does not rerun.
+A failure of the session setup fails each test that uses AWS, and the recipes rerun the setup on the same errors; a direct `pytest` invocation does not rerun.
 Do not overlap test runs that share AWS resources or quota.
 For a focused run with a single worker, for example:
 
@@ -133,7 +135,7 @@ A targeted run helps during development but does not replace other coverage requ
 
 ### Run self-contained tests offline
 
-The pandas and Polars result-set modules have self-contained tests that can run without AWS access when the session hooks are excluded.
+The pandas and Polars result-set modules have self-contained tests that can run without AWS access.
 Reuse the `.env` file described in the AWS environment section if it is already configured.
 For an offline-only setup, create a gitignored `.env` file in the repository root with these placeholder values:
 
@@ -155,7 +157,7 @@ uv run --env-file .env pytest --noconftest -p no:rerunfailures -q \
 
 The four AWS configuration values are required by `tests/__init__.py`, which pytest still imports with `--noconftest`.
 The offline-only `.env` example disables EC2 metadata to prevent implicit credential lookup through that service.
-`--noconftest` excludes the AWS session hooks and fixtures; disabling the rerun plugin also avoids its local socket setup in restricted environments.
+`--noconftest` excludes the conftest fixtures, including the AWS session setup; disabling the rerun plugin also avoids its local socket setup in restricted environments.
 Use this invocation only for self-contained modules; integration tests need their normal fixtures and a real AWS environment.
 
 ### S3 null-version moves
