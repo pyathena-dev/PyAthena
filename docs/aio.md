@@ -303,8 +303,8 @@ blocks them:
   range reads and parts of the files of `open()` and `open_async()`. A file or a copy
   runs at most its own `max_workers` requests at once, and all of them together run at
   most the `max_workers` of the filesystem. A request submitted from a thread of the
-  request pool, such as when garbage collection closes a file in that thread, runs in
-  that thread without counting toward the limit of its file or copy.
+  request pool runs in that thread without counting toward the limit of its file or
+  copy.
 
 `max_workers` defaults to the `max_pool_connections` of the S3 client, 10 unless
 configured, as for `S3FileSystem`.
