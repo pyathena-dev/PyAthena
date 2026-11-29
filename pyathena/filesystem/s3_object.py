@@ -1427,11 +1427,14 @@ class S3DeleteResult:
         )
 
     @staticmethod
-    def raise_for_outcomes(outcomes: Iterable[S3DeleteResult | BaseException]) -> None:
+    def raise_for_errors(results: Iterable[S3DeleteResult | BaseException]) -> None:
         """Raise an error for the batches of a deletion that S3 could not delete.
 
         Args:
-            outcomes: The result, or the exception raised, of each batch.
+            results: The result of each batch, or the exception that its
+                request raised, as :attr:`S3MapResult.results
+                <pyathena.filesystem.s3_executor.S3MapResult.results>` holds
+                them.
 
         Raises:
             BaseException: The first exception of the batches, with a note
@@ -1440,11 +1443,11 @@ class S3DeleteResult:
         """
         exceptions: list[BaseException] = []
         errors: list[str] = []
-        for outcome in outcomes:
-            if isinstance(outcome, BaseException):
-                exceptions.append(outcome)
+        for result in results:
+            if isinstance(result, BaseException):
+                exceptions.append(result)
             else:
-                errors.extend(str(e) for e in outcome.errors)
+                errors.extend(str(e) for e in result.errors)
         message = f"Failed to delete objects: {', '.join(sorted(errors))}" if errors else None
         if exceptions:
             if message:

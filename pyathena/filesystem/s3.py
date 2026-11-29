@@ -2509,7 +2509,7 @@ class S3FileSystem(AbstractFileSystem):
             **kwargs: The options of ``S3Executor.map()``.
 
         Returns:
-            The outcomes of the requests.
+            The results of the requests.
         """
         executor = self._create_executor(max_workers=max_workers or self.max_workers)
         try:
@@ -2599,12 +2599,12 @@ class S3FileSystem(AbstractFileSystem):
 
         Args:
             fn: The call to run for each item.
-            items: The items, in the order of the outcomes.
+            items: The items, in the order of the results.
             concurrency: The number of calls that run at once.
             counts: Whether a failure stops the batch, by default every one.
 
         Returns:
-            The outcomes of the calls.
+            The results of the calls.
         """
         if len(items) == 1:
             raise_if_stopped("start the batch")
@@ -2644,13 +2644,13 @@ class S3FileSystem(AbstractFileSystem):
 
         # Every request runs also after another failed, and an interrupt
         # cancels those that have not started.
-        results = self._map(
+        mapped = self._map(
             functools.partial(self._delete_batch, **params),
             batches,
             max_workers=max_workers,
             stop_on_failure=False,
         )
-        S3DeleteResult.raise_for_outcomes(results.outcomes)
+        S3DeleteResult.raise_for_errors(mapped.results)
 
     @staticmethod
     def _delete_batches(
@@ -2962,7 +2962,7 @@ class S3FileSystem(AbstractFileSystem):
             return self._copy_file(*pair, **call_kwargs)
 
         # Every copy has ended, and succeeded, before anything is deleted.
-        copied = self._run_batch(copy_pair, pairs, concurrency).outcomes
+        copied = self._run_batch(copy_pair, pairs, concurrency).results
         self._delete_objects(
             [p1 for (p1, _), c in zip(pairs, copied, strict=True) if c],
             **self.core.operation_params("delete_objects", source_params),
@@ -4040,25 +4040,25 @@ class S3FileSystem(AbstractFileSystem):
         paths = list(targets)
         if not (len(paths) > 1 or isinstance(path, list) or paths[0] != self._strip_protocol(path)):
             return self.cat_file(targets[paths[0]], **kwargs)
-        outcomes: list[Any] | None = None
+        results: list[Any] | None = None
         contents: dict[str, Any] | None = None
-        outcome = None
+        result = None
         try:
-            outcomes = self._run_batch(
+            results = self._run_batch(
                 functools.partial(self.cat_file, **kwargs),
                 list(targets.values()),
                 min(limit, len(paths)),
                 counts=None if on_error == "raise" else lambda e: False,
-            ).outcomes
+            ).results
             contents = {}
-            for p, outcome in zip(paths, outcomes, strict=True):
-                if on_error != "omit" or not isinstance(outcome, Exception):
-                    contents[p] = outcome
+            for p, result in zip(paths, results, strict=True):
+                if on_error != "omit" or not isinstance(result, Exception):
+                    contents[p] = result
             return contents
         except BaseException:
             # Not kept by this frame, which the traceback of an interrupt
             # keeps (F5).
-            contents = outcomes = outcome = None
+            contents = results = result = None
             raise
 
     @staticmethod
@@ -4144,7 +4144,7 @@ class S3FileSystem(AbstractFileSystem):
                 list(zip(paths, starts, ends, strict=True)),
                 min(limit, len(paths)),
                 counts=None if on_error != "return" else lambda e: False,
-            ).outcomes,
+            ).results,
         )
 
     def cat_file(
@@ -6712,7 +6712,7 @@ class S3File(AbstractBufferedFile):
         if len(ranges) > 1:
             # Not kept by a variable of this frame, which the traceback of an
             # interrupt keeps (F5).
-            return b"".join(cast(list[bytes], self._executor.map(read, ranges).outcomes))
+            return b"".join(cast(list[bytes], self._executor.map(read, ranges).results))
         return read(ranges[0])
 
     def _download(self, outfile: Any, callback: Callback) -> None:
@@ -6767,7 +6767,7 @@ class S3File(AbstractBufferedFile):
                 result = self._executor.map(
                     read, target.read_ranges(wave_start, wave_start + wave, block, window)
                 )
-                bodies = result.outcomes
+                bodies = result.results
                 for i in range(len(bodies)):
                     self._write_all(outfile, cast(bytes, bodies[i]), callback)
                     # Not kept while the next one is written or read.

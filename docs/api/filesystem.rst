@@ -77,6 +77,9 @@ S3 Executor
 .. autoclass:: pyathena.filesystem.s3_executor.S3ThreadPool
    :members:
 
+.. autoclass:: pyathena.filesystem.s3_executor.S3MapResult
+   :members:
+
 .. autodata:: pyathena.filesystem.s3_executor.S3ThreadPoolExecutor
 
 .. autodata:: pyathena.filesystem.s3_executor.S3AioThreadPool

@@ -151,32 +151,32 @@ class _S3WorkItem(Generic[T]):
 
 @dataclass(frozen=True)
 class S3MapResult(Generic[T]):
-    """The outcomes of :meth:`S3Executor.map` and :meth:`S3Executor.map_async`.
+    """The results of :meth:`S3Executor.map` and :meth:`S3Executor.map_async`.
 
     Attributes:
-        outcomes: The result of each item, or the exception that its call
+        results: The result of each item, or the exception that its call
             raised, in the order of the items.
         failure: The first failure that counted, in the order the calls
             ended, or None.
     """
 
-    outcomes: list[T | BaseException]
+    results: list[T | BaseException]
     failure: BaseException | None
 
     def release(self, error: BaseException) -> None:
-        """Drop the outcomes when the processing of the result fails, such as the bodies of reads.
+        """Drop the results when their processing fails, such as the bodies of reads.
 
-        The outcomes are cleared, and so are the completed frames of the
+        The results are cleared, and so are the completed frames of the
         traceback of the error and of the errors chained to it
-        (``__cause__`` and ``__context__``), which can keep an outcome, such
+        (``__cause__`` and ``__context__``), which can keep a result, such
         as the argument of a write that wrapped its own failure;
         :func:`traceback.clear_frames` skips the frames that are executing.
-        The caller drops its own references to the outcomes.
+        The caller drops its own references to the results.
 
         Args:
             error: The error that the processing raises.
         """
-        self.outcomes.clear()
+        self.results.clear()
         seen: set[int] = set()
         errors: list[BaseException] = [error]
         while errors:
@@ -298,7 +298,7 @@ class _S3Batch(Generic[ItemT, T]):
         """
         while not self._ended_or_settled():
             # Before the wait, so that a batch that has ended returns its
-            # outcomes whenever the scopes stop.
+            # results whenever the scopes stop.
             self._watch_scopes()
             wait([self._ended], timeout=1.0)
 
@@ -315,22 +315,22 @@ class _S3Batch(Generic[ItemT, T]):
         A call checks the scopes when it starts, so this ends the wait also
         when no call of the batch starts, such as while the calls are queued
         behind those of other operations. A batch that has ended meanwhile
-        returns its outcomes.
+        returns its results.
         """
         if retries_stopped() and not self._ended_or_settled():
             self._abort(CancelledError())
 
     def result(self) -> S3MapResult[T]:
-        """Return the outcomes of the calls, which have all ended, and drop their futures.
+        """Return the results of the calls, which have all ended, and drop their futures.
 
         The futures are dropped here, not by the map, so that an interrupt
         after this method returns finds no future kept by the batch; their
         callbacks refer to the batch, which would otherwise form a reference
-        cycle with them that keeps the outcomes until the cyclic garbage
+        cycle with them that keeps the results until the cyclic garbage
         collector frees them.
 
         Returns:
-            The outcomes.
+            The results.
 
         Raises:
             BaseException: The failure that stopped the batch.
@@ -340,18 +340,18 @@ class _S3Batch(Generic[ItemT, T]):
                 # Also here, since a future wakes its waiters before it runs
                 # the callback that records it; exception() would wait for a
                 # call that has not ended.
-                self._record(future, self._outcome(future))
+                self._record(future, self._error(future))
         if self._raised is not None:
             raise self._raised
         result = S3MapResult(
-            [e if (e := self._outcome(f)) is not None else f.result() for f in self.futures],
+            [e if (e := self._error(f)) is not None else f.result() for f in self.futures],
             self._failure,
         )
         self.clear()
         return result
 
     @staticmethod
-    def _outcome(future: Future[Any]) -> BaseException | None:
+    def _error(future: Future[Any]) -> BaseException | None:
         """Return the failure of a call that has ended, or None if it succeeded.
 
         Args:
@@ -387,7 +387,7 @@ class _S3Batch(Generic[ItemT, T]):
             started.clear()
 
     def release(self, error: BaseException) -> None:
-        """Drop the futures of a batch that raises, and their outcomes, such as the bodies of reads.
+        """Drop the futures of a batch that raises, and their results, such as the bodies of reads.
 
         The frames below the map, which the traceback of the error keeps, are
         cleared; :func:`traceback.clear_frames` skips the frames that are
@@ -413,7 +413,7 @@ class _S3Batch(Generic[ItemT, T]):
 
         The done callback of each future refers to the batch, so a batch
         that kept its futures would form a reference cycle with them, and
-        keep their outcomes until the cyclic garbage collector frees them.
+        keep their results until the cyclic garbage collector frees them.
         The error to raise is dropped too, since the traceback of an error of
         ``counts`` keeps a frame that refers to the batch.
         """
@@ -502,7 +502,7 @@ class _S3Batch(Generic[ItemT, T]):
             future: The future of the call.
         """
         try:
-            self._record(future, self._outcome(future))
+            self._record(future, self._error(future))
         except BaseException as e:
             self._latch(e)
         finally:
@@ -831,7 +831,7 @@ class S3Executor(metaclass=ABCMeta):
                 counts.
 
         Returns:
-            The outcomes of the calls.
+            The results of the calls.
 
         Raises:
             BaseException: The failure that stopped the batch.
@@ -872,7 +872,7 @@ class S3Executor(metaclass=ABCMeta):
             counts: Whether a failure counts, by default every one.
 
         Returns:
-            The outcomes of the calls.
+            The results of the calls.
 
         Raises:
             BaseException: The failure that stopped the batch.
