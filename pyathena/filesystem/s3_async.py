@@ -1485,7 +1485,7 @@ class AioS3FileSystem(AsyncFileSystem):
                     return True
                 except OSError as e:
                     if not await self._thread_pool.run(
-                        self._sync_fs._copy_source_outgrown, e, path1, source_kwargs
+                        self._sync_fs._copy_source_outgrown, e, source, source_kwargs
                     ):
                         raise
             await self._copy_object_with_multipart_upload(

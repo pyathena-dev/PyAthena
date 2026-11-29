@@ -2598,10 +2598,9 @@ class S3FileSystem(AbstractFileSystem):
         Args:
             path: S3 path (s3://bucket/key) of the object.
             truncate: If True, replace an existing object with an empty one;
-                if False, raise if the object exists, as a lookup without the
-                listing cache finds it or as PutObject, sent with
-                ``IfNoneMatch="*"``, reports it. A key that is only a prefix
-                of other keys has no object.
+                if False, raise if the object exists, as HeadObject finds it
+                or as PutObject, sent with ``IfNoneMatch="*"``, reports it. A
+                key that is only a prefix of other keys has no object.
             **kwargs: Additional parameters passed to the PutObject API,
                 except ``Body``: the object is empty.
 
@@ -3419,7 +3418,7 @@ class S3FileSystem(AbstractFileSystem):
                     self.core.copy_object(source, destination, **kwargs)
                     return True
                 except OSError as e:
-                    if not self._copy_source_outgrown(e, path1, source_kwargs):
+                    if not self._copy_source_outgrown(e, source, source_kwargs):
                         raise
             self._copy_object_with_multipart_upload(
                 source,
@@ -3435,7 +3434,7 @@ class S3FileSystem(AbstractFileSystem):
         return True
 
     def _copy_source_outgrown(
-        self, error: OSError, path: str | S3Path, lookup_kwargs: Mapping[str, Any]
+        self, error: OSError, source: S3Path, lookup_kwargs: Mapping[str, Any]
     ) -> bool:
         """Tell whether CopyObject failed because the source has grown since its size was cached.
 
@@ -3444,7 +3443,7 @@ class S3FileSystem(AbstractFileSystem):
 
         Args:
             error: The error that CopyObject raised.
-            path: The path of the source.
+            source: The object that CopyObject copied.
             lookup_kwargs: The lookup parameters of the source (see
                 :meth:`S3Core.copy_source_params`).
 
@@ -3456,8 +3455,8 @@ class S3FileSystem(AbstractFileSystem):
         if S3ClientError.code_of(error) != "InvalidRequest":
             return False
         try:
-            info = self._info_entry(path, refresh=True, **lookup_kwargs)
-        except OSError:
+            info = self._info_entry(source, refresh=True, **lookup_kwargs)
+        except Exception:
             return False
         return bool(info.get("size", 0) > self.core.MULTIPART_UPLOAD_MAX_PART_SIZE)
 
@@ -4841,10 +4840,11 @@ class S3FileSystem(AbstractFileSystem):
     def _key_exists(self, path: S3Path, lookup_kwargs: Mapping[str, Any]) -> bool:
         """Check whether an object exists at the key of the path as written.
 
-        Unlike :meth:`_object_exists`, a key that ends in a slash, such as a
-        folder marker, is looked up as it is, for a write of that key. The
-        object is looked up without the listing cache, which can predate an
-        object created or deleted since.
+        Unlike :meth:`_object_exists`, the key is looked up as it is, also one
+        that ends in a slash, such as a folder marker, with HeadObject and
+        without the listing cache, which can predate an object created or
+        deleted since. A key that is only a prefix of other keys has no
+        object.
 
         Args:
             path: The path of the object.
@@ -4854,17 +4854,13 @@ class S3FileSystem(AbstractFileSystem):
         Returns:
             True if an object exists at the key.
         """
-        if not (path.key or "").endswith("/"):
-            return self._object_exists(path, lookup_kwargs, refresh=True)
         try:
             self.core.head_object(path, **lookup_kwargs)
         except FileNotFoundError:
             return False
         return True
 
-    def _object_exists(
-        self, path: str | S3Path, lookup_kwargs: Mapping[str, Any], refresh: bool = False
-    ) -> bool:
+    def _object_exists(self, path: str | S3Path, lookup_kwargs: Mapping[str, Any]) -> bool:
         """Check whether an object exists at the path, for a write that must not replace one.
 
         A key that is only a prefix of other keys has no object, as when
@@ -4874,13 +4870,12 @@ class S3FileSystem(AbstractFileSystem):
             path: S3 path (s3://bucket/key).
             lookup_kwargs: The lookup parameters (see :meth:`S3Core.authorization_params`)
                 to send with the requests.
-            refresh: If True, look the object up without the listing cache.
 
         Returns:
             True if an object exists at the path.
         """
         try:
-            info = self._info_entry(path, refresh=refresh, **lookup_kwargs)
+            info = self._info_entry(path, **lookup_kwargs)
         except FileNotFoundError:
             return False
         return bool(info.get("type") != S3ObjectType.S3_OBJECT_TYPE_DIRECTORY)

@@ -991,7 +991,8 @@ class S3Core:
         same object even if the source is replaced during the copy. Otherwise,
         including for a ``null`` version, which a write can replace, each part
         is copied with ``CopySourceIfMatch`` on the ETag that HeadObject
-        reported, so that a replaced source fails the copy. A
+        reported, so that a part copy that finds the source replaced fails
+        the copy. A
         ``CopySourceIfMatch`` or ``CopySourceIfUnmodifiedSince`` of
         ``params`` or ``request_kwargs`` is sent instead. The tags are read and the annotations
         listed now; :meth:`copy_object_annotation` reads each annotation
