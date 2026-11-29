@@ -216,12 +216,12 @@ _LEADING_COMMENT_PATTERN = re.compile(
 # Trino statement lets the parameter value end the string literal and inject
 # SQL. Athena has no CTAS form of CREATE EXTERNAL TABLE, and it parses
 # SHOW VIEWS and SHOW FUNCTIONS with Trino, unlike the SHOW statements below.
+# CREATE TABLE is classified by _get_escaper().
 _HIVE_STATEMENT_PATTERN = re.compile(
     r"""^(?:
           ALTER\s+(?:DATABASE|SCHEMA|TABLE)\b
         | CREATE\s+(?:DATABASE|SCHEMA)\b
         | CREATE\s+EXTERNAL\s+TABLE\b
-        | CREATE\s+TABLE\b(?!.*\bAS\b)
         | DROP\s+(?:DATABASE|SCHEMA|TABLE)\b
         | MSCK\s+REPAIR\b
         | SHOW\s+(?:COLUMNS|CREATE\s+TABLE|DATABASES|PARTITIONS|SCHEMAS|TABLES|TBLPROPERTIES)\b
@@ -230,11 +230,11 @@ _HIVE_STATEMENT_PATTERN = re.compile(
     re.IGNORECASE | re.VERBOSE | re.DOTALL,
 )
 
-# A CREATE TABLE statement that _HIVE_STATEMENT_PATTERN leaves, which has the
-# word AS, is either a CTAS statement, which Trino parses, or Iceberg DDL with
-# AS in its text, such as in a comment, which Hive parses. It gets the Trino
-# escaper, checked by _escape_hive_or_trino().
-_HIVE_OR_TRINO_STATEMENT_PATTERN = re.compile(r"^CREATE\s+TABLE\b", re.IGNORECASE)
+# CREATE TABLE without the word AS is Iceberg DDL, which Hive parses. With the
+# word AS, it is either a CTAS statement, which Trino parses, or Iceberg DDL
+# with AS in its text, such as in a comment.
+_CREATE_TABLE_PATTERN = re.compile(r"^CREATE\s+TABLE\b", re.IGNORECASE)
+_AS_KEYWORD_PATTERN = re.compile(r"\bAS\b", re.IGNORECASE)
 
 # An odd run of backslashes before a quote or at the end of a string. In a
 # literal written by _escape_trino(), the Hive lexer reads the last backslash
@@ -260,8 +260,10 @@ def _get_escaper(operation: str) -> Callable[[str], str]:
     operation = _strip_leading_comments(operation)
     if _HIVE_STATEMENT_PATTERN.match(operation):
         return _escape_hive
-    if _HIVE_OR_TRINO_STATEMENT_PATTERN.match(operation):
-        return _escape_hive_or_trino
+    if _CREATE_TABLE_PATTERN.match(operation):
+        if _AS_KEYWORD_PATTERN.search(operation):
+            return _escape_hive_or_trino
+        return _escape_hive
     return _escape_trino
 
 
