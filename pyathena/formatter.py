@@ -362,10 +362,16 @@ def _float_literal(value: float) -> str:
 
     Returns:
         The ``repr()`` of its float value, which reads back as the same double,
-        such as ``0.1``, ``1e-20``, or ``1e+22``, or the expression of
-        ``_non_finite_literal()`` for NaN or infinity.
+        such as ``0.1``, ``1e-20``, or ``1e+22``, or ``nan()``, ``infinity()``,
+        or ``-infinity()`` for NaN or infinity. The value is read directly, so
+        ``__float__``, ``__repr__``, and ``__format__`` of a subclass do not
+        apply.
     """
-    return _non_finite_literal(value) or repr(float(value))
+    if math.isnan(value):
+        return "nan()"
+    if math.isinf(value):
+        return "infinity()" if value > 0 else "-infinity()"
+    return float.__repr__(value)
 
 
 def _format_float(formatter: Formatter, escaper: Callable[[str], str], val: float) -> Any:

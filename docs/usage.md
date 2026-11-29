@@ -183,7 +183,7 @@ In other statements, which Trino parses, a single quote is doubled and a backsla
 A `CREATE TABLE` statement that contains the word `AS` may be either `CREATE TABLE AS SELECT` or Hive DDL, so its string parameters are quoted for Trino, and a value with an odd number of consecutive backslashes before a single quote or at its end raises `ProgrammingError`.
 When Athena parses such a statement as Hive DDL, the statement fails for a value with a single quote, and a backslash in a value starts an escape sequence.
 
-A `float` parameter, also in a list, is rendered with Python's `repr()`, which reads back as the same value, such as `0.1`, `1e-20`, or `1e+22`.
+A `float` parameter with a plain `%(param)s` placeholder, also in a list, is rendered with Python's `repr()`, which reads back as the same value, such as `0.1`, `1e-20`, or `1e+22`.
 NaN and infinity are rendered as `nan()`, `infinity()`, and `-infinity()`, so use a plain `%(param)s` placeholder for a value that may not be finite.
 
 A `datetime` parameter is rendered as a `TIMESTAMP` literal that keeps its microseconds.

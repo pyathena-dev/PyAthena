@@ -490,6 +490,9 @@ class TestDefaultParameterFormatter:
 
     def test_format_float_subclass_list(self, formatter):
         class Reading(float):
+            def __float__(self):
+                return round(float.__float__(self), 1)
+
             def __format__(self, spec):
                 return float.__format__(self, spec or ".1f")
 
