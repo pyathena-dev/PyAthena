@@ -183,7 +183,23 @@ class TestS3Core:
     @pytest.mark.usefixtures("isolated_aws_config")
     @pytest.mark.parametrize("bound", [False, True], ids=["request", "partial"])
     @pytest.mark.parametrize("seekable", [True, False], ids=["seekable", "unseekable"])
-    def test_call_retries_stream_body(self, seekable, bound):
+    @pytest.mark.parametrize(
+        ("method_name", "operation", "payload", "params"),
+        [
+            ("put_object", "PutObject", "Body", {}),
+            # GH-1522: the streamed payload of the operation, whatever its name.
+            (
+                "put_object_annotation",
+                "PutObjectAnnotation",
+                "AnnotationPayload",
+                {"AnnotationName": "a"},
+            ),
+        ],
+        ids=["body", "annotation_payload"],
+    )
+    def test_call_retries_stream_body(
+        self, method_name, operation, payload, params, seekable, bound
+    ):
         # GH-1375: each attempt of the policy sends a stream body, given to the
         # call or bound by a partial, from where the call found it, after the
         # previous attempt has read it to its end; a stream that cannot seek
@@ -213,15 +229,16 @@ class TestS3Core:
                 return AWSResponse(request.url, 500, {}, RawBody(error))
             return AWSResponse(request.url, 200, {"ETag": '"e"'}, RawBody(b""))
 
-        client.meta.events.register("before-send.s3.PutObject", send)
+        client.meta.events.register(f"before-send.s3.{operation}", send)
         core = S3Core(client, retry_config=RetryConfig(attempt=2, multiplier=0))
         body = io.BytesIO(b"--data") if seekable else _UnseekableStream(b"--data")
         body.read(2)
+        request = {"Bucket": "bucket", "Key": "key", payload: body, **params}
         if bound:
-            method = functools.partial(client.put_object, Bucket="bucket", Key="key", Body=body)
+            method = functools.partial(getattr(client, method_name), **request)
             request = {}
         else:
-            method, request = "put_object", {"Bucket": "bucket", "Key": "key", "Body": body}
+            method = method_name
         if seekable:
             core.call(method, **request)
             assert sent == [b"data", b"data"]
@@ -1511,8 +1528,15 @@ class TestS3Core:
     )
     @pytest.mark.parametrize("size", [0, S3Core.MULTIPART_UPLOAD_MAX_PART_SIZE + 1])
     def test_plan_multipart_copy_source_version(self, version_id, head_version_id, expected, size):
+        # GH-1522: a source that has no version to pin is copied on the
+        # condition of the ETag that HeadObject reported, so that a source
+        # replaced during the copy fails it instead of mixing two objects.
         core, stubber = _make_core()
-        self._stub_head(stubber, {"ContentLength": size, "VersionId": head_version_id}, version_id)
+        self._stub_head(
+            stubber,
+            {"ContentLength": size, "VersionId": head_version_id, "ETag": '"e"'},
+            version_id,
+        )
         with stubber:
             plan = core.plan_multipart_copy(
                 S3Path("bucket", "src", version_id),
@@ -1524,6 +1548,34 @@ class TestS3Core:
         stubber.assert_no_pending_responses()
         assert plan.source == S3Path("bucket", "src", expected)
         assert plan.fits_single_request is (size == 0)
+        pinned = expected not in (None, "null")
+        assert plan.part_params == ({} if size == 0 or pinned else {"CopySourceIfMatch": '"e"'})
+
+    @pytest.mark.parametrize(
+        "condition",
+        [
+            {"CopySourceIfMatch": '"given"'},
+            {"CopySourceIfUnmodifiedSince": MODIFIED},
+        ],
+    )
+    def test_plan_multipart_copy_source_condition(self, condition):
+        # GH-1522: a condition given for the source is sent as given, without
+        # the ETag condition of an unversioned source.
+        core, stubber = _make_core()
+        self._stub_head(
+            stubber, {"ContentLength": core.MULTIPART_UPLOAD_MAX_PART_SIZE + 1, "ETag": '"e"'}
+        )
+        with stubber:
+            plan = core.plan_multipart_copy(
+                S3Path("bucket", "src"),
+                S3Path("bucket", "dst"),
+                MetadataDirective="REPLACE",
+                TaggingDirective="REPLACE",
+                AnnotationDirective="EXCLUDE",
+                **condition,
+            )
+        stubber.assert_no_pending_responses()
+        assert plan.part_params == condition
 
     @pytest.mark.parametrize("size", [0, S3Core.MULTIPART_UPLOAD_MAX_PART_SIZE])
     def test_plan_multipart_copy_fits_single_request(self, size):

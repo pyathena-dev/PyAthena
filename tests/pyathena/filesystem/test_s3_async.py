@@ -22,6 +22,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 import boto3
+import botocore.exceptions
 import pytest
 from botocore.stub import Stubber
 from fsspec import config as fsspec_config
@@ -37,6 +38,7 @@ from pyathena.filesystem.s3_async import (
     _S3TransactionWrite,
 )
 from pyathena.filesystem.s3_core import S3Core, S3MultipartCopyPlan
+from pyathena.filesystem.s3_errors import S3ClientError
 from pyathena.filesystem.s3_executor import S3ThreadPool, _S3PoolScope
 from pyathena.filesystem.s3_object import (
     S3Metadata,
@@ -290,6 +292,38 @@ class TestAioS3FileSystem:
         with pytest.raises(PermissionError):
             await fs._cp_file("s3://bucket/src", "s3://bucket/dst")
         assert cache.get_lookup(S3Path("bucket", "dst"), {}) is None
+
+    @pytest.mark.asyncio
+    async def test_cp_file_source_outgrown(self):
+        # GH-1522: see TestS3FileSystem.test_cp_file_source_outgrown; the async
+        # copy has its own CopyObject branch.
+        fs = AioS3FileSystem(client=mock_client(), skip_instance_cache=True)
+        sizes = [1, S3Core.MULTIPART_UPLOAD_MAX_PART_SIZE + 1]
+        fs._sync_fs._info_entry = mock.MagicMock(
+            side_effect=[
+                S3Object(
+                    init={"ContentLength": size},
+                    type=S3ObjectType.S3_OBJECT_TYPE_FILE,
+                    bucket="bucket",
+                    key="src",
+                )
+                for size in sizes
+            ]
+        )
+        error = botocore.exceptions.ClientError(
+            {"Error": {"Code": "InvalidRequest", "Message": "x"}, "ResponseMetadata": {}},
+            "CopyObject",
+        )
+
+        def copy_object(*args, **kwargs):
+            raise S3ClientError(error).os_error from error
+
+        fs._sync_fs.core.copy_object = mock.MagicMock(side_effect=copy_object)
+        fs._copy_object_with_multipart_upload = mock.AsyncMock()
+
+        await fs._cp_file("s3://bucket/src", "s3://bucket/dst")
+        fs._copy_object_with_multipart_upload.assert_awaited_once()
+        assert fs._sync_fs._info_entry.call_args_list[1].kwargs == {"refresh": True}
 
     @pytest.mark.asyncio
     async def test_copy_object_with_multipart_upload_max_workers(self):

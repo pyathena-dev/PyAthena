@@ -1480,15 +1480,24 @@ class AioS3FileSystem(AsyncFileSystem):
         size1 = info1.get("size", 0)
         try:
             if size1 <= self.core.MULTIPART_UPLOAD_MAX_PART_SIZE:
-                await self._thread_pool.run(self.core.copy_object, source, destination, **kwargs)
-            else:
-                await self._copy_object_with_multipart_upload(
-                    source,
-                    destination,
-                    max_workers=max_workers,
-                    block_size=block_size,
-                    **kwargs,
-                )
+                try:
+                    await self._thread_pool.run(
+                        self.core.copy_object, source, destination, **kwargs
+                    )
+                    return True
+                except OSError as e:
+                    # See S3FileSystem._copy_source_outgrown.
+                    if not await self._thread_pool.run(
+                        self._sync_fs._copy_source_outgrown, e, path1, kwargs
+                    ):
+                        raise
+            await self._copy_object_with_multipart_upload(
+                source,
+                destination,
+                max_workers=max_workers,
+                block_size=block_size,
+                **kwargs,
+            )
         finally:
             # See S3FileSystem._copy_file.
             self._sync_fs._invalidate(destination)
