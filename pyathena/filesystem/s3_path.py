@@ -37,6 +37,7 @@ class S3Path:
             None. A trailing slash is kept, and a key of only slashes
             (``bucket//``) names the bucket (see ``is_bucket``).
         version_id: The version ID, or None for a path without a version.
+            An empty version ID is stored as None.
 
     Example:
         >>> path = S3Path.parse("s3://bucket/dir/key?versionId=v1")
@@ -76,9 +77,11 @@ class S3Path:
     version_id: str | None = None
 
     def __post_init__(self) -> None:
-        """Store an empty key as None, so that the path is the bucket path it prints as."""
+        """Store an empty key or version ID as None, as the path prints without them."""
         if self.key == "":
             object.__setattr__(self, "key", None)
+        if self.version_id == "":
+            object.__setattr__(self, "version_id", None)
 
     @classmethod
     def parse(cls, path: str) -> S3Path:
