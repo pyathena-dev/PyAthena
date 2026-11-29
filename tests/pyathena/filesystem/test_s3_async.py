@@ -4782,22 +4782,28 @@ class TestAioS3StreamedFile:
             assert await f.read() == b"3456789"
         assert ranges == [(0, 3), (3, 10)]
 
-    @pytest.mark.parametrize("max_workers", [1, 3])
     @pytest.mark.asyncio
-    async def test_read_in_stopped_scope(self, fs, max_workers):
-        # GH-1517: inside a stopped scope, such as that of a batch operation
-        # after another object failed, a read sends no request, as with
-        # S3File; it sent every range.
-        self._serve(fs, b"0123456789")
-        f = await fs.open_async("s3://bucket/key", "rb", block_size=4, max_workers=max_workers)
+    async def test_read_in_stopped_scope(self, fs):
+        # GH-1517: once the enclosing stop scope is stopped, such as that of a
+        # batch operation after another object failed, a range read that has
+        # not started sends no request, as with S3File; every range was sent.
+        ranges = self._serve(fs, b"0123456789ab")
         stop = threading.Event()
-        stop.set()
+        serve = fs.core.get_object.side_effect
+
+        def get_object(path, range_, **kwargs):
+            stop.set()
+            return serve(path, range_, **kwargs)
+
+        fs.core.get_object.side_effect = get_object
+        f = await fs.open_async("s3://bucket/key", "rb", block_size=4, max_workers=2)
         try:
             with stop_retries_on(stop), pytest.raises(CancelledError):
                 await f.read()
         finally:
             await f.close()
-        fs.core.get_object.assert_not_called()
+        # The third range waits for one of the first two, which stops the scope.
+        assert 1 <= len(ranges) <= 2
 
     @pytest.mark.asyncio
     async def test_reopen_keeps_class_and_max_workers(self, fs):
@@ -4843,8 +4849,10 @@ class TestAioS3StreamedFile:
             method, (5,) if method in ("readline", "readlines") else ()
         )
         async with await fs.open_async("s3://bucket/key", "rb") as f:
-            with pytest.raises(io.UnsupportedOperation, match="await read"):
-                getattr(f, method)(*args)
+            with mock.patch.object(f, "read") as read:
+                with pytest.raises(io.UnsupportedOperation, match="await read"):
+                    getattr(f, method)(*args)
+                read.assert_not_called()
         fs.core.get_object.assert_not_called()
 
     @pytest.mark.asyncio
@@ -4913,6 +4921,86 @@ class TestAioS3StreamedFile:
         fs.core.complete_multipart_upload.assert_not_called()
 
     @pytest.mark.asyncio
+    async def test_exit_with_exception_aborts_while_another_task_closes(self, fs):
+        # GH-1517: leaving an async with block with an exception while another
+        # task closes the file, before the commit is reserved, aborts the
+        # upload, as it did before a close waited for another.
+        block_size = S3Core.MULTIPART_UPLOAD_MIN_PART_SIZE
+        started, release = threading.Event(), threading.Event()
+
+        def upload_part(**kwargs):
+            started.set()
+            release.wait(EVENT_TIMEOUT)
+            return S3MultipartUploadPart(kwargs["part_number"], {"ETag": '"e"'})
+
+        fs.core.upload_part = mock.MagicMock(side_effect=upload_part)
+        f = await fs.open_async("s3://bucket/key", "wb", block_size=block_size, max_workers=1)
+        await f.write(b"a" * block_size)
+        await f.write(b"a")
+        assert await asyncio.to_thread(started.wait, EVENT_TIMEOUT)
+        # Waits for part 1 before it submits the last byte.
+        close = asyncio.ensure_future(f.close())
+
+        async def fail():
+            async with f:
+                raise ValueError("failed")
+
+        try:
+            await asyncio.sleep(0.1)
+            exit_ = asyncio.ensure_future(fail())
+            await asyncio.sleep(0.1)
+            release.set()
+            with pytest.raises(ValueError, match="failed"):
+                await await_bounded(exit_)
+            await await_bounded(asyncio.wait([close]))
+        finally:
+            release.set()
+        fs.core.complete_multipart_upload.assert_not_called()
+        fs.core.put_object.assert_not_called()
+        fs.core.abort_multipart_upload.assert_called_once()
+
+    @forking
+    @pytest.mark.asyncio
+    async def test_close_in_forked_child_while_the_parent_closes(self, fs):
+        # GH-1517: in a forked child, closing a file that the parent is
+        # closing only marks it closed, instead of waiting for the close of
+        # the parent.
+        started, release = threading.Event(), threading.Event()
+
+        def get_object(path, range_, **kwargs):
+            started.set()
+            release.wait(EVENT_TIMEOUT)
+            return bytes(range_[1] - range_[0])
+
+        self._serve(fs, b"0123456789")
+        fs.core.get_object.side_effect = get_object
+        f = await fs.open_async("s3://bucket/key", "rb")
+        read = asyncio.ensure_future(f.read())
+        close = None
+        try:
+            assert await asyncio.to_thread(started.wait, EVENT_TIMEOUT)
+            close = asyncio.ensure_future(f.close())
+            await asyncio.sleep(0.1)
+            assert not close.done()
+
+            def child():
+                # In a new thread: this one runs the event loop of the parent.
+                closed = []
+                thread = threading.Thread(
+                    target=lambda: closed.append(asyncio.run(f.close()) is None and f.closed)
+                )
+                thread.start()
+                thread.join(EVENT_TIMEOUT)
+                return closed == [True]
+
+            assert run_in_forked_child(child) == 0
+            release.set()
+            await await_bounded(close)
+            await read
+        finally:
+            release.set()
+
+    @pytest.mark.asyncio
     async def test_concurrent_close_raises_the_error_of_the_first(self, fs):
         # GH-1517: a close that waits for another raises the error of its
         # commit; it returned as if the data had been committed.
@@ -4934,8 +5022,8 @@ class TestAioS3StreamedFile:
         fs.core.upload_part = mock.MagicMock(side_effect=upload_part)
         fs.core.complete_multipart_upload = mock.MagicMock(side_effect=complete_multipart_upload)
         f = await fs.open_async("s3://bucket/key", "wb", block_size=block_size)
-        # The block is uploaded as part 1, which the commit of the close
-        # waits for, and the last byte by the commit.
+        # Part 1, which the commit of the close waits for, is held until
+        # released.
         await f.write(b"a" * (block_size + 1))
         first = asyncio.ensure_future(f.close())
         try:

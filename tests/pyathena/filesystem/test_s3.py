@@ -6908,28 +6908,33 @@ class TestS3FileSystem:
     def test_open_read_default_block_size(self):
         # fsspec's "default" block size of a read is the default of the file.
         fs, ranges = self._make_object_fs(b"0123456789")
+        fs.default_block_size = 4
         with fs.open("s3://bucket/key", "rb", block_size="default", max_workers=3) as f:
             assert f.blocksize == S3File.DEFAULT_BLOCK_SIZE
             assert f.read() == b"0123456789"
         assert ranges == ["bytes=0-9"]
 
     @pytest.mark.parametrize("compressed", [False, True])
-    @pytest.mark.parametrize("returns", ["short", "zero"])
+    @pytest.mark.parametrize("returns", ["short", "none", "zero"])
     def test_get_file_short_writes(self, returns, compressed):
         # GH-1517: the rest of a body is written again after a write that
-        # takes part of it, and the callback counts what was written; the
-        # rest was dropped, and the callback counted all of it. A write
-        # that takes nothing fails the download.
+        # takes part of it, and the callback counts what each write takes;
+        # the rest was dropped, and the callback counted all of it. A write
+        # that returns None takes all of it, and one that takes nothing
+        # fails the download.
         data = b"0123456789"
         fs, _ = self._make_object_fs(gzip.compress(data) if compressed else data)
         written = bytearray()
+        taken = []
 
         class Sink:
             def write(self, b):
                 if returns == "zero":
                     return 0
-                written.extend(bytes(b)[:3])
-                return min(3, len(b))
+                count = len(b) if returns == "none" else min(3, len(b))
+                written.extend(bytes(b)[:count])
+                taken.append(count)
+                return None if returns == "none" else count
 
         updates = []
 
@@ -6955,8 +6960,33 @@ class TestS3FileSystem:
         else:
             call()
             assert bytes(written) == data
-            assert sum(updates) == len(data)
-            assert max(updates) == 3
+            assert updates == taken
+            assert max(updates) == (4 if returns == "none" else 3)
+
+    def test_get_file_stopped_after_short_write(self):
+        # GH-1517: once the stop scope is stopped, the rest of a body that a
+        # write took part of is not written.
+        fs, _ = self._make_object_fs(b"0123")
+        stop = threading.Event()
+        written = bytearray()
+
+        class Sink:
+            def write(self, b):
+                written.extend(bytes(b)[:1])
+                stop.set()
+                return 1
+
+        with stop_retries_on(stop), pytest.raises(CancelledError):
+            fs.get_file("s3://bucket/key", outfile=Sink(), block_size=4, max_workers=1)
+        assert bytes(written) == b"0"
+
+    def test_open_readline_negative_block_size(self):
+        # GH-1517: fsspec's readline() reads with the block size of the file,
+        # which stays negative; the read did not end with 0.
+        fs, _ = self._make_object_fs(b"a\nb")
+        with fs.open("s3://bucket/key", "rb", block_size=-1, max_workers=3) as f:
+            assert f.readline() == b"a\n"
+            assert f.readline() == b"b"
 
     @pytest.mark.parametrize("mode", ["r+b", "rb+", "ab+"])
     def test_open_unsupported_mode_sends_no_request(self, mode):
