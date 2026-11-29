@@ -2082,8 +2082,9 @@ class TestS3FileSystem:
         sse_c = {"SSECustomerAlgorithm": "AES256", "SSECustomerKey": "k" * 32}
 
         fs.touch("s3://bucket/dir", truncate=False, **sse_c)
+        # GH-1522: one HeadObject of the key as written decides.
+        assert [name for name, _ in requests] == ["head_object", "put_object"]
         heads = [request for name, request in requests if name == "head_object"]
-        assert heads
         assert all(request.items() >= sse_c.items() for request in heads)
         (put,) = [request for name, request in requests if name == "put_object"]
         assert put == {"Bucket": "bucket", "Key": "dir", "IfNoneMatch": "*", **sse_c}
@@ -2105,15 +2106,14 @@ class TestS3FileSystem:
 
         with pytest.raises(ValueError, match="existing file"):
             fs.touch("s3://bucket/dir/new", truncate=False)
-        assert [request for name, request in requests if name == "head_object"] == [
-            {"Bucket": "bucket", "Key": "dir/new"}
-        ]
-        puts = [request for name, request in requests if name == "put_object"]
-        assert puts == (
-            [] if exists else [{"Bucket": "bucket", "Key": "dir/new", "IfNoneMatch": "*"}]
-        )
-        if not exists:
-            # The 412 shows that the cached listing predates the object.
+        head = ("head_object", {"Bucket": "bucket", "Key": "dir/new"})
+        put = ("put_object", {"Bucket": "bucket", "Key": "dir/new", "IfNoneMatch": "*"})
+        assert requests == ([head] if exists else [head, put])
+        # The lookup that found the object, or the 412, replaces what the
+        # stale cached listing says.
+        if exists:
+            assert fs.exists("s3://bucket/dir/new")
+        else:
             assert fs._listing_cache.get_listing("bucket/dir", "/") is None
 
     def test_touch_no_truncate_folder_marker(self):

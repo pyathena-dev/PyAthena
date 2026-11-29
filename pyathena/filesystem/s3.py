@@ -4843,8 +4843,8 @@ class S3FileSystem(AbstractFileSystem):
         Unlike :meth:`_object_exists`, the key is looked up as it is, also one
         that ends in a slash, such as a folder marker, with HeadObject and
         without the listing cache, which can predate an object created or
-        deleted since. A key that is only a prefix of other keys has no
-        object.
+        deleted since; the result replaces the cached lookup. A key that is
+        only a prefix of other keys has no object.
 
         Args:
             path: The path of the object.
@@ -4854,11 +4854,7 @@ class S3FileSystem(AbstractFileSystem):
         Returns:
             True if an object exists at the key.
         """
-        try:
-            self.core.head_object(path, **lookup_kwargs)
-        except FileNotFoundError:
-            return False
-        return True
+        return self._head_object(path, refresh=True, lookup_kwargs=lookup_kwargs) is not None
 
     def _object_exists(self, path: str | S3Path, lookup_kwargs: Mapping[str, Any]) -> bool:
         """Check whether an object exists at the path, for a write that must not replace one.
