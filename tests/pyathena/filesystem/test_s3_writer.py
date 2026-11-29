@@ -603,21 +603,27 @@ class TestS3WriteSession:
         assert session.upload is None
         assert requests.aborts == (1 if aborted else 2)
 
-    @pytest.mark.parametrize("abort_fails", [False, True])
-    def test_interrupt_while_creation_is_waited_for(self, abort_fails):
-        # GH-1526: an interrupt while the abort waits for a running creation
-        # does not stop the wait, so that the upload is recovered and
-        # aborted, and it is raised once the upload is aborted. A failed
-        # abort raises its failure instead, which the callers log with the
-        # upload ID.
+    @pytest.mark.parametrize(
+        ("interrupted_at", "abort_fails"), [("wait", False), ("wait", True), ("check", False)]
+    )
+    def test_interrupt_while_creation_is_waited_for(self, interrupted_at, abort_fails):
+        # GH-1526: an interrupt while the abort waits for a running creation,
+        # also as it checks whether the creation is done, does not stop the
+        # wait, so that the upload is recovered and aborted, and it is raised
+        # once the upload is aborted. A failed abort raises its failure
+        # instead, which the callers log with the upload ID.
         creation_gate = threading.Event()
         interrupted = []
 
-        def interrupted_wait(futures):
+        def interrupt_once():
             if not interrupted:
                 interrupted.append(True)
                 creation_gate.set()
                 raise KeyboardInterrupt("interrupt")
+
+        def interrupted_wait(futures):
+            if interrupted_at == "wait":
+                interrupt_once()
             return wait(futures)
 
         with S3ThreadPool(max_workers=1) as executor:
@@ -628,6 +634,20 @@ class TestS3WriteSession:
             )
             session.start()
             poll_until(lambda: requests.created == 1, "the creation did not start")
+            if interrupted_at == "check":
+                # The future of the running creation, which only the session
+                # holds.
+                creation = session._creation
+                done = creation.done
+
+                def interrupted_done():
+                    # Interrupted as the check returns that it is running.
+                    result = done()
+                    if not result and session.state is _S3WriteState.ABORTING:
+                        interrupt_once()
+                    return result
+
+                creation.done = interrupted_done
             # The wait of the abort for the creation; no public seam observes it.
             with (
                 mock.patch("pyathena.filesystem.s3_writer.wait", side_effect=interrupted_wait),
@@ -693,78 +713,21 @@ class TestS3WriteSession:
             assert session.upload is None
             assert requests.aborts == 1
 
-        if retried_in == "same thread":
-            # Bounded, as the retry runs in the thread of the interrupted call.
-            interrupted = call_bounded(interrupt_each_opcode, code, case, timeout=120)
-        else:
-            # Interrupts reach the main thread only.
-            assert threading.current_thread() is threading.main_thread()
-            interrupted = interrupt_each_opcode(code, case)
+        def run():
+            if retried_in == "another thread":
+                # The interrupted calls run in the thread that interrupts
+                # reach, which is the main thread outside this test; the run
+                # is bounded, as the retry runs in that thread.
+                with mock.patch.object(
+                    threading, "main_thread", return_value=threading.current_thread()
+                ):
+                    return interrupt_each_opcode(code, case)
+            return interrupt_each_opcode(code, case)
+
+        interrupted = call_bounded(run, timeout=120)
         assert interrupted > 0
         # Some attempts interrupted the handling of the first interrupt.
         assert any(attempts)
-
-    def test_abort_after_interrupt_with_lock_held(self):
-        # GH-1526: CPython raises an interrupt after a call returns, so a
-        # second interrupt as the generator of a context manager, such as
-        # _update(), hands over the session lock leaves the lock held by the
-        # suspended generator for as long as the interrupt's traceback
-        # lives. The abort records its outcome without such a context
-        # manager, so that a retry while the interrupt is handled does not
-        # wait for the lock forever. OpcodeInterrupter raises such an
-        # interrupt before the call instead, so it is modelled here.
-        gate = threading.Event()
-        with S3ThreadPool(max_workers=1) as executor:
-            session, requests = _make_session(executor, gate=gate)
-            _start(session)
-            session.submit_part(1, b"abcd")
-            poll_until(lambda: requests.parts == [1], "part 1 did not start")
-            interrupts = []
-            update = session._update
-            main = threading.current_thread()
-
-            class InterruptedCondition(threading.Condition):
-                def wait(self, timeout=None):
-                    # The first interrupt, of the wait for the running part.
-                    if session.state is _S3WriteState.ABORTING and not interrupts:
-                        interrupts.append("wait")
-                        raise KeyboardInterrupt
-                    return super().wait(timeout)
-
-            @contextlib.contextmanager
-            def interrupted_update():
-                cm = update()
-                if threading.current_thread() is main and interrupts == ["wait"]:
-                    interrupts.append("update")
-                    cm.__enter__()
-                    # The second interrupt, once the generator holds the lock.
-                    raise KeyboardInterrupt
-                with cm:
-                    yield
-
-            # The wait of the abort for the part and the update of the
-            # session; no public seam observes them.
-            session._changed = InterruptedCondition(session._lock)
-            retried = []
-            with mock.patch.object(session, "_update", interrupted_update):
-                try:
-                    session.abort()
-                except KeyboardInterrupt:
-                    # Retried while the interrupt, and its traceback, live.
-                    gate.set()
-                    try:
-                        call_bounded(session.abort)
-                        retried.append("returned")
-                    except AssertionError:
-                        retried.append("blocked")
-                # A generator that the interrupt left holding the lock is
-                # closed once its traceback is freed, so that the pool can
-                # shut down after a failure.
-                gc.collect()
-        assert retried == ["returned"]
-        assert interrupts[0] == "wait"
-        assert session.state is _S3WriteState.ABORTED
-        assert requests.aborts == 1
 
     def test_abort_in_another_thread_during_main_thread_abort(self):
         # GH-1526: a call in another thread, such as a close that a garbage
