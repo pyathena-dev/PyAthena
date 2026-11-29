@@ -8293,6 +8293,7 @@ class TestS3FileSystem:
             fs._listing_cache.put_listing(f"{bucket}/dir", "/", listing)
             if abort == "clear":
                 fs.clear_multipart_uploads(f"s3://{bucket}/dir/upload/key")
+                assert (fs._listing_cache.get_listing(f"{bucket}/dir", "/") is None) is evicted
             else:
                 file = fs.open(f"s3://{bucket}/dir/upload/key", "wb", block_size=4)
                 file.write(b"abcdefgh")
@@ -8300,10 +8301,14 @@ class TestS3FileSystem:
                 assert (fs._listing_cache.get_listing(f"{bucket}/dir", "/") is None) is evicted
                 fs._listing_cache.put_listing(f"{bucket}/dir", "/", listing)
                 file.discard()
+                assert (fs._listing_cache.get_listing(f"{bucket}/dir", "/") is None) is evicted
+                # Discarding again aborts nothing and keeps the listings.
+                fs._listing_cache.put_listing(f"{bucket}/dir", "/", listing)
+                file.discard()
+                assert fs._listing_cache.get_listing(f"{bucket}/dir", "/") == listing
                 # A discarded write is not committed by the close.
                 with pytest.raises(S3MultipartStateError):
                     file.close()
-            assert (fs._listing_cache.get_listing(f"{bucket}/dir", "/") is None) is evicted
         aborted = [
             c.kwargs["UploadId"]
             for c in fs.core.call.call_args_list

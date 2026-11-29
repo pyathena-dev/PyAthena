@@ -1077,7 +1077,8 @@ class S3ListObjectsPage:
     key_count: int | None = None
     is_truncated: bool = False
     next_continuation_token: str | None = None
-    request_charged: str | None = None
+    # Not compared, so that pages compare as before the field was added.
+    request_charged: str | None = field(default=None, compare=False)
 
     @classmethod
     def from_response(cls, bucket: str, response: Mapping[str, Any]) -> S3ListObjectsPage:
@@ -1128,7 +1129,8 @@ class S3ListObjectVersionsPage:
     is_truncated: bool = False
     next_key_marker: str | None = None
     next_version_id_marker: str | None = None
-    request_charged: str | None = None
+    # Not compared, so that pages compare as before the field was added.
+    request_charged: str | None = field(default=None, compare=False)
 
     @classmethod
     def from_response(cls, bucket: str, response: Mapping[str, Any]) -> S3ListObjectVersionsPage:
@@ -1211,7 +1213,8 @@ class S3ListMultipartUploadsPage:
     next_key_marker: str | None = None
     next_upload_id_marker: str | None = None
     common_prefixes: tuple[S3CommonPrefix, ...] = ()
-    request_charged: str | None = None
+    # Not compared, so that pages compare as before the field was added.
+    request_charged: str | None = field(default=None, compare=False)
 
     @classmethod
     def from_response(cls, bucket: str, response: Mapping[str, Any]) -> S3ListMultipartUploadsPage:
@@ -1384,27 +1387,20 @@ class S3DeleteResult:
             request, if any. Empty for a quiet batch.
         errors: The objects that S3 could not delete.
         deleted_objects: The deleted objects with the delete marker fields
-            of their ``Deleted`` entries, in the order of ``deleted``. A
-            result built with only one of ``deleted`` and ``deleted_objects``
-            gets the other from it, without delete marker fields.
+            of their ``Deleted`` entries, in the order of ``deleted``, as
+            :meth:`from_response` builds them; empty in a result built
+            without them.
         request_charged: The ``RequestCharged`` field of the response.
+
+    ``deleted_objects`` and ``request_charged`` take no part in the equality
+    of results, which compare by their bucket, paths and errors.
     """
 
     bucket: str
     deleted: tuple[S3Path, ...] = ()
     errors: tuple[S3DeleteError, ...] = ()
-    deleted_objects: tuple[S3DeletedObject, ...] = ()
-    request_charged: str | None = None
-
-    def __post_init__(self) -> None:
-        """Derive ``deleted`` or ``deleted_objects`` from the other if only one is given."""
-        # Set on the instance directly, as the dataclass is frozen.
-        if self.deleted and not self.deleted_objects:
-            object.__setattr__(
-                self, "deleted_objects", tuple(S3DeletedObject(path) for path in self.deleted)
-            )
-        elif self.deleted_objects and not self.deleted:
-            object.__setattr__(self, "deleted", tuple(d.path for d in self.deleted_objects))
+    deleted_objects: tuple[S3DeletedObject, ...] = field(default=(), compare=False)
+    request_charged: str | None = field(default=None, compare=False)
 
     @classmethod
     def from_response(cls, bucket: str, response: Mapping[str, Any]) -> S3DeleteResult:
@@ -1417,14 +1413,16 @@ class S3DeleteResult:
         Returns:
             The result.
         """
+        deleted_objects = tuple(
+            S3DeletedObject.from_response(bucket, d) for d in response.get("Deleted", [])
+        )
         return cls(
             bucket=bucket,
+            deleted=tuple(d.path for d in deleted_objects),
             errors=tuple(
                 S3DeleteError.from_response(bucket, e) for e in response.get("Errors", [])
             ),
-            deleted_objects=tuple(
-                S3DeletedObject.from_response(bucket, d) for d in response.get("Deleted", [])
-            ),
+            deleted_objects=deleted_objects,
             request_charged=response.get("RequestCharged"),
         )
 

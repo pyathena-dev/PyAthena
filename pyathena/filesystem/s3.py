@@ -78,6 +78,12 @@ if TYPE_CHECKING:
 
 _logger = logging.getLogger(__name__)
 
+#: The states of a write session whose abort sends no request: committing,
+#: committed, or discarded.
+_SETTLED_WRITE_STATES = frozenset(
+    {_S3WriteState.COMPLETING, _S3WriteState.COMPLETED, _S3WriteState.ABORTED}
+)
+
 
 class _Connection(Protocol):
     """The attributes of a PyAthena connection that the deprecated ``connection`` reads."""
@@ -6075,11 +6081,13 @@ class S3File(AbstractBufferedFile):
         self._check_process()
         self._raise_unless_closed_later()
         if self._session is not None:
+            # Only an abort that this call may send changes the listings, not
+            # one of a committed or already discarded write.
+            aborts = self._session.multipart and self._session.state not in _SETTLED_WRITE_STATES
             try:
                 self._session.abort()
             finally:
-                # Not for a committed write, whose upload the abort leaves.
-                if self._session.multipart and self._session.state is not _S3WriteState.COMPLETED:
+                if aborts:
                     self.fs._invalidate_upload_listings(S3Path(self.bucket, self.key))
 
     def _lookup_kwargs(self) -> dict[str, Any]:
