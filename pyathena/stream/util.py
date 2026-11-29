@@ -332,8 +332,15 @@ def to_polars(table: Table, names: list[str]) -> pl.DataFrame:
         DataError: If an interval holds a time that Arrow does not hold.
     """
     import polars as pl
+    import pyarrow as pa
 
     normalized = normalize_table(table, "polars").rename_columns(names)
+    if getattr(pl, "Map", None) is None:
+        # Polars 1 reads a map as a list of key-value structs, and some releases, such
+        # as 1.39, read a NULL map as an empty list; a list of the structs keeps it NULL.
+        fields = [f.with_type(_maps_as_lists(f.type)) for f in normalized.schema]
+        if any(f.type != n.type for f, n in zip(fields, normalized.schema, strict=True)):
+            normalized = normalized.cast(pa.schema(fields, metadata=normalized.schema.metadata))
     df = pl.from_arrow(normalized)
     assert isinstance(df, pl.DataFrame)
     exprs = []
@@ -343,6 +350,40 @@ def to_polars(table: Table, names: list[str]) -> pl.DataFrame:
         if converted is not None:
             exprs.append(converted[0].alias(name))
     return df.with_columns(exprs) if exprs else df
+
+
+def _maps_as_lists(data_type: DataType) -> DataType:
+    """Replace the map types in a type with lists of their key-value structs, recursively.
+
+    Args:
+        data_type: The Arrow type.
+
+    Returns:
+        The type, or ``data_type`` without maps.
+    """
+    import pyarrow as pa
+
+    t = pa.types
+    if t.is_map(data_type):
+        entries = pa.struct(
+            [
+                data_type.key_field.with_type(_maps_as_lists(data_type.key_type)),
+                data_type.item_field.with_type(_maps_as_lists(data_type.item_type)),
+            ]
+        )
+        return pa.list_(pa.field("entries", entries, nullable=False))
+    if t.is_list(data_type):
+        return pa.list_(data_type.value_field.with_type(_maps_as_lists(data_type.value_type)))
+    if t.is_large_list(data_type):
+        return pa.large_list(data_type.value_field.with_type(_maps_as_lists(data_type.value_type)))
+    if t.is_fixed_size_list(data_type):
+        return pa.list_(
+            data_type.value_field.with_type(_maps_as_lists(data_type.value_type)),
+            data_type.list_size,
+        )
+    if t.is_struct(data_type):
+        return pa.struct([f.with_type(_maps_as_lists(f.type)) for f in data_type])
+    return data_type
 
 
 def _int128_expr(

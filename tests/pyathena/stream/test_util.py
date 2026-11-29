@@ -388,9 +388,8 @@ def test_to_polars_reads_128_bit_integers_in_nested_types():
     assert df["l"].to_list() == [[2**127 - 1, None], None, [2]]
     assert [None if s is None else s["h"] for s in df["s"].to_list()] == [-1, None, None]
     assert df["f"].to_list() == [[2, 2], [2, 2], [2**127 - 1, None]]
-    # Some Polars releases, such as 1.39, read a NULL map of Arrow as an empty one, so
-    # only the other rows are compared.
-    assert df["m"].gather([0, 2]).to_list() == maps
+    # A NULL map stays NULL, which Polars 1.39 reads as an empty map from an Arrow map.
+    assert df["m"].to_list() == [maps[0], None, maps[1]]
 
 
 def test_to_polars_reads_columns_by_position():
