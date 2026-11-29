@@ -414,8 +414,7 @@ class AthenaDialect(DefaultDialect):
     @override
     def initialize(self, connection: Connection) -> None:
         # SQLAlchemy calls this on an engine's first connection, and again on the
-        # next one after it raised, as it does _get_default_schema_name(). From
-        # then on, DDL uses that
+        # next one if it raised. From then on, DDL uses that
         # connection's staging directory and catalog, which its cursor_kwargs
         # override, also when creator= or a do_connect handler returns a
         # connection that differs from the connection options. They are read

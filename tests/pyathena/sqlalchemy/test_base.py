@@ -652,12 +652,16 @@ class TestAthenaDialect:
             **attributes,
         )
         engine = create_engine(
-            "awsathena+rest://athena.us-west-2.amazonaws.com/default", creator=lambda: connection
+            "awsathena+rest://athena.us-west-2.amazonaws.com/default"
+            "?s3_staging_dir=s3%3A%2F%2Furl-bucket%2F&catalog_name=url_catalog",
+            creator=lambda: connection,
         )
         try:
             with pytest.raises(AttributeError):
                 engine.connect()
             assert engine.dialect.default_schema_name is None
+            assert engine.dialect.default_s3_staging_dir == "s3://url-bucket/"
+            assert engine.dialect.default_catalog_name == "url_catalog"
         finally:
             engine.dispose()
 
