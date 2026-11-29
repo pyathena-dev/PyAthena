@@ -1712,7 +1712,13 @@ class TestS3Core:
         stubber.assert_no_pending_responses()
         assert payload.closed
 
-    def test_copy_object_annotation_request_kwargs(self):
+    @pytest.mark.parametrize(
+        ("params", "source_owner"),
+        # The copy's own source owner takes precedence over the core's.
+        [({}, "222222222222"), ({"ExpectedSourceBucketOwner": "333333333333"}, "333333333333")],
+        ids=["request_kwargs", "params_win"],
+    )
+    def test_copy_object_annotation_request_kwargs(self, params, source_owner):
         # GH-1528: the source is read with the copy-source parameters of the
         # request_kwargs, under the names of the read, ahead of the
         # destination's own.
@@ -1729,7 +1735,7 @@ class TestS3Core:
                 "Bucket": "bucket",
                 "Key": "src",
                 "AnnotationName": "a1",
-                "ExpectedBucketOwner": "222222222222",
+                "ExpectedBucketOwner": source_owner,
             },
         )
         stubber.add_response(
@@ -1745,7 +1751,7 @@ class TestS3Core:
         )
         with stubber:
             core.copy_object_annotation(
-                "a1", S3Path("bucket", "src"), S3Path("bucket", "dst"), None, None
+                "a1", S3Path("bucket", "src"), S3Path("bucket", "dst"), None, None, **params
             )
         stubber.assert_no_pending_responses()
 
@@ -2012,10 +2018,8 @@ class TestS3Core:
     def test_replace_object_metadata_request_kwargs_encryption(self):
         # GH-1528: an encryption of the request_kwargs, which the copy adds,
         # replaces all the retained encryption, as one given to the call does,
-        # rather than mixing a KMS key with the retained AES256.
-        core, stubber = _make_core(
-            request_kwargs={"ServerSideEncryption": "aws:kms", "SSEKMSKeyId": "key"}
-        )
+        # rather than sending AES256 with the retained KMS key and bucket key.
+        core, stubber = _make_core(request_kwargs={"ServerSideEncryption": "AES256"})
         stubber.add_response(
             "copy_object",
             {},
@@ -2026,14 +2030,14 @@ class TestS3Core:
                 "Metadata": {},
                 "MetadataDirective": "REPLACE",
                 "StorageClass": "STANDARD",
-                "ServerSideEncryption": "aws:kms",
-                "SSEKMSKeyId": "key",
+                "ServerSideEncryption": "AES256",
             },
         )
+        head = S3Metadata(
+            {"ServerSideEncryption": "aws:kms", "SSEKMSKeyId": "key", "BucketKeyEnabled": True}
+        )
         with stubber:
-            core.replace_object_metadata(
-                S3Path("bucket", "key"), S3Metadata({"ServerSideEncryption": "AES256"}), {}
-            )
+            core.replace_object_metadata(S3Path("bucket", "key"), head, {})
         stubber.assert_no_pending_responses()
 
     @pytest.mark.parametrize(

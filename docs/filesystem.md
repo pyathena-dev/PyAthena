@@ -380,9 +380,10 @@ can be given to `open`, `pipe`, and `put` as keyword arguments or in
 of `S3FileSystem`. The parameters of a call take precedence over those of the
 filesystem. A file sends each of its requests only the parameters that the S3 operation
 accepts, so, for example, `ServerSideEncryption` for writes is not sent with reads. A
-`pipe` of data up to the block size sends a single PutObject request with the
-`s3_additional_kwargs` that PutObject accepts and its keyword arguments as given. `put`
-sets `ContentType` from the file extension unless the call or the filesystem gives one.
+`pipe` of data up to the block size outside a transaction sends a single PutObject
+request with the `s3_additional_kwargs` that PutObject accepts and its keyword arguments
+as given. `put` sets `ContentType` from the file extension unless the call or the
+filesystem gives one.
 
 The parameters in the `s3_additional_kwargs` argument of `S3FileSystem` that authorize
 the access to the objects, `RequestPayer`, `ExpectedBucketOwner`, and the `SSECustomer*`
@@ -395,6 +396,7 @@ writes is: a call that asks for another encryption with `ServerSideEncryption` s
 which S3 rejects. `sign` signs only the parameters given to it.
 
 ```python
+sse_c = {"SSECustomerAlgorithm": "AES256", "SSECustomerKey": YOUR_32_BYTE_KEY}
 fs = S3FileSystem(s3_additional_kwargs={"RequestPayer": "requester", **sse_c})
 data = fs.cat_file("s3://YOUR_S3_BUCKET/path/to/encrypted.csv")
 ```
@@ -960,7 +962,7 @@ It suppresses Ctrl-C during the blocking recovery wait and re-raises the origina
 An additional interruption outside that wait can stop cleanup; once the upload identity is known, `discard()` can retry the abort.
 An abort failure retains the upload identity for `discard()` to retry.
 A failed multipart `commit()` also closes the file without its buffered data and aborts the upload; a later `commit()` raises `S3MultipartStateError`.
-Cancelling a buffered write of an `AioS3FileSystem` file still lets the filesystem thread that runs it finish.
+Cancelling a `write()` of a file from `open_async()` while it waits to submit a part closes the file without committing and aborts its multipart upload; the requests already running, including a commit already submitted, finish.
 
 ### Multipart requests
 
