@@ -2910,24 +2910,23 @@ class AioS3StreamedFile(AbstractAsyncStreamedFile):
             return
         if closing is not None:
             discard = close == self._discard_and_drain
-            cancelled = False
-            if discard and not self.closed:
-                # Aborts unless the commit has been reserved; once the file
-                # is closed, as by another close without commit, there is
-                # nothing more to abort.
+            cancellation: asyncio.CancelledError | None = None
+            if discard and self._discard_future is None:
+                # Aborts unless the commit has been reserved, or waits for
+                # the abort that another close without commit has begun.
                 try:
                     await close()
-                except asyncio.CancelledError:
-                    cancelled = True
+                except asyncio.CancelledError as e:
+                    cancellation = e
             while not closing.done():
                 try:
                     # Unlike awaiting it, wait() does not cancel the close
                     # when this task is cancelled.
                     await asyncio.wait([closing])
-                except asyncio.CancelledError:
-                    cancelled = True
-            if cancelled:
-                raise asyncio.CancelledError
+                except asyncio.CancelledError as e:
+                    cancellation = cancellation or e
+            if cancellation is not None:
+                raise cancellation
             if not discard and (failure := closing.result()) is not None:
                 raise failure
             return
