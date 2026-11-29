@@ -12,7 +12,6 @@ from pyathena.pandas.async_cursor import AsyncPandasCursor
 from pyathena.result_set import AthenaResultSet
 from pyathena.util import RetryConfig
 from tests import ENV
-from tests.pyathena.conftest import connect
 from tests.pyathena.util import (
     EVENT_TIMEOUT,
     assert_close_stops_waiting_futures,
@@ -307,8 +306,8 @@ class TestAsyncPandasCursor:
         assert result_set.fetchmany() == []
         assert result_set.fetchall() == []
 
-    def test_no_ops(self):
-        conn = connect()
+    def test_no_ops(self, offline_connection):
+        conn = offline_connection
         cursor = conn.cursor(AsyncPandasCursor)
         pytest.raises(NotSupportedError, lambda: cursor.executemany("SELECT * FROM one_row", []))
         cursor.close()

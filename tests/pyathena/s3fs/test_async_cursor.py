@@ -17,8 +17,6 @@ from pyathena.s3fs.async_cursor import AsyncS3FSCursor
 from pyathena.s3fs.reader import AthenaCSVReader, EmptyStringAsNullCSVReader
 from pyathena.s3fs.result_set import AthenaS3FSResultSet
 from pyathena.util import RetryConfig
-from tests import ENV
-from tests.pyathena.conftest import connect
 from tests.pyathena.util import (
     assert_close_stops_waiting_futures,
     assert_closes_result_sets_after_close,
@@ -62,8 +60,8 @@ class TestAsyncS3FSCursor:
         assert result_set.fetchmany() == []
         assert result_set.fetchall() == []
 
-    def test_no_ops(self):
-        conn = connect(schema_name=ENV.schema)
+    def test_no_ops(self, offline_connection):
+        conn = offline_connection
         cursor = conn.cursor(AsyncS3FSCursor)
         cursor.close()
         conn.close()

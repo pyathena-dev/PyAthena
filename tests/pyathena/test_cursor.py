@@ -792,9 +792,9 @@ class TestCursor:
             )
 
     def test_open_close(self):
-        with contextlib.closing(placeholder_connection()):
+        with contextlib.closing(placeholder_connection(pyathena.connect)):
             pass
-        with contextlib.closing(placeholder_connection()) as conn, conn.cursor():
+        with contextlib.closing(placeholder_connection(pyathena.connect)) as conn, conn.cursor():
             pass
 
     def test_closed(self, cursor):
@@ -861,7 +861,8 @@ class TestCursor:
         assert cursor.output_location == f"{ENV.s3_staging_dir}{cursor.query_id}.csv"
 
     def test_query_execution_initial(self, offline_connection):
-        with offline_connection.cursor(Cursor) as cursor:
+        # The cursor's work group is not the query's until a query runs.
+        with offline_connection.cursor(Cursor, work_group="primary") as cursor:
             assert not cursor.has_result_set
             assert cursor.rownumber is None
             assert cursor.rowcount == -1
@@ -1887,7 +1888,10 @@ class TestCursor:
         assert cursor.connection._glue.reachable
 
     @pytest.mark.parametrize(
-        "offline_connection", [{"retry_config": RetryConfig(attempt=1)}], indirect=True
+        "offline_connection",
+        [{"retry_config": RetryConfig(attempt=1)}],
+        indirect=True,
+        ids=["cursor0"],
     )
     def test_unreachable_glue_is_not_tried_again(self, offline_connection, monkeypatch):
         with offline_connection.cursor() as cursor:
@@ -1929,7 +1933,10 @@ class TestCursor:
         assert calls == ["get_table_metadata"]
 
     @pytest.mark.parametrize(
-        "offline_connection", [{"retry_config": _METADATA_EXCEPTION_POLICY}], indirect=True
+        "offline_connection",
+        [{"retry_config": _METADATA_EXCEPTION_POLICY}],
+        indirect=True,
+        ids=["cursor0"],
     )
     def test_other_metadata_exception_keeps_its_retries(self, offline_connection, monkeypatch):
         with offline_connection.cursor() as cursor:
@@ -1966,7 +1973,10 @@ class TestCursor:
         assert len(set(tokens)) >= 3
 
     @pytest.mark.parametrize(
-        "offline_connection", [{"retry_config": RetryConfig(attempt=1)}], indirect=True
+        "offline_connection",
+        [{"retry_config": RetryConfig(attempt=1)}],
+        indirect=True,
+        ids=["cursor0"],
     )
     def test_listing_resumes_after_a_failed_glue_request(self, offline_connection, monkeypatch):
         with offline_connection.cursor() as cursor:
