@@ -6,6 +6,9 @@ so existing ``pyathena.sqlalchemy.types`` imports remain supported.
 
 from __future__ import annotations
 
+import math
+import numbers
+from decimal import Decimal
 from typing import TYPE_CHECKING, Any
 
 from sqlalchemy import types
@@ -30,6 +33,7 @@ __all__ = [
     "AthenaArray",
     "AthenaBinary",
     "AthenaDate",
+    "AthenaDouble",
     "AthenaFloat",
     "AthenaJSON",
     "AthenaMap",
@@ -53,18 +57,43 @@ class AthenaBinary(types.LargeBinary):
 class AthenaFloat(types.Float):  # type: ignore[type-arg]
     """SQLAlchemy floating-point type with Athena DOUBLE literals.
 
-    A float value renders as the shortest literal that reads back as the same
-    value, and NaN and infinity render as ``nan()``, ``infinity()``, and
-    ``-infinity()``. Other values, such as an ``int`` or a ``Decimal``, render
-    with ``str()``.
+    The dialect adapts ``Float`` and its subclasses other than ``Double`` to
+    this type, and ``Double`` to ``AthenaDouble``.
     """
 
     @override
     def literal_processor(self, dialect: Dialect) -> _LiteralProcessorType[Any]:
+        """Return a processor that renders a value as an Athena DOUBLE literal.
+
+        A float, including a subclass such as ``numpy.float64``, renders as the
+        shortest literal that reads back as the same value. NaN and infinity,
+        also of another real number or a ``Decimal``, render as ``nan()``,
+        ``infinity()``, and ``-infinity()``. Other values, such as an ``int``
+        or a finite ``Decimal``, render with ``str()``.
+
+        Args:
+            dialect: The dialect rendering the value.
+
+        Returns:
+            The processor.
+        """
+
         def process(value: Any) -> str:
-            return _float_literal(value) if isinstance(value, float) else str(value)
+            if isinstance(value, float) or (
+                isinstance(value, (numbers.Real, Decimal)) and not math.isfinite(value)
+            ):
+                return _float_literal(value)
+            return str(value)
 
         return process
+
+
+class AthenaDouble(AthenaFloat, types.Double):  # type: ignore[type-arg]
+    """SQLAlchemy double-precision type with Athena DOUBLE literals.
+
+    The dialect adapts ``Double`` and its subclasses to this type, which
+    renders literals as ``AthenaFloat`` does and is still a ``Double``.
+    """
 
 
 class AthenaJSON(types.JSON):

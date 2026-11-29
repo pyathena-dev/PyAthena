@@ -13,7 +13,7 @@ from copy import deepcopy
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from decimal import Decimal
-from typing import Any, Literal
+from typing import Any, Literal, SupportsFloat
 
 from pyathena.error import ProgrammingError
 from pyathena.model import AthenaCompression, AthenaFileFormat
@@ -322,23 +322,25 @@ def _format_default(formatter: Formatter, escaper: Callable[[str], str], val: An
     return val
 
 
-def _float_literal(value: float) -> str:
-    """Render a float as an Athena DOUBLE expression.
+def _float_literal(value: SupportsFloat) -> str:
+    """Render a number as an Athena DOUBLE expression.
 
     Args:
-        value: The float to render, which may be a subclass such as
-            ``numpy.float64``.
+        value: The number to render, converted with ``float()``: a ``float``,
+            a subclass such as ``numpy.float64``, another real number such as
+            ``numpy.float32``, or a ``Decimal``.
 
     Returns:
-        The shortest literal that reads back as the same value, such as ``0.1``
-        or ``1e-20``, or ``nan()``, ``infinity()``, or ``-infinity()`` for a
-        value that is not finite.
+        The shortest literal that reads back as the same double, such as
+        ``0.1`` or ``1e-20``, or ``nan()``, ``infinity()``, or ``-infinity()``
+        for a value that is not finite.
     """
+    value = float(value)
     if math.isnan(value):
         return "nan()"
     if math.isinf(value):
         return "infinity()" if value > 0 else "-infinity()"
-    return repr(float(value))
+    return repr(value)
 
 
 def _format_float(formatter: Formatter, escaper: Callable[[str], str], val: float) -> Any:
@@ -414,15 +416,30 @@ def _format_binary(
 
 
 def _format_seq(formatter: Formatter, escaper: Callable[[str], str], val: Any) -> Any:
+    """Format a list, set, or tuple parameter as a parenthesized list.
+
+    Each element is formatted with the function for its type. A ``Decimal``
+    result is written in fixed-point notation, and any other result that is
+    not a string with ``str()``, which writes a float as its shortest literal.
+
+    Args:
+        formatter: The formatter in use.
+        escaper: The string escaper of the statement.
+        val: The sequence to format.
+
+    Returns:
+        The elements joined with commas, in parentheses.
+
+    Raises:
+        TypeError: If an element has no formatting function.
+    """
     results = []
     for v in val:
         func = formatter.get(v)
         if not func:
             raise TypeError(f"{type(v)} is not defined formatter.")
         formatted = func(formatter, escaper, v)
-        if isinstance(formatted, float):
-            formatted = _float_literal(formatted)
-        elif isinstance(formatted, Decimal):
+        if isinstance(formatted, Decimal):
             formatted = f"{formatted:f}"
         elif not isinstance(formatted, str):
             formatted = f"{formatted}"

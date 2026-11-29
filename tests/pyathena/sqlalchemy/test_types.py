@@ -3,7 +3,7 @@ from decimal import Decimal
 
 import numpy as np
 import pytest
-from sqlalchemy import literal, select, types
+from sqlalchemy import cast, column, literal, select, types
 
 from pyathena.sqlalchemy.rest import AthenaRestDialect
 from pyathena.sqlalchemy.types import AthenaArray
@@ -56,6 +56,10 @@ class TestAthenaFloat:
             (float("nan"), "nan()"),
             (float("inf"), "infinity()"),
             (float("-inf"), "-infinity()"),
+            (np.float32("nan"), "nan()"),
+            (Decimal("Infinity"), "infinity()"),
+            (Decimal("1.50"), "1.50"),
+            (1, "1"),
         ],
     )
     def test_literal(self, type_, value, expected):
@@ -83,3 +87,19 @@ class TestAthenaFloat:
             types.Float(asdecimal=True).dialect_impl(dialect).result_processor(dialect, None)
         )
         assert processor(1.5) == Decimal("1.5")
+
+
+class _DoubleDescriptor(types.TypeDecorator):
+    impl = types.Float
+    cache_ok = True
+
+    def load_dialect_impl(self, dialect):
+        return dialect.type_descriptor(types.Double())
+
+
+class TestAthenaDouble:
+    def test_type_descriptor_keeps_double(self):
+        statement = select(cast(column("x"), _DoubleDescriptor()))
+        assert str(statement.compile(dialect=AthenaRestDialect())) == (
+            "SELECT CAST(x AS DOUBLE) AS x"
+        )
