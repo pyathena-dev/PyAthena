@@ -663,9 +663,11 @@ not a glob pattern for `rm()`, `copy()`, `mv()`, `cat()`, `get()` and `expand_pa
 also where `*`, `?` or `[` occur before the query: `rm("s3://YOUR_S3_BUCKET/key?versionId=")`
 deletes only the key `key?versionId=`.
 A bucket path with a version, such as `s3://YOUR_S3_BUCKET?versionId=v1` or
-`s3://YOUR_S3_BUCKET/?versionId=v1`, is not an S3 path, for which the methods raise
-`ValueError`, as for any invalid path, except that `isfile()` returns `False` and
-`cat_ranges()` handles the error as its `on_error` says. In contrast,
+`s3://YOUR_S3_BUCKET/?versionId=v1`, is not an S3 path: as for any invalid path, the
+methods that read it raise `ValueError`, except that `isfile()` returns `False` and
+`cat_ranges()` handles the error as its `on_error` says. `invalidate_cache()` invalidates
+`s3://YOUR_S3_BUCKET/?versionId=v1` as the listed name of the key `?versionId=v1` at the
+root of the bucket. In contrast,
 `s3://YOUR_S3_BUCKET//?versionId=v1` is version `v1` of the key `/`. A version ID may end in
 slashes, which a path string keeps after it: `s3://YOUR_S3_BUCKET/key?versionId=v1/`
 is version `v1/` of `key`, also when a file of that version is reopened (e.g., when it is
@@ -753,9 +755,11 @@ methods return are strings, so the name of such a key, passed back to a method a
 path string, names the version, or raises `ValueError` for a key at the root of the
 bucket, such as `?versionId=v1`, whose name is a bucket path with a version. The same
 holds for the compositions that pass path strings, such as `fsspec.open()`,
-`fsspec.open_files()` and `get_mapper()` (`FSMap`), except that `fsspec.open_files()`
-given a list in a read mode expands each path that contains `*`, `?` or `[` as a glob
-pattern, unless `expand=False`.
+`fsspec.open_files()` and `get_mapper()` (`FSMap`), except where fsspec expands a path as
+a glob pattern: `fsspec.open_files()` expands a string that contains `*`, and, in a read
+mode with `expand=True` (its default), each path of a list that contains `*`, `?` or `[`;
+`fsspec.open()` passes its path in a list when `expand=True` or fsspec's `open_expand`
+setting is on.
 `FSMap` removes a trailing slash from its keys, so a version ID that ends in a slash
 cannot be named through `get_mapper()`.
 
