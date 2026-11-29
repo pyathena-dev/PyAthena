@@ -11086,7 +11086,9 @@ class TestS3File:
 
         fs.core.get_object = mock.MagicMock(side_effect=get_object)
         outfile = io.BytesIO()
-        f._download(outfile, Callback())
+        # Closed, so that no unclosed file is left to a later collection.
+        with f:
+            f._download(outfile, Callback())
 
         assert outfile.getvalue() == b"aaaa"
         assert [
