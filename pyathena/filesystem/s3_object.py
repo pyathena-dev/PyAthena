@@ -628,11 +628,13 @@ class S3Metadata(_S3Response, Mapping[str, str]):
             like), which HeadObject returns with ``ChecksumMode=ENABLED``.
         checksum_type: The ``ChecksumType`` of the object: ``COMPOSITE`` or
             ``FULL_OBJECT``.
-        expires_string: The ``Expires`` header as S3 returned it, which
-            botocore keeps (``ExpiresString``) when it cannot parse it as a
-            date; ``expires`` is None then. A rewrite of the object, such as
-            an append or ``replace_object_metadata()``, cannot keep such a
-            value, since botocore sends ``Expires`` as a date.
+        expires_string: The ``Expires`` header as S3 returned it
+            (``ExpiresString``), which botocore returns with any ``Expires``
+            header. When botocore cannot parse the header as a date,
+            ``expires`` is None and only this field holds it; a rewrite of
+            the object, such as an append or ``replace_object_metadata()``,
+            cannot keep such a value, since botocore sends ``Expires`` as a
+            date.
         restore: The ``Restore`` header of an archived object.
         archive_status: The ``ArchiveStatus`` of an object in an archive
             access tier.
