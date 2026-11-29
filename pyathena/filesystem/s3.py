@@ -3981,9 +3981,12 @@ class S3FileSystem(AbstractFileSystem):
             raise FileNotFoundError(name or str(path))
         version_id = kwargs.pop("version_id", None)
         # The version that GetObject reads, which also sizes a negative
-        # offset: that of the path, then version_id, then the VersionId
-        # parameter, which is sent as given.
+        # offset: that of the path, then version_id, then a non-empty
+        # VersionId parameter. An empty one is sent as given when neither of
+        # the others names a version.
         version_id = path.version_id or version_id or kwargs.get("VersionId") or None
+        if version_id:
+            kwargs.pop("VersionId", None)
         ranges: tuple[int, int | None] | None = None
         if start is not None and start < 0 and end is None:
             # S3 returns the last bytes, or the whole object when it is
@@ -5448,9 +5451,15 @@ class S3File(AbstractBufferedFile):
 
         Returns:
             The parameters in ``s3_additional_kwargs`` that the operation
-            accepts.
+            accepts, without ``VersionId`` when the file has a version, which
+            the requests of the file send.
         """
-        return self.fs.core.operation_params(method, self.s3_additional_kwargs)
+        params = self.fs.core.operation_params(method, self.s3_additional_kwargs)
+        if self.version_id:
+            # The path of the requests carries the version. A VersionId
+            # parameter stays among those of the file for a reopened file.
+            params.pop("VersionId", None)
+        return params
 
     def close(self) -> None:
         """Close the file, flushing any written data, and shut down its executor.

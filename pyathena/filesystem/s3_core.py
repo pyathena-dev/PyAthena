@@ -187,6 +187,12 @@ class S3Core:
     ``EINVAL``.
     As in S3, deleting a missing key is not an error. Nothing is cached.
 
+    The ``**params`` of an operation are sent with the fields that the
+    operation sets from its other arguments; a field given in both raises
+    ``TypeError``, except where a method says otherwise, such as the
+    ``CreateBucketConfiguration`` of :meth:`create_bucket` and the checksum
+    configuration of a multipart upload. ``request_kwargs`` yield to both.
+
     Example:
         >>> core = S3Core(boto3.client("s3"))
         >>> core.head_object(S3Path.parse("s3://bucket/key")).content_length
@@ -480,9 +486,7 @@ class S3Core:
                 bytes, or the whole object if it is shorter. None sends no
                 range of its own, so the whole object is read unless
                 ``params`` or ``request_kwargs`` have ``Range``.
-            **params: Additional request parameters. The fields that the
-                other arguments set take precedence over parameters of the
-                same name.
+            **params: Additional request parameters, sent as given.
 
         Returns:
             The bytes read.
@@ -509,7 +513,7 @@ class S3Core:
                 raise ValueError(f"Invalid range: {range_}.")
             else:
                 request.update({"Range": f"bytes={start}-{end - 1}"})
-        request = {**params, **request}
+        request = dict(**request, **params)
         _logger.debug(f"Get object: {path.uri} range={request.get('Range')}")
         response = self.call(self._client.get_object, **request)
         # Read through the StreamingBody, which verifies the length and the
@@ -525,9 +529,7 @@ class S3Core:
             body: The data to write. None or empty bytes send no body of
                 their own, so an empty object is written unless ``params`` or
                 ``request_kwargs`` have ``Body``.
-            **params: Additional request parameters. The fields that the
-                other arguments set take precedence over parameters of the
-                same name.
+            **params: Additional request parameters, sent as given.
 
         Returns:
             The result of the write.
@@ -544,7 +546,7 @@ class S3Core:
         if body:
             request.update({"Body": body})
         _logger.debug(f"Put object: {path.uri}")
-        response = self.call(self._client.put_object, **{**params, **request})
+        response = self.call(self._client.put_object, **request, **params)
         return S3PutObject(response)
 
     def create_bucket(
@@ -690,8 +692,7 @@ class S3Core:
 
         Args:
             path: The path of the object to write, without a version ID.
-            **params: Additional request parameters. The bucket and key of
-                the path take precedence over parameters of the same name.
+            **params: Additional request parameters, sent as given.
 
         Returns:
             The upload retaining the path's bucket and key, including an
@@ -708,7 +709,7 @@ class S3Core:
             raise ValueError(f"Cannot write to a version: {path.uri}.")
         request: dict[str, Any] = {"Bucket": path.bucket, "Key": path.key}
         _logger.debug(f"Create multipart upload to {path.uri}.")
-        response = self.call(self._client.create_multipart_upload, **{**params, **request})
+        response = self.call(self._client.create_multipart_upload, **request, **params)
         # S3 returns the bucket name even when creation uses an access point.
         # Keep the request identity for every subsequent upload operation.
         return S3MultipartUpload({**response, "Bucket": path.bucket, "Key": path.key})
@@ -731,12 +732,11 @@ class S3Core:
 
         Args:
             upload: The multipart upload returned by creation. Its checksum
-                algorithm is passed to the SDK to calculate the part checksum.
+                algorithm is passed to the SDK to calculate the part checksum,
+                instead of a ``ChecksumAlgorithm`` of ``params``.
             part_number: The number of the part, from 1.
             body: The data of the part.
-            **params: Additional request parameters. The fields that the
-                other arguments set take precedence over parameters of the
-                same name.
+            **params: Additional request parameters, sent as given.
 
         Returns:
             The uploaded part.
@@ -750,9 +750,11 @@ class S3Core:
             "Body": body,
         }
         if upload.checksum_algorithm is not None:
-            request["ChecksumAlgorithm"] = upload.checksum_algorithm
+            # S3 requires the algorithm of the upload, which replaces an
+            # inherited one.
+            params = {**params, "ChecksumAlgorithm": upload.checksum_algorithm}
         _logger.debug(f"Upload part of {upload.upload_id} as part {part_number}.")
-        response = self.call(self._client.upload_part, **{**params, **request})
+        response = self.call(self._client.upload_part, **request, **params)
         return S3MultipartUploadPart(part_number, response)
 
     def upload_part_copy(
@@ -774,9 +776,7 @@ class S3Core:
                 with an exclusive end. None sends no range of its own, so the
                 whole source is copied unless ``params`` or ``request_kwargs``
                 have ``CopySourceRange``.
-            **params: Additional request parameters. The fields that the
-                other arguments set take precedence over parameters of the
-                same name.
+            **params: Additional request parameters, sent as given.
 
         Returns:
             The copied part.
@@ -806,7 +806,7 @@ class S3Core:
         _logger.debug(
             f"Copy part from {source.uri} to upload {upload.upload_id} as part {part_number}."
         )
-        response = self.call(self._client.upload_part_copy, **{**params, **request})
+        response = self.call(self._client.upload_part_copy, **request, **params)
         return S3MultipartUploadPart(part_number, response)
 
     def complete_multipart_upload(
@@ -820,12 +820,11 @@ class S3Core:
         Args:
             upload: The multipart upload returned by creation. Its checksum
                 algorithm selects the matching part checksum, and its checksum
-                type is sent when present. Without an algorithm, only the ETag
-                and part number are sent, even if the SDK added a part checksum.
+                type is sent when present, instead of a ``ChecksumType`` of
+                ``params``. Without an algorithm, only the ETag and part
+                number are sent, even if the SDK added a part checksum.
             parts: The uploaded parts, in part-number order.
-            **params: Additional request parameters. The fields that the
-                other arguments set take precedence over parameters of the
-                same name.
+            **params: Additional request parameters, sent as given.
 
         Returns:
             The completed upload.
@@ -838,7 +837,9 @@ class S3Core:
         if upload.checksum_algorithm is not None:
             part_fields.add(f"Checksum{upload.checksum_algorithm}")
         if upload.checksum_type is not None:
-            request["ChecksumType"] = upload.checksum_type
+            # S3 requires the type of the upload, which replaces an inherited
+            # one.
+            params = {**params, "ChecksumType": upload.checksum_type}
         request["MultipartUpload"] = {
             "Parts": [
                 {key: value for key, value in part.to_api_repr().items() if key in part_fields}
@@ -846,7 +847,7 @@ class S3Core:
             ]
         }
         _logger.debug(f"Complete multipart upload {upload.upload_id}.")
-        response = self.call(self._client.complete_multipart_upload, **{**params, **request})
+        response = self.call(self._client.complete_multipart_upload, **request, **params)
         return S3CompleteMultipartUpload(response)
 
     def abort_multipart_upload(self, upload: S3MultipartUpload, **params) -> None:
@@ -857,9 +858,7 @@ class S3Core:
 
         Args:
             upload: The multipart upload returned by creation or listing.
-            **params: Additional request parameters. The fields that the
-                other arguments set take precedence over parameters of the
-                same name.
+            **params: Additional request parameters, sent as given.
 
         Raises:
             ValueError: If the upload has no bucket, key, or upload ID.
@@ -868,7 +867,7 @@ class S3Core:
         """
         request = self._multipart_upload_request(upload)
         with unstoppable_retries():
-            self.call(self._client.abort_multipart_upload, **{**params, **request})
+            self.call(self._client.abort_multipart_upload, **request, **params)
 
     def part_ranges(self, size: int, block_size: int) -> list[tuple[int, int]]:
         """Split an object into the source ranges of the parts that copy it.
@@ -1135,9 +1134,7 @@ class S3Core:
         Args:
             path: The path of the object, with the version ID to list, if
                 any.
-            **params: Additional request parameters. The fields that the
-                other arguments set take precedence over parameters of the
-                same name.
+            **params: Additional request parameters, sent as given.
 
         Returns:
             The annotation names, across all pages.
@@ -1147,9 +1144,10 @@ class S3Core:
         """
         if not path.key:
             raise ValueError(f"The path has no key: {path.uri}.")
-        request: dict[str, Any] = {**params, "Bucket": path.bucket, "Key": path.key}
+        request: dict[str, Any] = {"Bucket": path.bucket, "Key": path.key}
         if path.version_id:
             request.update({"VersionId": path.version_id})
+        request = dict(**request, **params)
         names: list[str] = []
         while True:
             _logger.debug(f"List object annotations: {path.uri}")
@@ -1192,8 +1190,7 @@ class S3Core:
             **params: The CopyObject parameters of the copy.
                 GetObjectAnnotation receives those of the source, mapped as
                 for :meth:`plan_multipart_copy`, and PutObjectAnnotation
-                those that it accepts; the fields that the other arguments
-                set take precedence.
+                those that it accepts.
 
         Raises:
             ValueError: If the source or the destination has no key.
@@ -1228,7 +1225,8 @@ class S3Core:
             put_request.update({"ObjectIfMatch": etag})
         self.call(
             self._client.put_object_annotation,
-            **{**self.operation_params("put_object_annotation", params), **put_request},
+            **put_request,
+            **self.operation_params("put_object_annotation", params),
         )
 
     def get_object_tagging(self, path: S3Path, **params) -> dict[str, str]:
@@ -1414,13 +1412,15 @@ class S3Core:
             client_method: The name of the client method to sign, such as
                 ``get_object`` or ``put_object``.
             expires_in: The number of seconds for which the URL is valid.
-            **params: Parameters of the method to sign. They take precedence
-                over the bucket, key and version ID of the path.
+            **params: Parameters of the method to sign, with the bucket, key
+                and version ID of the path.
 
         Returns:
             The presigned URL.
         """
-        request: dict[str, Any] = {"Bucket": path.bucket, "Key": path.key}
+        request: dict[str, Any] = {"Bucket": path.bucket}
+        if path.key:
+            request.update({"Key": path.key})
         if path.version_id:
             request.update({"VersionId": path.version_id})
         _logger.debug(f"Generate signed url: {path.uri}")
@@ -1429,7 +1429,7 @@ class S3Core:
             self.call(
                 self._client.generate_presigned_url,
                 ClientMethod=client_method,
-                Params={**request, **params},
+                Params=dict(**request, **params),
                 ExpiresIn=expires_in,
             ),
         )

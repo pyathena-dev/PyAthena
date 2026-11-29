@@ -2731,9 +2731,15 @@ class AioS3StreamedFile(AbstractAsyncStreamedFile):
 
         Returns:
             The parameters in ``s3_additional_kwargs`` that the operation
-            accepts.
+            accepts, without ``VersionId`` when the file has a version, which
+            the requests of the file send.
         """
-        return self.fs.core.operation_params(method, self.s3_additional_kwargs)
+        params = self.fs.core.operation_params(method, self.s3_additional_kwargs)
+        if self.version_id:
+            # The path of the requests carries the version. A VersionId
+            # parameter stays among those of the file for a reopened file.
+            params.pop("VersionId", None)
+        return params
 
     async def read(self, length: int = -1) -> bytes:
         """Read bytes from the file.

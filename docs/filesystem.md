@@ -781,6 +781,10 @@ missing object or version that it reads, and caches nothing. `copy_object()` and
 missing file.
 Requests sent through `fs.core` do not invalidate the filesystem's cache: call
 `fs.invalidate_cache()` after a change, or make it through the filesystem.
+The keyword parameters of an operation are sent with the fields that it sets from its
+other arguments, such as the `Bucket` and `Key` of a path; a field given in both raises
+`TypeError`, except for the `CreateBucketConfiguration` of `create_bucket()` and the
+checksum configuration of a multipart upload, described below.
 
 ```python
 import boto3
@@ -863,8 +867,7 @@ core.replace_object_metadata(path, head, {**head, "attr1": "value1"})
 ```
 
 `generate_presigned_url()` signs a URL locally, for `get_object` unless another client
-method is given, and sends no request. Its parameters take precedence over the
-`Bucket`, `Key` and `VersionId` of the path. The `request_kwargs` of the core, such as
+method is given, and sends no request. The `request_kwargs` of the core, such as
 `RequestPayer`, are not included in the signed parameters; pass them as parameters
 of `generate_presigned_url()` to sign them.
 
@@ -973,6 +976,8 @@ The core retains no upload state.
 `upload_part()` passes the upload's checksum algorithm to the SDK;
 completion selects the matching part checksum and sends the upload's
 `ChecksumType` when present, including `FULL_OBJECT`.
+They replace a `ChecksumAlgorithm` or `ChecksumType` parameter, such as one that a
+write inherits.
 Without a creation algorithm, completion sends the ETag and part number without
 checksums that the SDK may add to part uploads.
 `abort_multipart_upload()` also accepts uploads returned by
