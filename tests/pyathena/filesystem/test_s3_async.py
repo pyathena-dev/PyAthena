@@ -4870,6 +4870,20 @@ class TestAioS3StreamedFile:
         fs.core.get_object.assert_not_called()
 
     @pytest.mark.asyncio
+    async def test_writelines_unsupported(self, fs):
+        # GH-1517: io's writelines() called write(), a coroutine here, without
+        # awaiting it, so that the lines were dropped silently and the close
+        # committed an empty object.
+        async with await fs.open_async("s3://bucket/key", "wb") as f:
+            with mock.patch.object(f, "write") as write:
+                with pytest.raises(io.UnsupportedOperation, match="await write"):
+                    f.writelines([b"abc"])
+                write.assert_not_called()
+            await f.write(b"def")
+        fs.core.put_object.assert_called_once()
+        assert fs.core.put_object.call_args.args[1] == b"def"
+
+    @pytest.mark.asyncio
     async def test_concurrent_close_waits_for_the_first(self, fs):
         # GH-1517: a close while another task closes the file waits for that
         # close; it returned while a read that the first close waits for ran.
