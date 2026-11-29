@@ -654,16 +654,6 @@ class TestDefaultParameterFormatter:
             == f"CREATE TABLE t AS SELECT {expected} AS c"
         )
 
-    @pytest.mark.parametrize("name", ["as", "as-note"])
-    def test_placeholder_name_as_is_not_the_as_keyword(self, formatter, name):
-        assert (
-            formatter.format(
-                f"CREATE TABLE t (c string COMMENT %({name})s) LOCATION %(v)s",
-                {name: "it's\\", "v": "s3://bucket/path/"},
-            )
-            == "CREATE TABLE t (c string COMMENT 'it\\'s\\\\') LOCATION 's3://bucket/path/'"
-        )
-
     def test_show_views_pattern_is_quoted_for_trino(self, formatter):
         assert (
             formatter.format("SHOW VIEWS IN d LIKE %(v)s", {"v": "it's\\"})

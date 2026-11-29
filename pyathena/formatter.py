@@ -236,13 +236,11 @@ _HIVE_STATEMENT_PATTERN = re.compile(
 
 # CREATE TABLE without the word AS is Iceberg DDL, which Hive parses. With the
 # word AS, it is either a CTAS statement, which Trino parses, or Iceberg DDL
-# with AS in its text, such as in a comment. The names of pyformat
-# placeholders, such as %(as)s, are not part of the text, while %% is.
+# with AS in its text, such as in a comment or a placeholder name.
 _CREATE_TABLE_PATTERN = re.compile(
     rf"^CREATE{_KEYWORD_SEPARATOR}TABLE\b", re.IGNORECASE | re.DOTALL
 )
 _AS_KEYWORD_PATTERN = re.compile(r"\bAS\b", re.IGNORECASE)
-_PLACEHOLDER_NAME_PATTERN = re.compile(r"(%%)|%\([^)]*\)")
 
 # An odd run of backslashes before a quote or at the end of a string. The Hive
 # lexer reads a literal written by _escape_trino() as one or more adjacent
@@ -270,7 +268,7 @@ def _get_escaper(operation: str) -> Callable[[str], str]:
     if _HIVE_STATEMENT_PATTERN.match(operation):
         return _escape_hive
     if _CREATE_TABLE_PATTERN.match(operation):
-        if _AS_KEYWORD_PATTERN.search(_PLACEHOLDER_NAME_PATTERN.sub(r"\1", operation)):
+        if _AS_KEYWORD_PATTERN.search(operation):
             return _escape_hive_or_trino
         return _escape_hive
     return _escape_trino
