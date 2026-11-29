@@ -752,11 +752,12 @@ class _S3WriteSession:
         the upload is aborted. Does nothing if the write is being or has been
         committed, or has been discarded. Another call that is aborting the
         upload is waited for, unless a second interrupt may have ended that
-        call before it recorded its outcome: interrupts reach the main thread
-        only, so this call takes the abort over from a call in the calling
-        thread, in a thread that has ended, or, from another thread, in the
-        main thread.
-        Finishes an abort begun by :meth:`begin_abort`.
+        call before it recorded its outcome; interrupts reach the main thread
+        only. This call takes the abort over from a call in the calling
+        thread or in a thread that has ended. In another thread, it returns
+        without waiting for a call in the main thread, which finishes the
+        abort, or, if an interrupt ended it, leaves the upload to a later
+        call there. Finishes an abort begun by :meth:`begin_abort`.
 
         Raises:
             BaseException: The failure of the abort request, or an interrupt
@@ -769,11 +770,13 @@ class _S3WriteSession:
         interrupt: KeyboardInterrupt | None = None
         try:
             with self._lock:
-                while (
-                    self._state is _S3WriteState.ABORTING
-                    and not self._abort_pending
-                    and not self._abort_owner_gone()
-                ):
+                while self._state is _S3WriteState.ABORTING and not self._abort_pending:
+                    owner = self._abort_owner
+                    if owner is None or owner is threading.current_thread() or not owner.is_alive():
+                        # Not inside the call, which has ended.
+                        break
+                    if owner is threading.main_thread():
+                        return
                     self._changed.wait(_RECHECK_INTERVAL)
                 if self._state in (
                     _S3WriteState.COMPLETING,
@@ -808,18 +811,10 @@ class _S3WriteSession:
                     raise
                 # The upload no longer exists, so there is nothing to abort.
                 self._writer.upload = None
-            with self._update():
-                self._state = _S3WriteState.ABORTED
-                self._abort_owner = None
-                # A discarded write reports its state, not a failure that it
-                # was discarded after.
-                self._failure = None
-                self._parts.clear()
+            self._end_abort(_S3WriteState.ABORTED)
         except BaseException:
             if owned:
-                with self._update():
-                    self._state = _S3WriteState.ABORT_FAILED
-                    self._abort_owner = None
+                self._end_abort(_S3WriteState.ABORT_FAILED)
             # A failed abort raises its failure, which stops the caller as
             # the interrupt would, and which the callers log with the upload.
             raise
@@ -1179,36 +1174,42 @@ class _S3WriteSession:
         if creation is None or creation.cancel():
             return None
         interrupt: KeyboardInterrupt | None = None
-        while not creation.done():
+        while True:
             try:
+                # Checked inside the handler, so that an interrupt as the
+                # check returns does not end the wait.
+                if creation.done():
+                    return interrupt
                 wait([creation])
             except KeyboardInterrupt as e:
                 if interrupt is None:
                     interrupt = e
-        return interrupt
 
-    def _abort_owner_gone(self) -> bool:
-        """Whether the call that is aborting the upload may have ended; called with the lock held.
+    def _end_abort(self, state: _S3WriteState) -> None:
+        """Record the outcome of the abort that this call owns, and notify the waits.
 
-        A call ends without recording its outcome only when a second
-        interrupt stops its handling of the first, and interrupts reach the
-        main thread only. The caller takes over from a call in the calling
-        thread, which is not inside it, and from one in a thread that has
-        ended. It also takes over from a call in the main thread when it runs
-        in another thread: the callers do not abort one write from two
-        threads at once, and the async files and copies abort in threads of
-        their pools, so that call has ended.
+        The lock is taken by a ``with`` statement of its own, not by
+        :meth:`_update`: CPython releases a lock that such a statement has
+        acquired whatever interrupts it, while an interrupt as the generator
+        of :meth:`_update` hands over the lock would leave the lock held by
+        the suspended generator, which a later abort in this thread would
+        wait for forever.
 
-        Returns:
-            Whether the caller takes the abort over.
+        Args:
+            state: ABORTED, or ABORT_FAILED for an abort that failed or was
+                interrupted.
         """
-        owner = self._abort_owner
-        return (
-            owner is None
-            or owner is threading.current_thread()
-            or owner is threading.main_thread()
-            or not owner.is_alive()
-        )
+        with self._lock:
+            self._state = state
+            self._abort_owner = None
+            if state is _S3WriteState.ABORTED:
+                # A discarded write reports its state, not a failure that it
+                # was discarded after.
+                self._failure = None
+                self._parts.clear()
+            self._changed.notify_all()
+            waiters = self._take_waiters()
+        self._notify(waiters)
 
     def _stop_requests(self) -> None:
         """Cancel the requests that have not started, and stop the retries of the others.
