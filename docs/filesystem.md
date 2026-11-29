@@ -756,8 +756,7 @@ methods return are strings, so the name of such a key, passed back to a method a
 path string, names the version, or raises `ValueError` for a key at the root of the
 bucket, such as `?versionId=v1`, whose name is a bucket path with a version. The same
 holds for the compositions that pass path strings, such as `fsspec.open()`,
-`fsspec.open_files()` and `get_mapper()` (`FSMap`), where fsspec does not expand the path
-as a glob pattern.
+`fsspec.open_files()` and `get_mapper()` (`FSMap`).
 `FSMap` removes a trailing slash from its keys, so a version ID that ends in a slash
 cannot be named through `get_mapper()`.
 
