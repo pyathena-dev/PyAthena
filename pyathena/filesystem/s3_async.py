@@ -34,6 +34,7 @@ from fsspec.callbacks import _DEFAULT_CALLBACK
 from fsspec.utils import isfilelike, stringify_path
 
 from pyathena.filesystem.s3 import (
+    _SETTLED_WRITE_STATES,
     _UNPICKLABLE_CLIENT_MESSAGE,
     S3File,
     S3FileSystem,
@@ -3146,6 +3147,7 @@ class AioS3StreamedFile(AbstractAsyncStreamedFile):
         caller is handling, also when no task waits for the abort any more.
         """
         session = cast(_S3WriteSession, self._session)
+        aborts = session.multipart and session.state not in _SETTLED_WRITE_STATES
         try:
             session.abort()
         except Exception:
@@ -3154,8 +3156,8 @@ class AioS3StreamedFile(AbstractAsyncStreamedFile):
                 f"Failed to abort multipart upload {upload_id} to s3://{self.bucket}/{self.key}."
             )
         finally:
-            # Not for a committed write, whose upload the abort leaves.
-            if session.multipart and session.state is not _S3WriteState.COMPLETED:
+            # Only an abort that this call may send changes the listings.
+            if aborts:
                 self.fs._invalidate_upload_listings(S3Path(self.bucket, self.key))
 
     async def _fetch_range(self, start: int, end: int) -> bytes:

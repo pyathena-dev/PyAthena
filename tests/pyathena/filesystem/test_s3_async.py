@@ -159,7 +159,7 @@ class TestAioS3FileSystem:
         assert (cache.get_listing(f"{bucket}/dir", "/") is None) is evicted
         cache.put_listing(f"{bucket}/dir", "/", listing)
         with pytest.raises(PermissionError):
-            await file.close()
+            await await_bounded(file.close())
         assert (cache.get_listing(f"{bucket}/dir", "/") is None) is evicted
         assert [
             c.kwargs["UploadId"]

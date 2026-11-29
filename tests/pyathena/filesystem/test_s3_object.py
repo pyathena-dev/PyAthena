@@ -963,9 +963,21 @@ _NOW = datetime(2026, 1, 1)
         (lambda: S3ObjectSummary.from_response("b", {"Key": "k"}), {"restore_status": None}),
         (
             lambda: S3ListMultipartUploadsPage.from_response(
-                "b", {"CommonPrefixes": [{"Prefix": "p/"}]}
+                "b", {"CommonPrefixes": [{"Prefix": "p/"}], "RequestCharged": "requester"}
             ),
-            {"common_prefixes": (S3CommonPrefix("b", "p/"),)},
+            {"common_prefixes": (S3CommonPrefix("b", "p/"),), "request_charged": "requester"},
+        ),
+        (
+            lambda: S3ListObjectsPage.from_response("b", {"RequestCharged": "requester"}),
+            {"request_charged": "requester"},
+        ),
+        (
+            lambda: S3ListObjectVersionsPage.from_response("b", {"RequestCharged": "requester"}),
+            {"request_charged": "requester"},
+        ),
+        (
+            lambda: S3DeleteResult.from_response("b", {"RequestCharged": "requester"}),
+            {"request_charged": "requester"},
         ),
     ],
     ids=[
@@ -976,6 +988,9 @@ _NOW = datetime(2026, 1, 1)
         "list_object_versions",
         "no_restore_status",
         "list_multipart_uploads",
+        "list_objects_page",
+        "list_object_versions_page",
+        "delete_objects",
     ],
 )
 def test_models_read_the_response_fields(build, expected):
@@ -1042,12 +1057,14 @@ def test_models_set_every_field(model, args):
         assert vars(restored) == vars(actual)
 
 
-def test_delete_result_derives_paths_or_objects():
-    # GH-1527: a result built with only the paths, as before deleted_objects,
-    # equals the result of a response that has no delete marker fields, and
-    # one built with only the objects has their paths.
+def test_delete_result_compares_as_before():
+    # GH-1527: the delete marker fields and RequestCharged take no part in
+    # the equality of results, so that a result built from the paths, as
+    # before they were kept, equals the result of the response.
     path = S3Path("b", "k")
-    assert S3DeleteResult("b", (path,)) == S3DeleteResult.from_response(
-        "b", {"Deleted": [{"Key": "k"}]}
+    actual = S3DeleteResult.from_response(
+        "b",
+        {"Deleted": [{"Key": "k", "DeleteMarker": True}], "RequestCharged": "requester"},
     )
-    assert S3DeleteResult("b", deleted_objects=(S3DeletedObject(path, True),)).deleted == (path,)
+    assert actual == S3DeleteResult("b", (path,))
+    assert actual.deleted_objects == (S3DeletedObject(path, True),)
