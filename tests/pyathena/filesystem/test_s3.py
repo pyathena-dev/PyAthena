@@ -3893,10 +3893,9 @@ class TestS3FileSystem:
         self._serve_keys(fs, {"p/sub/leaf"})
         fs.get_file = mock.MagicMock()
 
-        local = [(tmp_path / "p").as_posix(), (tmp_path / "sub").as_posix()]
         fs.get(
             "s3://bucket/p",
-            local,
+            [(tmp_path / "p").as_posix(), (tmp_path / "sub").as_posix()],
             recursive=True,
             maxdepth=1,
             version_id="v1",
@@ -3904,7 +3903,10 @@ class TestS3FileSystem:
         assert sorted(
             (str(c.args[0]), c.args[1], c.kwargs.get("version_id"))
             for c in fs.get_file.call_args_list
-        ) == [("bucket/p", local[0], "v1"), ("bucket/p/sub", local[1], "v1")]
+        ) == [
+            ("bucket/p", (tmp_path / "p").as_posix(), "v1"),
+            ("bucket/p/sub", (tmp_path / "sub").as_posix(), "v1"),
+        ]
 
     def test_get_looks_up_directories_once(self, tmp_path):
         # GH-1487: the check looks up the directories that other destinations
