@@ -1024,9 +1024,9 @@ class Connection(Generic[ConnectionCursor]):
 
         Only the connection's ``cursor_kwargs`` that the cursor class accepts are
         applied, leaving out options of the default cursor class such as ``unload``
-        of ``ArrowCursor``, ``PandasCursor``, or ``PolarsCursor``. ``arraysize`` is
-        left out too, since those cursors allow values above this cursor's page size
-        limit. The cursor
+        of ``ArrowCursor``, ``PandasCursor``, ``PolarsCursor``, and their variants.
+        ``arraysize`` is left out too, since those cursors allow values above this
+        cursor's page size limit. The cursor
         class's default converter and stream converter are used, so that the values
         do not depend on the converters of the connection, and the ``"auto"`` result
         fetcher, so that a ``result_fetcher`` that the cursor cannot serve does not

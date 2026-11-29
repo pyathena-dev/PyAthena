@@ -1595,9 +1595,9 @@ class TestSQLAlchemyAthena:
     @pytest.mark.parametrize("engine", [{"driver": "pandas", "unload": "true"}], indirect=True)
     def test_get_view_definition_with_unload_cursor(self, engine):
         engine, conn = engine
-        # Athena formats this definition with a blank line. Read through a
-        # PandasCursor those rows arrive as NaN, as an empty string, or not
-        # at all, so the definition came back corrupted or raised TypeError.
+        # Athena formats this definition with a blank line. Read through PandasCursor
+        # or PolarsCursor, the blank line arrived as NaN or None, and joining the
+        # lines raised TypeError; through ArrowCursor, the line was dropped.
         view_name = f"test_view_definition_{uuid.uuid4().hex[:8]}"
         conn.execute(
             text(

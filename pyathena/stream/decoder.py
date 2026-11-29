@@ -14,7 +14,7 @@ own binary layouts (``arrow.opaque``) to plain Python values, which the converte
 of :mod:`pyathena.stream.converter` receive. It also writes the text that DuckDB
 writes for the values that have no Python or Arrow type of their own, which
 :mod:`pyathena.stream.util` puts in the tables of ``ArrowCursor``, ``PandasCursor``,
-and ``PolarsCursor``.
+``PolarsCursor``, and their variants.
 """
 
 from __future__ import annotations

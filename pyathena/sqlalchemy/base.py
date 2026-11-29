@@ -747,10 +747,10 @@ class AthenaDialect(DefaultDialect):
         """Open an API cursor for the queries this dialect parses itself.
 
         Reflection reads these rows directly, so they must not arrive in the
-        result format chosen for user queries: ``ArrowCursor``, ``PandasCursor``, and
-        ``PolarsCursor`` report a NULL
-        or blank value as NaN, as an empty string, or as a dropped row depending
-        on the cursor and on UNLOAD.
+        result format chosen for user queries: ``ArrowCursor``, ``PandasCursor``,
+        ``PolarsCursor``, and their variants can report a NULL or blank value as
+        NaN, as an empty string, or as a dropped row, depending on the cursor and
+        on UNLOAD.
 
         The converter is pinned too: a connection-level one chosen for one of those
         cursors would otherwise be applied to this one.

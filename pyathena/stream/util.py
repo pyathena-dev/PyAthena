@@ -5,7 +5,7 @@
 #
 # SPDX-License-Identifier: MIT
 
-"""Utilities for the result stream tables of ArrowCursor, PandasCursor, and PolarsCursor.
+"""Utilities for the result stream tables of ArrowCursor, PandasCursor, PolarsCursor, and variants.
 
 Internal to PyAthena. :func:`normalize_table` replaces the Arrow types that pandas
 and Polars do not read in the tables of the Arrow, pandas, and Polars cursors, and
@@ -370,9 +370,10 @@ def column_values(array: Array) -> list[Any]:
 
     The values are those of ``to_pylist()``, with maps as lists of key-value tuples,
     except the values of ``TIMESTAMP_NS``, ``TIMESTAMPTZ_NS``, and ``TIME_NS``, which
-    Python cannot hold: they are DuckDB's text, as ``Cursor`` and ``DictCursor`` give them by
-    default, also in arrays, maps, and structs. A run-end-encoded column is read
-    with ``to_pylist()`` alone, so that pyarrow determines its values.
+    Python cannot hold: they are DuckDB's text, as ``Cursor``, ``DictCursor``, and
+    their variants give them by default, also in arrays, maps, and structs. A
+    run-end-encoded column is read with ``to_pylist()`` alone, so that pyarrow
+    determines its values.
 
     Args:
         array: The array of a column of a table that :func:`normalize_table` made for

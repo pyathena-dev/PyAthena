@@ -40,10 +40,10 @@ raises ``ProgrammingError`` when the cursor has settings that apply only to
 the cursor, even an instance of the default class, unless a ``Cursor`` or
 ``DictCursor``, or one of their variants, was given a ``stream_converter`` too;
 ``result_set_type_hints`` of ``Cursor``, ``DictCursor``, and their variants, which
-apply them; and the read options of ``PandasCursor`` and ``PolarsCursor`` other
-than ``dtype_backend`` of ``PandasCursor``, including ``keep_default_na``,
-``na_values``, ``quoting``, and ``engine`` of ``PandasCursor`` at values other than
-their defaults. The error is raised when the
+apply them; and the read options of ``PandasCursor``, ``PolarsCursor``, and their
+variants other than ``dtype_backend`` of the pandas cursors, including
+``keep_default_na``, ``na_values``, ``quoting``, and ``engine`` of the pandas
+cursors at values other than their defaults. The error is raised when the
 result set is created, after the query has run, since whether the query has
 managed query results is known only then.
 ``result_fetcher="GetQueryResults"`` reads such a query with them.
