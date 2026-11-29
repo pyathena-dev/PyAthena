@@ -119,8 +119,8 @@ uv run --env-file .env just test sqla
 uv run --env-file .env just test sqla-async
 ```
 
-Despite the recipe's "unit tests" label, `just test pyathena` includes AWS integration tests.
-The recipes use eight pytest workers, so check your account's Athena concurrency quotas.
+`just test pyathena` includes the AWS integration tests; `just test offline`, described below, runs only the tests that need no AWS.
+The recipes that use AWS run eight pytest workers, so check your account's Athena concurrency quotas.
 They also rerun a failed test once when its failure message is an Athena internal error or `Invalid S3 request`, and report the first attempt's traceback.
 A failure of the session setup fails each test that uses AWS and is not tried again; a direct `pytest` invocation does not rerun.
 Do not overlap test runs that share AWS resources or quota.
@@ -134,32 +134,31 @@ A targeted run helps during development but does not replace other coverage requ
 
 (testing-offline)=
 
-### Run self-contained tests offline
+### Run the tests that need no AWS
 
-The pandas and Polars result-set modules have self-contained tests that can run without AWS access.
-Reuse the `.env` file described in the AWS environment section if it is already configured.
-For an offline-only setup, create a gitignored `.env` file in the repository root with these placeholder values:
-
-```ini
-AWS_DEFAULT_REGION=us-east-1
-AWS_ATHENA_S3_STAGING_DIR=s3://pyathena-offline-placeholder/
-AWS_ATHENA_WORKGROUP=offline
-AWS_ATHENA_SPARK_WORKGROUP=offline
-AWS_EC2_METADATA_DISABLED=true
-```
-
-After `just lint`, load `.env` and run:
+`just test offline` runs the tests under `tests/pyathena/` that carry no `aws` mark, without AWS credentials or a `.env` file:
 
 ```bash
-uv run --env-file .env pytest --noconftest -p no:rerunfailures -q \
-  tests/pyathena/pandas/test_result_set.py \
-  tests/pyathena/polars/test_result_set.py
+just lint
+just test offline
 ```
 
-The four AWS configuration values are required by `tests/__init__.py`, which pytest still imports with `--noconftest`.
-The offline-only `.env` example disables EC2 metadata to prevent implicit credential lookup through that service.
-`--noconftest` excludes the conftest fixtures, including the AWS session setup; disabling the rerun plugin also avoids its local socket setup in restricted environments.
-Use this invocation only for self-contained modules; integration tests need their normal fixtures and a real AWS environment.
+The recipe unsets every `AWS_*` variable, including those of a loaded `.env` file, and sets:
+
+- placeholder values for the four settings that `tests/__init__.py` requires;
+- placeholder credentials that no AWS account accepts, empty AWS config and credentials files, and `AWS_EC2_METADATA_DISABLED=true`, so that no request made by accident is authorized;
+- `AWS_ENDPOINT_URL=https://127.0.0.1:9` and `AWS_MAX_ATTEMPTS=1`, so that a request that boto3 or Polars makes by accident fails at once instead of leaving the machine.
+  PyArrow's S3 client does not read `AWS_ENDPOINT_URL`; its requests reach AWS and are rejected for the placeholder credentials.
+
+The recipe also runs without the rerun plugin, whose reruns cover only service-side errors of Athena and S3.
+A test that reaches AWS in `just test offline` gets a connection error or a rejected request; give such a test the `aws` mark as described above.
+
+The offline target covers a change whose behavior these tests exercise without AWS, such as parameter formatting, SQL compilation, the conversion of result files, or filesystem logic checked with stubbed responses.
+When a change affects a request to AWS, or how PyAthena reads what AWS returns, also run the affected `aws` tests against your AWS environment, for example:
+
+```bash
+uv run --env-file .env pytest -n 1 -m aws tests/pyathena/test_cursor.py
+```
 
 ### S3 null-version moves
 
@@ -270,7 +269,8 @@ Retain dtype and schema checks, option contexts, and resource cleanup where appl
 ## GitHub Actions
 
 The Test workflow runs for pull requests that change files other than `docs/` and Markdown.
-It runs the offline checks (`just lint`) on each of them, including Drafts and external forks, and runs the AWS suites as follows:
+It runs the offline checks (`just lint`, and `just test offline` on the newest supported Python version) on each of them, including Drafts and external forks.
+The AWS suites start only after the offline tests pass, and run as follows:
 
 | Trigger | PyAthena suite | SQLAlchemy tests | Spark tests | Python versions |
 | --- | --- | --- | --- | --- |

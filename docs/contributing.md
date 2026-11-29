@@ -65,7 +65,7 @@ Changes affecting async dialects also require the relevant tests under `tests/py
 The PyAthena dialect tests are included in `just test pyathena`; they are not run by the two compliance-suite commands.
 Exercise the regression on the version before the fix where practical, and record the before/after result.
 Documentation-only changes need documentation checks; changes limited to logic independent of AWS need appropriate tests for that logic.
-Check the testing guide before assuming that selecting a unit test avoids AWS setup.
+`just test offline` runs the tests that need no AWS without AWS credentials; the testing guide describes when a change also needs the AWS tests.
 
 External-fork pull requests must not be run in the project's AWS integration CI.
 Do not submit an untested change expecting a maintainer to approve an AWS CI run to validate it.

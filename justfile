@@ -35,7 +35,7 @@ lint: license-headers
 license-headers:
     uv run python scripts/check_license_headers.py
 
-# Run tests: just test (pyathena|sqla|sqla-async)
+# Run tests: just test (pyathena|offline|sqla|sqla-async)
 test target="help":
     @just _test-{{ if target =~ "^-" { "help" } else { target } }}
 
@@ -43,12 +43,30 @@ _test-help:
     @echo "Usage: just test <target>"
     @echo ""
     @echo "Targets:"
-    @echo "  pyathena    Run unit tests (runs lint first)"
+    @echo "  pyathena    Run the PyAthena tests, including AWS integration tests (runs lint first)"
+    @echo "  offline     Run the PyAthena tests that need no AWS, with no AWS credentials"
     @echo "  sqla        Run SQLAlchemy dialect tests"
     @echo "  sqla-async  Run SQLAlchemy async dialect tests"
 
 _test-pyathena: lint
     uv run pytest -n 8 {{PYTEST_RERUN}} --cov pyathena --cov-report html --cov-report term tests/pyathena/
+
+# Unset every AWS setting of the environment and give the four settings that
+# tests/__init__.py requires placeholder values. A request made by accident
+# carries credentials that no account accepts, and clients that read
+# AWS_ENDPOINT_URL send it to a closed local port, where it fails at once.
+_test-offline:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    for name in $(compgen -e AWS_); do unset "$name"; done
+    export AWS_DEFAULT_REGION=us-west-2
+    export AWS_ATHENA_S3_STAGING_DIR=s3://pyathena-offline-placeholder/
+    export AWS_ATHENA_WORKGROUP=offline AWS_ATHENA_SPARK_WORKGROUP=offline
+    export AWS_ACCESS_KEY_ID=offline AWS_SECRET_ACCESS_KEY=offline
+    export AWS_CONFIG_FILE=/dev/null AWS_SHARED_CREDENTIALS_FILE=/dev/null
+    export AWS_EC2_METADATA_DISABLED=true
+    export AWS_ENDPOINT_URL=https://127.0.0.1:9 AWS_MAX_ATTEMPTS=1
+    uv run pytest -n auto -p no:rerunfailures -m "not aws" tests/pyathena/
 
 _test-sqla:
     uv run pytest -n 8 {{PYTEST_RERUN}} --cov pyathena --cov-report html --cov-report term tests/sqlalchemy/
