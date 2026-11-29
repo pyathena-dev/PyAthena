@@ -183,7 +183,7 @@ conditional on the ETag, and the version, if any, of the object looked up when t
 download starts, which can come from the listing cache, as with `open` below: an object
 replaced during the download fails it with `OSError`, unless the download reads a version
 other than `null`, which a replacement does not change. An `IfMatch` given is sent
-instead, and the ranges read still follow the size looked up. A
+instead. A
 failed download leaves the part written so far in the local file, as fsspec's
 `get_file` does. With `compression`, the object is decompressed into the destination,
 read in order through a block cache, which reads ahead of the decompressor; a block size
