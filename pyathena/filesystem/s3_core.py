@@ -256,6 +256,9 @@ class S3Core:
             retry_config if retry_config else S3RetryConfig()
         )
         self._request_kwargs = dict(request_kwargs) if request_kwargs else {}
+        # The members of the operations by kind and client method, which the
+        # copies of the core share.
+        self._members: dict[tuple[str, str], frozenset[str]] = {}
 
     @classmethod
     def resolve_retry_config(cls, retry_config: _PolicyT) -> _PolicyT:
@@ -355,9 +358,10 @@ class S3Core:
 
         ``request_kwargs`` that the operation accepts are added; a parameter
         of the request takes precedence. Those that describe a payload (see
-        :meth:`_payload_members`), such as ``ContentMD5``, are not added:
-        they describe the object that the defaults were given for, which
-        :meth:`put_object` and :meth:`complete_multipart_upload` send. The
+        :meth:`_payload_members`), such as ``ContentMD5``, describe the object
+        that the defaults were given for: they are added to PutObject only,
+        and :meth:`complete_multipart_upload` sends their checksums for a
+        ``FULL_OBJECT`` upload. The
         operation is identified by the name of the method; a
         ``functools.partial`` is identified by the
         method it wraps, and its bound keywords are parameters of the request.
@@ -403,7 +407,11 @@ class S3Core:
         name = getattr(target, "__name__", "")
         if self._request_kwargs:
             params = self.operation_params(name, self._request_kwargs)
-            excluded = request.keys() | bound.keys() | self._payload_members(name)
+            excluded = request.keys() | bound.keys()
+            if name != "put_object":
+                # They describe the object that PutObject writes; another
+                # request's payload differs.
+                excluded |= self._payload_members(name)
             request.update({k: v for k, v in params.items() if k not in excluded})
         config, send = self._retry_config, func
         payload = self._streamed_payload_name(name)
@@ -447,20 +455,61 @@ class S3Core:
             ``ChecksumCRC32``; empty for a callable that is not a client
             method.
         """
+        key = ("payload", method)
+        members = self._members.get(key)
+        if members is None:
+            algorithms = self._client.meta.service_model.shape_for("ChecksumAlgorithm").enum
+            headers = {
+                "content-md5",
+                "content-length",
+                *(f"x-amz-checksum-{a.lower()}" for a in algorithms),
+            }
+            members = self._header_members(method, lambda name: name in headers)
+            self._members[key] = members
+        return members
+
+    def _access_control_members(self, method: str) -> frozenset[str]:
+        """Return the input members of an S3 operation that set access control.
+
+        They are the members that botocore's model serializes as the
+        ``x-amz-acl`` header or an ``x-amz-grant-*`` header, and
+        ``AccessControlPolicy``.
+
+        Args:
+            method: The name of the client method, such as ``put_object_acl``.
+
+        Returns:
+            The names of the members, such as ``ACL`` and ``GrantRead``.
+        """
+        key = ("access_control", method)
+        members = self._members.get(key)
+        if members is None:
+            model = self._operation_model(method)
+            members = self._header_members(
+                method, lambda name: name.startswith(("x-amz-acl", "x-amz-grant-"))
+            ) | ({"AccessControlPolicy"} & set(model.input_shape.members) if model else set())
+            self._members[key] = members
+        return members
+
+    def _header_members(self, method: str, selects: Callable[[str], bool]) -> frozenset[str]:
+        """Return the input members of an S3 operation serialized as selected headers.
+
+        Args:
+            method: The name of the client method.
+            selects: Tells whether a header, by its lowercased name, is selected.
+
+        Returns:
+            The names of the members; empty for a callable that is not a
+            client method.
+        """
         model = self._operation_model(method)
         if model is None:
             return frozenset()
-        algorithms = self._client.meta.service_model.shape_for("ChecksumAlgorithm").enum
-        headers = {
-            "content-md5",
-            "content-length",
-            *(f"x-amz-checksum-{a.lower()}" for a in algorithms),
-        }
         return frozenset(
             name
             for name, shape in model.input_shape.members.items()
             if shape.serialization.get("location") == "header"
-            and str(shape.serialization.get("name", "")).lower() in headers
+            and selects(str(shape.serialization.get("name", "")).lower())
         )
 
     def _payload_defaults(self, method: str, params: Mapping[str, Any]) -> dict[str, Any]:
@@ -478,39 +527,22 @@ class S3Core:
         members = self._payload_members(method)
         return {k: v for k, v in self._request_kwargs.items() if k in members and k not in params}
 
-    def _without_access_control(self, method: str) -> S3Core:
-        """Return a copy of the core without the access control of request_kwargs.
+    def _without_request_kwargs(self, names: frozenset[str] | set[str]) -> S3Core:
+        """Return a copy of the core without some of its request_kwargs.
 
-        For a request that takes its access control from its own arguments:
-        the members that botocore's model serializes as the ``x-amz-acl``
-        header or an ``x-amz-grant-*`` header, and ``AccessControlPolicy``.
-        S3 rejects a canned ACL sent with grants, and the ACL of objects is
-        not one of a bucket.
+        For a request that takes those fields only from its own arguments,
+        such as the access control of an ACL request.
 
         Args:
-            method: The name of the client method, such as ``put_object_acl``.
+            names: The names of the request_kwargs to leave out.
 
         Returns:
             The copy, or this core if its ``request_kwargs`` have none of them.
         """
-        model = self._operation_model(method)
-        if model is None:
-            return self
-        members = {
-            name
-            for name, shape in model.input_shape.members.items()
-            if name == "AccessControlPolicy"
-            or (
-                shape.serialization.get("location") == "header"
-                and str(shape.serialization.get("name", ""))
-                .lower()
-                .startswith(("x-amz-acl", "x-amz-grant-"))
-            )
-        }
-        if members.isdisjoint(self._request_kwargs):
+        if names.isdisjoint(self._request_kwargs):
             return self
         return self.with_request_kwargs(
-            {k: v for k, v in self._request_kwargs.items() if k not in members}
+            {k: v for k, v in self._request_kwargs.items() if k not in names}
         )
 
     def _streamed_payload_name(self, method: str) -> str:
@@ -666,14 +698,7 @@ class S3Core:
         if body:
             request.update({"Body": body})
         _logger.debug(f"Put object: {path.uri}")
-        response = self.call(
-            self._client.put_object,
-            **request,
-            # The values of request_kwargs that describe a payload, such as
-            # ContentMD5, describe the object that PutObject writes.
-            **self._payload_defaults("put_object", params),
-            **params,
-        )
+        response = self.call(self._client.put_object, **request, **params)
         return S3PutObject(response)
 
     def create_bucket(
@@ -734,9 +759,10 @@ class S3Core:
         if configuration:
             request.update({"CreateBucketConfiguration": configuration})
         _logger.debug(f"Create bucket: s3://{bucket}")
-        self._without_access_control("create_bucket").call(
-            self._client.create_bucket, **request, **params
-        )
+        # The configuration composed above replaces that of request_kwargs.
+        self._without_request_kwargs(
+            self._access_control_members("create_bucket") | {"CreateBucketConfiguration"}
+        ).call(self._client.create_bucket, **request, **params)
 
     def delete_bucket(self, bucket: str, **params) -> None:
         """Delete a bucket, which must be empty, with DeleteBucket.
@@ -1226,6 +1252,7 @@ class S3Core:
                 destination=destination,
                 size=head.content_length,
                 fits_single_request=True,
+                request_kwargs=dict(self._request_kwargs),
             )
 
         request = dict(params)
@@ -1470,7 +1497,7 @@ class S3Core:
         if path.version_id:
             request.update({"VersionId": path.version_id})
         _logger.debug(f"Put object acl: {path.uri}")
-        self._without_access_control("put_object_acl").call(
+        self._without_request_kwargs(self._access_control_members("put_object_acl")).call(
             self._client.put_object_acl, **request, **params
         )
 
@@ -1490,7 +1517,7 @@ class S3Core:
         if acl not in self.BUCKET_ACLS:
             raise ValueError(f"ACL not in {self.BUCKET_ACLS}.")
         _logger.debug(f"Put bucket acl: s3://{bucket}")
-        self._without_access_control("put_bucket_acl").call(
+        self._without_request_kwargs(self._access_control_members("put_bucket_acl")).call(
             self._client.put_bucket_acl, Bucket=bucket, ACL=acl, **params
         )
 

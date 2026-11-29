@@ -341,7 +341,8 @@ class _S3WriteSession:
     from an existing object. The session sends the requests, on the executor
     for the creation and the parts, and in the calling thread for the
     completion and the abort, so that those also work after the executor is
-    shut down. It owns its :class:`S3MultipartWriter`.
+    shut down. It owns its upload, and plans the parts with an
+    :class:`S3MultipartWriter`.
 
     The caller buffers the data, plans the parts with :meth:`iter_parts` and
     :meth:`iter_copy_parts`, and submits them from one thread, after the
@@ -592,7 +593,6 @@ class _S3WriteSession:
         """
         self._submit(
             self._request_core().upload_part,
-            upload=self._upload,
             part_number=part_number,
             body=body,
             **self._params("upload_part"),
@@ -617,7 +617,6 @@ class _S3WriteSession:
         """
         self._submit(
             self._request_core().upload_part_copy,
-            upload=self._upload,
             part_number=part_number,
             source=source,
             range_=range_,
@@ -892,7 +891,8 @@ class _S3WriteSession:
         """Track a part request and schedule it.
 
         Args:
-            fn: The writer method that sends the request.
+            fn: The core method that sends the request, which is given the
+                upload.
             **kwargs: The arguments of the method, whose ``part_number`` must
                 be the next one.
 
@@ -945,7 +945,8 @@ class _S3WriteSession:
         starts: the retry stop does not cover the first attempt.
 
         Args:
-            fn: The writer method that sends the request.
+            fn: The core method that sends the request, which is given the
+                upload.
             **kwargs: The arguments of the method.
 
         Returns:
@@ -957,7 +958,8 @@ class _S3WriteSession:
         """
         raise_if_stopped(f"upload part {kwargs['part_number']} to {self._path.uri}")
         self._writer._check_part_number(kwargs["part_number"])
-        return fn(**kwargs)
+        # Read when the request runs, after the creation that set it.
+        return fn(upload=self._upload, **kwargs)
 
     def _put_object(self, body: bytes | None) -> S3PutObject:
         """Send the PutObject request of :meth:`put` unless the write has been stopped.

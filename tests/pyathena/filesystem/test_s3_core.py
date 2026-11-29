@@ -1276,6 +1276,11 @@ class TestS3Core:
             {"Bucket": "bucket", "Key": "key", "Body": b"x", **defaults},
         )
         stubber.add_response(
+            "put_object",
+            {},
+            {"Bucket": "bucket", "Key": "key", "Body": b"y", **defaults},
+        )
+        stubber.add_response(
             "upload_part",
             {"ETag": '"e1"'},
             {
@@ -1318,6 +1323,8 @@ class TestS3Core:
             )
         with stubber:
             core.put_object(S3Path("bucket", "key"), b"x")
+            # Also through call(), as touch() sends PutObject.
+            core.call(core.client.put_object, Bucket="bucket", Key="key", Body=b"y")
             upload = S3MultipartUpload({"Bucket": "bucket", "Key": "key", "UploadId": "u"})
             core.upload_part(upload, 1, b"x", ContentMD5="part==")
             core.put_object_tagging(S3Path("bucket", "key"), {"t": "1"})
@@ -1383,6 +1390,30 @@ class TestS3Core:
             core.put_object_acl(S3Path("bucket", "key"), "private")
             core.put_bucket_acl("bucket", "private")
         stubber.assert_no_pending_responses()
+
+    @pytest.mark.parametrize("configuration", [None, {}])
+    def test_create_bucket_empty_configuration_request_kwargs(self, configuration):
+        # GH-1436: an empty or None configuration of request_kwargs is not
+        # sent, as with one passed to the call.
+        core, stubber = _make_core(request_kwargs={"CreateBucketConfiguration": configuration})
+        stubber.add_response("create_bucket", {}, {"Bucket": "bucket"})
+        with stubber:
+            core.create_bucket("bucket")
+        stubber.assert_no_pending_responses()
+
+    def test_plan_multipart_copy_fits_single_request_request_kwargs(self):
+        # GH-1436: the plan of a copy that fits in one CopyObject request also
+        # gives the defaults of its request.
+        core, stubber = _make_core(request_kwargs={"RequestPayer": "requester"})
+        stubber.add_response(
+            "head_object",
+            {"ContentLength": 1},
+            {"Bucket": "bucket", "Key": "src", "RequestPayer": "requester"},
+        )
+        with stubber:
+            plan = core.plan_multipart_copy(S3Path("bucket", "src"), S3Path("bucket", "dst"))
+        assert plan.fits_single_request
+        assert plan.request_kwargs == {"RequestPayer": "requester"}
 
     def test_abort_multipart_upload(self):
         core, stubber = _make_core()
