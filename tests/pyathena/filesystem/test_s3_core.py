@@ -184,22 +184,15 @@ class TestS3Core:
     @pytest.mark.parametrize("bound", [False, True], ids=["request", "partial"])
     @pytest.mark.parametrize("seekable", [True, False], ids=["seekable", "unseekable"])
     @pytest.mark.parametrize(
-        ("method_name", "operation", "payload", "params"),
+        ("method_name", "payload", "params"),
         [
-            ("put_object", "PutObject", "Body", {}),
+            ("put_object", "Body", {}),
             # GH-1522: the streamed payload of the operation, whatever its name.
-            (
-                "put_object_annotation",
-                "PutObjectAnnotation",
-                "AnnotationPayload",
-                {"AnnotationName": "a"},
-            ),
+            ("put_object_annotation", "AnnotationPayload", {"AnnotationName": "a"}),
         ],
         ids=["body", "annotation_payload"],
     )
-    def test_call_retries_stream_body(
-        self, method_name, operation, payload, params, seekable, bound
-    ):
+    def test_call_retries_stream_body(self, method_name, payload, params, seekable, bound):
         # GH-1375: each attempt of the policy sends a stream body, given to the
         # call or bound by a partial, from where the call found it, after the
         # previous attempt has read it to its end; a stream that cannot seek
@@ -229,6 +222,7 @@ class TestS3Core:
                 return AWSResponse(request.url, 500, {}, RawBody(error))
             return AWSResponse(request.url, 200, {"ETag": '"e"'}, RawBody(b""))
 
+        operation = client.meta.method_to_api_mapping[method_name]
         client.meta.events.register(f"before-send.s3.{operation}", send)
         core = S3Core(client, retry_config=RetryConfig(attempt=2, multiplier=0))
         body = io.BytesIO(b"--data") if seekable else _UnseekableStream(b"--data")

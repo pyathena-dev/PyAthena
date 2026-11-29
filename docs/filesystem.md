@@ -330,9 +330,8 @@ from that version, which needs `s3:GetObjectVersion` and, to copy the tags,
 part copy is sent with `CopySourceIfMatch`, and if the source is replaced during the
 copy, the copy fails and its multipart upload is aborted. A `CopySourceIfMatch` or
 `CopySourceIfUnmodifiedSince` given as a keyword argument is sent instead. The tags are
-read when the copy starts; the annotations are read after the upload completes, from
-the source as it is then. The annotations are listed before anything is written and copied after the
-upload completes, so the destination exists without them until the last one is
+read and the annotations listed before anything is written; each annotation is read from
+the source and copied after the upload completes, so the destination exists without them until the last one is
 written. If an annotation fails to copy, the error is raised and the destination is
 kept. A failed part copy aborts the multipart upload. So does an interrupt, or the
 cancellation of an `AioS3FileSystem` copy, including one by the shutdown of the event

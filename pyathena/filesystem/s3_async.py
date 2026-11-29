@@ -1469,9 +1469,8 @@ class AioS3FileSystem(AsyncFileSystem):
 
         # Looked up with the parameters that authorize the access to the
         # source; see S3FileSystem._copy_file.
-        info1 = await self._thread_pool.run(
-            self._sync_fs._info_entry, path1, **self.core.copy_source_params(kwargs)
-        )
+        source_kwargs = self.core.copy_source_params(kwargs)
+        info1 = await self._thread_pool.run(self._sync_fs._info_entry, path1, **source_kwargs)
         if info1.get("type") == S3ObjectType.S3_OBJECT_TYPE_DIRECTORY:
             # Recursive copy() passes the directories too; see
             # S3FileSystem.cp_file.
@@ -1485,9 +1484,8 @@ class AioS3FileSystem(AsyncFileSystem):
                     )
                     return True
                 except OSError as e:
-                    # See S3FileSystem._copy_source_outgrown.
                     if not await self._thread_pool.run(
-                        self._sync_fs._copy_source_outgrown, e, path1, kwargs
+                        self._sync_fs._copy_source_outgrown, e, path1, source_kwargs
                     ):
                         raise
             await self._copy_object_with_multipart_upload(

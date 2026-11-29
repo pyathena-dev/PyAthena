@@ -2598,8 +2598,10 @@ class S3FileSystem(AbstractFileSystem):
         Args:
             path: S3 path (s3://bucket/key) of the object.
             truncate: If True, replace an existing object with an empty one;
-                if False, raise if the object exists. A key that is only a
-                prefix of other keys has no object.
+                if False, raise if the object exists, as a lookup without the
+                listing cache finds it or as PutObject, sent with
+                ``IfNoneMatch="*"``, reports it. A key that is only a prefix
+                of other keys has no object.
             **kwargs: Additional parameters passed to the PutObject API,
                 except ``Body``: the object is empty.
 
@@ -2610,10 +2612,7 @@ class S3FileSystem(AbstractFileSystem):
         Raises:
             TypeError: If kwargs has ``Body``, ``Bucket`` or ``Key``.
             ValueError: If the path has a version ID, is a bucket, or exists
-                while ``truncate`` is False. Without ``truncate``, the object
-                is looked up without the listing cache, and PutObject is sent
-                with ``IfNoneMatch="*"``, so that an object created after the
-                lookup is not replaced either.
+                while ``truncate`` is False.
         """
         path = stringify_path(path)
         s3_path = S3Path.parse(path)
@@ -2623,23 +2622,23 @@ class S3FileSystem(AbstractFileSystem):
             raise TypeError("touch() creates an empty object; use pipe_file() to write data.")
         if not s3_path.key:
             raise ValueError("Cannot touch the bucket.")
+        exists = "Cannot touch the existing file without specifying truncate."
         if not truncate:
             if self._key_exists(s3_path, self.core.authorization_params(kwargs)):
-                raise ValueError("Cannot touch the existing file without specifying truncate.")
+                raise ValueError(exists)
             kwargs = {"IfNoneMatch": "*", **kwargs}
 
         try:
-            response = self.core.call(
+            return self.core.call(
                 self.core.client.put_object, Bucket=s3_path.bucket, Key=s3_path.key, **kwargs
             )
         except FileExistsError as e:
-            # The object exists, whatever the cache holds.
-            self.invalidate_cache(path)
             if truncate:
                 raise
-            raise ValueError("Cannot touch the existing file without specifying truncate.") from e
-        self.invalidate_cache(path)
-        return response
+            raise ValueError(exists) from e
+        finally:
+            # Also after a 412, which shows that the object exists.
+            self.invalidate_cache(path)
 
     def mv(self, path1, path2, recursive=False, maxdepth=None, batch_size=None, **kwargs) -> None:
         """Move files from one S3 location to another.
@@ -3406,7 +3405,8 @@ class S3FileSystem(AbstractFileSystem):
 
         # Looked up with the parameters that authorize the access to the
         # source, such as its customer-provided key.
-        info1 = self._info_entry(path1, **self.core.copy_source_params(kwargs))
+        source_kwargs = self.core.copy_source_params(kwargs)
+        info1 = self._info_entry(path1, **source_kwargs)
         if info1.get("type") == S3ObjectType.S3_OBJECT_TYPE_DIRECTORY:
             # Recursive copy() passes the directories too; S3 has no object
             # to copy for them.
@@ -3419,7 +3419,7 @@ class S3FileSystem(AbstractFileSystem):
                     self.core.copy_object(source, destination, **kwargs)
                     return True
                 except OSError as e:
-                    if not self._copy_source_outgrown(e, path1, kwargs):
+                    if not self._copy_source_outgrown(e, path1, source_kwargs):
                         raise
             self._copy_object_with_multipart_upload(
                 source,
@@ -3435,29 +3435,28 @@ class S3FileSystem(AbstractFileSystem):
         return True
 
     def _copy_source_outgrown(
-        self, error: OSError, path: str | S3Path, kwargs: Mapping[str, Any]
+        self, error: OSError, path: str | S3Path, lookup_kwargs: Mapping[str, Any]
     ) -> bool:
-        """Tell whether CopyObject failed because the source outgrew it since it was cached.
+        """Tell whether CopyObject failed because the source has grown since its size was cached.
 
-        The size that chose CopyObject can come from the listing cache, and
-        predate an overwrite that made the source larger than CopyObject
-        copies, which S3 answers with ``InvalidRequest``. The source is then
-        looked up again, without the cache.
+        S3 answers ``InvalidRequest`` to a CopyObject of a source larger than
+        it copies. The source is then looked up again, without the cache.
 
         Args:
             error: The error that CopyObject raised.
             path: The path of the source.
-            kwargs: The CopyObject parameters of the copy.
+            lookup_kwargs: The lookup parameters of the source (see
+                :meth:`S3Core.copy_source_params`).
 
         Returns:
             True if the error is ``InvalidRequest`` and the source is now
-            larger than a single CopyObject request copies; False if the
-            lookup fails, so that the error of CopyObject is raised.
+            larger than a single CopyObject request copies; False otherwise,
+            also if the lookup fails, so that the error of CopyObject is raised.
         """
         if S3ClientError.code_of(error) != "InvalidRequest":
             return False
         try:
-            info = self._info_entry(path, refresh=True, **self.core.copy_source_params(kwargs))
+            info = self._info_entry(path, refresh=True, **lookup_kwargs)
         except OSError:
             return False
         return bool(info.get("size", 0) > self.core.MULTIPART_UPLOAD_MAX_PART_SIZE)
