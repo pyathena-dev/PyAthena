@@ -51,14 +51,15 @@ _set_up = False
 _setup_error: Exception | None = None
 
 
-@pytest.hookimpl(wrapper=True)
+@pytest.hookimpl(wrapper=True, trylast=True)
 def pytest_sessionfinish(session):
     """Remove the resources that ``aws_test_schema`` created in this process.
 
     They are removed after the other implementations of the hook, including
     pytest's teardown of the fixtures that a stopped session left, such as
     ``empty_table``, which drop their tables in the schema, and even if one of
-    them fails.
+    them fails. As the innermost wrapper, the removals also finish before a
+    pytest-xdist worker reports to the controller that it has finished.
 
     Args:
         session: The pytest session.
