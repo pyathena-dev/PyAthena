@@ -1278,7 +1278,7 @@ class TestS3Core:
         stubber.add_response(
             "put_object",
             {},
-            {"Bucket": "bucket", "Key": "key", "Body": b"y", **defaults},
+            {"Bucket": "bucket", "Key": "key", "Body": b"y", "RequestPayer": "requester"},
         )
         stubber.add_response(
             "upload_part",
@@ -1323,7 +1323,7 @@ class TestS3Core:
             )
         with stubber:
             core.put_object(S3Path("bucket", "key"), b"x")
-            # Also through call(), as touch() sends PutObject.
+            # call() itself adds none of them, also to a PutObject.
             core.call(core.client.put_object, Bucket="bucket", Key="key", Body=b"y")
             upload = S3MultipartUpload({"Bucket": "bucket", "Key": "key", "UploadId": "u"})
             core.upload_part(upload, 1, b"x", ContentMD5="part==")

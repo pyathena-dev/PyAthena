@@ -865,19 +865,16 @@ class _S3WriteSession:
     def _initiate(self, core: S3Core, params: Mapping[str, Any]) -> S3MultipartUpload:
         """Create the multipart upload unless the write has been stopped meanwhile.
 
-        The request of the creation. Sent through the core, as the writer
-        would select the parameters again and drop the prepared ones that the
-        operation does not accept. A creation that waited behind other
-        requests of the executor checks the stop scopes of its context, as
-        :meth:`_send_part` does.
+        A creation that waited behind other requests of the executor checks
+        the stop scopes of its context, as :meth:`_send_part` does.
 
         Args:
             core: The core that sends the request (see :meth:`_request_core`).
             params: The explicit parameters of the request, sent as given.
 
         Returns:
-            The upload, stored in the session before this method returns, as
-            :meth:`S3MultipartWriter.initiate` stores it.
+            The upload, stored in the session before this method returns, so
+            that a caller can recover it after an interrupted wait.
 
         Raises:
             concurrent.futures.CancelledError: If an enclosing stop scope has

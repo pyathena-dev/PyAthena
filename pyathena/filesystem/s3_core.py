@@ -75,7 +75,7 @@ class S3MultipartCopyPlan:
     :meth:`S3Core.copy_object_annotation`.
     If ``fits_single_request`` is true, the source is copied with
     :meth:`S3Core.copy_object` instead, and ``ranges``, the parameters and
-    ``annotations`` are empty.
+    ``annotations`` are empty; ``request_kwargs`` are those of the core.
 
     Attributes:
         source: The object to copy, with the version that HeadObject
@@ -359,13 +359,12 @@ class S3Core:
         ``request_kwargs`` that the operation accepts are added; a parameter
         of the request takes precedence. Those that describe a payload (see
         :meth:`_payload_members`), such as ``ContentMD5``, describe the object
-        that the defaults were given for: they are added to PutObject only,
-        and :meth:`complete_multipart_upload` sends their checksums for a
-        ``FULL_OBJECT`` upload. The
-        operation is identified by the name of the method; a
-        ``functools.partial`` is identified by the
-        method it wraps, and its bound keywords are parameters of the request.
-        A callable whose ``__name__`` is not that of a client method is sent
+        that the defaults were given for, and are not added: :meth:`put_object`
+        sends them, and :meth:`complete_multipart_upload` sends their checksums
+        for a ``FULL_OBJECT`` upload. The operation is identified by the name
+        of the method; a ``functools.partial`` is identified by the method it
+        wraps, and its bound keywords are parameters of the request. A
+        callable whose ``__name__`` is not that of a client method is sent
         without them.
 
         The streamed payload of the operation, if given as a stream to the
@@ -407,11 +406,7 @@ class S3Core:
         name = getattr(target, "__name__", "")
         if self._request_kwargs:
             params = self.operation_params(name, self._request_kwargs)
-            excluded = request.keys() | bound.keys()
-            if name != "put_object":
-                # They describe the object that PutObject writes; another
-                # request's payload differs.
-                excluded |= self._payload_members(name)
+            excluded = request.keys() | bound.keys() | self._payload_members(name)
             request.update({k: v for k, v in params.items() if k not in excluded})
         config, send = self._retry_config, func
         payload = self._streamed_payload_name(name)
@@ -455,18 +450,13 @@ class S3Core:
             ``ChecksumCRC32``; empty for a callable that is not a client
             method.
         """
-        key = ("payload", method)
-        members = self._members.get(key)
-        if members is None:
-            algorithms = self._client.meta.service_model.shape_for("ChecksumAlgorithm").enum
-            headers = {
-                "content-md5",
-                "content-length",
-                *(f"x-amz-checksum-{a.lower()}" for a in algorithms),
-            }
-            members = self._header_members(method, lambda name: name in headers)
-            self._members[key] = members
-        return members
+        algorithms = self._client.meta.service_model.shape_for("ChecksumAlgorithm").enum
+        headers = {
+            "content-md5",
+            "content-length",
+            *(f"x-amz-checksum-{a.lower()}" for a in algorithms),
+        }
+        return self._members_where("payload", method, lambda name, header: header in headers)
 
     def _access_control_members(self, method: str) -> frozenset[str]:
         """Return the input members of an S3 operation that set access control.
@@ -481,36 +471,47 @@ class S3Core:
         Returns:
             The names of the members, such as ``ACL`` and ``GrantRead``.
         """
-        key = ("access_control", method)
-        members = self._members.get(key)
-        if members is None:
-            model = self._operation_model(method)
-            members = self._header_members(
-                method, lambda name: name.startswith(("x-amz-acl", "x-amz-grant-"))
-            ) | ({"AccessControlPolicy"} & set(model.input_shape.members) if model else set())
-            self._members[key] = members
-        return members
+        return self._members_where(
+            "access_control",
+            method,
+            lambda name, header: name == "AccessControlPolicy"
+            or header.startswith(("x-amz-acl", "x-amz-grant-")),
+        )
 
-    def _header_members(self, method: str, selects: Callable[[str], bool]) -> frozenset[str]:
-        """Return the input members of an S3 operation serialized as selected headers.
+    def _members_where(
+        self, kind: str, method: str, selects: Callable[[str, str], bool]
+    ) -> frozenset[str]:
+        """Return the input members of an S3 operation that a predicate selects.
+
+        The result is computed once for each kind and method, for this core
+        and its copies.
 
         Args:
+            kind: The name of the selection, which keys the cache.
             method: The name of the client method.
-            selects: Tells whether a header, by its lowercased name, is selected.
+            selects: Tells whether a member is selected, from its name and
+                the lowercased name of the header that it is serialized as,
+                or an empty string for a member that is not a header.
 
         Returns:
             The names of the members; empty for a callable that is not a
             client method.
         """
-        model = self._operation_model(method)
-        if model is None:
-            return frozenset()
-        return frozenset(
-            name
-            for name, shape in model.input_shape.members.items()
-            if shape.serialization.get("location") == "header"
-            and selects(str(shape.serialization.get("name", "")).lower())
-        )
+        members = self._members.get((kind, method))
+        if members is None:
+            model = self._operation_model(method)
+            members = frozenset(
+                name
+                for name, shape in (model.input_shape.members.items() if model else ())
+                if selects(
+                    name,
+                    str(shape.serialization.get("name", "")).lower()
+                    if shape.serialization.get("location") == "header"
+                    else "",
+                )
+            )
+            self._members[(kind, method)] = members
+        return members
 
     def _payload_defaults(self, method: str, params: Mapping[str, Any]) -> dict[str, Any]:
         """Select the request_kwargs that describe the payload of a request.
@@ -526,6 +527,20 @@ class S3Core:
         """
         members = self._payload_members(method)
         return {k: v for k, v in self._request_kwargs.items() if k in members and k not in params}
+
+    def _source_core(self, params: Mapping[str, Any]) -> S3Core:
+        """Return the copy of the core that reads the source of a copy.
+
+        Args:
+            params: The CopyObject parameters of the copy.
+
+        Returns:
+            A copy of the core whose ``request_kwargs`` are the copy-source
+            parameters of ``params`` and of this core's ``request_kwargs``,
+            under the names of the reads (see :meth:`copy_source_params`),
+            and not those of the destination.
+        """
+        return self.with_request_kwargs(self.copy_source_params({**self._request_kwargs, **params}))
 
     def _without_request_kwargs(self, names: frozenset[str] | set[str]) -> S3Core:
         """Return a copy of the core without some of its request_kwargs.
@@ -698,7 +713,14 @@ class S3Core:
         if body:
             request.update({"Body": body})
         _logger.debug(f"Put object: {path.uri}")
-        response = self.call(self._client.put_object, **request, **params)
+        response = self.call(
+            self._client.put_object,
+            **request,
+            # The values of request_kwargs that describe a payload, such as
+            # ContentMD5, describe the object that PutObject writes.
+            **self._payload_defaults("put_object", params),
+            **params,
+        )
         return S3PutObject(response)
 
     def create_bucket(
@@ -1236,9 +1258,7 @@ class S3Core:
         if annotation_directive not in ("COPY", "EXCLUDE"):
             raise ValueError(f"Invalid AnnotationDirective: {annotation_directive}.")
 
-        # The source is read with the copy-source parameters only, under the
-        # names of the reads, and not with those of the destination.
-        source_core = self.with_request_kwargs(self.copy_source_params(given))
+        source_core = self._source_core(params)
         _logger.debug(f"Head object to copy: {source.uri}")
         head = source_core.head_object(source)
         if head.content_length is None:
@@ -1400,11 +1420,7 @@ class S3Core:
         if source.version_id:
             get_request.update({"VersionId": source.version_id})
         _logger.debug(f"Copy object annotation {name} from {source.uri} to {destination.uri}.")
-        # The source is read with the copy-source parameters only (see
-        # plan_multipart_copy()).
-        source_core = self.with_request_kwargs(
-            self.copy_source_params({**self._request_kwargs, **params})
-        )
+        source_core = self._source_core(params)
         response = source_core.call(source_core.client.get_object_annotation, **get_request)
         put_request: dict[str, Any] = {
             "Bucket": destination.bucket,
