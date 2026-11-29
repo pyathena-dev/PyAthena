@@ -2492,7 +2492,13 @@ class AioS3FileSystem(AsyncFileSystem):
             **kwargs: Additional parameters passed to the PutObject API.
 
         Returns:
-            The PutObject response as a dictionary.
+            The PutObject response as botocore returns it, including
+            ``ResponseMetadata``, as s3fs returns it.
+
+        Raises:
+            TypeError: If kwargs has ``Body``, ``Bucket`` or ``Key``.
+            ValueError: If the path has a version ID, is a bucket, or exists
+                while ``truncate`` is False.
         """
         return self._sync_fs.touch(path, truncate=truncate, **kwargs)
 
@@ -2726,9 +2732,15 @@ class AioS3StreamedFile(AbstractAsyncStreamedFile):
 
         Returns:
             The parameters in ``s3_additional_kwargs`` that the operation
-            accepts.
+            accepts, without ``VersionId`` when the file has a version, which
+            the requests of the file send.
         """
-        return self.fs.core.operation_params(method, self.s3_additional_kwargs)
+        params = self.fs.core.operation_params(method, self.s3_additional_kwargs)
+        if self.version_id:
+            # The path of the requests carries the version. A VersionId
+            # parameter stays among those of the file for a reopened file.
+            params.pop("VersionId", None)
+        return params
 
     async def read(self, length: int = -1) -> bytes:
         """Read bytes from the file.

@@ -414,24 +414,16 @@ class TestS3Core:
         stubber.assert_no_pending_responses()
         assert data == b"data"
 
-    @pytest.mark.parametrize(
-        ("range_", "expected"),
-        [
-            # The range of the call takes precedence over a parameter.
-            ((0, 3), "bytes=0-2"),
-            # Without one, the parameter is sent.
-            (None, "bytes=1-2"),
-        ],
-    )
-    def test_get_object_range_parameter(self, range_, expected):
+    def test_get_object_range_parameter(self):
         core, stubber = _make_core()
+        # Without a range of the call, the parameter is sent.
         stubber.add_response(
             "get_object",
             {"Body": StreamingBody(io.BytesIO(b"ab"), 2)},
-            {"Bucket": "bucket", "Key": "key", "Range": expected},
+            {"Bucket": "bucket", "Key": "key", "Range": "bytes=1-2"},
         )
         with stubber:
-            core.get_object(S3Path("bucket", "key"), range_, Range="bytes=1-2")
+            core.get_object(S3Path("bucket", "key"), Range="bytes=1-2")
         stubber.assert_no_pending_responses()
 
     @pytest.mark.parametrize(
@@ -478,10 +470,6 @@ class TestS3Core:
             (None, {}, {}),
             (b"", {}, {}),
             (None, {"Body": b"x"}, {"Body": b"x"}),
-            # The body of the call takes precedence over a parameter.
-            (b"data", {"Body": b"x"}, {"Body": b"data"}),
-            # So do the bucket and the key of the path.
-            (None, {"Bucket": "other", "Key": "other"}, {}),
         ],
     )
     def test_put_object(self, body, params, expected):
@@ -1025,10 +1013,7 @@ class TestS3Core:
             {"Bucket": "bucket", "Key": "key", "ContentType": "text/csv"},
         )
         with stubber:
-            # The key of the path takes precedence over a parameter.
-            upload = core.create_multipart_upload(
-                S3Path("bucket", "key"), ContentType="text/csv", Key="other"
-            )
+            upload = core.create_multipart_upload(S3Path("bucket", "key"), ContentType="text/csv")
         assert upload.upload_id == "u"
 
     @pytest.mark.parametrize(
@@ -1149,8 +1134,6 @@ class TestS3Core:
                 S3MultipartUpload({"Bucket": "bucket", "Key": "key", "UploadId": "u"}),
                 parts,
                 RequestPayer="requester",
-                # The given parts take precedence.
-                MultipartUpload={"Parts": []},
             )
         assert (completed.etag, completed.version_id) == ('"dst"', "v-dst")
 
@@ -1238,17 +1221,13 @@ class TestS3Core:
             },
         )
         with stubber:
-            # The identity and the part number override the per-call fields,
-            # and the other parameters, such as the checksum of the part, are
-            # sent.
+            # The algorithm of the upload replaces a parameter, such as an
+            # inherited one, and the other parameters, such as the checksum
+            # of the part, are sent.
             part = core.upload_part(
                 upload,
                 1,
                 b"data",
-                Bucket="other",
-                Key="other",
-                UploadId="other",
-                PartNumber=99,
                 ChecksumAlgorithm="CRC32",
                 ChecksumSHA256="c2hh",
                 SSECustomerAlgorithm="AES256",
@@ -1611,9 +1590,8 @@ class TestS3Core:
             },
         )
         with stubber:
-            # The key of the path takes precedence over a parameter.
             names = core.list_object_annotations(
-                S3Path("bucket", "key", "v1"), RequestPayer="requester", Key="other"
+                S3Path("bucket", "key", "v1"), RequestPayer="requester"
             )
         stubber.assert_no_pending_responses()
         assert names == ["a1"]
@@ -1661,8 +1639,6 @@ class TestS3Core:
                 ExpectedBucketOwner="111111111111",
                 ExpectedSourceBucketOwner="222222222222",
                 ContentType="text/csv",
-                # A field of the request takes precedence.
-                ObjectIfMatch='"other"',
             )
         stubber.assert_no_pending_responses()
         assert payload.closed
@@ -1721,8 +1697,11 @@ class TestS3Core:
                 **({"ChecksumType": checksum_type} if checksum_type else {}),
             },
         )
+        # The type of the upload replaces a parameter, such as an inherited
+        # one.
+        params = {"ChecksumType": "COMPOSITE"} if checksum_type == "FULL_OBJECT" else {}
         with stubber:
-            core.complete_multipart_upload(upload, [part])
+            core.complete_multipart_upload(upload, [part], **params)
         stubber.assert_no_pending_responses()
 
     @pytest.mark.parametrize(
@@ -1925,6 +1904,28 @@ class TestS3Core:
         stubber.assert_no_pending_responses()
 
     @pytest.mark.parametrize(
+        ("method", "args", "params"),
+        [
+            ("get_object", (S3Path("bucket", "key"), (0, 3)), {"Range": "bytes=1-2"}),
+            ("put_object", (S3Path("bucket", "key"), b"data"), {"Body": b"x"}),
+            ("put_object", (S3Path("bucket", "key"),), {"Key": "other"}),
+            (
+                "complete_multipart_upload",
+                (S3MultipartUpload({"Bucket": "bucket", "Key": "key", "UploadId": "u"}), []),
+                {"MultipartUpload": {"Parts": []}},
+            ),
+            ("list_object_annotations", (S3Path("bucket", "key"),), {"Key": "other"}),
+            ("generate_presigned_url", (S3Path("bucket", "key"),), {"Key": "other"}),
+        ],
+    )
+    def test_params_set_by_arguments(self, method, args, params):
+        # A field that the other arguments set raises TypeError when also
+        # given as a parameter; the stub has no response, so none is sent.
+        core, stubber = _make_core()
+        with stubber, pytest.raises(TypeError, match=next(iter(params))):
+            getattr(core, method)(*args, **params)
+
+    @pytest.mark.parametrize(
         "name", ["Metadata", "MetadataDirective", "CopySource", "Bucket", "Key"]
     )
     def test_replace_object_metadata_rejects_fields_of_the_copy(self, name):
@@ -1943,22 +1944,10 @@ class TestS3Core:
                 "key",
                 {"versionId": ["null"], "response-content-type": ["text/csv"]},
             ),
-            # The parameters take precedence over the path.
-            (
-                S3Path("bucket", "key", "v1"),
-                "get_object",
-                {"Key": "other"},
-                "other",
-                {"versionId": ["v1"]},
-            ),
             # A parameter that only PutObject accepts signs the method given.
-            (
-                S3Path("bucket", "key"),
-                "put_object",
-                {"Key": "other", "ContentType": "text/csv"},
-                "other",
-                {},
-            ),
+            (S3Path("bucket", "key"), "put_object", {"ContentType": "text/csv"}, "key", {}),
+            # The key of a path without one can be given as a parameter.
+            (S3Path("bucket"), "get_object", {"Key": "key"}, "key", {}),
         ],
     )
     def test_generate_presigned_url(self, path, client_method, params, key, query):

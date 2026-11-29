@@ -2044,19 +2044,23 @@ class TestS3FileSystem:
 
     def test_touch_put_object(self):
         fs = self._make_fs()
-        fs.core.call.return_value = {"ETag": '"e"'}
+        fs.core.call.return_value = {"ETag": '"e"', "ResponseMetadata": {"HTTPStatusCode": 200}}
 
-        assert fs.touch("s3://bucket/key", ContentType="text/plain")["_etag"] == '"e"'
+        # GH-1383: the response as botocore returns it, as s3fs returns it.
+        assert fs.touch("s3://bucket/key", ContentType="text/plain") == {
+            "ETag": '"e"',
+            "ResponseMetadata": {"HTTPStatusCode": 200},
+        }
         fs.core.call.assert_called_once_with(
             fs.core.client.put_object, Bucket="bucket", Key="key", ContentType="text/plain"
         )
-        # touch() writes no data, so a body is rejected.
         fs.core.call.reset_mock()
-        with pytest.raises(TypeError, match="body"):
-            fs.touch("s3://bucket/key", body=b"data")
-        # GH-1372: also as the parameter of PutObject.
+        # GH-1372: touch() writes no data, so a body is rejected.
         with pytest.raises(TypeError, match="empty object"):
             fs.touch("s3://bucket/key", Body=b"data")
+        # GH-1383: the path sets the bucket and the key.
+        with pytest.raises(TypeError, match="Key"):
+            fs.touch("s3://bucket/key", Key="other")
         # A version of an object cannot be written.
         with pytest.raises(ValueError):  # noqa: PT011
             fs.touch("s3://bucket/key?versionId=v1")
@@ -2712,53 +2716,6 @@ class TestS3FileSystem:
         assert [name for name, request in requests if request.get("IfNoneMatch") == "*"] == [
             conditional
         ]
-
-    @pytest.mark.parametrize("fail", [False, True])
-    def test_open_parameters_named_as_request_fields(self, fail):
-        # Parameters of a file named like the fields that a request sets
-        # itself do not replace them, so the parts, the completion and the
-        # abort use the upload of the file.
-        fs = self._make_fs()
-        fs.default_cache_type = "bytes"
-        requests = []
-
-        def call(method, **request):
-            name = method if isinstance(method, str) else method._extract_mock_name()
-            name = name.split(".")[-1]
-            requests.append((name, request))
-            if name == "upload_part" and fail:
-                raise OSError("upload failed")
-            return {
-                "Bucket": request["Bucket"],
-                "Key": request["Key"],
-                "UploadId": "uploadid",
-                "ETag": '"e"',
-            }
-
-        fs.core.call.side_effect = call
-        block_size = fs.core.MULTIPART_UPLOAD_MIN_PART_SIZE
-
-        with (
-            pytest.raises(OSError, match="upload failed") if fail else contextlib.nullcontext(),
-            fs.open(
-                "s3://bucket/key",
-                "wb",
-                block_size=block_size,
-                Key="other",
-                UploadId="other",
-                PartNumber=99,
-            ) as f,
-        ):
-            f.write(b"x" * (block_size + 1))
-
-        names = [name for name, _ in requests]
-        expected = "abort_multipart_upload" if fail else "complete_multipart_upload"
-        assert names == ["create_multipart_upload", "upload_part", expected]
-        for name, request in requests:
-            assert request["Key"] == "key"
-            if name != "create_multipart_upload":
-                assert request["UploadId"] == "uploadid"
-        assert requests[1][1]["PartNumber"] == 1
 
     def test_cp_file_directory(self):
         # GH-1008: recursive copy() passes the directories, which used to be
@@ -5647,12 +5604,11 @@ class TestS3FileSystem:
         fs.default_cache_type = "bytes"
         requests = self._record_requests(fs, exists=mode != "xb")
 
+        # A read sets its own range, so a Range parameter is given only for
+        # writing.
+        range_ = {} if mode == "rb" else {"Range": "bytes=0-0"}
         with fs.open(
-            "s3://bucket/key",
-            mode,
-            ContentType="text/plain",
-            Range="bytes=0-0",
-            **self.LOOKUP_KWARGS,
+            "s3://bucket/key", mode, ContentType="text/plain", **range_, **self.LOOKUP_KWARGS
         ) as f:
             if mode == "rb":
                 assert f.read() == b"aa"

@@ -118,7 +118,10 @@ class TestS3MultipartWriter:
         params = {
             "ContentType": "text/plain",
             "RequestPayer": "requester",
+            # Inherited as the upload has them, which the parts and the
+            # completion also send.
             "ChecksumAlgorithm": "SHA256",
+            "ChecksumType": "COMPOSITE",
         }
         writer, stubber = _make_writer(request_kwargs=params)
         # The writer keeps a copy of the inherited parameters.
@@ -134,6 +137,7 @@ class TestS3MultipartWriter:
                 "ContentType": "text/csv",
                 "RequestPayer": "requester",
                 "ChecksumAlgorithm": "SHA256",
+                "ChecksumType": "COMPOSITE",
             },
         )
         stubber.add_response(
