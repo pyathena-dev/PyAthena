@@ -51,25 +51,26 @@ _test-help:
 _test-pyathena: lint
     uv run pytest -n 8 {{PYTEST_RERUN}} --cov pyathena --cov-report html --cov-report term tests/pyathena/
 
-# Unset every AWS setting of the environment and give the four settings that
-# tests/__init__.py requires placeholder values. A request made by accident
-# carries credentials that no account accepts, and clients that read
-# AWS_ENDPOINT_URL send it to a reserved name that does not resolve (RFC 6761),
-# bypassing any proxy. uv must not load a .env file back.
+# Sync the environment first, as uv run would, with the developer's settings.
+# Then unset every AWS and fsspec setting and the proxy settings, and give the
+# four settings that tests/__init__.py requires placeholder values. A request
+# made by accident carries credentials that no account accepts, and the clients
+# that read AWS_ENDPOINT_URL send it to a reserved name that does not resolve
+# (RFC 6761), with one attempt. uv must not load a .env file back.
 _test-offline:
     #!/usr/bin/env bash
     set -euo pipefail
-    for name in $(compgen -e AWS_); do unset "$name"; done
+    uv sync --inexact
+    for name in $(compgen -e AWS_) $(compgen -e FSSPEC_); do unset "$name"; done
+    unset HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy
     export AWS_DEFAULT_REGION=us-west-2
     export AWS_ATHENA_S3_STAGING_DIR=s3://pyathena-offline-placeholder/
     export AWS_ATHENA_WORKGROUP=offline AWS_ATHENA_SPARK_WORKGROUP=offline
     export AWS_ACCESS_KEY_ID=offline AWS_SECRET_ACCESS_KEY=offline
-    export AWS_CONFIG_FILE=/dev/null AWS_SHARED_CREDENTIALS_FILE=/dev/null
-    export AWS_EC2_METADATA_DISABLED=true
-    export AWS_ENDPOINT_URL=https://offline.invalid AWS_MAX_ATTEMPTS=1
-    export NO_PROXY="offline.invalid${NO_PROXY:+,$NO_PROXY}"
-    export no_proxy="offline.invalid${no_proxy:+,$no_proxy}"
-    uv run --no-env-file pytest -n auto -p no:rerunfailures -m "not aws" tests/pyathena/
+    export AWS_CONFIG_FILE=/dev/null AWS_SHARED_CREDENTIALS_FILE=/dev/null BOTO_CONFIG=/dev/null
+    export AWS_EC2_METADATA_DISABLED=true FSSPEC_CONFIG_DIR=/dev/null
+    export AWS_ENDPOINT_URL=https://offline.invalid AWS_MAX_ATTEMPTS=1 POLARS_CLOUD_MAX_RETRIES=0
+    uv run --no-sync --no-env-file pytest -n auto -p no:rerunfailures -m "not aws" tests/pyathena/
 
 _test-sqla:
     uv run pytest -n 8 {{PYTEST_RERUN}} --cov pyathena --cov-report html --cov-report term tests/sqlalchemy/
