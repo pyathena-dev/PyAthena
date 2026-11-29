@@ -472,6 +472,41 @@ class S3Core:
         members = self._payload_members(method)
         return {k: v for k, v in self._request_kwargs.items() if k in members and k not in params}
 
+    def _without_access_control(self, method: str) -> S3Core:
+        """Return a copy of the core without the access control of request_kwargs.
+
+        For a request that takes its access control from its own arguments:
+        the members that botocore's model serializes as the ``x-amz-acl``
+        header or an ``x-amz-grant-*`` header, and ``AccessControlPolicy``.
+        S3 rejects a canned ACL sent with grants, and the ACL of objects is
+        not one of a bucket.
+
+        Args:
+            method: The name of the client method, such as ``put_object_acl``.
+
+        Returns:
+            The copy, or this core if its ``request_kwargs`` have none of them.
+        """
+        model = self._operation_model(method)
+        if model is None:
+            return self
+        members = {
+            name
+            for name, shape in model.input_shape.members.items()
+            if name == "AccessControlPolicy"
+            or (
+                shape.serialization.get("location") == "header"
+                and str(shape.serialization.get("name", ""))
+                .lower()
+                .startswith(("x-amz-acl", "x-amz-grant-"))
+            )
+        }
+        if members.isdisjoint(self._request_kwargs):
+            return self
+        return self.with_request_kwargs(
+            {k: v for k, v in self._request_kwargs.items() if k not in members}
+        )
+
     def _streamed_payload_name(self, method: str) -> str:
         """Return the name of the streamed payload of a client method.
 
@@ -650,13 +685,16 @@ class S3Core:
         Args:
             bucket: The name of the bucket.
             acl: The canned ACL of the bucket, one of ``BUCKET_ACLS``. None
-                or an empty string sends no ACL.
+                or an empty string sends no ACL. The bucket takes its access
+                control only from the call: the ``ACL`` and the grants of
+                ``request_kwargs`` are not sent.
             region_name: The region to create the bucket in. None or an
                 empty string uses the region of the client. A location
                 constraint is sent for every region except ``us-east-1``,
                 which does not accept one.
             **params: Additional request parameters, sent as given, except
-                ``CreateBucketConfiguration``. Its fields are kept, and the
+                ``CreateBucketConfiguration``, or that of ``request_kwargs``
+                when ``params`` have none. Its fields are kept, and the
                 ``LocationConstraint`` of ``region_name`` is added unless
                 the region is ``us-east-1`` or the configuration has a
                 ``LocationConstraint``, ``Location`` or ``Bucket``. A
@@ -673,7 +711,11 @@ class S3Core:
         request: dict[str, Any] = {"Bucket": bucket}
         if acl:
             request.update({"ACL": acl})
-        configuration = dict(params.pop("CreateBucketConfiguration", None) or {})
+        configuration = dict(
+            params.pop("CreateBucketConfiguration", None)
+            or self._request_kwargs.get("CreateBucketConfiguration")
+            or {}
+        )
         region_name = region_name or self._client.meta.region_name
         if (
             region_name
@@ -686,7 +728,9 @@ class S3Core:
         if configuration:
             request.update({"CreateBucketConfiguration": configuration})
         _logger.debug(f"Create bucket: s3://{bucket}")
-        self.call(self._client.create_bucket, **request, **params)
+        self._without_access_control("create_bucket").call(
+            self._client.create_bucket, **request, **params
+        )
 
     def delete_bucket(self, bucket: str, **params) -> None:
         """Delete a bucket, which must be empty, with DeleteBucket.
@@ -1402,7 +1446,8 @@ class S3Core:
         Args:
             path: The path of the object, with the version ID to apply the
                 ACL to, if any, including ``null``.
-            acl: The canned ACL, one of ``OBJECT_ACLS``.
+            acl: The canned ACL, one of ``OBJECT_ACLS``. The grants and the
+                ACL of ``request_kwargs`` are not sent with it.
             **params: Additional request parameters, sent as given.
 
         Raises:
@@ -1418,14 +1463,17 @@ class S3Core:
         if path.version_id:
             request.update({"VersionId": path.version_id})
         _logger.debug(f"Put object acl: {path.uri}")
-        self.call(self._client.put_object_acl, **request, **params)
+        self._without_access_control("put_object_acl").call(
+            self._client.put_object_acl, **request, **params
+        )
 
     def put_bucket_acl(self, bucket: str, acl: str, **params) -> None:
         """Apply a canned ACL to a bucket with PutBucketAcl.
 
         Args:
             bucket: The name of the bucket.
-            acl: The canned ACL, one of ``BUCKET_ACLS``.
+            acl: The canned ACL, one of ``BUCKET_ACLS``. The grants and the
+                ACL of ``request_kwargs`` are not sent with it.
             **params: Additional request parameters, sent as given.
 
         Raises:
@@ -1435,7 +1483,9 @@ class S3Core:
         if acl not in self.BUCKET_ACLS:
             raise ValueError(f"ACL not in {self.BUCKET_ACLS}.")
         _logger.debug(f"Put bucket acl: s3://{bucket}")
-        self.call(self._client.put_bucket_acl, Bucket=bucket, ACL=acl, **params)
+        self._without_access_control("put_bucket_acl").call(
+            self._client.put_bucket_acl, Bucket=bucket, ACL=acl, **params
+        )
 
     def replace_object_metadata(
         self, path: S3Path, head: S3Metadata, metadata: Mapping[str, str], **params

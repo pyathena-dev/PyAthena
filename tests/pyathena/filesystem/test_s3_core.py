@@ -1336,6 +1336,54 @@ class TestS3Core:
                 )
         stubber.assert_no_pending_responses()
 
+    def test_access_control_request_kwargs(self):
+        # GH-1436: a bucket and an ACL request take their access control from
+        # the call, without the ACL and the grants of request_kwargs, which
+        # S3 rejects with a canned ACL; the other request_kwargs are sent, and
+        # a CreateBucketConfiguration of request_kwargs gets the region.
+        core, stubber = _make_core(
+            region_name="eu-west-1",
+            request_kwargs={
+                "ACL": "bucket-owner-full-control",
+                "GrantRead": "id=abc",
+                "ExpectedBucketOwner": "111122223333",
+                "ObjectOwnership": "BucketOwnerEnforced",
+                "CreateBucketConfiguration": {"Tags": [{"Key": "t", "Value": "1"}]},
+            },
+        )
+        stubber.add_response(
+            "create_bucket",
+            {},
+            {
+                "Bucket": "bucket",
+                "ObjectOwnership": "BucketOwnerEnforced",
+                "CreateBucketConfiguration": {
+                    "Tags": [{"Key": "t", "Value": "1"}],
+                    "LocationConstraint": "eu-west-1",
+                },
+            },
+        )
+        stubber.add_response(
+            "put_object_acl",
+            {},
+            {
+                "Bucket": "bucket",
+                "Key": "key",
+                "ACL": "private",
+                "ExpectedBucketOwner": "111122223333",
+            },
+        )
+        stubber.add_response(
+            "put_bucket_acl",
+            {},
+            {"Bucket": "bucket", "ACL": "private", "ExpectedBucketOwner": "111122223333"},
+        )
+        with stubber:
+            core.create_bucket("bucket")
+            core.put_object_acl(S3Path("bucket", "key"), "private")
+            core.put_bucket_acl("bucket", "private")
+        stubber.assert_no_pending_responses()
+
     def test_abort_multipart_upload(self):
         core, stubber = _make_core()
         stubber.add_response(
