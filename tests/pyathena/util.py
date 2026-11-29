@@ -922,7 +922,8 @@ COMPLETED_CALCULATION_RESPONSES = {
 def placeholder_connection(connection_class=Connection, **kwargs):
     """Build a connection with placeholder settings and credentials.
 
-    Building it sends no request to AWS.
+    Building it sends no request to AWS, unless ``kwargs`` ask for one, as
+    ``role_arn`` does.
 
     Args:
         connection_class: The connection class, such as ``AioConnection``.
@@ -1381,8 +1382,9 @@ def recording_engine(
             values Athena returns. By default, a statement returns no rows.
         cursor_kwargs: The connection's ``cursor_kwargs``. The connection's
             ``schema_name`` is ``default``, the URL database, and its
-            ``s3_staging_dir`` and ``catalog_name`` are those of the URL query,
-            as for a connection created from the URL.
+            ``s3_staging_dir`` and ``catalog_name`` are those of the URL query
+            (the environment variable is not read), else ``None`` and
+            ``awsdatacatalog``.
         **kwargs: Additional keyword arguments for ``create_engine``.
 
     Returns:

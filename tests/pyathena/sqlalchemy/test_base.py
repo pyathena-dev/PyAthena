@@ -530,6 +530,17 @@ class TestAthenaDialect:
                 "CREATE EXTERNAL TABLE events",
                 None,
             ),
+            # cursor_kwargs select the S3 Tables catalog over the connection's.
+            (
+                "s3_staging_dir=s3%3A%2F%2Furl-bucket%2F",
+                {
+                    "s3_staging_dir": "s3://conn-bucket/",
+                    "cursor_kwargs": {"catalog_name": "s3tablescatalog/tb"},
+                },
+                {"awsathena_tblproperties": {"table_type": "ICEBERG"}},
+                "CREATE TABLE events",
+                "LOCATION",
+            ),
             # The location option comes before the connection's staging directory.
             (
                 "location=s3%3A%2F%2Furl-location%2F",
@@ -545,15 +556,17 @@ class TestAthenaDialect:
             "cursor_kwargs_staging",
             "connection_s3tables",
             "url_s3tables",
+            "cursor_kwargs_s3tables",
             "url_location",
         ],
     )
     def test_create_table_follows_first_connection(
-        self, query, connection_kwargs, table_kwargs, expected, unexpected
+        self, monkeypatch, query, connection_kwargs, table_kwargs, expected, unexpected
     ):
         # GH-1499: a creator= connection can differ from the URL options. The
         # DDL takes the base location and the catalog from the connection, as it
         # already takes the default schema.
+        monkeypatch.delenv("AWS_ATHENA_S3_STAGING_DIR", raising=False)
         engine = create_engine(
             f"awsathena+rest://athena.us-west-2.amazonaws.com/default?{query}",
             creator=lambda: placeholder_connection(schema_name="analytics", **connection_kwargs),
@@ -576,7 +589,9 @@ class TestAthenaDialect:
         connections = []
 
         def creator():
-            connections.append(placeholder_connection(s3_staging_dir="", work_group="primary"))
+            connections.append(
+                placeholder_connection(work_group="primary", cursor_kwargs={"s3_staging_dir": ""})
+            )
             return connections[-1]
 
         engine = create_engine(
@@ -597,28 +612,31 @@ class TestAthenaDialect:
         assert "LOCATION 's3://url-bucket/default/events/'" in before
 
     def test_create_table_takes_staging_dir_from_environment_when_connecting(self, monkeypatch):
-        # The connection reads AWS_ATHENA_S3_STAGING_DIR when it is created.
+        # The connection reads AWS_ATHENA_S3_STAGING_DIR when it is created, not
+        # when the engine is created or the statement compiled.
         monkeypatch.setenv("AWS_ATHENA_S3_STAGING_DIR", "s3://env-a/")
         engine = create_engine(
             "awsathena+rest://access_key:secret_key@athena.us-west-2.amazonaws.com/default"
         )
         table = Table("events", MetaData(), Column("id", types.Integer))
         try:
+            monkeypatch.setenv("AWS_ATHENA_S3_STAGING_DIR", "s3://env-b/")
             with engine.connect():
                 pass
-            monkeypatch.setenv("AWS_ATHENA_S3_STAGING_DIR", "s3://env-b/")
+            monkeypatch.setenv("AWS_ATHENA_S3_STAGING_DIR", "s3://env-c/")
             ddl = str(CreateTable(table).compile(engine))
         finally:
             engine.dispose()
-        assert "LOCATION 's3://env-a/default/events/'" in ddl
+        assert "LOCATION 's3://env-b/default/events/'" in ddl
 
     def test_first_connection_must_expose_staging_dir(self):
-        # A creator= connection exposes the cursor options that DDL reads.
+        # A creator= connection exposes the cursor options that DDL reads. One
+        # without them leaves the dialect as it was before the engine connected.
         connection = SimpleNamespace(
             cursor=MagicMock,
             close=lambda: None,
             rollback=lambda: None,
-            schema_name="default",
+            schema_name="tenant",
             catalog_name="AwsDataCatalog",
             cursor_kwargs={},
         )
@@ -628,6 +646,7 @@ class TestAthenaDialect:
         try:
             with pytest.raises(AttributeError):
                 engine.connect()
+            assert engine.dialect.default_schema_name is None
         finally:
             engine.dispose()
 

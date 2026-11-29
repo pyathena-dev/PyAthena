@@ -150,13 +150,14 @@ class TestAthenaAioDialect:
         )
         table = Table("events", MetaData(), Column("id", types.Integer))
         try:
+            monkeypatch.setenv("AWS_ATHENA_S3_STAGING_DIR", "s3://env-b/")
             async with engine.connect():
                 pass
-            monkeypatch.setenv("AWS_ATHENA_S3_STAGING_DIR", "s3://env-b/")
+            monkeypatch.setenv("AWS_ATHENA_S3_STAGING_DIR", "s3://env-c/")
             ddl = str(CreateTable(table).compile(dialect=engine.dialect))
         finally:
             await engine.dispose()
-        assert "LOCATION 's3://env-a/default/events/'" in ddl
+        assert "LOCATION 's3://env-b/default/events/'" in ddl
 
     async def test_default_schema_name_is_cursor_database(self):
         # The async adapter exposes the cursor options that decide the default schema.

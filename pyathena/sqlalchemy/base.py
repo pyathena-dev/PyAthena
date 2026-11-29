@@ -413,17 +413,18 @@ class AthenaDialect(DefaultDialect):
 
     @override
     def initialize(self, connection: Connection) -> None:
-        super().initialize(connection)
         # SQLAlchemy calls this once per engine, on its first connection, as it
         # does _get_default_schema_name(). From then on, DDL uses that
         # connection's staging directory and catalog, which its cursor_kwargs
         # override, also when creator= or a do_connect handler returns a
-        # connection that differs from the connection options.
+        # connection that differs from the connection options. They are read
+        # first, so that a connection without them changes no dialect state.
         raw_connection = self._raw_connection(connection)
-        self._connection_s3_staging_dir = (
-            self._cursor_option(raw_connection, "s3_staging_dir") or None
-        )
-        self._connection_catalog_name = self._cursor_option(raw_connection, "catalog_name")
+        s3_staging_dir = self._cursor_option(raw_connection, "s3_staging_dir") or None
+        catalog_name = self._cursor_option(raw_connection, "catalog_name")
+        super().initialize(connection)
+        self._connection_s3_staging_dir = s3_staging_dir
+        self._connection_catalog_name = catalog_name
         self._connected = True
 
     @property
@@ -433,7 +434,9 @@ class AthenaDialect(DefaultDialect):
         It is the first connection's once the engine has connected. Before
         that, it comes from the connection options (the URL query and
         ``connect_args``), else from the ``AWS_ATHENA_S3_STAGING_DIR``
-        environment variable, and an empty string disables it.
+        environment variable, and an empty string disables it. A dialect
+        without connection options, such as one that no engine created or a
+        mock engine's, has none.
 
         Returns:
             The staging directory, or ``None`` when there is none.
@@ -460,8 +463,9 @@ class AthenaDialect(DefaultDialect):
         that.
 
         Returns:
-            The catalog name, or ``None`` before the engine connects when the
-            connection options give none.
+            The catalog name, or ``None`` when none is given, such as before
+            the engine connects without a ``catalog_name`` option, or when
+            ``cursor_kwargs`` set it to ``None``.
         """
         if self._connected:
             return self._connection_catalog_name
