@@ -155,9 +155,9 @@ class S3MapResult(Generic[T]):
 
     Attributes:
         results: The result of each item, in the order of the items, or the
-            exception of its call: the error that the call raised, or the
-            ``CancelledError`` or error with which the executor cancelled or
-            rejected it.
+            exception of its call: the error that the call raised, or an
+            error, such as a ``CancelledError``, for a call that the executor
+            cancelled or rejected.
         failure: The first failure that counted, in the order the calls
             ended, or None.
     """

@@ -1432,12 +1432,12 @@ class S3DeleteResult:
 
         Args:
             results: The result of each batch, or the exception of a batch
-                whose request failed or did not run.
+                that failed or did not run.
 
         Raises:
             BaseException: The first exception of the batches, with a note
                 that lists the errors of the results, if any.
-            OSError: If no batch raised and a result has errors.
+            OSError: If no item is an exception and a result has errors.
         """
         exceptions: list[BaseException] = []
         errors: list[str] = []
