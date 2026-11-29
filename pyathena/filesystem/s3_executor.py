@@ -297,15 +297,17 @@ class _S3Batch(Generic[ItemT, T]):
         enclosing stop scopes (see :meth:`_watch_scopes`).
         """
         while not self._ended_or_settled():
-            wait([self._ended], timeout=1.0)
+            # Before the wait, so that a batch that has ended returns its
+            # outcomes whenever the scopes stop.
             self._watch_scopes()
+            wait([self._ended], timeout=1.0)
 
     async def wait_async(self) -> None:
         """Await until every call has ended or a failure has stopped the batch."""
         ended = S3Executor.waiter(self._ended)
         while not self._ended_or_settled():
-            await asyncio.wait([ended], timeout=1.0)
             self._watch_scopes()
+            await asyncio.wait([ended], timeout=1.0)
 
     def _watch_scopes(self) -> None:
         """Abort the batch if an enclosing stop scope of the waiting thread has stopped.
@@ -538,8 +540,8 @@ class _S3Batch(Generic[ItemT, T]):
                 try:
                     counted = self._counts(error)
                 except BaseException as e:
-                    self._classified.add(id(future))
                     self._abort(e)
+                    self._classified.add(id(future))
                     if not isinstance(e, Exception):
                         # An interrupt of this thread, such as the waiting
                         # thread, propagates, also after a failure has

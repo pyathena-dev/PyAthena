@@ -1021,8 +1021,12 @@ class _DeferringExecutor(S3Executor):
 class _RejectingExecutor(S3Executor):
     """Fails every submitted call before it runs, as an executor that cannot start a thread."""
 
+    def __init__(self) -> None:
+        self.submitted = 0
+
     @override
     def submit(self, fn, *args, **kwargs):
+        self.submitted += 1
         future: Future[Any] = Future()
         future.set_running_or_notify_cancel()
         future.set_exception(RuntimeError("cannot start a thread"))
@@ -1684,7 +1688,8 @@ class TestS3Executor:
             )
         assert called == [0]
 
-    def test_map_scope_stopped_while_calls_wait(self):
+    @pytest.mark.parametrize("mapping", ["map", "map_async"])
+    def test_map_scope_stopped_while_calls_wait(self, mapping):
         # GH-1472: the map also ends when an enclosing stop scope stops while
         # none of its calls has started, such as behind a call of another
         # operation that holds the only thread; its calls are cancelled.
@@ -1703,8 +1708,14 @@ class TestS3Executor:
             try:
                 with stop_retries_on(stop):
                     context = contextvars.copy_context()
+
+                def run():
+                    if mapping == "map":
+                        return pool.map(called.append, items())
+                    return asyncio.run(pool.map_async(called.append, items()))
+
                 with pytest.raises(CancelledError):
-                    call_bounded(context.run, pool.map, called.append, items())
+                    call_bounded(context.run, run)
             finally:
                 release.set()
                 blocker.result(EVENT_TIMEOUT)
@@ -1746,8 +1757,12 @@ class TestS3Executor:
             pytest.raises(LookupError, match="predicate"),
         ):
             call_bounded(executor.map, call, range(2), stop_on_failure=False, counts=counts)
-        # The second call, which starts after the first has ended, does not run.
+        # The second call, which starts after the first has ended, does not
+        # run; the second item of an executor that rejects at once is not
+        # submitted.
         assert called == ([0] if failure == "call" else [])
+        if failure == "executor":
+            assert executor.submitted == 1
 
     def test_map_cancellation_always_counts(self):
         # GH-1472: a CancelledError, which a stop raises, counts whatever the
