@@ -2527,13 +2527,14 @@ class AioS3StreamedFile(AbstractAsyncStreamedFile):
       conditional on the ETag of the object, and on its version when the
       filesystem is version-aware. Only ``read()`` reads: ``readline()``,
       ``readinto()``, the other line and buffer reads, and iteration raise
-      ``io.UnsupportedOperation``, as ``writelines()`` does.
+      ``io.UnsupportedOperation``.
     - A write buffers the data, and uploads each full block as a part of a
       multipart upload, with at most ``max_workers`` parts, including the
       part copies of an append, in flight. A write that would submit another
       part waits for one of them to finish first. A request found failed by
       the next write, or before a part is submitted, stops the write with its
-      error.
+      error. Only ``write()`` writes: ``writelines()`` raises
+      ``io.UnsupportedOperation``.
       An append copies an existing object with ``UploadPartCopy``, or
       rewrites one smaller than a part from the buffer, as ``S3File`` does.
     - Closing the file commits the written data, as ``S3File.close()`` does:
@@ -3303,5 +3304,4 @@ class AioS3StreamedFile(AbstractAsyncStreamedFile):
             "iteration are not supported."
         )
 
-    readinto = readinto1 = readuntil = readline = readlines = __next__ = _unsupported
-    writelines = _unsupported
+    readinto = readinto1 = readuntil = readline = readlines = __next__ = writelines = _unsupported
