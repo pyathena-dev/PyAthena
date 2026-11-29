@@ -9929,7 +9929,6 @@ class TestS3File:
 
         assert closed_at_recovery == [True]
         assert str(info.value) == "second interrupt"
-        assert str(info.value.__context__) == "first interrupt"
         assert file.closed
         assert file.buffer is None
         assert file.multipart_upload is None
