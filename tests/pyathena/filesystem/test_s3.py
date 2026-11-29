@@ -679,6 +679,7 @@ class TestS3FileSystem:
         [
             ("info", ()),
             ("rm_file", ()),
+            ("rm", ()),
             ("mv", ("s3://bucket/dst",)),
             ("expand_path", ()),
         ],

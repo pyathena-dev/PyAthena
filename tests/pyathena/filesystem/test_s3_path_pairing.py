@@ -190,6 +190,15 @@ class TestS3PathPairing:
                 True,
                 [("bucket/k", S3Path("bucket", "key?versionId=/k"))],
             ),
+            # GH-1491: also at the bucket root, where the joined string is no
+            # S3 path, since its query follows the bucket.
+            (
+                "s3://bucket/k",
+                "s3://bucket/?versionId=/",
+                ["bucket/k"],
+                True,
+                [("bucket/k", S3Path("bucket", "?versionId=/k"))],
+            ),
             # GH-1491: a version of a key that ends in a query, named after
             # that key, which was parsed as the version v1 of "out/a".
             (
@@ -245,6 +254,13 @@ class TestS3PathPairing:
         pairing = S3PathPairing(["s3://bucket/key?versionId="], "s3://bucket/?versionId=v1")
         with pytest.raises(ValueError, match="Invalid S3 path format"):
             pairing.s3_copy_pairs(["bucket/key?versionId="])
+
+    def test_s3_copy_pairs_contents_into_versioned_destination(self):
+        # GH-1491: the contents of a directory copied to path2 itself, without
+        # a suffix, are paired as copy_pairs() names them; cp_file() checks
+        # the destination when it copies.
+        pairing = S3PathPairing("s3://src/k/", "s3://dst/out?versionId=v1/", recursive=True)
+        assert pairing.s3_copy_pairs(["src/k"]) == [("src/k", "s3://dst/out?versionId=v1")]
 
     def test_s3_copy_pairs_versioned_destination(self):
         pairing = S3PathPairing("s3://bucket/d", "s3://bucket/out?versionId=v1", recursive=True)
