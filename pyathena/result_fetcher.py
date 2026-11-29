@@ -35,9 +35,13 @@ and ``execute()`` takes one of these values:
 
 A result read from ``GetQueryResultStream``, whether forced or chosen by ``"auto"``,
 raises ``ProgrammingError`` when the cursor has settings that apply only to
-``GetQueryResults`` or to result files: a ``converter`` other than the cursor
-class's default (unless a row cursor was given a ``stream_converter``),
-``result_set_type_hints``, and the read options of the pandas and Polars cursors.
+``GetQueryResults`` or to result files: a ``converter`` given to the connection or
+the cursor, even an instance of the default class, unless a row cursor was given a
+``stream_converter`` too; ``result_set_type_hints``; and the read options of the
+pandas and Polars cursors, including ``keep_default_na``, ``na_values``,
+``quoting``, and ``engine`` of the pandas cursors at values other than their
+defaults. The error is raised when the result set is created, after the query has
+run, since whether the query has managed query results is known only then.
 ``result_fetcher="GetQueryResults"`` reads such a query with them.
 
 A forced value that cannot be served raises ``ProgrammingError`` instead of falling
