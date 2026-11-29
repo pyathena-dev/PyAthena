@@ -180,7 +180,8 @@ download holds at most one wave of data, `max_workers` × the block size, apart 
 range that a thread of the request pool has just read until its call returns. `cache_type`
 and `cache_options` do not apply: no data cache reads the object. The range reads are
 conditional on the ETag, and the version, if any, of the object looked up when the
-download starts, which can come from the listing cache, as with `open` below: an object
+download starts, which can come from the listing cache, or on an `IfMatch` given, as
+with `open` below: an object
 replaced during the download fails it with `OSError`, unless the download reads a version
 other than `null`, which a replacement does not change. A
 failed download leaves the part written so far in the local file, as fsspec's
@@ -400,9 +401,8 @@ with fs.open("s3://YOUR_S3_BUCKET/path/to/data.csv", "wb", ContentType="text/csv
 `info` and `exists` accept `ExpectedBucketOwner`, `RequestPayer`, and the
 `SSECustomer*` parameters of an object encrypted with a customer-provided key (SSE-C)
 as keyword arguments, and ignore other request parameters. The lookups of the object
-by `open`, and the existence checks of the writes that must not replace an object
-(`"xb"`, `mode="create"`, `touch(truncate=False)`), send these parameters of the file or
-the write. A lookup with them uses only the cached results of lookups with the same
+by `open`, and the existence checks of `"xb"`, `mode="create"` and
+`touch(truncate=False)`, send these parameters of the file or the write. A lookup with them uses only the cached results of lookups with the same
 values, not cached listings. The existence checks do not use the listing cache.
 
 ```python

@@ -3200,17 +3200,35 @@ class AioS3StreamedFile(AbstractAsyncStreamedFile):
         )
         path = S3Path(self.bucket, self.key, self.version_id)
         request_kwargs = self._get_request_kwargs("get_object")
-        with self.fs._evicting_stale(path, self._if_match_from_lookup):
-            # Not kept by a variable of this frame, which the traceback of a
-            # cancellation keeps (F5).
-            return b"".join(
-                cast(
-                    list[bytes],
-                    (
-                        await self._requests.map_async(
-                            functools.partial(self.fs.core.get_object, path, **request_kwargs),
-                            ranges,
-                        )
-                    ).outcomes,
-                )
+        # Not kept by a variable of this frame, which the traceback of a
+        # cancellation keeps (F5).
+        return b"".join(
+            cast(
+                list[bytes],
+                (
+                    await self._requests.map_async(
+                        functools.partial(self._get_range, path, **request_kwargs),
+                        ranges,
+                    )
+                ).outcomes,
             )
+        )
+
+    def _get_range(self, path: S3Path, range_: tuple[int, int], **kwargs: Any) -> bytes:
+        """Read a byte range with GetObject; blocks, and runs in a thread.
+
+        A read that finds the object missing, or replaced since the ETag of
+        its condition was looked up, evicts the cached entries of the
+        object, as :meth:`S3File._get_range` does, also when another range
+        has failed or the read has been cancelled.
+
+        Args:
+            path: The object, with its version ID, if any.
+            range_: The range, with an exclusive end.
+            **kwargs: The GetObject parameters.
+
+        Returns:
+            The bytes of the range.
+        """
+        with self.fs._evicting_stale(path, self._if_match_from_lookup):
+            return self.fs.core.get_object(path, range_, **kwargs)

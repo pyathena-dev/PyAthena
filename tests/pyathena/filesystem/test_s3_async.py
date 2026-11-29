@@ -303,7 +303,7 @@ class TestAioS3FileSystem:
             key="src",
         )
         sync_fs._listing_cache.put_lookup(S3Path("bucket", "src"), {}, source)
-        sync_fs.core.copy_object = mock.MagicMock(side_effect=FileNotFoundError("src"))
+        sync_fs.core.copy_object = mock.MagicMock(side_effect=s3_client_error("NoSuchKey", 404))
         sync_fs.core.head_object = mock.MagicMock(side_effect=FileNotFoundError("src"))
         sync_fs.core.list_objects_page = mock.MagicMock(side_effect=FileNotFoundError("src"))
 
@@ -4606,7 +4606,7 @@ class TestAioS3StreamedFile:
         fs._sync_fs.core.get_object = mock.MagicMock(side_effect=s3_client_error(code, status))
 
         f = await fs.open_async("s3://bucket/key", "rb")
-        with pytest.raises(OSError, match=code):
+        with pytest.raises(OSError, match="The message of the error"):
             await f.read()
         await f.close()
         assert (await fs._info("s3://bucket/key"))["size"] == 4

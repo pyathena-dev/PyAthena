@@ -556,7 +556,7 @@ def s3_client_error(code, status, condition=None):
         The translated ``OSError``, raised from the botocore ``ClientError``,
         whose code ``S3ClientError.code_of`` reads.
     """
-    error_info = {"Code": code, "Message": code}
+    error_info = {"Code": code, "Message": "The message of the error."}
     if condition:
         error_info["Condition"] = condition
     error = ClientError(

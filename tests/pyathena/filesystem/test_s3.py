@@ -987,7 +987,7 @@ class TestS3FileSystem:
     @staticmethod
     def _missing(request):
         # Answer a request as S3 answers one for a missing object.
-        raise FileNotFoundError(request.get("Key"))
+        raise s3_client_error("NoSuchKey", 404)
 
     @staticmethod
     def _precondition_failed(request):
@@ -1021,7 +1021,9 @@ class TestS3FileSystem:
             ),
             pytest.param(lambda fs: fs.metadata("s3://bucket/d/key"), "head_object", id="metadata"),
             pytest.param(
-                lambda fs: fs.setxattr("s3://bucket/d/key", a="1"), "head_object", id="setxattr"
+                lambda fs: fs.put_tags("s3://bucket/d/key", {"a": "1"}, mode="m"),
+                "get_object_tagging",
+                id="put_tags_merge",
             ),
             pytest.param(
                 lambda fs: fs.get_tags("s3://bucket/d/key"), "get_object_tagging", id="get_tags"
@@ -1059,12 +1061,17 @@ class TestS3FileSystem:
         # NoSuchUpload, of a multipart copy whose upload was aborted, says
         # nothing about the source, whose cached entry stays.
         fs = self._make_fs()
-        fs._listing_cache.put_lookup(S3Path("bucket", "src"), {}, self._looked_up_file("src"))
-
-        def copy_object(request):
-            raise s3_client_error("NoSuchUpload", 404)
-
-        requests = self._record_requests(fs, responses={"copy_object": copy_object})
+        source = S3Object(
+            init={"ContentLength": S3Core.MULTIPART_UPLOAD_MAX_PART_SIZE + 1},
+            type=S3ObjectType.S3_OBJECT_TYPE_FILE,
+            bucket="bucket",
+            key="src",
+        )
+        fs._listing_cache.put_lookup(S3Path("bucket", "src"), {}, source)
+        fs._copy_object_with_multipart_upload = mock.MagicMock(
+            side_effect=s3_client_error("NoSuchUpload", 404)
+        )
+        requests = self._record_requests(fs)
 
         with pytest.raises(FileNotFoundError):
             fs.cp_file("s3://bucket/src", "s3://bucket/dst")
@@ -1082,6 +1089,8 @@ class TestS3FileSystem:
         fs._listing_cache.put_lookup(
             S3Path("bucket", "key"), {}, self._looked_up_file("key", '"old"')
         )
+        # A listing that predates the object, which the lookup has found.
+        fs._listing_cache.put_listing("bucket", "/", [self._file_object("other")])
 
         def get_object(request):
             if request["IfMatch"] != '"new"':
@@ -1096,9 +1105,53 @@ class TestS3FileSystem:
             },
         )
 
-        with pytest.raises(OSError, match="PreconditionFailed"):
+        with pytest.raises(OSError, match="The message of the error"):
             read(fs, "s3://bucket/key")
         assert read(fs, "s3://bucket/key") == b"bb"
+
+    @pytest.mark.parametrize(
+        ("request_version", "operation"),
+        [
+            pytest.param(
+                lambda fs: fs.metadata("s3://bucket/key", VersionId="v1"),
+                "head_object",
+                id="metadata",
+            ),
+            pytest.param(
+                lambda fs: fs.chmod("s3://bucket/key", "private", VersionId="v1"),
+                "put_object_acl",
+                id="chmod",
+            ),
+        ],
+    )
+    def test_request_finding_version_parameter_missing_evicts_it(self, request_version, operation):
+        # GH-1523: a VersionId parameter names the version that the request
+        # finds missing, so the entry of that version is evicted, not the
+        # entry of the current object.
+        fs = self._make_fs()
+        fs._listing_cache.put_lookup(S3Path("bucket", "key"), {}, self._looked_up_file("key"))
+        fs._listing_cache.put_lookup(S3Path("bucket", "key", "v1"), {}, self._looked_up_file("key"))
+        requests = self._record_requests(fs, exists=False, responses={operation: self._missing})
+
+        with pytest.raises(FileNotFoundError):
+            request_version(fs)
+        requests.clear()
+        assert fs.exists("s3://bucket/key")
+        assert requests == []
+        assert not fs.exists("s3://bucket/key?versionId=v1")
+
+    def test_append_failing_on_looked_up_etag_evicts_it(self):
+        # GH-1523: opening an append reads a small existing object on the
+        # ETag that its lookup has just cached; a 412 shows that entry stale.
+        fs = self._make_fs()
+        fs.default_cache_type = "none"
+        requests = self._record_requests(fs, responses={"get_object": self._precondition_failed})
+
+        with pytest.raises(OSError, match="The message of the error"):
+            fs.open("s3://bucket/key", "ab")
+        requests.clear()
+        fs.info("s3://bucket/key")
+        assert requests[0][0] == "head_object"
 
     def test_read_failing_on_callers_condition_keeps_cache(self):
         # A condition given to open() is not the cached ETag, so its failure
@@ -1108,7 +1161,7 @@ class TestS3FileSystem:
         fs._listing_cache.put_lookup(S3Path("bucket", "key"), {}, self._looked_up_file("key"))
         requests = self._record_requests(fs, responses={"get_object": self._precondition_failed})
 
-        with pytest.raises(OSError, match="PreconditionFailed"):
+        with pytest.raises(OSError, match="The message of the error"):
             self._read_file(fs, "s3://bucket/key", IfMatch='"other"')
         requests.clear()
         assert fs.exists("s3://bucket/key")

@@ -4437,7 +4437,10 @@ class S3FileSystem(AbstractFileSystem):
         if not s3_path.key:
             raise ValueError("Cannot get metadata of a bucket.")
         _logger.debug(f"Head object metadata: {s3_path.uri}")
-        with self._evicting_stale(s3_path):
+        # A VersionId parameter names the version that is looked up.
+        with self._evicting_stale(
+            s3_path.with_version_id(s3_path.version_id or kwargs.get("VersionId") or None)
+        ):
             return self.core.head_object(s3_path, **kwargs)
 
     def getxattr(
@@ -4622,7 +4625,10 @@ class S3FileSystem(AbstractFileSystem):
         """
         s3_path = S3Path.parse(path) if isinstance(path, str) else path
         try:
-            with self._evicting_stale(s3_path):
+            # A VersionId parameter names the version that is updated.
+            with self._evicting_stale(
+                s3_path.with_version_id(s3_path.version_id or kwargs.get("VersionId") or None)
+            ):
                 self.core.put_object_acl(s3_path, acl, **kwargs)
         except FileNotFoundError:
             if not missing_ok:
@@ -4818,11 +4824,11 @@ class S3FileSystem(AbstractFileSystem):
     ) -> Generator[None, None, None]:
         """Evict the cached entries of a path that the requests in the block show to be stale.
 
-        A ``FileNotFoundError`` raised in the block, such as one translated
-        from ``NoSuchKey`` or a HeadObject 404, evicts the entries of the path
-        as :meth:`S3ListingCache.evict_missing` does, and is raised again;
-        ``NoSuchUpload``, of a multipart upload that no longer exists, says
-        nothing about the path.
+        Only an error that S3 returned is considered, and is raised again. A
+        ``FileNotFoundError``, such as one translated from ``NoSuchKey`` or a
+        HeadObject 404, evicts the entries of the path as
+        :meth:`S3ListingCache.evict_missing` does; ``NoSuchUpload``, of a
+        multipart upload that no longer exists, says nothing about the path.
 
         Args:
             path: The path of the object that the requests address, with its
@@ -4830,15 +4836,18 @@ class S3FileSystem(AbstractFileSystem):
             if_match_from_lookup: Whether the requests are conditioned with
                 ``IfMatch`` on the ETag of the entry looked up for them,
                 possibly in the cache. A ``PreconditionFailed`` error then
-                evicts the entries too, so that the next lookup finds the
-                object that replaced it.
+                shows that another object replaced that one, and invalidates
+                the path as a write does, so that the next lookup finds it.
         """
         try:
             yield
         except OSError as e:
-            if (isinstance(e, FileNotFoundError) and not S3ClientError.is_no_such_upload(e)) or (
-                if_match_from_lookup and S3ClientError.code_of(e) == "PreconditionFailed"
-            ):
+            code = S3ClientError.code_of(e)
+            if code is None:
+                raise
+            if if_match_from_lookup and code == "PreconditionFailed":
+                self._listing_cache.invalidate(path)
+            elif isinstance(e, FileNotFoundError) and code != "NoSuchUpload":
                 self._listing_cache.evict_missing(path)
             raise
 
@@ -5202,7 +5211,9 @@ class S3FileTarget:
                     # the whole object is read, and an object replaced since
                     # is not.
                     condition = {"IfMatch": etag} if etag else {}
-                    append_data = fs.cat_file(target, **condition, **lookup_kwargs)
+                    # A 412 shows that the entry just cached is stale.
+                    with fs._evicting_stale(s3_path, if_match_from_lookup=bool(etag)):
+                        append_data = fs.cat_file(target, **condition, **lookup_kwargs)
                 # The attributes of the object looked up are kept where the
                 # caller gives none: the encryption as a whole, so that its
                 # fields are not combined with another encryption, and
@@ -5919,7 +5930,9 @@ class S3File(AbstractBufferedFile):
         if the abort also fails, the upload is kept so that :meth:`discard`
         can abort it. Committing again after a successful commit sends no
         request. Invalidates the cache of the path afterwards, also when the
-        commit fails. Does nothing for a file opened for reading. Waits first
+        commit fails, since a request whose response is lost, such as the
+        completion, may have committed the object. Does nothing for a file
+        opened for reading. Waits first
         for a close of the file that was handed over to another thread (see
         :meth:`close`).
 
