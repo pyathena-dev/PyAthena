@@ -144,7 +144,7 @@ just test offline
 ```
 
 The recipe first syncs the environment as `uv run` does.
-It then unsets every `AWS_*` and `FSSPEC_*` variable, including those of a loaded `.env` file, and the proxy variables, sets `NO_PROXY='*'`, keeps uv from loading a `.env` file, and sets:
+It then unsets every `AWS_*` and `FSSPEC_*` variable, including those of a loaded `.env` file, and `HTTP_PROXY`, `HTTPS_PROXY`, and `ALL_PROXY` in upper and lower case, sets `NO_PROXY` and `no_proxy` to `*`, keeps uv from loading a `.env` file, and sets:
 
 - placeholder values for the four settings that `tests/__init__.py` requires;
 - placeholder credentials that no AWS account accepts, empty AWS, boto, and fsspec configuration, and `AWS_EC2_METADATA_DISABLED=true`, so that no request made by accident is authorized;

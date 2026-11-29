@@ -52,8 +52,9 @@ _test-pyathena: lint
     uv run pytest -n 8 {{PYTEST_RERUN}} --cov pyathena --cov-report html --cov-report term tests/pyathena/
 
 # Sync the environment first, as uv run does, with the developer's settings.
-# Then unset every AWS, fsspec, and proxy setting, set NO_PROXY='*', and give
-# the four settings that tests/__init__.py requires placeholder values. A request
+# Then unset every AWS and fsspec setting and HTTP_PROXY, HTTPS_PROXY, and
+# ALL_PROXY in either case, set NO_PROXY and no_proxy to '*', and give the four
+# settings that tests/__init__.py requires placeholder values. A request
 # made by accident carries credentials that no account accepts, and the clients
 # that read AWS_ENDPOINT_URL send it to a reserved name that does not resolve
 # (RFC 6761), with AWS_MAX_ATTEMPTS=1 and POLARS_CLOUD_MAX_RETRIES=0. uv must not
