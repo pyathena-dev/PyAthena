@@ -29,11 +29,24 @@ import pytest
 from botocore.config import Config
 from botocore.exceptions import ClientError
 from botocore.response import StreamingBody
+from botocore.stub import Stubber
 from fsspec.callbacks import Callback
 from fsspec.implementations.dirfs import DirFileSystem
 from fsspec.implementations.local import LocalFileSystem
 from jinja2 import Environment, FileSystemLoader
-from sqlalchemy import cast, create_engine, engine_from_config, literal, types
+from sqlalchemy import (
+    Column,
+    MetaData,
+    Table,
+    cast,
+    create_engine,
+    engine_from_config,
+    literal,
+    literal_column,
+    select,
+    text,
+    types,
+)
 
 from pyathena.connection import Connection
 from pyathena.error import ProgrammingError
@@ -1296,6 +1309,67 @@ def decorated(impl):
         A TypeDecorator instance whose implementation is ``impl``.
     """
     return type("Decorated", (types.TypeDecorator,), {"impl": impl, "cache_ok": True})()
+
+
+@contextmanager
+def failed_query_start(client):
+    """Record a client's ``StartQueryExecution`` request and fail it offline.
+
+    Args:
+        client: The Athena client of the connection under test.
+
+    Yields:
+        The list of recorded ``(QueryString, ExecutionParameters)`` pairs, with
+        ``None`` for a request without execution parameters.
+    """
+    requests = []
+
+    def record(params, **kwargs):
+        requests.append((params["QueryString"], params.get("ExecutionParameters")))
+
+    event_name = "provide-client-params.athena.StartQueryExecution"
+    client.meta.events.register(event_name, record)
+    try:
+        with Stubber(client) as stubber:
+            stubber.add_client_error(
+                "start_query_execution", service_error_code="InvalidRequestException"
+            )
+            yield requests
+    finally:
+        client.meta.events.unregister(event_name, record)
+
+
+_EVENTS = Table("events", MetaData(), Column("id", types.Integer), Column("name", types.String))
+
+# Statements that a SQLAlchemy engine runs under ``pyathena.paramstyle = "qmark"``,
+# as (statement, parameters, execution options, the first QueryString sent).
+# The engine renders bound values and sends no execution parameters.
+GLOBAL_QMARK_STATEMENTS = [
+    pytest.param(
+        select(literal_column("'a%b'"))
+        .select_from(_EVENTS)
+        .where(_EVENTS.c.id == 1, _EVENTS.c.name == "O'Brien"),
+        None,
+        {},
+        "SELECT 'a%b' \nFROM events \nWHERE events.id = 1 AND events.name = 'O''Brien'",
+        id="bind-and-percent",
+    ),
+    pytest.param(
+        text("INSERT INTO events (id) VALUES (:id)"),
+        [{"id": 1}, {"id": 2}],
+        {},
+        "INSERT INTO events (id) VALUES (1)",
+        id="executemany",
+    ),
+    pytest.param(
+        text(" SELECT '%' "),
+        None,
+        {"no_parameters": True},
+        # The cursor does not format the statement, so its compiled %% stays.
+        "SELECT '%%'",
+        id="no-parameters",
+    ),
+]
 
 
 def recording_engine(

@@ -26,6 +26,7 @@ from sqlalchemy.sql.schema import Column, MetaData, Table
 from sqlalchemy.sql.selectable import TextualSelect
 from sqlalchemy.util import PluginLoader
 
+import pyathena
 from pyathena.aio.connection import AioConnection
 from pyathena.aio.cursor import AioCursor
 from pyathena.aio.pandas.cursor import AioPandasCursor
@@ -51,9 +52,11 @@ from pyathena.sqlalchemy.types import (
 from pyathena.util import RetryConfig
 from tests.pyathena.conftest import ENV
 from tests.pyathena.util import (
+    GLOBAL_QMARK_STATEMENTS,
     binary_columns,
     decorated,
     executed_sql,
+    failed_query_start,
     recording_engine,
     throttle_metadata_api,
 )
@@ -212,6 +215,39 @@ class TestAthenaDialect:
             conn.close()
         assert raised.value.__cause__.response["Error"]["Code"] == "InvalidRequestException"
         assert queries == ["SELECT 1"]
+
+    @pytest.mark.parametrize("qmark_before_engine", [True, False], ids=["before", "after"])
+    @pytest.mark.parametrize(
+        ("statement", "parameters", "options", "expected"), GLOBAL_QMARK_STATEMENTS
+    )
+    def test_global_qmark_runs_statements_in_pyformat(
+        self, monkeypatch, qmark_before_engine, statement, parameters, options, expected
+    ):
+        # GH-1485: the module-level qmark applies to DB API cursors only, whether
+        # it is set before the engine is created or after it has connected.
+        if qmark_before_engine:
+            monkeypatch.setattr(pyathena, "paramstyle", "qmark")
+        connection = Connection(
+            region_name="us-west-2",
+            s3_staging_dir="s3://bucket/path/",
+            aws_access_key_id="access_key",
+            aws_secret_access_key="secret_key",
+        )
+        engine = create_engine(
+            "awsathena+rest://athena.us-west-2.amazonaws.com/default",
+            creator=lambda: connection,
+        )
+        try:
+            with engine.connect() as conn:
+                monkeypatch.setattr(pyathena, "paramstyle", "qmark")
+                with (
+                    failed_query_start(connection.client) as requests,
+                    pytest.raises(sqlalchemy.exc.DatabaseError),
+                ):
+                    conn.execute(statement, parameters, execution_options=options)
+        finally:
+            engine.dispose()
+        assert requests == [(expected, None)]
 
     def test_columns_from_information_schema(self):
         # Rows arrive unordered, and Athena reports a missing comment as NULL.

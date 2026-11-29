@@ -154,8 +154,8 @@ Calling the methods of one cursor or its result set from several threads, includ
 
 ## Query with parameters
 
-Supported [DB API paramstyle](https://www.python.org/dev/peps/pep-0249/#paramstyle) is only `PyFormat`.
-`PyFormat` only supports [named placeholders](https://pyformat.info/#named_placeholders) with old `%` operator style and parameters specify dictionary format.
+The default [DB API paramstyle](https://www.python.org/dev/peps/pep-0249/#paramstyle) is `pyformat`; `qmark` is described in [Use parameterized queries](#use-parameterized-queries).
+`pyformat` only supports [named placeholders](https://pyformat.info/#named_placeholders) with old `%` operator style and parameters specify dictionary format.
 
 ```python
 from pyathena import connect
@@ -219,6 +219,7 @@ print(cursor.fetchall())
 ```
 
 You can also specify the `paramstyle` using the execute method when executing a query.
+It takes precedence over `pyathena.paramstyle`.
 
 ```python
 from pyathena import connect
@@ -233,6 +234,8 @@ cursor.execute("""
                paramstyle="qmark")
 print(cursor.fetchall())
 ```
+
+The SQLAlchemy dialects always use `pyformat`, whatever `pyathena.paramstyle` is.
 
 You can find more information about the [considerations and limitations of parameterized queries](https://docs.aws.amazon.com/athena/latest/ug/querying-with-prepared-statements.html) in the official documentation.
 

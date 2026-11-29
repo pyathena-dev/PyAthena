@@ -1278,12 +1278,15 @@ class BaseCursor(metaclass=ABCMeta):
         Args:
             operation: SQL query string.
             parameters: Query parameters.
-            paramstyle: Parameter style override.
+            paramstyle: Parameter style of this call, or ``None`` to use the
+                module-level ``pyathena.paramstyle``.
 
         Returns:
             Tuple of (formatted_query, execution_parameters).
         """
-        if pyathena.paramstyle == "qmark" or paramstyle == "qmark":
+        if paramstyle is None:
+            paramstyle = pyathena.paramstyle
+        if paramstyle == "qmark":
             query = operation
             execution_parameters = cast(list[str] | None, parameters)
         else:

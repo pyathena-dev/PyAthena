@@ -205,6 +205,11 @@ Requires `pip install PyAthena[aiosqlalchemy]`.
 | `awsathena` | `aiopolars` | `awsathena+aiopolars` | {ref}`polars-cursor` (async) |
 | `awsathena` | `aios3fs`   | `awsathena+aios3fs`   | {ref}`s3fs-cursor` (async)   |
 
+### Parameter style
+
+Every dialect compiles statements with `pyformat` placeholders and runs them with the `pyformat` parameter style, whatever `pyathena.paramstyle` is.
+The cursor renders the bound values into the statement; they are not sent as Athena execution parameters.
+
 ## Dialect options
 
 ### Table options
@@ -373,10 +378,10 @@ awsathena+rest://:@athena.us-west-2.amazonaws.com:443/default?s3_staging_dir=s3%
 `serdeproperties` and `tblproperties` must be converted to strings in the `'key'='value','key'='value'` format and url encoded.
 These strings, and the `row_format` and `file_format` options, are inserted into the statement as given.
 Within a string literal, escape a backslash or a single quote with a backslash.
-Write `%` as `%%` under the default `pyformat` parameter style, which is `%25%25` when url encoded.
+Write `%` as `%%`, which is `%25%25` when url encoded.
 Dicts given as `serdeproperties` or `tblproperties` in `connect_args` are quoted like the table options.
 
-Under the `pyformat` parameter style with the `no_parameters` execution option, the cursor does not format the statement.
+With the `no_parameters` execution option, the cursor does not format the statement.
 Write `%` once in these strings; a `%` in a dict key or value, a comment, or a location reaches Athena doubled.
 
 For example, if you configure a projection setting `'projection.enabled'='true','projection.dt.type'='date','projection.dt.range'='NOW-1YEARS,NOW','projection.dt.format'= 'yyyy-MM-dd'` in tblproperties, it would look like this
