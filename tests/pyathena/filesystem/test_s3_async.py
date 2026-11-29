@@ -4978,6 +4978,42 @@ class TestAioS3StreamedFile:
         fs.core.abort_multipart_upload.assert_called_once()
 
     @pytest.mark.asyncio
+    async def test_cancelled_final_flush_aborts_while_another_task_closes(self, fs):
+        # GH-1517: a final flush that is cancelled while it waits to submit
+        # its last part aborts the upload, also while another task closes
+        # the file, instead of leaving it incomplete.
+        block_size = S3Core.MULTIPART_UPLOAD_MIN_PART_SIZE
+        started, release = threading.Event(), threading.Event()
+
+        def upload_part(**kwargs):
+            started.set()
+            release.wait(EVENT_TIMEOUT)
+            return S3MultipartUploadPart(kwargs["part_number"], {"ETag": '"e"'})
+
+        fs.core.upload_part = mock.MagicMock(side_effect=upload_part)
+        f = await fs.open_async("s3://bucket/key", "wb", block_size=block_size, max_workers=1)
+        await f.write(b"a" * block_size)
+        await f.write(b"a")
+        assert await asyncio.to_thread(started.wait, EVENT_TIMEOUT)
+        # Waits for part 1 before it submits the last byte.
+        flush = asyncio.ensure_future(f.flush(force=True))
+        close = None
+        try:
+            await asyncio.sleep(0.1)
+            close = asyncio.ensure_future(f.close())
+            await asyncio.sleep(0.1)
+            flush.cancel()
+            await asyncio.sleep(0.1)
+            release.set()
+            with pytest.raises(asyncio.CancelledError):
+                await await_bounded(flush)
+            await await_bounded(close)
+        finally:
+            release.set()
+        fs.core.complete_multipart_upload.assert_not_called()
+        fs.core.abort_multipart_upload.assert_called_once()
+
+    @pytest.mark.asyncio
     async def test_concurrent_exits_with_exception_abort_once(self, fs):
         # GH-1517: an exit with an exception while another one aborts the
         # upload waits for that abort instead of returning or sending

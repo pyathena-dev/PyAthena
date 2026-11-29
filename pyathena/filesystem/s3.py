@@ -5576,8 +5576,9 @@ class S3File(AbstractBufferedFile):
         The reopened file reads the same object (see
         :meth:`S3FileTarget.resolve`) from the same position, with the same
         block size and parameters, and with the cache type as fsspec takes
-        it: ``"none"`` for a cache that holds no data yet, and without the
-        cache options.
+        it from the cache, without the cache options: ``"none"`` for a cache
+        that evaluates as false, such as a ``"bytes"`` cache that holds no
+        data yet.
 
         Returns:
             The reopening function and its arguments.
