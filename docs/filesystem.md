@@ -342,7 +342,8 @@ CreateMultipartUpload request and the part copies in flight finish first, withou
 further attempt. The CompleteMultipartUpload request of an `AioS3FileSystem` copy
 also finishes first, with its retries; the requests of an `AioS3FileSystem` copy that
 have not started are cancelled. A further interrupt
-while the CreateMultipartUpload request is waited for is ignored. One while the part
+while the CreateMultipartUpload request is waited for does not stop that wait, and it is
+raised once the upload is aborted. One while the part
 copies are waited for or the upload is aborted stops the cleanup, and the upload ID is
 logged.
 
@@ -937,7 +938,7 @@ except BaseException:
 ```
 
 `iter_parts()` consumes a blocking binary stream from its current position and produces numbered part bodies without sending requests.
-It merges a short tail into the preceding block and splits the result if it reaches the maximum part size.
+It merges a short tail into the preceding block and splits the result if it exceeds the maximum part size.
 A stream shorter than the minimum part size must be the final part.
 `iter_copy_parts(size)` produces numbered source ranges for copying an existing object before appending data.
 A source smaller than the minimum part size must be the final part; `S3File` reads a small existing object into its buffer when appending.
@@ -951,9 +952,10 @@ The writer does not invalidate the filesystem cache; call `fs.invalidate_cache()
 
 When an `S3File` wait for multipart creation is interrupted, it waits for any creation that has already started and recovers the successful response before aborting.
 It drops the buffer and closes the file before waiting, so a later close cannot upload the interrupted write, and a deferred commit raises `S3MultipartStateError`.
-It suppresses Ctrl-C during the blocking recovery wait and re-raises the original error when cleanup finishes.
+A Ctrl-C during the blocking recovery wait does not stop it; it is raised once the cleanup finishes, and otherwise the original error is re-raised.
 An additional interruption outside that wait can stop cleanup; once the upload identity is known, `discard()` can retry the abort.
 An abort failure retains the upload identity for `discard()` to retry.
+An abort answered with `NoSuchUpload`, such as after a completion that took effect although its response was lost, discards the write, since the upload no longer exists.
 A failed multipart `commit()` also closes the file without its buffered data and aborts the upload; a later `commit()` raises `S3MultipartStateError`.
 Cancelling an async buffered write through `asyncio.to_thread` still allows its writer thread to finish.
 

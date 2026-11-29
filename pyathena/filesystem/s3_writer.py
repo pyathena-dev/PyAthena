@@ -17,6 +17,7 @@ from concurrent.futures import CancelledError, Future, wait
 from typing import Any, BinaryIO, TypeVar, cast
 
 from pyathena.filesystem.s3_core import S3Core
+from pyathena.filesystem.s3_errors import S3ClientError
 from pyathena.filesystem.s3_executor import S3Executor
 from pyathena.filesystem.s3_object import (
     S3CompleteMultipartUpload,
@@ -114,7 +115,7 @@ class S3MultipartWriter:
         """Plan numbered parts from the stream's current position to EOF.
 
         A short trailing block is merged into the preceding block, splitting
-        the result in half if it reaches the maximum part size. This keeps
+        the result in half if it exceeds the maximum part size. This keeps
         every part large enough for later writes, unless the entire stream
         is shorter than the minimum part size and must be the final part.
         Reads are bounded by the block size; the stream is not rewound.
@@ -138,7 +139,7 @@ class S3MultipartWriter:
             next_data = self._read_block(stream)
             if 0 < len(next_data) < self._core.MULTIPART_UPLOAD_MIN_PART_SIZE:
                 merged = data + next_data
-                if len(merged) < self._core.MULTIPART_UPLOAD_MAX_PART_SIZE:
+                if len(merged) <= self._core.MULTIPART_UPLOAD_MAX_PART_SIZE:
                     bodies = [merged]
                 else:
                     split = len(merged) // 2
@@ -423,6 +424,9 @@ class _S3WriteSession:
         self._reservation: _S3WriteState | None = None
         # Set by begin_abort() until abort() takes over the abort that it began.
         self._abort_pending = False
+        # The thread of the abort() call that is aborting the upload, until
+        # that call records its outcome.
+        self._abort_owner: threading.Thread | None = None
 
     @property
     def state(self) -> _S3WriteState:
@@ -740,22 +744,36 @@ class _S3WriteSession:
         cancelled, and the running ones make no further attempt and are
         waited for first, since a part that is still uploading when the
         upload is aborted may be stored after it. The retries of the abort
-        request itself are not stopped. While a running creation is waited
-        for, KeyboardInterrupts are suppressed, so that its upload is
-        recovered and aborted. Does nothing if the write is being or has been
-        committed, or has been discarded; another call that is aborting the
-        upload is waited for. Finishes an abort begun by :meth:`begin_abort`.
+        request itself are not stopped. An abort answered with
+        ``NoSuchUpload`` finds the upload gone, such as after a completion
+        whose response was lost, and discards the write. An interrupt while a
+        running creation is waited for does not stop the wait, so that the
+        upload is recovered and aborted; it is raised once the abort ends.
+        Does nothing if the write is being or has been committed, or has been
+        discarded. Another call that is aborting the upload is waited for,
+        unless that call has ended without recording its outcome, as a second
+        interrupt can make it, in the calling thread or in a thread that has
+        ended; this call then takes the abort over. Finishes an abort begun
+        by :meth:`begin_abort`.
 
         Raises:
             BaseException: The failure of the abort request, or an interrupt
                 of the wait for the parts. The upload is then kept, and a later
                 call retries the abort.
+            KeyboardInterrupt: The first interrupt of the wait for the
+                creation, once the abort has ended, raised from the failure
+                of the abort, if any.
         """
         owned = False
+        interrupt: KeyboardInterrupt | None = None
         try:
             with self._lock:
-                while self._state is _S3WriteState.ABORTING and not self._abort_pending:
-                    self._changed.wait()
+                while (
+                    self._state is _S3WriteState.ABORTING
+                    and not self._abort_pending
+                    and not self._abort_owner_gone()
+                ):
+                    self._changed.wait(_RECHECK_INTERVAL)
                 if self._state in (
                     _S3WriteState.COMPLETING,
                     _S3WriteState.COMPLETED,
@@ -770,29 +788,42 @@ class _S3WriteSession:
                 # a later abort() would wait for.
                 owned = True
                 self._abort_pending = False
+                self._abort_owner = threading.current_thread()
                 self._state = _S3WriteState.ABORTING
                 waiters = self._take_waiters()
             self._notify(waiters)
             # Again after begin_abort(), which an interrupt may have stopped.
             self._stop_requests()
-            self._settle_creation()
+            interrupt = self._settle_creation()
             with self._lock:
                 self._consume_finished()
                 while self._requests:
                     self._changed.wait(_RECHECK_INTERVAL)
                     self._consume_finished()
-            self._writer.abort(**self._params("abort_multipart_upload"))
+            try:
+                self._writer.abort(**self._params("abort_multipart_upload"))
+            except FileNotFoundError as e:
+                if not S3ClientError.is_no_such_upload(e):
+                    raise
+                # The upload no longer exists, so there is nothing to abort.
+                self._writer.upload = None
             with self._update():
                 self._state = _S3WriteState.ABORTED
+                self._abort_owner = None
                 # A discarded write reports its state, not a failure that it
                 # was discarded after.
                 self._failure = None
                 self._parts.clear()
-        except BaseException:
+        except BaseException as e:
             if owned:
                 with self._update():
                     self._state = _S3WriteState.ABORT_FAILED
+                    self._abort_owner = None
+            if interrupt is not None and not isinstance(e, KeyboardInterrupt):
+                raise interrupt from e
             raise
+        if interrupt is not None:
+            raise interrupt
 
     def _params(self, method: str) -> dict[str, Any]:
         """Select the parameters of a request of an S3 operation.
@@ -810,10 +841,13 @@ class _S3WriteSession:
         return self._core.operation_params(method, self._request_kwargs)
 
     def _initiate(self, params: Mapping[str, Any]) -> S3MultipartUpload:
-        """Create the multipart upload; the request of the creation.
+        """Create the multipart upload unless the write has been stopped meanwhile.
 
-        Sent through the core, as the writer would select the parameters
-        again and drop the prepared ones that the operation does not accept.
+        The request of the creation. Sent through the core, as the writer
+        would select the parameters again and drop the prepared ones that the
+        operation does not accept. A creation that waited behind other
+        requests of the executor checks the stop scopes of its context, as
+        :meth:`_send_part` does.
 
         Args:
             params: The parameters of the request, sent as given.
@@ -821,7 +855,12 @@ class _S3WriteSession:
         Returns:
             The upload, stored in the writer before this method returns, as
             :meth:`S3MultipartWriter.initiate` stores it.
+
+        Raises:
+            concurrent.futures.CancelledError: If an enclosing stop scope has
+                been stopped.
         """
+        raise_if_stopped(f"create a multipart upload to {self._path.uri}")
         self._writer.upload = self._core.create_multipart_upload(self._path, **params)
         return self._writer.upload
 
@@ -1124,21 +1163,42 @@ class _S3WriteSession:
         finally:
             error = None
 
-    def _settle_creation(self) -> None:
+    def _settle_creation(self) -> KeyboardInterrupt | None:
         """Cancel the creation, or wait for a running one to finish.
 
-        KeyboardInterrupts are suppressed while waiting, so that an upload
-        that the creation still creates is recovered for the abort.
+        An interrupt does not stop the wait, so that an upload that the
+        creation still creates is recovered for the abort.
+
+        Returns:
+            The first interrupt of the wait, if any, for the caller to raise
+            once the abort has ended.
         """
         with self._lock:
             creation = self._creation
         if creation is None or creation.cancel():
-            return
+            return None
+        interrupt: KeyboardInterrupt | None = None
         while not creation.done():
             try:
                 wait([creation])
-            except KeyboardInterrupt:
-                continue
+            except KeyboardInterrupt as e:
+                if interrupt is None:
+                    interrupt = e
+        return interrupt
+
+    def _abort_owner_gone(self) -> bool:
+        """Whether the call that is aborting the upload has ended; called with the lock held.
+
+        A call ends without recording its outcome only when a second
+        interrupt stops its handling of the first, and interrupts reach the
+        main thread only. Such a call has ended if its thread is the calling
+        thread, which is not inside it, or has ended itself.
+
+        Returns:
+            Whether the caller takes the abort over.
+        """
+        owner = self._abort_owner
+        return owner is None or owner is threading.current_thread() or not owner.is_alive()
 
     def _stop_requests(self) -> None:
         """Cancel the requests that have not started, and stop the retries of the others.
