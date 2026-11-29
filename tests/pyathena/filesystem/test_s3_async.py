@@ -4880,8 +4880,7 @@ class TestAioS3StreamedFile:
                     f.writelines([b"abc"])
                 write.assert_not_called()
             await f.write(b"def")
-        fs.core.put_object.assert_called_once()
-        assert fs.core.put_object.call_args.args[1] == b"def"
+        fs.core.put_object.assert_called_once_with(S3Path("bucket", "key"), b"def")
 
     @pytest.mark.asyncio
     async def test_concurrent_close_waits_for_the_first(self, fs):
