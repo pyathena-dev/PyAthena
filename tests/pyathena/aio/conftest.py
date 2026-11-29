@@ -9,6 +9,7 @@ import contextlib
 
 import pytest
 
+from pyathena.aio.connection import AioConnection
 from tests import ENV
 
 
@@ -39,6 +40,16 @@ async def _cursor(cursor_class, request):
             yield cursor
     finally:
         conn.close()
+
+
+@pytest.fixture
+def offline_connection_class():
+    """Return ``AioConnection``, the class of ``offline_connection`` in the aio tests.
+
+    Returns:
+        The connection class.
+    """
+    return AioConnection
 
 
 @pytest.fixture
