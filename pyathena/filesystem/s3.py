@@ -5575,7 +5575,9 @@ class S3File(AbstractBufferedFile):
         its filesystem, which would return an ``S3File`` for any subclass.
         The reopened file reads the same object (see
         :meth:`S3FileTarget.resolve`) from the same position, with the same
-        block size, cache type, and parameters.
+        block size and parameters, and with the cache type as fsspec takes
+        it: ``"none"`` for a cache that holds no data yet, and without the
+        cache options.
 
         Returns:
             The reopening function and its arguments.
@@ -5587,8 +5589,7 @@ class S3File(AbstractBufferedFile):
             raise RuntimeError("Pickling a writeable file is not supported")
         options = {
             "block_size": self.blocksize,
-            # An empty cache, such as one that has read nothing, is false.
-            "cache_type": self.cache.name if self.cache is not None else "none",
+            "cache_type": self.cache.name if self.cache else "none",
             "size": self.size,
             "max_workers": self.max_workers,
         }
@@ -6413,8 +6414,8 @@ class S3File(AbstractBufferedFile):
         smaller count, as a raw file may; a write that returns None, as many
         file-like objects do, wrote all of it, so a non-blocking raw file,
         whose write returns None when it would block, is not supported. Once
-        an enclosing stop scope is stopped, nothing more is written, so that
-        data read when the stop came is not written.
+        an enclosing stop scope is stopped, no further write is started, so
+        that data read when the stop came is not written.
 
         Args:
             outfile: The writable file-like object.
