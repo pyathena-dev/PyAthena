@@ -32,12 +32,18 @@ from pyathena.model import (
     AthenaTableMetadata,
 )
 from pyathena.options import ExecuteOptions
-from pyathena.result_fetcher import ResultFetcher, check_result_fetcher, validate_result_fetcher
+from pyathena.result_fetcher import (
+    ResultFetcher,
+    check_result_fetcher,
+    has_result_stream_operation,
+    validate_result_fetcher,
+)
 from pyathena.stream.converter import DefaultStreamTypeConverter, StreamConverter
 from pyathena.util import (
     RetryConfig,
     _get_error_code,
     _is_throttling_error,
+    accepts_keyword,
     retry_api_call,
     unstoppable_retries,
 )
@@ -208,6 +214,10 @@ class BaseCursor(metaclass=ABCMeta):
     _result_fetchers: ClassVar[frozenset[ResultFetcher]] = frozenset({"GetQueryResults"})
     # The result fetcher of the queries of the cursor; execute() can override it.
     _result_fetcher: ResultFetcher = "auto"
+    # Whether the converter was given, rather than made from the cursor class's
+    # default; Connection.cursor() clears it when it makes the default. A converter
+    # given to the cursor does not apply to GetQueryResultStream.
+    _converter_given: bool = True
 
     def __init__(
         self,
@@ -235,7 +245,10 @@ class BaseCursor(metaclass=ABCMeta):
 
         Args:
             connection: The connection that created the cursor.
-            converter: Converter for result values.
+            converter: Converter for result values. ``Connection.cursor()`` records
+                whether it was given or made from the cursor class's default; a
+                cursor built directly takes it as given (see
+                :mod:`pyathena.result_fetcher`).
             formatter: Formatter for query parameters on every engine. If None,
                 the formatter of the engine profile of each query.
             retry_config: Retry configuration for API calls.
@@ -286,6 +299,7 @@ class BaseCursor(metaclass=ABCMeta):
         self._on_start_query_execution = on_start_query_execution
         self._on_poll = on_poll
         self._result_fetcher = result_fetcher
+        self._stream_converter_given = stream_converter is not None
         self._stream_converter = (
             stream_converter
             if stream_converter is not None
@@ -396,26 +410,46 @@ class BaseCursor(metaclass=ABCMeta):
             options.result_fetcher if options.result_fetcher is not None else self._result_fetcher
         )
 
-    def _result_fetcher_arguments(self, options: ExecuteOptions) -> dict[str, Any]:
-        """Get the ``result_fetcher`` and ``stream_converter`` arguments of a result set.
+    def _result_fetcher_arguments(
+        self, options: ExecuteOptions, *receivers: Callable[..., Any]
+    ) -> dict[str, Any]:
+        """Get the arguments of a result set that tell it where to read the rows from.
 
-        They are left out for ``"auto"``, the default of the result sets, so that a
-        custom result set class with the earlier parameters still serves the
-        queries that do not choose a result fetcher; ``stream_converter`` is passed
-        only with ``"GetQueryResultStream"``.
+        ``result_fetcher`` is left out for ``"auto"``, the default of the result sets.
+        ``stream_converter`` is passed with ``"GetQueryResultStream"``, and whether
+        the converters were given is passed with it when every receiver takes it;
+        under ``"auto"``, both are passed only then. A custom result set class with
+        the earlier parameters therefore still serves the queries that do not choose
+        a result fetcher, and does not read the stream under ``"auto"``.
 
         Args:
             options: The execution options of the query.
+            *receivers: The result set class, and the factory that passes the
+                arguments to it, if any.
 
         Returns:
             The keyword arguments.
         """
         result_fetcher = self._get_result_fetcher(options)
-        if result_fetcher == "auto":
-            return {}
-        if result_fetcher == "GetQueryResultStream":
-            return {"result_fetcher": result_fetcher, "stream_converter": self._stream_converter}
-        return {"result_fetcher": result_fetcher}
+        if result_fetcher not in ("auto", "GetQueryResultStream"):
+            return {"result_fetcher": result_fetcher}
+        arguments: dict[str, Any] = (
+            {} if result_fetcher == "auto" else {"result_fetcher": result_fetcher}
+        )
+        settings = all(accepts_keyword(r, "_converter_given") for r in receivers)
+        # A forced stream needs the stream converter; "auto" passes it only with the
+        # settings, without which the result set does not read the stream.
+        if result_fetcher == "auto" and not (
+            settings and "GetQueryResultStream" in self._result_fetchers
+        ):
+            return arguments
+        arguments["stream_converter"] = self._stream_converter
+        if settings:
+            arguments.update(
+                _converter_given=self._converter_given,
+                _stream_converter_given=self._stream_converter_given,
+            )
+        return arguments
 
     def _check_result_fetcher(self, operation: str, options: ExecuteOptions) -> None:
         """Reject a result fetcher that cannot serve the query, before it starts. No I/O.
@@ -437,10 +471,8 @@ class BaseCursor(metaclass=ABCMeta):
             # As AthenaUnloadResultSetMetadataReader.is_unload tells an UNLOAD result.
             unload_query=self._unload and operation.strip().upper().startswith("UNLOAD"),
         )
-        if (
-            result_fetcher == "GetQueryResultStream"
-            and "GetQueryResultStream"
-            not in self._connection.client.meta.service_model.operation_names
+        if result_fetcher == "GetQueryResultStream" and not has_result_stream_operation(
+            self._connection.client
         ):
             raise ProgrammingError(
                 "result_fetcher='GetQueryResultStream' requires a botocore whose Athena "

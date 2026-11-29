@@ -226,9 +226,9 @@ Native asyncio versions are available for all cursor types:
 
 All aio cursors use `await` for fetch operations, so fetching does not block the event loop.
 
-- `AioCursor` and `AioDictCursor` page through `GetQueryResults` as rows are fetched, or, with
-  `result_fetcher="GetQueryResultStream"`, read one record batch of the stream at a time in a thread
-  ({ref}`result-fetchers`).
+- `AioCursor` and `AioDictCursor` page through `GetQueryResults` as rows are fetched, or, when they
+  read `GetQueryResultStream`, as `result_fetcher="auto"` does for managed query results on Athena
+  DuckDB, read one record batch of the stream at a time in a thread ({ref}`result-fetchers`).
 - `AioPandasCursor`, `AioArrowCursor`, and `AioPolarsCursor` download the result file (CSV or
   Parquet) inside `execute()`, wrapped in `asyncio.to_thread()`. When CSV results are read in
   chunks (`chunksize` for pandas and Polars, or a chunk size chosen by `auto_optimize_chunksize`
@@ -238,8 +238,9 @@ All aio cursors use `await` for fetch operations, so fetching does not block the
 
 With managed query result storage, where the query has no S3 output location, the pandas, Arrow,
 Polars, and S3FS cursors instead read every row through `GetQueryResults` inside `execute()`, as
-they also do with a forced `result_fetcher="GetQueryResults"`.
-With `result_fetcher="GetQueryResultStream"`, the pandas, Arrow, and Polars cursors read the stream
+they also do with a forced `result_fetcher="GetQueryResults"`, unless the pandas, Arrow, and
+Polars cursors read the stream.
+When they read `GetQueryResultStream`, the pandas, Arrow, and Polars cursors read the stream
 inside `execute()`, in a thread, except that with `chunksize` the pandas and Polars cursors read
 the stream there only through its first record batch with rows, and the rest of each chunk as it is fetched.
 

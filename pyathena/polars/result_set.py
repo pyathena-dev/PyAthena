@@ -479,6 +479,7 @@ class AthenaPolarsResultSet(AthenaResultSet):
     _result_fetchers: ClassVar[frozenset[ResultFetcher]] = frozenset(
         {"GetQueryResults", "GetQueryResultStream", "S3"}
     )
+    _reads_stream_converter: ClassVar[bool] = False
 
     def __init__(
         self,
@@ -496,6 +497,8 @@ class AthenaPolarsResultSet(AthenaResultSet):
         result_set_type_hints: dict[str | int, str] | None = None,
         result_fetcher: ResultFetcher = "auto",
         stream_converter: StreamConverter | None = None,
+        _converter_given: bool | None = None,
+        _stream_converter_given: bool = False,
         **kwargs,
     ) -> None:
         """Initialize the Polars result set.
@@ -527,14 +530,18 @@ class AthenaPolarsResultSet(AthenaResultSet):
                 not read in chunks. A result read from ``GetQueryResultStream`` is
                 read from its record batches with ``polars.from_arrow()``, after
                 the types of :ref:`result_stream_frames` replace the Arrow types that Polars
-                does not read; the converter does not apply. ``HUGEINT`` and
+                does not read; a given converter raises ``ProgrammingError``. ``HUGEINT`` and
                 ``UHUGEINT`` columns are ``Int128`` and ``UInt128``, which Polars does
                 not convert to Arrow or pandas.
-            stream_converter: Not used: the cursors pass it with
-                ``result_fetcher="GetQueryResultStream"``, and the values of the
-                stream are read as :ref:`result_stream_frames` describes.
+            stream_converter: Not used: the values of the stream are read as
+                :ref:`result_stream_frames` describes.
+            _converter_given: Whether ``converter`` was given to the cursor, rather
+                than made from the cursor class's default, or None if unknown; see
+                :class:`~pyathena.result_set.AthenaResultSet`.
+            _stream_converter_given: Not used, as ``stream_converter``.
             **kwargs: Additional arguments passed to Polars read functions, which
-                do not apply to ``GetQueryResultStream``.
+                do not apply to ``GetQueryResultStream`` and raise
+                ``ProgrammingError`` with it.
                 They replace the arguments the result set chooses, such as ``separator``,
                 ``has_header``, ``schema_overrides``, and ``storage_options``. A given
                 ``storage_options`` replaces PyAthena's S3 settings as a whole: non-chunked
@@ -557,6 +564,8 @@ class AthenaPolarsResultSet(AthenaResultSet):
             _pre_fetch=False,
             result_set_type_hints=result_set_type_hints,
             result_fetcher=result_fetcher,
+            _converter_given=_converter_given,
+            _stream_converter_given=_stream_converter_given,
         )
         self._arraysize = arraysize
         self._block_size = block_size
@@ -575,8 +584,9 @@ class AthenaPolarsResultSet(AthenaResultSet):
         self._kwargs = reader.read_kwargs
         if self._result_fetcher == "GetQueryResultStream" and self._kwargs:
             raise ProgrammingError(
-                f"The options {', '.join(sorted(self._kwargs))} do not apply to "
-                "result_fetcher='GetQueryResultStream'."
+                f"The options {', '.join(sorted(self._kwargs))} do not apply to the rows "
+                f"of query {self.query_id}, which are read with GetQueryResultStream. "
+                "Pass result_fetcher='GetQueryResults' to read them with GetQueryResults."
             )
         # The names of the columns of the DataFrames read from the result stream, and
         # the reader of the stream that the chunks read.
@@ -597,9 +607,16 @@ class AthenaPolarsResultSet(AthenaResultSet):
         self._df: pl.DataFrame | None = None
         # Converters for the rows of self._df.
         self._df_converters: dict[str, Callable[[str | None], Any | None]] = {}
-        if succeeded and self._result_fetcher == "GetQueryResultStream":
+        # None when the stream was denied under "auto", after which the rows are read
+        # from GetQueryResults.
+        stream_result = (
+            self._read_stream()
+            if succeeded and self._result_fetcher == "GetQueryResultStream"
+            else None
+        )
+        if stream_result is not None:
             # The values of the stream are not text, and are returned as they are.
-            result = self._read_stream()
+            result = stream_result
             if isinstance(result, pl.DataFrame):
                 self._df = result
             else:
@@ -1092,13 +1109,14 @@ class AthenaPolarsResultSet(AthenaResultSet):
             "no read options given to execute(), to read them correctly."
         )
 
-    def _read_stream(self) -> pl.DataFrame | Iterator[pl.DataFrame]:
+    def _read_stream(self) -> pl.DataFrame | Iterator[pl.DataFrame] | None:
         """Read the result stream into a DataFrame, or into chunks of ``chunksize`` rows.
 
         A result without rows is a DataFrame of its columns, also with ``chunksize``.
 
         Returns:
-            The DataFrame, or an iterator of the chunks.
+            The DataFrame, or an iterator of the chunks; None if the stream was
+            denied under ``"auto"``.
 
         Raises:
             OperationalError: If reading the stream fails.
@@ -1110,6 +1128,8 @@ class AthenaPolarsResultSet(AthenaResultSet):
         # Before the stream is opened, so that nothing between the two keeps it open.
         names = self._get_frame_column_names()
         reader = self._open_stream_reader(self._chunksize)
+        if reader is None:
+            return None
         try:
             # The columns of the stream, if the metadata of GetQueryResults describes
             # others.

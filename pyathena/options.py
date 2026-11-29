@@ -71,7 +71,8 @@ class ExecuteOptions:
             For example:
             ``{"tags": "array(varchar)", "metadata": "map(varchar, integer)"}``
         result_fetcher: Where to read the rows of the query from: ``"auto"``,
-            ``"GetQueryResults"``, or ``"S3"`` (see :mod:`pyathena.result_fetcher`).
+            ``"GetQueryResults"``, ``"GetQueryResultStream"``, or ``"S3"`` (see
+            :mod:`pyathena.result_fetcher`).
             None (default) falls back to the cursor's setting.
     """
 

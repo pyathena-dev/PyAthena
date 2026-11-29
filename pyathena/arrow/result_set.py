@@ -187,6 +187,7 @@ class AthenaArrowResultSet(AthenaResultSet):
     _result_fetchers: ClassVar[frozenset[ResultFetcher]] = frozenset(
         {"GetQueryResults", "GetQueryResultStream", "S3"}
     )
+    _reads_stream_converter: ClassVar[bool] = False
 
     DEFAULT_BLOCK_SIZE = 1024 * 1024 * 128
 
@@ -221,6 +222,8 @@ class AthenaArrowResultSet(AthenaResultSet):
         result_set_type_hints: dict[str | int, str] | None = None,
         result_fetcher: ResultFetcher = "auto",
         stream_converter: StreamConverter | None = None,
+        _converter_given: bool | None = None,
+        _stream_converter_given: bool = False,
         **kwargs,
     ) -> None:
         """Initialize the result set and load the query results into an Arrow Table.
@@ -249,14 +252,18 @@ class AthenaArrowResultSet(AthenaResultSet):
                 ``decimal256(39, 0)`` for ``HUGEINT``; the fetch methods return its
                 values without the converter, and those of the nanosecond types as
                 DuckDB's text, unless the column is run-end-encoded.
-            stream_converter: Not used: the cursors pass it with
-                ``result_fetcher="GetQueryResultStream"``, and the values of the
-                stream are read as :ref:`result_stream_frames` describes.
+            stream_converter: Not used: the values of the stream are read as
+                :ref:`result_stream_frames` describes.
+            _converter_given: Whether ``converter`` was given to the cursor, rather
+                than made from the cursor class's default, or None if unknown; see
+                :class:`~pyathena.result_set.AthenaResultSet`.
+            _stream_converter_given: Not used, as ``stream_converter``.
             **kwargs: Additional keyword arguments, which are ignored.
 
         Raises:
-            ProgrammingError: If ``query_execution`` is not given, or the result
-                fetcher cannot serve the query.
+            ProgrammingError: If ``query_execution`` is not given, the result
+                fetcher cannot serve the query, or the cursor has settings that do
+                not apply to ``GetQueryResultStream`` when it is selected.
             OperationalError: If reading the query results fails.
         """
         super().__init__(
@@ -271,6 +278,8 @@ class AthenaArrowResultSet(AthenaResultSet):
             _pre_fetch=False,
             result_set_type_hints=result_set_type_hints,
             result_fetcher=result_fetcher,
+            _converter_given=_converter_given,
+            _stream_converter_given=_stream_converter_given,
         )
         self._arraysize = arraysize
         self._block_size = block_size if block_size else self.DEFAULT_BLOCK_SIZE
@@ -293,7 +302,10 @@ class AthenaArrowResultSet(AthenaResultSet):
         # from which as_polars() builds its DataFrame; None without the stream.
         self._stream_table: Table | None = None
         if succeeded and self._result_fetcher == "GetQueryResultStream":
+            # None when the stream was denied under "auto", after which the rows
+            # are read from GetQueryResults.
             self._stream_table = self._read_stream()
+        if self._stream_table is not None:
             self._table = normalize_table(self._stream_table, "arrow")
         elif succeeded and self._result_file_location:
             self._table = self._as_arrow()
@@ -571,16 +583,20 @@ class AthenaArrowResultSet(AthenaResultSet):
             _logger.exception(f"Failed to read {self._unload_location}.")
             raise OperationalError(*e.args) from e
 
-    def _read_stream(self) -> Table:
+    def _read_stream(self) -> Table | None:
         """Read the record batches of the result stream into a table.
 
         Returns:
-            The table, with the Arrow types of the stream.
+            The table, with the Arrow types of the stream; None if the stream was
+            denied under ``"auto"``.
 
         Raises:
             OperationalError: If reading the stream fails.
         """
-        with self._open_stream_reader() as reader:
+        reader = self._open_stream_reader()
+        if reader is None:
+            return None
+        with reader:
             return reader.read_all()
 
     def _as_arrow(self) -> Table:

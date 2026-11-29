@@ -228,7 +228,7 @@ class ArrowCursor(WithFetch):
                 connect_timeout=kwargs.pop("connect_timeout", self._connect_timeout),
                 request_timeout=kwargs.pop("request_timeout", self._request_timeout),
                 result_set_type_hints=options.result_set_type_hints,
-                **self._result_fetcher_arguments(options),
+                **self._result_fetcher_arguments(options, AthenaArrowResultSet),
                 **kwargs,
             )
         else:

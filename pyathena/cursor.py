@@ -205,7 +205,7 @@ class Cursor(WithFetch):
                 self.arraysize,
                 self._retry_config,
                 result_set_type_hints=options.result_set_type_hints,
-                **self._result_fetcher_arguments(options),
+                **self._result_fetcher_arguments(options, self._result_set_class),
                 **self._result_set_kwargs,
             )
         else:

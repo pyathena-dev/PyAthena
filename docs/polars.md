@@ -17,6 +17,7 @@ installed and `execute()` is given no Polars read options, use PyAthena's own S3
 Polars' native S3 access, so s3fs is also not required.
 
 Options passed to `execute()`, other than PolarsCursor's own options such as `chunksize`, are passed to the Polars read function.
+A query whose rows are read from `GetQueryResultStream` raises `ProgrammingError` with any of them ({ref}`result-fetchers-stream-settings`).
 `schema=None` is the same as no `schema`.
 Column types for a CSV result are given as `schema_overrides`, which replaces PyAthena's column types.
 Polars' deprecated alias `dtypes` is not supported: a CSV result read with it fails with an error.

@@ -287,7 +287,8 @@ class TestAthenaArrowResultSetResultStream:
         assert df.rows() == [(1, '{"a": 1}', 2**127 - 1, "1 day"), (None, None, None, None)]
 
     def test_fetches_nanosecond_values_as_text(self):
-        # As the row cursors fetch them, since Python holds no nanoseconds; maps stay
+        # As Cursor, DictCursor, and their variants fetch them, since Python holds no
+        # nanoseconds; maps stay
         # key-value pairs.
         conn = placeholder_connection()
         cursor = conn.cursor(ArrowCursor)

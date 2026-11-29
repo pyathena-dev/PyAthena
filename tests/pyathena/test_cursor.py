@@ -2215,7 +2215,9 @@ class TestCursorAthenaDuckDB:
                     INTERVAL 1 DAY AS iv,
                     '101'::BIT AS bit,
                     NULL AS n
-                """
+                """,
+                # The converter of the GetQueryResults text, which "auto" does not read.
+                result_fetcher="GetQueryResults",
             )
             names = [d[0] for d in cursor.description]
             types = [d[1] for d in cursor.description]
@@ -2299,16 +2301,20 @@ class TestCursorAthenaDuckDB:
         }
 
     @pytest.mark.parametrize(
-        "work_group",
+        ("work_group", "result_fetcher"),
         [
-            pytest.param(ENV.duckdb_work_group, id="managed", marks=requires_duckdb),
-            pytest.param(ENV.duckdb_s3_work_group, id="s3", marks=requires_duckdb_s3),
+            pytest.param(
+                ENV.duckdb_work_group, "GetQueryResults", id="managed", marks=requires_duckdb
+            ),
+            # "auto" reads the result file of a query with an output location.
+            pytest.param(ENV.duckdb_s3_work_group, "auto", id="s3", marks=requires_duckdb_s3),
         ],
     )
     @pytest.mark.parametrize("cursor_class", [ArrowCursor, PandasCursor, PolarsCursor])
-    def test_dataframe_cursor_converters(self, work_group, cursor_class):
-        # The DataFrame cursors read CSV: PyAthena writes it from GetQueryResults for
-        # managed results, and Athena writes the result file in the S3 workgroup.
+    def test_dataframe_cursor_converters(self, work_group, result_fetcher, cursor_class):
+        # ArrowCursor, PandasCursor, and PolarsCursor read CSV: PyAthena writes it
+        # from GetQueryResults for managed results, and Athena writes the result file
+        # in the S3 workgroup.
         with _duckdb_cursor(work_group, cursor_class=cursor_class) as cursor:
             cursor.execute(
                 f"""
@@ -2331,7 +2337,8 @@ class TestCursorAthenaDuckDB:
                         (NULL, NULL, NULL, NULL, NULL, NULL, NULL)
                 ) AS t(hi, uhi, ubi, bin, tstz, ts_ms, bit)
                 ORDER BY hi DESC NULLS LAST
-                """
+                """,
+                result_fetcher=result_fetcher,
             )
             rows = cursor.fetchall()
 

@@ -56,6 +56,7 @@ The connection's `cursor_kwargs` are passed to every cursor that it creates, so 
 A cursor subclass that receives settings of its own must not pass them on to the base class constructor.
 The pandas and Polars cursors pass the `execute()` keyword arguments that they do not use themselves to the reader, such as `pandas.read_csv()`.
 The reader rejects an unknown name when it reads the query results, which PyAthena raises as `OperationalError`; the name is not checked when there are no results to read.
+A query whose rows are read from `GetQueryResultStream` instead raises `ProgrammingError` for any such name when its result set is created, also without results ({ref}`result-fetchers-stream-settings`).
 
 ## Worker settings in PyAthena 4.0
 
@@ -142,7 +143,7 @@ It takes one of four values:
 
 | Value | Rows read from |
 |---|---|
-| `"auto"` | The default: the result file in S3 when the query has an output location and the cursor reads result files, `GetQueryResults` otherwise |
+| `"auto"` | The default: `GetQueryResultStream` when it serves the query and the cursor reads it; otherwise the result file in S3 when the query has an output location and the cursor reads result files, and `GetQueryResults` in every other case |
 | `"GetQueryResults"` | The `GetQueryResults` API, page by page |
 | `"GetQueryResultStream"` | The `GetQueryResultStream` API, which returns the whole result of a query on Athena DuckDB with managed query results as one Apache Arrow stream |
 | `"S3"` | The result file of the query, or the Parquet files of its `UNLOAD`, in S3 |
@@ -166,7 +167,11 @@ Each cursor reads only some of these values:
 | The Arrow, pandas, and Polars cursors and their Async and Aio variants | Yes | Yes | Yes |
 | The S3FS cursors and their Async and Aio variants | Yes | No | Yes |
 
-`"auto"` chooses only by the output location of the query and the cursor, and it does not fall back after a failure.
+`"auto"` chooses by the query, the cursor, and the installed packages.
+It reads `GetQueryResultStream` when the query has managed query results and ran on an engine whose profile in the connection supports the stream, such as Athena DuckDB, PyArrow 22.0.0 or later is installed, botocore's Athena model has the `GetQueryResultStream` operation, and the cursor reads the stream; without PyArrow or the operation, it reads `GetQueryResults` without an error.
+When the first `GetQueryResultStream` request of a query is denied with `AccessDeniedException`, `"auto"` reads the rows from `GetQueryResults` instead and logs a warning on the `pyathena.result_set` logger for every such query.
+PyAthena keeps no record of the denial, so a permission granted later applies to the next query; pass `result_fetcher="GetQueryResults"` to skip the request.
+`"auto"` does not fall back after any other failure.
 It differs in this from the `auto` value of the `ResultFetcher` option of the Athena [JDBC](https://docs.aws.amazon.com/athena/latest/ug/jdbc-v3-driver-advanced-connection-parameters.html) and [ODBC](https://docs.aws.amazon.com/athena/latest/ug/odbc-v2-driver-advanced-options.html) drivers, which read the result file from S3 and fall back to the API when a direct download is not possible.
 The drivers' `GetQueryResultsStream` value, spelled with one more letter than `GetQueryResultStream`, reads an older streaming service that no botocore model defines, and PyAthena does not support it.
 
@@ -180,10 +185,11 @@ It raises `ProgrammingError` before the query starts when:
 It raises `ProgrammingError` after the query has run, when the result set is created, so a statement such as `INSERT` or `CREATE TABLE AS SELECT` has already written its data, when:
 
 - it is `"S3"` for a query without an output location, as with managed query results;
-- it is `"GetQueryResultStream"` for a query with an output location, or for a query that ran on an engine without the stream, such as Athena engine version 3.
+- it is `"GetQueryResultStream"` for a query with an output location, or for a query that ran on an engine without the stream, such as Athena engine version 3;
+- the rows are read from `GetQueryResultStream`, with a forced value or with `"auto"`, and the cursor has a setting that the stream does not apply ({ref}`result-fetchers-stream-settings`).
 
 With a forced `"GetQueryResults"`, the pandas and Polars cursors do not apply `chunksize`, as for managed query results read from `GetQueryResults`, and the S3FS cursors read all rows when the result set is created.
-The queries that PyAthena runs for itself, such as the reflection queries and pings of the SQLAlchemy dialect and the statements of `pyathena.pandas.util.to_sql()`, always use `"auto"`.
+The queries that PyAthena runs for itself, such as the reflection queries and pings of the SQLAlchemy dialect and the statements of `pyathena.pandas.util.to_sql()`, always use `"auto"` with the default converter and stream converter of their cursor class, whatever the connection's converters are.
 
 (result-fetchers-stream)=
 
@@ -192,7 +198,7 @@ The queries that PyAthena runs for itself, such as the reflection queries and pi
 `result_fetcher="GetQueryResultStream"` reads the result of a query on Athena DuckDB with managed query results as an Apache Arrow stream.
 It needs PyArrow 22.0.0 or later (`pip install PyAthena[Arrow]`) and the IAM action `athena:GetQueryResultStream`.
 The column metadata and the update count still come from one `GetQueryResults` request, so `cursor.description` is the same as with `"GetQueryResults"`.
-`"auto"` does not choose the stream.
+`"auto"` reads it wherever it can serve the query, as described above.
 
 How the stream is read depends on the cursor:
 
@@ -203,11 +209,10 @@ How the stream is read depends on the cursor:
 The Arrow, pandas, and Polars cursors use no converter.
 Their tables and DataFrames keep the Arrow types of the stream, except the types that each cursor replaces as {ref}`result_stream_frames` lists: for example, `HUGEINT` becomes `decimal256(39, 0)` in the Arrow tables of `ArrowCursor` and `PandasCursor` and `Int128` in Polars, and `INTERVAL` stays an Arrow interval in `ArrowCursor` and becomes DuckDB's text in pandas and Polars.
 pandas converts its table as `pandas.read_parquet()` converts an `UNLOAD` result: without `dtype_backend`, for example, a `decimal256(39, 0)` or other decimal column holds `Decimal` objects, and an integer column with NULL becomes `float64`, which can differ between chunks.
-The read options that `execute()` passes to pandas or Polars raise `ProgrammingError` when the result set is created, after the query has run, except pandas' `dtype_backend`; the CSV settings that `PandasCursor` takes as its own arguments, such as `na_values` and `engine`, do not apply to the stream.
 
 A connection can end in the middle of the stream without an error, so PyAthena compares the bytes read with the `Content-Length` of the response.
 After an interruption, it requests the rest of the stream with an HTTP `Range` header, and gives up with `OperationalError` after `RetryConfig.attempt` interruptions in a row without progress.
-A failed stream request, such as one that IAM denies, raises `OperationalError`.
+A failed stream request raises `OperationalError`, except for the first request of a query under `"auto"` that IAM denies, as described above.
 An unread stream keeps its HTTP connection until it is read to the end or the result set is closed; when the service resets a connection that stayed idle, the next fetch resumes the stream and logs a warning.
 
 In `Cursor`, `DictCursor`, and their variants, the values are converted by the cursor's stream converter, which `connect(stream_converter=...)` and `cursor(stream_converter=...)` replace (see `pyathena.stream.converter`).
@@ -218,7 +223,22 @@ The default converter, `DefaultStreamTypeConverter`, gives each scalar value the
 
 The values in arrays, maps, and structs are converted by the functions of their own types, at every depth.
 A map is a `dict` when its key type is one of `pyathena.stream.converter.DICT_KEY_TYPES` and its converted keys are hashable and distinct, and a list of key-value tuples otherwise, such as for a map with list keys.
-The `converter` of the cursor and `result_set_type_hints` do not apply to the stream.
+
+(result-fetchers-stream-settings)=
+
+#### Settings that the stream does not apply
+
+Some settings of a cursor apply only to `GetQueryResults` or to result files.
+Rather than ignore them, a result set that reads its rows from `GetQueryResultStream`, with a forced value or with `"auto"`, raises `ProgrammingError` when it is created, after the query has run, if the cursor has one of them:
+
+- a `converter` given to `connect()`, `cursor_kwargs`, or `cursor()`, even an instance of the default class, unless a `Cursor`, a `DictCursor`, or one of their variants is also given a `stream_converter`, which then converts the values of the stream (a cursor created directly, without `Connection.cursor()`, counts its converter as given);
+- `result_set_type_hints` on `Cursor`, `DictCursor`, and their variants, which apply them to the `GetQueryResults` text;
+- the read options that `execute()` passes to pandas, except `dtype_backend`, and the CSV settings that `PandasCursor` takes as its own arguments (`keep_default_na`, `na_values`, `quoting`, and `engine`) at values other than their defaults;
+- any read option that `execute()` passes to Polars.
+
+The error is raised after the query, since whether a query has managed query results is known only then.
+`result_fetcher="GetQueryResults"` reads such a query with the settings that apply to `GetQueryResults`; a read option that applies only to result files can still fail there, such as pandas' `columns` for Parquet.
+`ArrowCursor`, `PandasCursor`, `PolarsCursor`, and their variants ignore `result_set_type_hints` with every result fetcher, so the stream ignores them too.
 
 ## Cursor iteration
 
@@ -813,6 +833,10 @@ column. You can mix both styles in the same dictionary.
 - **Arrow, pandas, and Polars cursors** — These cursors accept `result_set_type_hints`
   but their converters do not currently use the hints because they rely on their own
   type systems. The parameter is passed through for forward compatibility.
+- **GetQueryResultStream** — `Cursor`, `DictCursor`, and their variants raise
+  `ProgrammingError` for `result_set_type_hints` when they read the rows from
+  `GetQueryResultStream`, whose values already have their types
+  ({ref}`result-fetchers-stream-settings`).
 
 ### Breaking change in 3.30.0
 
@@ -821,6 +845,8 @@ complex types using heuristics (e.g. `"123"` → `123`). Starting with 3.30.0, v
 inside complex types are **kept as strings** unless `result_set_type_hints` is provided.
 This change avoids silent misconversion but means existing code that relied on the
 heuristic behavior may see string values where it previously saw integers or floats.
+
+Values read from `GetQueryResultStream` are converted by the types that the stream gives them, without hints ({ref}`result-fetchers-stream`).
 
 To restore typed conversion, pass `result_set_type_hints` with the appropriate type
 signatures for the affected columns.

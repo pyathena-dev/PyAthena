@@ -884,7 +884,9 @@ class TestArrowCursor:
         ):
             cursor.execute(
                 "SELECT * FROM (VALUES (1::HUGEINT, 1::UHUGEINT), (NULL, NULL)) AS t(n, u) "
-                "ORDER BY n NULLS LAST"
+                "ORDER BY n NULLS LAST",
+                # The CSV of the GetQueryResults text, which "auto" does not read.
+                result_fetcher="GetQueryResults",
             )
             table = cursor.as_arrow()
             assert [table.column(c).to_pylist() for c in ("n", "u")] == [["1", None]] * 2

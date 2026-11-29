@@ -406,17 +406,17 @@ Based on the cursor behaviors documented above:
 2. **If you need pandas DataFrame and NULL/empty string distinction:**
 
    - Use `PandasCursor` with `unload=True`
-   - On Athena DuckDB, which has no `UNLOAD`, use `PandasCursor` with `result_fetcher="GetQueryResultStream"` and managed query results ({ref}`result-fetchers-stream`)
+   - On Athena DuckDB, which has no `UNLOAD`, use `PandasCursor` with `result_fetcher="GetQueryResultStream"` and managed query results ({ref}`result-fetchers-stream`); `"auto"` reads the stream too, but reads `GetQueryResults`, which loses the distinction, when the first stream request of a query is denied
 
 3. **If you need Arrow Table and NULL/empty string distinction:**
 
    - Use `ArrowCursor` with `unload=True`
    - On Athena DuckDB, use `ArrowCursor` with `result_fetcher="GetQueryResultStream"` and managed query results
 
-4. **For data pipelines and ETL with DataFrame cursors:**
+4. **For data pipelines and ETL with `ArrowCursor`, `PandasCursor`, `PolarsCursor`, or their variants:**
 
    - Prefer `PolarsCursor` (works correctly without unload)
-   - Or use `unload=True` with any DataFrame cursor
+   - Or use `unload=True` with any of them
 
 5. **If performance is critical and NULL/empty distinction is not important:**
 

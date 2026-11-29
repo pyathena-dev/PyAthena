@@ -8,7 +8,7 @@ import logging
 import sys
 import threading
 from collections import abc
-from collections.abc import Callable, Iterable, Iterator, Mapping
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from contextvars import copy_context
@@ -1179,6 +1179,7 @@ class AthenaPandasResultSet(AthenaResultSet):
     _result_fetchers: ClassVar[frozenset[ResultFetcher]] = frozenset(
         {"GetQueryResults", "GetQueryResultStream", "S3"}
     )
+    _reads_stream_converter: ClassVar[bool] = False
 
     # File size thresholds and chunking configuration - Public for user customization
     PYARROW_MIN_FILE_SIZE_BYTES: int = 100
@@ -1247,6 +1248,8 @@ class AthenaPandasResultSet(AthenaResultSet):
         result_set_type_hints: dict[str | int, str] | None = None,
         result_fetcher: ResultFetcher = "auto",
         stream_converter: StreamConverter | None = None,
+        _converter_given: bool | None = None,
+        _stream_converter_given: bool = False,
         **kwargs,
     ) -> None:
         """Initialize AthenaPandasResultSet with pandas-specific configurations.
@@ -1288,18 +1291,21 @@ class AthenaPandasResultSet(AthenaResultSet):
                 not read in chunks. A result read from ``GetQueryResultStream`` is
                 converted from its record batches as ``pandas.read_parquet()``
                 converts an UNLOAD result, after the types of :ref:`result_stream_frames` replace
-                the Arrow types that pandas does not read; the converter does not
-                apply. With ``chunksize``, the dtypes of a chunk, such as ``float64``
+                the Arrow types that pandas does not read; a given converter raises
+                ``ProgrammingError``. With ``chunksize``, the dtypes of a chunk, such as ``float64``
                 for integers with NULL, can differ between chunks unless
                 ``dtype_backend`` is given.
-            stream_converter: Not used: the cursors pass it with
-                ``result_fetcher="GetQueryResultStream"``, and the values of the
-                stream are read as :ref:`result_stream_frames` describes.
+            stream_converter: Not used: the values of the stream are read as
+                :ref:`result_stream_frames` describes.
+            _converter_given: Whether ``converter`` was given to the cursor, rather
+                than made from the cursor class's default, or None if unknown; see
+                :class:`~pyathena.result_set.AthenaResultSet`.
+            _stream_converter_given: Not used, as ``stream_converter``.
             **kwargs: Additional arguments passed to pandas.read_csv/read_parquet.
                 Only ``dtype_backend`` applies to ``GetQueryResultStream``; the others
-                raise ``ProgrammingError``. The CSV options above, such as
-                ``na_values`` and ``engine``, which always have values, do not apply
-                to it either.
+                raise ``ProgrammingError``, and so do ``keep_default_na``,
+                ``na_values``, ``quoting``, and ``engine`` at values other than their
+                defaults.
                 ``coerce_int96_timestamp_unit=None`` is the same as no
                 ``coerce_int96_timestamp_unit`` for an UNLOAD result.
                 A given ``storage_options``, even None, replaces PyAthena's S3 filesystem
@@ -1321,6 +1327,8 @@ class AthenaPandasResultSet(AthenaResultSet):
             _pre_fetch=False,
             result_set_type_hints=result_set_type_hints,
             result_fetcher=result_fetcher,
+            _converter_given=_converter_given,
+            _stream_converter_given=_stream_converter_given,
         )
         self._arraysize = arraysize
         self._keep_default_na = keep_default_na
@@ -1381,8 +1389,13 @@ class AthenaPandasResultSet(AthenaResultSet):
         # The whole result when it was not read in chunks.
         self._df: DataFrame | None = None
         if self.state == AthenaQueryExecution.STATE_SUCCEEDED:
-            if self._result_fetcher == "GetQueryResultStream":
-                result = self._read_stream()
+            # None when the stream was denied under "auto", after which the rows are
+            # read from GetQueryResults.
+            stream_result = (
+                self._read_stream() if self._result_fetcher == "GetQueryResultStream" else None
+            )
+            if stream_result is not None:
+                result = stream_result
                 # _convert_stream_table() finishes the DataFrames.
                 trunc_date = _no_trunc_date
             elif self._result_file_location:
@@ -2315,15 +2328,38 @@ class AthenaPandasResultSet(AthenaResultSet):
     def _check_stream_options(self) -> None:
         """Reject the options given to ``execute()`` that do not apply to the result stream.
 
+        The CSV options that always have values are given when they differ from
+        their defaults.
+
         Raises:
             ProgrammingError: If an option other than ``dtype_backend`` is given, or
                 ``dtype_backend`` is not a value of pandas.
         """
-        options = sorted(self._kwargs.keys() - {"dtype_backend"})
+        csv_options = {
+            "keep_default_na": self._keep_default_na is not False,
+            # Read without consuming a one-shot iterable, which counts as given; a
+            # string is one value and a mapping holds the values of each column, as
+            # for pandas.
+            "na_values": (
+                self._na_values != ""
+                if isinstance(self._na_values, str)
+                else isinstance(self._na_values, Mapping)
+                or not isinstance(self._na_values, Collection)
+                or tuple(self._na_values) != ("",)
+            ),
+            "quoting": self._quoting != 1,
+            "engine": self._engine != "auto",
+        }
+        options = sorted(
+            (self._kwargs.keys() - {"dtype_backend"})
+            | {name for name, given in csv_options.items() if given}
+        )
         if options:
             raise ProgrammingError(
-                f"The options {', '.join(options)} do not apply to "
-                "result_fetcher='GetQueryResultStream'; only dtype_backend does."
+                f"The options {', '.join(options)} do not apply to the rows of query "
+                f"{self.query_id}, which are read with GetQueryResultStream; only "
+                "dtype_backend does. Pass result_fetcher='GetQueryResults' to read them "
+                "with GetQueryResults."
             )
         dtype_backend = self._kwargs.get("dtype_backend", _DTYPE_BACKENDS[0])
         if dtype_backend not in _DTYPE_BACKENDS:
@@ -2332,13 +2368,14 @@ class AthenaPandasResultSet(AthenaResultSet):
                 f"{', '.join(repr(v) for v in _DTYPE_BACKENDS)}."
             )
 
-    def _read_stream(self) -> DataFrame | Iterator[DataFrame]:
+    def _read_stream(self) -> DataFrame | Iterator[DataFrame] | None:
         """Read the result stream into a DataFrame, or into chunks of ``chunksize`` rows.
 
         A result without rows is a DataFrame of its columns, also with ``chunksize``.
 
         Returns:
-            The DataFrame, or an iterator of the chunks.
+            The DataFrame, or an iterator of the chunks; None if the stream was
+            denied under ``"auto"``.
 
         Raises:
             OperationalError: If reading the stream fails.
@@ -2352,6 +2389,8 @@ class AthenaPandasResultSet(AthenaResultSet):
         # Before the stream is opened, so that nothing between the two keeps it open.
         names = self._get_column_names()
         reader = self._open_stream_reader(self._chunksize)
+        if reader is None:
+            return None
         try:
             schema = reader.schema
             # The columns of the stream, if the metadata of GetQueryResults describes

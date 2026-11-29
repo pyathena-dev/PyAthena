@@ -224,7 +224,7 @@ class AioPolarsCursor(WithAsyncFetch):
                     max_workers=kwargs.pop("s3_max_workers", self._s3_max_workers),
                     chunksize=kwargs.pop("chunksize", self._chunksize),
                     result_set_type_hints=options.result_set_type_hints,
-                    **self._result_fetcher_arguments(options),
+                    **self._result_fetcher_arguments(options, AthenaPolarsResultSet),
                     **kwargs,
                 )
             )

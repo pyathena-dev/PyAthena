@@ -250,7 +250,7 @@ class AioPandasCursor(WithAsyncFetch):
                         "auto_optimize_chunksize", self._auto_optimize_chunksize
                     ),
                     result_set_type_hints=options.result_set_type_hints,
-                    **self._result_fetcher_arguments(options),
+                    **self._result_fetcher_arguments(options, AthenaPandasResultSet),
                     **kwargs,
                 )
             )

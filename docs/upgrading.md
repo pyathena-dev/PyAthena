@@ -20,7 +20,7 @@ This page lists the changes that can affect code written for PyAthena 4.x.
 ## A GetWorkGroup request per workgroup
 
 A connection without `engine_version` now sends a `GetWorkGroup` request for each workgroup that its queries target, at the first query on that workgroup, and needs the IAM action `athena:GetWorkGroup` for it.
-When the request is denied, the connection logs a warning on the `pyathena.connection` logger and sends the same requests as PyAthena 4.x, as for Athena engine version 3.
+When the request is denied, the connection logs a warning on the `pyathena.connection` logger and treats the queries on that workgroup as ones on Athena engine version 3, as PyAthena 4.x treats every query; the rows are then read as the engine that ran each query allows ({ref}`result-fetchers`).
 Set `engine_version` to skip the request:
 
 ```python
@@ -33,7 +33,7 @@ conn = connect(work_group="YOUR_WORK_GROUP",
 
 `engine_version` needs a botocore whose Athena model defines the `EngineVersion` request parameter; with an older one, `connect()` raises `NotSupportedError`.
 
-A throttled or otherwise failed request, other than a denial or `InvalidRequestException`, also assumes Athena engine version 3 for that query, logs a warning, and is sent again at the next query; {ref}`duckdb-engine-selection` has the details.
+A throttled or otherwise failed request, other than a denial or `InvalidRequestException`, also assumes Athena engine version 3 for that query, logs a warning, and is sent again at the next query on that workgroup; {ref}`duckdb-engine-selection` has the details.
 An empty query still fails without a request, but other formatting errors, such as a missing parameter, now come after it.
 
 (upgrading-sqlalchemy)=

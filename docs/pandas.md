@@ -110,7 +110,7 @@ print(cursor.fetchall())
 ```
 
 `to_sql` writes the data as Parquet with PyArrow, so it requires `pip install PyAthena[Pandas,Arrow]`.
-It runs its SQL statements on a `pyathena.cursor.Cursor`, whatever the connection's cursor class is, with the connection's query settings, such as `work_group`, except that the existence check never reuses a query result; the connection's `converter` and the options of its cursor class, such as `unload` and `arraysize`, do not apply.
+It runs its SQL statements on a `pyathena.cursor.Cursor`, whatever the connection's cursor class is, with the connection's query settings, such as `work_group`, except that the existence check never reuses a query result; the connection's `converter`, `stream_converter`, and `result_fetcher`, and the options of its cursor class, such as `unload` and `arraysize`, do not apply, and its queries use `result_fetcher="auto"`.
 With the default `flavor="spark"`, timestamps are written as INT96.
 Athena reads them correctly.
 PyArrow, of any version, reads the timestamps before 1970 in files that PyArrow 22 wrote as wrong values.
@@ -328,6 +328,7 @@ and the `mappings` and `types` settings of the Converter class are not used.
 
 If you want to change the NaN behavior of pandas.Dataframe,
 you can do so by using the `keep_default_na`, `na_values` and `quoting` arguments of the cursor object's execute method.
+A query whose rows are read from `GetQueryResultStream` raises `ProgrammingError` with these arguments at values other than their defaults ({ref}`result-fetchers-stream-settings`).
 
 ```python
 from pyathena import connect

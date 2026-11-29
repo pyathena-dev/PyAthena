@@ -169,6 +169,7 @@ class CustomArrowTypeConverter(Converter):
 `mappings` is used as a conversion method when fetching data from a cursor object.
 
 Then you simply specify an instance of this class in the `converter` argument when creating a connection or cursor.
+A query whose rows are read from `GetQueryResultStream`, as on Athena DuckDB with managed query results, raises `ProgrammingError` with a given converter ({ref}`result-fetchers-stream-settings`).
 
 ```python
 from pyathena import connect
