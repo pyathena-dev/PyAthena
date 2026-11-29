@@ -220,11 +220,12 @@ def trino_string_literal(value: str) -> str:
 def hive_string_literal(value: str) -> str:
     r"""Render a string as a string literal of a statement that Athena parses with Hive.
 
-    Athena parses DDL statements, such as ``CREATE EXTERNAL TABLE`` and
+    Athena parses most DDL statements, such as ``CREATE EXTERNAL TABLE`` and
     ``ALTER TABLE``, with Hive, where a backslash escapes the next character in
     a string literal. A literal written by this function is unsafe in a
-    statement that Athena parses with Trino, such as ``SELECT``, where a
-    backslash is an ordinary character; use ``trino_string_literal()`` there.
+    statement that Athena parses with Trino, such as ``SELECT``,
+    ``CREATE TABLE AS SELECT``, or ``CREATE VIEW``, where a backslash is an
+    ordinary character; use ``trino_string_literal()`` there.
 
     Args:
         value: The string to render.

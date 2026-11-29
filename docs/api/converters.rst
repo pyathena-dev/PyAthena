@@ -47,7 +47,7 @@ The string literal functions do not double ``%``.
 
 .. autofunction:: pyathena.formatter.double_literal
 
-In 5.0, the private helpers of ``pyathena.formatter`` are removed in favor of these functions:
+In 5.0, these functions replace the following private helpers of ``pyathena.formatter``, which are removed:
 
 - ``_escape_trino`` (which replaced ``_escape_presto`` in 4.0): use ``trino_string_literal``.
 - ``_escape_hive``: use ``hive_string_literal``.

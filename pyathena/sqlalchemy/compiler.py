@@ -1325,9 +1325,8 @@ class AthenaDDLCompiler(DDLCompiler):
     def _escape_string_literal(self, value: str) -> str:
         """Return ``value`` as a DDL string literal.
 
-        The value is rendered by ``hive_string_literal()``, and percent signs
-        are doubled for the ``pyformat`` parameter style, because the cursor
-        formats DDL statements with their (empty) parameters.
+        Percent signs are doubled for the ``pyformat`` parameter style, because
+        the cursor formats DDL statements with their (empty) parameters.
 
         Args:
             value: The string to quote.

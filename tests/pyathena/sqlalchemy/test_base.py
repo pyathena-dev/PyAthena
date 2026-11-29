@@ -2638,7 +2638,8 @@ OUTPUTFORMAT 'org.apache.hadoop.hive.ql.io.HiveIgnoreKeyTextOutputFormat'
         )
         assert actual.c[column_name].comment == column_comment
         # Written as \n, the line breaks, including the blank line, are stored as
-        # given. Athena would merge the blank line if they were written raw.
+        # given. Written raw, Athena stored the blank line and the line breaks
+        # around it as one space.
         assert actual.comment == table_comment
 
     def test_create_table_with_special_character_comments(self, engine):

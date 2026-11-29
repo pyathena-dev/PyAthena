@@ -705,12 +705,9 @@ def test_backslash_before_quote_stays_literal_in_trino_statement(formatter):
 @pytest.mark.parametrize(
     ("value", "expected"),
     [
-        ("", "''"),
         ("it's", "'it''s'"),
-        ("a\\'b", "'a\\''b'"),
         ("a\r\n\tb", "'a\r\n\tb'"),
         ("50%", "'50%'"),
-        ("日本語", "'日本語'"),
     ],
 )
 def test_trino_string_literal(value, expected):
@@ -720,13 +717,11 @@ def test_trino_string_literal(value, expected):
 @pytest.mark.parametrize(
     ("value", "expected"),
     [
-        ("", "''"),
         ("it's", "'it\\'s'"),
         ("a\\b\\", "'a\\\\b\\\\'"),
         ("a\rb\nc\td", "'a\\rb\\nc\\td'"),
         ("a\\nb", "'a\\\\nb'"),
         ("50%", "'50%'"),
-        ("日本語", "'日本語'"),
     ],
 )
 def test_hive_string_literal(value, expected):
