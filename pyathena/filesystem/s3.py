@@ -2714,18 +2714,20 @@ class S3FileSystem(AbstractFileSystem):
             raise ValueError("Cannot touch the file with the version specified.")
         if "Body" in kwargs:
             raise TypeError("touch() creates an empty object; use pipe_file() to write data.")
+        if not s3_path.key:
+            raise ValueError("Cannot touch the bucket.")
         if not truncate:
             if self._key_exists(s3_path, self.core.authorization_params(kwargs)):
                 raise ValueError("Cannot touch the existing file without specifying truncate.")
             kwargs = {"IfNoneMatch": "*", **kwargs}
-        if not s3_path.key:
-            raise ValueError("Cannot touch the bucket.")
 
         # The empty body is passed, so that a body keyword argument raises
         # TypeError.
         try:
             object_ = self.core.put_object(s3_path, None, **kwargs)
         except FileExistsError as e:
+            # The object exists, whatever the cache holds.
+            self.invalidate_cache(path)
             if truncate:
                 raise
             raise ValueError("Cannot touch the existing file without specifying truncate.") from e
@@ -3542,11 +3544,15 @@ class S3FileSystem(AbstractFileSystem):
 
         Returns:
             True if the error is ``InvalidRequest`` and the source is now
-            larger than a single CopyObject request copies.
+            larger than a single CopyObject request copies; False if the
+            lookup fails, so that the error of CopyObject is raised.
         """
         if S3ClientError.code_of(error) != "InvalidRequest":
             return False
-        info = self._info_entry(path, refresh=True, **self.core.copy_source_params(kwargs))
+        try:
+            info = self._info_entry(path, refresh=True, **self.core.copy_source_params(kwargs))
+        except OSError:
+            return False
         return bool(info.get("size", 0) > self.core.MULTIPART_UPLOAD_MAX_PART_SIZE)
 
     def _copy_object_with_multipart_upload(

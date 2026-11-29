@@ -330,9 +330,10 @@ from that version, which needs `s3:GetObjectVersion` and, to copy the tags,
 `s3:GetObjectVersionTagging` on the source. A source without a version, or with the
 `null` version, is copied on the condition of the ETag that HeadObject reported: each
 part copy is sent with `CopySourceIfMatch`, and if the source is replaced during the
-copy, the copy fails and its multipart upload is aborted. A `CopySourceIf*` condition
-given as a keyword argument is sent instead. The tags and the
-annotations are read once, when the copy starts. The annotations are listed before anything is written and copied after the
+copy, the copy fails and its multipart upload is aborted. A `CopySourceIfMatch` or
+`CopySourceIfUnmodifiedSince` given as a keyword argument is sent instead. The tags are
+read when the copy starts; the annotations are read after the upload completes, from
+the source as it is then. The annotations are listed before anything is written and copied after the
 upload completes, so the destination exists without them until the last one is
 written. If an annotation fails to copy, the error is raised and the destination is
 kept. A failed part copy aborts the multipart upload. So does an interrupt, or the
