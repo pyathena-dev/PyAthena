@@ -2622,7 +2622,7 @@ class AioS3StreamedFile(AbstractAsyncStreamedFile):
         self._commit_future: Future[None] | None = None
         self._discard_future: Future[None] | None = None
         self._queued: set[Future[None]] = set()
-        # The close in progress, or ended, with its error, if any, which a
+        # The end of the close in progress, with its error, if any, which a
         # concurrent close waits for (created in the event loop, unlike this
         # initializer).
         self._closing: asyncio.Future[Exception | None] | None = None
@@ -2881,7 +2881,7 @@ class AioS3StreamedFile(AbstractAsyncStreamedFile):
                 for it.
         """
         closing = self._closing
-        if closing is not None and not closing.done():
+        if closing is not None:
             cancelled = False
             while not closing.done():
                 try:
@@ -2909,6 +2909,8 @@ class AioS3StreamedFile(AbstractAsyncStreamedFile):
             raise
         finally:
             closing.set_result(error)
+            # Not kept with the error once the waiting closes have it.
+            self._closing = None
 
     async def _drain(self) -> None:
         """Wait, without blocking the event loop, for the requests, commit, and abort of the file.
