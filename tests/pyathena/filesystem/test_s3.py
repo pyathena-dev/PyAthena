@@ -1651,6 +1651,62 @@ class TestS3FileSystem:
         assert s3_copy_targets(requests) == copied
         assert [t for t in s3_request_targets(requests) if t[0] == "delete_objects"] == deleted
 
+    @pytest.mark.parametrize(
+        ("keys", "path1", "looked_up", "copied", "raises"),
+        [
+            # A folder marker, which was looked up as "dir" and skipped as
+            # the directory.
+            ({"dir/", "dir/a"}, "s3://bucket/dir/", "dir/", [("dir/", None, "dst")], None),
+            # An object "k" without "k/", which was looked up as "k" and
+            # then copied as "k/".
+            ({"k"}, "s3://bucket/k/", "k/", [], FileNotFoundError),
+        ],
+    )
+    def test_cp_file_looks_up_the_copied_key(self, keys, path1, looked_up, copied, raises):
+        # GH-1510: cp_file() looks up the key that it copies, as written, for
+        # its type and size.
+        fs = S3FileSystem(
+            key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
+        )
+        _, requests = serve_s3_keys(fs, keys)
+        with pytest.raises(raises) if raises else contextlib.nullcontext():
+            fs.cp_file(path1, "s3://bucket/dst")
+        assert [t for t in s3_request_targets(requests) if t[0] == "head_object"] == [
+            ("head_object", looked_up, None)
+        ]
+        assert s3_copy_targets(requests) == copied
+
+    @pytest.mark.parametrize(
+        ("method", "path1", "keys", "copied", "stored"),
+        [
+            ("copy", "s3://bucket", {"a"}, [("a", None, "dst/a")], {"a", "dst/a"}),
+            ("copy", "s3://bucket/", {"a"}, [("a", None, "dst/a")], {"a", "dst/a"}),
+            ("copy", "bucket//", {"a"}, [("a", None, "dst/a")], {"a", "dst/a"}),
+            ("mv", "s3://bucket", {"a"}, [("a", None, "dst/a")], {"dst/a"}),
+            # The destination of the bucket was another source, the
+            # directory "dst", which raised a conflict before any copy.
+            (
+                "copy",
+                "s3://bucket",
+                {"a", "dst/x"},
+                [("a", None, "dst/a"), ("dst/x", None, "dst/dst/x")],
+                {"a", "dst/a", "dst/dst/x", "dst/x"},
+            ),
+        ],
+    )
+    def test_recursive_copy_of_a_bucket(self, method, path1, keys, copied, stored):
+        # GH-1510: a recursive copy or move of a bucket leaves the bucket out,
+        # as the directories that it expands to, and names the destinations
+        # after the bucket. The bucket was paired as a source, which raised
+        # "Cannot copy buckets."
+        fs = S3FileSystem(
+            key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
+        )
+        store, requests = serve_s3_keys(fs, keys)
+        getattr(fs, method)(path1, "s3://bucket/dst", recursive=True)
+        assert s3_copy_targets(requests) == copied
+        assert store == stored
+
     def test_get_downloads_listed_keys(self, tmp_path):
         # GH-1403: get() downloads each key that a listing returns by its
         # bucket and key to a local path named after the key as it is, and

@@ -1462,10 +1462,9 @@ class AioS3FileSystem(AsyncFileSystem):
         if not source.key or not destination.key:
             raise ValueError("Cannot copy buckets.")
 
-        # Looked up with the parameters that authorize the access to the
-        # source; see S3FileSystem._copy_file.
+        # See S3FileSystem._copy_file.
         source_kwargs = self.core.copy_source_params(kwargs)
-        info1 = await self._thread_pool.run(self._sync_fs._info_entry, path1, **source_kwargs)
+        info1 = await self._thread_pool.run(self._sync_fs._info_entry, source, **source_kwargs)
         if info1.get("type") == S3ObjectType.S3_OBJECT_TYPE_DIRECTORY:
             # Recursive copy() passes the directories too; see
             # S3FileSystem.cp_file.

@@ -368,7 +368,9 @@ slash, such as a folder marker, is therefore not a file for these methods. Openi
 `dir/` for reading reads the object `dir` or raises `FileNotFoundError`. Opening it for
 writing, `pipe`, `pipe_file`, and `put_file` write the object `dir`. A path with a
 `?versionId=` suffix keeps the slash and refers to the object. `find`, and `ls` of the directory, list the object as a file
-entry. `cat_file` uses the key as written. Without a `?versionId=` suffix, it reads
+entry. `cp_file`, and `copy` and `mv` with lists of both sources and destinations, copy
+the object at the key as written, such as a folder marker `dir/`. `cat_file` uses the
+key as written. Without a `?versionId=` suffix, it reads
 such an object without a range, with a non-empty range of non-negative offsets, or with
 a negative `start` and no `end`, and raises `FileNotFoundError` for other ranges.
 
@@ -750,11 +752,11 @@ the version.
 
 ### Bucket paths with a trailing double slash
 
-`s3://YOUR_S3_BUCKET//` names the key `/` for `cat_file()`, `rm_file()` and a
-non-recursive `chmod()`, and the bucket for `info()` and the listings, such as `ls()`
-and `find()`, which remove trailing slashes. A recursive `chmod()` of it changes the ACLs
-of the objects that `find()` lists, including the key `/`, and not the ACL of the
-bucket. A write to it, such as `pipe_file()`, raises `ValueError`.
+`s3://YOUR_S3_BUCKET//` names the key `/` for `cat_file()`, `rm_file()`, the source of
+`cp_file()` and a non-recursive `chmod()`, and the bucket for `info()` and the listings,
+such as `ls()` and `find()`, which remove trailing slashes. A recursive `chmod()` of it
+changes the ACLs of the objects that `find()` lists, including the key `/`, and not the
+ACL of the bucket. A write to it, such as `pipe_file()`, raises `ValueError`.
 
 ## Bucket lifecycle
 
@@ -1041,8 +1043,9 @@ destination is named after its key.
 A source may also be an `S3Path`, as the filesystems pass the keys that their listings
 return. It names its bucket and key as they are, also a key that ends in what looks
 like a version ID query, such as `a/x?versionId=null`, and its destination is named
-after that key. `s3_copy_pairs()` pairs the sources as `copy_pairs()` does, and returns
-the S3 destination of an `S3Path` source as an `S3Path`. `conflict_candidates()` returns
+after that key. `s3_copy_pairs()` pairs the sources as `copy_pairs()` does, leaves out
+the bucket that the sources of a recursive copy expand to, and returns the S3
+destination of an `S3Path` source as an `S3Path`. `conflict_candidates()` returns
 the candidates of `S3Path` sources as `S3Path` objects, and `missing` accepts them.
 
 A pairing is a frozen dataclass of `path1`, `path2`, `recursive` and `maxdepth`, and
