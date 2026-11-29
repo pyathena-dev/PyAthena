@@ -1478,16 +1478,20 @@ class AioS3FileSystem(AsyncFileSystem):
             return False
         size1 = info1.get("size", 0)
         try:
-            if size1 <= self.core.MULTIPART_UPLOAD_MAX_PART_SIZE:
-                await self._thread_pool.run(self.core.copy_object, source, destination, **kwargs)
-            else:
-                await self._copy_object_with_multipart_upload(
-                    source,
-                    destination,
-                    max_workers=max_workers,
-                    block_size=block_size,
-                    **kwargs,
-                )
+            # See S3FileSystem._copy_file.
+            with self._evicting_stale(source):
+                if size1 <= self.core.MULTIPART_UPLOAD_MAX_PART_SIZE:
+                    await self._thread_pool.run(
+                        self.core.copy_object, source, destination, **kwargs
+                    )
+                else:
+                    await self._copy_object_with_multipart_upload(
+                        source,
+                        destination,
+                        max_workers=max_workers,
+                        block_size=block_size,
+                        **kwargs,
+                    )
         finally:
             # See S3FileSystem._copy_file.
             self._sync_fs._invalidate(destination)
@@ -2509,6 +2513,23 @@ class AioS3FileSystem(AsyncFileSystem):
         """
         self._sync_fs._invalidate(path)
 
+    def _evicting_stale(
+        self, path: S3Path, cached_etag: str | None = None
+    ) -> contextlib.AbstractContextManager[None]:
+        """Evict the cached entries of a path that the requests in the block show to be stale.
+
+        See :meth:`S3FileSystem._evicting_stale`.
+
+        Args:
+            path: The path of the object that the requests address.
+            cached_etag: The ETag of the cached entry that the requests are
+                conditioned on with ``IfMatch``, if any.
+
+        Returns:
+            The context manager.
+        """
+        return self._sync_fs._evicting_stale(path, cached_etag)
+
     async def _touch(
         self, path: str | os.PathLike[str], truncate: bool = True, **kwargs
     ) -> dict[str, Any]:
@@ -3101,7 +3122,8 @@ class AioS3StreamedFile(AbstractAsyncStreamedFile):
         completes the multipart upload once its parts have been uploaded,
         aborting it if a part or the completion fails (see :meth:`_discard`).
         A failed part is raised as soon as it fails, without waiting for the
-        parts before it. Invalidates the cache of the path afterwards.
+        parts before it. Invalidates the cache of the path afterwards, also
+        when the commit fails.
 
         Args:
             buffer: The buffered data that no part has uploaded.
@@ -3111,20 +3133,23 @@ class AioS3StreamedFile(AbstractAsyncStreamedFile):
                 file was opened in exclusive-create mode.
         """
         session = cast(_S3WriteSession, self._session)
-        if not session.multipart:
-            body = None
-            if self.tell():
-                buffer.seek(0)
-                body = buffer.read()
-            # None writes an empty object.
-            session.put(body)
-        else:
-            try:
-                session.complete()
-            except BaseException:
-                self._discard()
-                raise
-        self.fs._invalidate(S3Path(self.bucket, self.key))
+        try:
+            if not session.multipart:
+                body = None
+                if self.tell():
+                    buffer.seek(0)
+                    body = buffer.read()
+                # None writes an empty object.
+                session.put(body)
+            else:
+                try:
+                    session.complete()
+                except BaseException:
+                    self._discard()
+                    raise
+        finally:
+            # See S3File.commit.
+            self.fs._invalidate(S3Path(self.bucket, self.key))
 
     def _discard(self) -> None:
         """Discard the write, and abort its multipart upload, if any; blocks.
@@ -3150,7 +3175,9 @@ class AioS3StreamedFile(AbstractAsyncStreamedFile):
         request pool of the filesystem. When a read fails, the reads that have
         not started are cancelled, the running ones make no further attempt,
         and its error is raised once they have ended, as
-        :meth:`S3File._fetch_range` does; a cancellation does the same.
+        :meth:`S3File._fetch_range` does; a cancellation does the same. A read
+        that finds the object missing or replaced evicts its cached entries,
+        as :meth:`S3File._get_range` does.
 
         Args:
             start: The offset of the first byte to read.
@@ -3172,16 +3199,20 @@ class AioS3StreamedFile(AbstractAsyncStreamedFile):
         )
         path = S3Path(self.bucket, self.key, self.version_id)
         request_kwargs = self._get_request_kwargs("get_object")
-        # Not kept by a variable of this frame, which the traceback of a
-        # cancellation keeps (F5).
-        return b"".join(
-            cast(
-                list[bytes],
-                (
-                    await self._requests.map_async(
-                        functools.partial(self.fs.core.get_object, path, **request_kwargs),
-                        ranges,
-                    )
-                ).outcomes,
+        etag = self._details.get("etag")
+        with self.fs._evicting_stale(
+            path, cached_etag=etag if etag and request_kwargs.get("IfMatch") == etag else None
+        ):
+            # Not kept by a variable of this frame, which the traceback of a
+            # cancellation keeps (F5).
+            return b"".join(
+                cast(
+                    list[bytes],
+                    (
+                        await self._requests.map_async(
+                            functools.partial(self.fs.core.get_object, path, **request_kwargs),
+                            ranges,
+                        )
+                    ).outcomes,
+                )
             )
-        )

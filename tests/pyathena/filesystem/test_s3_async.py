@@ -21,6 +21,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 import boto3
+import botocore.exceptions
 import pytest
 from botocore.stub import Stubber
 from fsspec import config as fsspec_config
@@ -36,6 +37,7 @@ from pyathena.filesystem.s3_async import (
     _S3TransactionWrite,
 )
 from pyathena.filesystem.s3_core import S3Core, S3MultipartCopyPlan
+from pyathena.filesystem.s3_errors import S3ClientError
 from pyathena.filesystem.s3_executor import S3ThreadPool, _S3PoolScope
 from pyathena.filesystem.s3_object import (
     S3Metadata,
@@ -289,6 +291,26 @@ class TestAioS3FileSystem:
         with pytest.raises(PermissionError):
             await fs._cp_file("s3://bucket/src", "s3://bucket/dst")
         assert cache.get_lookup(S3Path("bucket", "dst"), {}) is None
+
+    @pytest.mark.asyncio
+    async def test_cp_file_missing_source_evicts_cache(self):
+        # GH-1523: see TestS3FileSystem.test_request_finding_object_missing_evicts_it.
+        fs = AioS3FileSystem(client=mock_client(), skip_instance_cache=True)
+        sync_fs = fs._sync_fs
+        source = S3Object(
+            init={"ContentLength": 2},
+            type=S3ObjectType.S3_OBJECT_TYPE_FILE,
+            bucket="bucket",
+            key="src",
+        )
+        sync_fs._listing_cache.put_lookup(S3Path("bucket", "src"), {}, source)
+        sync_fs.core.copy_object = mock.MagicMock(side_effect=FileNotFoundError("src"))
+        sync_fs.core.head_object = mock.MagicMock(side_effect=FileNotFoundError("src"))
+        sync_fs.core.list_objects_page = mock.MagicMock(side_effect=FileNotFoundError("src"))
+
+        with pytest.raises(FileNotFoundError):
+            await fs._cp_file("s3://bucket/src", "s3://bucket/dst")
+        assert not await fs._exists("s3://bucket/src")
 
     @pytest.mark.asyncio
     async def test_copy_object_with_multipart_upload_max_workers(self):
@@ -4534,6 +4556,70 @@ class TestAioS3StreamedFile:
         # The mocked client has no operation model to select the parameters.
         core.operation_params = mock.MagicMock(side_effect=lambda method, params: dict(params))
         return fs
+
+    @staticmethod
+    def _cache_file(fs, key):
+        # Cache the lookup of a file of 2 bytes, and answer later lookups
+        # with a file of 4 bytes.
+        fs._sync_fs._listing_cache.put_lookup(
+            S3Path("bucket", key),
+            {},
+            S3Object(
+                init={"ContentLength": 2, "ETag": '"e"'},
+                type=S3ObjectType.S3_OBJECT_TYPE_FILE,
+                bucket="bucket",
+                key=key,
+            ),
+        )
+        fs._sync_fs.core.head_object = mock.MagicMock(
+            return_value=S3Metadata(
+                {"ContentLength": 4, "ETag": '"new"'}, path=S3Path("bucket", key)
+            )
+        )
+
+    @pytest.mark.parametrize("multipart", [False, True])
+    @pytest.mark.asyncio
+    async def test_failed_commit_invalidates_cache(self, fs, multipart):
+        # GH-1523: see TestS3FileSystem.test_failed_write_invalidates_cache.
+        core = fs._sync_fs.core
+        failing = core.complete_multipart_upload if multipart else core.put_object
+        failing.side_effect = PermissionError("Access Denied")
+        self._cache_file(fs, "key")
+        block_size = S3Core.MULTIPART_UPLOAD_MIN_PART_SIZE
+
+        with pytest.raises(PermissionError):
+            async with await fs.open_async("s3://bucket/key", "wb", block_size=block_size) as f:
+                await f.write(b"a" * (block_size + 1 if multipart else 2))
+        assert (await fs._info("s3://bucket/key"))["size"] == 4
+
+    @pytest.mark.parametrize(
+        ("code", "status"),
+        [
+            pytest.param("NoSuchKey", 404, id="missing"),
+            pytest.param("PreconditionFailed", 412, id="replaced"),
+        ],
+    )
+    @pytest.mark.asyncio
+    async def test_failed_read_evicts_cache(self, fs, code, status):
+        # GH-1523: see TestS3FileSystem.test_request_finding_object_missing_evicts_it
+        # and TestS3FileSystem.test_read_failing_on_cached_etag_evicts_it.
+        self._cache_file(fs, "key")
+        error = botocore.exceptions.ClientError(
+            {
+                "Error": {"Code": code, "Message": code},
+                "ResponseMetadata": {"HTTPStatusCode": status},
+            },
+            "GetObject",
+        )
+        failure = S3ClientError(error).os_error
+        failure.__cause__ = error
+        fs._sync_fs.core.get_object = mock.MagicMock(side_effect=failure)
+
+        f = await fs.open_async("s3://bucket/key", "rb")
+        with pytest.raises(OSError, match=code):
+            await f.read()
+        await f.close()
+        assert (await fs._info("s3://bucket/key"))["size"] == 4
 
     @pytest.mark.asyncio
     async def test_reopen_keeps_parameters_and_pin(self, fs):

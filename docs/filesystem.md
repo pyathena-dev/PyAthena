@@ -180,7 +180,8 @@ download holds at most one wave of data, `max_workers` × the block size, apart 
 range that a thread of the request pool has just read until its call returns. `cache_type`
 and `cache_options` do not apply: no data cache reads the object. The range reads are
 conditional on the ETag, and the version, if any, of the object looked up when the
-download starts: an object replaced during the download fails it with `OSError`, unless
+download starts, as `open` describes below: an object replaced during the download, or
+before it if the lookup answered from the listing cache, fails it with `OSError`, unless
 the download reads a version other than `null`, which a replacement does not change. A
 failed download leaves the part written so far in the local file, as fsspec's
 `get_file` does. With `compression`, the object is decompressed into the destination,
@@ -431,7 +432,9 @@ fs.cp_file(
 
 A file opened for reading sends its reads on the condition of the ETag looked up when it
 was opened (`IfMatch`), so reading an object replaced since raises `OSError`; an
-`IfMatch` given to `open` is sent instead. A file that fsspec reopens, such as an
+`IfMatch` given to `open` is sent instead. The lookup can answer from the listing cache,
+and a read that fails on its ETag evicts the cached entry, so a file opened afterwards
+reads the object that replaced it. A file that fsspec reopens, such as an
 unpickled file, keeps the request parameters of the file, including the
 `SSECustomerKey` of an SSE-C object, and this condition. `metadata()`, `getxattr()`,
 `url()`, and `setxattr()` of a file send its lookup parameters; `setxattr()` sends them
