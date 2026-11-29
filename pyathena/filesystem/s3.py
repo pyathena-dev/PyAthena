@@ -3712,9 +3712,11 @@ class S3FileSystem(AbstractFileSystem):
                 one created during the write, which is not replaced.
             **kwargs: Additional parameters passed to the PutObject API
                 (e.g., ContentType, StorageClass) on the single-request
-                path. The ``block_size``, ``max_workers``, and
+                path, as given. The ``block_size``, ``max_workers``, and
                 ``s3_additional_kwargs`` parameters of the ``open()`` path
-                are also accepted, and so is ``compression``: the codec of
+                are also accepted; on the single-request path, PutObject
+                receives the ``s3_additional_kwargs`` that it accepts, as
+                each request of ``open()`` does, and so is ``compression``: the codec of
                 ``open()`` to compress the value with before it is
                 uploaded, or ``"infer"`` to take it from the extension of
                 the path.

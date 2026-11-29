@@ -380,8 +380,8 @@ can be given to `open`, `pipe`, and `put` as keyword arguments or in
 of `S3FileSystem`. The parameters of a call take precedence over those of the
 filesystem. A file sends each of its requests only the parameters that the S3 operation
 accepts, so, for example, `ServerSideEncryption` for writes is not sent with reads. A
-`pipe` of data up to the block size sends its parameters with a single PutObject
-request as given. `put` sets `ContentType` from the file extension unless the call or
+`pipe` of data up to the block size sends a single PutObject request with the
+`s3_additional_kwargs` that PutObject accepts and its keyword arguments as given. `put` sets `ContentType` from the file extension unless the call or
 the filesystem gives one.
 
 The parameters in the `s3_additional_kwargs` argument of `S3FileSystem` that authorize
