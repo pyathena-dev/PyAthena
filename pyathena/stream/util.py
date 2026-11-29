@@ -124,6 +124,12 @@ def _normalize(array: Array, target: FrameLibrary) -> Array | None:
 
     t = pa.types
     data_type = array.type
+    if t.is_dictionary(data_type):
+        # A dictionary whose values are replaced is decoded; another, such as one of
+        # ENUM text, is kept.
+        if _normalize(pa.nulls(0, data_type.value_type), target) is None:
+            return None
+        return _normalize(array.dictionary_decode(), target)
     if isinstance(data_type, pa.Bool8Type):
         return array.storage.cast(pa.bool_())
     if isinstance(data_type, pa.UuidType):
@@ -407,6 +413,9 @@ def _int128_expr(
     import pyarrow as pa
 
     t = pa.types
+    if t.is_dictionary(data_type):
+        # normalize_table() decodes it.
+        return _int128_expr(expr, data_type.value_type, dtype)
     if isinstance(data_type, pa.OpaqueType):
         int_type = {"hugeint": pl.Int128, "uhugeint": pl.UInt128}.get(data_type.type_name)
         if int_type is None:

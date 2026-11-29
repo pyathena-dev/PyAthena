@@ -392,6 +392,34 @@ def test_to_polars_reads_128_bit_integers_in_nested_types():
     assert df["m"].to_list() == [maps[0], None, maps[1]]
 
 
+@pytest.mark.parametrize(
+    ("target", "expected"),
+    [("arrow", Decimal(2)), ("pandas", Decimal(2)), ("polars", _TWO)],
+)
+def test_normalize_table_decodes_dictionaries_of_replaced_types(target, expected):
+    values = _opaque("hugeint", pa.binary(16), [_TWO])
+    column = pa.DictionaryArray.from_arrays(pa.array([0, None, 0], pa.int8()), values)
+    assert normalize_table(_table(column), target).column("c").to_pylist() == [
+        expected,
+        None,
+        expected,
+    ]
+
+
+@pytest.mark.parametrize("target", ["arrow", "pandas", "polars"])
+def test_normalize_table_keeps_other_dictionaries(target):
+    column = pa.array(["a", None, "a"]).dictionary_encode()
+    assert normalize_table(_table(column), target).column("c").type == column.type
+
+
+def test_to_polars_reads_128_bit_integers_in_dictionaries():
+    values = _opaque("hugeint", pa.binary(16), [_HUGEINT_MAX])
+    column = pa.DictionaryArray.from_arrays(pa.array([0, None], pa.int8()), values)
+    df = to_polars(_table(column), ["c"])
+    assert df.schema == pl.Schema({"c": pl.Int128})
+    assert df["c"].to_list() == [2**127 - 1, None]
+
+
 def test_to_polars_reads_columns_by_position():
     # pl.col() reads "^x$" as a regular expression, which matches the column x.
     table = pa.table(
