@@ -39,17 +39,19 @@ Another name, including `AUTO`, raises `ProgrammingError` at `connect()`.
 A botocore whose Athena model does not define `EngineVersion` raises `NotSupportedError` at `connect()` when `engine_version` is given.
 
 Without `engine_version`, the connection asks Athena for the engine of the workgroup that a query targets: the workgroup given to `execute()`, else the cursor's, else `primary`.
-It sends one `GetWorkGroup` request per workgroup and keeps its answer for the life of the connection.
-When the answer does not name an engine that PyAthena knows, the connection assumes Athena engine version 3, logs a warning on the `pyathena.connection` logger, and keeps that assumption for the workgroup:
+It sends a `GetWorkGroup` request for every query and keeps no answer, so a change of the workgroup's engine applies to the next query.
+When the answer does not name an engine that PyAthena knows, the connection assumes Athena engine version 3 for that query and logs a warning on the `pyathena.connection` logger, at every such query:
 
 - the request is denied (`AccessDeniedException`);
 - Athena rejects the request with `InvalidRequestException`, as for a workgroup that does not exist;
 - the workgroup reports no engine, `AUTO`, or an engine name that PyAthena does not know.
 
-Any other failure, such as throttling after the retries, a server or credential error, or a network failure, also assumes version 3 and logs a warning, but only for that query, so the next query asks again.
+Any other failure, such as throttling after the retries, a server or credential error, or a network failure, also assumes version 3 for that query and logs a warning.
+These cases differ only for the SQLAlchemy dialect, which keeps the engine of its first connection ({ref}`sqlalchemy-duckdb-engine`).
+A throttled request is retried under the connection's `retry_config` before version 3 is assumed, so it can delay `execute()`.
 
 An assumed version 3 on a workgroup that runs Athena DuckDB sends the requests of version 3, which Athena DuckDB rejects or reads differently (see {ref}`duckdb-results` and {ref}`duckdb-parameters`).
-Set `engine_version` where the identity cannot call `GetWorkGroup`; it also saves the request.
+Set `engine_version` where the identity cannot call `GetWorkGroup`; it also saves a request per query.
 
 With `engine_version`, every query of the connection runs on that engine, so use one connection per engine to run queries on both.
 Without it, a connection runs each query on the engine of its workgroup.
@@ -72,7 +74,8 @@ The connection and cursor settings are left out rather than rejected, so one con
 Encrypt the results of an Athena DuckDB workgroup through the workgroup's configuration.
 
 Managed query results have no output location that the cursors could read a result file from.
-The cursors read them from `GetQueryResults`, as for a version 3 workgroup with {ref}`managed query result storage <managed-query-result-storage>`, or from `GetQueryResultStream` with `result_fetcher="GetQueryResultStream"` ({ref}`result-fetchers`).
+With the default `result_fetcher="auto"`, the cursors that read the stream read them from `GetQueryResultStream` when PyArrow 22.0.0 or later and a botocore with the operation are installed, and the others from `GetQueryResults`, as for a version 3 workgroup with {ref}`managed query result storage <managed-query-result-storage>` ({ref}`result-fetchers`).
+The stream rejects the cursor settings that apply only to `GetQueryResults`, such as a custom `converter` ({ref}`result-fetchers-stream-settings`).
 When the workgroup has an output location, Athena DuckDB writes a CSV result file there, and the cursors that read result files read it as on version 3.
 
 (duckdb-iam)=
@@ -83,8 +86,8 @@ Athena DuckDB needs the permissions that version 3 needs, and these depending on
 
 | Action | Needed when |
 |---|---|
-| `athena:GetWorkGroup` | The connection has no `engine_version`. A denied request assumes Athena engine version 3 ({ref}`duckdb-engine-selection`). |
-| `athena:GetQueryResultStream` | A query reads its rows with `result_fetcher="GetQueryResultStream"`. `athena:GetQueryResults` is still needed, because the column metadata comes from it. |
+| `athena:GetWorkGroup` | The connection has no `engine_version`. A denied request assumes Athena engine version 3 for that query, with a warning ({ref}`duckdb-engine-selection`). |
+| `athena:GetQueryResultStream` | A query reads its rows from the stream, which `"auto"` does for managed query results. Under `"auto"`, a denied request reads the rows from `GetQueryResults` with a warning for every query; with `result_fetcher="GetQueryResultStream"`, it raises `OperationalError`. `athena:GetQueryResults` is still needed, because the column metadata comes from it. |
 | `glue:GetTable` | The SQLAlchemy dialect reads the definition of a view on Athena DuckDB ({ref}`sqlalchemy-duckdb-views`). |
 
 (duckdb-limitations)=

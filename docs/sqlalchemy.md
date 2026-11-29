@@ -533,7 +533,7 @@ engine = create_engine(
 - A statement compiled before the first connection, such as `str(statement.compile(engine))`, uses that engine. Without it, such a statement compiles for Athena engine version 3, and so does every statement of `create_mock_engine()`, which never connects.
 - The first connection still decides the engine from the connection itself, which `connect_args` or a `creator` can make differ from the URL.
 
-Without `engine_version`, each new DB API connection sends one `GetWorkGroup` request when it opens.
+Without `engine_version`, each new DB API connection sends one `GetWorkGroup` request when it opens, and each statement sends another, as for `pyathena.connect()`.
 A throttled, failed, or unreachable request fails that connection with `OperationalError`, and the next connection asks again; only a denied request, `InvalidRequestException`, or a workgroup without an engine that PyAthena knows assumes Athena engine version 3 with a warning.
 A later connection that resolves another engine than the first one raises `OperationalError`, so after changing the engine of a workgroup, create a new SQLAlchemy engine.
 

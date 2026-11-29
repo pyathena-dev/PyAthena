@@ -28,9 +28,10 @@ Result type names in ``cursor.description`` are lowercase base names, such as
 Result Stream Converters
 ------------------------
 
-With ``result_fetcher="GetQueryResultStream"``, the row cursors read typed Arrow
-values instead of text, and convert them with a stream converter, given to
-``connect()`` or ``cursor()`` as ``stream_converter``.
+When the rows are read from ``GetQueryResultStream``, which ``result_fetcher="auto"``
+does for managed query results on Athena DuckDB, ``Cursor``, ``DictCursor``, and their
+variants read typed Arrow values instead of text, and convert them with a stream
+converter, given to ``connect()`` or ``cursor()`` as ``stream_converter``.
 
 .. automodule:: pyathena.stream.converter
    :no-members:
@@ -47,7 +48,7 @@ values instead of text, and convert them with a stream converter, given to
 Result Stream Frames
 --------------------
 
-With ``result_fetcher="GetQueryResultStream"``, the Arrow, pandas, and Polars
+When the rows are read from ``GetQueryResultStream``, the Arrow, pandas, and Polars
 cursors read the record batches of the stream into their tables and DataFrames,
 without a converter. Before the tables and DataFrames are built, these Arrow types
 of the stream are replaced, in arrays, maps, and structs too; pandas and Polars
