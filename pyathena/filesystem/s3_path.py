@@ -255,10 +255,10 @@ class S3Path:
     def is_bucket(self) -> bool:
         """Whether the path names the bucket.
 
-        It has no version, and no key or a key of only slashes: a version of
+        It has no key, or a key of only slashes and no version: a version of
         the key ``/`` (``bucket//?versionId=v1``) names an object.
         """
-        return not self.version_id and (not self.key or not self.key.strip("/"))
+        return not self.key or (not self.key.strip("/") and not self.version_id)
 
     @property
     def is_directory_bucket(self) -> bool:

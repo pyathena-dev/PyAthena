@@ -1993,12 +1993,17 @@ class S3FileSystem(AbstractFileSystem):
             as the first of them.
 
         Raises:
-            ValueError: If ``maxdepth`` is less than 1.
+            ValueError: If ``maxdepth`` is less than 1, or a path with a
+                version ID is not an S3 path, such as a bucket path with a
+                version.
             FileNotFoundError: If nothing matches.
         """
         if maxdepth is not None and maxdepth < 1:
             raise ValueError("maxdepth must be at least 1")
         versions, others = self._split_version_paths(path)
+        for p in versions:
+            # A version ID query is read only after a key.
+            S3Path.parse(p)
         # Insertion-ordered set of the names and the paths that they name.
         out: dict[tuple[str, str | S3Path], None] = {
             (p, p): None for p in versions if not recursive or self.exists(p)
