@@ -1191,8 +1191,8 @@ class AthenaStatementCompiler(SQLCompiler):
         Returns:
             The rendered alias.
         """
-        fromhints = (args[3] if len(args) > 3 else kw.get("fromhints")) or {}
-        hint = fromhints.get(alias)
+        fromhints: Any = args[3] if len(args) > 3 else kw.get("fromhints")
+        hint = fromhints.get(alias) if fromhints else None
         if hint is not None and hint.upper().startswith(self._TIME_TRAVEL_HINTS):
             element = alias.element
             while isinstance(element, Alias):
@@ -1202,11 +1202,11 @@ class AthenaStatementCompiler(SQLCompiler):
                 fromhints = dict(fromhints)
                 del fromhints[alias]
                 args, kw = self._with_fromhints(args, kw, fromhints)
-                kw["time_travel_hint"] = hint
+                kw["athena_time_travel_hint"] = hint
         return super().visit_alias(alias, *args, **kw)
 
     @override
-    def visit_table(self, table, *args, time_travel_hint=None, **kw):
+    def visit_table(self, table, *args, athena_time_travel_hint=None, **kw):
         """Render a table with the time-travel hint of its alias.
 
         The arguments are passed on as received, with ``fromhints`` replaced
@@ -1216,14 +1216,15 @@ class AthenaStatementCompiler(SQLCompiler):
             table: The table to render.
             *args: Positional compiler arguments in the order of
                 ``SQLCompiler.visit_table()``, whose fourth is ``fromhints``.
-            time_travel_hint: The time-travel hint of the alias being rendered.
+            athena_time_travel_hint: The time-travel hint of the alias being
+                rendered.
             **kw: Compiler keyword arguments.
 
         Returns:
             The rendered table.
         """
-        if time_travel_hint is not None:
-            args, kw = self._with_fromhints(args, kw, {table: time_travel_hint})
+        if athena_time_travel_hint is not None:
+            args, kw = self._with_fromhints(args, kw, {table: athena_time_travel_hint})
         return super().visit_table(table, *args, **kw)
 
     @staticmethod
