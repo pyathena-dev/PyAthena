@@ -235,7 +235,7 @@ cursor.execute("""
 print(cursor.fetchall())
 ```
 
-The SQLAlchemy dialects always use `pyformat`, whatever `pyathena.paramstyle` is.
+The SQLAlchemy dialects always execute the statements that SQLAlchemy runs with `pyformat`, whatever `pyathena.paramstyle` is.
 
 You can find more information about the [considerations and limitations of parameterized queries](https://docs.aws.amazon.com/athena/latest/ug/querying-with-prepared-statements.html) in the official documentation.
 
