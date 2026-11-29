@@ -1431,15 +1431,17 @@ class TestS3FileSystem:
                 id="cat",
             ),
             pytest.param(
-                lambda fs: fs.du("s3://bucket/a"),
-                4,
-                [("head_object", "a/x", None), ("head_object", "a/x?versionId=v1", None)],
+                # GH-1519: the sizes are those of the listed keys, with no lookup.
+                lambda fs: fs.du("s3://bucket/a", total=False),
+                {"bucket/a/x": 2, "bucket/a/x?versionId=v1": 2},
+                [],
                 id="du",
             ),
             pytest.param(
-                # A path with a version still names the version.
-                lambda fs: fs.du("s3://bucket/a/x?versionId=v1"),
-                2,
+                # A path with a version still names the version, and its size
+                # is named by its key, as info() names it.
+                lambda fs: fs.du("s3://bucket/a/x?versionId=v1", total=False),
+                {"bucket/a/x": 2},
                 [("head_object", "a/x", "v1")],
                 id="du-version",
             ),
@@ -1455,6 +1457,43 @@ class TestS3FileSystem:
         _, requests = serve_s3_keys(fs, self.LITERAL_KEYS)
         assert call(fs) == result
         assert s3_request_targets(requests) == sent
+
+    @pytest.mark.parametrize(
+        ("keys", "path", "expected"),
+        [
+            pytest.param(
+                {"o", "o/p"}, "s3://bucket/o", {"bucket/o": 0, "bucket/o/p": 2}, id="path"
+            ),
+            pytest.param(
+                {"d/o", "d/o/p"},
+                "s3://bucket/d",
+                {"bucket/d": 0, "bucket/d/o": 2, "bucket/d/o/p": 2},
+                id="below-path",
+            ),
+        ],
+    )
+    def test_du_of_an_object_that_is_also_a_key_prefix(self, keys, path, expected):
+        # GH-1519: the directory of the key prefix counts nothing, and does not
+        # replace the size of the object of the same name.
+        fs = S3FileSystem(
+            key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
+        )
+        serve_s3_keys(fs, keys)
+        assert fs.du(path, total=False, withdirs=True) == expected
+
+    @pytest.mark.parametrize("maxdepth", [None, 2])
+    def test_du_names_directories_as_find_lists_them(self, maxdepth):
+        # GH-1519: the directory bucket/d/ of the key d//x counts under its
+        # name whatever maxdepth is.
+        fs = S3FileSystem(
+            key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
+        )
+        serve_s3_keys(fs, {"d//x"})
+        assert fs.du("s3://bucket/d", total=False, withdirs=True, maxdepth=maxdepth) == {
+            "bucket/d": 0,
+            "bucket/d/": 0,
+            "bucket/d//x": 2,
+        }
 
     # The key "a/x" and a key that a string path would name as its null
     # version, which a move compares with the key itself.
@@ -1735,7 +1774,8 @@ class TestS3FileSystem:
             key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
         )
         _, requests = serve_s3_keys(fs, self.LITERAL_KEYS)
-        fs.du("s3://bucket/a")
+        listed = S3Path("bucket", "a/x?versionId=v1")
+        fs.info(listed)
         requests.clear()
         fs.info("s3://bucket/a/x?versionId=v1")
         assert s3_request_targets(requests) == [("head_object", "a/x", "v1")]
@@ -1743,11 +1783,8 @@ class TestS3FileSystem:
         fs.invalidate_cache()
         fs.info("s3://bucket/a/x?versionId=v1")
         requests.clear()
-        fs.du("s3://bucket/a")
-        assert s3_request_targets(requests) == [
-            ("head_object", "a/x", None),
-            ("head_object", "a/x?versionId=v1", None),
-        ]
+        fs.info(listed)
+        assert s3_request_targets(requests) == [("head_object", "a/x?versionId=v1", None)]
 
     def test_deletion_invalidates_listed_directories(self):
         # GH-1402: deleting a key evicts the cached listing of its directory,
