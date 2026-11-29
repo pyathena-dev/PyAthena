@@ -383,7 +383,7 @@ filesystem. A file sends each of its requests only the parameters that the S3 op
 accepts, so, for example, `ServerSideEncryption` for writes is not sent with reads. A
 `pipe` of data up to the block size outside a transaction sends a single PutObject
 request with the `s3_additional_kwargs` that PutObject accepts and its keyword arguments
-as given. `put` sets `ContentType` from the file extension unless the call or the
+as given, except that `mode="create"` sends `IfNoneMatch="*"`. `put` sets `ContentType` from the file extension unless the call or the
 filesystem gives one.
 
 The parameters in the `s3_additional_kwargs` argument of `S3FileSystem` that authorize
@@ -963,7 +963,7 @@ An additional interruption outside that wait can stop cleanup; once the upload i
 An abort failure retains the upload identity for `discard()` to retry.
 An abort answered with `NoSuchUpload` discards the write, since the upload no longer exists; after a completion that took effect although it failed, such as one whose response was lost, the object holds the written data.
 A failed multipart `commit()` also closes the file without its buffered data and aborts the upload; a later `commit()` raises `S3MultipartStateError`.
-Cancelling a `write()` of a file from `open_async()` while it waits to submit a part closes the file without committing and aborts its multipart upload; the requests already running, including a commit already submitted, finish.
+Cancelling a `write()` of a file from `open_async()` while it waits to submit a part closes the file without committing and aborts its multipart upload after the running part requests finish; a commit that `close()` or `flush(force=True)` has already queued still completes.
 
 ### Multipart requests
 
