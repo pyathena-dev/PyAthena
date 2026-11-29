@@ -46,6 +46,17 @@ TRINO_STATEMENTS = [
     "DROP VIEW v -- %(v)s",
     "CREATE OR REPLACE VIEW v AS SELECT %(v)s",
     "VALUES (%(v)s)",
+    # Athena parses these SHOW statements with Trino, unlike the other SHOW
+    # statements.
+    "SHOW VIEWS IN d LIKE %(v)s",
+    "show functions like %(v)s",
+    "SHOW /* ui */ VIEWS IN d LIKE %(v)s",
+    # A block comment ends at its first */, even when a later one would make
+    # the keywords read as Hive DDL.
+    "CREATE /* job */ TABLE t AS SELECT %(v)s AS /* label */ schema",
+    # Runs of comments are classified in linear time.
+    "SHOW " + "/* c */ " * 40 + "VIEWS LIKE %(v)s",
+    "SHOW " + "-- c\r\n" * 40 + "VIEWS LIKE %(v)s",
 ]
 
 # Statements parsed by the Hive DDL engine, where backslash escaping is correct.
@@ -57,6 +68,14 @@ HIVE_STATEMENTS = [
     "DROP TABLE t PURGE -- %(v)s",
     "MSCK REPAIR TABLE t -- %(v)s",
     "SHOW PARTITIONS t -- %(v)s",
+    "SHOW TABLES IN d %(v)s",
+    "show databases like %(v)s",
+    "SHOW TBLPROPERTIES t(%(v)s)",
+    # Comments between keywords, and a line comment ending in a carriage return.
+    "SHOW /* ui */ TBLPROPERTIES t(%(v)s)",
+    "CREATE /* a */ EXTERNAL -- b\nTABLE t (c string) LOCATION %(v)s",
+    "-- job\rALTER TABLE t SET LOCATION %(v)s",
+    "SHOW -- note\rTBLPROPERTIES t(%(v)s)",
     "DESCRIBE t -- %(v)s",
     "CREATE SCHEMA s LOCATION %(v)s",
     "DROP DATABASE d -- %(v)s",
@@ -66,6 +85,10 @@ HIVE_STATEMENTS = [
     "-- cleanup\nDROP TABLE t LOCATION %(v)s",
     "/* migrate */ ALTER TABLE t SET LOCATION %(v)s",
     "-- a\n-- b\nCREATE EXTERNAL TABLE t (c string) LOCATION %(v)s",
+    # Athena has no CTAS form of CREATE EXTERNAL TABLE, so the word AS does not
+    # make it a Trino statement.
+    "CREATE EXTERNAL TABLE t (c string) STORED AS PARQUET LOCATION %(v)s",
+    "create external table t (c string comment 'used as key')\nlocation %(v)s",
 ]
 
 
@@ -591,10 +614,56 @@ class TestDefaultParameterFormatter:
         ):
             assert "\\'" not in formatter.format(operation, {"v": HOSTILE})
 
+    def test_backslash_cannot_escape_closing_quote_in_hive_ddl(self, formatter):
+        assert formatter.format(
+            "CREATE EXTERNAL TABLE t (c string) STORED AS PARQUET LOCATION %(v)s",
+            {"v": "s3://bucket/path\\"},
+        ) == (
+            "CREATE EXTERNAL TABLE t (c string) STORED AS PARQUET LOCATION 's3://bucket/path\\\\'"
+        )
+
+    @pytest.mark.parametrize(
+        "operation",
+        [
+            "CREATE TABLE t AS SELECT %(v)s AS c",
+            "CREATE TABLE t (c string COMMENT 'used as key') LOCATION %(v)s",
+            "CREATE /* x */ TABLE t AS SELECT %(v)s AS c",
+        ],
+    )
+    @pytest.mark.parametrize(
+        "value",
+        ["s3://bucket/path\\", "a\\'b", "a\\\\\\'b", ["a", "b\\"]],
+    )
+    def test_create_table_with_as_rejects_backslash_before_quote(self, formatter, operation, value):
+        # Athena may parse the statement as CTAS (Trino) or as Iceberg DDL
+        # (Hive), and the two lexers would end the literal at different quotes.
+        with pytest.raises(ProgrammingError):
+            formatter.format(operation, {"v": value})
+
+    @pytest.mark.parametrize(
+        ("value", "expected"),
+        [
+            ("a\\\\", "'a\\\\'"),
+            ("a\\\\'b", "'a\\\\''b'"),
+            ("\\d+", "'\\d+'"),
+        ],
+    )
+    def test_create_table_with_as_quotes_other_values_for_trino(self, formatter, value, expected):
+        assert (
+            formatter.format("CREATE TABLE t AS SELECT %(v)s AS c", {"v": value})
+            == f"CREATE TABLE t AS SELECT {expected} AS c"
+        )
+
+    def test_show_views_pattern_is_quoted_for_trino(self, formatter):
+        assert (
+            formatter.format("SHOW VIEWS IN d LIKE %(v)s", {"v": "it's\\"})
+            == "SHOW VIEWS IN d LIKE 'it''s\\'"
+        )
+
     def test_table_name_starting_with_as_is_still_hive_ddl(self, formatter):
         # `as_of` must not be mistaken for the CTAS `AS` keyword.
         assert "\\'" in formatter.format(
-            "CREATE EXTERNAL TABLE as_of (c string) LOCATION %(v)s", {"v": HOSTILE}
+            "CREATE TABLE as_of (c string) LOCATION %(v)s", {"v": HOSTILE}
         )
 
 

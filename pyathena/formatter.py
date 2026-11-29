@@ -201,36 +201,53 @@ def _escape_trino(val: str) -> str:
     return f"'{escaped}'"
 
 
-_LEADING_COMMENT_PATTERN = re.compile(
-    r"^(?:\s*(?:/\*.*?\*/|--[^\n]*(?:\n|$)))+",
-    re.DOTALL,
-)
+# Whitespace and comments, such as those between the keywords of a statement.
+# A block comment ends at its first */, and a line comment at a carriage return
+# or a line feed, as in the Hive and Trino lexers. The possessive quantifier
+# keeps a failed match from trying other splits of the comments, which would
+# take exponential time and could extend a block comment over a later */.
+_KEYWORD_SEPARATOR = r"(?:\s|/\*.*?\*/|--[^\r\n]*)++"
 
-# Statements executed by the Hive DDL engine, where the backslash escaping
-# convention of _escape_hive() is the correct one. Everything else is assumed
-# to be executed by Trino, which requires single quotes to be doubled and
-# treats a backslash inside a string literal as an ordinary character.
+_LEADING_COMMENT_PATTERN = re.compile(rf"^{_KEYWORD_SEPARATOR}", re.DOTALL)
+
+# Statements that Athena parses with the Hive DDL engine, where a backslash
+# escapes the next character in a string literal, as _escape_hive() writes it.
+# Athena parses everything else with Trino, which requires single quotes to be
+# doubled and treats a backslash as an ordinary character.
 #
-# Defaulting to the Trino escaper is deliberate: it is the fail-safe
-# direction. Doubling a quote in a Hive statement is at worst a formatting
-# bug, because the Hive lexer concatenates adjacent string literals, while
-# backslash-escaping a quote in a Trino statement lets the parameter value
-# terminate the string literal and inject SQL.
-#
-# CREATE TABLE is only treated as Hive DDL when it is not a CTAS statement.
-# CREATE TABLE ... AS SELECT and CREATE VIEW are executed by Trino.
+# A statement is treated as Hive DDL only when its keywords identify it, and
+# every other statement gets the Trino escaper: backslash-escaping a quote in a
+# Trino statement lets the parameter value end the string literal and inject
+# SQL. Athena has no CTAS form of CREATE EXTERNAL TABLE, and it parses
+# SHOW VIEWS and SHOW FUNCTIONS with Trino, unlike the SHOW statements below.
+# CREATE TABLE is classified by _get_escaper().
 _HIVE_STATEMENT_PATTERN = re.compile(
-    r"""^(?:
-          ALTER\s+(?:DATABASE|SCHEMA|TABLE)\b
-        | CREATE\s+(?:DATABASE|SCHEMA)\b
-        | CREATE\s+(?:EXTERNAL\s+)?TABLE\b(?!.*\bAS\b)
-        | DROP\s+(?:DATABASE|SCHEMA|TABLE)\b
-        | MSCK\s+REPAIR\b
-        | SHOW\b
+    rf"""^(?:
+          ALTER{_KEYWORD_SEPARATOR}(?:DATABASE|SCHEMA|TABLE)\b
+        | CREATE{_KEYWORD_SEPARATOR}(?:DATABASE|SCHEMA)\b
+        | CREATE{_KEYWORD_SEPARATOR}EXTERNAL{_KEYWORD_SEPARATOR}TABLE\b
+        | DROP{_KEYWORD_SEPARATOR}(?:DATABASE|SCHEMA|TABLE)\b
+        | MSCK{_KEYWORD_SEPARATOR}REPAIR\b
+        | SHOW{_KEYWORD_SEPARATOR}(?:DATABASES|PARTITIONS|SCHEMAS|TABLES|TBLPROPERTIES)\b
         | DESC(?:RIBE)?\b
     )""",
     re.IGNORECASE | re.VERBOSE | re.DOTALL,
 )
+
+# CREATE TABLE without the word AS is Iceberg DDL, which Hive parses. With the
+# word AS, it is either a CTAS statement, which Trino parses, or Iceberg DDL
+# with AS in its text, such as in a comment or a placeholder name.
+_CREATE_TABLE_PATTERN = re.compile(
+    rf"^CREATE{_KEYWORD_SEPARATOR}TABLE\b", re.IGNORECASE | re.DOTALL
+)
+_AS_KEYWORD_PATTERN = re.compile(r"\bAS\b", re.IGNORECASE)
+
+# An odd run of backslashes before a quote or at the end of a string. The Hive
+# lexer reads a literal written by _escape_trino() as one or more adjacent
+# string literals over the same text, unless the value has such a run: then
+# it reads the last backslash as an escape of the next quote, and part of the
+# value or of the statement after it falls outside a string literal.
+_HIVE_ESCAPED_QUOTE_PATTERN = re.compile(r"(?<!\\)(?:\\\\)*\\(?='|\Z)")
 
 
 def _strip_leading_comments(operation: str) -> str:
@@ -247,9 +264,42 @@ def _strip_leading_comments(operation: str) -> str:
 
 def _get_escaper(operation: str) -> Callable[[str], str]:
     """Select the escaper matching the engine that will parse the statement."""
-    if _HIVE_STATEMENT_PATTERN.match(_strip_leading_comments(operation)):
+    operation = _strip_leading_comments(operation)
+    if _HIVE_STATEMENT_PATTERN.match(operation):
+        return _escape_hive
+    if _CREATE_TABLE_PATTERN.match(operation):
+        if _AS_KEYWORD_PATTERN.search(operation):
+            return _escape_hive_or_trino
         return _escape_hive
     return _escape_trino
+
+
+def _escape_hive_or_trino(val: str) -> str:
+    """Quote a string for a statement that Athena may parse with Trino or Hive.
+
+    The value is quoted as ``_escape_trino()`` quotes it. The Hive lexer reads
+    that text as one or more adjacent string literals, which Hive DDL rejects
+    when there are several, unless the value has an odd run of backslashes
+    before a quote or at its end: the Hive lexer reads the last backslash as an
+    escape, so part of the value or of the statement falls outside a literal.
+
+    Args:
+        val: The string to quote.
+
+    Returns:
+        The quoted string literal.
+
+    Raises:
+        ProgrammingError: If the value has an odd run of backslashes before a
+            quote or at its end.
+    """
+    if _HIVE_ESCAPED_QUOTE_PATTERN.search(val):
+        raise ProgrammingError(
+            "A string parameter with an odd number of consecutive backslashes before a quote "
+            "or at its end cannot be quoted for a CREATE TABLE statement containing "
+            "AS, which Athena may parse as CREATE TABLE AS SELECT or as Hive DDL."
+        )
+    return _escape_trino(val)
 
 
 def _escape_hive(val: str) -> str:

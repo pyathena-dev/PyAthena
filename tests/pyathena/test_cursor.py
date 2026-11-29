@@ -569,6 +569,34 @@ class TestCursor:
         )
         assert cursor.fetchall() == [("a string",)]
 
+    def test_string_parameter_in_hive_ddl_with_as(self, cursor):
+        # Athena parses CREATE EXTERNAL TABLE with Hive even when it contains STORED AS.
+        table_name = f"parameter_{uuid.uuid4().hex}"
+        table = f"{ENV.schema}.{table_name}"
+        value = "it's\\"
+        try:
+            cursor.execute(
+                f"""
+                CREATE EXTERNAL TABLE {table} (a STRING)
+                STORED AS PARQUET
+                LOCATION %(location)s
+                TBLPROPERTIES ('pyathena.value' = %(value)s)
+                """,
+                {"location": f"{ENV.s3_staging_dir}{ENV.schema}/{table_name}/", "value": value},
+            )
+            metadata = cursor.get_table_metadata(table_name, schema_name=ENV.schema)
+            assert metadata.table_properties["pyathena.value"] == value
+        finally:
+            cursor.execute(f"DROP TABLE IF EXISTS {table}")
+
+    def test_string_parameter_in_show_views(self, cursor):
+        # Athena parses SHOW VIEWS with Trino, unlike SHOW TABLES. The pattern is a
+        # regular expression whose second alternative has a quote.
+        cursor.execute(
+            f"SHOW VIEWS IN {ENV.schema} LIKE %(pattern)s", {"pattern": "view_one_row|it's"}
+        )
+        assert cursor.fetchall() == [("view_one_row",)]
+
     def test_query_with_parameter_qmark(self, cursor):
         cursor.execute(
             """
