@@ -177,7 +177,12 @@ time. Its `max_workers` argument is a deprecated alias of `batch_size`.
 size: at most `max_workers` ranges at a time, and no more than the request pool runs at
 once. The ranges of a wave are written in order before the next wave is read, so a
 download holds at most one wave of data, `max_workers` × the block size, apart from a
-range that a thread of the request pool has just read until its call returns. `cache_type`
+range that a thread of the request pool has just read until its call returns. Without
+`compression`, a block size that is not positive reads an object in one range and holds
+it whole. A
+destination whose `write()` takes part of the data is given the rest again, and the
+callback counts what each write takes; a `write()` that takes nothing fails the download
+with `OSError`. `cache_type`
 and `cache_options` do not apply: no data cache reads the object. The range reads are
 conditional on the ETag, and the version, if any, of the object looked up when the
 download starts: an object replaced during the download fails it with `OSError`, unless
@@ -443,9 +448,9 @@ fs.cp_file(
 
 A file opened for reading sends its reads on the condition of the ETag looked up when it
 was opened (`IfMatch`), so reading an object replaced since raises `OSError`; an
-`IfMatch` given to `open` is sent instead. A file that fsspec reopens, such as an
-unpickled file, keeps the request parameters of the file, including the
-`SSECustomerKey` of an SSE-C object, and this condition. `metadata()`, `getxattr()`,
+`IfMatch` given to `open` is sent instead. An unpickled file is reopened as a file of
+the same class, with the same `max_workers`, and keeps the request parameters of the
+file, including the `SSECustomerKey` of an SSE-C object, and this condition. `metadata()`, `getxattr()`,
 `url()`, and `setxattr()` of a file send its lookup parameters; `setxattr()` sends them
 also under the names of the copy source. In an append, the existing object is read when
 the file is opened, or copied as parts when its upload starts, on the condition of the
@@ -483,7 +488,10 @@ The common ones are:
   the current one is consumed.
 
 The block size is the `block_size` argument of `open` or the filesystem's
-`default_block_size` (5 MiB by default). Options of the cache, such as `maxblocks`, are
+`default_block_size` (5 MiB by default). With a block size that is not positive, each
+range that the cache requests is read in one request, and `"bytes"` and `"readahead"`
+read nothing beyond each read; `"blockcache"`, `"mmap"`, and `"background"` need a
+positive block size. Options of the cache, such as `maxblocks`, are
 given in the `cache_options` argument of `open`. See
 [Read Buffering](https://filesystem-spec.readthedocs.io/en/latest/api.html#read-buffering)
 in the fsspec documentation for the other cache types.

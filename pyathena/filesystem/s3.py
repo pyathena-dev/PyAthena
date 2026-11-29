@@ -4395,7 +4395,10 @@ class S3FileSystem(AbstractFileSystem):
             lpath: Local destination path, or a file-like object to write to.
                 Not needed when ``outfile`` is given.
             callback: Progress callback for tracking download progress, with
-                the size of the object.
+                the size of the object, updated with the number of bytes that
+                each write of the destination takes. A write that takes fewer
+                bytes than it is given is called again with the rest, and one
+                that takes none raises ``OSError``.
             outfile: A file-like object to write to instead of ``lpath``.
             **kwargs: The arguments of ``open()``, such as ``block_size``,
                 ``max_workers``, ``version_id``, and ``s3_additional_kwargs``,
@@ -4450,10 +4453,7 @@ class S3FileSystem(AbstractFileSystem):
             # The size of the decompressed data is unknown.
             callback.set_size(None)
             while data := reader.read(remote.blocksize):
-                # A block read when the stop came is not written.
-                raise_if_stopped(f"write the contents of {rpath}")
-                outfile.write(data)
-                callback.relative_update(len(data))
+                remote._write_all(outfile, data, callback)
 
     def checksum(self, path: str | os.PathLike[str], **kwargs):
         """Get checksum for S3 object or directory.
@@ -5182,11 +5182,16 @@ class S3FileTarget:
                 exclusive-create mode.
             FileNotFoundError: If no object exists at the path when reading,
                 including when the path is a prefix.
+            NotImplementedError: If the mode is not supported. Raised before
+                any request.
             ValueError: If the path has no key, the version IDs do not match,
                 a version is given for writing, or the block size is not
                 between ``S3Core.MULTIPART_UPLOAD_MIN_PART_SIZE`` and
                 ``S3Core.MULTIPART_UPLOAD_MAX_PART_SIZE`` for writing.
         """
+        if mode not in {"rb", "wb", "ab", "xb"}:
+            # As fsspec's file initializer rejects it, but before the lookups.
+            raise NotImplementedError("File mode not supported")
         # A new dictionary, so that the caller's is not modified.
         kwargs: dict[str, Any] = dict(request_kwargs or {})
         # The path as it is looked up: a path string as a string, and an
@@ -5324,6 +5329,59 @@ class S3FileTarget:
             append_data=append_data,
         )
 
+    def read_ranges(
+        self, start: int, end: int, block_size: int, max_workers: int
+    ) -> list[tuple[int, int]]:
+        """Split a byte range of the object that is read into the ranges of its requests.
+
+        The range is clamped to the size of the object, since fsspec caches
+        may request a range that is empty or reaches past the end of the
+        object. It is read in one range if the block size is not positive,
+        ``max_workers`` is 1, or the range is no larger than a block, and
+        otherwise in ranges of the block size, the last of them shorter if
+        needed.
+
+        Args:
+            start: The offset of the first byte to read.
+            end: The offset to stop reading at (exclusive).
+            block_size: The block size of the file.
+            max_workers: The number of parallel requests of the file.
+
+        Returns:
+            The ranges, each with an exclusive end, in order; empty if the
+            clamped range is empty.
+        """
+        if self.size is not None:
+            end = min(end, self.size)
+        if start >= end:
+            return []
+        if block_size <= 0 or max_workers <= 1 or end - start <= block_size:
+            return [(start, end)]
+        return [(offset, min(offset + block_size, end)) for offset in range(start, end, block_size)]
+
+    def read_range(self, core: S3Core, range_: tuple[int, int], /, **kwargs: Any) -> bytes:
+        """Read a byte range of the object with GetObject unless the read has been stopped.
+
+        A range that waited behind other requests checks the stop scopes of
+        its context when it starts, since the retry stop does not cover the
+        first attempt.
+
+        Args:
+            core: The S3 core of the filesystem.
+            range_: The range, with an exclusive end.
+            **kwargs: The GetObject parameters.
+
+        Returns:
+            The bytes of the range.
+
+        Raises:
+            concurrent.futures.CancelledError: If an enclosing stop scope has
+                been stopped.
+        """
+        path = S3Path(self.bucket, self.key, self.version_id)
+        raise_if_stopped(f"read {path.uri}")
+        return core.get_object(path, range_, **kwargs)
+
 
 class S3File(AbstractBufferedFile):
     """A buffered file object for reading and writing an S3 object.
@@ -5380,7 +5438,12 @@ class S3File(AbstractBufferedFile):
                 the request pool of the filesystem (``fs._create_executor()``).
             block_size: The block size for reads and writes. Must be between
                 ``S3Core.MULTIPART_UPLOAD_MIN_PART_SIZE`` and
-                ``S3Core.MULTIPART_UPLOAD_MAX_PART_SIZE``, inclusive, unless reading.
+                ``S3Core.MULTIPART_UPLOAD_MAX_PART_SIZE``, inclusive, unless
+                reading. A read with a block size that is not positive reads
+                each range that its cache requests in one request, and the
+                ``"bytes"`` and ``"readahead"`` caches read ahead nothing;
+                the ``"blockcache"``, ``"mmap"``, and ``"background"`` caches
+                need a positive block size.
             cache_type: The fsspec cache type for reads; see
                 ``S3FileSystem.__init__()``.
             autocommit: Whether to commit the written data when the file is
@@ -5399,6 +5462,8 @@ class S3File(AbstractBufferedFile):
                 exclusive-create mode.
             FileNotFoundError: If no object exists at the path when reading,
                 including when the path is a prefix.
+            NotImplementedError: If the mode is not supported. Raised before
+                any request.
             ValueError: If the path has no key, the version IDs do not match,
                 a version is given for writing, or the block size is not
                 between ``S3Core.MULTIPART_UPLOAD_MIN_PART_SIZE`` and
@@ -5429,6 +5494,9 @@ class S3File(AbstractBufferedFile):
         self.version_id: str | None = target.version_id
         self.s3_additional_kwargs: dict[str, Any] = target.request_kwargs
         self._details: S3Object | dict[str, Any] = target.details
+        # The object that is read, which splits and sends the range reads;
+        # None when writing.
+        self._target: S3FileTarget | None = target if mode == "rb" else None
 
         self._executor: S3Executor = executor or fs._create_executor(max_workers=max_workers)
         # The requests and the state of the write; None when reading.
@@ -5444,11 +5512,15 @@ class S3File(AbstractBufferedFile):
                 # sent, as before; a mapping assigned later is not read.
                 request_kwargs=self.s3_additional_kwargs,
             )
+        negative_read_block = mode == "rb" and isinstance(block_size, int) and block_size < 0
         super().__init__(
             fs=fs,
             path=target.path,
             mode=mode,
-            block_size=block_size,
+            # The cache of a negative block size reads ahead nothing, as that
+            # of 0: fsspec's caches, such as "bytes" and "readahead", would read
+            # short or divide by zero. fsspec replaces "default" and None.
+            block_size=0 if negative_read_block else block_size,
             autocommit=autocommit,
             cache_type=cache_type,
             cache_options=cache_options,
@@ -5459,6 +5531,10 @@ class S3File(AbstractBufferedFile):
             # up, so that the reopened file reads the same object or fails.
             **(target.request_kwargs if mode == "rb" else {}),
         )
+        if negative_read_block:
+            # Kept for the reads that take the block size as their length,
+            # such as fsspec's readline(), which reads the rest with it.
+            self.blocksize = block_size
 
         self.append_block = False
         # The size of the appended object, as looked up when opening.
@@ -5493,6 +5569,63 @@ class S3File(AbstractBufferedFile):
             # parameter stays among those of the file for a reopened file.
             params.pop("VersionId", None)
         return params
+
+    @override
+    def __reduce__(self) -> tuple[Any, ...]:
+        """Reopen the file, when it is unpickled, as a file of the same class.
+
+        As fsspec's file does, but the file is reopened by its class, with
+        its filesystem and ``max_workers``, instead of by the ``open()`` of
+        its filesystem, which would return an ``S3File`` for any subclass.
+        The reopened file reads the same object (see
+        :meth:`S3FileTarget.resolve`) from the same position, with the same
+        block size and parameters, and with the cache type as fsspec takes
+        it from the cache, without the cache options: ``"none"`` for a cache
+        that evaluates as false, such as a ``"bytes"`` cache that holds no
+        data yet.
+
+        Returns:
+            The reopening function and its arguments.
+
+        Raises:
+            RuntimeError: If the file is open for writing.
+        """
+        if self.mode != "rb":
+            raise RuntimeError("Pickling a writeable file is not supported")
+        options = {
+            "block_size": self.blocksize,
+            "cache_type": self.cache.name if self.cache else "none",
+            "size": self.size,
+            "max_workers": self.max_workers,
+        }
+        return type(self)._reopen, (self.fs, self.path, self.loc, options, self.kwargs)
+
+    @classmethod
+    def _reopen(
+        cls,
+        fs: S3FileSystem,
+        path: str,
+        loc: int,
+        options: dict[str, Any],
+        kwargs: dict[str, Any],
+    ) -> S3File:
+        """Open a file for reading again, as :meth:`__reduce__` returns it.
+
+        Args:
+            fs: The filesystem of the file.
+            path: The path of the file.
+            loc: The position of the file.
+            options: The block size, cache type, size, and ``max_workers`` of
+                the file.
+            kwargs: The parameters of the requests of the file.
+
+        Returns:
+            The file, at the position.
+        """
+        file = cls(fs, path, "rb", **options, **kwargs)
+        if loc > 0:
+            file.seek(loc)
+        return file
 
     def close(self) -> None:
         """Close the file, flushing any written data, and shut down its executor.
@@ -6185,6 +6318,7 @@ class S3File(AbstractBufferedFile):
         object. S3 would answer the former with the whole object and a range
         starting past the end with an ``InvalidRange`` error. A range larger
         than the block size is read with parallel requests (see
+        :meth:`S3FileTarget.read_ranges` and
         :meth:`S3Executor.map() <pyathena.filesystem.s3_executor.S3Executor.map>`);
         when one fails, those that have not started are cancelled, the running
         ones make no further attempt, and its error is raised once they have
@@ -6203,57 +6337,26 @@ class S3File(AbstractBufferedFile):
             concurrent.futures.CancelledError: If an enclosing stop scope has
                 been stopped.
         """
-        end = min(end, self.size)
-        if start >= end:
+        target = cast(S3FileTarget, self._target)
+        ranges = target.read_ranges(start, end, self.blocksize, self.max_workers)
+        if not ranges:
             return b""
-        ranges = self._get_ranges(
-            start, end, max_workers=self.max_workers, worker_block_size=self.blocksize
+        read = functools.partial(
+            target.read_range, self.fs.core, **self._get_request_kwargs("get_object")
         )
-        path = S3Path(self.bucket, self.key, self.version_id)
-        request_kwargs = self._get_request_kwargs("get_object")
         if len(ranges) > 1:
             # Not kept by a variable of this frame, which the traceback of an
             # interrupt keeps (F5).
-            return b"".join(
-                cast(
-                    list[bytes],
-                    self._executor.map(
-                        functools.partial(self._get_range, path, **request_kwargs),
-                        ranges,
-                    ).outcomes,
-                )
-            )
-        return self._get_range(path, ranges[0], **request_kwargs)
-
-    def _get_range(self, path: S3Path, range_: tuple[int, int], **kwargs: Any) -> bytes:
-        """Read a byte range with GetObject unless the read has been stopped.
-
-        A range that waited behind other requests checks the stop scopes of
-        its context when it starts, since the retry stop does not cover the
-        first attempt.
-
-        Args:
-            path: The object, with its version ID, if any.
-            range_: The range, with an exclusive end.
-            **kwargs: The GetObject parameters.
-
-        Returns:
-            The bytes of the range.
-
-        Raises:
-            concurrent.futures.CancelledError: If an enclosing stop scope has
-                been stopped.
-        """
-        raise_if_stopped(f"read {path.uri}")
-        return self.fs.core.get_object(path, range_, **kwargs)
+            return b"".join(cast(list[bytes], self._executor.map(read, ranges).outcomes))
+        return read(ranges[0])
 
     def _download(self, outfile: Any, callback: Callback) -> None:
         """Write the whole object into a writable file with parallel range reads.
 
         The object is read in waves of ranges of the block size, or in one
-        range if the block size is not positive, one wave of at most
-        ``max_workers`` ranges at a time, but no more than the request pool
-        of the filesystem runs at once, since the others would only wait
+        range if the block size is not positive, as a read does, one wave of
+        at most ``max_workers`` ranges at a time, but no more than the request
+        pool of the filesystem runs at once, since the others would only wait
         with their bodies held. Each wave is read with :meth:`S3Executor.map()
         <pyathena.filesystem.s3_executor.S3Executor.map>`, and its bodies are
         written in order, each dropped once written, before the next wave is
@@ -6261,7 +6364,8 @@ class S3File(AbstractBufferedFile):
         of the pool that has just returned a body drops it when its call
         returns. The reads carry the version and the conditions of the file,
         and each checks the stop scopes when it starts; a body read when a
-        stop came is not written.
+        stop came is not written. Each body is written as
+        :meth:`_write_all` writes it.
 
         A failure or an interrupt while a wave is read is raised as
         :meth:`S3Executor.map()` raises it. One while its bodies are written,
@@ -6272,68 +6376,74 @@ class S3File(AbstractBufferedFile):
 
         Args:
             outfile: The writable file-like object.
-            callback: Progress callback, updated with the size of each body
-                once it is written.
+            callback: Progress callback, updated with the number of bytes of
+                each write.
 
         Raises:
             concurrent.futures.CancelledError: If an enclosing stop scope has
                 been stopped.
+            OSError: If ``outfile`` writes no byte of a body.
         """
+        target = cast(S3FileTarget, self._target)
         size = cast(int, self.size)
-        # A block size that is not positive reads the rest of the object,
-        # as read() does.
+        # A positive block for the arithmetic of the waves; read_ranges()
+        # reads a non-positive block size in one range as well.
         block = self.blocksize if self.blocksize > 0 else max(size, 1)
         window = min(self.max_workers, self.fs._request_pool.max_workers)
-        path = S3Path(self.bucket, self.key, self.version_id)
-        read = functools.partial(self._get_range, path, **self._get_request_kwargs("get_object"))
+        read = functools.partial(
+            target.read_range, self.fs.core, **self._get_request_kwargs("get_object")
+        )
         wave = window * block
         result: S3MapResult[bytes] | None = None
         try:
             for wave_start in range(0, size, wave):
-                wave_end = min(size, wave_start + wave)
                 # Assigned within the try block, so that an interrupt right
                 # after the wave was read still drops its bodies.
                 result = self._executor.map(
-                    read,
-                    [
-                        (start, min(start + block, wave_end))
-                        for start in range(wave_start, wave_end, block)
-                    ],
+                    read, target.read_ranges(wave_start, wave_start + wave, block, window)
                 )
                 bodies = result.outcomes
                 for i in range(len(bodies)):
-                    # A body read when the stop came is not written.
-                    raise_if_stopped(f"write the contents of {self.path}")
-                    length = len(cast(bytes, bodies[i]))
-                    outfile.write(bodies[i])
+                    self._write_all(outfile, cast(bytes, bodies[i]), callback)
                     # Not kept while the next one is written or read.
                     bodies[i] = b""
-                    callback.relative_update(length)
         except BaseException as e:
             if result is not None:
                 result.release(e)
             raise
 
-    @staticmethod
-    def _get_ranges(
-        start: int, end: int, max_workers: int, worker_block_size: int
-    ) -> list[tuple[int, int]]:
-        ranges = []
-        range_size = end - start
-        if max_workers > 1 and range_size > worker_block_size:
-            range_start = start
-            while True:
-                range_end = range_start + worker_block_size
-                if range_end >= end:
-                    # Also when the size is an exact multiple of the block
-                    # size, so that no empty trailing range is generated.
-                    ranges.append((range_start, end))
-                    break
-                ranges.append((range_start, range_end))
-                range_start += worker_block_size
-        else:
-            ranges.append((start, end))
-        return ranges
+    def _write_all(self, outfile: Any, data: bytes, callback: Callback) -> None:
+        """Write data read from the object into a writable file, all of it.
+
+        The rest of the data is written again after a write that returns a
+        smaller count, as a raw file may; a write that returns None, as many
+        file-like objects do, wrote all of it, so a non-blocking raw file,
+        whose write returns None when it would block, is not supported. Once
+        an enclosing stop scope is stopped, no further write is started, so
+        that data read when the stop came is not written.
+
+        Args:
+            outfile: The writable file-like object.
+            data: The data.
+            callback: Progress callback, updated with the number of bytes of
+                each write.
+
+        Raises:
+            concurrent.futures.CancelledError: If an enclosing stop scope has
+                been stopped.
+            OSError: If a write returns 0 for data that is not empty.
+        """
+        rest: bytes | memoryview = data
+        while rest:
+            raise_if_stopped(f"write the contents of {self.path}")
+            written = outfile.write(rest)
+            if written is None:
+                written = len(rest)
+            if written <= 0:
+                raise OSError(f"The destination of {self.path} wrote no bytes.")
+            callback.relative_update(written)
+            # A view of the rest after a short write, not a copy.
+            rest = memoryview(rest)[written:] if written < len(rest) else b""
 
 
 gc.callbacks.append(S3File._track_collection)
