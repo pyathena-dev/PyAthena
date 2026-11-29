@@ -846,6 +846,8 @@ def test_models_have_the_response_fields(model, members, omitted):
     # entries and responses (GH-1383 for the checksums), as fields named
     # after them. A library comparison, as "as botocore defines them" is the
     # contract; the members that a model holds in another form are omitted.
+    # A botocore version that adds a member fails this test until the model
+    # keeps it.
     fields = {f.name for f in dataclasses.fields(model)}
     expected = {_FIELD_NAMES.get(m, xform_name(m)) for m in members - omitted}
     assert expected <= fields, sorted(expected - fields)

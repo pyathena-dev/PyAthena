@@ -167,7 +167,9 @@ class S3Object(dict[str, Any]):
         Args:
             init: An S3 API response or listing entry, such as a HeadObject
                 response or a ListObjectsV2 ``Contents`` entry; empty by
-                default, as for ``S3Object()`` and ``S3Object.fromkeys()``.
+                default, so that ``S3Object()`` and ``S3Object.fromkeys()``
+                work, with the fields that the constructor sets for an empty
+                ``init``.
             **kwargs: Additional fields stored as-is, such as ``type``,
                 ``bucket``, ``key`` and ``version_id``. S3 API field names
                 are stored under their property names.
@@ -249,8 +251,9 @@ class S3Object(dict[str, Any]):
             entry["metadata"] = dict(metadata)
         return entry
 
-    # copy.copy() copies the metadata mapping too, as copy() does.
-    __copy__ = copy
+    def __copy__(self) -> S3Object:
+        # copy.copy() copies the metadata mapping too, as copy() does.
+        return self.copy()
 
     def to_path(self) -> S3Path:
         """Return the path of the bucket and key of the entry, without a version.
