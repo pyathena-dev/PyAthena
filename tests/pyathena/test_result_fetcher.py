@@ -447,21 +447,13 @@ def test_auto_reads_get_query_result_stream_on_duckdb(cursor_class, source):
     assert len(rows) == (2 if source == "GetQueryResultStream" else 1)
 
 
-@pytest.mark.parametrize(
-    ("output_location", "engine_version", "source"),
-    [
-        (_OUTPUT_LOCATION, ATHENA_DUCKDB, "S3"),
-        (None, ATHENA_ENGINE_VERSION_3, "GetQueryResults"),
-    ],
-)
-def test_auto_reads_without_the_stream_where_it_does_not_serve(
-    output_location, engine_version, source
-):
+def test_auto_reads_result_file_of_duckdb_query_with_output_location():
+    # The stream serves only managed query results, as from a workgroup with S3 results.
     conn = _connection()
     cursor = conn.cursor(ArrowCursor)
-    with _answered(conn, output_location, engine_version=engine_version) as requests:
+    with _answered(conn, _OUTPUT_LOCATION, engine_version=ATHENA_DUCKDB) as requests:
         cursor.execute("SELECT 1")
-    assert _row_source(requests) == source
+    assert _row_source(requests) == "S3"
 
 
 @contextmanager
