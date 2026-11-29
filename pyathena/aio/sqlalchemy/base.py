@@ -264,6 +264,11 @@ class AthenaAioAdaptedConnection(AdaptedConnection):
         return self._connection.schema_name  # type: ignore[no-any-return]
 
     @property
+    def s3_staging_dir(self) -> str | None:
+        """The S3 staging directory of the wrapped connection."""
+        return self._connection.s3_staging_dir  # type: ignore[no-any-return]
+
+    @property
     def cursor_kwargs(self) -> dict[str, Any]:
         """The default cursor keyword arguments of the wrapped connection."""
         return self._connection.cursor_kwargs  # type: ignore[no-any-return]

@@ -488,6 +488,164 @@ class TestAthenaDialect:
             engine.dispose()
 
     @pytest.mark.parametrize(
+        ("query", "connection_kwargs", "table_kwargs", "expected", "unexpected"),
+        [
+            (
+                "s3_staging_dir=s3%3A%2F%2Furl-bucket%2F",
+                {"s3_staging_dir": "s3://conn-bucket/"},
+                {},
+                "LOCATION 's3://conn-bucket/analytics/events/'",
+                None,
+            ),
+            # Only the connection has a staging directory.
+            (
+                "work_group=primary",
+                {"s3_staging_dir": "s3://conn-bucket/"},
+                {},
+                "LOCATION 's3://conn-bucket/analytics/events/'",
+                None,
+            ),
+            (
+                "s3_staging_dir=s3%3A%2F%2Furl-bucket%2F",
+                {
+                    "s3_staging_dir": "s3://conn-bucket/",
+                    "cursor_kwargs": {"s3_staging_dir": "s3://cursor-bucket/"},
+                },
+                {},
+                "LOCATION 's3://cursor-bucket/analytics/events/'",
+                None,
+            ),
+            # An S3 Tables catalog on the connection takes managed storage.
+            (
+                "s3_staging_dir=s3%3A%2F%2Furl-bucket%2F",
+                {"s3_staging_dir": "s3://conn-bucket/", "catalog_name": "s3tablescatalog/tb"},
+                {"awsathena_tblproperties": {"table_type": "ICEBERG"}},
+                "CREATE TABLE events",
+                "LOCATION",
+            ),
+            (
+                "s3_staging_dir=s3%3A%2F%2Furl-bucket%2F&catalog_name=s3tablescatalog%2Ftb",
+                {"s3_staging_dir": "s3://conn-bucket/"},
+                {},
+                "CREATE EXTERNAL TABLE events",
+                None,
+            ),
+            # The location option comes before the connection's staging directory.
+            (
+                "location=s3%3A%2F%2Furl-location%2F",
+                {"s3_staging_dir": "s3://conn-bucket/"},
+                {},
+                "LOCATION 's3://url-location/analytics/events/'",
+                None,
+            ),
+        ],
+        ids=[
+            "connection_staging",
+            "connection_staging_only",
+            "cursor_kwargs_staging",
+            "connection_s3tables",
+            "url_s3tables",
+            "url_location",
+        ],
+    )
+    def test_create_table_follows_first_connection(
+        self, query, connection_kwargs, table_kwargs, expected, unexpected
+    ):
+        # GH-1499: a creator= connection can differ from the URL options. The
+        # DDL takes the base location and the catalog from the connection, as it
+        # already takes the default schema.
+        engine = create_engine(
+            f"awsathena+rest://athena.us-west-2.amazonaws.com/default?{query}",
+            creator=lambda: Connection(
+                region_name="us-west-2",
+                aws_access_key_id="access_key",
+                aws_secret_access_key="secret_key",
+                schema_name="analytics",
+                **connection_kwargs,
+            ),
+        )
+        table = Table("events", MetaData(), Column("id", types.Integer), **table_kwargs)
+        try:
+            with engine.connect():
+                pass
+            ddl = str(CreateTable(table).compile(engine))
+        finally:
+            engine.dispose()
+        assert expected in ddl
+        if unexpected is not None:
+            assert unexpected not in ddl
+
+    def test_create_table_before_and_after_first_connection(self):
+        # Before the engine connects, the URL gives the base, and compiling opens
+        # no connection. A connection without a staging directory gives none, even
+        # though the URL has one.
+        connections = []
+
+        def creator():
+            connections.append(
+                Connection(
+                    region_name="us-west-2",
+                    aws_access_key_id="access_key",
+                    aws_secret_access_key="secret_key",
+                    s3_staging_dir="",
+                    work_group="primary",
+                )
+            )
+            return connections[-1]
+
+        engine = create_engine(
+            "awsathena+rest://athena.us-west-2.amazonaws.com/default"
+            "?s3_staging_dir=s3%3A%2F%2Furl-bucket%2F",
+            creator=creator,
+        )
+        table = Table("events", MetaData(), Column("id", types.Integer))
+        try:
+            before = str(CreateTable(table).compile(engine))
+            assert connections == []
+            with engine.connect():
+                pass
+            with pytest.raises(sqlalchemy.exc.CompileError, match=r"\bs3_staging_dir\b"):
+                CreateTable(table).compile(engine)
+        finally:
+            engine.dispose()
+        assert "LOCATION 's3://url-bucket/default/events/'" in before
+
+    def test_create_table_takes_staging_dir_from_environment_when_connecting(self, monkeypatch):
+        # The connection reads AWS_ATHENA_S3_STAGING_DIR when it is created.
+        monkeypatch.setenv("AWS_ATHENA_S3_STAGING_DIR", "s3://env-a/")
+        engine = create_engine(
+            "awsathena+rest://access_key:secret_key@athena.us-west-2.amazonaws.com/default"
+        )
+        table = Table("events", MetaData(), Column("id", types.Integer))
+        try:
+            with engine.connect():
+                pass
+            monkeypatch.setenv("AWS_ATHENA_S3_STAGING_DIR", "s3://env-b/")
+            ddl = str(CreateTable(table).compile(engine))
+        finally:
+            engine.dispose()
+        assert "LOCATION 's3://env-a/default/events/'" in ddl
+
+    def test_first_connection_must_expose_staging_dir(self):
+        # A creator= connection exposes the cursor options that DDL reads.
+        connection = SimpleNamespace(
+            cursor=MagicMock,
+            close=lambda: None,
+            rollback=lambda: None,
+            schema_name="default",
+            catalog_name="AwsDataCatalog",
+            cursor_kwargs={},
+        )
+        engine = create_engine(
+            "awsathena+rest://athena.us-west-2.amazonaws.com/default", creator=lambda: connection
+        )
+        try:
+            with pytest.raises(AttributeError):
+                engine.connect()
+        finally:
+            engine.dispose()
+
+    @pytest.mark.parametrize(
         ("schema_name", "cursor_kwargs"),
         [("shared", {"schema_name": None}), ("shared", {"schema_name": ""}), (None, {})],
         ids=["cursor_kwargs_none", "cursor_kwargs_empty", "connection_none"],

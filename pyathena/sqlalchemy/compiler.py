@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import operator
-import os
 import re
 from collections.abc import Mapping
 from itertools import product
@@ -33,7 +32,6 @@ from sqlalchemy.sql.elements import (
 from sqlalchemy.sql.schema import Column
 from sqlalchemy.sql.selectable import CompoundSelect, ScalarSelect
 
-from pyathena.connection import Connection
 from pyathena.model import (
     AthenaFileFormat,
     AthenaPartitionTransform,
@@ -1491,29 +1489,8 @@ class AthenaDDLCompiler(DDLCompiler):
             text.append(")")
         return "\n".join(text)
 
-    @staticmethod
-    def _get_cursor_option(
-        connect_opts: Mapping[str, Any], name: str, connection_value: Any
-    ) -> Any:
-        """Return an option of the cursor that runs the statement.
-
-        The connection's ``cursor_kwargs`` override the connection's value, as
-        they do for the cursors that run SQLAlchemy statements.
-
-        Args:
-            connect_opts: The dialect connection options.
-            name: The cursor option name.
-            connection_value: The connection's value of the option.
-
-        Returns:
-            The value from ``cursor_kwargs``, or ``connection_value`` without one.
-        """
-        cursor_kwargs = cast(Mapping[str, Any], connect_opts.get("cursor_kwargs") or {})
-        return cursor_kwargs.get(name, connection_value)
-
-    @classmethod
-    def _is_s3_tables_catalog(cls, connect_opts: Mapping[str, Any]) -> bool:
-        """Return whether the connection targets an Amazon S3 Tables catalog.
+    def _is_s3_tables_catalog(self) -> bool:
+        """Return whether the engine's connections target an Amazon S3 Tables catalog.
 
         S3 Tables are queried by setting the connection ``catalog_name`` to
         ``s3tablescatalog/<table-bucket>`` and using the namespace as the table
@@ -1522,19 +1499,11 @@ class AthenaDDLCompiler(DDLCompiler):
         must be selected at the connection level. Such tables use managed
         storage, so their CREATE TABLE statement must omit the LOCATION clause.
 
-        Args:
-            connect_opts: The dialect connection options.
-
         Returns:
-            True if the cursor's ``catalog_name``, which ``cursor_kwargs`` can
-            override, names an S3 Tables catalog.
+            True if the dialect's ``default_catalog_name`` names an S3 Tables
+            catalog.
         """
-        if not connect_opts:
-            return False
-        catalog = (
-            cls._get_cursor_option(connect_opts, "catalog_name", connect_opts.get("catalog_name"))
-            or ""
-        )
+        catalog = cast("AthenaDialect", self.dialect).default_catalog_name or ""
         # Athena resolves catalog names case-insensitively.
         return catalog.lower().startswith(S3_TABLES_CATALOG_PREFIX)
 
@@ -1593,28 +1562,6 @@ class AthenaDDLCompiler(DDLCompiler):
                 "remove the dialect keyword argument `awsathena_location`"
             )
 
-    @classmethod
-    def _get_s3_staging_dir(cls, connect_opts: Mapping[str, Any]) -> str | None:
-        """Return the S3 staging directory of the cursor that runs the statement.
-
-        The connection falls back to the ``AWS_ATHENA_S3_STAGING_DIR``
-        environment variable when ``s3_staging_dir`` is not given, and
-        ``cursor_kwargs`` override the connection's value.
-
-        Args:
-            connect_opts: The dialect connection options.
-
-        Returns:
-            The staging directory, or ``None`` when the cursor has none.
-        """
-        s3_staging_dir = connect_opts.get("s3_staging_dir")
-        if s3_staging_dir is None:
-            s3_staging_dir = os.getenv(Connection._ENV_S3_STAGING_DIR)
-        return (
-            cast(str | None, cls._get_cursor_option(connect_opts, "s3_staging_dir", s3_staging_dir))
-            or None
-        )
-
     def _get_table_location(
         self, table: Table, dialect_opts: _DialectArgDict, connect_opts: Mapping[str, Any]
     ) -> str | None:
@@ -1622,11 +1569,11 @@ class AthenaDDLCompiler(DDLCompiler):
 
         The dialect keyword argument ``awsathena_location`` gives the location.
         Without it, the location is ``<base>/<schema>/<table>/``, where the base
-        is the ``location`` connection option or the S3 staging directory, and
-        the schema is the table's schema after the ``schema_translate_map``.
-        For a table left without a schema, or mapped to ``None``, it is the
-        dialect's default schema: the database that the engine's first
-        connection runs unqualified statements in.
+        is the ``location`` connection option or the dialect's
+        ``default_s3_staging_dir``, and the schema is the table's schema after
+        the ``schema_translate_map``. For a table left without a schema, or
+        mapped to ``None``, it is the dialect's default schema: the database
+        that the engine's first connection runs unqualified statements in.
         Before the engine connects, the dialect has no default schema, so a
         table left without a schema uses the ``schema_name`` of the connection
         options, taken from ``cursor_kwargs`` over the connection, or Athena's
@@ -1640,12 +1587,13 @@ class AthenaDDLCompiler(DDLCompiler):
         Returns:
             The location, or ``None`` when no option gives one.
         """
+        dialect = cast("AthenaDialect", self.dialect)
         if dialect_opts["location"]:
             location = cast(str, dialect_opts["location"])
             location += "/" if not location.endswith("/") else ""
-        elif connect_opts:
-            base_location = cast(str | None, connect_opts.get("location")) or (
-                self._get_s3_staging_dir(connect_opts)
+        else:
+            base_location = (
+                cast(str | None, connect_opts.get("location")) or dialect.default_s3_staging_dir
             )
             if not base_location:
                 return None
@@ -1658,15 +1606,11 @@ class AthenaDDLCompiler(DDLCompiler):
             # the same name.
             schema = (
                 schema
-                or self.dialect.default_schema_name
-                or self._get_cursor_option(
-                    connect_opts, "schema_name", connect_opts.get("schema_name")
-                )
+                or dialect.default_schema_name
+                or dialect._connect_cursor_option("schema_name", connect_opts.get("schema_name"))
                 or "default"
             )
             location = f"{base_location}{schema}/{table.name}/"
-        else:
-            location = None
         return location
 
     def _get_table_location_specification(
@@ -1679,7 +1623,8 @@ class AthenaDDLCompiler(DDLCompiler):
         else:
             if connect_opts:
                 raise exc.CompileError(
-                    "`location` or `s3_staging_dir` parameter is required in the connection string"
+                    "`location` or `s3_staging_dir` is required in the connection string "
+                    "or on the engine's connection"
                 )
             raise exc.CompileError(
                 "The location of the table should be specified "
@@ -1919,7 +1864,7 @@ class AthenaDDLCompiler(DDLCompiler):
         dialect_opts: _DialectArgDict = table.dialect_options["awsathena"]
         dialect = cast("AthenaDialect", self.dialect)
         connect_opts = dialect._connect_options
-        if self._is_s3_tables_catalog(connect_opts):
+        if self._is_s3_tables_catalog():
             # S3 Tables are managed Iceberg tables: ROW FORMAT, SERDEPROPERTIES,
             # STORED AS, and LOCATION are not accepted, so emit only TBLPROPERTIES.
             self._validate_s3_tables_create_table(dialect_opts, connect_opts)

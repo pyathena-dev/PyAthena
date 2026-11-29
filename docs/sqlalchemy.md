@@ -81,6 +81,7 @@ Without an explicit schema, reflection reads the database that statements run in
 This database is also the dialect's default schema (`Inspector.default_schema_name`), which an engine reads from its first connection.
 Later connections that run in another database do not change it.
 A `schema_translate_map` value of `None` qualifies tables with this name.
+`CREATE TABLE` reads the S3 staging directory and the catalog from the engine's first connection, as `default_s3_staging_dir` and `default_catalog_name`; a connection that `creator=` returns must expose `schema_name`, `s3_staging_dir`, `catalog_name`, and `cursor_kwargs` as a PyAthena connection does.
 Athena does not support primary key, foreign key, unique, or index constraints.
 Its `CREATE TABLE` syntax does not enforce `nullable=False`, and reflected columns report `nullable=True` and `autoincrement=False`.
 Iceberg strings do not preserve `CHAR` or `VARCHAR` length constraints; `CHAR` is not a supported Iceberg type.
@@ -221,7 +222,10 @@ location
   Description: Specifies the location of the underlying data in the Amazon S3 from which the table is created.
 
   Without this option, the location is `<base>/<schema>/<table>/`.
-  `<base>` is the `location` connection option or, when that option is not set, the S3 staging directory from the engine's connection options: `s3_staging_dir` in `cursor_kwargs` if given, otherwise the `s3_staging_dir` connection option, otherwise the `AWS_ATHENA_S3_STAGING_DIR` environment variable when the statement is compiled.
+  `<base>` is the `location` connection option or, when that option is not set, the dialect's `default_s3_staging_dir`.
+  Once the engine has connected, `default_s3_staging_dir` is the S3 staging directory of its first connection, which the connection's `cursor_kwargs` override; the connection read `AWS_ATHENA_S3_STAGING_DIR` when it was created.
+  This includes a connection that `creator=` or a `do_connect` event handler returns.
+  Before the engine first connects, it comes from the connection options: `s3_staging_dir` in `cursor_kwargs` if given, otherwise the `s3_staging_dir` connection option, otherwise the `AWS_ATHENA_S3_STAGING_DIR` environment variable when the statement is compiled.
   `<schema>` is the table's schema after the connection's `schema_translate_map` execution option is applied; for a table left without one, or mapped to `None`, it is the default schema described in [Reflection and identifiers](#reflection-and-identifiers).
   Before the engine first connects, a table left without a schema uses the `schema_name` connection option (which `cursor_kwargs` can override), or `default` when that is not set.
   Except for [Amazon S3 Tables](#amazon-s3-tables), which take no location, compiling `CREATE TABLE` raises `CompileError` when neither `location` nor an S3 staging directory is available.
@@ -500,7 +504,9 @@ Athena registers it as a catalog named `s3tablescatalog/<table-bucket>`, with th
 database.
 
 Athena does not accept a three-part `catalog.namespace.table` identifier in DDL, so select the catalog on the
-**connection** with `catalog_name` (or `cursor_kwargs`) and use the namespace as the table `schema`. Because S3
+**connection** with `catalog_name` (or `cursor_kwargs`) and use the namespace as the table `schema`.
+The dialect reads the catalog as `default_catalog_name`: from the engine's first connection once it has connected,
+and from the connection options before that. Because S3
 Tables use managed storage, the dialect omits the `LOCATION`, `ROW FORMAT`, and `STORED AS` clauses automatically.
 Tables must declare `awsathena_tblproperties={"table_type": "ICEBERG"}` (S3 Tables support only Iceberg), and
 `awsathena_location` must not be set — the dialect raises a compile-time error otherwise.

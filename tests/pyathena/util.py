@@ -23,6 +23,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock, patch
+from urllib.parse import parse_qsl
 from zoneinfo import ZoneInfo
 
 import pytest
@@ -1375,7 +1376,9 @@ def recording_engine(
         rows: Result rows that each ``execute()`` returns, as tuples of the
             values Athena returns. By default, a statement returns no rows.
         cursor_kwargs: The connection's ``cursor_kwargs``. The connection's
-            ``schema_name`` is ``default``, the URL database.
+            ``schema_name`` is ``default``, the URL database, and its
+            ``s3_staging_dir`` and ``catalog_name`` are those of the URL query,
+            as for a connection created from the URL.
         **kwargs: Additional keyword arguments for ``create_engine``.
 
     Returns:
@@ -1384,6 +1387,7 @@ def recording_engine(
     """
     calls = []
     counts = iter(rowcounts or ())
+    query_options = dict(parse_qsl(query))
 
     class RecordingCursor:
         description = None
@@ -1416,6 +1420,8 @@ def recording_engine(
         commit=lambda: None,
         rollback=lambda: None,
         schema_name="default",
+        s3_staging_dir=query_options.get("s3_staging_dir"),
+        catalog_name=query_options.get("catalog_name", "AwsDataCatalog"),
         cursor_kwargs=cursor_kwargs or {},
     )
     url = f"awsathena+rest://athena.us-west-2.amazonaws.com/default?{query}"

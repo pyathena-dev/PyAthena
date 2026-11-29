@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import logging
+import os
 import re
 from collections.abc import Mapping, MutableMapping
 from re import Pattern
@@ -26,6 +27,7 @@ from sqlalchemy.sql.compiler import (
 )
 
 import pyathena
+from pyathena.connection import Connection as AthenaConnection
 from pyathena.cursor import Cursor
 from pyathena.sqlalchemy.compiler import (
     AthenaDDLCompiler,
@@ -288,6 +290,9 @@ class AthenaDialect(DefaultDialect):
         self._explicit_engine_options = frozenset(
             name for name in self._URL_ENGINE_OPTIONS if name in kwargs
         )
+        # The cursor options of the engine's first connection, read in
+        # initialize(); None until the engine connects.
+        self._first_connection_options: dict[str, Any] | None = None
 
     @classmethod
     @override
@@ -384,6 +389,78 @@ class AthenaDialect(DefaultDialect):
     def _cursor_option(raw_connection: PoolProxiedConnection, name: str) -> Any:
         """Return a cursor option, letting ``cursor_kwargs`` override the connection default."""
         return raw_connection.cursor_kwargs.get(name, getattr(raw_connection, name))
+
+    def _connect_cursor_option(self, name: str, connection_value: Any) -> Any:
+        """Return a cursor option that the connection options give.
+
+        This is the value before the engine connects. The ``cursor_kwargs`` of
+        the connection options override the connection's value, as they do on
+        a connection.
+
+        Args:
+            name: The cursor option name.
+            connection_value: The connection options' value of the option.
+
+        Returns:
+            The value from ``cursor_kwargs``, or ``connection_value`` without one.
+        """
+        cursor_kwargs = cast(Mapping[str, Any], self._connect_options.get("cursor_kwargs") or {})
+        return cursor_kwargs.get(name, connection_value)
+
+    @override
+    def initialize(self, connection: Connection) -> None:
+        super().initialize(connection)
+        # SQLAlchemy calls this once per engine, on its first connection, as it
+        # does _get_default_schema_name(). A connection from creator= or a
+        # do_connect handler can differ from the connection options.
+        raw_connection = self._raw_connection(connection)
+        self._first_connection_options = {
+            name: self._cursor_option(raw_connection, name)
+            for name in ("s3_staging_dir", "catalog_name")
+        }
+
+    @property
+    def default_s3_staging_dir(self) -> str | None:
+        """The S3 staging directory of the cursors that run the engine's statements.
+
+        Once the engine has connected, it is the first connection's, which the
+        connection's ``cursor_kwargs`` override, read once as
+        ``default_schema_name`` is. Before that, it comes from the connection
+        options (the URL query and ``connect_args``), or from the
+        ``AWS_ATHENA_S3_STAGING_DIR`` environment variable when they give none.
+        An empty string disables it.
+
+        Returns:
+            The staging directory, or ``None`` when there is none.
+        """
+        if self._first_connection_options is not None:
+            return self._first_connection_options["s3_staging_dir"] or None
+        if not self._connect_options:
+            return None
+        s3_staging_dir = self._connect_options.get("s3_staging_dir")
+        if s3_staging_dir is None:
+            s3_staging_dir = os.getenv(AthenaConnection._ENV_S3_STAGING_DIR)
+        return self._connect_cursor_option("s3_staging_dir", s3_staging_dir) or None
+
+    @property
+    def default_catalog_name(self) -> str | None:
+        """The catalog of the cursors that run the engine's statements.
+
+        Once the engine has connected, it is the first connection's, which the
+        connection's ``cursor_kwargs`` override, read once as
+        ``default_schema_name`` is. Before that, it comes from the connection
+        options (the URL query and ``connect_args``).
+
+        Returns:
+            The catalog name, or ``None`` before the engine connects when the
+            connection options give none.
+        """
+        if self._first_connection_options is not None:
+            return cast(str | None, self._first_connection_options["catalog_name"])
+        return cast(
+            str | None,
+            self._connect_cursor_option("catalog_name", self._connect_options.get("catalog_name")),
+        )
 
     @classmethod
     def _reflection_schema(cls, raw_connection: PoolProxiedConnection, schema: str | None) -> str:
