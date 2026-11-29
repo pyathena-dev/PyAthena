@@ -556,13 +556,7 @@ class TestAthenaDialect:
         # already takes the default schema.
         engine = create_engine(
             f"awsathena+rest://athena.us-west-2.amazonaws.com/default?{query}",
-            creator=lambda: Connection(
-                region_name="us-west-2",
-                aws_access_key_id="access_key",
-                aws_secret_access_key="secret_key",
-                schema_name="analytics",
-                **connection_kwargs,
-            ),
+            creator=lambda: placeholder_connection(schema_name="analytics", **connection_kwargs),
         )
         table = Table("events", MetaData(), Column("id", types.Integer), **table_kwargs)
         try:
@@ -582,15 +576,7 @@ class TestAthenaDialect:
         connections = []
 
         def creator():
-            connections.append(
-                Connection(
-                    region_name="us-west-2",
-                    aws_access_key_id="access_key",
-                    aws_secret_access_key="secret_key",
-                    s3_staging_dir="",
-                    work_group="primary",
-                )
-            )
+            connections.append(placeholder_connection(s3_staging_dir="", work_group="primary"))
             return connections[-1]
 
         engine = create_engine(

@@ -1604,12 +1604,7 @@ class AthenaDDLCompiler(DDLCompiler):
             # The location of a table left without a schema, or mapped to None,
             # names the default schema; SQLAlchemy qualifies a None target with
             # the same name.
-            schema = (
-                schema
-                or dialect.default_schema_name
-                or dialect._connect_cursor_option("schema_name", connect_opts.get("schema_name"))
-                or "default"
-            )
+            schema = schema or dialect._ddl_schema_name
             location = f"{base_location}{schema}/{table.name}/"
         return location
 

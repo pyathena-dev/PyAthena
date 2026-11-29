@@ -81,7 +81,6 @@ Without an explicit schema, reflection reads the database that statements run in
 This database is also the dialect's default schema (`Inspector.default_schema_name`), which an engine reads from its first connection.
 Later connections that run in another database do not change it.
 A `schema_translate_map` value of `None` qualifies tables with this name.
-`CREATE TABLE` reads the S3 staging directory and the catalog from the same first connection, as `default_s3_staging_dir` and `default_catalog_name`.
 Athena does not support primary key, foreign key, unique, or index constraints.
 Its `CREATE TABLE` syntax does not enforce `nullable=False`, and reflected columns report `nullable=True` and `autoincrement=False`.
 Iceberg strings do not preserve `CHAR` or `VARCHAR` length constraints; `CHAR` is not a supported Iceberg type.
