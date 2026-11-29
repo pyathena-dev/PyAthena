@@ -4991,14 +4991,15 @@ class TestAioS3StreamedFile:
         first = asyncio.ensure_future(fail())
         try:
             assert await asyncio.to_thread(aborting.wait, EVENT_TIMEOUT)
-            second = asyncio.ensure_future(fail())
-            await asyncio.sleep(0.1)
+            # Returns at once, without waiting for the abort of the first.
+            with pytest.raises(ValueError, match="failed"):
+                await await_bounded(fail())
+            assert not first.done()
             release.set()
-            results = await await_bounded(asyncio.gather(first, second, return_exceptions=True))
+            with pytest.raises(ValueError, match="failed"):
+                await await_bounded(first)
         finally:
             release.set()
-        # Each exit raises the error of its block.
-        assert [type(r) for r in results] == [ValueError, ValueError]
         fs.core.abort_multipart_upload.assert_called_once()
 
     @forking
