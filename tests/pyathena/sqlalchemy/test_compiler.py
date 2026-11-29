@@ -882,6 +882,15 @@ class TestAthenaStatementCompiler:
                 "\nFROM events AS a"
             ), compiler.__name__
 
+    @pytest.mark.parametrize("value", ["FOR VERSION AS OF 2", False])
+    def test_time_travel_hint_ignores_caller_keyword_of_same_name(self, value):
+        table = Table("events", MetaData(), Column("id", Integer))
+        statement = select(table.c.id).with_hint(table, "FOR VERSION AS OF 1")
+        compiled = statement.compile(
+            dialect=self.dialect, compile_kwargs={"athena_time_travel_hint": value}
+        )
+        assert str(compiled).endswith("\nFROM events FOR VERSION AS OF 1")
+
     def test_time_travel_hint_of_alias_applies_schema_translate_map(self):
         engine, calls = recording_engine()
         alias = Table("events", MetaData(schema="logical"), Column("id", Integer)).alias("a")
