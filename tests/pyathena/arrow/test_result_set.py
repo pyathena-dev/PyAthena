@@ -287,14 +287,19 @@ class TestAthenaArrowResultSetResultStream:
         assert df.rows() == [(1, '{"a": 1}', 2**127 - 1, "1 day"), (None, None, None, None)]
 
     def test_fetches_nanosecond_values_as_text(self):
-        # As the row cursors fetch them, since Python holds no nanoseconds.
+        # As the row cursors fetch them, since Python holds no nanoseconds; maps stay
+        # key-value pairs.
         conn = placeholder_connection()
         cursor = conn.cursor(ArrowCursor)
+        ns_map = pa.map_(pa.string(), pa.timestamp("ns"))
         schema = pa.schema(
             [
                 ("ts", pa.timestamp("ns")),
                 ("tz", pa.timestamp("ns", tz="UTC")),
                 ("t", pa.list_(pa.time64("ns"))),
+                ("m", ns_map),
+                ("p", pa.map_(pa.string(), pa.int64())),
+                ("r", pa.run_end_encoded(pa.int32(), pa.time64("ns"))),
             ]
         )
         data = result_stream_data(
@@ -303,17 +308,36 @@ class TestAthenaArrowResultSetResultStream:
                 pa.array([1_704_164_645_123_456_789, None], pa.timestamp("ns")),
                 pa.array([1_704_164_645_500_000_000, None], pa.timestamp("ns", tz="UTC")),
                 pa.array([[1], None], pa.list_(pa.time64("ns"))),
+                pa.array([[("k", 1)], None], ns_map),
+                pa.array([[("k", 1)], []], pa.map_(pa.string(), pa.int64())),
+                pa.RunEndEncodedArray.from_arrays(
+                    pa.array([2], pa.int32()), pa.array([1], pa.time64("ns"))
+                ),
             ],
         )
-        columns = [("ts", "timestamp_ns"), ("tz", "timestamptz_ns"), ("t", "array")]
+        columns = [
+            ("ts", "timestamp_ns"),
+            ("tz", "timestamptz_ns"),
+            ("t", "array"),
+            ("m", "map"),
+            ("p", "map"),
+            ("r", "time_ns"),
+        ]
         with answered_result_stream(conn, columns, data):
             cursor.execute("SELECT 1", result_fetcher="GetQueryResultStream")
             table = cursor.as_arrow()
             rows = cursor.fetchall()
         assert table.schema == schema
         assert rows == [
-            ("2024-01-02 03:04:05.123456789", "2024-01-02 03:04:05.5+00", ["00:00:00.000000001"]),
-            (None, None, None),
+            (
+                "2024-01-02 03:04:05.123456789",
+                "2024-01-02 03:04:05.5+00",
+                ["00:00:00.000000001"],
+                [("k", "1970-01-01 00:00:00.000000001")],
+                [("k", 1)],
+                "00:00:00.000000001",
+            ),
+            (None, None, None, None, [], "00:00:00.000000001"),
         ]
 
     def test_fetches_rows_without_columns(self):

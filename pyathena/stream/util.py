@@ -18,14 +18,17 @@ from __future__ import annotations
 import uuid
 from collections.abc import Callable
 from decimal import Decimal
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 from pyathena.stream.decoder import (
     format_digits,
     format_interval,
     format_time_ns,
     format_time_tz,
+    format_timestamp_ns,
+    format_timestamptz_ns,
     get_decoder,
+    readable_type,
 )
 
 if TYPE_CHECKING:
@@ -121,15 +124,21 @@ def _normalize(array: Array, target: FrameLibrary) -> Array | None:
         of the types that are replaced.
     """
     import pyarrow as pa
+    import pyarrow.compute as pc
 
     t = pa.types
     data_type = array.type
     if t.is_dictionary(data_type):
-        # A dictionary whose values are replaced is decoded; another, such as one of
-        # ENUM text, is kept.
-        if _normalize(pa.nulls(0, data_type.value_type), target) is None:
+        return _normalize_dictionary(array, target)
+    if t.is_run_end_encoded(data_type):
+        # Polars does not read run-end encoding, nor pandas the values that Arrow
+        # keeps for itself alone, such as nanosecond times; Arrow keeps it unless its
+        # values are replaced.
+        if target == "arrow" and _normalize(pa.nulls(0, data_type.value_type), target) is None:
             return None
-        return _normalize(array.dictionary_decode(), target)
+        decoded = pc.run_end_decode(array)
+        normalized = _normalize(decoded, target)
+        return decoded if normalized is None else normalized
     if isinstance(data_type, pa.Bool8Type):
         return array.storage.cast(pa.bool_())
     if isinstance(data_type, pa.UuidType):
@@ -206,6 +215,38 @@ def _normalize(array: Array, target: FrameLibrary) -> Array | None:
             ),
             mask=_null_mask(array),
         )
+    return None
+
+
+def _normalize_dictionary(array: Array, target: FrameLibrary) -> Array | None:
+    """Replace a dictionary array that the target does not read as it is.
+
+    A dictionary is decoded when its values have a type that is replaced, and for
+    Polars when its values are not text, which Polars decodes itself; a NULL map
+    would otherwise be read as an empty one by Polars 1.39. pandas gets signed
+    indices, since pyarrow 22 does not convert unsigned ones to pandas.
+
+    Args:
+        array: The dictionary array.
+        target: The library whose frame is built from the array.
+
+    Returns:
+        The array, or None if it is kept, such as one of ENUM text.
+    """
+    import pyarrow as pa
+
+    t = pa.types
+    data_type = array.type
+    value_type = data_type.value_type
+    if _normalize(pa.nulls(0, value_type), target) is not None or (
+        target == "polars" and not (t.is_string(value_type) or t.is_large_string(value_type))
+    ):
+        decoded = array.dictionary_decode()
+        normalized = _normalize(decoded, target)
+        return decoded if normalized is None else normalized
+    if target == "pandas" and t.is_unsigned_integer(data_type.index_type):
+        index_type = {8: pa.int16(), 16: pa.int32()}.get(data_type.index_type.bit_width, pa.int64())
+        return array.cast(pa.dictionary(index_type, value_type, data_type.ordered))
     return None
 
 
@@ -317,6 +358,83 @@ def _list_parts(array: Array) -> tuple[Array, Array]:
 def _null_mask(array: Array) -> Array | None:
     """Get the mask of the NULL values of an array, or None without any."""
     return array.is_null() if array.null_count else None
+
+
+def column_values(array: Array) -> list[Any]:
+    """Read the values of a column of an Arrow table of the stream, for the fetch methods.
+
+    The values are those of ``to_pylist()``, with maps as lists of key-value tuples,
+    except the values of ``TIMESTAMP_NS``, ``TIMESTAMPTZ_NS``, and ``TIME_NS``, which
+    Python cannot hold: they are DuckDB's text, as the row cursors give them by
+    default, also in arrays, maps, and structs.
+
+    Args:
+        array: The array of a column of a table that :func:`normalize_table` made for
+            Arrow.
+
+    Returns:
+        The values.
+    """
+    import pyarrow as pa
+    import pyarrow.compute as pc
+
+    if pa.types.is_run_end_encoded(array.type):
+        array = pc.run_end_decode(array)
+    format_ = _nanosecond_formatter(array.type)
+    if format_ is None:
+        return cast(list[Any], array.to_pylist())
+    values = array.cast(readable_type(array.type)).to_pylist()
+    return [None if v is None else format_(v) for v in values]
+
+
+def _nanosecond_formatter(data_type: DataType) -> Callable[[Any], Any] | None:
+    """Get the function that writes the nanosecond values in a value as DuckDB's text.
+
+    Args:
+        data_type: The Arrow type of the values.
+
+    Returns:
+        The function, which receives a value that ``to_pylist()`` reads after a cast to
+        :func:`~pyathena.stream.decoder.readable_type`, never None; None if the type
+        holds no nanosecond values.
+    """
+    import pyarrow as pa
+
+    t = pa.types
+    if t.is_dictionary(data_type) or t.is_run_end_encoded(data_type):
+        return _nanosecond_formatter(data_type.value_type)
+    if t.is_timestamp(data_type) and data_type.unit == "ns":
+        return format_timestamp_ns if data_type.tz is None else format_timestamptz_ns
+    if t.is_time(data_type) and data_type.unit == "ns":
+        return format_time_ns
+    if t.is_list(data_type) or t.is_large_list(data_type) or t.is_fixed_size_list(data_type):
+        element = _nanosecond_formatter(data_type.value_type)
+        if element is None:
+            return None
+        format_element: Callable[[Any], Any] = element
+        return lambda values: [None if v is None else format_element(v) for v in values]
+    if t.is_struct(data_type):
+        fields = {
+            data_type.field(i).name: f
+            for i in range(data_type.num_fields)
+            if (f := _nanosecond_formatter(data_type.field(i).type)) is not None
+        }
+        if not fields:
+            return None
+        return lambda value: {
+            k: v if v is None or k not in fields else fields[k](v) for k, v in value.items()
+        }
+    if t.is_map(data_type):
+        key = _nanosecond_formatter(data_type.key_type) or _identity
+        item = _nanosecond_formatter(data_type.item_type) or _identity
+        if key is _identity and item is _identity:
+            return None
+        return lambda pairs: [(key(k), None if v is None else item(v)) for k, v in pairs]
+    return None
+
+
+def _identity(value: Any) -> Any:
+    return value
 
 
 def to_polars(table: Table, names: list[str]) -> pl.DataFrame:

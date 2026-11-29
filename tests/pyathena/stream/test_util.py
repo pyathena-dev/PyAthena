@@ -393,23 +393,66 @@ def test_to_polars_reads_128_bit_integers_in_nested_types():
 
 
 @pytest.mark.parametrize(
-    ("target", "expected"),
-    [("arrow", Decimal(2)), ("pandas", Decimal(2)), ("polars", _TWO)],
+    ("target", "expected_type", "expected"),
+    [
+        ("arrow", pa.decimal256(39, 0), Decimal(2)),
+        ("pandas", pa.decimal256(39, 0), Decimal(2)),
+        ("polars", pa.binary(16), _TWO),
+    ],
 )
-def test_normalize_table_decodes_dictionaries_of_replaced_types(target, expected):
+def test_normalize_table_decodes_dictionaries_of_replaced_types(target, expected_type, expected):
     values = _opaque("hugeint", pa.binary(16), [_TWO])
     column = pa.DictionaryArray.from_arrays(pa.array([0, None, 0], pa.int8()), values)
-    assert normalize_table(_table(column), target).column("c").to_pylist() == [
-        expected,
-        None,
-        expected,
-    ]
+    assert _column(normalize_table(_table(column), target)) == (
+        expected_type,
+        [expected, None, expected],
+    )
 
 
 @pytest.mark.parametrize("target", ["arrow", "pandas", "polars"])
-def test_normalize_table_keeps_other_dictionaries(target):
+def test_normalize_table_keeps_dictionaries_of_text(target):
     column = pa.array(["a", None, "a"]).dictionary_encode()
     assert normalize_table(_table(column), target).column("c").type == column.type
+
+
+@pytest.mark.parametrize(
+    ("target", "index_type"),
+    [("arrow", pa.uint8()), ("pandas", pa.int16()), ("polars", pa.uint8())],
+)
+def test_normalize_table_gives_pandas_signed_dictionary_indices(target, index_type):
+    # As DuckDB can send an ENUM; pyarrow 22 does not convert unsigned indices to pandas.
+    column = pa.DictionaryArray.from_arrays(pa.array([0, None], pa.uint8()), pa.array(["red"]))
+    assert _column(normalize_table(_table(column), target)) == (
+        pa.dictionary(index_type, pa.string()),
+        ["red", None],
+    )
+
+
+@pytest.mark.parametrize("target", ["arrow", "pandas", "polars"])
+def test_normalize_table_decodes_run_end_encoding(target):
+    # Kept for Arrow, which reads it; pandas fails on the nanoseconds of the time, and
+    # Polars does not read run-end encoding.
+    column = pa.RunEndEncodedArray.from_arrays(
+        pa.array([2, 3], pa.int32()), pa.array([1, None], pa.time64("ns"))
+    )
+    data_type, values = _column(normalize_table(_table(column), target))
+    expected_type = {
+        "arrow": column.type,
+        "pandas": pa.string(),
+        "polars": pa.time64("ns"),
+    }[target]
+    assert data_type == expected_type
+    if target == "pandas":
+        assert values == ["00:00:00.000000001", "00:00:00.000000001", None]
+
+
+def test_to_polars_keeps_null_maps_of_dictionaries():
+    maps = pa.array([None, []], pa.map_(pa.string(), pa.int32()))
+    column = pa.DictionaryArray.from_arrays(pa.array([0, 1], pa.int8()), maps)
+    values = to_polars(_table(column), ["c"])["c"].to_list()
+    # An empty map is [] in Polars 1 and {} in Polars 2.
+    assert values[0] is None
+    assert len(values[1]) == 0
 
 
 def test_to_polars_reads_128_bit_integers_in_dictionaries():
