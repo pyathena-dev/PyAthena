@@ -34,14 +34,16 @@ class TestAsyncS3FSCursor:
         # The values check that the cursor passes its converter to the result set too.
         assert result_set.fetchmany() == [(i,) for i in range(5)]
 
-    def test_arraysize_default(self, async_s3fs_cursor):
-        assert async_s3fs_cursor.arraysize == AthenaS3FSResultSet.DEFAULT_FETCH_SIZE
+    def test_arraysize_default(self, offline_connection):
+        with offline_connection.cursor(AsyncS3FSCursor) as async_s3fs_cursor:
+            assert async_s3fs_cursor.arraysize == AthenaS3FSResultSet.DEFAULT_FETCH_SIZE
 
-    def test_invalid_arraysize(self, async_s3fs_cursor):
-        async_s3fs_cursor.arraysize = 10000
-        assert async_s3fs_cursor.arraysize == 10000
-        with pytest.raises(ProgrammingError):
-            async_s3fs_cursor.arraysize = -1
+    def test_invalid_arraysize(self, offline_connection):
+        with offline_connection.cursor(AsyncS3FSCursor) as async_s3fs_cursor:
+            async_s3fs_cursor.arraysize = 10000
+            assert async_s3fs_cursor.arraysize == 10000
+            with pytest.raises(ProgrammingError):
+                async_s3fs_cursor.arraysize = -1
 
     def test_cancel(self, async_s3fs_cursor):
         query_id, future = async_s3fs_cursor.execute(
@@ -114,8 +116,9 @@ class TestAsyncS3FSCursor:
         """GH-1281: description() reads only the metadata of a CSV result (no AWS)."""
         assert_description_reads_only_metadata(AsyncS3FSCursor)
 
-    def test_closed(self, async_s3fs_cursor):
+    def test_closed(self, offline_connection):
         """GH-1207: a closed cursor rejects execute()."""
+        async_s3fs_cursor = offline_connection.cursor(AsyncS3FSCursor)
         async_s3fs_cursor.close()
 
         with pytest.raises(ProgrammingError):

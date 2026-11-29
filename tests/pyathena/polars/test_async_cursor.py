@@ -34,14 +34,16 @@ class TestAsyncPolarsCursor:
         result_set = future.result()
         assert len(result_set.fetchmany()) == 5
 
-    def test_arraysize_default(self, async_polars_cursor):
-        assert async_polars_cursor.arraysize == AthenaResultSet.DEFAULT_FETCH_SIZE
+    def test_arraysize_default(self, offline_connection):
+        with offline_connection.cursor(AsyncPolarsCursor) as async_polars_cursor:
+            assert async_polars_cursor.arraysize == AthenaResultSet.DEFAULT_FETCH_SIZE
 
-    def test_invalid_arraysize(self, async_polars_cursor):
-        async_polars_cursor.arraysize = 10000
-        assert async_polars_cursor.arraysize == 10000
-        with pytest.raises(ProgrammingError):
-            async_polars_cursor.arraysize = -1
+    def test_invalid_arraysize(self, offline_connection):
+        with offline_connection.cursor(AsyncPolarsCursor) as async_polars_cursor:
+            async_polars_cursor.arraysize = 10000
+            assert async_polars_cursor.arraysize == 10000
+            with pytest.raises(ProgrammingError):
+                async_polars_cursor.arraysize = -1
 
     @pytest.mark.parametrize(
         "async_polars_cursor",
@@ -339,8 +341,9 @@ class TestAsyncPolarsCursor:
         """GH-1281: description() reads only the metadata of a CSV result (no AWS)."""
         assert_description_reads_only_metadata(AsyncPolarsCursor)
 
-    def test_closed(self, async_polars_cursor):
+    def test_closed(self, offline_connection):
         """GH-1207: a closed cursor rejects execute()."""
+        async_polars_cursor = offline_connection.cursor(AsyncPolarsCursor)
         async_polars_cursor.close()
 
         with pytest.raises(ProgrammingError):

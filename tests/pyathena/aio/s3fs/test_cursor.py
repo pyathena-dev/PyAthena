@@ -49,8 +49,9 @@ class TestAioS3FSCursor:
         expected = {**cursor_kwargs, **execute_kwargs}
         assert {key: kwargs[key] for key in expected} == expected
 
-    async def test_closed(self, aio_s3fs_cursor):
+    async def test_closed(self, offline_connection):
         """GH-1207: a closed cursor rejects execute()."""
+        aio_s3fs_cursor = offline_connection.cursor(AioS3FSCursor)
         aio_s3fs_cursor.close()
 
         with pytest.raises(ProgrammingError):
