@@ -994,7 +994,7 @@ class S3Core:
         is copied with ``CopySourceIfMatch`` on the ETag that HeadObject
         reported, so that a replaced source fails the copy. A
         ``CopySourceIfMatch`` or ``CopySourceIfUnmodifiedSince`` of
-        ``params`` is sent instead. The tags are read and the annotations
+        ``params`` or ``request_kwargs`` is sent instead. The tags are read and the annotations
         listed now; :meth:`copy_object_annotation` reads each annotation
         after the upload completes. If the reported size fits in a single
         CopyObject request, nothing else is read and the plan says so.
