@@ -363,7 +363,7 @@ bucket_count
   Description: The number of buckets for bucketing your data.
   Used only when a column is clustered.
 
-  Value: Positive integer, or a string of ASCII decimal digits, the form that the connection string gives.
+  Value: Positive integer, or a string of ASCII decimal digits that gives one, the form that the connection string uses.
   `None` or an empty string leaves it unset; another value, including zero, raises `CompileError`.
 
   Example:
@@ -423,7 +423,7 @@ partition_transform
 - bucket
 - truncate
 
-  The name is matched case-insensitively; another value raises `CompileError`.
+  The name is matched case-insensitively; an empty value partitions by the column itself, and another name raises `CompileError`.
 
   Example:
 
@@ -438,7 +438,7 @@ partition_transform_bucket_count
   Only has an effect for ICEBERG tables and when partition is set to true and
   when the partition transform is set to 'bucket' for the column.
 
-  Value: Positive integer, or a string of ASCII decimal digits.
+  Value: Positive integer, or a string of ASCII decimal digits that gives one.
   Required for the 'bucket' transform; a missing or other value raises `CompileError`.
 
   Example:
@@ -454,7 +454,7 @@ partition_transform_truncate_length
   Only has an effect for ICEBERG tables and when partition is set to true and
   when the partition transform is set to 'truncate' for the column.
 
-  Value: Positive integer, or a string of ASCII decimal digits.
+  Value: Positive integer, or a string of ASCII decimal digits that gives one.
   Required for the 'truncate' transform; a missing or other value raises `CompileError`.
 
   Example:
