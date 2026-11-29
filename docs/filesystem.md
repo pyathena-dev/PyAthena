@@ -944,10 +944,10 @@ The writer does not invalidate the filesystem cache; call `fs.invalidate_cache()
 
 When an `S3File` wait for multipart creation is interrupted, it waits for any creation that has already started and recovers the successful response before aborting.
 It drops the buffer and closes the file before waiting, so a later close cannot upload the interrupted write, and a deferred commit raises `S3MultipartStateError`.
-A Ctrl-C during the blocking recovery wait does not stop it; it is raised once the cleanup finishes, and otherwise the original error is re-raised.
+A Ctrl-C during the blocking recovery wait does not stop it; it is raised once the upload is aborted, and otherwise the original error is re-raised.
 An additional interruption outside that wait can stop cleanup; once the upload identity is known, `discard()` can retry the abort.
 An abort failure retains the upload identity for `discard()` to retry.
-An abort answered with `NoSuchUpload`, such as after a completion that took effect although its response was lost, discards the write, since the upload no longer exists.
+An abort answered with `NoSuchUpload` discards the write, since the upload no longer exists; after a completion that took effect although it failed, such as one whose response was lost, the object holds the written data.
 A failed multipart `commit()` also closes the file without its buffered data and aborts the upload; a later `commit()` raises `S3MultipartStateError`.
 Cancelling an async buffered write through `asyncio.to_thread` still allows its writer thread to finish.
 

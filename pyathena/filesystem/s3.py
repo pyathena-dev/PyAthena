@@ -3435,10 +3435,11 @@ class S3FileSystem(AbstractFileSystem):
         annotations are copied onto the destination after the upload
         completes. A failed part or completion aborts the upload, and so does
         an interrupt, after the creation of the upload and the running part
-        copies, which then make no further attempt, have finished. Further
-        interrupts while the creation is waited for are suppressed; one while
-        the part copies are waited for or the upload is aborted stops the
-        cleanup, and the upload ID is logged. A failed annotation copy is
+        copies, which then make no further attempt, have finished. A further
+        interrupt while the creation is waited for does not stop that wait,
+        and is raised once the upload is aborted; one while the part copies
+        are waited for or the upload is aborted stops the cleanup, and the
+        upload ID is logged. A failed annotation copy is
         raised and leaves the destination in place. The annotations are
         copied, retries included, also once an enclosing stop scope, such as
         that of a batch operation, has been stopped, since the destination is

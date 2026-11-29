@@ -746,23 +746,23 @@ class _S3WriteSession:
         upload is aborted may be stored after it. The retries of the abort
         request itself are not stopped. An abort answered with
         ``NoSuchUpload`` finds the upload gone, such as after a completion
-        whose response was lost, and discards the write. An interrupt while a
-        running creation is waited for does not stop the wait, so that the
-        upload is recovered and aborted; it is raised once the abort ends.
-        Does nothing if the write is being or has been committed, or has been
-        discarded. Another call that is aborting the upload is waited for,
-        unless that call has ended without recording its outcome, as a second
-        interrupt can make it, in the calling thread or in a thread that has
-        ended; this call then takes the abort over. Finishes an abort begun
-        by :meth:`begin_abort`.
+        that took effect although it failed, and discards the write. An
+        interrupt while a running creation is waited for does not stop the
+        wait, so that the upload is recovered and aborted; it is raised once
+        the upload is aborted. Does nothing if the write is being or has been
+        committed, or has been discarded. Another call that is aborting the
+        upload is waited for, unless a second interrupt may have ended that
+        call before it recorded its outcome: interrupts reach the main thread
+        only, so this call takes the abort over from a call in the main
+        thread, in the calling thread, or in a thread that has ended.
+        Finishes an abort begun by :meth:`begin_abort`.
 
         Raises:
             BaseException: The failure of the abort request, or an interrupt
                 of the wait for the parts. The upload is then kept, and a later
                 call retries the abort.
             KeyboardInterrupt: The first interrupt of the wait for the
-                creation, once the abort has ended, raised from the failure
-                of the abort, if any.
+                creation, once the upload is aborted.
         """
         owned = False
         interrupt: KeyboardInterrupt | None = None
@@ -814,13 +814,13 @@ class _S3WriteSession:
                 # was discarded after.
                 self._failure = None
                 self._parts.clear()
-        except BaseException as e:
+        except BaseException:
             if owned:
                 with self._update():
                     self._state = _S3WriteState.ABORT_FAILED
                     self._abort_owner = None
-            if interrupt is not None and not isinstance(e, KeyboardInterrupt):
-                raise interrupt from e
+            # A failed abort raises its failure, which stops the caller as
+            # the interrupt would, and which the callers log with the upload.
             raise
         if interrupt is not None:
             raise interrupt
@@ -1187,18 +1187,26 @@ class _S3WriteSession:
         return interrupt
 
     def _abort_owner_gone(self) -> bool:
-        """Whether the call that is aborting the upload has ended; called with the lock held.
+        """Whether the call that is aborting the upload may have ended; called with the lock held.
 
         A call ends without recording its outcome only when a second
         interrupt stops its handling of the first, and interrupts reach the
-        main thread only. Such a call has ended if its thread is the calling
-        thread, which is not inside it, or has ended itself.
+        main thread only. The caller takes over from a call in the calling
+        thread, which is not inside it, and from one in a thread that has
+        ended. It also takes over from a call in the main thread when it runs
+        in another thread, since one write is not used by two threads at
+        once, so that call has ended.
 
         Returns:
             Whether the caller takes the abort over.
         """
         owner = self._abort_owner
-        return owner is None or owner is threading.current_thread() or not owner.is_alive()
+        return (
+            owner is None
+            or owner is threading.current_thread()
+            or owner is threading.main_thread()
+            or not owner.is_alive()
+        )
 
     def _stop_requests(self) -> None:
         """Cancel the requests that have not started, and stop the retries of the others.
