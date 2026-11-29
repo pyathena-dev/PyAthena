@@ -654,7 +654,7 @@ path. They look the version up as `info()` does: if HeadObject reports it missin
 as the `400 Bad Request` of a version ID that the bucket rejects, are raised.
 
 ```python
-fs = S3FileSystem(
+fs = s3_filesystem(
     connect(s3_staging_dir="s3://YOUR_S3_BUCKET/path/to/", region_name="us-west-2"),
     version_aware=True,
 )
@@ -750,7 +750,7 @@ default: `mkdir`/`makedirs` and `rmdir` raise `PermissionError` when they would
 create or delete a bucket. Pass the opt-in flags to enable them:
 
 ```python
-fs = S3FileSystem(
+fs = s3_filesystem(
     connect(s3_staging_dir="s3://YOUR_S3_BUCKET/path/to/", region_name="us-west-2"),
     allow_bucket_creation=True,
     allow_bucket_deletion=True,
@@ -800,8 +800,10 @@ Requests sent through `fs.core` do not invalidate the filesystem's cache: call
 `fs.invalidate_cache()` after a change, or make it through the filesystem.
 The keyword parameters of an operation are sent with the fields that it sets from its
 other arguments, such as the `Bucket` and `Key` of a path; a field given in both raises
-`TypeError`, except for the `CreateBucketConfiguration` of `create_bucket()` and the
-checksum configuration of a multipart upload, described below.
+`TypeError`, except for the `CreateBucketConfiguration` of `create_bucket()`, the
+checksum configuration of a multipart upload, described below, the retained fields of
+`replace_object_metadata()`, which the parameters replace, and the `Key` of
+`generate_presigned_url()` for a bucket path.
 
 ```python
 import boto3
@@ -911,7 +913,7 @@ create a directory bucket, pass its `Location` and `Bucket` in
 ### Multipart writer
 
 `S3MultipartWriter` provides synchronous multipart requests and part planning without fsspec.
-It is the writer used by `S3File`; applications can also construct it on an `S3Core`.
+It plans and sends the parts of the write session of `S3File` and `AioS3StreamedFile`; applications can also construct it on an `S3Core`.
 The constructor validates the destination and block size without sending a request.
 The caller owns the buffer and executor, collects part results in number order, and waits for running requests before completing or aborting.
 Serialize initiation and finalization; part requests can run in parallel after initiation.
@@ -958,7 +960,7 @@ It suppresses Ctrl-C during the blocking recovery wait and re-raises the origina
 An additional interruption outside that wait can stop cleanup; once the upload identity is known, `discard()` can retry the abort.
 An abort failure retains the upload identity for `discard()` to retry.
 A failed multipart `commit()` also closes the file without its buffered data and aborts the upload; a later `commit()` raises `S3MultipartStateError`.
-Cancelling an async buffered write through `asyncio.to_thread` still allows its writer thread to finish.
+Cancelling a buffered write of an `AioS3FileSystem` file still lets the filesystem thread that runs it finish.
 
 ### Multipart requests
 

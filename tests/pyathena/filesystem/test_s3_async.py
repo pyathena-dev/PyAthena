@@ -293,6 +293,15 @@ class TestAioS3FileSystem:
             await fs._cp_file("s3://bucket/src", "s3://bucket/dst")
         assert cache.get_lookup(S3Path("bucket", "dst"), {}) is None
 
+    def test_open_s3_additional_kwargs_none(self):
+        # GH-1528: see TestS3FileSystem.test_s3_additional_kwargs_none; the
+        # open() of the async filesystem builds its files itself.
+        fs = AioS3FileSystem(client=mock_client(), skip_instance_cache=True)
+        fs._sync_fs.s3_additional_kwargs = {"ServerSideEncryption": "AES256"}
+
+        with fs.open("s3://bucket/key", "rb", s3_additional_kwargs=None, size=0) as f:
+            assert f.s3_additional_kwargs["ServerSideEncryption"] == "AES256"
+
     @pytest.mark.asyncio
     async def test_cp_file_source_outgrown(self):
         # GH-1522: see TestS3FileSystem.test_cp_file_source_outgrown; the async
