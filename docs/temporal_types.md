@@ -17,7 +17,7 @@ The asynchronous and aio variants of each cursor return the same types as the cu
 `SparkCursor` and its variants are not covered.
 
 This page describes the results read from `GetQueryResults` and S3.
-The results read from `GetQueryResultStream` keep the types of the Arrow stream:
+The types of the results read from `GetQueryResultStream` come from the Arrow stream and depend on the cursor:
 see the stream converters in {ref}`api_converters` for the row cursors, and {ref}`result_stream_frames` for the Arrow, pandas, and Polars cursors.
 
 ## Types by Cursor
