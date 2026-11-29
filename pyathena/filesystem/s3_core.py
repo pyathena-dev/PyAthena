@@ -1067,11 +1067,10 @@ class S3Core:
         if annotation_directive not in ("COPY", "EXCLUDE"):
             raise ValueError(f"Invalid AnnotationDirective: {annotation_directive}.")
 
-        # The source is read with the copy-source parameters of the copy,
-        # and of the request_kwargs added to it.
-        source_params = self.copy_source_params({**self._request_kwargs, **params})
-        # The parameters of the copy, and the request_kwargs added to them.
-        given = self._request_kwargs.keys() | params.keys()
+        # The parameters of the copy, and the request_kwargs added to them;
+        # the source is read with their copy-source parameters.
+        given = {**self._request_kwargs, **params}
+        source_params = self.copy_source_params(given)
         _logger.debug(f"Head object to copy: {source.uri}")
         head = self.head_object(source, **self.operation_params("head_object", source_params))
         if head.content_length is None:
@@ -1136,7 +1135,7 @@ class S3Core:
         if (
             source.version_id in (None, "null")
             and head.etag
-            and given.isdisjoint({"CopySourceIfMatch", "CopySourceIfUnmodifiedSince"})
+            and given.keys().isdisjoint({"CopySourceIfMatch", "CopySourceIfUnmodifiedSince"})
         ):
             part_params["CopySourceIfMatch"] = head.etag
         return S3MultipartCopyPlan(
