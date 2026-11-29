@@ -361,7 +361,7 @@ for chunk in cursor.iter_chunks():
 ```
 
 With the chunksize option, the `as_polars` method still returns a single `polars.DataFrame`.
-It reads every chunk and concatenates them, so the whole result is loaded into memory:
+When the result is read in chunks, it concatenates the chunks that remain in the iterator that `iter_chunks()`, the fetch methods, `as_arrow()`, and `as_polars()` share, so calling it first on a result read in chunks loads the whole result into memory:
 
 ```python
 from pyathena import connect

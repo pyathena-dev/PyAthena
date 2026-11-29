@@ -210,6 +210,14 @@ The Arrow, pandas, and Polars cursors use no converter.
 Their tables and DataFrames keep the Arrow types of the stream, except the types that each cursor replaces as {ref}`result_stream_frames` lists: for example, `HUGEINT` becomes `decimal256(39, 0)` in the Arrow tables of `ArrowCursor` and `PandasCursor` and `Int128` in Polars, and `INTERVAL` stays an Arrow interval in `ArrowCursor` and becomes DuckDB's text in pandas and Polars.
 pandas converts its table as `pandas.read_parquet()` converts an `UNLOAD` result: without `dtype_backend`, for example, a `decimal256(39, 0)` or other decimal column holds `Decimal` objects, and an integer column with NULL becomes `float64`, which can differ between chunks.
 
+For a large result, the memory that a query holds depends on the cursor:
+
+- `Cursor`, `DictCursor`, and their variants keep the unread converted rows of one record batch, besides the list that a fetch returns, so iteration, `fetchone()`, and `fetchmany()` with a small size keep memory bounded, while `fetchall()` and a large `fetchmany()` build lists of every row they return.
+- `ArrowCursor` and its variants hold the whole result as an Arrow table, which `as_arrow()` returns, and also the table as the stream sent it, from which `as_polars()` builds a DataFrame; the two share the buffers of their values, except that a replaced type whose conversion writes new values, such as `HUGEINT` as `decimal256(39, 0)`, holds its values twice.
+- `PandasCursor`, `PolarsCursor`, and their variants without `chunksize` read the whole result into one Arrow table and build the DataFrame from it, so `PandasCursor` holds both while it converts. With `chunksize`, while the chunks are read one at a time, such as with `iter_chunks()`, the memory depends on the chunk size and on one record batch, whose size the service chooses, rather than on the size of the result; a call that returns a whole DataFrame, such as `PolarsCursor.as_polars()`, collects every remaining chunk.
+
+With `"GetQueryResults"`, `Cursor`, `DictCursor`, and their variants hold one page of up to `arraysize` rows at a time, while the pandas, Arrow, Polars, and S3FS cursors read every row before the first fetch.
+
 A connection can end in the middle of the stream without an error, so PyAthena compares the bytes read with the `Content-Length` of the response.
 After an interruption, it requests the rest of the stream with an HTTP `Range` header, and gives up with `OperationalError` after `RetryConfig.attempt` interruptions in a row without progress.
 A failed stream request raises `OperationalError`, except for the first request of a query under `"auto"` that IAM denies, as described above.
