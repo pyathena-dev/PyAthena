@@ -237,7 +237,7 @@ Rather than ignore them, a result set that reads its rows from `GetQueryResultSt
 - any read option that `execute()` passes to Polars.
 
 The error is raised after the query, since whether a query has managed query results is known only then.
-`result_fetcher="GetQueryResults"` reads such a query with the settings that apply to `GetQueryResults`; a read option that applies only to result files, such as pandas' `columns` for Parquet, still fails there.
+`result_fetcher="GetQueryResults"` reads such a query with the settings that apply to `GetQueryResults`; a read option that applies only to result files can still fail there, such as pandas' `columns` for Parquet.
 `ArrowCursor`, `PandasCursor`, `PolarsCursor`, and their variants ignore `result_set_type_hints` with every result fetcher, so the stream ignores them too.
 
 ## Cursor iteration
@@ -846,7 +846,7 @@ inside complex types are **kept as strings** unless `result_set_type_hints` is p
 This change avoids silent misconversion but means existing code that relied on the
 heuristic behavior may see string values where it previously saw integers or floats.
 
-This applies to the text of `GetQueryResults` and result files; values read from `GetQueryResultStream` keep their types without hints ({ref}`result-fetchers-stream`).
+This concerns the values converted from text, from `GetQueryResults` or result files; values read from `GetQueryResultStream` keep their types without hints ({ref}`result-fetchers-stream`).
 
 To restore typed conversion, pass `result_set_type_hints` with the appropriate type
 signatures for the affected columns.

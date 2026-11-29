@@ -20,7 +20,7 @@ This page lists the changes that can affect code written for PyAthena 4.x.
 ## A GetWorkGroup request per query
 
 A connection without `engine_version` now sends a `GetWorkGroup` request for every query, to the workgroup that the query targets, and needs the IAM action `athena:GetWorkGroup` for it.
-When the request is denied, the connection logs a warning on the `pyathena.connection` logger at every query and starts the query with the same requests as PyAthena 4.x, as for Athena engine version 3; the rows are then read as the engine that ran the query allows ({ref}`result-fetchers`).
+When the request is denied, the connection logs a warning on the `pyathena.connection` logger at every query and submits a query with the same parameters as PyAthena 4.x, as for Athena engine version 3; the rows are then read as the engine that ran the query allows ({ref}`result-fetchers`).
 Set `engine_version` to skip the request:
 
 ```python
