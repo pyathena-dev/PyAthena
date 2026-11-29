@@ -460,9 +460,9 @@ async with await fs.open_async("s3://my-bucket/data/file.bin", "rb") as f:
   and abort, also if the task is cancelled, and raises the cancellation after they end.
   A close while another task closes the file waits for that close, also if the task is
   cancelled, and raises its error, if any.
-- An unpickled file is an `AioS3StreamedFile` of the same filesystem, with the same
-  `max_workers`. Unpickling it looks up the object, which blocks; in a coroutine,
-  unpickle it in a thread, such as with `asyncio.to_thread()`.
+- An unpickled file is an `AioS3StreamedFile` with the same `max_workers`. Unpickling it
+  looks up the object, which can send a request and block; in a coroutine, unpickle it
+  in a thread, such as with `asyncio.to_thread()`.
 - A file opened for writing must be closed with `await f.close()` or an `async with`
   block. A file that is garbage collected before it is closed or its commit has begun
   is not committed: it emits a `ResourceWarning`, and its multipart upload is aborted.

@@ -177,7 +177,10 @@ time. Its `max_workers` argument is a deprecated alias of `batch_size`.
 size: at most `max_workers` ranges at a time, and no more than the request pool runs at
 once. The ranges of a wave are written in order before the next wave is read, so a
 download holds at most one wave of data, `max_workers` × the block size, apart from a
-range that a thread of the request pool has just read until its call returns. `cache_type`
+range that a thread of the request pool has just read until its call returns. A
+destination whose `write()` takes part of the data is given the rest again, and the
+callback counts what each write takes; a `write()` that takes nothing fails the download
+with `OSError`. `cache_type`
 and `cache_options` do not apply: no data cache reads the object. The range reads are
 conditional on the ETag, and the version, if any, of the object looked up when the
 download starts: an object replaced during the download fails it with `OSError`, unless
