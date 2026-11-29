@@ -964,9 +964,12 @@ class AioS3FileSystem(AsyncFileSystem):
         # string returns.
         source_is_str = isinstance(rpath, str)
         # The lookups of the check run at most as many at once as the
-        # downloads of a positive batch size, and as the thread pool, which
-        # runs the downloads. The batch size is checked with the downloads.
+        # downloads of a positive batch size, fsspec's default one included,
+        # and as the thread pool, which runs the downloads. The batch size is
+        # checked with the downloads.
         batch_size = kwargs.get("batch_size", self.batch_size)
+        if batch_size is None:
+            batch_size = _get_batch_size(nofiles=False)
         limit = self._sync_fs.max_workers
         if isinstance(batch_size, int) and batch_size > 0:
             limit = min(limit, batch_size)
@@ -1009,10 +1012,11 @@ class AioS3FileSystem(AsyncFileSystem):
                 The result of :meth:`_get_file`, or None for a directory, as
                 :meth:`_get_file` returns for it.
             """
-            # A file-like destination may not be hashable.
-            if not isfilelike(lp) and (rp, lp) in directories:
-                # As _get_file() creates it, without looking it up again.
-                os.makedirs(lp, exist_ok=True)
+            # A file-like or ignored destination may not be hashable.
+            if directories and not isfilelike(lp) and (rp, lp) in directories:
+                # In the thread pool, as _get_file() creates it, without
+                # looking it up again.
+                await self._thread_pool.run(os.makedirs, lp, exist_ok=True)
                 return None
             return await self._get_file(rp, lp, **file_kwargs)
 
