@@ -29,7 +29,7 @@ from pyathena.filesystem.s3_executor import (
     _S3PoolScope,
 )
 from pyathena.filesystem.s3_retry import retry_api_call
-from pyathena.util import RetryConfig, override, stop_retries_on
+from pyathena.util import RetryConfig, override, stop_retries_on, unstoppable_retries
 from tests.pyathena.util import (
     EVENT_TIMEOUT,
     OpcodeInterrupter,
@@ -1380,29 +1380,50 @@ class TestS3Executor:
 
     def test_map_interrupted_in_counts(self):
         # GH-1332 (B3): an interrupt of the waiting thread while it evaluates
-        # the counts predicate is raised, also after a failure was recorded.
-        pool = S3ThreadPool(1)
-        scope = _S3PoolScope(pool, 1)
+        # the counts predicate is raised, also without stop_on_failure. The
+        # waiting thread classifies the failure that the executor reports
+        # when it sees the future end before the callback that would
+        # classify it has run (GH-1472).
+        release = threading.Event()
         waiting = []
+
+        class LateCallbacks(Future):
+            def _invoke_callbacks(self):
+                def invoke():
+                    release.wait(EVENT_TIMEOUT)
+                    Future._invoke_callbacks(self)
+
+                threading.Thread(target=invoke, daemon=True).start()
+
+        class Rejecting(S3Executor):
+            @override
+            def submit(self, fn, *args, **kwargs):
+                future: Future[Any] = Future()
+                future.set_running_or_notify_cancel()
+                future.set_exception(RuntimeError("cannot start a thread"))
+                return future
+
+            @override
+            def shutdown(self, wait=True):
+                pass
 
         def counts(error):
             if threading.get_ident() in waiting:
                 raise KeyboardInterrupt
             return True
 
-        def call(i):
-            raise ValueError(i)
-
         def run():
             waiting.append(threading.get_ident())
-            return scope.map(call, range(1), stop_on_failure=False, counts=counts)
+            return Rejecting().map(str, range(1), stop_on_failure=False, counts=counts)
 
         try:
-            with pytest.raises(KeyboardInterrupt):
+            with (
+                mock.patch("pyathena.filesystem.s3_executor.Future", LateCallbacks),
+                pytest.raises(KeyboardInterrupt),
+            ):
                 call_bounded(run)
         finally:
-            shutdown_bounded(scope)
-            pool.shutdown()
+            release.set()
 
     @pytest.mark.asyncio
     async def test_map_async_deferred_cancellation_stops_batch(self):
@@ -1500,8 +1521,8 @@ class TestS3Executor:
         recorded = threading.Event()
         record = _S3Batch._record
 
-        def recording(batch, error):
-            record(batch, error)
+        def recording(batch, future, error):
+            record(batch, future, error)
             if error is not None:
                 recorded.set()
 
@@ -1530,8 +1551,8 @@ class TestS3Executor:
         recorded = {str(i): threading.Event() for i in range(3)}
         record = _S3Batch._record
 
-        def recording(batch, error):
-            record(batch, error)
+        def recording(batch, future, error):
+            record(batch, future, error)
             if error is not None:
                 recorded[str(error)].set()
 
@@ -1557,6 +1578,148 @@ class TestS3Executor:
         finally:
             shutdown_bounded(scope)
             pool.shutdown()
+
+    @pytest.mark.parametrize("failure", ["call", "executor"])
+    def test_map_classifies_each_failure_once(self, failure):
+        # GH-1472: the counts predicate is called once for each failure,
+        # whether the call raised it or the executor reported it.
+        classified = []
+
+        def counts(error):
+            classified.append(error)
+            return True
+
+        def call(i):
+            raise ValueError(i)
+
+        class Rejecting(S3Executor):
+            @override
+            def submit(self, fn, *args, **kwargs):
+                future: Future[Any] = Future()
+                future.set_running_or_notify_cancel()
+                future.set_exception(RuntimeError("cannot start a thread"))
+                return future
+
+            @override
+            def shutdown(self, wait=True):
+                pass
+
+        with S3ThreadPool(1) if failure == "call" else Rejecting() as executor:
+            result = call_bounded(
+                executor.map, call, range(3), stop_on_failure=False, counts=counts
+            )
+        assert classified == result.outcomes
+        assert result.failure is result.outcomes[0]
+
+    @pytest.mark.parametrize(
+        ("unstoppable", "expected"), [(False, [CancelledError] * 3), (True, [int] * 3)]
+    )
+    def test_map_in_stopped_scope(self, unstoppable, expected):
+        # GH-1472: a map in an enclosing stop scope that has been stopped
+        # starts no call, unless unstoppable_retries() clears the scope, as
+        # for a cleanup.
+        stop = threading.Event()
+        stop.set()
+        called = []
+
+        def call(i):
+            called.append(i)
+            return i
+
+        with (
+            S3ThreadPool(2) as pool,
+            stop_retries_on(stop),
+            unstoppable_retries() if unstoppable else contextlib.nullcontext(),
+        ):
+            result = call_bounded(
+                contextvars.copy_context().run, pool.map, call, range(3), stop_on_failure=False
+            )
+        assert [type(e) for e in result.outcomes] == expected
+        assert sorted(called) == ([0, 1, 2] if unstoppable else [])
+
+    def test_map_takes_no_item_after_failure(self):
+        # GH-1472: once a failure stops the batch, the map takes no further
+        # item, such as from a generator that lists them.
+        taken = []
+
+        class Inline(S3Executor):
+            @override
+            def submit(self, fn, *args, **kwargs):
+                future: Future[Any] = Future()
+                future.set_running_or_notify_cancel()
+                future.set_result(fn(*args, **kwargs))
+                return future
+
+            @override
+            def shutdown(self, wait=True):
+                pass
+
+        def items():
+            for i in range(3):
+                taken.append(i)
+                yield i
+
+        def call(i):
+            raise ValueError(i)
+
+        with pytest.raises(ValueError, match="0"):
+            call_bounded(Inline().map, call, items())
+        assert taken == [0]
+
+    def test_map_raises_items_error_after_failure(self):
+        # GH-1472: an error raised by iterating the items is raised, as an
+        # interrupt of the waiting thread is, also when the failure of a
+        # call has stopped the batch while the next item was being taken.
+        pool = S3ThreadPool(1)
+        taking = threading.Event()
+        recorded = threading.Event()
+        record = _S3Batch._record
+
+        def recording(batch, future, error):
+            record(batch, future, error)
+            if error is not None:
+                recorded.set()
+
+        def items():
+            yield 0
+            taking.set()
+            assert recorded.wait(EVENT_TIMEOUT)
+            raise LookupError("items")
+
+        def call(i):
+            # Fails once the map is taking the next item.
+            assert taking.wait(EVENT_TIMEOUT)
+            raise ValueError(i)
+
+        try:
+            with (
+                mock.patch.object(_S3Batch, "_record", recording),
+                pytest.raises(LookupError, match="items"),
+            ):
+                call_bounded(pool.map, call, items())
+        finally:
+            pool.shutdown()
+
+    @pytest.mark.parametrize("method", ["submit", "submit_to", "run", "run_shielded"])
+    def test_keyword_arguments_reach_callable(self, method):
+        # GH-1472: keyword arguments named like the parameters of the
+        # method, as a coroutine of AioS3FileSystem forwards them, reach the
+        # callable.
+        kwargs = {"fn": 1, "self": 2, "future": 3}
+
+        def target(*args, **kw):
+            return args, kw
+
+        with S3ThreadPool(1) as pool:
+            if method == "submit":
+                result = pool.submit(target, 0, **kwargs).result(EVENT_TIMEOUT)
+            elif method == "submit_to":
+                future: Future[Any] = Future()
+                pool.submit_to(future, target, 0, **kwargs)
+                result = future.result(EVENT_TIMEOUT)
+            else:
+                result = run_bounded(lambda: getattr(pool, method)(target, 0, **kwargs))
+        assert result == ((0,), kwargs)
 
     def test_map_interrupted_without_stop_on_failure(self):
         # GH-1332 (B3): an interrupt of the wait cancels the calls that have

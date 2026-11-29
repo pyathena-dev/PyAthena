@@ -26,7 +26,7 @@ from dataclasses import dataclass
 from multiprocessing import cpu_count
 from typing import Any, ClassVar, Generic, TypeVar, cast
 
-from pyathena.filesystem.s3_retry import stop_retries_on
+from pyathena.filesystem.s3_retry import retries_stopped, stop_retries_on
 from pyathena.filesystem.util import override
 
 T = TypeVar("T")
@@ -191,11 +191,13 @@ class S3MapResult(Generic[T]):
 class _S3Batch(Generic[ItemT, T]):
     """The calls of one map of :class:`S3Executor`, and the state that they share.
 
-    A call checks the stop of the batch before it starts, and records the
-    first failure that counts in its own thread, before that thread can take
-    another call, so that no call starts after the failure that stops the
-    batch, and the failure recorded is the first in the order the calls
-    ended.
+    A call checks the stop of the batch, and of the enclosing stop scopes,
+    before it starts, and records the first failure that counts in its own
+    thread, before that thread can take another call, so that no call starts
+    after the failure that stops the batch, and the failure recorded is the
+    first in the order the calls ended. Each failure is classified with
+    ``counts`` once, by whichever of the call, the done callback of its
+    future, and the waiting thread sees it first.
 
     Args:
         fn: The callable to run for each item.
@@ -224,6 +226,12 @@ class _S3Batch(Generic[ItemT, T]):
         self.stop = threading.Event()
         self._failure: BaseException | None = None
         self._lock = threading.Lock()
+        # The futures whose failure has been classified, and the lock held
+        # while one is classified, so that a thread that sees a failure
+        # being classified waits for the outcome instead of classifying it
+        # again.
+        self._classified: set[Future[T]] = set()
+        self._classifying = threading.Lock()
         # Set when every call has settled, or when a failure stops the
         # batch, so that the waiting thread waits for one future, which also
         # wakes it for a failure that is a cancellation.
@@ -236,22 +244,30 @@ class _S3Batch(Generic[ItemT, T]):
         self.futures: list[Future[T]] = []
 
     def submit(self, executor: S3Executor, items: Iterable[ItemT]) -> None:
-        """Submit a call for each item.
+        """Submit a call for each item, until a failure stops the batch.
 
         Args:
             executor: The executor that runs the calls.
             items: The items.
         """
         with stop_retries_on(self.stop):
-            for item in items:
+            iterator = iter(items)
+            # Takes no further item once a failure has stopped the batch,
+            # which then raises it.
+            while not self._stopped_by_failure():
+                try:
+                    item = next(iterator)
+                except StopIteration:
+                    break
                 with self._lock:
                     self._remaining += 1
-                self.futures.append(Future())
+                future: Future[T] = Future()
+                self.futures.append(future)
                 # Records the outcome when the future is set, before the
                 # thread that sets it takes another call, also of a call that
                 # the executor fails or cancels without running it.
-                self.futures[-1].add_done_callback(self._settled)
-                executor.submit_to(self.futures[-1], self._call, item)
+                future.add_done_callback(self._settled)
+                executor.submit_to(future, self._call, future, item)
         with self._lock:
             self._submitting = False
             ended = self._remaining == 0
@@ -293,7 +309,7 @@ class _S3Batch(Generic[ItemT, T]):
                 # Also here, since a future wakes its waiters before it runs
                 # the callback that records it; exception() would wait for a
                 # call that has not ended.
-                self._record(self._outcome(future))
+                self._record(future, self._outcome(future))
         if self._stopped_by_failure():
             raise cast(BaseException, self._failure)
         result = S3MapResult(
@@ -369,6 +385,7 @@ class _S3Batch(Generic[ItemT, T]):
         keep their outcomes until the cyclic garbage collector frees them.
         """
         self.futures.clear()
+        self._classified.clear()
 
     def _stop(self) -> list[Future[T]]:
         """Stop the batch and cancel the calls that have not started.
@@ -413,38 +430,44 @@ class _S3Batch(Generic[ItemT, T]):
         """
         return self._stop_on_failure and self._failure is not None
 
-    def _call(self, item: ItemT) -> T:
-        """Run the callable for an item unless the batch has stopped.
+    def _call(self, future: Future[T], item: ItemT) -> T:
+        """Run the callable for an item unless the batch or an enclosing stop scope has stopped.
+
+        The call runs in the context of the submitter, so the stop scopes
+        that enclose the map reach it, apart from those that
+        :func:`~pyathena.filesystem.s3_retry.unstoppable_retries` clears.
 
         Args:
+            future: The future that the outcome of the call resolves.
             item: The item.
 
         Returns:
             The return value of the callable.
 
         Raises:
-            CancelledError: If the batch has stopped before the call started.
+            CancelledError: If the batch or an enclosing stop scope has
+                stopped before the call started.
         """
-        if self.stop.is_set():
-            raise CancelledError
         try:
+            if self.stop.is_set() or retries_stopped():
+                raise CancelledError
             return self._fn(item)
         except BaseException as e:
-            self._record(e)
+            self._record(future, e)
             raise
 
     def _settled(self, future: Future[T]) -> None:
         """Record the failure of a call whose future has been set, as its done callback.
 
         A done callback must not raise, which would skip the callbacks after
-        it, such as the one that wakes an asyncio map, so an error of the
-        ``counts`` predicate is the failure.
+        it, such as the one that wakes an asyncio map, so an error that it
+        raises, such as one of the ``counts`` predicate, is the failure.
 
         Args:
             future: The future of the call.
         """
         try:
-            self._record(self._outcome(future))
+            self._record(future, self._outcome(future))
         except BaseException as e:
             self._latch(e)
         finally:
@@ -454,21 +477,34 @@ class _S3Batch(Generic[ItemT, T]):
             if ended:
                 self._end()
 
-    def _record(self, error: BaseException | None) -> None:
-        """Record the first failure that counts, and stop the batch with it if requested.
+    def _record(self, future: Future[T], error: BaseException | None) -> None:
+        """Classify the failure of a call once, and record it if it is the first that counts.
 
         A call records its own failure in its thread before its future is
         set; the done callback of the future records those that the executor
-        reports without running the call.
+        reports without running the call, unless the waiting thread has seen
+        the future end first. An error of the ``counts`` predicate is
+        recorded as the failure, and raised.
 
         Args:
-            error: The failure of a call, or None if it succeeded.
+            future: The future of the call.
+            error: The failure of the call, or None if it succeeded.
         """
         if error is None:
             return
-        if isinstance(error, Exception) and self._counts is not None and not self._counts(error):
-            return
-        self._latch(error)
+        with self._classifying:
+            if future in self._classified:
+                return
+            self._classified.add(future)
+            try:
+                counted = (
+                    not isinstance(error, Exception) or self._counts is None or self._counts(error)
+                )
+            except BaseException as e:
+                self._latch(e)
+                raise
+            if counted:
+                self._latch(error)
 
     def _latch(self, error: BaseException) -> None:
         """Record a failure unless one was recorded, and stop the batch with it if requested.
@@ -503,11 +539,14 @@ class S3Executor(metaclass=ABCMeta):
     Each submitted callable runs with a copy of the context variables of its
     submitter, so that the stop scopes of
     :func:`~pyathena.filesystem.s3_retry.stop_retries_on` reach the requests
-    that it makes.
+    that it makes. The callable and the future of :meth:`submit`,
+    :meth:`submit_to`, :meth:`run`, and :meth:`run_shielded` are
+    positional-only, so that every keyword argument, such as ``fn``, reaches
+    the callable.
     """
 
     @abstractmethod
-    def submit(self, fn: Callable[..., T], *args: Any, **kwargs: Any) -> Future[T]:
+    def submit(self, fn: Callable[..., T], /, *args: Any, **kwargs: Any) -> Future[T]:
         """Submit a callable for execution and return a Future.
 
         An implementation runs the callable in a copy of the submitter's
@@ -521,7 +560,7 @@ class S3Executor(metaclass=ABCMeta):
         """Shut down the executor, freeing any resources."""
         ...
 
-    async def run(self, fn: Callable[..., T], *args: Any, **kwargs: Any) -> T:
+    async def run(self, fn: Callable[..., T], /, *args: Any, **kwargs: Any) -> T:
         """Run a blocking call in the executor and wait for it.
 
         Cancelling the waiting task cancels a call that has not started. A
@@ -581,7 +620,7 @@ class S3Executor(metaclass=ABCMeta):
                 await asyncio.wait([waiter], timeout=1.0)
             raise
 
-    async def run_shielded(self, fn: Callable[..., T], *args: Any, **kwargs: Any) -> T:
+    async def run_shielded(self, fn: Callable[..., T], /, *args: Any, **kwargs: Any) -> T:
         """Run a blocking call that a cancellation of the waiting task does not stop.
 
         The call runs to its end, even if it has not started when the waiting
@@ -651,7 +690,9 @@ class S3Executor(metaclass=ABCMeta):
         if not waiter.cancelled():
             waiter.exception()
 
-    def submit_to(self, future: Future[T], fn: Callable[..., T], *args: Any, **kwargs: Any) -> None:
+    def submit_to(
+        self, future: Future[T], fn: Callable[..., T], /, *args: Any, **kwargs: Any
+    ) -> None:
         """Submit a callable whose outcome resolves a future of the caller.
 
         The caller creates the future before calling this method, so that it
@@ -692,15 +733,19 @@ class S3Executor(metaclass=ABCMeta):
         Every item is submitted at once, and the executor applies its own
         limit, such as the ``max_workers`` of a scope. Each call runs in a
         scope of :func:`~pyathena.filesystem.s3_retry.stop_retries_on` that the
-        stop of the batch ends.
+        stop of the batch ends. A call that has not started when an enclosing
+        stop scope of the map is stopped does not run, and its outcome is a
+        ``CancelledError``.
 
         With ``stop_on_failure``, the first failure that counts stops the
-        batch: the calls that have not started are cancelled, the running
-        ones make no further attempt, and the failure is raised once they
-        have ended. An interrupt of the waiting thread, such as
-        ``KeyboardInterrupt``, does the same whatever ``stop_on_failure`` is,
-        and is raised once the running calls have ended. A further interrupt
-        stops that wait; the running calls then end in the executor.
+        batch: no further item is taken, the calls that have not started are
+        cancelled, the running ones make no further attempt, and the failure
+        is raised once they have ended. An interrupt of the waiting thread,
+        such as ``KeyboardInterrupt``, or an error raised by iterating
+        ``items`` does the same whatever ``stop_on_failure`` is, and is raised
+        once the running calls have ended, also after a failure has stopped
+        the batch. A further interrupt stops that wait; the running calls then
+        end in the executor.
 
         A thread of a scope's pool that maps on that scope runs the calls
         itself. A thread of a bare :class:`S3ThreadPool` that maps on that
@@ -713,7 +758,8 @@ class S3Executor(metaclass=ABCMeta):
             stop_on_failure: Whether a failure that counts stops the batch.
             counts: Whether a failure counts, by default every one. A failure
                 that does not count neither stops the batch nor becomes
-                :attr:`S3MapResult.failure`.
+                :attr:`S3MapResult.failure`. It is called once for each
+                failure; an error that it raises is the failure, and counts.
 
         Returns:
             The outcomes of the calls.
@@ -861,7 +907,7 @@ class S3ThreadPool(S3Executor):
         S3ThreadPool._instances.add(self)
 
     @override
-    def submit(self, fn: Callable[..., T], *args: Any, **kwargs: Any) -> Future[T]:
+    def submit(self, fn: Callable[..., T], /, *args: Any, **kwargs: Any) -> Future[T]:
         """Schedule a blocking call in a thread of the pool.
 
         As with ``ThreadPoolExecutor``, the returned future can be cancelled
@@ -1060,7 +1106,7 @@ class _S3PoolScope(S3Executor):
         self._shutdown = False
 
     @override
-    def submit(self, fn: Callable[..., T], *args: Any, **kwargs: Any) -> Future[T]:
+    def submit(self, fn: Callable[..., T], /, *args: Any, **kwargs: Any) -> Future[T]:
         """Submit a call, which enters the pool once fewer than ``max_workers`` calls are there.
 
         As with ``ThreadPoolExecutor``, the returned future can be cancelled
