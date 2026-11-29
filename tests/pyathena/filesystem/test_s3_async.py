@@ -4981,10 +4981,11 @@ class TestAioS3StreamedFile:
         # upload does not send another abort, also when that one fails.
         block_size = S3Core.MULTIPART_UPLOAD_MIN_PART_SIZE
         aborting, release = threading.Event(), threading.Event()
+        released = []
 
         def abort_multipart_upload(*args, **kwargs):
             aborting.set()
-            release.wait(EVENT_TIMEOUT)
+            released.append(release.wait(EVENT_TIMEOUT))
             raise PermissionError("Access Denied")
 
         fs.core.abort_multipart_upload = mock.MagicMock(side_effect=abort_multipart_upload)
@@ -5007,6 +5008,8 @@ class TestAioS3StreamedFile:
                 await await_bounded(first)
         finally:
             release.set()
+        # Released by the test, not by the timeout of a blocked event loop.
+        assert released == [True]
         fs.core.abort_multipart_upload.assert_called_once()
 
     @forking
