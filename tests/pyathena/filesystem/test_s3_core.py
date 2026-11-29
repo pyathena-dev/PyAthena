@@ -188,7 +188,9 @@ class TestS3Core:
         # call or bound by a partial, from where the call found it, after the
         # previous attempt has read it to its end; a stream that cannot seek
         # is sent once.
-        client = boto3.client(
+        # A session of its own does not reuse a configuration that the default
+        # session loaded before the environment was isolated.
+        client = boto3.Session().client(
             "s3",
             region_name="us-east-1",
             aws_access_key_id="dummy",

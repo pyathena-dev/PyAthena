@@ -95,7 +95,7 @@ AWS_ATHENA_S3_TABLES_CATALOG=s3tablescatalog/your-table-bucket
 
 Each test process that runs a test using AWS creates its own namespace in the table bucket, named like its schema, and deletes it with any remaining tables at the end; with pytest-xdist that is each such worker, not the controller.
 The test identity needs `s3tables:CreateNamespace`, `s3tables:DeleteNamespace`, `s3tables:ListTables`, and `s3tables:DeleteTable` on the table bucket.
-A session that stops early leaves its namespace behind; `scripts/sweep_databases.py` removes such namespaces once they are more than one day old.
+A process that is killed, or whose removals fail, leaves its namespace behind; `scripts/sweep_databases.py` removes such namespaces once they are more than one day old.
 It also removes the database and namespace of a session still running after one day, if they are in the account, region, and table bucket that the sweep covers.
 
 The S3 Tables tests live in `tests/pyathena/sqlalchemy/test_base.py` and `tests/pyathena/test_glue.py` and run under `just test pyathena`, not the SQLAlchemy compliance-suite commands.
@@ -109,7 +109,7 @@ It runs only when a selected test uses AWS.
 Such tests under `tests/pyathena/` carry the `aws` mark, which pytest adds from the fixtures that a test requests, so `-m aws` selects them and `-m "not aws"` leaves them out.
 The SQLAlchemy compliance suites under `tests/sqlalchemy/` all use AWS and carry no mark.
 A test that reaches AWS without a cursor, engine, or filesystem fixture requests `aws_test_schema` with `@pytest.mark.usefixtures`.
-A selection without `aws` tests creates nothing, but nothing stops its tests from using the AWS credentials in the environment.
+A selection under `tests/pyathena/` without `aws` tests creates nothing, but nothing stops its tests from using the AWS credentials in the environment.
 
 Run the suites relevant to the change:
 

@@ -43,23 +43,33 @@ def pytest_collection_modifyitems(items):
 # part of the last test's teardown, where pytest-rerunfailures would rerun the
 # test and set up again on a failed removal.
 _session_cleanup = contextlib.ExitStack()
-# The error of a failed setup. pytest reuses it for every test that requests
-# the fixture, but pytest-rerunfailures clears it before a rerun, and the
-# setup is not tried again.
+# The outcome of the setup in this process. pytest forgets a session fixture's
+# result when it tears the fixture down with the last test, and before a rerun
+# of a test whose setup failed, so aws_test_schema can be called again; it
+# then neither sets up again nor tries a failed setup again.
+_set_up = False
 _setup_error: Exception | None = None
 
 
-@pytest.hookimpl(trylast=True)
+@pytest.hookimpl(wrapper=True)
 def pytest_sessionfinish(session):
     """Remove the resources that ``aws_test_schema`` created in this process.
 
-    It runs after pytest has torn down the fixtures that a stopped session
-    left, such as ``empty_table``, which drop their tables in the schema.
+    They are removed after the other implementations of the hook, including
+    pytest's teardown of the fixtures that a stopped session left, such as
+    ``empty_table``, which drop their tables in the schema, and even if one of
+    them fails.
 
     Args:
         session: The pytest session.
+
+    Yields:
+        Control to the other implementations of the hook.
     """
-    _session_cleanup.close()
+    try:
+        return (yield)
+    finally:
+        _session_cleanup.close()
 
 
 @pytest.fixture(scope="session")
@@ -70,7 +80,8 @@ def aws_test_schema():
     with pytest-xdist, that is each worker that gets such a test. The resources
     are removed when the session finishes, and those already created are
     removed at once when a later step fails; each removal runs even if an
-    earlier one fails. A failed setup is not tried again in the process.
+    earlier one fails. The setup runs at most once in the process, and a
+    failed setup is not tried again.
 
     Returns:
         The schema name.
@@ -78,9 +89,11 @@ def aws_test_schema():
     Raises:
         RuntimeError: If the setup failed before in this process.
     """
-    global _setup_error
+    global _set_up, _setup_error
     if _setup_error is not None:
         raise RuntimeError("The AWS test session setup failed.") from _setup_error
+    if _set_up:
+        return ENV.schema
     with contextlib.ExitStack() as cleanup:
         try:
             _create_s3tables_namespace()
@@ -95,6 +108,7 @@ def aws_test_schema():
             _setup_error = e
             raise
         _session_cleanup.push(cleanup.pop_all())
+    _set_up = True
     return ENV.schema
 
 
