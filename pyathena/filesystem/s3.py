@@ -3567,20 +3567,21 @@ class S3FileSystem(AbstractFileSystem):
         """
         max_workers = max_workers if max_workers else self.max_workers
         plan = self.core.plan_multipart_copy(source, destination, block_size, **kwargs)
+        # The requests of the plan are sent with its defaults, which already
+        # applied the directives, instead of those of the core.
+        core = self.core.with_request_kwargs(plan.request_kwargs)
         if plan.fits_single_request:
             # The size that the caller found, which may come from a cached
             # listing, was larger than the copied version, which fits in a
             # single CopyObject request.
             raise_if_stopped(f"copy {plan.source.uri} to {plan.destination.uri}")
-            self.core.copy_object(plan.source, plan.destination, **kwargs)
+            core.copy_object(plan.source, plan.destination, **kwargs)
             return
         with self._create_executor(max_workers=max_workers) as executor:
             # The requests run on the executor, so that an interrupt lets the
             # running ones finish and the upload be aborted.
             session = _S3WriteSession(
-                # The defaults of the plan, which already applied the
-                # directives, instead of those of the core.
-                self.core.with_request_kwargs(plan.request_kwargs),
+                core,
                 plan.destination,
                 executor,
                 block_size=block_size if block_size else self.core.MULTIPART_UPLOAD_MAX_PART_SIZE,
@@ -3621,7 +3622,7 @@ class S3FileSystem(AbstractFileSystem):
         # end also when an enclosing batch has stopped.
         with unstoppable_retries():
             for name in plan.annotations:
-                self.core.copy_object_annotation(
+                core.copy_object_annotation(
                     name,
                     plan.source,
                     plan.destination,
@@ -6285,7 +6286,6 @@ class S3File(AbstractBufferedFile):
         block = self.blocksize if self.blocksize > 0 else max(size, 1)
         window = min(self.max_workers, self.fs._request_pool.max_workers)
         path = S3Path(self.bucket, self.key, self.version_id)
-        read = functools.partial(self._get_range, path, core=self._request_core())
         wave = window * block
         result: S3MapResult[bytes] | None = None
         try:
@@ -6294,7 +6294,8 @@ class S3File(AbstractBufferedFile):
                 # Assigned within the try block, so that an interrupt right
                 # after the wave was read still drops its bodies.
                 result = self._executor.map(
-                    read,
+                    # Each wave is read with the parameters as they are now.
+                    functools.partial(self._get_range, path, core=self._request_core()),
                     [
                         (start, min(start + block, wave_end))
                         for start in range(wave_start, wave_end, block)

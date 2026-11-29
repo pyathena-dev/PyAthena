@@ -504,10 +504,7 @@ class _S3WriteSession:
         try:
             with stop_retries_on(self._stop):
                 self._executor.submit_to(
-                    creation,
-                    self._initiate,
-                    self._request_core(),
-                    self._params("create_multipart_upload"),
+                    creation, self._initiate, self._params("create_multipart_upload")
                 )
         except BaseException as e:
             # Recorded before the cancellation, which would record its own.
@@ -592,7 +589,7 @@ class _S3WriteSession:
             ValueError: If the part number is not the next one.
         """
         self._submit(
-            self._request_core().upload_part,
+            "upload_part",
             part_number=part_number,
             body=body,
             **self._params("upload_part"),
@@ -616,7 +613,7 @@ class _S3WriteSession:
             ValueError: If the part number is not the next one.
         """
         self._submit(
-            self._request_core().upload_part_copy,
+            "upload_part_copy",
             part_number=part_number,
             source=source,
             range_=range_,
@@ -862,14 +859,13 @@ class _S3WriteSession:
             return self._core
         return self._core.with_request_kwargs({**self._core.request_kwargs, **self._request_kwargs})
 
-    def _initiate(self, core: S3Core, params: Mapping[str, Any]) -> S3MultipartUpload:
+    def _initiate(self, params: Mapping[str, Any]) -> S3MultipartUpload:
         """Create the multipart upload unless the write has been stopped meanwhile.
 
         A creation that waited behind other requests of the executor checks
         the stop scopes of its context, as :meth:`_send_part` does.
 
         Args:
-            core: The core that sends the request (see :meth:`_request_core`).
             params: The explicit parameters of the request, sent as given.
 
         Returns:
@@ -881,15 +877,15 @@ class _S3WriteSession:
                 been stopped.
         """
         raise_if_stopped(f"create a multipart upload to {self._path.uri}")
-        self._upload = core.create_multipart_upload(self._path, **params)
+        self._upload = self._request_core().create_multipart_upload(self._path, **params)
         return self._upload
 
-    def _submit(self, fn: Callable[..., S3MultipartUploadPart], **kwargs: Any) -> None:
+    def _submit(self, method: str, **kwargs: Any) -> None:
         """Track a part request and schedule it.
 
         Args:
-            fn: The core method that sends the request, which is given the
-                upload.
+            method: The name of the core method that sends the request (see
+                :meth:`_send_part`).
             **kwargs: The arguments of the method, whose ``part_number`` must
                 be the next one.
 
@@ -920,7 +916,7 @@ class _S3WriteSession:
             self._next_part_number += 1
         try:
             with stop_retries_on(self._stop):
-                self._executor.submit_to(request, self._send_part, fn, **kwargs)
+                self._executor.submit_to(request, self._send_part, method, **kwargs)
         except BaseException as e:
             # Recorded before the cancellation, which would record its own.
             with self._lock:
@@ -932,9 +928,7 @@ class _S3WriteSession:
             request.cancel()
             raise
 
-    def _send_part(
-        self, fn: Callable[..., S3MultipartUploadPart], **kwargs: Any
-    ) -> S3MultipartUploadPart:
+    def _send_part(self, method: str, **kwargs: Any) -> S3MultipartUploadPart:
         """Send a part request unless the write has been stopped meanwhile.
 
         A part that waited behind other requests of the executor checks the
@@ -942,8 +936,9 @@ class _S3WriteSession:
         starts: the retry stop does not cover the first attempt.
 
         Args:
-            fn: The core method that sends the request, which is given the
-                upload.
+            method: The name of the core method that sends the request, such
+                as ``upload_part``, which is given the upload. It is sent
+                through :meth:`_request_core` as it is when the request runs.
             **kwargs: The arguments of the method.
 
         Returns:
@@ -955,8 +950,9 @@ class _S3WriteSession:
         """
         raise_if_stopped(f"upload part {kwargs['part_number']} to {self._path.uri}")
         self._writer._check_part_number(kwargs["part_number"])
-        # Read when the request runs, after the creation that set it.
-        return fn(upload=self._upload, **kwargs)
+        # The upload is read when the request runs, after the creation set it.
+        send = getattr(self._request_core(), method)
+        return cast(S3MultipartUploadPart, send(upload=self._upload, **kwargs))
 
     def _put_object(self, body: bytes | None) -> S3PutObject:
         """Send the PutObject request of :meth:`put` unless the write has been stopped.

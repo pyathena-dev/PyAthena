@@ -1540,11 +1540,10 @@ class AioS3FileSystem(AsyncFileSystem):
         plan = await self._thread_pool.run(
             self.core.plan_multipart_copy, source, destination, block_size, **kwargs
         )
+        # See S3FileSystem._copy_object_with_multipart_upload.
+        core = self.core.with_request_kwargs(plan.request_kwargs)
         if plan.fits_single_request:
-            # See S3FileSystem._copy_object_with_multipart_upload.
-            await self._thread_pool.run(
-                self.core.copy_object, plan.source, plan.destination, **kwargs
-            )
+            await self._thread_pool.run(core.copy_object, plan.source, plan.destination, **kwargs)
             return
 
         # The requests run in the request pool, not as tasks, which the
@@ -1552,8 +1551,7 @@ class AioS3FileSystem(AsyncFileSystem):
         # running. The completion and the abort, which wait for them, run in
         # the threads of the filesystem.
         session = _S3WriteSession(
-            # See S3FileSystem._copy_object_with_multipart_upload.
-            self.core.with_request_kwargs(plan.request_kwargs),
+            core,
             plan.destination,
             self._sync_fs._create_executor(max_workers=max_workers),
             block_size=block_size if block_size else self.core.MULTIPART_UPLOAD_MAX_PART_SIZE,
@@ -1625,7 +1623,7 @@ class AioS3FileSystem(AsyncFileSystem):
         # scope does not stop its annotation copies.
         with unstoppable_retries():
             await self._map_async(
-                lambda name: self.core.copy_object_annotation(
+                lambda name: core.copy_object_annotation(
                     name,
                     plan.source,
                     plan.destination,

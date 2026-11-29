@@ -934,7 +934,7 @@ treated as not passed. To create a directory bucket, pass its `Location` and `Bu
 ### Multipart writer
 
 `S3MultipartWriter` provides synchronous multipart requests and part planning without fsspec.
-It plans and sends the parts of the write session of `S3File` and `AioS3StreamedFile`; applications can also construct it on an `S3Core`.
+It plans the parts of the write session of `S3File` and `AioS3StreamedFile`, which sends them through `S3Core`; applications can also construct it on an `S3Core`.
 The constructor validates the destination and block size without sending a request.
 The caller owns the buffer and executor, collects part results in number order, and waits for running requests before completing or aborting.
 Serialize initiation and finalization; part requests can run in parallel after initiation.

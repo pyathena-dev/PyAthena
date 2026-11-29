@@ -70,6 +70,7 @@ from tests.pyathena.util import (
     mock_client,
     overlapping_calls,
     poll_until,
+    record_core_requests,
     retried,
     run_bounded,
     run_in_forked_child,
@@ -4734,6 +4735,10 @@ class TestAioS3StreamedFile:
         core.put_object = mock.MagicMock()
         # The mocked client has no operation model to select the parameters.
         core.operation_params = mock.MagicMock(side_effect=lambda method, params: dict(params))
+        # The requests of a file are sent through a copy of the core with the
+        # file's parameters as its request_kwargs (GH-1436), which reach the
+        # mocks above and are recorded with those request_kwargs.
+        fs.core_requests = record_core_requests(core)
         return fs
 
     @pytest.mark.asyncio
@@ -5008,7 +5013,12 @@ class TestAioS3StreamedFile:
         assert fs.core.get_object.call_args_list
         for call in fs.core.get_object.call_args_list:
             assert call.args[0] == S3Path("bucket", "key", "v1")
-            assert call.kwargs == {"RequestPayer": "requester"}
+            assert call.kwargs == {}
+        # GH-1436: the parameters are the request_kwargs of the core that
+        # sends each read, whose VersionId yields to that of the path.
+        reads = [r for name, r in fs.core_requests if name == "get_object"]
+        assert len(reads) == fs.core.get_object.call_count
+        assert all(r == {"VersionId": "v1", "RequestPayer": "requester"} for r in reads)
 
     @pytest.mark.asyncio
     async def test_garbage_collected_unclosed(self, fs):
@@ -5642,9 +5652,8 @@ class TestAioS3StreamedFile:
         async with await fs.open_async("s3://bucket/key", "wb", ContentType="text/plain") as f:
             await f.write(data)
 
-        fs.core.put_object.assert_called_once_with(
-            S3Path("bucket", "key"), data or None, ContentType="text/plain"
-        )
+        fs.core.put_object.assert_called_once_with(S3Path("bucket", "key"), data or None)
+        assert fs.core_requests == [("put_object", {"ContentType": "text/plain"})]
         fs.core.create_multipart_upload.assert_not_called()
 
     @pytest.mark.asyncio
@@ -5862,8 +5871,9 @@ class TestAioS3StreamedFile:
 
         assert fs.core.get_object.call_count == 4
         assert state["peak"] == 2
-        for c in fs.core.get_object.call_args_list:
-            assert c.kwargs == {"IfMatch": '"etag"'}
+        assert [r for name, r in fs.core_requests if name == "get_object"] == [
+            {"IfMatch": '"etag"'}
+        ] * 4
 
     @pytest.mark.parametrize(
         ("mode", "kwargs", "error"),
@@ -5900,7 +5910,8 @@ class TestAioS3StreamedFile:
         async with await fs.open_async("s3://bucket/key", "xb") as f:
             await f.write(b"abc")
 
-        fs.core.put_object.assert_called_once_with(S3Path("bucket", "key"), b"abc", IfNoneMatch="*")
+        fs.core.put_object.assert_called_once_with(S3Path("bucket", "key"), b"abc")
+        assert fs.core_requests == [("put_object", {"IfNoneMatch": "*"})]
 
     @pytest.mark.parametrize("size", [3, S3Core.MULTIPART_UPLOAD_MIN_PART_SIZE])
     @pytest.mark.asyncio
@@ -5927,7 +5938,9 @@ class TestAioS3StreamedFile:
             fs.core.put_object.assert_called_once()
             assert fs.core.put_object.call_args.args == (S3Path("bucket", "key"), b"aaab")
             # The rewritten object keeps the metadata of the existing one.
-            assert fs.core.put_object.call_args.kwargs["ContentType"] == "text/plain"
+            assert [r["ContentType"] for name, r in fs.core_requests if name == "put_object"] == [
+                "text/plain"
+            ]
             fs.core.upload_part_copy.assert_not_called()
         else:
             fs.core.put_object.assert_not_called()

@@ -22,7 +22,7 @@ from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, Mock, patch
 from urllib.parse import parse_qsl
 from zoneinfo import ZoneInfo
 
@@ -2005,6 +2005,53 @@ def answer_s3_requests(fs, answer):
     # A mock that replaced the core's call(), if any.
     vars(fs.core).pop("call", None)
     fs.core._client = AnsweringClient()
+
+
+def record_core_requests(core):
+    """Record the requests that copies of a core with mocked methods send.
+
+    ``core.with_request_kwargs()`` returns a copy of the core, as the real
+    one does, whose mocked methods record their name and the copy's
+    ``request_kwargs``, then call the mock; a method that is not mocked runs
+    on the copy, so its requests through ``call`` are recorded when ``call``
+    is mocked. A method called on the core itself is not recorded, so a
+    request that should carry inherited parameters and is sent without them
+    is missing from the record.
+
+    Args:
+        core: The ``S3Core`` whose request methods are mocks.
+
+    Returns:
+        The list of the method name and the ``request_kwargs`` of each
+        request, in the order they are sent.
+    """
+    requests = []
+    lock = threading.Lock()
+
+    def recording(name, mocked, derived):
+        def send(*args, **kwargs):
+            with lock:
+                requests.append((name, derived.request_kwargs))
+            return mocked(*args, **kwargs)
+
+        send.mocked = mocked
+        return send
+
+    def deriving(base):
+        def with_request_kwargs(request_kwargs):
+            derived = type(base).with_request_kwargs(base, request_kwargs)
+            for name, attr in list(vars(derived).items()):
+                # A mock of the core, or one that a copy already records.
+                mocked = attr if isinstance(attr, Mock) else getattr(attr, "mocked", None)
+                if mocked is not None:
+                    setattr(derived, name, recording(name, mocked, derived))
+            derived.with_request_kwargs = deriving(derived)
+            return derived
+
+        return with_request_kwargs
+
+    core.with_request_kwargs = deriving(core)
+    return requests
 
 
 def serve_s3_keys(fs, keys):

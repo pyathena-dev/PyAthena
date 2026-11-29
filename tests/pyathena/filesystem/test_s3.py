@@ -83,6 +83,7 @@ from tests.pyathena.util import (
     mock_client,
     overlapping_calls,
     poll_until,
+    record_core_requests,
     retried,
     run_in_forked_child,
     s3_copy_targets,
@@ -10363,10 +10364,9 @@ class TestS3File:
         ):
             setattr(fs.core, name, mock.MagicMock())
         # The requests of a file are sent through a copy of the core with the
-        # file's parameters as its request_kwargs (GH-1436); the copy is the
-        # core itself, so that the mocks above see its requests, and the
-        # parameters that each copy was given are recorded.
-        fs.core.with_request_kwargs = mock.MagicMock(return_value=fs.core)
+        # file's parameters as its request_kwargs (GH-1436), which reach the
+        # mocks above and are recorded with those request_kwargs.
+        fs.core_requests = record_core_requests(fs.core)
         # The request pool, whose scopes the files take by default.
         fs.max_workers = 4
         fs._request_pool = S3ThreadPool(fs.max_workers)
@@ -10511,7 +10511,9 @@ class TestS3File:
             f.s3_additional_kwargs["Metadata"]["k"] = "sent"
             assert f.details["metadata"] == {"k": "details"}
             f.write(b"d")
-        assert fs.core.with_request_kwargs.call_args.args[0]["Metadata"] == {"k": "sent"}
+        assert [r["Metadata"] for name, r in fs.core_requests if name == "put_object"] == [
+            {"k": "sent"}
+        ]
         assert looked_up["size"] == 3
         assert looked_up["metadata"] == {"k": "v"}
 
@@ -10621,11 +10623,11 @@ class TestS3File:
             assert all(a[1] == b[0] for a, b in itertools.pairwise(ranges))
         # Each copy is sent with the parameters of the file, which the core
         # adds to the request (GH-1436).
-        inherited = fs.core.with_request_kwargs.call_args_list
-        assert inherited
-        for c in inherited:
+        inherited = [r for name, r in fs.core_requests if name == "upload_part_copy"]
+        assert len(inherited) == len(copies)
+        for r in inherited:
             assert {
-                k: c.args[0][k]
+                k: r[k]
                 for k in (
                     "CopySourceIfMatch",
                     "ExpectedSourceBucketOwner",
@@ -11003,9 +11005,13 @@ class TestS3File:
         for c in fs.core.upload_part.call_args_list:
             assert {k for k in c.kwargs if k[0].isupper()} == set()
         assert fs.core.complete_multipart_upload.call_args.kwargs == {}
-        inherited = fs.core.with_request_kwargs.call_args_list
-        assert inherited
-        assert all(c.args[0] == kwargs for c in inherited)
+        assert [name for name, _ in fs.core_requests] == [
+            "create_multipart_upload",
+            "upload_part",
+            "upload_part",
+            "complete_multipart_upload",
+        ]
+        assert all(r == kwargs for _, r in fs.core_requests)
 
     def test_append_discard(self):
         # Rolling back an append aborts its multipart upload without the
@@ -11031,8 +11037,9 @@ class TestS3File:
         # GH-1436: through a core whose request_kwargs are the parameters of
         # the file, of which the core adds those that AbortMultipartUpload
         # accepts, and not the existing object's metadata.
+        assert [name for name, _ in fs.core_requests][-1] == "call"
         assert (
-            fs.core.with_request_kwargs.call_args.args[0].items()
+            fs.core_requests[-1][1].items()
             >= {
                 "RequestPayer": "requester",
                 "ExpectedBucketOwner": "123",
