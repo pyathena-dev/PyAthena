@@ -177,6 +177,11 @@ SELECT col_string FROM one_row_complex
 WHERE col_string = %(param)s OR col_string LIKE 'a%%'
 ```
 
+A string parameter is quoted for the engine that Athena parses the statement with.
+In Hive DDL statements, such as `CREATE EXTERNAL TABLE`, `ALTER TABLE`, and `SHOW TABLES`, a backslash, a single quote, a carriage return, a newline, and a tab are escaped with a backslash.
+In other statements, which Trino parses, a single quote is doubled and a backslash is kept as is.
+A `CREATE TABLE` statement that contains the word `AS` may be either `CREATE TABLE AS SELECT` or Hive DDL, so its string parameters are quoted for Trino, and a value with an odd number of backslashes before a single quote or at its end raises `ProgrammingError`.
+
 A `datetime` parameter is rendered as a `TIMESTAMP` literal that keeps its microseconds.
 A value without a sub-millisecond part is rendered with three fractional digits as a `timestamp(3)` literal, and any other value with six as a `timestamp(6)` literal.
 

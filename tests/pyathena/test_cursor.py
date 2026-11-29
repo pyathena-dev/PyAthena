@@ -569,6 +569,32 @@ class TestCursor:
         )
         assert cursor.fetchall() == [("a string",)]
 
+    def test_string_parameter_by_parsing_engine(self, cursor):
+        # Athena parses CREATE EXTERNAL TABLE with Hive even when it contains
+        # STORED AS, and SHOW VIEWS with Trino. A quote and a trailing backslash
+        # keep their value in the table property. SHOW VIEWS reads its pattern as
+        # a regular expression, which a trailing backslash makes invalid.
+        table_name = f"parameter_{uuid.uuid4().hex}"
+        table = f"{ENV.schema}.{table_name}"
+        value = "it's\\"
+        try:
+            cursor.execute(
+                f"""
+                CREATE EXTERNAL TABLE {table} (a STRING)
+                STORED AS PARQUET
+                LOCATION %(location)s
+                TBLPROPERTIES ('pyathena.value' = %(value)s)
+                """,
+                {"location": f"{ENV.s3_staging_dir}{ENV.schema}/{table_name}/", "value": value},
+            )
+            metadata = cursor.get_table_metadata(table_name, schema_name=ENV.schema)
+            assert metadata.table_properties["pyathena.value"] == value
+        finally:
+            cursor.execute(f"DROP TABLE IF EXISTS {table}")
+
+        cursor.execute(f"SHOW VIEWS IN {ENV.schema} LIKE %(pattern)s", {"pattern": "it's"})
+        assert cursor.fetchall() == []
+
     def test_query_with_parameter_qmark(self, cursor):
         cursor.execute(
             """
