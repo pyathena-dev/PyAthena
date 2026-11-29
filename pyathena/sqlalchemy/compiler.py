@@ -1367,67 +1367,91 @@ class AthenaDDLCompiler(DDLCompiler):
             return [self._get_property_specification(k, v) for k, v in properties.items()]
         return [properties]
 
+    def _get_table_option(
+        self, name: str, dialect_opts: _DialectArgDict, connect_opts: Mapping[str, Any]
+    ) -> Any:
+        """Return a table option: the table's ``awsathena_<name>``, else the connection's.
+
+        A table option that is unset or empty, such as ``""`` or ``{}``, falls back
+        to the connection option of the same name.
+
+        Args:
+            name: The option name without the ``awsathena_`` prefix.
+            dialect_opts: The table's ``awsathena_*`` dialect options.
+            connect_opts: The connection options, used for unset dialect options.
+
+        Returns:
+            The option value, or ``None`` when neither gives one.
+        """
+        return dialect_opts[name] or connect_opts.get(name)
+
+    def _get_positive_integer(self, name: str, value: Any) -> int:
+        """Convert an integer DDL option to the number written into the statement.
+
+        Args:
+            name: The option name to report in the error.
+            value: A positive ``int`` (not ``bool``), or a string of ASCII decimal
+                digits, the form that the connection URL gives.
+
+        Returns:
+            The positive integer.
+
+        Raises:
+            exc.CompileError: If the value is anything else, including ``None``.
+        """
+        if isinstance(value, str) and value.isascii() and value.isdigit():
+            number = int(value)
+        elif isinstance(value, int) and not isinstance(value, bool):
+            number = value
+        else:
+            number = 0
+        if number <= 0:
+            raise exc.CompileError(f"`{name}` must be a positive integer, not {value!r}")
+        return number
+
     def _get_bucket_count(
         self, dialect_opts: _DialectArgDict, connect_opts: Mapping[str, Any]
-    ) -> str | None:
-        if dialect_opts["bucket_count"]:
-            bucket_count = dialect_opts["bucket_count"]
-        elif connect_opts:
-            bucket_count = connect_opts.get("bucket_count")
-        else:
-            bucket_count = None
-        return cast(str, bucket_count) if bucket_count is not None else None
+    ) -> int | None:
+        """Return the number of buckets of a clustered table.
 
-    def _get_file_format(
-        self, dialect_opts: _DialectArgDict, connect_opts: Mapping[str, Any]
-    ) -> str | None:
-        if dialect_opts["file_format"]:
-            file_format = dialect_opts["file_format"]
-        elif connect_opts:
-            file_format = connect_opts.get("file_format")
-        else:
-            file_format = None
-        return cast(str | None, file_format)
+        A table ``awsathena_bucket_count`` that is set is used, and validated,
+        even when it is falsy; otherwise the connection's ``bucket_count`` is.
+
+        Args:
+            dialect_opts: The table's ``awsathena_*`` dialect options.
+            connect_opts: The connection options.
+
+        Returns:
+            The number of buckets, or ``None`` when neither option is set.
+
+        Raises:
+            exc.CompileError: If the option used is not a positive integer.
+        """
+        if dialect_opts["bucket_count"] is not None:
+            return self._get_positive_integer(
+                "awsathena_bucket_count", dialect_opts["bucket_count"]
+            )
+        if connect_opts.get("bucket_count") is not None:
+            return self._get_positive_integer("bucket_count", connect_opts["bucket_count"])
+        return None
 
     def _get_file_format_specification(
         self, dialect_opts: _DialectArgDict, connect_opts: Mapping[str, Any]
     ) -> str:
-        file_format = self._get_file_format(dialect_opts, connect_opts)
+        file_format = self._get_table_option("file_format", dialect_opts, connect_opts)
         text = []
         if file_format:
             text.append(f"STORED AS {file_format}")
         return "\n".join(text)
 
-    def _get_row_format(
-        self, dialect_opts: _DialectArgDict, connect_opts: Mapping[str, Any]
-    ) -> str | None:
-        if dialect_opts["row_format"]:
-            row_format = dialect_opts["row_format"]
-        elif connect_opts:
-            row_format = connect_opts.get("row_format")
-        else:
-            row_format = None
-        return cast(str | None, row_format)
-
     def _get_row_format_specification(
         self, dialect_opts: _DialectArgDict, connect_opts: Mapping[str, Any]
     ) -> str:
-        row_format = self._get_row_format(dialect_opts, connect_opts)
+        row_format = self._get_table_option("row_format", dialect_opts, connect_opts)
         text = []
         if row_format:
             text.append(f"ROW FORMAT {row_format}")
         return "\n".join(text)
-
-    def _get_serde_properties(
-        self, dialect_opts: _DialectArgDict, connect_opts: Mapping[str, Any]
-    ) -> str | dict[str, Any] | None:
-        if dialect_opts["serdeproperties"]:
-            serde_properties = dialect_opts["serdeproperties"]
-        elif connect_opts:
-            serde_properties = connect_opts.get("serdeproperties")
-        else:
-            serde_properties = None
-        return cast(str | None, serde_properties)
 
     def _get_serde_properties_specification(
         self, dialect_opts: _DialectArgDict, connect_opts: Mapping[str, Any]
@@ -1444,7 +1468,7 @@ class AthenaDDLCompiler(DDLCompiler):
             The WITH SERDEPROPERTIES clause, or an empty string if there are no
             properties.
         """
-        serde_properties = self._get_serde_properties(dialect_opts, connect_opts)
+        serde_properties = self._get_table_option("serdeproperties", dialect_opts, connect_opts)
         text = []
         if serde_properties:
             text.append("WITH SERDEPROPERTIES (")
@@ -1512,7 +1536,7 @@ class AthenaDDLCompiler(DDLCompiler):
             True if the ``table_type`` property is ``ICEBERG``, compared
             case-insensitively. Other properties do not affect the result.
         """
-        properties = self._get_table_properties(dialect_opts, connect_opts)
+        properties = self._get_table_option("tblproperties", dialect_opts, connect_opts)
         if not properties:
             return False
         if isinstance(properties, dict):
@@ -1648,28 +1672,6 @@ class AthenaDDLCompiler(DDLCompiler):
             )
         return "\n".join(text)
 
-    def _get_table_properties(
-        self, dialect_opts: _DialectArgDict, connect_opts: Mapping[str, Any]
-    ) -> dict[str, str] | str | None:
-        if dialect_opts["tblproperties"]:
-            table_properties = cast(str, dialect_opts["tblproperties"])
-        elif connect_opts:
-            table_properties = cast(str, connect_opts.get("tblproperties"))
-        else:
-            table_properties = None
-        return table_properties
-
-    def _get_compression(
-        self, dialect_opts: _DialectArgDict, connect_opts: Mapping[str, Any]
-    ) -> str | None:
-        if dialect_opts["compression"]:
-            compression = cast(str, dialect_opts["compression"])
-        elif connect_opts:
-            compression = cast(str, connect_opts.get("compression"))
-        else:
-            compression = None
-        return compression
-
     def _get_compression_property(
         self, dialect_opts: _DialectArgDict, connect_opts: Mapping[str, Any]
     ) -> str | None:
@@ -1690,8 +1692,8 @@ class AthenaDDLCompiler(DDLCompiler):
             The property name, or ``None`` if neither the file format nor the row
             format is set.
         """
-        file_format = self._get_file_format(dialect_opts, connect_opts)
-        row_format = self._get_row_format(dialect_opts, connect_opts)
+        file_format = self._get_table_option("file_format", dialect_opts, connect_opts)
+        row_format = self._get_table_option("row_format", dialect_opts, connect_opts)
         if not file_format and not row_format:
             return None
         if file_format and AthenaFileFormat.is_parquet(file_format):
@@ -1722,8 +1724,8 @@ class AthenaDDLCompiler(DDLCompiler):
         Returns:
             The TBLPROPERTIES clause, or an empty string if there are no properties.
         """
-        properties = self._get_table_properties(dialect_opts, connect_opts)
-        compression = self._get_compression(dialect_opts, connect_opts)
+        properties = self._get_table_option("tblproperties", dialect_opts, connect_opts)
+        compression = self._get_table_option("compression", dialect_opts, connect_opts)
         key = self._get_compression_property(dialect_opts, connect_opts) if compression else None
         if key and isinstance(properties, dict):
             properties = {k: v for k, v in properties.items() if str(k) != key}
@@ -1788,25 +1790,26 @@ class AthenaDDLCompiler(DDLCompiler):
         partition_transform = column_dialect_opts["partition_transform"]
 
         column_name = self.preparer.format_column(column)
-        transform_column = None
 
         partitions = []
 
         if partition_transform:
             if AthenaPartitionTransform.is_valid(partition_transform):
                 if partition_transform == AthenaPartitionTransform.PARTITION_TRANSFORM_BUCKET:
-                    bucket_count = column_dialect_opts["partition_transform_bucket_count"]
-                    if bucket_count:
-                        transform_column = f"{bucket_count}, {column_name}"
+                    bucket_count = self._get_positive_integer(
+                        "awsathena_partition_transform_bucket_count",
+                        column_dialect_opts["partition_transform_bucket_count"],
+                    )
+                    transform_column = f"{bucket_count}, {column_name}"
                 elif partition_transform == AthenaPartitionTransform.PARTITION_TRANSFORM_TRUNCATE:
-                    truncate_length = column_dialect_opts["partition_transform_truncate_length"]
-                    if truncate_length:
-                        transform_column = f"{truncate_length}, {column_name}"
+                    truncate_length = self._get_positive_integer(
+                        "awsathena_partition_transform_truncate_length",
+                        column_dialect_opts["partition_transform_truncate_length"],
+                    )
+                    transform_column = f"{truncate_length}, {column_name}"
                 else:
                     transform_column = column_name
-
-                if transform_column:
-                    partitions.append(f"\t{partition_transform}({transform_column})")
+                partitions.append(f"\t{partition_transform}({transform_column})")
         else:
             partitions.append(f"\t{column_name}")
 
@@ -1885,8 +1888,9 @@ class AthenaDDLCompiler(DDLCompiler):
             text.append(",\n".join(partitions))
             text.append(")")
 
-        bucket_count = self._get_bucket_count(dialect_opts, connect_opts)
-        if buckets and bucket_count:
+        # The bucket count is read, and validated, only for a clustered table.
+        bucket_count = self._get_bucket_count(dialect_opts, connect_opts) if buckets else None
+        if bucket_count:
             text.append("CLUSTERED BY (")
             text.append(",\n".join(buckets))
             text.append(f") INTO {bucket_count} BUCKETS")

@@ -1320,6 +1320,117 @@ class TestAthenaDDLCompiler:
             ")"
         ) in ddl
 
+    def _bucketed_ddl(self, table_kwargs, connect_opts, cluster=True):
+        """Compile CREATE TABLE for a table whose ``id`` column may be clustered."""
+        dialect = AthenaDialect()
+        dialect._connect_options = {"location": "s3://bucket/path/to/", **connect_opts}
+        table = Table(
+            "tbl",
+            MetaData(),
+            Column("id", Integer, awsathena_cluster=cluster),
+            **table_kwargs,
+        )
+        return str(CreateTable(table).compile(dialect=dialect))
+
+    @pytest.mark.parametrize(
+        ("table_kwargs", "connect_opts", "cluster", "expected"),
+        [
+            ({"awsathena_bucket_count": 4}, {}, True, ") INTO 4 BUCKETS"),
+            # The URL gives the connection option as a string of digits.
+            ({}, {"bucket_count": "08"}, True, ") INTO 8 BUCKETS"),
+            ({"awsathena_bucket_count": 4}, {"bucket_count": "8"}, True, ") INTO 4 BUCKETS"),
+            # The count of a table without clustered columns is not used.
+            ({}, {"bucket_count": "not a number"}, False, None),
+        ],
+        ids=["table", "connection", "table-over-connection", "unclustered"],
+    )
+    def test_create_table_bucket_count(self, table_kwargs, connect_opts, cluster, expected):
+        ddl = self._bucketed_ddl(table_kwargs, connect_opts, cluster)
+        if expected is None:
+            assert "CLUSTERED BY" not in ddl
+        else:
+            assert expected in ddl
+
+    @pytest.mark.parametrize(
+        ("table_kwargs", "connect_opts", "message"),
+        [
+            (
+                {"awsathena_bucket_count": "4 BUCKETS --"},
+                {},
+                "`awsathena_bucket_count` must be a positive integer, not '4 BUCKETS --'",
+            ),
+            # A count of zero is rejected instead of falling back to the connection's.
+            (
+                {"awsathena_bucket_count": 0},
+                {"bucket_count": "8"},
+                "`awsathena_bucket_count` must be a positive integer, not 0",
+            ),
+            (
+                {"awsathena_bucket_count": True},
+                {},
+                "`awsathena_bucket_count` must be a positive integer, not True",
+            ),
+            # str.isdigit() accepts it, but int() does not.
+            (
+                {"awsathena_bucket_count": "\u00b2"},
+                {},
+                "`awsathena_bucket_count` must be a positive integer, not '\u00b2'",
+            ),
+            (
+                {},
+                {"bucket_count": "4 BUCKETS --"},
+                "`bucket_count` must be a positive integer, not '4 BUCKETS --'",
+            ),
+        ],
+        ids=["table-text", "table-zero", "table-bool", "table-superscript", "connection-text"],
+    )
+    def test_create_table_rejects_invalid_bucket_count(self, table_kwargs, connect_opts, message):
+        with pytest.raises(exc.CompileError) as raised:
+            self._bucketed_ddl(table_kwargs, connect_opts)
+        assert str(raised.value) == message
+
+    @pytest.mark.parametrize(
+        ("transform", "option", "value", "expected"),
+        [
+            ("bucket", "partition_transform_bucket_count", 16, "bucket(16, id)"),
+            ("bucket", "partition_transform_bucket_count", "16", "bucket(16, id)"),
+            ("truncate", "partition_transform_truncate_length", "4", "truncate(4, id)"),
+            ("bucket", "partition_transform_bucket_count", "16) --", None),
+            ("bucket", "partition_transform_bucket_count", None, None),
+            ("truncate", "partition_transform_truncate_length", 0, None),
+        ],
+        ids=["bucket-int", "bucket-string", "truncate", "bucket-text", "bucket-unset", "zero"],
+    )
+    def test_create_iceberg_table_partition_transform_argument(
+        self, transform, option, value, expected
+    ):
+        table = Table(
+            "tbl",
+            MetaData(),
+            Column(
+                "id",
+                Integer,
+                awsathena_partition=True,
+                awsathena_partition_transform=transform,
+                **{f"awsathena_{option}": value},
+            ),
+            awsathena_location="s3://bucket/path/to/",
+            awsathena_tblproperties={"table_type": "ICEBERG"},
+        )
+        if expected is not None:
+            assert f"PARTITIONED BY (\n\t{expected}\n)" in str(
+                CreateTable(table).compile(dialect=AthenaDialect())
+            )
+        else:
+            # Before, an invalid argument was copied into the statement and a
+            # missing or zero one dropped the partition column.
+            with pytest.raises(exc.CompileError) as raised:
+                CreateTable(table).compile(dialect=AthenaDialect())
+            assert str(raised.value) == (
+                "(in table 'tbl', column 'id'): "
+                f"`awsathena_{option}` must be a positive integer, not {value!r}"
+            )
+
     def test_create_table_renders_hive_struct_syntax(self):
         ddl = self._ddl(
             Column("id", Integer),
