@@ -70,7 +70,7 @@ from pyathena.filesystem.s3_retry import (
     raise_if_stopped,
     unstoppable_retries,
 )
-from pyathena.filesystem.s3_writer import _S3WriteSession
+from pyathena.filesystem.s3_writer import _S3WriteSession, _S3WriteState
 from pyathena.filesystem.util import override, user_agent_extra
 
 if TYPE_CHECKING:
@@ -4771,8 +4771,8 @@ class S3FileSystem(AbstractFileSystem):
         if prefix is not None and s3_path.is_directory_bucket and not prefix.endswith("/"):
             # The directory of the key, or the whole bucket for a key
             # without one.
-            directory, _, _ = prefix.rpartition("/")
-            prefix = f"{directory}/" if directory else None
+            directory, separator, _ = prefix.rpartition("/")
+            prefix = directory + separator if separator else None
         return [
             upload
             for page in self.core.list_multipart_uploads(s3_path.bucket, prefix=prefix)
@@ -6078,7 +6078,8 @@ class S3File(AbstractBufferedFile):
             try:
                 self._session.abort()
             finally:
-                if self._session.multipart:
+                # Not for a committed write, whose upload the abort leaves.
+                if self._session.multipart and self._session.state is not _S3WriteState.COMPLETED:
                     self.fs._invalidate_upload_listings(S3Path(self.bucket, self.key))
 
     def _lookup_kwargs(self) -> dict[str, Any]:

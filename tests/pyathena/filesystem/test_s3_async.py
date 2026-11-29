@@ -129,6 +129,47 @@ def release_blocked_waits():
 
 @pytest.mark.usefixtures("release_blocked_waits")
 class TestAioS3FileSystem:
+    @pytest.mark.parametrize(
+        ("bucket", "evicted"), [("b--usw2-az1--x-s3", True), ("bucket", False)]
+    )
+    async def test_upload_invalidates_directory_bucket_listing(self, bucket, evicted):
+        # GH-1527: as TestS3FileSystem.test_upload_invalidates_directory_bucket_listing,
+        # the async file invalidates the listings above its upload in a
+        # directory bucket once the creation has succeeded and once the abort
+        # after a failed commit has been sent.
+        fs = AioS3FileSystem(
+            key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
+        )
+        fs.core.MULTIPART_UPLOAD_MIN_PART_SIZE = 4
+        fs.core.MULTIPART_UPLOAD_MAX_PART_SIZE = 8
+        cache = fs._sync_fs._listing_cache
+        listing = [S3Object.directory(bucket, "dir/upload")]
+
+        def call(method, **request):
+            if method.__name__ == "create_multipart_upload":
+                return {"Bucket": bucket, "Key": request["Key"], "UploadId": "u1"}
+            if method.__name__ == "upload_part":
+                return {"ETag": '"e"'}
+            if method.__name__ == "complete_multipart_upload":
+                raise PermissionError("Access Denied")
+            return {}
+
+        fs.core.call = mock.MagicMock(side_effect=call)
+        cache.put_listing(f"{bucket}/dir", "/", listing)
+        file = await fs.open_async(f"s3://{bucket}/dir/upload/key", "wb", block_size=4)
+        await file.write(b"abcdefgh")
+        await file.flush()
+        assert (cache.get_listing(f"{bucket}/dir", "/") is None) is evicted
+        cache.put_listing(f"{bucket}/dir", "/", listing)
+        with pytest.raises(PermissionError):
+            await file.close()
+        assert (cache.get_listing(f"{bucket}/dir", "/") is None) is evicted
+        assert [
+            c.kwargs["UploadId"]
+            for c in fs.core.call.call_args_list
+            if c.args[0].__name__ == "abort_multipart_upload"
+        ] == ["u1"]
+
     @staticmethod
     async def _multipart_copy(release, fs=None, **kwargs):
         # max_workers=1 runs the stubbed requests in a deterministic order.

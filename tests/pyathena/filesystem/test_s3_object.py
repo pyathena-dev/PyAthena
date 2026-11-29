@@ -23,7 +23,10 @@ from pyathena.filesystem.s3_object import (
     S3DeletedObject,
     S3DeleteError,
     S3DeleteObject,
+    S3DeleteResult,
     S3ListMultipartUploadsPage,
+    S3ListObjectsPage,
+    S3ListObjectVersionsPage,
     S3Metadata,
     S3MultipartUpload,
     S3MultipartUploadPart,
@@ -215,15 +218,19 @@ class TestS3Object:
         backing["k"] = "changed"
         assert actual["metadata"] == {"k": "v"}
 
-    @pytest.mark.parametrize(
-        "build", [S3Object, lambda: S3Object.fromkeys(["x"])], ids=["empty", "fromkeys"]
-    )
-    def test_init_without_response(self, build):
-        # GH-1527: an object without a response, as a dictionary has.
-        actual = build()
+    def test_init_without_response(self):
+        # GH-1527: S3Object() and fromkeys() work, with the fields that the
+        # constructor sets for an empty response.
+        defaults = {
+            "content_length": 0,
+            "name": None,
+            "size": 0,
+            "storage_class": S3StorageClass.S3_STORAGE_CLASS_STANDARD,
+        }
+        assert S3Object() == defaults
+        actual = S3Object.fromkeys(["x"], "v")
         assert isinstance(actual, S3Object)
-        assert actual["size"] == 0
-        assert actual.storage_class == S3StorageClass.S3_STORAGE_CLASS_STANDARD
+        assert actual == {**defaults, "x": "v"}
 
     def test_to_api_repr_copies_metadata(self):
         # GH-1527: the parameters do not share the metadata of the entry.
@@ -814,6 +821,27 @@ _FIELD_NAMES = {
 
 
 @pytest.mark.parametrize(
+    ("model", "result_key"),
+    [
+        pytest.param(S3Metadata, None, id="head_object"),
+        pytest.param(S3PutObject, None, id="put_object"),
+        pytest.param(S3CopyObject, "CopyObjectResult", id="copy_object"),
+        pytest.param(S3CompleteMultipartUpload, None, id="complete_multipart_upload"),
+    ],
+)
+def test_checksums(model, result_key):
+    # GH-1383: the checksums and the checksum type that botocore defines for
+    # the response of each operation.
+    result = {key: f"value of {key}" for key in _CHECKSUMS}
+    result["ChecksumType"] = "FULL_OBJECT"
+    actual = model({result_key: result} if result_key else result)
+    assert {name: getattr(actual, name) for name in _CHECKSUMS.values()} == {
+        name: f"value of {key}" for key, name in _CHECKSUMS.items()
+    }
+    assert actual.checksum_type == "FULL_OBJECT"
+
+
+@pytest.mark.parametrize(
     ("model", "members", "omitted"),
     [
         # Metadata is the mapping of the model; ExpiresString is the member
@@ -838,11 +866,26 @@ _FIELD_NAMES = {
         (S3DeleteError, _output_members("DeleteObjects", "Errors"), {"Key", "VersionId"}),
         (S3MultipartUpload, _output_members("ListMultipartUploads", "Uploads"), set()),
         (S3RestoreStatus, _output_members("ListObjectsV2", "Contents", "RestoreStatus"), set()),
+        # The pages and the result of DeleteObjects omit the echoes of their
+        # requests; the bucket is given to their constructors.
+        (
+            S3ListObjectsPage,
+            _output_members("ListObjectsV2"),
+            {"Contents", "Name", "Prefix", "Delimiter", "MaxKeys", "EncodingType"}
+            | {"ContinuationToken", "StartAfter"},
+        ),
+        (
+            S3ListObjectVersionsPage,
+            _output_members("ListObjectVersions"),
+            {"Name", "Prefix", "Delimiter", "MaxKeys", "EncodingType", "KeyMarker"}
+            | {"VersionIdMarker"},
+        ),
         (
             S3ListMultipartUploadsPage,
-            {"Uploads", "CommonPrefixes", "IsTruncated", "NextKeyMarker", "NextUploadIdMarker"},
-            set(),
+            _output_members("ListMultipartUploads"),
+            {"Prefix", "Delimiter", "MaxUploads", "EncodingType", "KeyMarker", "UploadIdMarker"},
         ),
+        (S3DeleteResult, _output_members("DeleteObjects"), set()),
         # The checksums of the results of copies are in CopyObjectResult.
         (S3CopyObject, _output_members("CopyObject", "CopyObjectResult"), set()),
         (S3CompleteMultipartUpload, _output_members("CompleteMultipartUpload"), set()),
@@ -1005,3 +1048,14 @@ def test_models_set_every_field(model, args):
     for restored in (copy.copy(actual), pickle.loads(pickle.dumps(actual))):
         assert type(restored) is model
         assert vars(restored) == vars(actual)
+
+
+def test_delete_result_derives_paths_or_objects():
+    # GH-1527: a result built with only the paths, as before deleted_objects,
+    # equals the result of a response that has no delete marker fields, and
+    # one built with only the objects has their paths.
+    path = S3Path("b", "k")
+    assert S3DeleteResult("b", (path,)) == S3DeleteResult.from_response(
+        "b", {"Deleted": [{"Key": "k"}]}
+    )
+    assert S3DeleteResult("b", deleted_objects=(S3DeletedObject(path, True),)).deleted == (path,)
