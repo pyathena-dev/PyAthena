@@ -158,6 +158,12 @@ class S3PathPairing:
     ) -> list[tuple[str | S3Path, str | S3Path]]:
         """Pair the sources with their S3 destinations, as :meth:`copy_pairs` does.
 
+        A recursive copy whose sources are expanded leaves out the pair of a
+        bucket without a version, which has no object to copy, as
+        ``cp_file()`` skips the other directories that it pairs. The pair is
+        left out after :meth:`copy_pairs` has named the destinations from all
+        the sources, the bucket included.
+
         The destination of an ``S3Path`` source, when ``path2`` is a string,
         is an ``S3Path`` too: ``path2`` parsed, with the suffix that
         :meth:`copy_pairs` appends to it added to its key as it is (see
@@ -179,6 +185,8 @@ class S3PathPairing:
                 written, and a destination is an ``S3Path``.
         """
         pairs = self.copy_pairs(sources, destination_is_dir)
+        if self.recursive and self.expands:
+            pairs = [(p1, p2) for p1, p2 in pairs if (s := S3Path.of(p1)).key or s.version_id]
         if not isinstance(self.path2, str) or not any(isinstance(p1, S3Path) for p1, _ in pairs):
             return list(pairs)
         # Every destination that copy_pairs() names after a source starts with

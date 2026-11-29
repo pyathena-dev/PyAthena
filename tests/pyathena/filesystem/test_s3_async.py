@@ -3972,6 +3972,20 @@ class TestAioS3FileSystem:
         await fs._cp_file("s3://bucket/src", "s3://bucket/dst")
         fs.core.call.assert_not_called()
 
+    @pytest.mark.parametrize(("method", "stored"), [("_copy", {"a", "dst/a"}), ("_mv", {"dst/a"})])
+    @pytest.mark.asyncio
+    async def test_recursive_copy_of_a_bucket(self, method, stored):
+        # GH-1510: a recursive copy or move of a bucket leaves the bucket out,
+        # as S3FileSystem does. The bucket was paired as a source, which
+        # raised "Cannot copy buckets." once every object had been copied.
+        fs = AioS3FileSystem(
+            key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
+        )
+        store, requests = serve_s3_keys(fs._sync_fs, {"a"})
+        await getattr(fs, method)("s3://bucket", "s3://bucket/dst", recursive=True)
+        assert s3_copy_targets(requests) == [("a", None, "dst/a")]
+        assert store == stored
+
     @pytest.mark.asyncio
     async def test_copy_version(self):
         # GH-979: a version is copied to a destination named after its key,
