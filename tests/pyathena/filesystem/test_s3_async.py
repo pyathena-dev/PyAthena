@@ -4669,6 +4669,35 @@ class TestAioS3File:
         assert sync_fs.core.get_object.call_count == 4
         assert state["peak"] == 2
 
+    def test_reopen_keeps_class_and_max_workers(self):
+        # GH-1517: fsspec reopened the file with the open() of its filesystem,
+        # the internal S3FileSystem, as an S3File with the max_workers of the
+        # filesystem.
+        data = b"0123456789"
+        fs = AioS3FileSystem(client=mock_client(), skip_instance_cache=True)
+        sync_fs = fs._sync_fs
+        sync_fs._info_entry = mock.MagicMock(
+            return_value=S3Object(
+                init={"ContentLength": len(data), "ETag": '"e"'},
+                type=S3ObjectType.S3_OBJECT_TYPE_FILE,
+                bucket="bucket",
+                key="key",
+            )
+        )
+        sync_fs.core.operation_params = mock.MagicMock(
+            side_effect=lambda method, params: dict(params)
+        )
+        sync_fs.core.get_object = mock.MagicMock(
+            side_effect=lambda path, range_, **kwargs: data[range_[0] : range_[1]]
+        )
+        with fs.open("s3://bucket/key", "rb", block_size=4, max_workers=2, cache_type="none") as f:
+            f.read(3)
+            reopen, args = f.__reduce__()
+        with reopen(*args) as g:
+            assert type(g) is AioS3File
+            assert g.max_workers == 2
+            assert g.read() == b"3456789"
+
     def test_open_invalid_max_workers(self):
         fs = AioS3FileSystem(client=mock_client(), skip_instance_cache=True)
         with pytest.raises(ValueError, match="max_workers must be greater than 0"):
@@ -4719,6 +4748,168 @@ class TestAioS3StreamedFile:
         core.operation_params = mock.MagicMock(side_effect=lambda method, params: dict(params))
         return fs
 
+    @staticmethod
+    def _serve(fs, data):
+        # Serve data as the object at s3://bucket/key, and record the ranges
+        # that are read.
+        ranges = []
+
+        def get_object(path, range_, **kwargs):
+            ranges.append(range_)
+            return data[range_[0] : range_[1]]
+
+        fs.core.get_object = mock.MagicMock(side_effect=get_object)
+        fs._sync_fs._info_entry = mock.MagicMock(
+            return_value=S3Object(
+                init={"ContentLength": len(data), "ETag": '"e"'},
+                type=S3ObjectType.S3_OBJECT_TYPE_FILE,
+                bucket="bucket",
+                key="key",
+            )
+        )
+        return ranges
+
+    @pytest.mark.parametrize("block_size", [0, -1])
+    @pytest.mark.asyncio
+    async def test_read_non_positive_block_size(self, fs, block_size):
+        # GH-1517: with more than one worker, a block size that is not
+        # positive hung the read, blocking the event loop.
+        ranges = self._serve(fs, b"0123456789")
+        async with await fs.open_async(
+            "s3://bucket/key", "rb", block_size=block_size, max_workers=3
+        ) as f:
+            assert await f.read(3) == b"012"
+            assert await f.read() == b"3456789"
+        assert ranges == [(0, 3), (3, 10)]
+
+    @pytest.mark.parametrize("max_workers", [1, 3])
+    @pytest.mark.asyncio
+    async def test_read_in_stopped_scope(self, fs, max_workers):
+        # GH-1517: inside a stopped scope, such as that of a batch operation
+        # after another object failed, a read sends no request, as with
+        # S3File; it sent every range.
+        self._serve(fs, b"0123456789")
+        f = await fs.open_async("s3://bucket/key", "rb", block_size=4, max_workers=max_workers)
+        stop = threading.Event()
+        stop.set()
+        try:
+            with stop_retries_on(stop), pytest.raises(CancelledError):
+                await f.read()
+        finally:
+            await f.close()
+        fs.core.get_object.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_reopen_keeps_class_and_max_workers(self, fs):
+        # GH-1517: fsspec reopened the file with the open() of its filesystem
+        # as an AioS3File with the max_workers of the filesystem.
+        self._serve(fs, b"0123456789")
+        f = await fs.open_async("s3://bucket/key", "rb", block_size=4, max_workers=2)
+        await f.read(3)
+        reopen, args = f.__reduce__()
+        await f.close()
+        g = await asyncio.to_thread(reopen, *args)
+        async with g:
+            assert type(g) is AioS3StreamedFile
+            assert g.fs is fs
+            assert g.max_workers == 2
+            assert await g.read() == b"3456789"
+
+    @pytest.mark.parametrize("mode", ["rb", "wb"])
+    @pytest.mark.asyncio
+    async def test_open_async_ignores_cache_options(self, fs, mode):
+        # GH-1517: the file has no cache, so cache_type and cache_options are
+        # not used, as with s3fs; cache_type failed a read after the lookup,
+        # and both became request parameters of a write.
+        self._serve(fs, b"0123456789")
+        async with await fs.open_async(
+            "s3://bucket/key", mode, cache_type="bytes", cache_options={"blocksize": 1}
+        ) as f:
+            assert not {"cache_type", "cache_options"} & set(f.s3_additional_kwargs)
+            if mode == "rb":
+                assert await f.read() == b"0123456789"
+
+    @pytest.mark.parametrize(
+        "method", ["readinto", "readinto1", "readuntil", "readline", "readlines", "__next__"]
+    )
+    @pytest.mark.asyncio
+    async def test_line_and_buffer_reads_unsupported(self, fs, method):
+        # GH-1517: the line and buffer reads of fsspec call read(), a
+        # coroutine here, and failed with a TypeError, leaving the coroutine
+        # unawaited.
+        self._serve(fs, b"0123456789")
+        args = (bytearray(4),) if method.startswith("readinto") else ()
+        async with await fs.open_async("s3://bucket/key", "rb") as f:
+            with pytest.raises(io.UnsupportedOperation, match="await read"):
+                getattr(f, method)(*args)
+        fs.core.get_object.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_concurrent_close_waits_for_the_first(self, fs):
+        # GH-1517: a close while another task closes the file waits for that
+        # close; it returned while a read that the first close waits for ran.
+        started, release = threading.Event(), threading.Event()
+        finished = []
+
+        def get_object(path, range_, **kwargs):
+            started.set()
+            release.wait(EVENT_TIMEOUT)
+            finished.append(range_)
+            return bytes(range_[1] - range_[0])
+
+        self._serve(fs, b"0123456789")
+        fs.core.get_object.side_effect = get_object
+        f = await fs.open_async("s3://bucket/key", "rb")
+        read = asyncio.ensure_future(f.read())
+        try:
+            assert await asyncio.to_thread(started.wait, EVENT_TIMEOUT)
+            first = asyncio.ensure_future(f.close())
+            second = asyncio.ensure_future(f.close())
+            await asyncio.sleep(0.1)
+            assert not second.done()
+            release.set()
+            await await_bounded(asyncio.gather(first, second))
+            assert finished == [(0, 10)]
+            await read
+        finally:
+            release.set()
+
+    @pytest.mark.asyncio
+    async def test_concurrent_close_raises_the_error_of_the_first(self, fs):
+        # GH-1517: a close that waits for another raises the error of its
+        # commit; it returned as if the data had been committed.
+        commit_error = PermissionError("Access Denied")
+        block_size = S3Core.MULTIPART_UPLOAD_MIN_PART_SIZE
+        started, release = threading.Event(), threading.Event()
+        events = []
+
+        def upload_part(**kwargs):
+            if kwargs["part_number"] == 1:
+                started.set()
+                release.wait(EVENT_TIMEOUT)
+            return S3MultipartUploadPart(kwargs["part_number"], {"ETag": '"e"'})
+
+        def complete_multipart_upload(*args, **kwargs):
+            events.append("completed")
+            raise commit_error
+
+        fs.core.upload_part = mock.MagicMock(side_effect=upload_part)
+        fs.core.complete_multipart_upload = mock.MagicMock(side_effect=complete_multipart_upload)
+        f = await fs.open_async("s3://bucket/key", "wb", block_size=block_size)
+        # The block is uploaded as part 1, which the commit of the close
+        # waits for, and the last byte by the commit.
+        await f.write(b"a" * (block_size + 1))
+        first = asyncio.ensure_future(f.close())
+        try:
+            assert await asyncio.to_thread(started.wait, EVENT_TIMEOUT)
+            second = asyncio.ensure_future(f.close())
+            release.set()
+            results = await await_bounded(asyncio.gather(first, second, return_exceptions=True))
+        finally:
+            release.set()
+        assert results == [commit_error, commit_error]
+        assert events == ["completed"]
+
     @pytest.mark.asyncio
     async def test_reopen_keeps_parameters_and_pin(self, fs):
         # GH-1334: fsspec reopens an unpickled streamed file with its kwargs,
@@ -4742,7 +4933,8 @@ class TestAioS3StreamedFile:
 
         # The object is replaced by a larger one before the file is reopened.
         fs._sync_fs._info_entry.return_value = lookup('"new"', 8)
-        with await asyncio.to_thread(reopen, *args) as g:
+        g = await asyncio.to_thread(reopen, *args)
+        async with g:
             assert g.size == 4
             assert {k: g.s3_additional_kwargs.get(k) for k in [*sse_c, "IfMatch"]} == {
                 **sse_c,
