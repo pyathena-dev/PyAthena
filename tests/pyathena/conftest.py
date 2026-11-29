@@ -38,27 +38,27 @@ def pytest_collection_modifyitems(items):
             item.add_marker(pytest.mark.aws)
 
 
-# The removals of the resources that aws_test_schema created, run when the
-# session finishes rather than as the fixture's teardown, which pytest runs as
-# part of the last test's teardown, where pytest-rerunfailures would rerun the
-# test and set up again on a failed removal.
-_session_cleanup = contextlib.ExitStack()
-# The outcome of the setup in this process. pytest forgets a session fixture's
-# result when it tears the fixture down with the last test, and before a rerun
-# of a test whose setup failed, so aws_test_schema can be called again; it
-# then neither sets up again nor tries a failed setup again.
-_set_up = False
-_setup_error: Exception | None = None
+# The outcome of aws_test_schema's setup in this session: None after a
+# success, or the error. The fixture can be called again in a session, because
+# pytest forgets a session fixture's result when it tears the fixture down with
+# the last test, and pytest-rerunfailures forgets a failed result before a
+# rerun; the fixture then neither sets up again nor tries a failed setup again.
+_SETUP_ERROR = pytest.StashKey[Exception | None]()
+# The removals of the resources that the setup created, run when the session
+# finishes rather than as the fixture's teardown: that teardown is part of the
+# last test's teardown, where pytest-rerunfailures would rerun the test on a
+# failed removal.
+_SESSION_CLEANUP = pytest.StashKey[contextlib.ExitStack]()
 
 
 @pytest.hookimpl(wrapper=True, trylast=True)
 def pytest_sessionfinish(session):
-    """Remove the resources that ``aws_test_schema`` created in this process.
+    """Remove the resources that ``aws_test_schema`` created in this session.
 
-    They are removed after the other implementations of the hook, including
+    They are removed after the hook's ordinary implementations, including
     pytest's teardown of the fixtures that a stopped session left, such as
     ``empty_table``, which drop their tables in the schema, and even if one of
-    them fails. As the innermost wrapper, the removals also finish before a
+    them fails. As the innermost wrapper, the removals finish before a
     pytest-xdist worker reports to the controller that it has finished.
 
     Args:
@@ -67,33 +67,34 @@ def pytest_sessionfinish(session):
     Yields:
         Control to the other implementations of the hook.
     """
-    try:
+    with session.stash.get(_SESSION_CLEANUP, contextlib.ExitStack()):
         return (yield)
-    finally:
-        _session_cleanup.close()
 
 
 @pytest.fixture(scope="session")
-def aws_test_schema():
+def aws_test_schema(request):
     """Create the test schema, its tables, their data, and the S3 Tables namespace.
 
     Each process that runs a test using AWS creates its own, named ``ENV.schema``;
     with pytest-xdist, that is each worker that gets such a test. The resources
     are removed when the session finishes, and those already created are
     removed at once when a later step fails; each removal runs even if an
-    earlier one fails. The setup runs at most once in the process, and a
-    failed setup is not tried again.
+    earlier one fails. The setup runs at most once in a session, and a failed
+    setup is not tried again.
+
+    Args:
+        request: The fixture request.
 
     Returns:
         The schema name.
 
     Raises:
-        RuntimeError: If the setup failed before in this process.
+        RuntimeError: If the setup failed before in this session.
     """
-    global _set_up, _setup_error
-    if _setup_error is not None:
-        raise RuntimeError("The AWS test session setup failed.") from _setup_error
-    if _set_up:
+    stash = request.session.stash
+    if _SETUP_ERROR in stash:
+        if (error := stash[_SETUP_ERROR]) is not None:
+            raise RuntimeError("The AWS test session setup failed.") from error
         return ENV.schema
     with contextlib.ExitStack() as cleanup:
         try:
@@ -106,10 +107,10 @@ def aws_test_schema():
                 _create_database(cursor)
                 _create_tables(cursor)
         except Exception as e:
-            _setup_error = e
+            stash[_SETUP_ERROR] = e
             raise
-        _session_cleanup.push(cleanup.pop_all())
-    _set_up = True
+        stash[_SESSION_CLEANUP] = cleanup.pop_all()
+    stash[_SETUP_ERROR] = None
     return ENV.schema
 
 

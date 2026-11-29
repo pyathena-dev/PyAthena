@@ -95,7 +95,7 @@ AWS_ATHENA_S3_TABLES_CATALOG=s3tablescatalog/your-table-bucket
 
 Each test process that runs a test using AWS creates its own namespace in the table bucket, named like its schema, and deletes it with any remaining tables at the end; with pytest-xdist that is each such worker, not the controller.
 The test identity needs `s3tables:CreateNamespace`, `s3tables:DeleteNamespace`, `s3tables:ListTables`, and `s3tables:DeleteTable` on the table bucket.
-A process that is killed, or whose removals fail, leaves its namespace behind; `scripts/sweep_databases.py` removes such namespaces once they are more than one day old.
+A process that is killed before its removals, or whose table or namespace deletion fails, leaves its namespace behind; `scripts/sweep_databases.py` removes such namespaces once they are more than one day old.
 It also removes the database and namespace of a session still running after one day, if they are in the account, region, and table bucket that the sweep covers.
 
 The S3 Tables tests live in `tests/pyathena/sqlalchemy/test_base.py` and `tests/pyathena/test_glue.py` and run under `just test pyathena`, not the SQLAlchemy compliance-suite commands.
