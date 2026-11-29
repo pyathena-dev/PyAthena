@@ -180,8 +180,6 @@ class AthenaDialect(DefaultDialect):
     ddl_compiler: type[DDLCompiler] = AthenaDDLCompiler
     type_compiler_cls: ClassVar[type[GenericTypeCompiler]] = AthenaTypeCompiler
     # The cursor renders bound values into the statement with its formatter.
-    # The dialect compiles and executes statements in its own paramstyle, so the
-    # module-level pyathena.paramstyle does not apply to them.
     default_paramstyle: str = "pyformat"
     max_identifier_length: int = 255
     cte_follows_insert: bool = True
@@ -921,12 +919,10 @@ class AthenaDialect(DefaultDialect):
             execution option is set, that callback.
         """
         kwargs: dict[str, Any] = {"paramstyle": self.paramstyle}
-        if isinstance(context, ExecutionContext):
-            execution_options = context.execution_options
-            if execution_options is not None:
-                on_start_query_execution = execution_options.get("on_start_query_execution")
-                if on_start_query_execution is not None:
-                    kwargs["on_start_query_execution"] = on_start_query_execution
+        if isinstance(context, ExecutionContext) and context.execution_options is not None:
+            callback = context.execution_options.get("on_start_query_execution")
+            if callback is not None:
+                kwargs["on_start_query_execution"] = callback
         return kwargs
 
     @override

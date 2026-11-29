@@ -222,11 +222,12 @@ class TestAthenaDialect:
     @pytest.mark.parametrize(
         ("statement", "parameters", "options", "expected"), DIALECT_EXECUTE_STATEMENTS
     )
-    def test_global_qmark_runs_statements_in_pyformat(
+    def test_execute_paths_pass_paramstyle_and_callback(
         self, monkeypatch, qmark_before_engine, statement, parameters, options, expected
     ):
         # GH-1485: the module-level qmark applies to DB API cursors only, whether
-        # it is set before the engine is created or after it has connected.
+        # it is set before the engine is created or after it has connected. Each
+        # do_execute* method also passes the on_start_query_execution option.
         if qmark_before_engine:
             monkeypatch.setattr(pyathena, "paramstyle", "qmark")
         connection = placeholder_connection()
@@ -234,6 +235,7 @@ class TestAthenaDialect:
             "awsathena+rest://athena.us-east-1.amazonaws.com/default",
             creator=lambda: connection,
         )
+        query_ids = []
         try:
             with engine.connect() as conn:
                 monkeypatch.setattr(pyathena, "paramstyle", "qmark")
@@ -241,38 +243,14 @@ class TestAthenaDialect:
                     answered_requests(connection.client) as requests,
                     pytest.raises(sqlalchemy.exc.OperationalError),
                 ):
-                    conn.execute(statement, parameters, execution_options=options)
+                    conn.execute(
+                        statement,
+                        parameters,
+                        execution_options={**options, "on_start_query_execution": query_ids.append},
+                    )
         finally:
             engine.dispose()
         assert started_queries(requests) == [(expected, None)]
-
-    @pytest.mark.parametrize(
-        ("statement", "parameters", "options"),
-        [case.values[:3] for case in DIALECT_EXECUTE_STATEMENTS],
-        ids=[case.id for case in DIALECT_EXECUTE_STATEMENTS],
-    )
-    def test_execution_option_callback_on_every_execute_path(self, statement, parameters, options):
-        # executemany and the no_parameters option run through their own
-        # do_execute* methods, which pass the callback like do_execute().
-        connection = placeholder_connection()
-        engine = create_engine(
-            "awsathena+rest://athena.us-east-1.amazonaws.com/default",
-            creator=lambda: connection,
-        )
-        query_ids = []
-        try:
-            with (
-                engine.connect() as conn,
-                answered_requests(connection.client),
-                pytest.raises(sqlalchemy.exc.OperationalError),
-            ):
-                conn.execute(
-                    statement,
-                    parameters,
-                    execution_options={**options, "on_start_query_execution": query_ids.append},
-                )
-        finally:
-            engine.dispose()
         assert query_ids == ["query-id"]
 
     def test_columns_from_information_schema(self):

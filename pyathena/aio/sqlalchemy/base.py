@@ -328,6 +328,7 @@ class AthenaAioAdaptedDBAPI:
     through ``AioConnection``.
     """
 
+    # The dialect sets its own paramstyle and passes it to each execution.
     paramstyle = "pyformat"
     Binary = pyathena.Binary
     BINARY = pyathena.BINARY
