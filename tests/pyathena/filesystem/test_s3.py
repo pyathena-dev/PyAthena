@@ -1068,15 +1068,52 @@ class TestS3FileSystem:
             key="src",
         )
         fs._listing_cache.put_lookup(S3Path("bucket", "src"), {}, source)
-        fs._copy_object_with_multipart_upload = mock.MagicMock(
-            side_effect=s3_client_error("NoSuchUpload", 404)
+
+        def upload_part_copy(request):
+            raise s3_client_error("NoSuchUpload", 404)
+
+        requests = self._record_requests(
+            fs,
+            responses={
+                # The HeadObject of the copy plan.
+                "head_object": lambda request: {
+                    "ContentLength": S3Core.MULTIPART_UPLOAD_MAX_PART_SIZE + 1,
+                    "ETag": '"e"',
+                },
+                "upload_part_copy": upload_part_copy,
+            },
         )
-        requests = self._record_requests(fs)
 
         with pytest.raises(FileNotFoundError):
-            fs.cp_file("s3://bucket/src", "s3://bucket/dst")
+            fs.cp_file(
+                "s3://bucket/src",
+                "s3://bucket/dst",
+                # Copy without reading the metadata, tags and annotations of
+                # the source.
+                MetadataDirective="REPLACE",
+                TaggingDirective="REPLACE",
+                AnnotationDirective="EXCLUDE",
+            )
+        assert "upload_part_copy" in [name for name, _ in requests]
         requests.clear()
         assert fs.exists("s3://bucket/src")
+        assert requests == []
+
+    def test_local_error_keeps_cache(self):
+        # A FileNotFoundError that S3 did not return, such as one of a
+        # missing credential file, says nothing about the object.
+        fs = self._make_fs()
+        fs._listing_cache.put_lookup(S3Path("bucket", "key"), {}, self._looked_up_file("key"))
+
+        def get_object(request):
+            raise FileNotFoundError("token")
+
+        requests = self._record_requests(fs, responses={"get_object": get_object})
+
+        with pytest.raises(FileNotFoundError, match="token"):
+            fs.cat_file("s3://bucket/key")
+        requests.clear()
+        assert fs.exists("s3://bucket/key")
         assert requests == []
 
     @pytest.mark.parametrize("read", [_read_file, _get_file], ids=["read", "get_file"])
@@ -1131,7 +1168,16 @@ class TestS3FileSystem:
         fs = self._make_fs()
         fs._listing_cache.put_lookup(S3Path("bucket", "key"), {}, self._looked_up_file("key"))
         fs._listing_cache.put_lookup(S3Path("bucket", "key", "v1"), {}, self._looked_up_file("key"))
-        requests = self._record_requests(fs, exists=False, responses={operation: self._missing})
+
+        def missing_version(request):
+            # Only the version is missing, if the request names it.
+            if request.get("VersionId") == "v1":
+                raise s3_client_error("NoSuchVersion", 404)
+            return {"ContentLength": 2, "ETag": '"e"'}
+
+        requests = self._record_requests(
+            fs, responses={operation: missing_version, "head_object": missing_version}
+        )
 
         with pytest.raises(FileNotFoundError):
             request_version(fs)

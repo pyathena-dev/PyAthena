@@ -4283,9 +4283,10 @@ class S3FileSystem(AbstractFileSystem):
         conditional on the version and the ETag of the object looked up when
         the download starts, possibly in the listing cache, as with
         ``open()``, so that an object replaced during the download fails it
-        instead of mixing two objects, unless
-        the download reads a version other than ``null``, which a
-        replacement does not change. A failed
+        instead of mixing two objects, unless the download reads a version
+        other than ``null``, which a replacement does not change. An
+        ``IfMatch`` given is sent instead, and the size of the download
+        still comes from the lookup. A failed
         download leaves the part written so far in a local file ``lpath``,
         as fsspec's ``AbstractFileSystem.get_file()`` does.
 

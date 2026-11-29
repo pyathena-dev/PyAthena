@@ -180,10 +180,10 @@ download holds at most one wave of data, `max_workers` × the block size, apart 
 range that a thread of the request pool has just read until its call returns. `cache_type`
 and `cache_options` do not apply: no data cache reads the object. The range reads are
 conditional on the ETag, and the version, if any, of the object looked up when the
-download starts, which can come from the listing cache, or on an `IfMatch` given, as
-with `open` below: an object
+download starts, which can come from the listing cache, as with `open` below: an object
 replaced during the download fails it with `OSError`, unless the download reads a version
-other than `null`, which a replacement does not change. A
+other than `null`, which a replacement does not change. An `IfMatch` given is sent
+instead, and the size of the download still comes from the lookup. A
 failed download leaves the part written so far in the local file, as fsspec's
 `get_file` does. With `compression`, the object is decompressed into the destination,
 read in order through a block cache, which reads ahead of the decompressor; a block size

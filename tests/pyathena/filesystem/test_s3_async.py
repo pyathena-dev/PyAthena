@@ -4612,6 +4612,28 @@ class TestAioS3StreamedFile:
         assert (await fs._info("s3://bucket/key"))["size"] == 4
 
     @pytest.mark.asyncio
+    async def test_cancelled_read_evicts_cache(self, fs):
+        # GH-1523: a range that finds the object replaced after the read was
+        # cancelled evicts its entry, although the read raises the
+        # cancellation instead of the error of the range.
+        self._cache_file(fs, "key")
+        started, release = threading.Event(), threading.Event()
+
+        def get_object(*args, **kwargs):
+            started.set()
+            release.wait(EVENT_TIMEOUT)
+            raise s3_client_error("PreconditionFailed", 412)
+
+        fs._sync_fs.core.get_object = mock.MagicMock(side_effect=get_object)
+        f = await fs.open_async("s3://bucket/key", "rb")
+        await cancel_when_started(asyncio.create_task(f.read()), started, release)
+        # The range ends in a thread of the filesystem after the cancellation.
+        cache = fs._sync_fs._listing_cache
+        await wait_until(lambda: cache.get_lookup(S3Path("bucket", "key"), {}) is None)
+        await f.close()
+        assert (await fs._info("s3://bucket/key"))["size"] == 4
+
+    @pytest.mark.asyncio
     async def test_reopen_keeps_parameters_and_pin(self, fs):
         # GH-1334: fsspec reopens an unpickled streamed file with its kwargs,
         # which carry the parameters of the requests, including the SSE-C
