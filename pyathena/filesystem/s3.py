@@ -4720,7 +4720,7 @@ class S3FileSystem(AbstractFileSystem):
             self.core.put_bucket_acl(s3_path.bucket, acl, **kwargs)
 
     def _chmod_object(self, path: str | S3Path, missing_ok: bool, acl: str, **kwargs) -> None:
-        """Apply a canned ACL to an object in a recursive ``chmod``.
+        """Apply a canned ACL to an object for :meth:`chmod`.
 
         Args:
             path: S3 path of the object.
@@ -5015,7 +5015,9 @@ class S3FileSystem(AbstractFileSystem):
         only a prefix of other keys has no object, as when reading.
 
         Args:
-            path: S3 path (s3://bucket/key) with a key, or an ``S3Path``.
+            path: S3 path (s3://bucket/key) with a key, normalized as
+                ``open()`` normalizes it, or an ``S3Path``, whose key is looked
+                up as it is.
             lookup_kwargs: The lookup parameters (see :meth:`S3Core.authorization_params`)
                 to send with the request.
 
@@ -5153,8 +5155,9 @@ class S3FileTarget:
     """The object that a file reads or writes, resolved when it is opened.
 
     In read mode, the object is looked up, possibly in the listing cache, and
-    the reads are made conditional on its ETag (``IfMatch``); a read that fails
-    on that condition evicts the cached entry. In append mode, an existing
+    the reads are made conditional on its ETag (``IfMatch``), unless the
+    caller gives ``IfMatch``; a read that fails on the ETag looked up evicts
+    the cached entry. In append mode, an existing
     object is looked up; one smaller than
     ``S3Core.MULTIPART_UPLOAD_MIN_PART_SIZE`` is also read, so that the file
     rewrites it from its buffer, and a larger one is copied by the file as the
@@ -5484,9 +5487,9 @@ class S3File(AbstractBufferedFile):
 
         In read mode, the object is looked up with ``info()``, which can
         answer from the listing cache, and the reads are made conditional on
-        its ETag (``IfMatch``); a read that fails on that condition evicts the
-        cached entry, so that a file opened afterwards looks the object up
-        again. In append mode, an
+        its ETag (``IfMatch``), unless ``IfMatch`` is given; a read that fails
+        on the ETag looked up evicts the cached entry, so that a file opened
+        afterwards looks the object up again. In append mode, an
         existing object smaller than ``S3Core.MULTIPART_UPLOAD_MIN_PART_SIZE`` is
         read into the write buffer; a larger one is copied with
         ``UploadPartCopy`` as the first parts of a multipart upload, whatever

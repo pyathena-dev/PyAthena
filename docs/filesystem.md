@@ -453,8 +453,8 @@ fs.cp_file(
 A file opened for reading sends its reads on the condition of the ETag looked up when it
 was opened (`IfMatch`), so reading an object replaced since raises `OSError`; an
 `IfMatch` given to `open` is sent instead. The lookup can answer from the listing cache,
-and a read that fails on its ETag evicts the cached entry, so a file opened afterwards
-reads the object that replaced it. An unpickled file is reopened as a file of
+and a read that fails on the ETag looked up evicts the cached entry, so a file opened
+afterwards without `IfMatch` reads the object that replaced it. An unpickled file is reopened as a file of
 the same class, with the same `max_workers`, and keeps the request parameters of the
 file, including the `SSECustomerKey` of an SSE-C object, and this condition. `metadata()`, `getxattr()`,
 `url()`, and `setxattr()` of a file send its lookup parameters; `setxattr()` sends them

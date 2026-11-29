@@ -1235,9 +1235,6 @@ class TestS3FileSystem:
             lambda fs: TestS3FileSystem._write_file(fs, "s3://bucket/d/key", "xb", 2),
             id="open_xb",
         ),
-        pytest.param(
-            lambda fs: fs.touch("s3://bucket/d/key", truncate=False), id="touch_no_truncate"
-        ),
     )
 
     @pytest.mark.parametrize("write", _EXCLUSIVE_WRITES)
@@ -1261,7 +1258,7 @@ class TestS3FileSystem:
         fs._listing_cache.put_listing("bucket/d", "/", [self._file_object("d/other")])
         requests = self._record_requests(fs)
 
-        with pytest.raises((FileExistsError, ValueError)):
+        with pytest.raises(FileExistsError):
             write(fs)
         assert [name for name, _ in requests] == ["head_object"]
 

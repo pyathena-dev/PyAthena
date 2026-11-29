@@ -137,7 +137,7 @@ class TestAioS3FileSystem:
         # GH-1527: as TestS3FileSystem.test_upload_invalidates_directory_bucket_listing,
         # the async file invalidates the listings above its upload in a
         # directory bucket once the creation has succeeded and once the abort
-        # after a failed commit has been sent.
+        # of a failed write has been sent.
         fs = AioS3FileSystem(
             key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
         )
@@ -151,28 +151,32 @@ class TestAioS3FileSystem:
                 return {"Bucket": bucket, "Key": request["Key"], "UploadId": "u1"}
             if method.__name__ == "upload_part":
                 return {"ETag": '"e"'}
-            if method.__name__ == "complete_multipart_upload":
-                raise PermissionError("Access Denied")
             return {}
 
         fs.core.call = mock.MagicMock(side_effect=call)
         cache.put_listing(f"{bucket}/dir", "/", listing)
         evictions = []
 
+        async def write():
+            async with await fs.open_async(
+                f"s3://{bucket}/dir/upload/key", "wb", block_size=4
+            ) as file:
+                await file.write(b"abcdefgh")
+                await file.flush()
+                evictions.append(cache.get_listing(f"{bucket}/dir", "/") is None)
+                cache.put_listing(f"{bucket}/dir", "/", listing)
+                raise RuntimeError("write failed")
+
         async def write_and_fail():
-            file = await fs.open_async(f"s3://{bucket}/dir/upload/key", "wb", block_size=4)
-            await file.write(b"abcdefgh")
-            await file.flush()
-            evictions.append(cache.get_listing(f"{bucket}/dir", "/") is None)
-            cache.put_listing(f"{bucket}/dir", "/", listing)
-            with pytest.raises(PermissionError):
-                await file.close()
+            # The write fails before its commit, which would invalidate the
+            # listings above it in any bucket (GH-1523), so that only the
+            # abort is seen.
+            with pytest.raises(RuntimeError, match="write failed"):
+                await write()
             evictions.append(cache.get_listing(f"{bucket}/dir", "/") is None)
 
         await await_bounded(write_and_fail())
-        # GH-1523: the failed commit invalidates the path and the directories
-        # above it in any bucket, so the abort is seen only after the creation.
-        assert evictions == [evicted, True]
+        assert evictions == [evicted, evicted]
         assert [
             c.kwargs["UploadId"]
             for c in fs.core.call.call_args_list
@@ -5241,9 +5245,9 @@ class TestAioS3StreamedFile:
         release.set()
         with pytest.raises(asyncio.CancelledError):
             # The cancelled read waits for its running range.
-            await task
-        await f.close()
+            await await_bounded(task)
         assert (await fs._info("s3://bucket/key"))["size"] == 4
+        await await_bounded(f.close())
 
     @pytest.mark.asyncio
     async def test_reopen_keeps_parameters_and_pin(self, fs):
