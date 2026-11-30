@@ -556,18 +556,17 @@ class AioS3FileSystem(AsyncFileSystem):
         """Run a write of a file of this filesystem's transaction in a thread of the filesystem.
 
         A cancellation, or an interrupt such as ``KeyboardInterrupt`` raised
-        in the waiting task, keeps the file out of the transaction, which would
-        otherwise commit it, and attempts to discard it: a write whose last part was
-        running when it was cancelled has nothing left that its stop would
-        skip. A write that the cancellation stops attempts to discard its
-        file before it ends, which a first cancellation waits for; a
-        repeated one ends that wait. The discard of the file of a write that
-        ended before is attempted in a thread of the filesystem without being
-        waited for; if scheduling it raises ``RuntimeError``, such as when
-        the thread pool of the filesystem has been shut down, the error is
-        logged and no other
-        discard is attempted, with the file out of the transaction. See
-        :class:`_S3TransactionWrite`.
+        in the waiting task, keeps the file out of the transaction, which
+        would otherwise commit it, and attempts to discard it: a write whose
+        last part was running when it was cancelled has nothing left that
+        its stop would skip. A write that the cancellation stops attempts to
+        discard its file before it ends, which a first cancellation waits
+        for; a repeated one ends that wait. The discard of the file of a
+        write that ended before is attempted in a thread of the filesystem
+        without being waited for; if scheduling it raises ``RuntimeError``,
+        such as when the thread pool of the filesystem has been shut down,
+        the error is logged and no other discard is attempted, with the file
+        out of the transaction. See :class:`_S3TransactionWrite`.
 
         Args:
             write: The write, which opens its file with the callable that it
