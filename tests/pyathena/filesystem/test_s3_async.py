@@ -359,10 +359,11 @@ class TestAioS3FileSystem:
             assert f.s3_additional_kwargs["ServerSideEncryption"] == "AES256"
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("create", ["open", "open_async", "AioS3File", "AioS3StreamedFile"])
+    @pytest.mark.parametrize("create", ["open", "open_async", "AioS3StreamedFile"])
     async def test_file_takes_filesystem_defaults(self, create):
         # GH-1454: see TestS3FileSystem.test_file_takes_filesystem_defaults, for
-        # the openers of the async filesystem and the classes of their files.
+        # the openers of the async filesystem and the streamed file. AioS3File
+        # takes the initializer of S3File.
         # The client sends no requests; its service model selects the
         # parameters that each operation accepts.
         fs = AioS3FileSystem(
@@ -393,8 +394,6 @@ class TestAioS3FileSystem:
                 return fs.open("s3://bucket/key", mode, **kwargs)
             if create == "open_async":
                 return await fs.open_async("s3://bucket/key", mode, **kwargs)
-            if create == "AioS3File":
-                return AioS3File(fs._sync_fs, "s3://bucket/key", mode, **kwargs)
             return AioS3StreamedFile(fs, "s3://bucket/key", mode, **kwargs)
 
         async def close(file):
@@ -424,6 +423,17 @@ class TestAioS3FileSystem:
         fs.core.put_object.assert_called_once_with(
             S3Path("bucket", "key"), b"x", ServerSideEncryption="AES256", StorageClass="GLACIER_IR"
         )
+
+    def test_open_rejects_executor(self):
+        # GH-1454: see TestS3FileSystem.test_open_rejects_executor, for the
+        # open() of the async filesystem.
+        fs = AioS3FileSystem(client=mock_client(), skip_instance_cache=True)
+        executor = fs._sync_fs._create_executor(max_workers=1)
+
+        with pytest.raises(TypeError, match="executor"):
+            fs.open("s3://bucket/key", "wb", executor=executor)
+        executor.submit(int).result()
+        executor.shutdown()
 
     @pytest.mark.asyncio
     async def test_cp_file_source_outgrown(self):

@@ -2061,7 +2061,8 @@ class AioS3FileSystem(AsyncFileSystem):
             raise NotImplementedError("open_async() cannot write in a transaction.")
         path = self._strip_protocol(path)
         # The file takes the defaults of the filesystem for the arguments
-        # that are None.
+        # that are None. The caller's parameters are copied here, so that a
+        # change after the call does not reach the file created in the thread.
         return await create_in_thread(
             functools.partial(
                 AioS3StreamedFile,
@@ -2071,7 +2072,7 @@ class AioS3FileSystem(AsyncFileSystem):
                 version_id=version_id,
                 max_workers=max_workers,
                 block_size=block_size,
-                s3_additional_kwargs=s3_additional_kwargs,
+                s3_additional_kwargs={**(s3_additional_kwargs or {})},
                 **kwargs,
             ),
             release=AioS3StreamedFile._close_without_commit_blocking,

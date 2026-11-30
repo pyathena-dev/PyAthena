@@ -5889,8 +5889,8 @@ class S3File(AbstractBufferedFile):
         it from the cache, without the cache options: ``"none"`` for a cache
         that evaluates as false, such as a ``"bytes"`` cache that holds no
         data yet. The parameters of the file take precedence over the
-        ``s3_additional_kwargs`` of the filesystem, as when it was opened, so
-        a key added to the filesystem's since then is sent too.
+        ``s3_additional_kwargs`` of the filesystem that reopens it, as when it
+        was opened.
 
         Returns:
             The reopening function and its arguments.

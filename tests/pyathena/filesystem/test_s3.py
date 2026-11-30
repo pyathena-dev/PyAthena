@@ -3444,6 +3444,17 @@ class TestS3FileSystem:
             S3Path("bucket", "key"), b"x", ServerSideEncryption="AES256", StorageClass="GLACIER_IR"
         )
 
+    def test_open_rejects_executor(self):
+        # GH-1454: open() takes no executor, since a file shuts its executor
+        # down when it closes, which would stop one that the caller shares.
+        fs = self._make_fs()
+        executor = fs._create_executor(max_workers=1)
+
+        with pytest.raises(TypeError, match="executor"):
+            fs.open("s3://bucket/key", "wb", executor=executor)
+        executor.submit(int).result()
+        executor.shutdown()
+
     @pytest.mark.parametrize("transaction", [False, True])
     def test_pipe_file_buffered_s3_parameters(self, transaction):
         # GH-969: the parameters of the call reach the upload when the data
