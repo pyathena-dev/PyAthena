@@ -17,7 +17,7 @@ print(cursor.fetchall())
 Closing a cursor, for example at the end of a `with` block, also closes its result set.
 After that, `execute()`, `executemany()`, the fetch methods, and the other methods of the cursor raise `ProgrammingError`, as DB API 2.0 requires.
 The `query_id` property keeps the ID of the last query.
-The `database` and `catalog` properties report the query's execution context; a query's context names the connection's `catalog_name` only when it is not `awsdatacatalog`, so `catalog` is `None` for that catalog.
+The `database` and `catalog` properties report the query's execution context; a query's context names the cursor's `catalog_name` only when it is not `awsdatacatalog`, so `catalog` is `None` for that catalog.
 A closed result set, such as one that an `AsyncCursor` future returned, also raises `ProgrammingError` from its fetch methods and from `as_pandas()`, `as_arrow()`, `as_polars()`, and `iter_chunks()`.
 An iterator that `iter_chunks()` returned before the close raises `ProgrammingError` from its next read.
 
