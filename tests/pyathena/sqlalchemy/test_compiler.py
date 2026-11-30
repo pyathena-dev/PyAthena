@@ -1103,7 +1103,7 @@ class TestAthenaStatementCompiler:
 
         class RecordingHooks(SQLCompiler):
             def format_from_hint_text(self, sqltext, table, hint, iscrud):
-                received.append(type(sqltext))
+                received.append((type(sqltext), sqltext))
                 return super().format_from_hint_text(sqltext, table, hint, iscrud)
 
         class HookedCompiler(self.dialect.statement_compiler, RecordingHooks):
@@ -1113,7 +1113,7 @@ class TestAthenaStatementCompiler:
         other = Table("events", MetaData(), Column("id", Integer), schema="db")
         statement = select(table_.c.id, other.c.id).with_hint(table_, "FOR VERSION AS OF 1")
         HookedCompiler(self.dialect, statement)
-        assert received == [str]
+        assert received == [(str, "events")]
 
     def test_time_travel_hint_of_dml_target_in_cte_keeps_generated_alias(self):
         # SQLAlchemy gives an UPDATE target inside a CTE the alias that it

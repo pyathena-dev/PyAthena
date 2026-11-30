@@ -659,14 +659,16 @@ class AthenaStatementCompiler(SQLCompiler):
         https://docs.aws.amazon.com/athena/latest/ug/ddl-sql-reference.html
     """
 
-    # The start of a time-travel hint in the upper-cased hint text, with any of
-    # the whitespace that Athena reads before and between the keywords.
+    # The start of a time-travel hint, matched against hint.upper(), with any
+    # of the whitespace that Athena reads before and between the keywords.
     _TIME_TRAVEL_HINT_PATTERN: ClassVar[re.Pattern[str]] = re.compile(
         r"[ \t\r\n]*FOR[ \t\r\n]+(?:TIMESTAMP|SYSTEM_TIME|VERSION|SYSTEM_VERSION)"
         r"[ \t\r\n]+AS[ \t\r\n]+OF"
     )
-    # The AS keyword and the name of an alias after a rendered table. A match
-    # starts only at the first whitespace of a run, so a search stays linear.
+    # Whitespace, AS, whitespace, and the first character of a name, as an
+    # alias follows a rendered table; the rendered table that precedes the
+    # match marks where the alias starts. A match starts only at the first
+    # whitespace of a run, so a search stays linear.
     _ALIAS_KEYWORD_PATTERN: ClassVar[re.Pattern[str]] = re.compile(
         r"(?<![ \t\r\n])[ \t\r\n]+[Aa][Ss][ \t\r\n]+[^ \t\r\n]"
     )
