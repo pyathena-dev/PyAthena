@@ -63,7 +63,9 @@ from tests.pyathena.util import (
     await_bounded,
     call_bounded,
     cancel_when_started,
+    chained_s3_uri,
     connect,
+    doubled_s3_uri,
     forking,
     interrupt_each_opcode,
     mock_client,
@@ -76,12 +78,45 @@ from tests.pyathena.util import (
     s3_client_error,
     s3_copy_targets,
     s3_request_targets,
+    s3_uri,
     serve_s3_keys,
     shutdown_bounded,
     store_s3_objects,
     stub_move_with_source_params,
     wait_until,
 )
+
+PATH_CALLS = [
+    pytest.param(lambda fs, p, local: fs.rm(p("bucket/key")), False, id="rm"),
+    pytest.param(lambda fs, p, local: fs.rm([p("bucket/key")]), False, id="rm-list"),
+    pytest.param(lambda fs, p, local: fs.mv(p("bucket/key"), p("bucket/new")), False, id="mv"),
+    pytest.param(lambda fs, p, local: fs.copy(p("bucket/key"), p("bucket/new")), False, id="copy"),
+    pytest.param(
+        lambda fs, p, local: fs.cp_file(p("bucket/key"), p("bucket/new")),
+        False,
+        id="cp_file",
+    ),
+    pytest.param(lambda fs, p, local: fs.pipe(p("bucket/new"), b"x"), False, id="pipe"),
+    pytest.param(lambda fs, p, local: fs.glob(p("bucket/dir/*")), False, id="glob"),
+    pytest.param(lambda fs, p, local: fs.put(p(f"{local}/src"), p("bucket/new")), False, id="put"),
+    pytest.param(
+        lambda fs, p, local: fs.put_file(p(f"{local}/src"), p("bucket/new")),
+        True,
+        id="put_file-transaction",
+    ),
+    pytest.param(lambda fs, p, local: fs.get(p("bucket/key"), p(f"{local}/dst")), False, id="get"),
+    pytest.param(
+        lambda fs, p, local: fs.unstrip_protocol(p("bucket/key")),
+        False,
+        id="unstrip_protocol",
+    ),
+    pytest.param(lambda fs, p, local: fs.tree(p("bucket/dir")), False, id="tree"),
+    pytest.param(
+        lambda fs, p, local: fs.get_mapper(p("bucket/dir"), check=True).root,
+        False,
+        id="get_mapper",
+    ),
+]
 
 
 class _RecordingCallback(Callback):
@@ -859,53 +894,135 @@ class TestAioS3FileSystem:
 
     @pytest.mark.parametrize(
         ("call", "transaction"),
-        [
-            pytest.param(lambda fs, p, local: fs.rm(p("bucket/key")), False, id="rm"),
-            pytest.param(lambda fs, p, local: fs.rm([p("bucket/key")]), False, id="rm-list"),
-            pytest.param(
-                lambda fs, p, local: fs.mv(p("bucket/key"), p("bucket/new")), False, id="mv"
-            ),
-            pytest.param(
-                lambda fs, p, local: fs.copy(p("bucket/key"), p("bucket/new")), False, id="copy"
-            ),
-            pytest.param(
-                lambda fs, p, local: fs.cp_file(p("bucket/key"), p("bucket/new")),
-                False,
-                id="cp_file",
-            ),
-            pytest.param(lambda fs, p, local: fs.pipe(p("bucket/new"), b"x"), False, id="pipe"),
-            pytest.param(lambda fs, p, local: fs.glob(p("bucket/dir/*")), False, id="glob"),
-            pytest.param(
-                lambda fs, p, local: fs.put(p(f"{local}/src"), p("bucket/new")), False, id="put"
-            ),
-            pytest.param(
-                lambda fs, p, local: fs.put_file(p(f"{local}/src"), p("bucket/new")),
-                True,
-                id="put_file-transaction",
-            ),
-            pytest.param(
-                lambda fs, p, local: fs.get(p("bucket/key"), p(f"{local}/dst")), False, id="get"
-            ),
-            pytest.param(
-                lambda fs, p, local: fs.unstrip_protocol(p("bucket/key")),
-                False,
-                id="unstrip_protocol",
-            ),
-            pytest.param(lambda fs, p, local: fs.tree(p("bucket/dir")), False, id="tree"),
-            pytest.param(
-                lambda fs, p, local: fs.get_mapper(p("bucket/dir"), check=True).root,
-                False,
-                id="get_mapper",
-            ),
-        ],
+        PATH_CALLS,
     )
     def test_path_like_paths(self, monkeypatch, tmp_path, call, transaction):
         # GH-1380: an os.PathLike path is used as its string by the methods
         # that do not run those of the synchronous filesystem.
+        outcomes = self._path_call_outcomes(
+            monkeypatch, tmp_path, call, transaction, (str, OpaquePath)
+        )
+        # Each call either sends a request or returns a value.
+        assert outcomes[0][0] is not None or outcomes[0][1]
+        assert outcomes[1] == outcomes[0]
+
+    @pytest.mark.parametrize(("call", "transaction"), PATH_CALLS)
+    def test_chained_protocol_paths(self, request, monkeypatch, tmp_path, call, transaction):
+        # GH-1491: as in S3FileSystem, a path with the "s3::" protocol names
+        # what the "s3://" path names.
+        outcomes = self._path_call_outcomes(
+            monkeypatch, tmp_path, call, transaction, (s3_uri, chained_s3_uri)
+        )
+        if request.node.callspec.id == "tree":
+            # tree() names its root by the path as given.
+            root, _, rest = outcomes[1][0].partition("\n")
+            assert root == "s3::bucket/dir"
+            outcomes[1] = (f"s3://bucket/dir\n{rest}", *outcomes[1][1:])
+        assert outcomes[1] == outcomes[0]
+
+    @pytest.mark.parametrize(
+        "call",
+        [
+            pytest.param(lambda fs, dst: fs.copy("s3://bucket/key", dst), id="copy"),
+            pytest.param(lambda fs, dst: fs.mv("s3://bucket/key", dst), id="mv"),
+            pytest.param(lambda fs, dst: fs.cp_file("s3://bucket/key", dst), id="cp_file"),
+            pytest.param(lambda fs, dst: fs.pipe_file(dst, b"x"), id="pipe_file"),
+        ],
+    )
+    @pytest.mark.parametrize("dst", ["s3://s3a://bucket/new", "s3::s3://bucket/new"])
+    def test_doubled_protocol_destination(self, call, dst):
+        # GH-1491: as in S3FileSystem, a destination that starts with two
+        # protocols writes nothing, also after a valid source.
+        fs = AioS3FileSystem(
+            key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
+        )
+        store, requests = serve_s3_keys(fs._sync_fs, {"key"})
+        with pytest.raises(ValueError, match="Invalid S3 path format"):
+            call(fs, dst)
+        assert sorted(store) == ["key"]
+        assert [name for name, _ in requests if name != "head_object"] == []
+
+    def test_mapper_of_chained_root(self):
+        # GH-1491: as in S3FileSystem, a store rooted at "s3::" reads the keys
+        # that one rooted at "s3://" reads.
+        fs = AioS3FileSystem(
+            key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
+        )
+        _, requests = serve_s3_keys(fs._sync_fs, {"key"})
+        fs.get_mapper("s3::")["bucket/key"]
+        assert [(name, r["Bucket"], r["Key"], "VersionId" in r) for name, r in requests] == [
+            ("get_object", "bucket", "key", False)
+        ]
+
+    @pytest.mark.parametrize("protocol", [("other", "s3", "s3a"), "s3a"])
+    def test_mapper_of_relative_root_in_subclass(self, monkeypatch, protocol):
+        # A root that does not start with a "::" protocol of the class is
+        # passed as it is: the check touches the root as given, where a
+        # protocol added by fsspec would not parse.
+        monkeypatch.setattr(uuid, "uuid4", lambda: uuid.UUID(int=0))
+
+        class Filesystem(AioS3FileSystem):
+            pass
+
+        Filesystem.protocol = protocol
+        fs = Filesystem(
+            key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
+        )
+        _, requests = serve_s3_keys(fs._sync_fs, {"dir/a", "key"})
+        assert fs.get_mapper("bucket/dir", check=True).root == "bucket/dir"
+        assert ("put_object", f"dir/{uuid.UUID(int=0).hex}", None) in s3_request_targets(requests)
+        # A root with the first protocol of the class, chained, reads its keys.
+        first = protocol if isinstance(protocol, str) else protocol[0]
+        requests.clear()
+        fs.get_mapper(f"{first}::")["bucket/key"]
+        assert [(name, r["Bucket"], r["Key"], "VersionId" in r) for name, r in requests] == [
+            ("get_object", "bucket", "key", False)
+        ]
+
+    @pytest.mark.parametrize(
+        ("call", "transaction"),
+        [c for c in PATH_CALLS if c.id != "unstrip_protocol"],
+    )
+    def test_doubled_protocol_paths(self, tmp_path, call, transaction):
+        # GH-1491: as in S3FileSystem, a path that starts with two protocols
+        # raises ValueError before any request.
+        local = tmp_path / "local"
+        local.mkdir()
+        (local / "src").write_bytes(b"a")
+        fs = AioS3FileSystem(
+            key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
+        )
+        store, requests = serve_s3_keys(fs._sync_fs, {"key", "dir/a"})
+        before = sorted(store)
+        with (
+            pytest.raises(ValueError, match="Invalid S3 path format s3://s3://bucket/"),
+            fs.transaction if transaction else contextlib.nullcontext(),
+        ):
+            call(fs, doubled_s3_uri, local)
+        assert (requests, sorted(store), [f.name for f in local.iterdir()]) == (
+            [],
+            before,
+            ["src"],
+        )
+
+    def _path_call_outcomes(self, monkeypatch, tmp_path, call, transaction, converters):
+        """Run a call of ``PATH_CALLS`` with each converter of its paths, on a fresh store.
+
+        Args:
+            monkeypatch: The pytest fixture.
+            tmp_path: The local directory of the calls.
+            call: The call.
+            transaction: Whether to run the call in a transaction.
+            converters: The converters of the paths.
+
+        Returns:
+            The result, the requests, the keys of the store and the local
+            files of each call.
+        """
         # The check of get_mapper() writes a key named by uuid4().
         monkeypatch.setattr(uuid, "uuid4", lambda: uuid.UUID(int=0))
         outcomes = []
-        for convert in (str, OpaquePath):
+        for convert in converters:
             local = tmp_path / convert.__name__
             local.mkdir()
             (local / "src").write_bytes(b"a")
@@ -917,9 +1034,7 @@ class TestAioS3FileSystem:
                 result = call(fs, convert, local)
             files = sorted(f.relative_to(local).as_posix() for f in local.rglob("*"))
             outcomes.append((result, sorted(map(repr, requests)), sorted(store), files))
-        # Each call either sends a request or returns a value.
-        assert outcomes[0][0] is not None or outcomes[0][1]
-        assert outcomes[1] == outcomes[0]
+        return outcomes
 
     @pytest.mark.asyncio
     async def test_walks_list_listed_prefixes(self):
@@ -4418,6 +4533,8 @@ class TestAioS3FileSystem:
         assert Filesystem._parent("other://bucket/a/key") == "/bucket/a"
         assert Filesystem._parent("other://bucket/a/key?versionId=x/y") == "/bucket/a"
         assert Filesystem._parent("s3://bucket?versionId=v1/") == "/"
+        # GH-1491: the parent is joined to the root marker once.
+        assert Filesystem._parent("/bucket/a/key") == "/bucket/a"
 
     @pytest.mark.asyncio
     async def test_glob_pattern_ending_in_a_slash_after_a_query(self):
