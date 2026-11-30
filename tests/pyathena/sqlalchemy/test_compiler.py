@@ -1025,17 +1025,8 @@ class TestAthenaStatementCompiler:
             ("events", "tenant[1]", '"events AS archive"'),
             ("", None, "events AS archive"),
             (1, None, "events AS archive"),
-            # SQLCompiler renders a UserString name as a UserString.
-            (UserString("events"), None, "events AS archive"),
         ],
-        ids=[
-            "renamed",
-            "aliased",
-            "unrenderable_schema",
-            "empty_name",
-            "non_string_name",
-            "user_string_name",
-        ],
+        ids=["renamed", "aliased", "unrenderable_schema", "empty_name", "non_string_name"],
     )
     def test_time_travel_hint_of_table_renamed_by_hook(self, name, schema, rendering):
         # A compiler hook that renders the table under another name and formats
@@ -1064,6 +1055,36 @@ class TestAthenaStatementCompiler:
             self.dialect, statement, schema_translate_map={"other": "physical"}
         )
         assert compiler.string.endswith(f"\nFROM {rendering} FOR VERSION AS OF 1")
+
+    def test_time_travel_hint_of_hooked_table_keeps_quoting_cache(self):
+        # A compiler hook that renders a table named by a UserString. Quoting
+        # that name to compare it would cache the UserString in the identifier
+        # preparer, which then returns it for the table named "events".
+        class RenamingHooks(SQLCompiler):
+            def visit_table(self, table, asfrom=False, iscrud=False, fromhints=None, **kw):
+                if not isinstance(table.name, UserString):
+                    return super().visit_table(
+                        table, asfrom=asfrom, iscrud=iscrud, fromhints=fromhints, **kw
+                    )
+                text = "physical AS archive"
+                if fromhints and table in fromhints:
+                    text = self.format_from_hint_text(text, table, fromhints[table], iscrud)
+                return text
+
+        dialect = AthenaDialect()
+
+        class HookedCompiler(dialect.statement_compiler, RenamingHooks):
+            pass
+
+        hooked = table(UserString("events"), column("id"))
+        statement = (
+            select(literal_column("1"))
+            .select_from(hooked, table("events", column("id")))
+            .with_hint(hooked, "FOR VERSION AS OF 1")
+        )
+        assert HookedCompiler(dialect, statement).string.endswith(
+            "\nFROM physical AS archive FOR VERSION AS OF 1, events"
+        )
 
     # SQLCompiler cannot render a name that is not a string, and renders a
     # UserString name as a UserString.

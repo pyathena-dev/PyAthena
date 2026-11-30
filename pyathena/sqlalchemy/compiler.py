@@ -1307,6 +1307,9 @@ class AthenaStatementCompiler(SQLCompiler):
         renders it with AS and a name, such as the alias that it generates;
         other text, such as a name that a subclass hook rendered differently,
         does not split, and text without AS does not render the table again.
+        Only names that are strings, as SQLAlchemy annotates them, are rendered
+        again: the identifier preparer caches what it quotes for later
+        statements.
 
         Args:
             sqltext: The rendered FROM element.
@@ -1317,6 +1320,9 @@ class AthenaStatementCompiler(SQLCompiler):
             The text before the alias and the alias suffix, or ``None`` when the
             text does not split.
         """
+        schema = table.schema if is_table else None
+        if not isinstance(table.name, str) or not isinstance(schema, (str, type(None))):
+            return None
         if is_table:
             if self._ALIAS_KEYWORD_PATTERN.search(sqltext) is None:
                 return None
