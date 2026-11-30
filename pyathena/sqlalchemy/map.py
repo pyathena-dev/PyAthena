@@ -14,6 +14,7 @@ from typing import Any
 from sqlalchemy.sql import sqltypes
 from sqlalchemy.sql.type_api import TypeEngine
 
+from pyathena.sqlalchemy.util import COMPARISON_OPERATOR_CLASSES
 from pyathena.util import override
 
 
@@ -41,6 +42,10 @@ class AthenaMap(TypeEngine[dict[str, Any]]):
     """
 
     __visit_name__ = "map"
+
+    # COMPARISON also allows ordering, which Athena rejects for MAP values;
+    # EQUALITY, which excludes it, exists only from SQLAlchemy 2.1.9.
+    operator_classes = COMPARISON_OPERATOR_CLASSES
 
     def __init__(self, key_type: Any = None, value_type: Any = None) -> None:
         """Initialize the MAP type.
