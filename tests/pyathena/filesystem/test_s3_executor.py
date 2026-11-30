@@ -1208,7 +1208,7 @@ class TestS3Executor:
             pool.shutdown()
 
     def test_map(self):
-        # GH-1332 (B1): the outcomes are in the order of the items, at most
+        # GH-1332 (B1): the results are in the order of the items, at most
         # the executor's limit at once.
         call, state = overlapping_calls(2)
         pool = S3ThreadPool(4)
@@ -1220,7 +1220,7 @@ class TestS3Executor:
                 return i * i
 
             result = call_bounded(scope.map, square, range(6))
-            assert result.outcomes == [0, 1, 4, 9, 16, 25]
+            assert result.results == [0, 1, 4, 9, 16, 25]
             assert result.failure is None
             assert state["peak"] == 2
         finally:
@@ -1243,7 +1243,7 @@ class TestS3Executor:
                 self._pool.shutdown(wait=wait)
 
         with Executor() as executor:
-            assert call_bounded(executor.map, str, [1, 2]).outcomes == ["1", "2"]
+            assert call_bounded(executor.map, str, [1, 2]).results == ["1", "2"]
 
     @pytest.mark.parametrize("rejection", ["failed", "cancelled"])
     def test_map_executor_rejection(self, rejection):
@@ -1291,7 +1291,7 @@ class TestS3Executor:
         with Rejecting() as executor:
             result = call_bounded(executor.map, str, range(3), stop_on_failure=False)
         assert isinstance(result.failure, expected)
-        assert isinstance(result.outcomes[1], expected)
+        assert isinstance(result.results[1], expected)
 
     def test_map_failure_cancels_queued_calls(self):
         # GH-1332 (B2): a failure cancels the calls that have not started
@@ -1593,8 +1593,8 @@ class TestS3Executor:
                     stop_on_failure=False,
                     counts=lambda e: not isinstance(e, LookupError),
                 )
-            assert [type(e) for e in result.outcomes] == [LookupError, ValueError, ValueError]
-            assert result.failure is result.outcomes[1]
+            assert [type(e) for e in result.results] == [LookupError, ValueError, ValueError]
+            assert result.failure is result.results[1]
         finally:
             shutdown_bounded(scope)
             pool.shutdown()
@@ -1616,8 +1616,8 @@ class TestS3Executor:
             result = call_bounded(
                 executor.map, call, range(3), stop_on_failure=False, counts=counts
             )
-        assert classified == result.outcomes
-        assert result.failure is result.outcomes[0]
+        assert classified == result.results
+        assert result.failure is result.results[0]
 
     @pytest.mark.parametrize("unstoppable", [False, True])
     def test_map_in_stopped_scope(self, unstoppable):
@@ -1651,7 +1651,7 @@ class TestS3Executor:
                 )
 
             if unstoppable:
-                assert run().outcomes == [0, 1, 2]
+                assert run().results == [0, 1, 2]
             else:
                 with pytest.raises(CancelledError):
                     run()
@@ -1748,7 +1748,7 @@ class TestS3Executor:
                 _RejectingExecutor().map, str, range(1), stop_on_failure=False, counts=counts
             )
         # The deferred callbacks have run.
-        assert classified == result.outcomes
+        assert classified == result.results
 
     @pytest.mark.parametrize("failure", ["call", "executor"])
     def test_map_counts_error_stops_batch(self, failure):
@@ -1792,7 +1792,7 @@ class TestS3Executor:
         with S3ThreadPool(1) as pool:
             result = call_bounded(pool.map, call, range(2), stop_on_failure=False, counts=counts)
         assert isinstance(result.failure, CancelledError)
-        assert classified == [result.outcomes[1]]
+        assert classified == [result.results[1]]
 
     def test_map_takes_no_item_after_failure(self):
         # GH-1472: once a failure stops the batch, the map takes no further
@@ -1947,8 +1947,8 @@ class TestS3Executor:
             shutdown_bounded(scope)
             pool.shutdown()
 
-    def test_map_result_frees_outcomes(self):
-        # GH-1332 (F5): the outcomes of a map are freed once its result is
+    def test_map_result_frees_results(self):
+        # GH-1332 (F5): the results of a map are freed once its S3MapResult is
         # dropped, without the cyclic garbage collector, so that the bodies of
         # parallel reads are not kept until it runs.
         class Body:
@@ -1966,17 +1966,17 @@ class TestS3Executor:
         gc.disable()
         try:
             result = call_bounded(scope.map, call, range(2))
-            assert len(result.outcomes) == 2
+            assert len(result.results) == 2
             del result
             # The threads leave the frames of the calls right after they end.
-            poll_until(lambda: all(ref() is None for ref in refs), "an outcome was kept")
+            poll_until(lambda: all(ref() is None for ref in refs), "a result was kept")
         finally:
             gc.enable()
             shutdown_bounded(scope)
             pool.shutdown()
 
-    def test_map_failure_frees_outcomes(self):
-        # GH-1332 (F5): the outcome of a call that ends while a failed map
+    def test_map_failure_frees_results(self):
+        # GH-1332 (F5): the result of a call that ends while a failed map
         # waits for it is not kept by the traceback of the failure.
         class Body:
             pass
@@ -2013,7 +2013,7 @@ class TestS3Executor:
     def test_map_interrupted_at_each_opcode(self):
         # GH-1332 (B6, S1, S5, F5): an interrupt at any opcode of map() leaves
         # no call in the scope, every call that it started has ended when it
-        # raises, and the outcomes are freed while the caller holds the
+        # raises, and the results are freed while the caller holds the
         # interrupt.
         class Body:
             pass
@@ -2038,13 +2038,13 @@ class TestS3Executor:
             try:
                 result = interrupt(scope.map, call, range(4))
                 if not interrupt.fired:
-                    assert len(result.outcomes) == 4
+                    assert len(result.results) == 4
                     return
                 assert interrupt.error.__traceback__ is not None
                 assert running == []
                 assert scope.pending() == []
                 # The threads leave the frames of the calls right after they end.
-                poll_until(lambda: all(ref() is None for ref in refs), "an outcome was kept")
+                poll_until(lambda: all(ref() is None for ref in refs), "a result was kept")
             finally:
                 shutdown_bounded(scope)
                 pool.shutdown()

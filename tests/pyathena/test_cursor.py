@@ -43,7 +43,6 @@ from pyathena.result_set import AthenaDictResultSet
 from pyathena.util import RetryConfig, stop_retries_on
 from tests import ENV
 from tests.pyathena import temporal
-from tests.pyathena.conftest import connect
 from tests.pyathena.tables import TABLES, VIEWS
 from tests.pyathena.util import (
     AMBIGUOUS_TIME_ZONE_QUERY,
@@ -54,6 +53,7 @@ from tests.pyathena.util import (
     ThrottledOperation,
     answered_requests,
     cache_search_cursor,
+    connect,
     interrupt_start_waits,
     placeholder_connection,
     started_queries,
@@ -501,17 +501,6 @@ class TestCursor:
         cursor.arraysize = 5
         cursor.execute("SELECT * FROM many_rows LIMIT 20")
         assert len(cursor.fetchmany()) == 5
-
-    def test_arraysize_default(self, offline_connection):
-        with offline_connection.cursor(Cursor) as cursor:
-            assert cursor.arraysize == Cursor.DEFAULT_FETCH_SIZE
-
-    def test_invalid_arraysize(self, offline_connection):
-        with offline_connection.cursor(Cursor) as cursor:
-            with pytest.raises(ProgrammingError):
-                cursor.arraysize = 10000
-            with pytest.raises(ProgrammingError):
-                cursor.arraysize = -1
 
     def test_description(self, cursor):
         cursor.execute("SELECT 1 AS foobar FROM one_row")

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import logging
 import math
-import numbers
 import re
 import textwrap
 import uuid
@@ -357,36 +356,6 @@ def _format_default(formatter: Formatter, escaper: Callable[[str], str], val: An
     return val
 
 
-def _non_finite_literal(value: object) -> str | None:
-    """Render NaN or infinity as an Athena DOUBLE expression.
-
-    Args:
-        value: Any value. A ``Decimal`` is classified with its own methods, and
-            another real number that is not an integer, such as a ``float`` or
-            ``numpy.float32``, by its ``float()`` value.
-
-    Returns:
-        ``nan()``, ``infinity()``, or ``-infinity()`` for a NaN or an infinite
-        value, or ``None`` for any other value, including every integer.
-    """
-    if isinstance(value, Decimal):
-        if value.is_nan():
-            return "nan()"
-        if value.is_infinite():
-            return "-infinity()" if value.is_signed() else "infinity()"
-        return None
-    if isinstance(value, numbers.Real) and not isinstance(value, numbers.Integral):
-        try:
-            number = float(value)
-        except OverflowError:
-            return None
-        if math.isnan(number):
-            return "nan()"
-        if math.isinf(number):
-            return "infinity()" if number > 0 else "-infinity()"
-    return None
-
-
 def double_literal(value: float) -> str:
     """Render a float as an Athena DOUBLE expression.
 
@@ -477,10 +446,24 @@ def _format_str(formatter: Formatter, escaper: Callable[[str], str], val: Any) -
     return escaper(val)
 
 
+def varbinary_literal(value: bytes | bytearray | memoryview) -> str:
+    """Render binary data as an Athena VARBINARY literal.
+
+    Args:
+        value: The bytes to render.
+
+    Returns:
+        ``X'<hex>'`` with two lowercase hexadecimal digits for each byte, such
+        as ``X'00ff'``. The bytes are read through ``memoryview``, so ``hex()``
+        of a subclass does not apply.
+    """
+    return f"X'{memoryview(value).hex()}'"
+
+
 def _format_binary(
     formatter: Formatter, escaper: Callable[[str], str], val: bytes | bytearray | memoryview
 ) -> str:
-    return f"X'{val.hex()}'"
+    return varbinary_literal(val)
 
 
 def _format_seq(formatter: Formatter, escaper: Callable[[str], str], val: Any) -> Any:
@@ -517,9 +500,29 @@ def _format_seq(formatter: Formatter, escaper: Callable[[str], str], val: Any) -
     return f"""({", ".join(results)})"""
 
 
+def decimal_literal(value: Decimal) -> str:
+    """Render a Decimal as an Athena DECIMAL literal.
+
+    Athena (engine version 3) reads a number with a decimal point, such as
+    ``5.52``, as a DOUBLE, so a Decimal needs the DECIMAL literal to keep its
+    type and digits.
+
+    Args:
+        value: The Decimal to render, which may be a subclass.
+
+    Returns:
+        ``DECIMAL '<value>'`` with the value in fixed-point notation and its own
+        scale, such as ``DECIMAL '5.520'`` for ``Decimal('5.520')`` or
+        ``DECIMAL '1000'`` for ``Decimal('1E+3')``. NaN and infinity are
+        written the same way, such as ``DECIMAL 'NaN'``. Athena rejects these,
+        and a literal whose precision or scale is above 38. The value is read
+        directly, so ``__format__`` and ``__str__`` of a subclass do not apply.
+    """
+    return f"DECIMAL '{Decimal.__format__(value, 'f')}'"
+
+
 def _format_decimal(formatter: Formatter, escaper: Callable[[str], str], val: Any) -> Any:
-    escaped = escaper(f"{val:f}")
-    return f"DECIMAL {escaped}"
+    return decimal_literal(val)
 
 
 def _format_complex(
@@ -528,7 +531,7 @@ def _format_complex(
     items = []
     for value in val.values:
         if isinstance(value, (bytes, bytearray)):
-            items.append(f"X'{value.hex()}'")
+            items.append(varbinary_literal(value))
             continue
         processor = formatter.get(value)
         if processor is None:

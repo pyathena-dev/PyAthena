@@ -395,11 +395,13 @@ creates new threads. `S3ThreadPoolExecutor` and `S3AioThreadPool` are aliases of
 `S3AioExecutor` is kept for compatibility: it is an `S3ThreadPool` that ignores its
 `loop` argument, with a `DeprecationWarning` if one is given.
 `S3Executor.map()` and `S3Executor.map_async()` run a callable for each item in the
-executor and return the outcomes in the order of the items. With `stop_on_failure`,
-the default, the first failure cancels the calls that have not started, stops the
-retries of the running ones, and is raised once they have ended. A call that runs in an
-`S3ThreadPool` must not map on that pool, which would wait for the threads that the
-call holds; a scope of the filesystem runs such calls in the calling thread.
+executor and return an `S3MapResult`, whose `results` hold the result of each call, or
+the exception of a call that failed or did not run, in the order of the items. With
+`stop_on_failure`, the default, the first failure that counts, every one by default,
+cancels the calls that have not started, stops the retries of the running ones, and is
+raised once they have ended. A call that runs in an `S3ThreadPool` must not map on that
+pool, which would wait for the threads that the call holds; a scope of the filesystem
+runs such calls in the calling thread.
 
 The file handles of `AioS3FileSystem.open()` run their multipart uploads and parallel
 range reads in the request pool of the filesystem, at most the `max_workers` of the

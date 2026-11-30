@@ -11,14 +11,7 @@ import pytest
 
 from pyathena.aio.connection import AioConnection
 from tests import ENV
-
-
-async def _aio_connect(schema_name="default", **kwargs):
-    from pyathena import aio_connect
-
-    if "work_group" not in kwargs:
-        kwargs["work_group"] = ENV.default_work_group
-    return await aio_connect(schema_name=schema_name, **kwargs)
+from tests.pyathena.util import connect_aio
 
 
 @contextlib.asynccontextmanager
@@ -32,9 +25,9 @@ async def _cursor(cursor_class, request):
     Yields:
         The cursor, closed together with its connection on exit.
     """
-    if not hasattr(request, "param"):
-        request.param = {}
-    conn = await _aio_connect(schema_name=ENV.schema, cursor_class=cursor_class, **request.param)
+    conn = await connect_aio(
+        schema_name=ENV.schema, cursor_class=cursor_class, **getattr(request, "param", {})
+    )
     try:
         async with conn.cursor() as cursor:
             yield cursor
@@ -104,16 +97,16 @@ async def aio_s3fs_cursor(request, aws_test_schema):
 async def aio_spark_cursor(request, aws_test_schema):
     from pyathena.aio.spark.cursor import AioSparkCursor
 
-    if not hasattr(request, "param"):
-        request.param = {}
-    conn = await _aio_connect(
+    conn = await connect_aio(
         schema_name=ENV.schema,
         cursor_class=AioSparkCursor,
-        work_group=ENV.spark_work_group,
-        **request.param,
+        **{**getattr(request, "param", {}), "work_group": ENV.spark_work_group},
     )
-    cursor = await AioSparkCursor.create(conn)
     try:
-        yield cursor
+        cursor = await AioSparkCursor.create(conn)
+        try:
+            yield cursor
+        finally:
+            await cursor.close()
     finally:
-        await cursor.close()
+        conn.close()

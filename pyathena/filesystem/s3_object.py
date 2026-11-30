@@ -6,7 +6,7 @@ import copy
 import dataclasses
 import logging
 from collections.abc import Iterable, Iterator, Mapping
-from dataclasses import dataclass, field
+from dataclasses import KW_ONLY, dataclass, field
 from datetime import datetime
 from types import MappingProxyType
 from typing import Any, ClassVar
@@ -16,7 +16,7 @@ from pyathena.filesystem.util import override
 
 _logger = logging.getLogger(__name__)
 
-_API_FIELD_TO_S3_OBJECT_PROPERTY = {
+_API_FIELD_TO_S3_OBJECT_FIELD = {
     "ETag": "etag",
     "CacheControl": "cache_control",
     "ContentDisposition": "content_disposition",
@@ -40,7 +40,7 @@ _API_FIELD_TO_S3_OBJECT_PROPERTY = {
 # Fields read as None through attribute access when the object does not have them.
 _S3_OBJECT_FIELDS = frozenset(
     [
-        *_API_FIELD_TO_S3_OBJECT_PROPERTY.values(),
+        *_API_FIELD_TO_S3_OBJECT_FIELD.values(),
         "name",
         "type",
         "bucket",
@@ -121,13 +121,19 @@ class S3StorageClass:
     S3_STORAGE_CLASS_DIRECTORY: str = "DIRECTORY"
 
 
+# The storage classes of bucket and directory entries, which S3 does not know.
+_PSEUDO_STORAGE_CLASSES = frozenset(
+    {S3StorageClass.S3_STORAGE_CLASS_BUCKET, S3StorageClass.S3_STORAGE_CLASS_DIRECTORY}
+)
+
+
 class S3Object(dict[str, Any]):
     """Represents an S3 object with metadata and filesystem-like properties.
 
     A dictionary of the fields of an object, a directory or a bucket, keyed
-    by their property names (e.g., ``content_type``), as the filesystem
+    by their field names (e.g., ``content_type``), as the filesystem
     returns them from ``info()`` and the listings. Only the constructor maps
-    S3 API field names (e.g., ``ContentType``) to the property names;
+    S3 API field names (e.g., ``ContentType``) to the field names;
     ``update()``, ``setdefault()`` and ``|=`` store keys as given, as on a
     dictionary.
 
@@ -157,8 +163,8 @@ class S3Object(dict[str, Any]):
     ) -> None:
         """Initialize the object from an S3 API response.
 
-        Only the fields of ``init`` that have a property mapping are kept,
-        under their property names (e.g., ``ContentType`` -> ``content_type``).
+        Only the fields of ``init`` that have a field mapping are kept,
+        under their field names (e.g., ``ContentType`` -> ``content_type``).
         ``storage_class`` defaults to ``STANDARD`` when ``init`` has no
         ``StorageClass``, and ``size`` is taken from ``Size`` or
         ``ContentLength``, or is 0, also for an empty ``init``. ``name`` is
@@ -172,11 +178,11 @@ class S3Object(dict[str, Any]):
                 ``init``.
             **kwargs: Additional fields stored as-is, such as ``type``,
                 ``bucket``, ``key`` and ``version_id``. S3 API field names
-                are stored under their property names.
+                are stored under their field names.
         """
         super().__init__()
         for k, v in init.items():
-            field = _API_FIELD_TO_S3_OBJECT_PROPERTY.get(k)
+            field = _API_FIELD_TO_S3_OBJECT_FIELD.get(k)
             if field is not None:
                 self[field] = v
         if "StorageClass" not in init:
@@ -193,7 +199,7 @@ class S3Object(dict[str, Any]):
             self["content_length"] = 0
             self["size"] = 0
         for k, v in kwargs.items():
-            self[_API_FIELD_TO_S3_OBJECT_PROPERTY.get(k, k)] = v
+            self[_API_FIELD_TO_S3_OBJECT_FIELD.get(k, k)] = v
         key = self.get("key")
         self["name"] = self.get("bucket") if key is None else f"{self.get('bucket')}/{key}"
 
@@ -300,17 +306,19 @@ class S3Object(dict[str, Any]):
         Returns:
             Dictionary keyed by S3 API field names (e.g., ``ContentType``) of
             the fields that are set, excluding ``ETag``, ``ContentLength`` and
-            ``LastModified``. ``Metadata`` is a copy of the ``metadata``
-            mapping of the object.
+            ``LastModified``, and the ``BUCKET`` and ``DIRECTORY`` storage
+            classes of bucket and directory entries, which S3 does not know.
+            ``Metadata`` is a copy of the ``metadata`` mapping of the object.
         """
         fields = {}
-        for k, v in _API_FIELD_TO_S3_OBJECT_PROPERTY.items():
+        for k, v in _API_FIELD_TO_S3_OBJECT_FIELD.items():
             if k in ["ETag", "ContentLength", "LastModified"]:
                 # Excluded from API representation
                 continue
             field = self.get(v)
-            if field is not None:
-                fields[k] = dict(field) if k == "Metadata" else field
+            if field is None or (k == "StorageClass" and field in _PSEUDO_STORAGE_CLASSES):
+                continue
+            fields[k] = dict(field) if k == "Metadata" else field
         return fields
 
     @classmethod
@@ -458,9 +466,7 @@ class S3Object(dict[str, Any]):
         return cls._zero_size("", S3StorageClass.S3_STORAGE_CLASS_BUCKET)
 
     @classmethod
-    def directory(
-        cls, bucket: str, key: str | None = None, version_id: str | None = None
-    ) -> S3Object:
+    def directory(cls, bucket: str, key: str | None = None) -> S3Object:
         """Build the entry of a directory, such as a common prefix of a listing.
 
         Args:
@@ -469,28 +475,20 @@ class S3Object(dict[str, Any]):
                 None for the top level of the bucket. Unlike
                 :meth:`from_bucket`, the entry has the ``DIRECTORY`` storage
                 class.
-            version_id: The version ID that the entry records, if any.
 
         Returns:
-            The zero-size directory entry.
+            The zero-size directory entry, whose ``version_id`` is None.
         """
-        return cls._zero_size(bucket, S3StorageClass.S3_STORAGE_CLASS_DIRECTORY, key, version_id)
+        return cls._zero_size(bucket, S3StorageClass.S3_STORAGE_CLASS_DIRECTORY, key)
 
     @classmethod
-    def _zero_size(
-        cls,
-        bucket: str,
-        storage_class: str,
-        key: str | None = None,
-        version_id: str | None = None,
-    ) -> S3Object:
-        """Build a zero-size directory entry.
+    def _zero_size(cls, bucket: str, storage_class: str, key: str | None = None) -> S3Object:
+        """Build a zero-size directory entry, whose ``version_id`` is None.
 
         Args:
             bucket: The bucket of the entry.
             storage_class: The storage class of the entry.
             key: The key of the entry, or None.
-            version_id: The version ID of the entry, or None.
 
         Returns:
             The directory entry.
@@ -506,7 +504,7 @@ class S3Object(dict[str, Any]):
             type=S3ObjectType.S3_OBJECT_TYPE_DIRECTORY,
             bucket=bucket,
             key=key,
-            version_id=version_id,
+            version_id=None,
         )
 
     @classmethod
@@ -1381,26 +1379,29 @@ class S3DeleteResult:
     S3 answers a request with 200 also when it could not delete some of the
     objects, and lists them in ``errors``.
 
+    The fields after ``bucket`` are keyword-only. ``request_charged`` takes no
+    part in the equality of results.
+
     Attributes:
         bucket: The bucket of the request.
-        deleted: The paths of the deleted objects, with the version ID of the
-            request, if any. Empty for a quiet batch.
+        deleted_objects: The deleted objects, with the version ID of the
+            request, if any, and the delete marker fields of their
+            ``Deleted`` entries, in the order of the response. Empty for a
+            quiet batch.
         errors: The objects that S3 could not delete.
-        deleted_objects: The deleted objects with the delete marker fields
-            of their ``Deleted`` entries, in the order of ``deleted``, as
-            :meth:`from_response` builds them; empty in a result built
-            without them.
         request_charged: The ``RequestCharged`` field of the response.
-
-    ``deleted_objects`` and ``request_charged`` take no part in the equality
-    of results, which compare by their bucket, paths and errors.
     """
 
     bucket: str
-    deleted: tuple[S3Path, ...] = ()
+    _: KW_ONLY
+    deleted_objects: tuple[S3DeletedObject, ...] = ()
     errors: tuple[S3DeleteError, ...] = ()
-    deleted_objects: tuple[S3DeletedObject, ...] = field(default=(), compare=False)
     request_charged: str | None = field(default=None, compare=False)
+
+    @property
+    def deleted(self) -> tuple[S3Path, ...]:
+        """The paths of the deleted objects, in the order of ``deleted_objects``."""
+        return tuple(d.path for d in self.deleted_objects)
 
     @classmethod
     def from_response(cls, bucket: str, response: Mapping[str, Any]) -> S3DeleteResult:
@@ -1413,38 +1414,37 @@ class S3DeleteResult:
         Returns:
             The result.
         """
-        deleted_objects = tuple(
-            S3DeletedObject.from_response(bucket, d) for d in response.get("Deleted", [])
-        )
         return cls(
-            bucket=bucket,
-            deleted=tuple(d.path for d in deleted_objects),
+            bucket,
+            deleted_objects=tuple(
+                S3DeletedObject.from_response(bucket, d) for d in response.get("Deleted", [])
+            ),
             errors=tuple(
                 S3DeleteError.from_response(bucket, e) for e in response.get("Errors", [])
             ),
-            deleted_objects=deleted_objects,
             request_charged=response.get("RequestCharged"),
         )
 
     @staticmethod
-    def raise_for_outcomes(outcomes: Iterable[S3DeleteResult | BaseException]) -> None:
+    def raise_for_errors(results: Iterable[S3DeleteResult | BaseException]) -> None:
         """Raise an error for the batches of a deletion that S3 could not delete.
 
         Args:
-            outcomes: The result, or the exception raised, of each batch.
+            results: The result of each batch, or the exception of a batch
+                that failed or did not run.
 
         Raises:
             BaseException: The first exception of the batches, with a note
                 that lists the errors of the results, if any.
-            OSError: If no batch raised and a result has errors.
+            OSError: If no item is an exception and a result has errors.
         """
         exceptions: list[BaseException] = []
         errors: list[str] = []
-        for outcome in outcomes:
-            if isinstance(outcome, BaseException):
-                exceptions.append(outcome)
+        for result in results:
+            if isinstance(result, BaseException):
+                exceptions.append(result)
             else:
-                errors.extend(str(e) for e in outcome.errors)
+                errors.extend(str(e) for e in result.errors)
         message = f"Failed to delete objects: {', '.join(sorted(errors))}" if errors else None
         if exceptions:
             if message:
@@ -1744,12 +1744,10 @@ class S3MultipartUpload(_S3Response):
             take them.
 
         Raises:
-            ValueError: If the upload has no bucket, key, or upload ID.
+            ValueError: If the upload has no upload ID, which botocore does
+                not check, so that a request never names an empty one. A
+                missing bucket or key is reported by botocore.
         """
-        if not self.bucket:
-            raise ValueError("The multipart upload has no bucket.")
-        if not self.key:
-            raise ValueError("The multipart upload has no key.")
         if not self.upload_id:
             raise ValueError("The multipart upload has no upload ID.")
         return {"Bucket": self.bucket, "Key": self.key, "UploadId": self.upload_id}
@@ -1830,18 +1828,24 @@ class S3MultipartUploadPart(_S3Response):
             request_charged=response.get("RequestCharged"),
         )
 
-    def to_api_repr(self) -> dict[str, Any]:
+    def to_api_repr(self, checksum_algorithm: str | None) -> dict[str, Any]:
         """Convert the part to a part entry of a CompleteMultipartUpload request.
 
+        Args:
+            checksum_algorithm: The ``ChecksumAlgorithm`` of the upload, such
+                as ``SHA256``, whose checksum the entry carries, or None for
+                an upload without one.
+
         Returns:
-            Dictionary with the ``ETag``, checksum and ``PartNumber`` fields of
-            the part, omitting fields whose value is None.
+            Dictionary with the ``ETag`` and ``PartNumber`` of the part and
+            its checksum of that algorithm, omitting fields whose value is
+            None.
         """
-        fields = {
-            "ETag": self.etag,
-            **{key: getattr(self, name) for name, key in _CHECKSUM_FIELDS.items()},
-            "PartNumber": self.part_number,
-        }
+        fields = {"ETag": self.etag, "PartNumber": self.part_number}
+        if checksum_algorithm is not None:
+            fields[f"Checksum{checksum_algorithm.upper()}"] = getattr(
+                self, f"checksum_{checksum_algorithm.lower()}", None
+            )
         return {key: value for key, value in fields.items() if value is not None}
 
 

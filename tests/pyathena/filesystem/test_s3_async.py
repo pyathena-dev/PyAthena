@@ -54,7 +54,6 @@ from pyathena.filesystem.s3_writer import S3MultipartStateError, _S3WriteSession
 from pyathena.fs import s3_filesystem
 from pyathena.util import RetryConfig, stop_retries_on
 from tests import ENV
-from tests.pyathena.conftest import connect
 from tests.pyathena.util import (
     EVENT_TIMEOUT,
     MOVE_SOURCE_PARAMS,
@@ -63,13 +62,16 @@ from tests.pyathena.util import (
     BranchRecordingCallback,
     OpaquePath,
     ThrottledOperation,
+    answer_s3_requests,
     await_bounded,
     cancel_when_started,
+    connect,
     forking,
     interrupt_each_opcode,
     mock_client,
     overlapping_calls,
     poll_until,
+    record_core_requests,
     retried,
     run_bounded,
     run_in_forked_child,
@@ -78,6 +80,7 @@ from tests.pyathena.util import (
     s3_request_targets,
     serve_s3_keys,
     shutdown_bounded,
+    store_s3_objects,
     stub_move_with_source_params,
     stub_multipart_copy,
     wait_until,
@@ -348,13 +351,105 @@ class TestAioS3FileSystem:
         assert cache.get_lookup(S3Path("bucket", "dst"), {}) is None
 
     def test_open_s3_additional_kwargs_none(self):
-        # GH-1528: see TestS3FileSystem.test_s3_additional_kwargs_none; the
-        # open() of the async filesystem builds its files itself.
+        # GH-1528: see TestS3FileSystem.test_s3_additional_kwargs_none, for the
+        # open() of the async filesystem.
         fs = AioS3FileSystem(client=mock_client(), skip_instance_cache=True)
         fs._sync_fs.s3_additional_kwargs = {"ServerSideEncryption": "AES256"}
 
         with fs.open("s3://bucket/key", "rb", s3_additional_kwargs=None, size=0) as f:
             assert f.s3_additional_kwargs["ServerSideEncryption"] == "AES256"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("create", ["open", "open_async", "AioS3StreamedFile"])
+    async def test_file_takes_filesystem_defaults(self, create):
+        # GH-1454: see TestS3FileSystem.test_file_takes_filesystem_defaults, for
+        # the openers of the async filesystem and the streamed file. AioS3File
+        # takes the initializer of S3File.
+        # The client sends no requests; its service model selects the
+        # parameters that each operation accepts.
+        fs = AioS3FileSystem(
+            client=boto3.client(
+                "s3",
+                region_name="us-east-1",
+                aws_access_key_id="dummy",
+                aws_secret_access_key="dummy",
+            ),
+            skip_instance_cache=True,
+            default_block_size=6 * 2**20,
+            default_cache_type="readahead",
+            max_workers=3,
+            s3_additional_kwargs={"ServerSideEncryption": "AES256", "StorageClass": "STANDARD"},
+        )
+        fs._sync_fs._info_entry = mock.MagicMock(
+            return_value=S3Object(
+                init={"ContentLength": 3, "ETag": '"e"'},
+                type=S3ObjectType.S3_OBJECT_TYPE_FILE,
+                bucket="bucket",
+                key="key",
+            )
+        )
+        requests = []
+
+        def answer(name, request):
+            requests.append((name, request))
+            return {"ETag": '"e"'}
+
+        answer_s3_requests(fs._sync_fs, answer)
+
+        async def open_file(mode, **kwargs):
+            if create == "open":
+                return fs.open("s3://bucket/key", mode, **kwargs)
+            if create == "open_async":
+                return await fs.open_async("s3://bucket/key", mode, **kwargs)
+            return AioS3StreamedFile(fs, "s3://bucket/key", mode, **kwargs)
+
+        async def close(file):
+            if isinstance(file, AioS3StreamedFile):
+                await file.close()
+            else:
+                file.close()
+
+        f = await open_file("rb")
+        assert (f.blocksize, f.max_workers) == (6 * 2**20, 3)
+        # The streamed file has no read cache.
+        assert f.cache.name == ("none" if isinstance(f, AioS3StreamedFile) else "readahead")
+        assert f.s3_additional_kwargs == {**fs.s3_additional_kwargs, "IfMatch": '"e"'}
+        reopen, args = f.__reduce__()
+        g = reopen(*args)
+        # A reopened file has the same parameters.
+        assert g.s3_additional_kwargs == f.s3_additional_kwargs
+        await close(g)
+        await close(f)
+        f = await open_file("wb", s3_additional_kwargs={"StorageClass": "GLACIER_IR"})
+        if isinstance(f, AioS3StreamedFile):
+            await f.write(b"x")
+        else:
+            f.write(b"x")
+        await close(f)
+
+        assert requests == [
+            (
+                "put_object",
+                {
+                    "Bucket": "bucket",
+                    "Key": "key",
+                    "Body": b"x",
+                    "ServerSideEncryption": "AES256",
+                    "StorageClass": "GLACIER_IR",
+                },
+            )
+        ]
+
+    def test_open_rejects_executor(self):
+        # GH-1454: see TestS3FileSystem.test_open_rejects_executor, for the
+        # open() of the async filesystem.
+        fs = AioS3FileSystem(client=mock_client(), skip_instance_cache=True)
+        executor = S3ThreadPool(1)
+
+        with pytest.raises(TypeError):
+            fs.open("s3://bucket/key", "wb", executor=executor)
+        assert executor.submit(int).result(timeout=EVENT_TIMEOUT) == 0
+        executor.shutdown()
 
     @pytest.mark.asyncio
     async def test_cp_file_source_outgrown(self):
@@ -1308,7 +1403,7 @@ class TestAioS3FileSystem:
             pytest.param("bucket/x?versionId=v1", "version", set(), id="version"),
             # put_file() writes nothing to a destination without a key, so two
             # of them are no conflict.
-            pytest.param("bucket?versionId=v1", None, {"ok"}, id="no-key"),
+            pytest.param("bucket", None, {"ok"}, id="no-key"),
         ],
     )
     @pytest.mark.asyncio
@@ -1323,7 +1418,7 @@ class TestAioS3FileSystem:
         for name in ("a", "b", "c"):
             (tmp_path / name).write_bytes(b"x")
             sources.append(str(tmp_path / name))
-        args = (sources, ["bucket/ok", destination, "bucket/?versionId=v1"])
+        args = (sources, ["bucket/ok", destination, "bucket/"])
 
         async def transfer():
             if run == "sync":
@@ -2486,7 +2581,7 @@ class TestAioS3FileSystem:
         fs = AioS3FileSystem(
             key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
         )
-        put_object = fs._sync_fs.core.put_object = mock.MagicMock()
+        _, requests = serve_s3_keys(fs._sync_fs, set())
         local = tmp_path / "local.txt"
         local.write_bytes(b"local")
 
@@ -2494,20 +2589,21 @@ class TestAioS3FileSystem:
             with fs.transaction:
                 fs.pipe_file("s3://bucket/k1", b"data")
                 fs.put_file(str(local), "s3://bucket/k2")
-                put_object.assert_not_called()
+                assert requests == []
                 if not commit:
                     raise RuntimeError("rollback")
 
         if commit:
             write()
-            assert [
-                (c.args[0].key, c.args[1], c.kwargs.get("ContentType"))
-                for c in put_object.call_args_list
-            ] == [("k1", b"data", None), ("k2", b"local", "text/plain")]
+            assert sorted(
+                (r["Key"], r["Body"], r.get("ContentType"))
+                for n, r in requests
+                if n == "put_object"
+            ) == [("k1", b"data", None), ("k2", b"local", "text/plain")]
         else:
             with pytest.raises(RuntimeError, match="rollback"):
                 write()
-            put_object.assert_not_called()
+            assert requests == []
 
     def test_transaction_pipe_put_file_create_existing(self, tmp_path):
         # GH-972: in a transaction, put_file(mode="create") also raises, when
@@ -3786,6 +3882,24 @@ class TestAioS3FileSystem:
         )
         assert not [r for name, r in requests if name == "get_object" and r["Key"].endswith("/")]
 
+    def test_open_compressed_write_raises_commit_failure(self):
+        # GH-1518: as S3FileSystem.open() does, the close of the compressed
+        # file commits the file of the object and raises the failure of the
+        # commit.
+        fs = AioS3FileSystem(
+            key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
+        )
+        objects, _ = store_s3_objects(fs._sync_fs)
+
+        f = fs.open("s3://bucket/key", "xb", compression="gzip")
+        f.write(b"data")
+        # Another client creates the object before the commit.
+        objects["key"] = b"other"
+
+        with pytest.raises(FileExistsError):
+            f.close()
+        assert objects["key"] == b"other"
+
     @pytest.mark.asyncio
     async def test_get_looks_up_directories_once(self, tmp_path):
         # GH-1487: as in S3FileSystem.get(), _get() reuses the lookups of the
@@ -4854,6 +4968,10 @@ class TestAioS3StreamedFile:
         core.put_object = mock.MagicMock()
         # The mocked client has no operation model to select the parameters.
         core.operation_params = mock.MagicMock(side_effect=lambda method, params: dict(params))
+        # The requests of a file are sent through a copy of the core with the
+        # file's parameters as its request_kwargs (GH-1436), which reach the
+        # mocks above and are recorded with those request_kwargs.
+        fs.core_requests = record_core_requests(core)
         return fs
 
     @staticmethod
@@ -5311,10 +5429,8 @@ class TestAioS3StreamedFile:
         def get_object(path, range_, **kwargs):
             started.set()
             assert release.wait(EVENT_TIMEOUT)
-            if kwargs.get("IfMatch") == '"e"':
-                # The cached ETag, of the object that has been replaced.
-                raise s3_client_error("PreconditionFailed", 412)
-            return b"bb"
+            # The object has been replaced since its ETag was cached.
+            raise s3_client_error("PreconditionFailed", 412)
 
         fs._sync_fs.core.get_object = mock.MagicMock(side_effect=get_object)
         f = await fs.open_async("s3://bucket/key", "rb")
@@ -5326,6 +5442,9 @@ class TestAioS3StreamedFile:
         with pytest.raises(asyncio.CancelledError):
             # The cancelled read waits for its running range.
             await await_bounded(task)
+        # GH-1436: the range was conditional on the cached ETag, which the
+        # core that sent it carried.
+        assert [r["IfMatch"] for name, r in fs.core_requests if name == "get_object"] == ['"e"']
         assert (await fs._info("s3://bucket/key"))["size"] == 4
         await await_bounded(f.close())
 
@@ -5602,7 +5721,12 @@ class TestAioS3StreamedFile:
         assert fs.core.get_object.call_args_list
         for call in fs.core.get_object.call_args_list:
             assert call.args[0] == S3Path("bucket", "key", "v1")
-            assert call.kwargs == {"RequestPayer": "requester"}
+            assert call.kwargs == {}
+        # GH-1436: the parameters are the request_kwargs of the core that
+        # sends each read, whose VersionId yields to that of the path.
+        reads = [r for name, r in fs.core_requests if name == "get_object"]
+        assert len(reads) == fs.core.get_object.call_count
+        assert all(r == {"VersionId": "v1", "RequestPayer": "requester"} for r in reads)
 
     @pytest.mark.asyncio
     async def test_garbage_collected_unclosed(self, fs):
@@ -5681,7 +5805,9 @@ class TestAioS3StreamedFile:
         # before it, and stops the retries of the running ones before the
         # abort, as S3File does (GH-1178). The parts before and after it
         # throttle, and their backoff wait would take at least EVENT_TIMEOUT
-        # seconds.
+        # seconds. GH-1562: the commit ends before its request, so the cached
+        # lookup still answers.
+        self._cache_file(fs, "key")
         block_size = S3Core.MULTIPART_UPLOAD_MIN_PART_SIZE
         events = []
         operations = {
@@ -5731,6 +5857,7 @@ class TestAioS3StreamedFile:
         assert sorted(events) == ["abort", "part 1 ended", "part 2 ended", "part 3 ended"]
         assert events[-1] == "abort"
         fs.core.complete_multipart_upload.assert_not_called()
+        assert (await fs._info("s3://bucket/key"))["size"] == 2
 
     @pytest.mark.asyncio
     async def test_write_after_failed_part(self, fs):
@@ -6236,9 +6363,8 @@ class TestAioS3StreamedFile:
         async with await fs.open_async("s3://bucket/key", "wb", ContentType="text/plain") as f:
             await f.write(data)
 
-        fs.core.put_object.assert_called_once_with(
-            S3Path("bucket", "key"), data or None, ContentType="text/plain"
-        )
+        fs.core.put_object.assert_called_once_with(S3Path("bucket", "key"), data or None)
+        assert fs.core_requests == [("put_object", {"ContentType": "text/plain"})]
         fs.core.create_multipart_upload.assert_not_called()
 
     @pytest.mark.asyncio
@@ -6456,8 +6582,12 @@ class TestAioS3StreamedFile:
 
         assert fs.core.get_object.call_count == 4
         assert state["peak"] == 2
-        for c in fs.core.get_object.call_args_list:
-            assert c.kwargs == {"IfMatch": '"etag"'}
+        # GH-1436: through a core whose request_kwargs pin the ETag, and not
+        # with another IfMatch of the read.
+        assert all(c.kwargs == {} for c in fs.core.get_object.call_args_list)
+        assert [r for name, r in fs.core_requests if name == "get_object"] == [
+            {"IfMatch": '"etag"'}
+        ] * 4
 
     @pytest.mark.parametrize(
         ("mode", "kwargs", "error"),
@@ -6494,7 +6624,8 @@ class TestAioS3StreamedFile:
         async with await fs.open_async("s3://bucket/key", "xb") as f:
             await f.write(b"abc")
 
-        fs.core.put_object.assert_called_once_with(S3Path("bucket", "key"), b"abc", IfNoneMatch="*")
+        fs.core.put_object.assert_called_once_with(S3Path("bucket", "key"), b"abc")
+        assert fs.core_requests == [("put_object", {"IfNoneMatch": "*"})]
 
     @pytest.mark.parametrize("size", [3, S3Core.MULTIPART_UPLOAD_MIN_PART_SIZE])
     @pytest.mark.asyncio
@@ -6520,8 +6651,12 @@ class TestAioS3StreamedFile:
         if size < S3Core.MULTIPART_UPLOAD_MIN_PART_SIZE:
             fs.core.put_object.assert_called_once()
             assert fs.core.put_object.call_args.args == (S3Path("bucket", "key"), b"aaab")
-            # The rewritten object keeps the metadata of the existing one.
-            assert fs.core.put_object.call_args.kwargs["ContentType"] == "text/plain"
+            # The rewritten object keeps the metadata of the existing one,
+            # which the core sends as its request_kwargs.
+            assert fs.core.put_object.call_args.kwargs == {}
+            assert [r["ContentType"] for name, r in fs.core_requests if name == "put_object"] == [
+                "text/plain"
+            ]
             fs.core.upload_part_copy.assert_not_called()
         else:
             fs.core.put_object.assert_not_called()

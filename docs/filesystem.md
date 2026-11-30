@@ -203,6 +203,12 @@ With the `compression` argument (a codec of fsspec, or `"infer"` from the extens
 the path), `pipe`/`pipe_file` compress the data before uploading it, and the sizes in
 this section apply to the compressed data.
 
+A binary file that `open` returns with a codec, given as `compression` or inferred from
+the extension of the path, is an `S3CompressedFile`, which reads or writes the object
+through the codec, and a text file wraps one. Its close also closes the file of the
+object, so that a written file is committed when it is closed, unless `autocommit` is
+False, as inside a transaction, which commits it.
+
 A multipart write of a file returned by `open` keeps at most `max_workers` parts in
 flight, counting the parts of the written data and the parts copied from the existing
 object in an append, and waits for one of them to finish before it submits another. The
@@ -300,6 +306,16 @@ transaction, a write error that the caller catches therefore makes the transacti
 when it commits, and fsspec discards the files of the transaction that are not
 committed yet.
 
+`commit()` of an `S3File` opened for writing that is still open, and not flushed with
+`flush(force=True)`, closes it first, which uploads the rest of the written data, and
+then commits it once; a transaction commits a
+file that was not closed in this way. A text or compressed file that wraps the `S3File`
+keeps data of its own until it is closed, so close it before the transaction commits.
+
+`discard()` of an `S3File` opened for writing drops the buffered data, closes the file,
+and aborts its multipart upload, so that a later `close()`, also at the end of a `with`
+block, commits nothing.
+
 The block size for writing, given by the `block_size` argument of `open` or by the
 filesystem's `default_block_size`, must be between 5 MiB and 5 GiB, inclusive, the part
 size limits of a multipart upload. Otherwise, `open` raises `ValueError`.
@@ -389,11 +405,15 @@ can be given to `open`, `pipe`, and `put` as keyword arguments or in
 `s3_additional_kwargs`, and to all of them through the `s3_additional_kwargs` argument
 of `S3FileSystem`. The parameters of a call take precedence over those of the
 filesystem. A file sends each of its requests only the parameters that the S3 operation
-accepts, so, for example, `ServerSideEncryption` for writes is not sent with reads. A
-`pipe` of data up to the block size outside a transaction sends a single PutObject
+accepts, so, for example, `ServerSideEncryption` for writes is not sent with reads, and
+a parameter that a request sets itself, such as the `Range` of a read, takes precedence.
+`ContentMD5`, `ContentLength` and the checksum values, such as `ChecksumCRC32`, describe
+the whole object: a single PutObject sends them, and a multipart write sends the
+checksum values only with the completion of a `FULL_OBJECT` upload, not with its parts.
+A `pipe` of data up to the block size outside a transaction sends a single PutObject
 request with the `s3_additional_kwargs` that PutObject accepts and its keyword arguments
-as given, except that `mode="create"` sends `IfNoneMatch="*"`. `put` sets `ContentType` from the file extension unless the call or the
-filesystem gives one.
+as given, except that `mode="create"` sends `IfNoneMatch="*"`. `put` sets `ContentType`
+from the file extension unless the call or the filesystem gives one.
 
 The parameters in the `s3_additional_kwargs` argument of `S3FileSystem` that authorize
 the access to the objects, `RequestPayer`, `ExpectedBucketOwner`, and the `SSECustomer*`
@@ -624,7 +644,7 @@ key of the object; parameters given in `copy_kwargs` take precedence over them, 
 encryption parameter replaces all of the kept encryption settings. HeadObject does not
 return the KMS encryption context, so pass it in `copy_kwargs` together with the other
 encryption parameters. An `Expires` value that botocore cannot parse as a date, which
-`S3Metadata.expires_string` holds, is not kept. A path with a `?versionId=` suffix raises `ValueError`, since the metadata of an
+`S3Metadata.expires_string` holds, is not kept. A path with a version ID raises `ValueError`, since the metadata of an
 existing version cannot be changed.
 
 ## Multipart upload management
@@ -662,7 +682,20 @@ names a local directory: when one string source is expanded without recursion or
 `get_file()` when it pairs it with a local path.
 Only a
 `?versionId=` (or `?versionID=`, `?versionid=`, `?version_id=`) query at the end of a
-path is a version; any other `?` is part of the key. A version ID may end in
+path, after a key, is a version; any other `?` is part of the key. A query whose ID is
+empty or has only slashes, such as `?versionId=` or `?versionId=/`, names no version:
+it is part of the key. As a path with a version, a path that ends in such a query is
+not a glob pattern for `rm()`, `copy()`, `mv()`, `cat()`, `get()` and `expand_path()`,
+also where `*`, `?` or `[` occur before the query: `rm("s3://YOUR_S3_BUCKET/key?versionId=")`
+deletes only the key `key?versionId=`.
+A bucket path with a version, such as `s3://YOUR_S3_BUCKET?versionId=v1` or
+`s3://YOUR_S3_BUCKET/?versionId=v1`, is not an S3 path: as for any invalid path, the
+methods that read it as a path raise `ValueError`, except that `isfile()` returns `False`
+and `cat_ranges()` handles the error as its `on_error` says, while `glob()` reads it as a
+pattern. `invalidate_cache()` invalidates
+`s3://YOUR_S3_BUCKET/?versionId=v1` as the listed name of the key `?versionId=v1` at the
+root of the bucket. In contrast,
+`s3://YOUR_S3_BUCKET//?versionId=v1` is version `v1` of the key `/`. A version ID may end in
 slashes, which a path string keeps after it: `s3://YOUR_S3_BUCKET/key?versionId=v1/`
 is version `v1/` of `key`, also when a file of that version is reopened (e.g., when it is
 unpickled). In a `glob()` pattern, where `?` matches any character, a trailing
@@ -706,8 +739,8 @@ A move compares a null version with its unversioned key using `GetBucketVersioni
 which requires `s3:GetBucketVersioning`. Each relevant bucket is looked up once
 during planning; other moves do not make this request. The result is not cached
 between moves. A failed lookup stops the move before any copy or deletion.
-Directory buckets do not support versioning, so their null versions are treated
-as the key itself without a versioning lookup.
+Directory buckets and their access points do not support versioning, so their null
+versions are treated as the key itself without a versioning lookup.
 
 The opt-in S3 versioning integration tests create dedicated temporary buckets and
 check unversioned, enabled, and suspended states. See [Testing](testing.md) for the
@@ -746,8 +779,10 @@ buckets and keys, and `rm()`, `chmod()`, `cat()`, `du()`, `copy()`, `mv()` and `
 act on the keys that they list in the same way. `put()` writes a local file to the key
 named after the file, also when its name ends in such a query. The names that these
 methods return are strings, so the name of such a key, passed back to a method as a
-path string, names the version. The same holds for the compositions that pass path
-strings, such as `fsspec.open()`, `fsspec.open_files()` and `get_mapper()` (`FSMap`).
+path string, names the version, or raises `ValueError` for a key at the root of the
+bucket, such as `?versionId=v1`, whose name is a bucket path with a version. The same
+holds for the compositions that pass path strings, such as `fsspec.open()`,
+`fsspec.open_files()` and `get_mapper()` (`FSMap`).
 `FSMap` removes a trailing slash from its keys, so a version ID that ends in a slash
 cannot be named through `get_mapper()`.
 
@@ -834,6 +869,16 @@ other arguments, such as the `Bucket` and `Key` of a path; a field given in both
 checksum configuration of a multipart upload, described below, the retained fields of
 `replace_object_metadata()`, which the parameters replace, and the `Key` of
 `generate_presigned_url()` for a bucket path.
+The `request_kwargs` of a core are added to each request whose operation accepts them,
+under the fields of the request and its keyword parameters; `with_request_kwargs()`
+returns a copy of the core with other `request_kwargs`, such as
+`core.with_request_kwargs({**core.request_kwargs, "RequestPayer": "requester"})`.
+`ContentMD5`, `ContentLength` and the checksum values of `request_kwargs`, such as
+`ChecksumCRC32`, describe the object that they are given for: `put_object()` sends them,
+`complete_multipart_upload()` sends the checksum values for a `FULL_OBJECT` upload, and
+other requests, such as the parts and the tagging requests, do not. `create_bucket()`,
+`put_object_acl()` and `put_bucket_acl()` take the ACL and the grants only from the
+call, not from `request_kwargs`.
 
 ```python
 import boto3
@@ -875,7 +920,9 @@ print(result.etag, result.version_id)
 DeleteObjects request accepts. `S3DeleteBatch.from_paths()` groups paths into batches
 of up to 1,000 objects per bucket. The objects that S3 could not delete are in the
 `errors` of the returned `S3DeleteResult`, not raised; as in S3, deleting a key that
-does not exist is not an error.
+does not exist is not an error. With `quiet=False`, its `deleted_objects` holds the
+deleted objects with the delete marker fields of the response, and `deleted` their
+paths; a quiet batch, the default, returns neither.
 
 ```python
 from pyathena.filesystem.s3_object import S3DeleteBatch
@@ -933,20 +980,23 @@ upload_url = core.generate_presigned_url(path, "put_object", ContentType="text/c
 filesystem's `mkdir`/`makedirs` and `rmdir`, not to calls through the core.
 `get_bucket_versioning()` returns the versioning state of a bucket, `Enabled` or
 `Suspended`, or `None` if versioning has never been enabled on it.
-`S3Path.is_directory_bucket` tells whether the bucket of a path is a directory bucket.
+`S3Path.is_directory_bucket` tells whether the bucket of a path is a directory bucket
+or an access point of one (a name that ends with `--x-s3` or `--xa-s3`). The listing
+cache keys its entries by the name in the path, so the entries cached through an access
+point and through its bucket are separate.
 
 `create_bucket()` sends a `LocationConstraint` for the `region_name` argument, or for
 the client's region by default, except in `us-east-1`. The fields of a
-`CreateBucketConfiguration` passed as a parameter are kept, and the `LocationConstraint`
-is added to it only if it has none of `LocationConstraint`, `Location` and `Bucket`; an
-empty or `None` configuration is treated as not passed. To
-create a directory bucket, pass its `Location` and `Bucket` in
+`CreateBucketConfiguration` passed as a parameter, or else in the `request_kwargs` of
+the core, are kept, and the `LocationConstraint` is added to it only if it has none of
+`LocationConstraint`, `Location` and `Bucket`; an empty or `None` configuration is
+treated as not passed. To create a directory bucket, pass its `Location` and `Bucket` in
 `CreateBucketConfiguration`; no `LocationConstraint` is added.
 
 ### Multipart writer
 
 `S3MultipartWriter` provides synchronous multipart requests and part planning without fsspec.
-It plans and sends the parts of the write session of `S3File` and `AioS3StreamedFile`; applications can also construct it on an `S3Core`.
+It plans the parts of the write session of `S3File` and `AioS3StreamedFile`, which sends them through `S3Core`; applications can also construct it on an `S3Core`.
 The constructor validates the destination and block size without sending a request.
 The caller owns the buffer and executor, collects part results in number order, and waits for running requests before completing or aborting.
 Serialize initiation and finalization; part requests can run in parallel after initiation.
@@ -982,7 +1032,7 @@ A source smaller than the minimum part size must be the final part; `S3File` rea
 Both planners accept `first_part_number` to include previously copied or uploaded parts in the 10,000-part limit.
 `upload_part_copy()` sends a planned range with an exclusive end; `None` sends no range of its own, as with the core primitive.
 
-The writer filters inherited and per-request parameters by operation; per-request parameters take precedence.
+The writer's `request_kwargs` are added to each request whose operation accepts them, under the fields that the request sets, such as its part number, and under its per-request parameters, which the writer filters by operation.
 It retains the upload identity after completion and after an abort failure, and clears it only after a successful abort.
 The caller can therefore retry a failed abort.
 The writer does not invalidate the filesystem cache; call `fs.invalidate_cache()` after a direct write.
@@ -993,7 +1043,7 @@ A Ctrl-C during the blocking recovery wait does not stop it; it is raised once t
 An additional interruption outside that wait can stop cleanup; once the upload identity is known, `discard()` can retry the abort.
 An abort failure retains the upload identity for `discard()` to retry.
 An abort answered with `NoSuchUpload` discards the write, since the upload no longer exists; after a completion that took effect although it failed, such as one whose response was lost, the object holds the written data.
-A failed multipart `commit()` also closes the file without its buffered data and aborts the upload; a later `commit()` raises `S3MultipartStateError`.
+A failed `commit()` also closes the file without its buffered data and aborts the multipart upload, if any; a later `commit()` raises `S3MultipartStateError`.
 Cancelling a `write()` of a file from `open_async()` while it waits to submit a part closes the file without committing and aborts its multipart upload after the running part requests finish; a commit that `close()` or `flush(force=True)` has already queued still completes.
 
 ### Multipart requests
@@ -1023,6 +1073,13 @@ the upload completes, with GetObjectAnnotation and PutObjectAnnotation. As with
 `get_object()`, the payload is closed after the read, and a failure to read it raises
 the botocore exception and is not retried. The filesystems' `cp_file()`, `copy()` and
 `mv()` run these plans.
+
+The plan reads the directives from the parameters of the copy and the `request_kwargs`
+of the core together, as CopyObject would receive them, and reads the source with their
+copy-source parameters (`ExpectedSourceBucketOwner`, `CopySourceSSECustomer*` and
+`RequestPayer`, under the names of the reads) only. Its `request_kwargs` are those of
+the core without the fields that a `COPY` directive takes from the source; send the
+requests of the plan through `core.with_request_kwargs(plan.request_kwargs)`.
 
 The multipart primitives take the `S3MultipartUpload` returned by creation,
 keeping its bucket, key, upload ID and checksum configuration together.
@@ -1060,8 +1117,11 @@ A source may also be an `S3Path`, as the filesystems pass the keys that their li
 return. It names its bucket and key as they are, also a key that ends in what looks
 like a version ID query, such as `a/x?versionId=null`, and its destination is named
 after that key. `s3_copy_pairs()` pairs the sources as `copy_pairs()` does, leaves out
-the bucket that the sources of a recursive copy expand to, and returns the S3
-destination of an `S3Path` source as an `S3Path`. `conflict_candidates()` returns
+the bucket that the sources of a recursive copy expand to, and, when `path2` is a string,
+returns the S3 destination of an `S3Path` source as an `S3Path`, as well as that of a
+string source whose destination string would name another path, such as `k` copied into
+the directory `b?versionId=/`, whose destination is the key `b?versionId=/k`.
+`conflict_candidates()` returns
 the candidates of `S3Path` sources as `S3Path` objects, and `missing` accepts them.
 
 A pairing is a frozen dataclass of `path1`, `path2`, `recursive` and `maxdepth`, and

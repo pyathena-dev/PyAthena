@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import contextlib
+import copy
 import functools
 import logging
 import math
@@ -65,14 +66,16 @@ class S3MultipartCopyPlan:
     """The requests of a copy with a multipart upload, as CopyObject copies.
 
     :meth:`S3Core.plan_multipart_copy` reads the source and builds the plan;
-    the caller schedules the requests: CreateMultipartUpload with
-    ``create_params``, one UploadPartCopy per range with ``part_params``,
-    then CompleteMultipartUpload with ``complete_params``, or
-    AbortMultipartUpload with ``abort_params`` after a failure, and finally
-    the copy of each annotation with :meth:`S3Core.copy_object_annotation`.
+    the caller schedules the requests, through
+    ``core.with_request_kwargs(plan.request_kwargs)``: CreateMultipartUpload
+    with ``create_params``, one UploadPartCopy per range with
+    ``part_params``, then CompleteMultipartUpload with ``complete_params``,
+    or AbortMultipartUpload with ``abort_params`` after a failure, and
+    finally the copy of each annotation with
+    :meth:`S3Core.copy_object_annotation`.
     If ``fits_single_request`` is true, the source is copied with
     :meth:`S3Core.copy_object` instead, and ``ranges``, the parameters and
-    ``annotations`` are empty.
+    ``annotations`` are empty; ``request_kwargs`` are those of the core.
 
     Attributes:
         source: The object to copy, with the version that HeadObject
@@ -87,14 +90,17 @@ class S3MultipartCopyPlan:
             without a pinned version whose HeadObject reported an ETag, they
             include ``CopySourceIfMatch`` on that ETag unless a condition
             that it would override is given (see
-            :meth:`S3Core.plan_multipart_copy`). The core adds its
-            ``request_kwargs`` when it sends each request.
+            :meth:`S3Core.plan_multipart_copy`).
         complete_params: The parameters of CompleteMultipartUpload.
         abort_params: The parameters of AbortMultipartUpload.
         annotations: The names of the annotations to copy; empty if the
             directive excludes them or the source cannot have any.
         fits_single_request: Whether the source fits in a single CopyObject
             request.
+        request_kwargs: The ``request_kwargs`` of the core that planned the
+            copy, without the fields that the directives copy from the
+            source, for the core that sends the requests of the plan, which
+            adds those that each operation accepts.
     """
 
     source: S3Path
@@ -110,6 +116,7 @@ class S3MultipartCopyPlan:
     abort_params: Mapping[str, Any] = field(default_factory=dict, repr=False)
     annotations: tuple[str, ...] = ()
     fits_single_request: bool = False
+    request_kwargs: Mapping[str, Any] = field(default_factory=dict, repr=False)
 
 
 # The parameters of a copy that authorize the access to its source, and their
@@ -249,6 +256,9 @@ class S3Core:
             retry_config if retry_config else S3RetryConfig()
         )
         self._request_kwargs = dict(request_kwargs) if request_kwargs else {}
+        # The members of the operations by kind and client method, which the
+        # copies of the core share.
+        self._members: dict[tuple[str, str], frozenset[str]] = {}
 
     @classmethod
     def resolve_retry_config(cls, retry_config: _PolicyT) -> _PolicyT:
@@ -285,6 +295,26 @@ class S3Core:
     def request_kwargs(self) -> dict[str, Any]:
         """A copy of the parameters sent with every operation that accepts them."""
         return dict(self._request_kwargs)
+
+    def with_request_kwargs(self, request_kwargs: Mapping[str, Any]) -> S3Core:
+        """Return a copy of the core whose ``request_kwargs`` are the given ones.
+
+        The copy sends its requests with the same client and retry policy,
+        and with the multipart limits of this core. Its ``request_kwargs``
+        replace those of this core; to add to them, pass
+        ``{**core.request_kwargs, **request_kwargs}``. As with those of the
+        constructor, they yield to the fields that a request sets.
+
+        Args:
+            request_kwargs: The parameters of the copy, which keeps a copy of
+                the mapping.
+
+        Returns:
+            The copy of the core.
+        """
+        core = copy.copy(self)
+        core._request_kwargs = dict(request_kwargs)
+        return core
 
     def operation_params(self, method: str, params: Mapping[str, Any]) -> dict[str, Any]:
         """Select the parameters that an S3 operation accepts.
@@ -327,10 +357,14 @@ class S3Core:
         """Send a request with the retry policy and translate its errors.
 
         ``request_kwargs`` that the operation accepts are added; a parameter
-        of the request takes precedence. The operation is identified by the
-        name of the method; a ``functools.partial`` is identified by the
-        method it wraps, and its bound keywords are parameters of the request.
-        A callable whose ``__name__`` is not that of a client method is sent
+        of the request takes precedence. Those that describe a payload (see
+        :meth:`_payload_members`), such as ``ContentMD5``, describe the object
+        that the defaults were given for, and are not added: :meth:`put_object`
+        sends them, and :meth:`complete_multipart_upload` sends their checksums
+        for a ``FULL_OBJECT`` upload. The operation is identified by the name
+        of the method; a ``functools.partial`` is identified by the method it
+        wraps, and its bound keywords are parameters of the request. A
+        callable whose ``__name__`` is not that of a client method is sent
         without them.
 
         The streamed payload of the operation, if given as a stream to the
@@ -372,7 +406,8 @@ class S3Core:
         name = getattr(target, "__name__", "")
         if self._request_kwargs:
             params = self.operation_params(name, self._request_kwargs)
-            request.update({k: v for k, v in params.items() if k not in request and k not in bound})
+            excluded = request.keys() | bound.keys() | self._payload_members(name)
+            request.update({k: v for k, v in params.items() if k not in excluded})
         config, send = self._retry_config, func
         payload = self._streamed_payload_name(name)
         body = request[payload] if payload in request else bound.get(payload)
@@ -397,6 +432,137 @@ class S3Core:
                 raise ValueError(str(e)) from e
             raise
         return cast(dict[str, Any], response)
+
+    def _payload_members(self, method: str) -> frozenset[str]:
+        """Return the input members of an S3 operation that describe its payload.
+
+        They are the members that botocore's model serializes as the
+        ``Content-MD5`` or ``Content-Length`` header, or as the checksum
+        header of an algorithm of ``ChecksumAlgorithm``, such as
+        ``x-amz-checksum-crc32``; not ``ChecksumAlgorithm``,
+        ``ChecksumType`` or ``ChecksumMode``.
+
+        Args:
+            method: The name of the client method, such as ``upload_part``.
+
+        Returns:
+            The names of the members, such as ``ContentMD5`` and
+            ``ChecksumCRC32``; empty for a callable that is not a client
+            method.
+        """
+        algorithms = self._client.meta.service_model.shape_for("ChecksumAlgorithm").enum
+        headers = {
+            "content-md5",
+            "content-length",
+            *(f"x-amz-checksum-{a.lower()}" for a in algorithms),
+        }
+        return self._select_input_members("payload", method, lambda name, header: header in headers)
+
+    def _access_control_members(self, method: str) -> frozenset[str]:
+        """Return the input members of an S3 operation that set access control.
+
+        They are the members that botocore's model serializes as the
+        ``x-amz-acl`` header or an ``x-amz-grant-*`` header, and
+        ``AccessControlPolicy``.
+
+        Args:
+            method: The name of the client method, such as ``put_object_acl``.
+
+        Returns:
+            The names of the members, such as ``ACL`` and ``GrantRead``.
+        """
+        return self._select_input_members(
+            "access_control",
+            method,
+            lambda name, header: name == "AccessControlPolicy"
+            or header.startswith(("x-amz-acl", "x-amz-grant-")),
+        )
+
+    def _select_input_members(
+        self, kind: str, method: str, selects: Callable[[str, str], bool]
+    ) -> frozenset[str]:
+        """Select input members of an S3 operation from botocore's model.
+
+        Each member is selected by its name and by the header that it is
+        serialized as. The result is computed once for each kind and method,
+        for this core and its copies.
+
+        Args:
+            kind: The name of the selection, which keys the cache.
+            method: The name of the client method.
+            selects: Tells whether a member is selected, from its name and
+                the lowercased name of the header that it is serialized as,
+                or an empty string for a member that is not a header.
+
+        Returns:
+            The names of the members; empty for a callable that is not a
+            client method.
+        """
+        members = self._members.get((kind, method))
+        if members is None:
+            model = self._operation_model(method)
+            members = frozenset(
+                name
+                for name, shape in (model.input_shape.members.items() if model else ())
+                if selects(
+                    name,
+                    str(shape.serialization.get("name", "")).lower()
+                    if shape.serialization.get("location") == "header"
+                    else "",
+                )
+            )
+            self._members[(kind, method)] = members
+        return members
+
+    def _payload_defaults(self, method: str, params: Mapping[str, Any]) -> dict[str, Any]:
+        """Select the request_kwargs that describe the payload of a request.
+
+        Args:
+            method: The name of the client method of a request that writes
+                the object that ``request_kwargs`` describe.
+            params: The parameters of the request, which take precedence.
+
+        Returns:
+            The ``request_kwargs`` among :meth:`_payload_members` that
+            ``params`` do not set.
+        """
+        members = self._payload_members(method)
+        return {k: v for k, v in self._request_kwargs.items() if k in members and k not in params}
+
+    def _with_copy_source_params(self, params: Mapping[str, Any]) -> S3Core:
+        """Return a copy of the core with the copy-source parameters as its request_kwargs.
+
+        For the requests that read the source of a copy, which take neither
+        the destination's expected bucket owner nor its SSE-C parameters.
+
+        Args:
+            params: The CopyObject parameters of the copy.
+
+        Returns:
+            A copy of the core whose ``request_kwargs`` are the copy-source
+            parameters of ``params`` and of this core's ``request_kwargs``,
+            under the names of the reads (see :meth:`copy_source_params`),
+            and not those of the destination.
+        """
+        return self.with_request_kwargs(self.copy_source_params({**self._request_kwargs, **params}))
+
+    def _without_request_kwargs(self, names: frozenset[str] | set[str]) -> S3Core:
+        """Return a copy of the core without some of its request_kwargs.
+
+        For a request that takes those fields only from its own arguments,
+        such as the access control of an ACL request.
+
+        Args:
+            names: The names of the request_kwargs to leave out.
+
+        Returns:
+            The copy, or this core if its ``request_kwargs`` have none of them.
+        """
+        if names.isdisjoint(self._request_kwargs):
+            return self
+        return self.with_request_kwargs(
+            {k: v for k, v in self._request_kwargs.items() if k not in names}
+        )
 
     def _streamed_payload_name(self, method: str) -> str:
         """Return the name of the streamed payload of a client method.
@@ -551,7 +717,14 @@ class S3Core:
         if body:
             request.update({"Body": body})
         _logger.debug(f"Put object: {path.uri}")
-        response = self.call(self._client.put_object, **request, **params)
+        response = self.call(
+            self._client.put_object,
+            **request,
+            # The values of request_kwargs that describe a payload, such as
+            # ContentMD5, describe the object that PutObject writes.
+            **self._payload_defaults("put_object", params),
+            **params,
+        )
         return S3PutObject(response)
 
     def create_bucket(
@@ -569,13 +742,16 @@ class S3Core:
         Args:
             bucket: The name of the bucket.
             acl: The canned ACL of the bucket, one of ``BUCKET_ACLS``. None
-                or an empty string sends no ACL.
+                or an empty string sends no ACL. The bucket takes its access
+                control only from the call: the ``ACL`` and the grants of
+                ``request_kwargs`` are not sent.
             region_name: The region to create the bucket in. None or an
                 empty string uses the region of the client. A location
                 constraint is sent for every region except ``us-east-1``,
                 which does not accept one.
             **params: Additional request parameters, sent as given, except
-                ``CreateBucketConfiguration``. Its fields are kept, and the
+                ``CreateBucketConfiguration``, or that of ``request_kwargs``
+                when ``params`` have none. Its fields are kept, and the
                 ``LocationConstraint`` of ``region_name`` is added unless
                 the region is ``us-east-1`` or the configuration has a
                 ``LocationConstraint``, ``Location`` or ``Bucket``. A
@@ -592,7 +768,11 @@ class S3Core:
         request: dict[str, Any] = {"Bucket": bucket}
         if acl:
             request.update({"ACL": acl})
-        configuration = dict(params.pop("CreateBucketConfiguration", None) or {})
+        configuration = dict(
+            params.pop("CreateBucketConfiguration", None)
+            or self._request_kwargs.get("CreateBucketConfiguration")
+            or {}
+        )
         region_name = region_name or self._client.meta.region_name
         if (
             region_name
@@ -605,7 +785,10 @@ class S3Core:
         if configuration:
             request.update({"CreateBucketConfiguration": configuration})
         _logger.debug(f"Create bucket: s3://{bucket}")
-        self.call(self._client.create_bucket, **request, **params)
+        # The configuration composed above replaces that of request_kwargs.
+        self._without_request_kwargs(
+            self._access_control_members("create_bucket") | {"CreateBucketConfiguration"}
+        ).call(self._client.create_bucket, **request, **params)
 
     def delete_bucket(self, bucket: str, **params) -> None:
         """Delete a bucket, which must be empty, with DeleteBucket.
@@ -736,7 +919,7 @@ class S3Core:
             The uploaded part.
 
         Raises:
-            ValueError: If the upload has no bucket, key, or upload ID.
+            ValueError: If the upload has no upload ID.
         """
         request: dict[str, Any] = {
             **upload.request_identity(),
@@ -776,7 +959,7 @@ class S3Core:
             The copied part.
 
         Raises:
-            ValueError: If the upload has no bucket, key, or upload ID, or the
+            ValueError: If the upload has no upload ID, or the
                 source has no key.
             FileNotFoundError: If the upload, or the source object or version,
                 does not exist.
@@ -816,7 +999,10 @@ class S3Core:
                 algorithm selects the matching part checksum, and its checksum
                 type is sent when present, instead of a ``ChecksumType`` of
                 ``params``. Without an algorithm, only the ETag and part
-                number are sent, even if the SDK added a part checksum.
+                number are sent, even if the SDK added a part checksum. For a
+                ``FULL_OBJECT`` upload, the checksums of ``request_kwargs``,
+                which describe the whole object, are sent too; for another
+                upload they are not.
             parts: The uploaded parts, in part-number order.
             **params: Additional request parameters, sent as given.
 
@@ -824,21 +1010,19 @@ class S3Core:
             The completed upload.
 
         Raises:
-            ValueError: If the upload has no bucket, key, or upload ID.
+            ValueError: If the upload has no upload ID.
         """
         request = upload.request_identity()
-        part_fields = {"ETag", "PartNumber"}
-        if upload.checksum_algorithm is not None:
-            part_fields.add(f"Checksum{upload.checksum_algorithm}")
         if upload.checksum_type is not None:
             # S3 requires the type of the upload, which replaces an inherited
             # one.
             params = {**params, "ChecksumType": upload.checksum_type}
+        if upload.checksum_type == "FULL_OBJECT":
+            # A checksum of request_kwargs describes the whole object, which
+            # S3 verifies on the completion of a full-object upload.
+            params = {**self._payload_defaults("complete_multipart_upload", params), **params}
         request["MultipartUpload"] = {
-            "Parts": [
-                {key: value for key, value in part.to_api_repr().items() if key in part_fields}
-                for part in parts
-            ]
+            "Parts": [part.to_api_repr(upload.checksum_algorithm) for part in parts]
         }
         _logger.debug(f"Complete multipart upload {upload.upload_id}.")
         response = self.call(self._client.complete_multipart_upload, **request, **params)
@@ -855,7 +1039,7 @@ class S3Core:
             **params: Additional request parameters, sent as given.
 
         Raises:
-            ValueError: If the upload has no bucket, key, or upload ID.
+            ValueError: If the upload has no upload ID.
             FileNotFoundError: If the upload does not exist, for example
                 because it was completed or aborted.
         """
@@ -1018,9 +1202,9 @@ class S3Core:
         read with GetObjectTagging, and the ``Tagging`` of ``params`` is
         ignored. REPLACE uses the values of ``params`` instead. With the COPY
         annotation directive (the default), the annotations are listed with
-        ListObjectAnnotations, unless the source is encrypted with SSE-C or
-        is in a directory bucket, which cannot have annotations; an object in
-        a directory bucket has no tags either. The requests that read the
+        ListObjectAnnotations, unless the source is encrypted with SSE-C. A
+        source in a directory bucket or an access point of one has neither
+        tags nor annotations, and neither request is sent. The requests that read the
         source receive ``RequestPayer``, and the source's expected bucket
         owner and SSE-C parameters (``ExpectedSourceBucketOwner`` and
         ``CopySourceSSECustomer*``) under their names in those requests.
@@ -1059,9 +1243,12 @@ class S3Core:
             raise ValueError(f"Cannot write to a version: {destination.uri}.")
         block_size = block_size if block_size else self.MULTIPART_UPLOAD_MAX_PART_SIZE
         self.check_block_size(block_size)
-        metadata_directive = params.get("MetadataDirective", "COPY")
-        tagging_directive = params.get("TaggingDirective", "COPY")
-        annotation_directive = params.get("AnnotationDirective", "COPY")
+        # The parameters of the copy, and the request_kwargs added to them,
+        # as CopyObject would receive them.
+        given = {**self._request_kwargs, **params}
+        metadata_directive = given.get("MetadataDirective", "COPY")
+        tagging_directive = given.get("TaggingDirective", "COPY")
+        annotation_directive = given.get("AnnotationDirective", "COPY")
         if metadata_directive not in ("COPY", "REPLACE"):
             raise ValueError(f"Invalid MetadataDirective: {metadata_directive}.")
         if tagging_directive not in ("COPY", "REPLACE"):
@@ -1069,12 +1256,9 @@ class S3Core:
         if annotation_directive not in ("COPY", "EXCLUDE"):
             raise ValueError(f"Invalid AnnotationDirective: {annotation_directive}.")
 
-        # The parameters of the copy, and the request_kwargs added to them;
-        # the source is read with their copy-source parameters.
-        given = {**self._request_kwargs, **params}
-        source_params = self.copy_source_params(given)
+        source_core = self._with_copy_source_params(params)
         _logger.debug(f"Head object to copy: {source.uri}")
-        head = self.head_object(source, **self.operation_params("head_object", source_params))
+        head = source_core.head_object(source)
         if head.content_length is None:
             raise ValueError(f"HeadObject reported no size for {source.uri}.")
         if not source.version_id and head.version_id and head.version_id != "null":
@@ -1086,12 +1270,17 @@ class S3Core:
                 destination=destination,
                 size=head.content_length,
                 fits_single_request=True,
+                request_kwargs=dict(self._request_kwargs),
             )
 
         request = dict(params)
+        # The defaults of the requests, without the fields that a COPY
+        # directive takes from the source.
+        defaults = dict(self._request_kwargs)
         if metadata_directive == "COPY":
             for name in self._COPY_METADATA_PARAMS:
                 request.pop(name, None)
+                defaults.pop(name, None)
             copied = {
                 "CacheControl": head.cache_control,
                 "ContentDisposition": head.content_disposition,
@@ -1104,12 +1293,11 @@ class S3Core:
             request.update({k: v for k, v in copied.items() if v is not None})
         if tagging_directive == "COPY":
             request.pop("Tagging", None)
+            defaults.pop("Tagging", None)
             # Directory buckets do not support GetObjectTagging, and their
             # objects have no tags.
             if not source.is_directory_bucket:
-                tags = self.get_object_tagging(
-                    source, **self.operation_params("get_object_tagging", source_params)
-                )
+                tags = source_core.get_object_tagging(source)
                 if tags:
                     request.update({"Tagging": urlencode(tags)})
         copy_params = self.operation_params("copy_object", request)
@@ -1123,11 +1311,7 @@ class S3Core:
         # The annotations are listed before the caller writes anything, so
         # that a missing permission fails first.
         annotations = (
-            tuple(
-                self.list_object_annotations(
-                    source, **self.operation_params("list_object_annotations", source_params)
-                )
-            )
+            tuple(source_core.list_object_annotations(source))
             if annotation_directive == "COPY"
             and "CopySourceSSECustomerAlgorithm" not in given
             and not source.is_directory_bucket
@@ -1150,6 +1334,7 @@ class S3Core:
             complete_params=self.operation_params("complete_multipart_upload", params),
             abort_params=self.operation_params("abort_multipart_upload", params),
             annotations=annotations,
+            request_kwargs=defaults,
         )
 
     def list_object_annotations(self, path: S3Path, **params) -> list[str]:
@@ -1166,8 +1351,12 @@ class S3Core:
             The annotation names, across all pages.
 
         Raises:
+            TypeError: If ``params`` has ``ContinuationToken``: the method
+                returns the names of all pages, from the first one.
             ValueError: If the path has no key.
         """
+        if "ContinuationToken" in params:
+            raise TypeError("The annotations are listed from the first page.")
         if not path.key:
             raise ValueError(f"The path has no key: {path.uri}.")
         request: dict[str, Any] = {"Bucket": path.bucket, "Key": path.key}
@@ -1233,13 +1422,8 @@ class S3Core:
         if source.version_id:
             get_request.update({"VersionId": source.version_id})
         _logger.debug(f"Copy object annotation {name} from {source.uri} to {destination.uri}.")
-        response = self.call(
-            self._client.get_object_annotation,
-            **self.operation_params(
-                "get_object_annotation", self.copy_source_params({**self._request_kwargs, **params})
-            ),
-            **get_request,
-        )
+        source_core = self._with_copy_source_params(params)
+        response = source_core.call(source_core.client.get_object_annotation, **get_request)
         put_request: dict[str, Any] = {
             "Bucket": destination.bucket,
             "Key": destination.key,
@@ -1314,7 +1498,8 @@ class S3Core:
         Args:
             path: The path of the object, with the version ID to apply the
                 ACL to, if any, including ``null``.
-            acl: The canned ACL, one of ``OBJECT_ACLS``.
+            acl: The canned ACL, one of ``OBJECT_ACLS``. The grants and the
+                ACL of ``request_kwargs`` are not sent with it.
             **params: Additional request parameters, sent as given.
 
         Raises:
@@ -1330,14 +1515,17 @@ class S3Core:
         if path.version_id:
             request.update({"VersionId": path.version_id})
         _logger.debug(f"Put object acl: {path.uri}")
-        self.call(self._client.put_object_acl, **request, **params)
+        self._without_request_kwargs(self._access_control_members("put_object_acl")).call(
+            self._client.put_object_acl, **request, **params
+        )
 
     def put_bucket_acl(self, bucket: str, acl: str, **params) -> None:
         """Apply a canned ACL to a bucket with PutBucketAcl.
 
         Args:
             bucket: The name of the bucket.
-            acl: The canned ACL, one of ``BUCKET_ACLS``.
+            acl: The canned ACL, one of ``BUCKET_ACLS``. The grants and the
+                ACL of ``request_kwargs`` are not sent with it.
             **params: Additional request parameters, sent as given.
 
         Raises:
@@ -1347,7 +1535,9 @@ class S3Core:
         if acl not in self.BUCKET_ACLS:
             raise ValueError(f"ACL not in {self.BUCKET_ACLS}.")
         _logger.debug(f"Put bucket acl: s3://{bucket}")
-        self.call(self._client.put_bucket_acl, Bucket=bucket, ACL=acl, **params)
+        self._without_request_kwargs(self._access_control_members("put_bucket_acl")).call(
+            self._client.put_bucket_acl, Bucket=bucket, ACL=acl, **params
+        )
 
     def replace_object_metadata(
         self, path: S3Path, head: S3Metadata, metadata: Mapping[str, str], **params

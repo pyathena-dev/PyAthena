@@ -46,7 +46,6 @@ class AthenaAioS3FSDialect(AthenaAioDialect):
 
         opts = super()._create_connect_args(url)
         opts.update({"cursor_class": AioS3FSCursor})
-        self._connect_options = opts
         return [[], opts]
 
     @classmethod

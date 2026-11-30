@@ -58,6 +58,35 @@ def _make_writer(block_size=4, **kwargs):
 
 
 class TestS3MultipartWriter:
+    def test_inherited_parameters_yield_to_request_fields(self):
+        # GH-1436: a parameter of the writer that a request also sets, such
+        # as a PartNumber, yields to the request's field instead of raising
+        # TypeError; the others are sent where the operation accepts them.
+        writer, stubber = _make_writer(
+            request_kwargs={"PartNumber": 9, "RequestPayer": "requester"}
+        )
+        stubber.add_response(
+            "create_multipart_upload",
+            {"Bucket": "bucket", "Key": "key", "UploadId": "u"},
+            {"Bucket": "bucket", "Key": "key", "RequestPayer": "requester"},
+        )
+        stubber.add_response(
+            "upload_part",
+            {"ETag": '"e1"'},
+            {
+                "Bucket": "bucket",
+                "Key": "key",
+                "UploadId": "u",
+                "PartNumber": 1,
+                "Body": b"abcd",
+                "RequestPayer": "requester",
+            },
+        )
+        with stubber:
+            writer.initiate()
+            writer.upload_part(1, b"abcd")
+        stubber.assert_no_pending_responses()
+
     @pytest.mark.parametrize(
         ("data", "block_size", "sizes"),
         [

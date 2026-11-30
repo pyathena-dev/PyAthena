@@ -159,6 +159,29 @@ class TestAthenaAioDialect:
             await engine.dispose()
         assert "LOCATION 's3://env-b/default/events/'" in ddl
 
+    @pytest.mark.parametrize("driver", ["aiorest", "aiopandas", "aioarrow", "aiopolars", "aios3fs"])
+    async def test_create_table_takes_connect_args_from_first_connection(self, monkeypatch, driver):
+        # GH-1542: DDL takes connect_args from the arguments of the engine's first
+        # connection, and a statement compiled before it from the URL, on every
+        # SQLAlchemy version.
+        monkeypatch.delenv("AWS_ATHENA_S3_STAGING_DIR", raising=False)
+        engine = create_async_engine(
+            f"awsathena+{driver}://access_key:secret_key@athena.us-west-2.amazonaws.com/shared"
+            "?s3_staging_dir=s3%3A%2F%2Furl-bucket%2F",
+            connect_args={"location": "s3://args-location/", "file_format": "PARQUET"},
+        )
+        table = Table("events", MetaData(), Column("id", types.Integer))
+        try:
+            before = str(CreateTable(table).compile(dialect=engine.dialect))
+            async with engine.connect():
+                pass
+            after = str(CreateTable(table).compile(dialect=engine.dialect))
+        finally:
+            await engine.dispose()
+        assert "LOCATION 's3://url-bucket/shared/events/'" in before
+        assert "STORED AS" not in before
+        assert "STORED AS PARQUET\nLOCATION 's3://args-location/shared/events/'" in after
+
     async def test_default_schema_name_is_cursor_database(self):
         # The async adapter exposes the cursor options that decide the default schema.
         engine = create_async_engine(

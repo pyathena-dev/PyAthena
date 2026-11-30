@@ -6,10 +6,13 @@
 # SPDX-License-Identifier: MIT
 
 import asyncio
+import copy
 import dis
 import gc
+import inspect
 import io
 import os
+import re
 import signal
 import sys
 import threading
@@ -22,11 +25,14 @@ from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, Mock, patch
 from urllib.parse import parse_qsl
 from zoneinfo import ZoneInfo
 
+import boto3.session
+import botocore.session
 import pytest
+from botocore.awsrequest import AWSResponse
 from botocore.config import Config
 from botocore.exceptions import ClientError
 from botocore.response import StreamingBody
@@ -47,7 +53,11 @@ from sqlalchemy import (
     text,
     types,
 )
+from sqlalchemy.engine import URL, Engine, make_url
+from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 
+import pyathena
+from pyathena.aio.connection import AioConnection
 from pyathena.connection import Connection
 from pyathena.error import ProgrammingError
 from pyathena.filesystem import s3_retry
@@ -60,6 +70,7 @@ from pyathena.glue import GlueMetadataClient
 from pyathena.model import AthenaCalculationExecutionStatus, AthenaQueryExecution
 from pyathena.spark.common import SparkBaseCursor
 from pyathena.util import RetryConfig, override
+from tests import ENV, SQLALCHEMY_CONNECTION_STRING
 
 _queries = Environment(
     loader=FileSystemLoader(Path(__file__).parents[1].resolve() / "resources" / "queries")
@@ -946,6 +957,218 @@ COMPLETED_CALCULATION_RESPONSES = {
         "Result": {},
     },
 }
+
+
+def connect(schema_name: str = "default", **kwargs: Any) -> Connection[Any]:
+    """Connect to Athena with the settings of the test environment.
+
+    Args:
+        schema_name: The schema name.
+        **kwargs: More connection arguments. Without ``work_group``, the
+            connection uses ``ENV.default_work_group``.
+
+    Returns:
+        The connection.
+    """
+    kwargs.setdefault("work_group", ENV.default_work_group)
+    return pyathena.connect(schema_name=schema_name, **kwargs)
+
+
+async def connect_aio(schema_name: str = "default", **kwargs: Any) -> AioConnection:
+    """Connect to Athena with an ``AioConnection`` and the settings of the test environment.
+
+    Args:
+        schema_name: The schema name.
+        **kwargs: More connection arguments. Without ``work_group``, the
+            connection uses ``ENV.default_work_group``.
+
+    Returns:
+        The connection.
+    """
+    kwargs.setdefault("work_group", ENV.default_work_group)
+    return await pyathena.aio_connect(schema_name=schema_name, **kwargs)
+
+
+# The connection options that the engine helpers accept and add to the URL query.
+ENGINE_OPTIONS = frozenset(
+    {
+        "bucket_count",
+        "catalog_name",
+        "cluster",
+        "compression",
+        "duration_seconds",
+        "file_format",
+        "glue_metadata_fallback",
+        "kill_on_interrupt",
+        "partition",
+        "poll_interval",
+        "result_reuse_enable",
+        "result_reuse_minutes",
+        "row_format",
+        "serdeproperties",
+        "tblproperties",
+        "unload",
+        "verify",
+    }
+)
+
+
+def _engine_url(driver: str, options: dict[str, Any]) -> URL:
+    """Build the URL of an engine helper from ``SQLALCHEMY_CONNECTION_STRING``.
+
+    Args:
+        driver: The driver, such as ``rest`` or ``aiopandas``.
+        options: Connection options from ``ENGINE_OPTIONS``, with plain values
+            that the URL query encodes, such as ``"col_1,col_2"``.
+
+    Returns:
+        The URL of ``ENV.schema``, with the options added to its query.
+
+    Raises:
+        TypeError: If an option is not in ``ENGINE_OPTIONS``.
+    """
+    if unknown := sorted(options.keys() - ENGINE_OPTIONS):
+        raise TypeError(f"Unknown engine options: {', '.join(unknown)}")
+    url = make_url(
+        SQLALCHEMY_CONNECTION_STRING.format(
+            region_name=ENV.region_name,
+            schema_name=ENV.schema,
+            s3_staging_dir=ENV.s3_staging_dir,
+            location=ENV.s3_staging_dir,
+        )
+    )
+    return url.set(drivername=f"awsathena+{driver}").update_query_dict(
+        {key: str(value) for key, value in options.items()}
+    )
+
+
+def create_test_engine(driver: str = "rest", **options: Any) -> Engine:
+    """Create an engine for ``ENV.schema`` with the settings of the test environment.
+
+    Args:
+        driver: The driver, such as ``rest`` or ``pandas``.
+        **options: Connection options from ``ENGINE_OPTIONS``.
+
+    Returns:
+        The engine.
+
+    Raises:
+        TypeError: If an option is not in ``ENGINE_OPTIONS``.
+    """
+    return create_engine(_engine_url(driver, options))
+
+
+def create_async_test_engine(driver: str = "aiorest", **options: Any) -> AsyncEngine:
+    """Create an async engine for ``ENV.schema`` with the settings of the test environment.
+
+    Args:
+        driver: The driver, such as ``aiorest`` or ``aiopandas``.
+        **options: Connection options from ``ENGINE_OPTIONS``.
+
+    Returns:
+        The engine.
+
+    Raises:
+        TypeError: If an option is not in ``ENGINE_OPTIONS``.
+    """
+    return create_async_engine(_engine_url(driver, options))
+
+
+def signing_access_key(request: Any) -> str:
+    """Return the access key ID that signed a prepared AWS request.
+
+    Args:
+        request: The prepared request, as a ``before-send`` handler receives it.
+
+    Returns:
+        The access key ID of the request's ``Authorization`` header.
+    """
+    authorization = request.headers["Authorization"].decode()
+    return re.search(r"Credential=([^/]+)/", authorization).group(1)
+
+
+class STSResponder:
+    """Answer the STS requests of a botocore session with the given credentials, in order."""
+
+    def __init__(self, credentials: list[tuple[str, datetime]] | None = None) -> None:
+        """Register the responder on a new botocore session.
+
+        Args:
+            credentials: The access key ID and expiration of each response;
+                by default, one response with credentials valid for an hour.
+        """
+        if credentials is None:
+            credentials = [("ASIAROLE", datetime.now(UTC) + timedelta(hours=1))]
+        self._credentials = iter(credentials)
+        #: The parameters of each request, by name.
+        self.requests: list[dict[str, str]] = []
+        #: The access key ID that signed each request.
+        self.signed_with: list[str] = []
+        self.botocore_session = botocore.session.Session()
+        self.botocore_session.register("before-send.sts", self._send)
+
+    def _send(self, request: Any, **_: Any) -> AWSResponse:
+        """Record the request and answer it with the next credentials.
+
+        Args:
+            request: The prepared STS request.
+            **_: The other event arguments.
+
+        Returns:
+            The STS response.
+        """
+        body = request.body.decode() if isinstance(request.body, bytes) else request.body
+        params = dict(parse_qsl(body))
+        self.requests.append(params)
+        self.signed_with.append(signing_access_key(request))
+        action = params["Action"]
+        credentials = next(self._credentials, None)
+        if credentials is None:
+            raise AssertionError(f"unexpected STS request: {action}")
+        access_key_id, expiration = credentials
+        xml = (
+            f'<{action}Response xmlns="https://sts.amazonaws.com/doc/2011-06-15/">'
+            f"<{action}Result><Credentials>"
+            f"<AccessKeyId>{access_key_id}</AccessKeyId>"
+            "<SecretAccessKey>secret_key</SecretAccessKey>"
+            "<SessionToken>session_token</SessionToken>"
+            f"<Expiration>{expiration.strftime('%Y-%m-%dT%H:%M:%SZ')}</Expiration>"
+            f"</Credentials></{action}Result></{action}Response>"
+        )
+        return AWSResponse(request.url, 200, {}, RawBody(xml.encode()))
+
+
+def record_client_arguments(
+    monkeypatch: pytest.MonkeyPatch, *names: str
+) -> dict[str, list[dict[str, Any]]]:
+    """Record arguments of the clients that boto3 sessions create.
+
+    ``boto3.session.Session.client()`` keeps working; only the named
+    arguments of each call are recorded, whether passed by keyword or by
+    position.
+
+    Args:
+        monkeypatch: The pytest monkeypatch fixture.
+        *names: The keyword arguments to record, such as ``verify``.
+
+    Returns:
+        The recorded arguments of each client, in order, by service name,
+        filled in as clients are created. An argument that a call leaves out
+        is not recorded.
+    """
+    recorded: dict[str, list[dict[str, Any]]] = {}
+    client = boto3.session.Session.client
+    signature = inspect.signature(client)
+
+    def recording_client(self: boto3.session.Session, *args: Any, **kwargs: Any) -> Any:
+        arguments = signature.bind(self, *args, **kwargs).arguments
+        recorded.setdefault(arguments["service_name"], []).append(
+            {name: arguments[name] for name in names if name in arguments}
+        )
+        return client(self, *args, **kwargs)
+
+    monkeypatch.setattr(boto3.session.Session, "client", recording_client)
+    return recorded
 
 
 def placeholder_connection(connection_class=Connection, **kwargs):
@@ -2008,11 +2231,92 @@ def s3_request_targets(requests):
     return sorted(targets, key=lambda target: (target[0], target[1] or "", target[2] or ""))
 
 
+def answer_s3_requests(fs, answer):
+    """Answer the S3 requests of a filesystem's core with a function.
+
+    The core sends each request itself, with the request_kwargs of the core
+    that sends it, to a client whose methods are named as botocore names
+    them, so that the function sees the request as S3 would.
+
+    Args:
+        fs: The ``S3FileSystem``, or an object with a ``core``.
+        answer: Called with the operation name, such as ``"put_object"``, and
+            the parameters of each request; returns the response or raises.
+    """
+
+    class AnsweringClient:
+        meta = fs.core.client.meta
+
+        def __getattr__(self, name):
+            def method(**request):
+                return answer(name, request)
+
+            method.__name__ = name
+            return method
+
+    # A mock that replaced the core's call(), if any.
+    vars(fs.core).pop("call", None)
+    fs.core._client = AnsweringClient()
+
+
+def record_core_requests(core):
+    """Record the requests that copies of a core with mocked methods send.
+
+    ``core.with_request_kwargs()`` returns a copy of the core, as the real
+    one does, whose mocked methods record their name and the copy's
+    ``request_kwargs``, then call the mock; a method that is not mocked runs
+    on the copy, so its requests through ``call`` are recorded when ``call``
+    is mocked. A method called on the core itself is not recorded, so a
+    request that should carry inherited parameters and is sent without them
+    is missing from the record.
+
+    Args:
+        core: The ``S3Core`` whose request methods are mocks.
+
+    Returns:
+        The list of the method name and the ``request_kwargs`` of each
+        request, in the order they are sent.
+    """
+    requests = []
+    lock = threading.Lock()
+
+    def recording(name, mocked, derived):
+        def send(*args, **kwargs):
+            with lock:
+                # A copy, which later changes to the mapping do not reach.
+                requests.append((name, copy.deepcopy(derived.request_kwargs)))
+            return mocked(*args, **kwargs)
+
+        send.mocked = mocked
+        return send
+
+    def deriving(base):
+        def with_request_kwargs(request_kwargs):
+            derived = type(base).with_request_kwargs(base, request_kwargs)
+            for name, attr in list(vars(derived).items()):
+                if name.startswith("_"):
+                    # Not a request method, such as a mocked client.
+                    continue
+                # A mock of the core, or one that a copy already records.
+                mocked = attr if isinstance(attr, Mock) else getattr(attr, "mocked", None)
+                if mocked is not None:
+                    setattr(derived, name, recording(name, mocked, derived))
+            derived.with_request_kwargs = deriving(derived)
+            return derived
+
+        return with_request_kwargs
+
+    core.with_request_kwargs = deriving(core)
+    return requests
+
+
 def serve_s3_keys(fs, keys):
     """Answer the S3 requests of a filesystem from a set of keys of "bucket".
 
-    The requests may come from several threads at once. Signing sends no
-    request, so the arguments of a presigned URL are recorded as one.
+    The requests may come from several threads at once. They are recorded
+    as the core sends them to the client, with the request_kwargs of the core
+    that sends them. Signing sends no request, so the arguments of a
+    presigned URL are recorded as one.
 
     Args:
         fs: The ``S3FileSystem``.
@@ -2025,10 +2329,6 @@ def serve_s3_keys(fs, keys):
     store = set(keys)
     requests = []
     lock = threading.Lock()
-
-    def call(method, **request):
-        with lock:
-            return answer(method if isinstance(method, str) else method.__name__, request)
 
     def answer(name, request):
         requests.append((name, request))
@@ -2064,9 +2364,13 @@ def serve_s3_keys(fs, keys):
             }
         if name == "copy_object" and request["CopySource"]["Key"] not in store:
             raise FileNotFoundError(request["CopySource"]["Key"])
-        if name in {"put_object", "copy_object"}:
+        if name in {"put_object", "copy_object", "complete_multipart_upload"}:
             store.add(key)
             return {"ETag": '"e"'}
+        if name == "create_multipart_upload":
+            return {"Bucket": request["Bucket"], "Key": key, "UploadId": "u"}
+        if name == "upload_part":
+            return {"ETag": f'"p{request["PartNumber"]}"'}
         if name == "delete_object":
             store.discard(key)
         if name == "delete_objects":
@@ -2089,6 +2393,72 @@ def serve_s3_keys(fs, keys):
             requests.append(("generate_presigned_url", {"args": args, **kwargs}))
         return "https://signed"
 
-    fs.core.call = call
+    def locked_answer(name, request):
+        with lock:
+            return answer(name, request)
+
+    answer_s3_requests(fs, locked_answer)
     fs.core.generate_presigned_url = generate_presigned_url
     return store, requests
+
+
+def store_s3_objects(fs, objects=None):
+    """Store the objects of "bucket" that a filesystem writes, and serve their reads.
+
+    A PutObject stores its body; a multipart upload stores its parts in
+    the order that its completion lists them. A write with ``IfNoneMatch``
+    of a key that exists raises ``FileExistsError``. The requests may come
+    from several threads at once. They are answered as the core sends them
+    to the client, with the request_kwargs of the core that sends them (see
+    :func:`answer_s3_requests`).
+
+    Args:
+        fs: The ``S3FileSystem``.
+        objects: The objects that exist, by key.
+
+    Returns:
+        The objects by key, which the writes change, and the operation names
+        of the requests.
+    """
+    objects = dict(objects or {})
+    parts: dict[tuple[str, int], bytes] = {}
+    requests: list[str] = []
+    lock = threading.Lock()
+
+    def answer(name, request):
+        key = request.get("Key")
+        with lock:
+            requests.append(name)
+            if name in {"put_object", "complete_multipart_upload"} and (
+                request.get("IfNoneMatch") == "*" and key in objects
+            ):
+                # S3 rejects the conditional write with 412.
+                raise FileExistsError(key)
+            if name == "put_object":
+                objects[key] = bytes(request.get("Body") or b"")
+            elif name == "create_multipart_upload":
+                return {"Bucket": "bucket", "Key": key, "UploadId": "uploadid"}
+            elif name == "upload_part":
+                parts[(key, request["PartNumber"])] = bytes(request["Body"])
+                return {"ETag": f'"{request["PartNumber"]}"'}
+            elif name == "complete_multipart_upload":
+                numbers = [p["PartNumber"] for p in request["MultipartUpload"]["Parts"]]
+                objects[key] = b"".join(parts[(key, number)] for number in numbers)
+                return {"Bucket": "bucket", "Key": key, "ETag": '"e"'}
+            elif name in {"head_object", "get_object"}:
+                if key not in objects:
+                    raise FileNotFoundError(key)
+                data = objects[key]
+                if name == "head_object":
+                    return {"ContentLength": len(data), "ETag": '"e"'}
+                start, _, end = (
+                    request.get("Range", "bytes=0-").removeprefix("bytes=").partition("-")
+                )
+                data = data[int(start) : int(end) + 1 if end else None]
+                return {"Body": io.BytesIO(data), "ContentLength": len(data), "ETag": '"e"'}
+            elif name == "list_objects_v2":
+                return {"KeyCount": 0}
+            return {"ETag": '"e"'}
+
+    answer_s3_requests(fs, answer)
+    return objects, requests

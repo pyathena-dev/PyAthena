@@ -27,6 +27,9 @@ S3 FileSystem
 .. autoclass:: pyathena.filesystem.s3.S3FileTarget
    :members:
 
+.. autoclass:: pyathena.filesystem.s3.S3CompressedFile
+   :members:
+
 Async S3 FileSystem
 -------------------
 
@@ -72,6 +75,9 @@ S3 Executor
    :members:
 
 .. autoclass:: pyathena.filesystem.s3_executor.S3ThreadPool
+   :members:
+
+.. autoclass:: pyathena.filesystem.s3_executor.S3MapResult
    :members:
 
 .. autodata:: pyathena.filesystem.s3_executor.S3ThreadPoolExecutor
