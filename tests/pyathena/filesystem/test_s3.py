@@ -9906,17 +9906,19 @@ class TestS3FileSystem:
         with pytest.raises(ValueError, match="Mode must be"):
             fs.put_tags(path, {"tag5": "value5"}, mode="x")
 
-    def test_chmod_validation(self, fs):
+    def test_chmod_validation(self):
         # Canned ACLs are validated before any API call; applying ACLs is
         # not integration-tested because the test bucket has ACLs disabled.
+        fs = self._make_fs()
+        fs.core.call.side_effect = AssertionError("No request is expected.")
         with pytest.raises(ValueError, match="ACL not in"):
-            fs.chmod(f"s3://{ENV.s3_staging_bucket}/key", "invalid-acl")
+            fs.chmod("s3://bucket/key", "invalid-acl")
         with pytest.raises(ValueError, match="ACL not in"):
             # A valid object ACL that is not valid for buckets.
-            fs.chmod(f"s3://{ENV.s3_staging_bucket}", "bucket-owner-full-control")
+            fs.chmod("s3://bucket", "bucket-owner-full-control")
         with pytest.raises(ValueError, match="ACL not in"):
             # A recursive call must validate before applying any ACL.
-            fs.chmod(f"s3://{ENV.s3_staging_bucket}", "bucket-owner-full-control", recursive=True)
+            fs.chmod("s3://bucket", "bucket-owner-full-control", recursive=True)
 
     @pytest.mark.usefixtures("aws_test_schema")
     def test_error_translation_permission_error(self):

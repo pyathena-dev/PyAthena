@@ -906,22 +906,26 @@ COMPLETED_CALCULATION_RESPONSES = {
 }
 
 
-def placeholder_connection(connection_class=Connection):
+def placeholder_connection(connection_class=Connection, **kwargs):
     """Build a connection with placeholder settings and credentials.
 
     Building it sends no request to AWS.
 
     Args:
         connection_class: The connection class, such as ``AioConnection``.
+        **kwargs: Connection arguments that replace or add to the placeholders.
 
     Returns:
         The connection.
     """
     return connection_class(
-        region_name="us-east-1",
-        s3_staging_dir="s3://bucket/path/",
-        aws_access_key_id="access_key",
-        aws_secret_access_key="secret_key",
+        **{
+            "region_name": "us-east-1",
+            "s3_staging_dir": "s3://bucket/path/",
+            "aws_access_key_id": "access_key",
+            "aws_secret_access_key": "secret_key",
+            **kwargs,
+        }
     )
 
 

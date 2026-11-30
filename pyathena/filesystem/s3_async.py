@@ -2551,6 +2551,8 @@ class AioS3StreamedFile(AbstractAsyncStreamedFile):
       error.
       An append copies an existing object with ``UploadPartCopy``, or
       rewrites one smaller than a part from the buffer, as ``S3File`` does.
+      Only ``write()`` writes: ``writelines()`` raises
+      ``io.UnsupportedOperation``.
     - Closing the file commits the written data, as ``S3File.close()`` does:
       with PutObject if no part was uploaded, otherwise by completing the
       multipart upload, which is aborted if the completion fails.
@@ -3299,15 +3301,17 @@ class AioS3StreamedFile(AbstractAsyncStreamedFile):
             file.seek(loc)
         return file
 
-    def _unsupported_read(self, *args: Any, **kwargs: Any) -> NoReturn:
-        """Not supported, since a read is a coroutine.
+    def _unsupported(self, *args: Any, **kwargs: Any) -> NoReturn:
+        """Not supported, since a read and a write are coroutines.
 
         Raises:
-            io.UnsupportedOperation: Always; use ``await read()``.
+            io.UnsupportedOperation: Always; use ``await read()`` or
+                ``await write()``.
         """
         raise UnsupportedOperation(
-            "AioS3StreamedFile reads only with 'await read()': its line and buffer "
-            "reads and iteration are not supported."
+            "AioS3StreamedFile reads and writes only with 'await read()' and "
+            "'await write()': its line and buffer reads, writelines(), and "
+            "iteration are not supported."
         )
 
-    readinto = readinto1 = readuntil = readline = readlines = __next__ = _unsupported_read
+    readinto = readinto1 = readuntil = readline = readlines = __next__ = writelines = _unsupported
