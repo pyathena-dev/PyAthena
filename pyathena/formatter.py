@@ -274,11 +274,11 @@ def hive_partition_value(value: str) -> str:
 
     Athena (engine version 3) stores a partition value as the text between its
     quotes, without reading a backslash as an escape, so ``'it\'s'`` is stored
-    as ``it\'s``. When the query execution context names a catalog, as
-    PyAthena's cursors do, Athena stores a run of spaces as one space. This
-    function writes the value as it is, in quotes that the value can stand
-    between. Other string literals of the statement, such as its
-    ``LOCATION``, are written by ``hive_string_literal()``.
+    as ``it\'s``. When the query execution context names a catalog, as a
+    connection's ``catalog_name`` does by default, Athena stores a run of
+    spaces as one space. This function writes the value as it is, in quotes
+    that the value can stand between. Other string literals of the statement,
+    such as its ``LOCATION``, are written by ``hive_string_literal()``.
 
     Args:
         value: The partition value to render.
