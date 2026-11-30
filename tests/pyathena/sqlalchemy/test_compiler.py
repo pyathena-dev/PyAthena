@@ -464,17 +464,15 @@ class TestAthenaStatementCompiler:
         # The comparison names _pyathena_element_0 only through SQL that
         # bind_expression() renders. It sits in a subquery and only the outer
         # SELECT names that column, so the outermost statement must be scanned.
-        # The alias keeps the subquery from correlating away its FROM.
         events = Table(
             "events",
             MetaData(),
             Column("_pyathena_element_0", Integer),
             Column("items", AthenaArray(Integer)),
         )
-        matched = events.alias("matched")
         statement = select(events.c["_pyathena_element_0"]).where(
-            select(matched.c["items"])
-            .where(literal(1, _ShiftedInteger()) == any_(matched.c["items"]))
+            select(events.c["items"])
+            .where(literal(1, _ShiftedInteger()) == any_(events.c["items"]))
             .exists()
         )
         sql = self._compile_stored_sql(statement) if stored else self._compile_sql(statement)
