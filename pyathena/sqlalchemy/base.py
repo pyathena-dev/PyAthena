@@ -415,11 +415,11 @@ class AthenaDialect(DefaultDialect):
 
     @override
     def initialize(self, connection: Connection) -> None:
-        # SQLAlchemy calls this from the pool's connect event, on each new
-        # connection that the event reaches, until a call succeeds. From then
-        # on, DDL uses that connection's staging directory and catalog, which
-        # its cursor_kwargs override, also when creator= or a do_connect handler
-        # returns a connection that differs from the connection options. They
+        # SQLAlchemy's listener on the pool's connect event calls this for new
+        # connections until a call succeeds. From then on, DDL uses that
+        # connection's staging directory and catalog, which its cursor_kwargs
+        # override, also when creator= or a do_connect handler returns a
+        # connection that differs from the connection options. They
         # are read first, so that a connection without them changes no dialect
         # state. The DDL options are the arguments that connect() created the
         # connection with; one that the dialect did not create, such as one
@@ -517,10 +517,10 @@ class AthenaDialect(DefaultDialect):
 
     @override
     def _get_default_schema_name(self, connection: Connection) -> str:
-        # SQLAlchemy calls this from initialize(), on each connection that tries
-        # to initialize the dialect. The default schema is the database that
-        # unqualified statements and reflection without a schema use on that
-        # connection; no query is needed to find it.
+        # DefaultDialect.initialize() calls this before checks that can still
+        # fail, such as the label_length check. The default schema is the
+        # database that unqualified statements and reflection without a schema
+        # use on that connection; no query is needed to find it.
         return self._reflection_schema(self._raw_connection(connection), None)
 
     @staticmethod
