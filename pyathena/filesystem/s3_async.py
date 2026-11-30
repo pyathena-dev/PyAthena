@@ -1988,32 +1988,16 @@ class AioS3FileSystem(AsyncFileSystem):
         cache_options: dict[Any, Any] | None = None,
         **kwargs,
     ) -> AioS3File:
-        if block_size is None:
-            block_size = self._sync_fs.default_block_size
-        if cache_type is None:
-            cache_type = self._sync_fs.default_cache_type
-        max_workers = kwargs.pop("max_workers", None)
-        if max_workers is None:
-            # None takes the default of the filesystem.
-            max_workers = self._sync_fs.max_workers
-        # The parameters of the call take precedence over those of the
-        # filesystem; the caller's dictionary is not modified.
-        s3_additional_kwargs = {
-            **self._sync_fs.s3_additional_kwargs,
-            **(kwargs.pop("s3_additional_kwargs", None) or {}),
-        }
-
+        # The file takes the defaults of the internal filesystem for the
+        # arguments that are None.
         return AioS3File(
             self._sync_fs,
             path,
             mode,
-            max_workers=max_workers,
-            executor=self._sync_fs._create_executor(max_workers=max_workers),
             block_size=block_size,
             cache_type=cache_type,
             autocommit=autocommit,
             cache_options=cache_options,
-            s3_additional_kwargs=s3_additional_kwargs,
             **kwargs,
         )
 
@@ -2074,14 +2058,8 @@ class AioS3FileSystem(AsyncFileSystem):
         if mode != "rb" and self._intrans:
             raise NotImplementedError("open_async() cannot write in a transaction.")
         path = self._strip_protocol(path)
-        if block_size is None:
-            block_size = self._sync_fs.default_block_size
-        if max_workers is None:
-            max_workers = self._sync_fs.max_workers
-        s3_additional_kwargs = {
-            **self._sync_fs.s3_additional_kwargs,
-            **(s3_additional_kwargs or {}),
-        }
+        # The file takes the defaults of the filesystem for the arguments
+        # that are None.
         return await create_in_thread(
             functools.partial(
                 AioS3StreamedFile,
@@ -2641,7 +2619,7 @@ class AioS3StreamedFile(AbstractAsyncStreamedFile):
         mode: str = "rb",
         version_id: str | None = None,
         max_workers: int | None = None,
-        block_size: int = S3FileSystem.DEFAULT_BLOCK_SIZE,
+        block_size: int | None = None,
         size: int | None = None,
         s3_additional_kwargs: dict[str, Any] | None = None,
         **kwargs,
@@ -2659,15 +2637,17 @@ class AioS3StreamedFile(AbstractAsyncStreamedFile):
             max_workers: The number of parallel requests of the file, in the
                 request pool of the filesystem. If None, the ``max_workers``
                 of the filesystem.
-            block_size: The block size for reads and writes. Must be between
+            block_size: The block size for reads and writes. If None, the
+                ``default_block_size`` of the filesystem. Must be between
                 ``S3Core.MULTIPART_UPLOAD_MIN_PART_SIZE`` and
                 ``S3Core.MULTIPART_UPLOAD_MAX_PART_SIZE``, inclusive, unless
                 reading. A read with a block size that is not positive reads
                 each requested range in one request.
             size: The size of the object to read, if known.
             s3_additional_kwargs: Additional parameters for the S3 requests of
-                the file. Each request receives those that its operation
-                accepts.
+                the file, which take precedence over the
+                ``s3_additional_kwargs`` of the filesystem. Each request
+                receives those that its operation accepts.
             **kwargs: Additional parameters for the S3 requests of the file,
                 which take precedence over ``s3_additional_kwargs``.
 
@@ -2683,7 +2663,9 @@ class AioS3StreamedFile(AbstractAsyncStreamedFile):
         # request pool of the filesystem. Created first, so that an invalid
         # max_workers raises before the lookups.
         if max_workers is None:
-            max_workers = fs._sync_fs.max_workers
+            max_workers = fs.max_workers
+        if block_size is None:
+            block_size = fs.default_block_size
         self._requests = fs._sync_fs._create_executor(max_workers=max_workers)
         # The scheduled commit and abort, which close() waits for, and those of
         # them whose queuing has returned.

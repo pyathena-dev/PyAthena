@@ -350,13 +350,80 @@ class TestAioS3FileSystem:
         assert cache.get_lookup(S3Path("bucket", "dst"), {}) is None
 
     def test_open_s3_additional_kwargs_none(self):
-        # GH-1528: see TestS3FileSystem.test_s3_additional_kwargs_none; the
-        # open() of the async filesystem builds its files itself.
+        # GH-1528: see TestS3FileSystem.test_s3_additional_kwargs_none, for the
+        # open() of the async filesystem.
         fs = AioS3FileSystem(client=mock_client(), skip_instance_cache=True)
         fs._sync_fs.s3_additional_kwargs = {"ServerSideEncryption": "AES256"}
 
         with fs.open("s3://bucket/key", "rb", s3_additional_kwargs=None, size=0) as f:
             assert f.s3_additional_kwargs["ServerSideEncryption"] == "AES256"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("create", ["open", "open_async", "AioS3File", "AioS3StreamedFile"])
+    async def test_file_takes_filesystem_defaults(self, create):
+        # GH-1454: see TestS3FileSystem.test_file_takes_filesystem_defaults, for
+        # the openers of the async filesystem and the classes of their files.
+        # The client sends no requests; its service model selects the
+        # parameters that each operation accepts.
+        fs = AioS3FileSystem(
+            client=boto3.client(
+                "s3",
+                region_name="us-east-1",
+                aws_access_key_id="dummy",
+                aws_secret_access_key="dummy",
+            ),
+            skip_instance_cache=True,
+            default_block_size=6 * 2**20,
+            default_cache_type="readahead",
+            max_workers=3,
+            s3_additional_kwargs={"ServerSideEncryption": "AES256", "StorageClass": "STANDARD"},
+        )
+        fs._sync_fs._info_entry = mock.MagicMock(
+            return_value=S3Object(
+                init={"ContentLength": 3, "ETag": '"e"'},
+                type=S3ObjectType.S3_OBJECT_TYPE_FILE,
+                bucket="bucket",
+                key="key",
+            )
+        )
+        fs.core.put_object = mock.MagicMock()
+
+        async def open_file(mode, **kwargs):
+            if create == "open":
+                return fs.open("s3://bucket/key", mode, **kwargs)
+            if create == "open_async":
+                return await fs.open_async("s3://bucket/key", mode, **kwargs)
+            if create == "AioS3File":
+                return AioS3File(fs._sync_fs, "s3://bucket/key", mode, **kwargs)
+            return AioS3StreamedFile(fs, "s3://bucket/key", mode, **kwargs)
+
+        async def close(file):
+            if isinstance(file, AioS3StreamedFile):
+                await file.close()
+            else:
+                file.close()
+
+        f = await open_file("rb")
+        assert (f.blocksize, f.max_workers) == (6 * 2**20, 3)
+        # The streamed file has no read cache.
+        assert f.cache.name == ("none" if isinstance(f, AioS3StreamedFile) else "readahead")
+        assert f.s3_additional_kwargs == {**fs.s3_additional_kwargs, "IfMatch": '"e"'}
+        reopen, args = f.__reduce__()
+        g = reopen(*args)
+        # A reopened file has the same parameters.
+        assert g.s3_additional_kwargs == f.s3_additional_kwargs
+        await close(g)
+        await close(f)
+        f = await open_file("wb", s3_additional_kwargs={"StorageClass": "GLACIER_IR"})
+        if isinstance(f, AioS3StreamedFile):
+            await f.write(b"x")
+        else:
+            f.write(b"x")
+        await close(f)
+
+        fs.core.put_object.assert_called_once_with(
+            S3Path("bucket", "key"), b"x", ServerSideEncryption="AES256", StorageClass="GLACIER_IR"
+        )
 
     @pytest.mark.asyncio
     async def test_cp_file_source_outgrown(self):
