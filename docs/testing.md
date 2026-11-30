@@ -162,7 +162,7 @@ uv run --env-file .env pytest -n 1 -m aws tests/pyathena/test_cursor.py
 ```
 
 `just test offline` runs the SQLAlchemy tests on the locked SQLAlchemy.
-`just test offline-sqla` runs the SQLAlchemy tests that need no AWS (`tests/pyathena/sqlalchemy/` and `tests/pyathena/aio/sqlalchemy/`) on another release, in the same environment, and collects the compliance suites (`tests/sqlalchemy/`, synchronous and `--dburi async`), which imports them without contacting AWS:
+`just test offline-sqla <series-or-version>` runs the SQLAlchemy tests that need no AWS (`tests/pyathena/sqlalchemy/` and `tests/pyathena/aio/sqlalchemy/`) on another release, in the same environment, and collects the compliance suites (`tests/sqlalchemy/`, synchronous and `--dburi async`), which imports them without contacting AWS:
 
 ```bash
 just test offline-sqla 2.0     # the latest 2.0 release that the sqlalchemy extras allow
@@ -282,7 +282,7 @@ Retain dtype and schema checks, option contexts, and resource cleanup where appl
 
 The Test workflow runs for pull requests that change files other than `docs/` and Markdown.
 It runs the offline checks (`just lint`, and `just test offline` on the newest supported Python version) on each of them, including Drafts and external forks.
-It also runs `just test offline-sqla` for each supported SQLAlchemy series (2.0 and 2.1), each on the newest Python version for which that series publishes wheels; the AWS suites do not wait for these, and the Release workflow requires them.
+It also runs `just test offline-sqla` for each supported SQLAlchemy series (2.0 and 2.1), each on the newest Python version for which that series publishes compiled wheels; the AWS suites do not wait for these, and the Release workflow requires them.
 The AWS suites start only after the offline checks pass, and run as follows:
 
 | Trigger | PyAthena suite | SQLAlchemy tests | Spark tests | Python versions |

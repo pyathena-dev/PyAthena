@@ -97,7 +97,8 @@ _test-offline-sqla version:
     if [[ "$1" =~ ^([0-9]+)\.([0-9]+)$ ]]; then
       series="sqlalchemy>=$1,<${BASH_REMATCH[1]}.$((BASH_REMATCH[2] + 1))"
       version=$(uv pip compile pyproject.toml --extra sqlalchemy --extra aiosqlalchemy \
-        --constraint <(echo "$series") --no-deps --no-header --no-annotate --quiet \
+        --constraint <(echo "$series") --resolution highest \
+        --no-deps --no-header --no-annotate --quiet \
         | sed -n 's/^sqlalchemy==//p')
     else
       version="$1"
