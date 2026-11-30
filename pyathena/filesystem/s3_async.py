@@ -703,13 +703,13 @@ class AioS3FileSystem(AsyncFileSystem):
         # At most max_workers requests at once, as S3FileSystem.rm() sends,
         # so that a large deletion does not queue ahead of the requests of
         # the files that share the request pool.
-        results = await self._map_async(
+        mapped = await self._map_async(
             functools.partial(self._sync_fs._delete_batch, **params),
             batches,
             max_workers=max_workers,
             stop_on_failure=False,
         )
-        S3DeleteResult.raise_for_outcomes(results.outcomes)
+        S3DeleteResult.raise_for_errors(mapped.results)
 
     async def _map_async(
         self,
@@ -731,7 +731,7 @@ class AioS3FileSystem(AsyncFileSystem):
             **kwargs: The options of ``S3Executor.map_async()``.
 
         Returns:
-            The outcomes of the requests.
+            The results of the requests.
         """
         executor = self._sync_fs._create_executor(
             max_workers=max_workers or self._sync_fs.max_workers
@@ -3313,7 +3313,7 @@ class AioS3StreamedFile(AbstractAsyncStreamedFile):
         )
         # Not kept by a variable of this frame, which the traceback of a
         # cancellation keeps (F5).
-        return b"".join(cast(list[bytes], (await self._requests.map_async(read, ranges)).outcomes))
+        return b"".join(cast(list[bytes], (await self._requests.map_async(read, ranges)).results))
 
     @override
     def __reduce__(self) -> tuple[Any, ...]:
