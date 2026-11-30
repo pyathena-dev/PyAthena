@@ -643,8 +643,9 @@ class S3ListingCache:
     results of overlapping requests an older one can stay cached until it is
     invalidated, a later result contradicts it, or it expires. The probe of
     ``info()`` compares only the listings of the directory and those above
-    it, and the lookups of the files that it lists, not the other entries
-    below the directory (see :meth:`put_listing`).
+    it, also the listing that holds the path as it was given, and the
+    lookups of the files that it lists, not the other entries below the
+    directory (see :meth:`put_listing`).
 
     Attributes:
         dircache: The ``DirCache`` that stores the entries, which the
