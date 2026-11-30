@@ -283,8 +283,9 @@ def hive_partition_value(value: str) -> str:
         value: The partition value to render.
 
     Returns:
-        The value in single quotes, or in double quotes if it can stand only
-        between them, such as ``"O'Brien"``. A ``%`` is not doubled.
+        The value in single quotes, or in double quotes if it reads as one
+        string only between them, such as ``"O'Brien"``. A ``%`` is not
+        doubled.
 
     Raises:
         ProgrammingError: If the value can stand between neither quote. In a
@@ -295,7 +296,9 @@ def hive_partition_value(value: str) -> str:
     """
     for quote, pattern in _HIVE_QUOTED_TEXT_PATTERNS.items():
         if pattern.fullmatch(value):
-            return f"{quote}{value}{quote}"
+            # Concatenation keeps the matched text; a subclass's __format__,
+            # such as a str Enum's, could render another.
+            return quote + value + quote
     raise ProgrammingError(
         f"The partition value {value!r} cannot be written in ALTER TABLE ... ADD PARTITION: "
         "it has an odd number of consecutive backslashes at its end, or both a single quote "

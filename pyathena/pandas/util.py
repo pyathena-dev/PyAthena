@@ -269,9 +269,10 @@ def to_sql(
         executor_class: Executor class for parallel uploads.
         max_workers: Maximum number of parallel upload workers.
         repair_table: If True, run ALTER TABLE ADD PARTITION for partitioned tables.
-            Each partition value is the text of the value as an f-string writes it,
-            which is also its part of the S3 prefix, such as ``dt=2020-01-01``, and is
-            written by :func:`~pyathena.formatter.hive_partition_value`.
+            Each partition value is the text of the partition's group key in pandas as
+            an f-string writes it, which is also its part of the S3 prefix, such as
+            ``dt=2020-01-01``, and is written by
+            :func:`~pyathena.formatter.hive_partition_value`.
 
     Raises:
         ValueError: If if_exists is invalid, compression is unsupported,
@@ -311,12 +312,15 @@ def to_sql(
     # statement, made before any request, so that a value that ALTER TABLE
     # cannot hold leaves the table and the data as they are. Only the keys of
     # the groups are read here; the groups of rows are made for the upload.
+    # Both group by the columns themselves, so an index level of the same name
+    # does not make a key ambiguous.
     partition_prefixes: dict[tuple[Any, ...], str] = {}
     add_partitions: list[str] = []
     if partitions:
         quoted_keys = [hive_quoted_identifier(key) for key in partitions]
-        for keys in df.groupby(by=partitions, observed=True).size().index:
-            keys = keys if isinstance(keys, tuple) else (keys,)
+        groups = df.groupby(by=[df[key] for key in partitions], observed=True)
+        for keys in groups.size().index:
+            keys = keys if len(partitions) > 1 else (keys,)
             texts = [f"{val}" for val in keys]
             partition_prefix = "/".join(
                 f"{key}={text}" for key, text in zip(partitions, texts, strict=True)
@@ -402,7 +406,7 @@ def to_sql(
         client_kwargs = deepcopy(conn._s3_client_kwargs)
         client_kwargs.update({"region_name": conn.region_name, "config": conn.s3_config})
         if partitions:
-            for keys, group in df.groupby(by=partitions, observed=True):
+            for keys, group in df.groupby(by=[df[key] for key in partitions], observed=True):
                 keys = keys if isinstance(keys, tuple) else (keys,)
                 group = group.drop(partitions, axis=1)
                 partition_prefix = partition_prefixes[keys]

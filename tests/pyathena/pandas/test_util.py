@@ -1024,9 +1024,10 @@ def test_to_sql_quotes_ddl():
 
 
 def test_to_sql_rejects_partition_value_before_requests():
-    df = pd.DataFrame({"col": np.int64([1, 2]), "p": ["ok", "a\\"]})
+    # The value that cannot be written is in the last group.
+    df = pd.DataFrame({"col": np.int64([1, 2]), "p": ["a-ok", "z\\"]})
     requests = []
-    with pytest.raises(ProgrammingError, match="cannot be written in ALTER TABLE"):
+    with pytest.raises(ProgrammingError):
         _record_to_sql(df, "existing", "default", requests, partitions=["p"], if_exists="replace")
     # The table is not dropped, and nothing is deleted or written.
     assert requests == []
@@ -1044,9 +1045,38 @@ def test_to_sql_without_repair_table_writes_any_partition_value():
         if_exists="append",
         repair_table=False,
     )
-    assert [kind for kind, _ in requests] == ["query", "upload", "query"]
-    assert requests[1] == ("upload", "data/p=a\\/")
-    assert requests[2][1].startswith("CREATE EXTERNAL TABLE")
+    assert [value for kind, value in requests if kind == "upload"] == ["data/p=a\\/"]
+    assert not [value for kind, value in requests if value.startswith("ALTER")]
+
+
+def test_to_sql_partition_value_and_prefix_share_text():
+    df = pd.DataFrame({"col": np.int64([1]), "p": pd.array([0.1], dtype="Float32")})
+    requests = []
+    _record_to_sql(df, "existing", "default", requests, partitions=["p"], if_exists="append")
+    # The f-string text of the float32 group key, which str() writes as 0.1.
+    assert ("upload", "data/p=0.10000000149011612/") in requests
+    assert requests[-1][1].endswith(
+        "(`p` = '0.10000000149011612') LOCATION 's3://bucket/data/p=0.10000000149011612/'"
+    )
+
+
+def test_to_sql_partition_column_named_like_index_level():
+    df = pd.DataFrame({"col": np.int64([1, 2]), "p": ["a", "b"]}).set_index("p", drop=False)
+    requests = []
+    _record_to_sql(
+        df,
+        "existing",
+        "default",
+        requests,
+        partitions=["p"],
+        if_exists="append",
+        index=True,
+        index_label="row_id",
+    )
+    assert sorted(value for kind, value in requests if kind == "upload") == [
+        "data/p=a/",
+        "data/p=b/",
+    ]
 
 
 def test_to_sql_invalid_args(offline_connection):

@@ -121,7 +121,7 @@ PyArrow 23.0.0 and later write them correctly and are recommended.
 The Spark flavor also replaces spaces, tabs, newlines, and the characters `,;{}()=` in column names with `_`, and the table declares the replaced names.
 The partition keys keep their names.
 `to_sql` writes the schema, table, and column names in backticks, with each backtick in a name doubled.
-Each partition value is the value as an f-string writes it, which is also the part of the S3 prefix, such as `dt=2020-01-01`.
+Each partition value is the text of the partition's group key in pandas as an f-string writes it, which is also the part of the S3 prefix, such as `dt=2020-01-01`.
 With `repair_table=True`, the default, a partition value with an odd number of consecutive backslashes at its end, or with both a single quote and a double quote that no odd number of consecutive backslashes precedes, cannot be written in `ALTER TABLE ... ADD PARTITION`: `to_sql` raises `ProgrammingError` before it sends any request.
 Conversion to Parquet and upload to S3 use [ThreadPoolExecutor](https://docs.python.org/3/library/concurrent.futures.html#threadpoolexecutor) by default.
 It is also possible to use [ProcessPoolExecutor](https://docs.python.org/3/library/concurrent.futures.html#processpoolexecutor).
