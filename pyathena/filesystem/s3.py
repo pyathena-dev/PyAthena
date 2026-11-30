@@ -3744,9 +3744,11 @@ class S3FileSystem(AbstractFileSystem):
                 one created during the write, which is not replaced.
             **kwargs: Additional parameters passed to the PutObject API
                 (e.g., ContentType, StorageClass) on the single-request
-                path, as given, except that the ``Bucket`` and ``Key`` of
-                the path, and the value as ``Body`` unless it is empty,
-                replace parameters of the same names. The ``block_size``,
+                path, as given, except that ``mode="create"`` sends
+                ``IfNoneMatch="*"``, and that the ``Bucket`` and ``Key`` of
+                the path, and the value (compressed, if ``compression`` is
+                given) as ``Body`` unless it is empty, replace parameters of
+                the same names. The ``block_size``,
                 ``max_workers``, ``s3_additional_kwargs`` and
                 ``compression`` parameters of ``open()`` are also accepted;
                 ``compression`` is the codec to compress the value with
