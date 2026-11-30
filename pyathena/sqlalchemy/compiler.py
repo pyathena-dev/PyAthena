@@ -1215,14 +1215,14 @@ class AthenaStatementCompiler(SQLCompiler):
                 # with AS and a name, such as the alias that it generates, is
                 # split after the table. Other text, such as a name that a
                 # subclass hook rendered differently, keeps the default
-                # placement; a DML target and text without AS keep it without
-                # rendering the table again, and so does a table that only the
-                # hook can render.
+                # placement. A DML target and text without AS keep it without
+                # rendering the table again.
                 if iscrud or self._ALIAS_KEYWORD_PATTERN.search(sqltext) is None:
                     return super().format_from_hint_text(sqltext, table, hint, iscrud)
                 try:
                     prefix = SQLCompiler.visit_table(self, table, asfrom=True)
-                except exc.CompileError:
+                except Exception:
+                    # A table that only a subclass hook can render.
                     return super().format_from_hint_text(sqltext, table, hint, iscrud)
                 suffix = sqltext.removeprefix(prefix)
                 split = (
@@ -1232,9 +1232,13 @@ class AthenaStatementCompiler(SQLCompiler):
             else:
                 # SQLCompiler's own alias name, as visit_alias() rendered it,
                 # without what a subclass hook may append.
-                suffix = self.get_render_as_alias_suffix(
-                    SQLCompiler.visit_alias(self, table, ashint=True)
-                )
+                try:
+                    suffix = self.get_render_as_alias_suffix(
+                        SQLCompiler.visit_alias(self, table, ashint=True)
+                    )
+                except Exception:
+                    # An alias that only a subclass hook can render.
+                    return super().format_from_hint_text(sqltext, table, hint, iscrud)
                 prefix = sqltext.removesuffix(suffix)
                 split = sqltext.endswith(suffix)
             if split:
