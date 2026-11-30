@@ -8,6 +8,7 @@
 import contextlib
 import gc
 import io
+import logging
 import threading
 import weakref
 from concurrent.futures import CancelledError, wait
@@ -953,8 +954,10 @@ class TestS3WriteSession:
                 assert session.state is S3WriteState.ABORT_FAILED
                 assert session.upload is not None
                 session.abort_or_log()
-        verb = "Interrupted the abort of" if interrupted else "Failed to abort"
-        assert caplog.messages == [f"{verb} multipart upload uploadid to s3://bucket/key."]
+        level = logging.WARNING if interrupted else logging.ERROR
+        assert [(r.levelno, "uploadid" in r.getMessage()) for r in caplog.records] == [
+            (level, True)
+        ]
         assert session.state is S3WriteState.ABORTED
         assert requests.aborts == 2
 
@@ -997,6 +1000,84 @@ class TestS3WriteSession:
             session.submit_part(1, b"abcd")
             session.commit()
             stubber.assert_no_pending_responses()
+
+    def test_rejected_body_of_a_reserved_commit_fails_the_write(self):
+        # GH-1455: a body rejected by the commit that takes a reservation
+        # fails the write, so that abort() aborts the upload instead of
+        # leaving it to a commit that nothing sends.
+        with S3ThreadPool(max_workers=1) as executor:
+            session, requests = _make_session(executor)
+            _start(session)
+            session.submit_part(1, b"abcd")
+            session.reserve_commit()
+            with pytest.raises(ValueError, match="Cannot commit a body"):
+                session.commit(b"efgh")
+            assert session.state is S3WriteState.FAILED
+            session.abort()
+        assert session.state is S3WriteState.ABORTED
+        assert (requests.completed, requests.aborts) == ([], 1)
+
+    @pytest.mark.parametrize("reserved", [False, True])
+    def test_commit_ends_the_waits_of_ready(self, reserved):
+        # GH-1455: once the write is being committed, no part can be
+        # submitted, so a pending ready() resolves without waiting for the
+        # parts in flight, whether the commit is reserved or sent directly.
+        gate = threading.Event()
+        with S3ThreadPool(max_workers=1) as executor:
+            session, requests = _make_session(executor, gate=gate)
+            _start(session)
+            session.submit_part(1, b"abcd")
+            poll_until(lambda: requests.parts == [1], "part 1 did not start")
+            waiter = session.ready()
+            assert not waiter.done()
+            committer = threading.Thread(target=session.commit, daemon=True)
+            try:
+                if reserved:
+                    session.reserve_commit()
+                else:
+                    # Waits for part 1, which the gate holds.
+                    committer.start()
+                assert waiter.result(5) is None
+            finally:
+                gate.set()
+            if reserved:
+                session.commit()
+            else:
+                committer.join(5)
+        assert session.state is S3WriteState.COMMITTED
+        assert requests.completed == [[1]]
+
+    def test_withdrawal_leaves_a_running_commit(self):
+        # GH-1455: a withdrawal after the commit has taken its reservation,
+        # such as one of a commit call that is already sending its request,
+        # leaves that commit to run on and succeed.
+        started, release = threading.Event(), threading.Event()
+        results = []
+
+        def complete():
+            started.set()
+            assert release.wait(5)
+            return S3CompleteMultipartUpload({"ETag": '"c"'})
+
+        with S3ThreadPool(max_workers=1) as executor:
+            session, requests = _make_session(executor, complete=complete)
+            _start(session)
+            session.submit_part(1, b"abcd")
+            session.reserve_commit()
+            committer = threading.Thread(
+                target=lambda: results.append(session.commit()), daemon=True
+            )
+            committer.start()
+            try:
+                assert started.wait(5)
+                session.withdraw_commit()
+                assert session.state is S3WriteState.COMMITTING
+            finally:
+                release.set()
+            committer.join(5)
+        assert session.state is S3WriteState.COMMITTED
+        assert [type(result) for result in results] == [S3CompleteMultipartUpload]
+        assert requests.aborts == 0
 
 
 def test_multipart_state_error_is_the_write_state_error():

@@ -6148,6 +6148,28 @@ class TestAioS3StreamedFile:
         assert put == [b"datatrailer"]
 
     @pytest.mark.asyncio
+    async def test_failed_completion_invalidates_after_the_abort(self, fs):
+        # GH-1455: as TestS3File.test_failed_commit_invalidates_after_the_abort,
+        # a failed completion aborts the upload before the cache of the path
+        # is invalidated.
+        block_size = S3Core.MULTIPART_UPLOAD_MIN_PART_SIZE
+        order = []
+        fs.core.complete_multipart_upload = mock.MagicMock(side_effect=OSError("complete failed"))
+        fs.core.abort_multipart_upload = mock.MagicMock(
+            side_effect=lambda *args, **kwargs: order.append("abort")
+        )
+        f = await fs.open_async("s3://bucket/key", "wb", block_size=block_size)
+        await f.write(b"a" * block_size * 2)
+        with (
+            mock.patch.object(
+                fs._sync_fs, "_invalidate", side_effect=lambda path: order.append("invalidate")
+            ),
+            pytest.raises(OSError, match="complete failed"),
+        ):
+            await await_bounded(f.close())
+        assert order == ["abort", "invalidate"]
+
+    @pytest.mark.asyncio
     async def test_close_cancelled_before_final_flush_aborts(self, fs):
         # GH-1546: a close whose final flush ends before it begins, here in an
         # override of flush() that is cancelled before it calls the base

@@ -3358,12 +3358,13 @@ class AioS3StreamedFile(AbstractAsyncStreamedFile):
                 file was opened in exclusive-create mode.
         """
         session = cast(S3WriteSession, self._session)
-        try:
-            self._target.commit(self.fs._sync_fs, session, buffer)
-        except BaseException:
-            if session.multipart:
-                self._discard()
-            raise
+        # A failed completion aborts the multipart upload.
+        self._target.commit(
+            self.fs._sync_fs,
+            session,
+            buffer,
+            on_failure=self._discard if session.multipart else None,
+        )
 
     def _discard(self) -> None:
         """Discard the write, and abort its multipart upload, if any; blocks.

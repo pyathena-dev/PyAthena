@@ -5898,7 +5898,7 @@ class S3FileTarget:
 
         A target creates the session of one file: :meth:`commit` and
         :meth:`abort` take that session, and the target records which of its
-        commits have invalidated the cache.
+        commits have invalidated the cache, which a new session starts over.
 
         Args:
             fs: The filesystem, whose core sends the requests.
@@ -5910,10 +5910,15 @@ class S3FileTarget:
             The session, whose requests inherit the mapping of
             ``request_kwargs``, read when each request is sent; a mapping
             assigned to ``request_kwargs`` later is not read.
+
+        Raises:
+            ValueError: If the target names a version, which a write cannot
+                replace, or the block size is invalid.
         """
+        self._invalidated_commit_attempts = 0
         return S3WriteSession(
             fs.core,
-            S3Path(self.bucket, self.key),
+            S3Path(self.bucket, self.key, self.version_id),
             executor,
             block_size=block_size,
             max_workers=max_workers,
@@ -5932,30 +5937,42 @@ class S3FileTarget:
         Yields:
             The part number and the source range of each copy, with an
             exclusive end, or None to copy an object that fits in one part
-            whole. Nothing if no object is appended.
+            whole. Nothing if no object is appended, or if the appended
+            object is smaller than ``S3Core.MULTIPART_UPLOAD_MIN_PART_SIZE``,
+            which the file rewrites from its buffer (see ``append_data``).
         """
         size = self.appended.get("size", 0) if self.appended is not None else 0
+        if size < fs.core.MULTIPART_UPLOAD_MIN_PART_SIZE:
+            return
         whole_source = size <= fs.core.MULTIPART_UPLOAD_MAX_PART_SIZE
         for part_number, range_ in session.iter_copy_parts(size):
             yield part_number, None if whole_source else range_
 
-    def commit(self, fs: S3FileSystem, session: S3WriteSession, buffer: BytesIO | None) -> None:
+    def commit(
+        self,
+        fs: S3FileSystem,
+        session: S3WriteSession,
+        buffer: BytesIO | None,
+        on_failure: Callable[[], None] | None = None,
+    ) -> None:
         """Commit a write of the object whose final flush has prepared its data.
 
         Sends the buffered data with PutObject if the write started no
         multipart upload, and otherwise completes the upload (see
         :meth:`S3WriteSession.commit`). A failure that shows a cached entry
-        to be stale evicts it. Once a commit request has started to be sent
-        since the last invalidation, the cache of the path is invalidated,
-        also when the request fails, since a request whose response is lost
-        may have committed the object, and a rejected conditional write
-        shows that an object exists.
+        to be stale evicts it, and then runs ``on_failure``. Once a commit
+        request has started to be sent since the last invalidation, the
+        cache of the path is invalidated last, also when the request fails,
+        since a request whose response is lost may have committed the
+        object, and a rejected conditional write shows that an object exists.
 
         Args:
             fs: The filesystem, which caches the object.
             session: The session of the write.
             buffer: The written data that no part has uploaded, or None.
                 The data of a multipart upload is in its parts.
+            on_failure: Run after a failure of the commit, before the error
+                is raised, such as the abort of the multipart upload.
         """
         path = S3Path(self.bucket, self.key)
         body = None
@@ -5963,8 +5980,13 @@ class S3FileTarget:
             # None without data, which writes an empty object as well.
             body = buffer.getvalue() or None
         try:
-            with fs._evicting_stale(path):
-                session.commit(body)
+            try:
+                with fs._evicting_stale(path):
+                    session.commit(body)
+            except BaseException:
+                if on_failure is not None:
+                    on_failure()
+                raise
         finally:
             if session.commit_attempts != self._invalidated_commit_attempts:
                 # A commit refused, stopped, or ended by a failed part before
@@ -6821,14 +6843,15 @@ class S3File(AbstractBufferedFile):
         The part of :meth:`commit` that the final flush of an ``autocommit``
         file also runs. See :meth:`commit`.
         """
-        try:
-            self._target.commit(self.fs, cast(S3WriteSession, self._session), self.buffer)
-        except BaseException:
-            # Closed without the buffer, which a failed write cannot commit
-            # again; for a multipart upload, it holds only the data of the
-            # last part.
-            self._close_without_commit()
-            raise
+        # A failed commit closes the file without the buffer, which a failed
+        # write cannot commit again; for a multipart upload, it holds only
+        # the data of the last part.
+        self._target.commit(
+            self.fs,
+            cast(S3WriteSession, self._session),
+            self.buffer,
+            on_failure=self._close_without_commit,
+        )
 
     def discard(self) -> None:
         """Discard the written data, close the file, and abort the multipart upload, if any.

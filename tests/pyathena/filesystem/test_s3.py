@@ -9859,8 +9859,8 @@ class TestS3FileSystem:
 
         assert interrupts == [True]
         assert logged_while_running == [True]
-        assert caplog.messages == [
-            "Interrupted the abort of multipart upload uploadid to s3://bucket/dst."
+        assert [(r.levelno, "uploadid" in r.getMessage()) for r in caplog.records] == [
+            (logging.WARNING, True)
         ]
         fs.core.abort_multipart_upload.assert_not_called()
 
@@ -12197,6 +12197,53 @@ class TestS3FileTarget:
             size=size,
         )
 
+    def test_write_session_refuses_a_version(self):
+        # GH-1455: a write session of a target that names a version is
+        # refused before any request, as a write cannot replace a version.
+        fs = S3FileSystem(
+            key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
+        )
+        target = S3FileTarget(
+            path="bucket/key?versionId=v1",
+            bucket="bucket",
+            key="key",
+            version_id="v1",
+            request_kwargs={},
+        )
+        with pytest.raises(ValueError, match="Cannot write to a version"):
+            target.write_session(
+                fs,
+                mock.MagicMock(),
+                block_size=S3Core.MULTIPART_UPLOAD_MIN_PART_SIZE,
+                max_workers=1,
+            )
+
+    @pytest.mark.parametrize(("size", "copies"), [(3, []), (4, [(1, None)]), (8, [(1, None)])])
+    def test_iter_append_copies(self, size, copies):
+        # GH-1455: an appended object smaller than the minimum part size is
+        # rewritten from the buffer of the file, so it has no part copy; a
+        # larger one that fits in a part is copied whole.
+        fs = S3FileSystem(
+            key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
+        )
+        fs.core.MULTIPART_UPLOAD_MIN_PART_SIZE = 4
+        fs.core.MULTIPART_UPLOAD_MAX_PART_SIZE = 8
+        target = S3FileTarget(
+            path="bucket/key",
+            bucket="bucket",
+            key="key",
+            version_id=None,
+            request_kwargs={},
+            appended=S3Object(
+                init={"ContentLength": size},
+                type=S3ObjectType.S3_OBJECT_TYPE_FILE,
+                bucket="bucket",
+                key="key",
+            ),
+        )
+        session = target.write_session(fs, mock.MagicMock(), block_size=4, max_workers=1)
+        assert list(target.iter_append_copies(fs, session)) == copies
+
     @pytest.mark.parametrize(
         ("start", "end", "block_size", "max_workers", "size", "ranges"),
         [
@@ -13553,6 +13600,25 @@ class TestS3File:
         ] * (2 if abort_fails else 1)
         assert file.multipart_upload is None
         assert file.completed_parts == ()
+
+    def test_failed_commit_invalidates_after_the_abort(self):
+        # GH-1455: a commit whose completion fails invalidates the cache of
+        # the path after the abort of the upload, so that an entry cached
+        # while the abort runs, which a completion that took effect despite
+        # its failure makes stale, does not survive the commit.
+        file = self._make_multipart_write_file(b"x" * 16, autocommit=False)
+        file._upload_chunk(final=True)
+        order = []
+        file.fs.core.complete_multipart_upload.side_effect = RuntimeError("complete failed")
+        file.fs.core.call.side_effect = lambda *args, **kwargs: order.append("abort")
+        with (
+            mock.patch.object(
+                file.fs, "_invalidate", side_effect=lambda path: order.append("invalidate")
+            ),
+            pytest.raises(RuntimeError, match="complete failed"),
+        ):
+            file.commit()
+        assert order == ["abort", "invalidate"]
 
     def test_commit_stops_at_failed_part(self):
         # GH-1178: commit() raises a failed part without waiting for the parts

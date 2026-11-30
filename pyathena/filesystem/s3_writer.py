@@ -431,9 +431,11 @@ class S3WriteSession:
                 operations, by client method name, such as
                 ``create_multipart_upload``, which are sent as given for that
                 operation, so that botocore rejects one that the operation
-                does not accept. They replace ``request_kwargs`` for that
-                operation, whose requests still receive the
-                ``request_kwargs`` of the core that the operation accepts.
+                does not accept, under the fields that the core sets itself,
+                such as the checksum algorithm of the upload. They replace
+                ``request_kwargs`` for that operation, whose requests still
+                receive the ``request_kwargs`` of the core that the operation
+                accepts.
 
         Raises:
             ValueError: If the destination, the block size, or
@@ -698,13 +700,13 @@ class S3WriteSession:
         """Commit the write.
 
         A write that started no multipart upload is committed with a single
-        PutObject request of ``body``; None or empty bytes write an empty
-        object. A write that started one is committed by completing it, once
-        its part requests have settled: the first failure among them is
-        raised without waiting for the others. A failed or interrupted
-        commit leaves the write failed, and the caller aborts it. Committing
-        again after a successful commit returns its result without another
-        request.
+        PutObject request of ``body``; None or empty bytes send no body, so
+        an empty object is written, as :meth:`S3Core.put_object` writes it.
+        A write that started one is committed by completing it, once its
+        part requests have settled: the first failure among them is raised
+        without waiting for the others. A failed or interrupted commit leaves
+        the write failed, and the caller aborts it. Committing again after a
+        successful commit returns its result without another request.
 
         Args:
             body: The data of the object, for a write that started no
@@ -736,23 +738,29 @@ class S3WriteSession:
                     return cast(S3PutObject | S3CompleteMultipartUpload, self._result)
                 # IDLE for PutObject, or ACTIVE for the completion.
                 state = S3WriteState.ACTIVE if self._multipart else S3WriteState.IDLE
-                taken = self._state is S3WriteState.COMMITTING and self._reservation is state
-                if not taken:
+                waiters: list[Future[None]] = []
+                if self._state is S3WriteState.COMMITTING and self._reservation is state:
+                    # Reserved by reserve_commit(), and taken before the body
+                    # is checked, so that a rejected body fails the write,
+                    # which abort() then discards.
+                    reserved = True
+                    self._reservation = None
+                else:
                     self._refuse_unless(state, operation="commit")
                 if body and self._multipart:
                     raise ValueError(
                         f"Cannot commit a body to {self._path.uri}: the write uploads its "
                         "data as parts of a multipart upload."
                     )
-                # Set first, so that an interrupt right after the state
-                # changes leaves the write failed, for the caller to abort,
-                # rather than being committed.
-                reserved = True
-                if taken:
-                    # Reserved by reserve_commit().
-                    self._reservation = None
-                else:
+                if not reserved:
+                    # Set first, so that an interrupt right after the state
+                    # changes leaves the write failed, for the caller to
+                    # abort, rather than being committed.
+                    reserved = True
                     self._state = S3WriteState.COMMITTING
+                    # The waits of ready() end, as no part can be submitted.
+                    waiters = self._publish()
+            self._notify(waiters)
             result = self._complete_parts() if self._multipart else self._put_object(body)
             with self._lock:
                 # The result first, as the state publishes it.
@@ -792,6 +800,9 @@ class S3WriteSession:
             # its reservation for the commit to take.
             self._reservation = state
             self._state = S3WriteState.COMMITTING
+            # The waits of ready() end, as no part can be submitted.
+            waiters = self._publish()
+        self._notify(waiters)
 
     def withdraw_commit(self) -> None:
         """Withdraw the commit reserved by :meth:`reserve_commit`, unless it has been taken.
@@ -948,7 +959,9 @@ class S3WriteSession:
         raises itself: a failed abort does not replace that error. The
         failure is logged with the ID of the upload, which is kept so that a
         later :meth:`abort` can retry. An interrupt, such as
-        ``KeyboardInterrupt``, is logged with the ID and raised.
+        ``KeyboardInterrupt``, is raised, and logged with the ID of the upload
+        if the interrupted abort keeps it; an interrupt of the wait for the
+        creation is raised once the upload is aborted (see :meth:`abort`).
 
         Raises:
             KeyboardInterrupt: An interrupt of the abort.
