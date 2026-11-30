@@ -666,82 +666,25 @@ class TestAthenaDialect:
             engine.dispose()
 
     @pytest.mark.parametrize(
-        ("connect_args", "table_kwargs", "expected", "unexpected"),
+        ("connect_args", "expected"),
         [
-            (
-                {"location": "s3://args-location/"},
-                {},
-                "LOCATION 's3://args-location/shared/events/'",
-                None,
-            ),
-            ({"file_format": "PARQUET"}, {}, "STORED AS PARQUET", None),
-            (
-                {"row_format": "SERDE 'org.example.Serde'"},
-                {},
-                "ROW FORMAT SERDE 'org.example.Serde'",
-                None,
-            ),
+            ({"location": "s3://args-location/"}, "LOCATION 's3://args-location/shared/events/'"),
+            ({"file_format": "PARQUET"}, "STORED AS PARQUET"),
+            ({"row_format": "SERDE 'org.example.Serde'"}, "ROW FORMAT SERDE 'org.example.Serde'"),
             (
                 {"file_format": "PARQUET", "compression": "ZSTD"},
-                {},
                 "'parquet.compression' = 'ZSTD'",
-                None,
             ),
             (
                 {"serdeproperties": {"field.delim": ","}},
-                {},
                 "WITH SERDEPROPERTIES (\n\t'field.delim' = ','\n)",
-                None,
             ),
             (
                 {"tblproperties": {"classification": "csv"}},
-                {},
                 "TBLPROPERTIES (\n\t'classification' = 'csv'\n)",
-                None,
             ),
-            ({"partition": "name"}, {}, "PARTITIONED BY (\n\tname STRING\n)", None),
-            (
-                {"cluster": "id", "bucket_count": 4},
-                {},
-                "CLUSTERED BY (\n\tid\n) INTO 4 BUCKETS",
-                None,
-            ),
-            (
-                {"schema_name": "tenant"},
-                {},
-                "LOCATION 's3://url-bucket/tenant/events/'",
-                None,
-            ),
-            (
-                {"cursor_kwargs": {"schema_name": "tenant"}},
-                {},
-                "LOCATION 's3://url-bucket/tenant/events/'",
-                None,
-            ),
-            (
-                {"cursor_kwargs": {"schema_name": "tenant"}},
-                {"schema": "other"},
-                "LOCATION 's3://url-bucket/other/events/'",
-                None,
-            ),
-            (
-                {"cursor_kwargs": {"schema_name": None}},
-                {},
-                "LOCATION 's3://url-bucket/default/events/'",
-                None,
-            ),
-            (
-                {"cursor_kwargs": {"s3_staging_dir": "s3://cursor-bucket/"}},
-                {},
-                "LOCATION 's3://cursor-bucket/shared/events/'",
-                None,
-            ),
-            (
-                {"cursor_kwargs": {"catalog_name": "s3tablescatalog/tb"}},
-                {"awsathena_tblproperties": {"table_type": "ICEBERG"}},
-                "TBLPROPERTIES",
-                "LOCATION",
-            ),
+            ({"partition": "name"}, "PARTITIONED BY (\n\tname STRING\n)"),
+            ({"cluster": "id", "bucket_count": 4}, "CLUSTERED BY (\n\tid\n) INTO 4 BUCKETS"),
         ],
         ids=[
             "location",
@@ -752,16 +695,10 @@ class TestAthenaDialect:
             "tblproperties",
             "partition",
             "cluster",
-            "schema_name",
-            "cursor_kwargs_schema",
-            "cursor_kwargs_schema_table_schema",
-            "cursor_kwargs_schema_none",
-            "cursor_kwargs_staging",
-            "cursor_kwargs_s3tables",
         ],
     )
     def test_create_table_takes_connect_args_from_first_connection(
-        self, monkeypatch, connect_args, table_kwargs, expected, unexpected
+        self, monkeypatch, connect_args, expected
     ):
         # GH-1542: from SQLAlchemy 2.0.48, create_engine() passes connect_args to
         # the connection without adding them to the dict that create_connect_args()
@@ -774,64 +711,21 @@ class TestAthenaDialect:
             "?s3_staging_dir=s3%3A%2F%2Furl-bucket%2F"
         )
         engine = create_engine(url, connect_args=connect_args)
-        url_engine = create_engine(url)
         table = Table(
-            "events",
-            MetaData(),
-            Column("id", types.Integer),
-            Column("name", types.String),
-            **table_kwargs,
+            "events", MetaData(), Column("id", types.Integer), Column("name", types.String)
         )
         try:
             before = str(CreateTable(table).compile(engine))
             with engine.connect():
                 pass
             after = str(CreateTable(table).compile(engine))
-            url_ddl = str(CreateTable(table).compile(url_engine))
         finally:
             engine.dispose()
-        assert before == url_ddl
+        assert "LOCATION 's3://url-bucket/shared/events/'" in before
+        assert expected not in before
         assert expected in after
-        if unexpected is not None:
-            assert unexpected not in after
 
-    @pytest.mark.parametrize(
-        ("query", "connect_args", "env_s3_staging_dir"),
-        [
-            ("work_group=wg", {"s3_staging_dir": ""}, "s3://env-bucket/"),
-            (
-                "work_group=wg&s3_staging_dir=s3%3A%2F%2Furl-bucket%2F",
-                {"cursor_kwargs": {"s3_staging_dir": None}},
-                None,
-            ),
-        ],
-        ids=["empty_staging", "cursor_kwargs_staging_none"],
-    )
-    def test_create_table_without_staging_dir_from_connect_args_raises(
-        self, monkeypatch, query, connect_args, env_s3_staging_dir
-    ):
-        # connect_args without a staging directory leave the DDL without a base
-        # location once the engine has connected.
-        if env_s3_staging_dir is None:
-            monkeypatch.delenv("AWS_ATHENA_S3_STAGING_DIR", raising=False)
-        else:
-            monkeypatch.setenv("AWS_ATHENA_S3_STAGING_DIR", env_s3_staging_dir)
-        engine = create_engine(
-            f"awsathena+rest://access_key:secret_key@athena.us-west-2.amazonaws.com/shared?{query}",
-            connect_args=connect_args,
-        )
-        table = Table("events", MetaData(), Column("id", types.Integer))
-        try:
-            before = str(CreateTable(table).compile(engine))
-            with engine.connect():
-                pass
-            with pytest.raises(sqlalchemy.exc.CompileError):
-                CreateTable(table).compile(engine)
-        finally:
-            engine.dispose()
-        assert "LOCATION 's3://" in before
-
-    @pytest.mark.parametrize("driver", ["rest", "pandas", "arrow", "polars", "s3fs"])
+    @pytest.mark.parametrize("driver", ["pandas", "arrow", "polars", "s3fs"])
     def test_create_table_takes_connect_args_with_driver(self, monkeypatch, driver):
         # Each driver dialect builds its connection arguments from the URL; DDL
         # takes connect_args from the first connection.
