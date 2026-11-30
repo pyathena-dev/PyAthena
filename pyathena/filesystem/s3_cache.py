@@ -612,13 +612,15 @@ class S3ListingCache:
         nothing was cached: an invalidation, an entry found missing, one
         that a fresh result contradicts, a directory found empty or found to
         have keys. Every store changes it too. A result passed with the
-        generation taken before its request (``since``) does not change the
-        cache if an entry of its bucket has been removed since, as by a write
-        that may have followed the answer to its request. Nor is it cached if
-        it contradicts a cached entry while another result of its bucket has
+        generation taken before its request (``since``) is not cached if an
+        entry of its bucket has been removed since, as by a write that may
+        have followed the answer to its request. Nor is it cached if it
+        contradicts a cached entry while another result of its bucket has
         been stored since its request started, or if another result of its
         bucket is stored while it is compared, since either of the two can
-        be the older one. The next call then sends the request again.
+        be the older one. It still removes the entries that it contradicts,
+        which is safe whichever is older. The next call then sends the
+        request again.
 
         Args:
             bucket: The name of the bucket, or ``""`` for the bucket listing.
@@ -865,17 +867,18 @@ class S3ListingCache:
             file: The object to cache.
             since: The generation of the bucket taken before the request
                 (see :meth:`generation`), which decides whether the result
-                is taken. None takes it regardless.
+                is cached. None caches it regardless.
         """
         bucket = path.bucket
-        if path.version_id == "null" or not self._kept(since, bucket):
+        if path.version_id == "null":
             return
+        kept = self._kept(since, bucket)
         compared = self._stores.get(bucket, 0)
         if path.key and not path.version_id:
             evicted = self._evict_contradicted(_FoundObject(path.name, file))
         else:
             evicted = False
-        if not (evicted and self._stored_since(since, bucket)):
+        if kept and not (evicted and self._stored_since(since, bucket)):
             self._store_lookup(path, lookup_kwargs, file, since, compared)
         if evicted:
             self._bump(bucket)
@@ -999,14 +1002,13 @@ class S3ListingCache:
         the directory are kept, since the probe does not list them. In a
         directory bucket, whose listings also show the key prefixes of
         multipart uploads in progress, the directory found may have no key,
-        and nothing is removed.
+        so the recursive listings are not compared, while a listing with the
+        delimiter ``/`` shows such a prefix too.
 
         Args:
             path: The path that was found to be a key prefix.
             name: The name of the directory that the path was found to be.
         """
-        if path.is_directory_bucket:
-            return
         key, files = self._parent_listing(path)
         if files is not None and not any(
             f.name == name and f.type == S3ObjectType.S3_OBJECT_TYPE_DIRECTORY for f in files
@@ -1172,7 +1174,7 @@ class S3ListingCache:
         self._bump(bucket)
         for key in list(self._stored(self.dircache)):
             if self._bucket_of(key) == bucket:
-                self._evict(key)
+                self._evict(key, bump=False)
         # The current dictionaries of lookups with parameters, including
         # those whose DirCache entry is gone, are known only to the registry.
         # The keys of its underlying dictionary are listed with list(), which
@@ -1223,11 +1225,10 @@ class S3ListingCache:
             files: The complete listing of the directory.
             since: The generation of the bucket taken before the request
                 (see :meth:`generation`), which decides whether the listing
-                is taken. None takes it regardless.
+                is cached. None caches it regardless.
         """
         bucket = self._bucket_of(name)
-        if not self._kept(since, bucket):
-            return
+        kept = self._kept(since, bucket)
         compared = self._stores.get(bucket, 0)
         listing = _Listing(files)
         evicted = self._evict_contradicted(_Listed(name, delimiter, listing))
@@ -1237,7 +1238,7 @@ class S3ListingCache:
             # requests in progress may store are older.
             self._evict(key, bump=False)
             evicted = True
-        elif not (evicted and self._stored_since(since, bucket)):
+        elif kept and not (evicted and self._stored_since(since, bucket)):
             self._store(key, listing, bucket, since, compared)
         if evicted:
             self._bump(bucket)
