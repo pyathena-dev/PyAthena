@@ -5,7 +5,6 @@
 #
 # SPDX-License-Identifier: MIT
 import sys
-from datetime import UTC, datetime, timedelta
 from unittest.mock import MagicMock, patch
 
 import pyarrow as pa
@@ -162,7 +161,7 @@ class TestAthenaArrowResultSetMetadataReader:
             ({"profile_name": "process"}, "PROCESSKEY"),
             (
                 {"profile_name": "process", "role_arn": "arn:aws:iam::123456789012:role/r"},
-                "ROLEKEY",
+                "ASIAROLE",
             ),
         ],
         ids=["default", "static", "credential_process", "role_arn"],
@@ -189,7 +188,7 @@ class TestAthenaArrowResultSetMetadataReader:
         monkeypatch.setenv("AWS_CONFIG_FILE", str(config))
         sts = None
         if "role_arn" in connection_kwargs:
-            sts = STSResponder([("ROLEKEY", datetime.now(UTC) + timedelta(hours=1))])
+            sts = STSResponder()
             connection_kwargs = {**connection_kwargs, "botocore_session": sts.botocore_session}
         with Connection(
             region_name="us-east-1", s3_staging_dir="s3://bucket/path/", **connection_kwargs
