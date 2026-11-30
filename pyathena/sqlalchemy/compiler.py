@@ -1184,10 +1184,10 @@ class AthenaStatementCompiler(SQLCompiler):
 
         Athena reads ``FOR ... AS OF`` between a table and its alias.
         ``SQLCompiler.visit_alias()`` passes the rendered table followed by the
-        alias. In a SELECT, ``SQLCompiler.visit_table()`` passes a table without
-        a schema followed by the alias that SQLAlchemy generates when another
-        table in the statement has the same name. The hint goes between the
-        table and the alias, so the table keeps its quoting and schema
+        alias; in a SELECT, ``SQLCompiler.visit_table()`` passes a table without
+        a schema followed by the alias that it generates when the statement
+        also has a table of the same name with a schema. The hint goes between
+        the table and the alias, so the table keeps its quoting and schema
         translation. Other hints, tables without an alias, and subqueries keep
         SQLAlchemy's placement after the text.
 
@@ -1203,15 +1203,15 @@ class AthenaStatementCompiler(SQLCompiler):
         element = table
         while isinstance(element, FromClauseAlias):
             element = element.element
+        # A DML target table has no generated alias, and its text may end with
+        # what a subclass hook appended.
         if (
             isinstance(element, TableClause)
             and (element is not table or not iscrud)
             and self._TIME_TRAVEL_HINT_PATTERN.match(hint)
         ):
             if element is table:
-                # The table as visit_table() renders it without the alias that
-                # it generates in a SELECT. A DML target has no generated
-                # alias, and its text may end with what a subclass hook appended.
+                # The table as visit_table() renders it without the alias.
                 prefix = SQLCompiler.visit_table(self, table, asfrom=True)
                 suffix = sqltext.removeprefix(prefix)
             else:
@@ -1221,6 +1221,8 @@ class AthenaStatementCompiler(SQLCompiler):
                     SQLCompiler.visit_alias(self, table, ashint=True)
                 )
                 prefix = sqltext.removesuffix(suffix)
+            # False when the text does not start with the table or does not end
+            # with the alias.
             if prefix + suffix == sqltext:
                 return super().format_from_hint_text(prefix, table, hint, iscrud) + suffix
         return super().format_from_hint_text(sqltext, table, hint, iscrud)
