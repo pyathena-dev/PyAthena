@@ -714,10 +714,11 @@ path. They look the version up as `info()` does: if HeadObject reports it missin
 as the `400 Bad Request` of a version ID that the bucket rejects, are raised.
 `info()` of a version other than `null` that the path or `version_id` names gives the
 entry the name `bucket/key?versionId=<id>`, as `ls(versions=True)` names a version, and
-`du(total=False)` names its size the same way; an entry looked up without a version, or
-with the `null` version, is named after its key. The `version_id` of an entry looked up
-with HeadObject is the requested version, or else the version that HeadObject reports,
-also without `version_aware`, which alone pins reads to it. An entry listed with
+`du("s3://YOUR_S3_BUCKET/key?versionId=<id>", total=False)` names its size the same
+way; an entry looked up without a version, or with the `null` version, is named after
+its key. The `version_id` of an entry looked up with HeadObject is the version that
+HeadObject reports, or else the requested one, also without `version_aware`, which
+alone pins reads to it. An entry listed with
 ListObjectsV2, such as one that `info()` answers from a cached listing, has none.
 
 ```python

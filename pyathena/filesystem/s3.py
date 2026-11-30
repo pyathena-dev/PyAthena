@@ -937,8 +937,8 @@ class S3FileSystem(AbstractFileSystem):
         evicts its entries and, unless a version was requested, the cached
         listing of its parent that still lists it.
 
-        The entry records the requested version, or else the ``VersionId``
-        that HeadObject returns, and is named after the request (see
+        The entry records the ``VersionId`` that HeadObject returns, or else
+        the requested version, and is named after the request (see
         :meth:`S3Object.from_metadata`). Only a ``version_aware`` filesystem
         pins its reads to the recorded version.
 
@@ -1889,14 +1889,14 @@ class S3FileSystem(AbstractFileSystem):
 
         Unlike fsspec, which looks up each path that ``find()`` returns, the
         sizes are those of the entries that ``find()`` lists, as a cached
-        listing holds them, with no further request. Each entry is named as
-        ``info()`` names it: an object by its bucket and key, or, for a
-        version that the path names explicitly other than ``"null"``, as
-        ``bucket/key?versionId=<id>``; and a directory, such as ``bucket/d/``
-        of the keys ``d//x``, by its bucket and key without a version (see
-        :meth:`S3Object.to_path`), or by its bucket if its key is empty. The
-        sizes of the entries of one name, such as an object and the key prefix
-        of the same name, are added.
+        listing holds them, with no further request. An object is named as
+        ``info()`` names it: by its bucket and key, or, for a version other
+        than ``"null"`` that the path names, as ``bucket/key?versionId=<id>``.
+        A directory is named as the listing names it, by its bucket and key
+        (see :meth:`S3Object.to_path`), such as ``bucket/d/`` of the keys
+        ``d//x``, or by its bucket if its key is empty. The sizes of the
+        entries of one name, such as an object and the key prefix of the same
+        name, are added.
 
         Args:
             path: The path to search under.

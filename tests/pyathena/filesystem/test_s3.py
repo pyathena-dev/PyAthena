@@ -428,22 +428,24 @@ class TestS3FileSystem:
         ]
 
     @pytest.mark.parametrize(
-        ("path", "version_id", "name", "recorded"),
+        ("path", "version_id", "reported", "name", "recorded"),
         [
-            ("s3://bucket/d/key?versionId=v1", None, "bucket/d/key?versionId=v1", "v1"),
-            ("s3://bucket/d/key", "v1", "bucket/d/key?versionId=v1", "v1"),
-            ("s3://bucket/d/key?versionId=null", None, "bucket/d/key", "null"),
+            ("s3://bucket/d/key?versionId=v1", None, "v1", "bucket/d/key?versionId=v1", "v1"),
+            ("s3://bucket/d/key", "v1", "v1", "bucket/d/key?versionId=v1", "v1"),
+            ("s3://bucket/d/key?versionId=null", None, "null", "bucket/d/key", "null"),
+            # Without a reported version, the requested one is recorded.
+            ("s3://bucket/d/key?versionId=v1", None, None, "bucket/d/key?versionId=v1", "v1"),
         ],
-        ids=["path-version", "version_id", "null-version"],
+        ids=["path-version", "version_id", "null-version", "unreported"],
     )
-    def test_info_names_an_explicit_version(self, path, version_id, name, recorded):
+    def test_info_names_an_explicit_version(self, path, version_id, reported, name, recorded):
         # GH-1529: info() names an explicitly requested version other than
         # "null" as ls() and find() do, from the request; the entry of any
         # other lookup keeps the name of its key, though HeadObject reports a
         # version, and a lookup of the key afterwards is not named after it.
-        # The requested version is recorded, or else the reported one.
+        # The reported version is recorded, or else the requested one.
         fs = self._make_fs()
-        fs.core.call.return_value = {"ContentLength": 4, "VersionId": "v1"}
+        fs.core.call.return_value = {"ContentLength": 4, "VersionId": reported}
 
         actual = fs.info(path, version_id=version_id)
         assert (actual["name"], actual["version_id"]) == (name, recorded)
@@ -459,17 +461,20 @@ class TestS3FileSystem:
         )
         sent = []
 
-        def call(method, **request):
-            sent.append((method.__name__, request.get("VersionId")))
-            if method.__name__ == "head_object":
+        def answer(name, request):
+            # As the client receives the request.
+            sent.append((name, request))
+            if name == "head_object":
                 return {"ContentLength": 2, "ETag": '"e"', "VersionId": "v1"}
             return {"Body": io.BytesIO(b"aa"), "ContentLength": 2, "ETag": '"e"'}
 
-        fs.core.call = mock.MagicMock(side_effect=call)
+        answer_s3_requests(fs, answer)
         assert fs.info("s3://bucket/key")["version_id"] == "v1"
         with fs.open("s3://bucket/key", "rb") as f:
             assert f.read() == b"aa"
-        assert [v for name, v in sent if name == "get_object"] == [None]
+        gets = [request for name, request in sent if name == "get_object"]
+        assert gets
+        assert all("VersionId" not in request for request in gets)
 
     def test_exists_version_ignores_cached_parent_listing(self):
         # The listing describes the current versions, so a version missing
@@ -10899,7 +10904,9 @@ class TestS3FileSystem:
         assert info.etag is not None
         assert info.type == S3ObjectType.S3_OBJECT_TYPE_FILE
         assert info.storage_class == S3StorageClass.S3_STORAGE_CLASS_STANDARD
-        assert info.version_id == s3_path.version_id
+        # GH-1529: the version that HeadObject reports, if the bucket is
+        # versioned.
+        assert info.version_id == fs.core.head_object(s3_path).version_id
 
     def test_find(self, fs):
         dir_ = f"s3://{ENV.s3_staging_bucket}/{ENV.s3_staging_key}{ENV.schema}/filesystem/test_find"

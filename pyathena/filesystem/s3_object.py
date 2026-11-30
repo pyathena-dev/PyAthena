@@ -397,8 +397,8 @@ class S3Object(dict[str, Any]):
 
         The S3 API fields that the response does not have are left out,
         except ``Metadata``, which botocore always returns. ``version_id`` is
-        always set: to the version of the looked up path, or else to the
-        ``VersionId`` that HeadObject returned, or None. ``type``,
+        always set: to the ``VersionId`` that HeadObject returned, or else to
+        the version of the looked up path, or None. ``type``,
         ``bucket``, ``key``, ``name``, ``size``, ``content_length`` (0
         without ``ContentLength``) and ``storage_class`` are set as the
         constructor sets them.
@@ -443,7 +443,7 @@ class S3Object(dict[str, Any]):
             type=S3ObjectType.S3_OBJECT_TYPE_FILE,
             bucket=path.bucket,
             key=path.key,
-            version_id=path.version_id or metadata.version_id,
+            version_id=metadata.version_id or path.version_id,
         )
         if path.version_id and path.version_id != "null":
             # The name comes from the request, the metadata from the
