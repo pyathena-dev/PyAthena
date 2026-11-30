@@ -31,7 +31,6 @@ from sqlalchemy.sql.elements import (
 )
 from sqlalchemy.sql.schema import Column
 from sqlalchemy.sql.selectable import (
-    Alias,
     CompoundSelect,
     FromClauseAlias,
     ScalarSelect,
@@ -1234,23 +1233,22 @@ class AthenaStatementCompiler(SQLCompiler):
         Returns:
             The FROM element with the hint.
         """
+        element = table
+        while isinstance(element, FromClauseAlias):
+            element = element.element
         if (
-            isinstance(table, FromClauseAlias)
-            and hint
+            element is not table
+            and isinstance(element, TableClause)
             and hint.upper().startswith(self._TIME_TRAVEL_HINTS)
         ):
-            element = table.element
-            while isinstance(element, Alias):
-                element = element.element
-            if isinstance(element, TableClause):
-                # SQLCompiler's own alias name, as visit_alias() rendered it,
-                # without what a subclass hook may append.
-                suffix = self.get_render_as_alias_suffix(
-                    SQLCompiler.visit_alias(self, table, ashint=True)
-                )
-                prefix = sqltext.removesuffix(suffix)
-                if prefix != sqltext:
-                    return super().format_from_hint_text(prefix, table, hint, iscrud) + suffix
+            # SQLCompiler's own alias name, as visit_alias() rendered it,
+            # without what a subclass hook may append.
+            suffix = self.get_render_as_alias_suffix(
+                SQLCompiler.visit_alias(self, table, ashint=True)
+            )
+            prefix = sqltext.removesuffix(suffix)
+            if prefix != sqltext:
+                return super().format_from_hint_text(prefix, table, hint, iscrud) + suffix
         return super().format_from_hint_text(sqltext, table, hint, iscrud)
 
 
