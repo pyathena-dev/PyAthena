@@ -167,7 +167,7 @@ class TestAthenaArrowResultSetMetadataReader:
         ],
         ids=["default", "static", "credential_process", "role_arn"],
     )
-    @pytest.mark.usefixtures("isolated_aws_config")
+    @pytest.mark.usefixtures("offline_aws_config")
     def test_create_s3_file_system_uses_session_credentials(
         self, monkeypatch, tmp_path, connection_kwargs, expected_access_key
     ):
@@ -187,20 +187,20 @@ class TestAthenaArrowResultSetMetadataReader:
             f'[profile process]\ncredential_process = "{sys.executable}" "{process}"\n'
         )
         monkeypatch.setenv("AWS_CONFIG_FILE", str(config))
-        assumes_role = "role_arn" in connection_kwargs
-        sts = STSResponder([("ROLEKEY", datetime.now(UTC) + timedelta(hours=1))])
-        if assumes_role:
+        sts = None
+        if "role_arn" in connection_kwargs:
+            sts = STSResponder([("ROLEKEY", datetime.now(UTC) + timedelta(hours=1))])
             connection_kwargs = {**connection_kwargs, "botocore_session": sts.botocore_session}
-        connection = Connection(
+        with Connection(
             region_name="us-east-1", s3_staging_dir="s3://bucket/path/", **connection_kwargs
-        )
-        if assumes_role:
-            # The profile's credentials sign the AssumeRole request.
-            assert sts.signed_with == ["PROCESSKEY"]
-        with connection:
+        ) as connection:
             fs = AthenaArrowResultSetMetadataReader(
                 connection, MagicMock(), RetryConfig()
             ).filesystem
+
+        if sts is not None:
+            # The profile's credentials sign the AssumeRole request.
+            assert sts.signed_with == ["PROCESSKEY"]
 
         # pyarrow exposes the filesystem options only through its pickle support.
         options = fs.__reduce__()[1][0]
