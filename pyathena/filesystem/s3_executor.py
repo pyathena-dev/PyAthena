@@ -632,7 +632,8 @@ class S3Executor(metaclass=ABCMeta):
         Cancelling the waiting task cancels a call that has not started. A
         running call makes no further attempt of its AWS API calls (see
         :func:`~pyathena.filesystem.s3_retry.stop_retries_on`), and a write in
-        it sends no further part and does not commit (see
+        it sends no further part and does not commit unless its commit has
+        been sent (see
         :func:`~pyathena.filesystem.s3_retry.raise_if_stopped`); the task waits
         for the call to end before it re-raises the cancellation, also when the
         event loop shuts down with ``asyncio.run()``. A repeated cancellation

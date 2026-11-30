@@ -1947,8 +1947,8 @@ def stub_multipart_copy(
         fail_part: Fail the second part copy with an error that is not
             retried; the upload is then aborted.
         fail_abort: Deny that abort, with fail_part.
-        fail_annotation: Fail the write of the first annotation; no
-            other annotation is copied then.
+        fail_annotation: Fail the write of the first annotation; the other
+            annotation is still copied.
     """
     source = {
         "Bucket": "bucket",
@@ -2065,11 +2065,11 @@ def stub_multipart_copy(
             "VersionId": "v-dst",
             "ObjectIfMatch": '"dst"',
         }
-        if fail_annotation:
+        if fail_annotation and name == "a1":
             stubber.add_client_error(
                 "put_object_annotation", "AccessDenied", 403, expected_params=put
             )
-            return
+            continue
         stubber.add_response("put_object_annotation", {}, put)
 
 

@@ -294,9 +294,10 @@ default executor of the event loop, so `loop.set_default_executor()` neither lim
 blocks them:
 
 - The filesystem has a pool of `max_workers` threads for the blocking calls of its
-  coroutines, such as `_info()`, `_cat_file()`, `_put_file()`, and the completion and
-  cleanup of a multipart copy, and for the commit and abort of the files of
-  `open_async()`.
+  coroutines, such as `_info()`, `_cat_file()`, `_put_file()`, and `_cp_file()`, and for
+  the commit and abort of the files of `open_async()`. A copy runs the copy of
+  `S3FileSystem` in one of these threads, which it holds until the copy has ended, also
+  for a multipart copy, whose part and annotation copies run in the request pool.
 - Its internal `S3FileSystem` has a request pool of `max_workers` threads for the
   requests that these calls and the files run in parallel: the part copies of multipart
   copies and their annotation copies, the DeleteObjects batches of `_rm()`, and the
@@ -356,12 +357,16 @@ aborts its multipart upload instead of completing it, and `_get_file()` reads an
 no further block. In a transaction, a cancelled `_put_file()` or `_pipe_file()` is
 discarded and left out of the commit. A request that has already been sent still runs to its end in its
 thread. The requests that run to their end after a cancellation keep their retries: the
-commit of a file, the CompleteMultipartUpload request of a multipart copy, and the
-aborts of multipart uploads.
+commit of a file, the CompleteMultipartUpload request of a multipart upload or copy
+once it has been sent, and the aborts of multipart uploads. A copy whose upload has
+completed copies every annotation before the cancellation is raised, as with a stop of
+an `S3FileSystem` batch.
 The call, the range reads of a file from `open_async()`, the DeleteObjects requests of
 `_rm()`, and the annotation copies of a multipart copy are waited for before the
 cancellation is raised, also when the shutdown of the event loop at the end of
-`asyncio.run()` cancels the coroutine; a second cancellation stops that wait.
+`asyncio.run()` cancels the coroutine; a second cancellation stops that wait, and the
+call then ends in its thread. A copy invalidates the cached entries of its destination
+when it ends, also after that wait has stopped.
 
 `_cat()`, `_cat_ranges()`, `_pipe()`, `_put()`, `_get()`, `_copy()`, and `_mv()` run the
 coroutines of their objects as tasks, `batch_size` of them at a time as in fsspec.
