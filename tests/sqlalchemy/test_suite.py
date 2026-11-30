@@ -1305,21 +1305,18 @@ class WindowFunctionTest(_InsertFixtureRowsOnce, _WindowFunctionTest):
 
 class TrueDivTest(_TrueDivTest):
     if hasattr(_TrueDivTest, "test_truediv_divisor"):  # SQLAlchemy 2.0.55 and later
-        # Athena reads the literal text "5.02797279921331664759" as DOUBLE and
-        # rejects an integer literal outside BIGINT, such as 38 digits.
-        _RAW_LITERALS_ATHENA_CANNOT_READ = frozenset(
-            [
+
+        @functools.wraps(_TrueDivTest.test_truediv_divisor)
+        def test_truediv_divisor(self, **kwargs):
+            # SQLAlchemy's combinations also pass exclusion arguments. Athena
+            # reads the literal text "5.02797279921331664759" as DOUBLE and
+            # rejects an integer literal outside BIGINT, such as 38 digits.
+            if (kwargs["left"], kwargs["right"]) in {
                 ("5.02797279921331664759", "0.71828182845904523537"),
                 (
                     "30000000000000000000000000000000000000",
                     "10000000000000000000000000000000000000",
                 ),
-            ]
-        )
-
-        @functools.wraps(_TrueDivTest.test_truediv_divisor)
-        def test_truediv_divisor(self, **kwargs):
-            # SQLAlchemy's combinations also pass exclusion arguments.
-            if (kwargs["left"], kwargs["right"]) in self._RAW_LITERALS_ATHENA_CANNOT_READ:
+            }:
                 pytest.skip("Athena cannot read this literal_column() text as DECIMAL.")
             super().test_truediv_divisor(**kwargs)
