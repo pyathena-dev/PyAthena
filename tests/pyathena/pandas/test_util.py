@@ -11,13 +11,14 @@ from unittest.mock import patch
 import botocore.session
 import numpy as np
 import pandas as pd
+import pyarrow as pa
 import pytest
 from boto3.session import Session
 from botocore.awsrequest import AWSResponse
 from botocore.config import Config
 from botocore.exceptions import ClientError
 
-from pyathena import OperationalError
+from pyathena import OperationalError, ProgrammingError
 from pyathena.aio.connection import AioConnection
 from pyathena.async_cursor import AsyncCursor
 from pyathena.connection import Connection
@@ -37,6 +38,7 @@ from tests.pyathena.util import (
     STSResponder,
     answered_requests,
     connect,
+    placeholder_connection,
     query_results_response,
     succeeded_query_execution_data,
 )
@@ -880,6 +882,39 @@ def test_to_sql_replace_raises_delete_errors():
     assert queries == ["SELECT", "DROP"]
 
 
+def test_generate_ddl_quotes_names_and_literals():
+    df = pd.DataFrame({"a`b": np.int64([1]), "p`k": ["x"]})
+    actual = generate_ddl(
+        df,
+        "ta`ble",
+        "s3://bucket/it's\\x/",
+        "sch`ema",
+        partitions=["p`k"],
+        compression="snappy')",
+    )
+    assert actual == (
+        "CREATE EXTERNAL TABLE IF NOT EXISTS `sch``ema`.`ta``ble` (\n"
+        "`a``b` BIGINT\n"
+        ")\n"
+        "PARTITIONED BY (\n"
+        "`p``k` STRING\n"
+        ")\n"
+        "STORED AS PARQUET\n"
+        "LOCATION 's3://bucket/it\\'s\\\\x/'\n"
+        "TBLPROPERTIES ('parquet.compression'='SNAPPY\\')')\n"
+    )
+
+
+def test_to_sql_with_partition_values_with_quotes(cursor):
+    df = pd.DataFrame({"col_int": np.int64([1, 2]), "part": ["O'Brien", "a\\b c"]})
+    table_name = f"""to_sql_{str(uuid.uuid4()).replace("-", "")}"""
+    location = f"{ENV.s3_staging_dir}{ENV.schema}/{table_name}/"
+    to_sql(df, table_name, cursor._connection, location, schema=ENV.schema, partitions=["part"])
+    # The rows come from the partitions' locations, with their stored values.
+    cursor.execute(f"SELECT part, col_int FROM {table_name} ORDER BY col_int")
+    assert cursor.fetchall() == [("O'Brien", 1), ("a\\b c", 2)]
+
+
 def test_to_sql_with_partitions(cursor):
     df = pd.DataFrame(
         {
@@ -932,6 +967,178 @@ def test_to_sql_with_multiple_partitions(cursor):
     ]
     cursor.execute(f"SELECT COUNT(*) FROM {table_name}")
     assert cursor.fetchall() == [(10,)]
+
+
+def _record_to_sql(df, name, schema, requests, rows=None, **kwargs):
+    """Run ``to_sql`` against an existing table, recording what it sends.
+
+    Args:
+        df: The DataFrame to write.
+        name: The table name.
+        schema: The schema name.
+        requests: A list that receives ``("query", query string)`` for each query,
+            ``("s3", operation name)`` for each S3 request, and
+            ``("upload", key prefix)`` for each Parquet upload.
+        rows: A list that receives ``(key prefix, {column: values})`` for each
+            Parquet upload, if given.
+        **kwargs: Other arguments of ``to_sql``.
+    """
+    conn = placeholder_connection()
+
+    def send(request, event_name, **_):
+        requests.append(("s3", event_name.rsplit(".", 1)[-1]))
+        body = b"<ListBucketResult><Name>bucket</Name><IsTruncated>false</IsTruncated>"
+        return AWSResponse(request.url, 200, {}, RawBody(body + b"</ListBucketResult>"))
+
+    conn.session.events.register("before-send.s3", send)
+    answer = answer_existing_table([])
+
+    def record(operation, parameters):
+        if operation == "StartQueryExecution":
+            requests.append(("query", parameters["QueryString"]))
+        return answer(operation, parameters)
+
+    def upload(df, bucket_name, prefix, *args):
+        requests.append(("upload", prefix))
+        if rows is not None:
+            rows.append((prefix, df.to_dict("list")))
+
+    try:
+        with (
+            patch.object(conn.client, "_make_api_call", side_effect=record),
+            patch.object(util, "to_parquet", side_effect=upload),
+        ):
+            to_sql(df, name, conn, "s3://bucket/data/", schema=schema, **kwargs)
+    finally:
+        conn.close()
+
+
+def test_to_sql_quotes_ddl():
+    df = pd.DataFrame({"col": np.int64([1, 2]), "p`k": ["O'Brien", "a\n  b"]})
+    requests = []
+    _record_to_sql(df, "ta`ble\n  x", "sch`ema", requests, partitions=["p`k"], if_exists="replace")
+    table = "`sch``ema`.`ta``ble\n  x`"
+    queries = [value for kind, value in requests if kind == "query"]
+    # generate_ddl() writes the CREATE statement, which its own test checks.
+    assert queries.pop(2).startswith(f"CREATE EXTERNAL TABLE IF NOT EXISTS {table} (\n")
+    assert queries == [
+        "SELECT table_name\n"
+        "FROM information_schema.tables\n"
+        "WHERE table_schema = 'sch`ema'\n"
+        "AND table_name = 'ta`ble\n  x'",
+        f"DROP TABLE {table}",
+        f"ALTER TABLE {table}\n"
+        'ADD IF NOT EXISTS PARTITION (`p``k` = "O\'Brien") '
+        "LOCATION 's3://bucket/data/p`k=O\\'Brien/'",
+        f"ALTER TABLE {table}\n"
+        "ADD IF NOT EXISTS PARTITION (`p``k` = 'a\n  b') "
+        "LOCATION 's3://bucket/data/p`k=a\\n  b/'",
+    ]
+    assert sorted(value for kind, value in requests if kind == "upload") == [
+        "data/p`k=O'Brien/",
+        "data/p`k=a\n  b/",
+    ]
+
+
+def test_to_sql_rejects_partition_value_before_requests():
+    # The value that cannot be written is in the last group.
+    df = pd.DataFrame({"col": np.int64([1, 2]), "p": ["a-ok", "z\\"]})
+    requests = []
+    with pytest.raises(ProgrammingError):
+        _record_to_sql(df, "existing", "default", requests, partitions=["p"], if_exists="replace")
+    # The table is not dropped, and nothing is deleted or written.
+    assert requests == []
+
+
+def test_to_sql_without_repair_table_writes_any_partition_value():
+    df = pd.DataFrame({"col": np.int64([1]), "p": ["a\\"]})
+    requests = []
+    _record_to_sql(
+        df,
+        "existing",
+        "default",
+        requests,
+        partitions=["p"],
+        if_exists="append",
+        repair_table=False,
+    )
+    assert [value for kind, value in requests if kind == "upload"] == ["data/p=a\\/"]
+    queries = [value for kind, value in requests if kind == "query"]
+    assert queries[-1].startswith("CREATE EXTERNAL TABLE")
+    assert not [query for query in queries if query.startswith("ALTER")]
+
+
+class _WestStr(str):
+    def __format__(self, format_spec):
+        return "west"
+
+    def __str__(self):
+        return "west"
+
+
+class _EastKey:
+    def __format__(self, format_spec):
+        return _WestStr("east")
+
+
+@pytest.mark.parametrize(
+    ("values", "text"),
+    [
+        # The f-string text of the float32 group key, which str() writes as 0.1.
+        (pd.array([0.1], dtype="Float32"), "0.10000000149011612"),
+        # The text that the key's __format__ returns, formatted once.
+        (pd.array([_EastKey()], dtype=object), "east"),
+    ],
+)
+def test_to_sql_partition_value_and_prefix_share_text(values, text):
+    df = pd.DataFrame({"col": np.int64([1]), "p": values})
+    requests = []
+    _record_to_sql(df, "existing", "default", requests, partitions=["p"], if_exists="append")
+    assert ("upload", f"data/p={text}/") in requests
+    assert requests[-1][1].endswith(f"(`p` = '{text}') LOCATION 's3://bucket/data/p={text}/'")
+
+
+def test_to_sql_partition_column_named_like_index_level():
+    # The index is named like the column but holds other values, and the
+    # column holds tuples, which stay one key each.
+    df = pd.DataFrame(
+        {"col": np.int64([1, 2]), "p": [(1, 2), (3, 4)]}, index=pd.Index([10, 20], name="p")
+    )
+    requests = []
+    _record_to_sql(df, "existing", "default", requests, partitions=["p"], if_exists="append")
+    assert sorted(value for kind, value in requests if kind == "upload") == [
+        "data/p=(1, 2)/",
+        "data/p=(3, 4)/",
+    ]
+
+
+def test_to_sql_partitions_keep_groups_that_compare_equal():
+    # pandas groups -0.0 apart from 0.0, and NaN is not a null in an Arrow array.
+    # The rows are not in key order, and the index, whose labels are not
+    # positions, is reset before the upload.
+    values = pa.array([float("nan"), 0.0, -0.0])
+    df = pd.DataFrame(
+        {"col": np.int64([1, 2, 3]), "p": pd.arrays.ArrowExtensionArray(values)},
+        index=pd.Index([2, 0, 1]),
+    )
+    requests, rows = [], []
+    _record_to_sql(
+        df, "existing", "default", requests, rows, partitions=["p"], if_exists="append", index=True
+    )
+    assert sorted(rows, key=lambda row: row[0]) == [
+        ("data/p=-0.0/", {"index": [1], "col": [3]}),
+        ("data/p=0.0/", {"index": [0], "col": [2]}),
+        ("data/p=nan/", {"index": [2], "col": [1]}),
+    ]
+    assert sorted(
+        value.split("PARTITION ")[-1]
+        for kind, value in requests
+        if kind == "query" and value.startswith("ALTER")
+    ) == [
+        "(`p` = '-0.0') LOCATION 's3://bucket/data/p=-0.0/'",
+        "(`p` = '0.0') LOCATION 's3://bucket/data/p=0.0/'",
+        "(`p` = 'nan') LOCATION 's3://bucket/data/p=nan/'",
+    ]
 
 
 def test_to_sql_invalid_args(offline_connection):

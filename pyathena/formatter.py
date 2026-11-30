@@ -15,7 +15,6 @@ from decimal import Decimal
 from typing import Any, Literal
 
 from pyathena.error import ProgrammingError
-from pyathena.model import AthenaCompression, AthenaFileFormat
 from pyathena.util import override
 
 _logger = logging.getLogger(__name__)
@@ -127,8 +126,8 @@ class Formatter(metaclass=ABCMeta):
     def wrap_unload(
         operation: str,
         s3_staging_dir: str,
-        format_: str = AthenaFileFormat.FILE_FORMAT_PARQUET,
-        compression: str = AthenaCompression.COMPRESSION_SNAPPY,
+        format_: str = "PARQUET",
+        compression: str = "SNAPPY",
     ) -> tuple[str, str | None]:
         """Wrap a SELECT query with UNLOAD statement for high-performance result retrieval.
 
@@ -267,6 +266,69 @@ def hive_string_literal(value: str) -> str:
         .replace("\t", "\\t")
     )
     return f"'{escaped}'"
+
+
+def hive_quoted_identifier(value: str) -> str:
+    """Render a name as a quoted identifier of a statement that Athena parses with Hive.
+
+    The name is always quoted, and a backslash in it is an ordinary character.
+    Use it for one part of a qualified name, such as
+    ``f"{hive_quoted_identifier(schema)}.{hive_quoted_identifier(table)}"``.
+
+    Args:
+        value: The name to render.
+
+    Returns:
+        The name in backticks, with each backtick in it doubled. A ``%`` is not
+        doubled.
+    """
+    escaped = value.replace("`", "``")
+    return f"`{escaped}`"
+
+
+# The text of a Hive string literal in each quote, in which a backslash takes
+# the next character with it. The single quote is tried first.
+_HIVE_QUOTED_TEXT_PATTERNS = {
+    quote: re.compile(rf"(?:[^{quote}\\]|\\.)*+", re.DOTALL) for quote in ("'", '"')
+}
+
+
+def hive_partition_value(value: str) -> str:
+    r"""Render a string as a partition value of ``ALTER TABLE ... ADD PARTITION``.
+
+    Athena (engine version 3) stores a partition value as the text between its
+    quotes, without reading a backslash as an escape, so ``'it\'s'`` is stored
+    as ``it\'s``. When the query execution context names a catalog, as a
+    connection's ``catalog_name`` does by default, Athena stores a run of
+    spaces as one space. This function writes the value as it is, in quotes
+    that the value can stand between. Other string literals of the statement,
+    such as its ``LOCATION``, are written by ``hive_string_literal()``.
+
+    Args:
+        value: The partition value to render.
+
+    Returns:
+        The value in single quotes, or in double quotes if it reads as one
+        string only between them, such as ``"O'Brien"``. A ``%`` is not
+        doubled.
+
+    Raises:
+        ProgrammingError: If the value can stand between neither quote. In a
+            string, a backslash takes the next character with it, so a value
+            cannot when it has an odd number of consecutive backslashes at its
+            end, or both a single quote and a double quote that no odd number
+            of consecutive backslashes precedes.
+    """
+    for quote, pattern in _HIVE_QUOTED_TEXT_PATTERNS.items():
+        if pattern.fullmatch(value):
+            # The matched text itself, where a subclass's __format__ or
+            # __add__, such as a str Enum's or MarkupSafe's, renders another.
+            return f"{quote}{str.__str__(value)}{quote}"
+    raise ProgrammingError(
+        f"The partition value {value!r} cannot be written in ALTER TABLE ... ADD PARTITION: "
+        "it has an odd number of consecutive backslashes at its end, or both a single quote "
+        "and a double quote that no odd number of consecutive backslashes precedes."
+    )
 
 
 # Whitespace and comments, such as those between the keywords of a statement.

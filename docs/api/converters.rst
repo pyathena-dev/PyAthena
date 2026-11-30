@@ -36,11 +36,17 @@ SQL Literals
 
 These functions render a Python value as an Athena SQL literal, or, for NaN and infinity in
 ``double_literal``, as an expression such as ``nan()`` or ``-infinity()``.
-The string literal functions do not double ``%``.
+``hive_quoted_identifier`` renders a name as a quoted identifier, and ``hive_partition_value`` a
+partition value of ``ALTER TABLE ... ADD PARTITION``.
+The string literal, identifier, and partition value functions do not double ``%``.
 
 .. autofunction:: pyathena.formatter.trino_string_literal
 
 .. autofunction:: pyathena.formatter.hive_string_literal
+
+.. autofunction:: pyathena.formatter.hive_quoted_identifier
+
+.. autofunction:: pyathena.formatter.hive_partition_value
 
 .. autofunction:: pyathena.formatter.date_literal
 
