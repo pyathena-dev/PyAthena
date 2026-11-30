@@ -49,7 +49,7 @@ from pyathena.filesystem.s3_object import (
 )
 from pyathena.filesystem.s3_path import S3Path
 from pyathena.filesystem.s3_retry import raise_if_stopped, retries_stopped
-from pyathena.filesystem.s3_writer import S3MultipartStateError
+from pyathena.filesystem.s3_writer import S3WriteStateError
 from pyathena.fs import s3_filesystem
 from pyathena.util import RetryConfig, stop_retries_on
 from tests import ENV
@@ -2625,7 +2625,7 @@ class TestAioS3FileSystem:
                     fs.pipe_file("s3://bucket/k1", b"data")
                 fs.pipe_file("s3://bucket/k2", b"data")
 
-        with pytest.raises(S3MultipartStateError):
+        with pytest.raises(S3WriteStateError):
             write_in_transaction()
         put_object.assert_not_called()
 
@@ -2668,7 +2668,7 @@ class TestAioS3FileSystem:
             write_in_transaction()
             assert [(c.args[0].key, c.args[1]) for c in put_object.call_args_list] == [("k2", b"a")]
         else:
-            with pytest.raises(S3MultipartStateError):
+            with pytest.raises(S3WriteStateError):
                 write_in_transaction()
             put_object.assert_not_called()
 
@@ -5762,7 +5762,7 @@ class TestAioS3StreamedFile:
             with pytest.raises(ValueError, match="failed"):
                 await await_bounded(exit_)
             # The close fails to submit the last byte of the aborted upload.
-            with pytest.raises(S3MultipartStateError):
+            with pytest.raises(S3WriteStateError):
                 await await_bounded(close)
         finally:
             release.set()
@@ -6079,7 +6079,7 @@ class TestAioS3StreamedFile:
             with pytest.raises(asyncio.CancelledError) as e:
                 await await_bounded(close)
             assert e.value.args == ("first",)
-            with pytest.raises(S3MultipartStateError):
+            with pytest.raises(S3WriteStateError):
                 await await_bounded(write)
         finally:
             release.set()
@@ -6114,7 +6114,7 @@ class TestAioS3StreamedFile:
             release.set()
             with pytest.raises(asyncio.CancelledError):
                 await await_bounded(write)
-            with pytest.raises(S3MultipartStateError):
+            with pytest.raises(S3WriteStateError):
                 await await_bounded(close)
         finally:
             release.set()
@@ -6162,9 +6162,10 @@ class TestAioS3StreamedFile:
                     await asyncio.Event().wait()
                 await super().flush(force=force)
 
-        f = SlowFile(fs, "bucket/key", "wb", block_size=block_size)
+        f = SlowFile(fs, "bucket/key", "wb", block_size=block_size, max_workers=1)
         await f.write(b"a" * block_size * 2)
-        await asyncio.wrap_future(f._session.settled())
+        # With one worker, ready() resolves once no part is in flight.
+        await await_bounded(asyncio.wrap_future(f._session.ready()))
         close = asyncio.ensure_future(f.close())
         await await_bounded(entered.wait())
         close.cancel()

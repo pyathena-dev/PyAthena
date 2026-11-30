@@ -14,7 +14,7 @@ import os.path
 import sys
 import threading
 import warnings
-from collections.abc import Callable, Generator, Iterable, Mapping
+from collections.abc import Callable, Generator, Iterable, Iterator, Mapping
 from concurrent.futures import CancelledError
 from copy import deepcopy
 from dataclasses import dataclass, field
@@ -69,7 +69,7 @@ from pyathena.filesystem.s3_retry import (
     raise_if_stopped,
     unstoppable_retries,
 )
-from pyathena.filesystem.s3_writer import _S3WriteSession, _S3WriteState
+from pyathena.filesystem.s3_writer import S3WriteSession, S3WriteState
 from pyathena.filesystem.util import override, user_agent_extra
 
 if TYPE_CHECKING:
@@ -3805,7 +3805,7 @@ class S3FileSystem(AbstractFileSystem):
         # for its requests, unless a further interrupt stopped that wait.
         executor = self._create_executor(max_workers=max_workers)
         try:
-            session = _S3WriteSession(
+            session = S3WriteSession(
                 core,
                 plan.destination,
                 executor,
@@ -3827,25 +3827,11 @@ class S3FileSystem(AbstractFileSystem):
                 for part_number, range_ in enumerate(plan.ranges, 1):
                     session.wait_ready()
                     session.submit_copy(part_number, plan.source, range_)
-                completed = session.complete()
+                completed = cast(S3CompleteMultipartUpload, session.commit())
             except BaseException:
-                try:
-                    session.abort()
-                except KeyboardInterrupt:
-                    if (upload := session.upload) is not None:
-                        _logger.warning(
-                            f"Interrupted the abort of multipart upload {upload.upload_id} "
-                            f"to s3://{upload.bucket}/{upload.key}."
-                        )
-                    raise
-                except Exception:
-                    # Logged instead of raised, so that the error that made
-                    # the copy fail is raised.
-                    upload = cast(S3MultipartUpload, session.upload)
-                    _logger.exception(
-                        f"Failed to abort multipart upload {upload.upload_id} "
-                        f"to s3://{upload.bucket}/{upload.key}."
-                    )
+                # The error that made the copy fail is raised, not a failure
+                # of the abort.
+                session.abort_or_log()
                 raise
         finally:
             executor.shutdown(wait=False)
@@ -5643,6 +5629,9 @@ class S3FileTarget:
     appended: S3Object | None = None
     append_data: bytes | None = field(default=None, repr=False)
     if_match_from_lookup: bool = False
+    # The commit requests of the write session counted when the cache of the
+    # path was last invalidated after a commit (see commit()).
+    _invalidated_commit_attempts: int = field(default=0, init=False, repr=False, compare=False)
 
     @classmethod
     def resolve(
@@ -5901,16 +5890,120 @@ class S3FileTarget:
         with fs._evicting_stale(path, self.if_match_from_lookup):
             return core.get_object(path, range_)
 
+    def write_session(
+        self, fs: S3FileSystem, executor: S3Executor, *, block_size: int, max_workers: int
+    ) -> S3WriteSession:
+        """Create the session of a write of the object, without sending any request.
+
+        Args:
+            fs: The filesystem, whose core sends the requests.
+            executor: The executor of the creation and part requests.
+            block_size: The block size of the file.
+            max_workers: The number of part requests of the file in flight.
+
+        Returns:
+            The session, whose requests inherit ``request_kwargs``, read
+            when each request is sent; a mapping assigned to the attribute
+            later is not read.
+        """
+        return S3WriteSession(
+            fs.core,
+            S3Path(self.bucket, self.key),
+            executor,
+            block_size=block_size,
+            max_workers=max_workers,
+            request_kwargs=self.request_kwargs,
+        )
+
+    def iter_append_copies(
+        self, fs: S3FileSystem, session: S3WriteSession
+    ) -> Iterator[tuple[int, tuple[int, int] | None]]:
+        """Plan the part copies of the appended object, which lead the multipart upload.
+
+        Args:
+            fs: The filesystem, whose core limits the parts.
+            session: The session of the write, which numbers the parts.
+
+        Yields:
+            The part number and the source range of each copy, with an
+            exclusive end, or None to copy an object that fits in one part
+            whole. Nothing if no object is appended.
+        """
+        size = self.appended.get("size", 0) if self.appended is not None else 0
+        whole_source = size <= fs.core.MULTIPART_UPLOAD_MAX_PART_SIZE
+        for part_number, range_ in session.iter_copy_parts(size):
+            yield part_number, None if whole_source else range_
+
+    def commit(self, fs: S3FileSystem, session: S3WriteSession, buffer: BytesIO | None) -> None:
+        """Commit a write of the object whose final flush has prepared its data.
+
+        Sends the buffered data with PutObject if the write started no
+        multipart upload, and otherwise completes the upload (see
+        :meth:`S3WriteSession.commit`). A failure that shows a cached entry
+        to be stale evicts it. Once a commit request has started to be sent
+        since the last invalidation, the cache of the path is invalidated,
+        also when the request fails, since a request whose response is lost
+        may have committed the object, and a rejected conditional write
+        shows that an object exists.
+
+        Args:
+            fs: The filesystem, which caches the object.
+            session: The session of the write.
+            buffer: The written data that no part has uploaded, or None.
+                The data of a multipart upload is in its parts.
+        """
+        path = S3Path(self.bucket, self.key)
+        body = None
+        if buffer is not None and not session.multipart:
+            # None without data, which writes an empty object as well.
+            body = buffer.getvalue() or None
+        try:
+            with fs._evicting_stale(path):
+                session.commit(body)
+        finally:
+            if session.commit_attempts != self._invalidated_commit_attempts:
+                # A commit refused, stopped, or ended by a failed part before
+                # its request leaves the object as it was. Recorded after the
+                # invalidation, so that a later commit invalidates again if
+                # an interrupt stopped it.
+                fs._invalidate(path)
+                self._invalidated_commit_attempts = session.commit_attempts
+
+    def abort(self, fs: S3FileSystem, session: S3WriteSession, abort: Callable[[], None]) -> None:
+        """Abort a write of the object, and invalidate the cached listings that the abort changes.
+
+        A failure of the abort that reaches this method, and that shows a
+        cached entry to be stale, evicts it. The listings above a multipart
+        upload of a directory bucket are invalidated unless the write was
+        already discarded or is committed instead, as the abort then sends
+        nothing.
+
+        Args:
+            fs: The filesystem, which caches the object.
+            session: The session of the write.
+            abort: The abort of the session to run:
+                :meth:`S3WriteSession.abort`, or
+                :meth:`S3WriteSession.abort_or_log`.
+        """
+        path = S3Path(self.bucket, self.key)
+        discarded = session.state is S3WriteState.ABORTED
+        try:
+            with fs._evicting_stale(path):
+                abort()
+        finally:
+            if (
+                session.multipart
+                and not discarded
+                and session.state not in (S3WriteState.COMMITTING, S3WriteState.COMMITTED)
+            ):
+                fs._invalidate_upload_listings(path)
+
 
 class S3File(AbstractBufferedFile):
     """A buffered file object for reading and writing an S3 object.
 
     Instances are returned by ``S3FileSystem.open()``.
     """
-
-    #: The commit requests of the write session counted when the cache of
-    #: the path was last invalidated after a commit.
-    _invalidated_commit_attempts = 0
 
     fs: S3FileSystem
     buffer: BytesIO | None
@@ -6029,23 +6122,16 @@ class S3File(AbstractBufferedFile):
         self.version_id: str | None = target.version_id
         self.s3_additional_kwargs: dict[str, Any] = target.request_kwargs
         self._details: S3Object | dict[str, Any] = target.details
-        # The object that is read, which splits and sends the range reads;
-        # None when writing.
-        self._target: S3FileTarget | None = target if mode == "rb" else None
+        # The object that the file reads or writes, which splits and sends
+        # the range reads, and commits and aborts the write.
+        self._target = target
 
         self._executor: S3Executor = executor or fs._create_executor(max_workers=max_workers)
         # The requests and the state of the write; None when reading.
-        self._session: _S3WriteSession | None = None
+        self._session: S3WriteSession | None = None
         if mode != "rb":
-            self._session = _S3WriteSession(
-                fs.core,
-                S3Path(target.bucket, target.key),
-                self._executor,
-                block_size=block_size,
-                max_workers=max_workers,
-                # The mapping itself, which the requests read when they are
-                # sent, as before; a mapping assigned later is not read.
-                request_kwargs=self.s3_additional_kwargs,
+            self._session = target.write_session(
+                fs, self._executor, block_size=block_size, max_workers=max_workers
             )
         negative_read_block = mode == "rb" and isinstance(block_size, int) and block_size < 0
         super().__init__(
@@ -6072,15 +6158,13 @@ class S3File(AbstractBufferedFile):
             self.blocksize = block_size
 
         self.append_block = False
-        # The size of the appended object, as looked up when opening.
-        self._append_size = 0
         if target.appended is not None:
             if target.append_data is not None:
                 self.write(target.append_data)
             else:
                 # Copied with UploadPartCopy as the leading part(s).
                 self.append_block = True
-            self._append_size = self.loc = target.appended.get("size", 0)
+            self.loc = target.appended.get("size", 0)
 
     @property
     def _s3_path(self) -> S3Path:
@@ -6480,7 +6564,7 @@ class S3File(AbstractBufferedFile):
                 committing it.
             RuntimeError: In a forked child process of the process that
                 opened the file.
-            S3MultipartStateError: If the write was committed after
+            S3WriteStateError: If the write was committed after
                 ``flush(force=True)``.
             ValueError: If the file is not open for writing, also after
                 :meth:`discard`.
@@ -6520,17 +6604,15 @@ class S3File(AbstractBufferedFile):
             if self._wait_for_close_later():
                 # The abort of discard(); the file is closed above, and its
                 # executor shut down below.
-                if self._session is not None:
-                    self._abort_write()
+                if (session := self._session) is not None:
+                    # Logged outside the eviction, which the failure reaches
+                    # first.
+                    with session._logging_abort_failure():
+                        self._target.abort(self.fs, session, session.abort)
             else:
                 # The handed-over close, which cannot be waited for here,
                 # discards the write once it ends.
                 self._discard_later = True
-        except Exception:
-            upload_id = cast(S3MultipartUpload, self.multipart_upload).upload_id
-            _logger.exception(
-                f"Failed to abort multipart upload {upload_id} to s3://{self.bucket}/{self.key}."
-            )
         finally:
             self._executor.shutdown()
 
@@ -6587,7 +6669,7 @@ class S3File(AbstractBufferedFile):
         if not self.append_block and self.tell() < self.blocksize:
             return
 
-        session = cast(_S3WriteSession, self._session)
+        session = cast(S3WriteSession, self._session)
         path = S3Path(self.bucket, self.key)
         try:
             with self.fs._evicting_stale(path):
@@ -6597,15 +6679,13 @@ class S3File(AbstractBufferedFile):
                 session.check()
                 self.fs._invalidate_upload_listings(path)
                 if self.append_block:
-                    # The size of the object looked up when opening, which the
-                    # part copies are conditional on.
-                    size = self._append_size
-                    whole_source = size <= self.fs.core.MULTIPART_UPLOAD_MAX_PART_SIZE
-                    for part_number, range_ in session.iter_copy_parts(size):
+                    # Copies the object looked up when opening, on which the
+                    # part copies are conditional.
+                    for part_number, range_ in self._target.iter_append_copies(self.fs, session):
                         # The part copies count toward max_workers, as the
                         # parts do.
                         session.wait_ready()
-                        session.submit_copy(part_number, path, None if whole_source else range_)
+                        session.submit_copy(part_number, path, range_)
         except BaseException:
             # A creation that has started may still create an upload, which
             # the abort waits for.
@@ -6651,7 +6731,7 @@ class S3File(AbstractBufferedFile):
                 self._commit()
             return not final
 
-        session = cast(_S3WriteSession, self._session)
+        session = cast(S3WriteSession, self._session)
         # fsspec's flush() never calls this on a closed file, whose buffer
         # may have been dropped.
         buffer = cast(BytesIO, self.buffer)
@@ -6703,7 +6783,7 @@ class S3File(AbstractBufferedFile):
                 opened the file, or if a close of the file that was handed
                 over to another thread runs and this is called during a
                 garbage collection or in a thread of an :class:`S3ThreadPool`.
-            S3MultipartStateError: If the write was discarded, or the write
+            S3WriteStateError: If the write was discarded, or the write
                 or an earlier commit failed.
         """
         self._check_process()
@@ -6734,35 +6814,14 @@ class S3File(AbstractBufferedFile):
         The part of :meth:`commit` that the final flush of an ``autocommit``
         file also runs. See :meth:`commit`.
         """
-        session = cast(_S3WriteSession, self._session)
         try:
-            with self.fs._evicting_stale(S3Path(self.bucket, self.key)):
-                if not session.multipart:
-                    body = None
-                    if self.buffer is not None and self.tell():
-                        self.buffer.seek(0)
-                        body = self.buffer.read()
-                    # None writes an empty object.
-                    session.put(body)
-                else:
-                    session.complete()
+            self._target.commit(self.fs, cast(S3WriteSession, self._session), self.buffer)
         except BaseException:
             # Closed without the buffer, which a failed write cannot commit
             # again; for a multipart upload, it holds only the data of the
             # last part.
             self._close_without_commit()
             raise
-        finally:
-            if session.commit_attempts != self._invalidated_commit_attempts:
-                # Once a commit request has started to be sent since the
-                # last invalidation, also after a failure, which may have
-                # committed the object, and after a 412, which shows that an
-                # object exists. A commit refused, stopped, or ended by a
-                # failed part before its request leaves the object as it
-                # was. Recorded after the invalidation, so that a later
-                # commit invalidates again if an interrupt stopped it.
-                self.fs._invalidate(S3Path(self.bucket, self.key))
-                self._invalidated_commit_attempts = session.commit_attempts
 
     def discard(self) -> None:
         """Discard the written data, close the file, and abort the multipart upload, if any.
@@ -6774,7 +6833,7 @@ class S3File(AbstractBufferedFile):
         abort, whose own retries are not stopped. If the abort fails or is
         interrupted, the upload is kept, and calling this again retries the
         abort. Afterwards, :meth:`commit` raises
-        :class:`~pyathena.filesystem.s3_writer.S3MultipartStateError`. A
+        :class:`~pyathena.filesystem.s3_writer.S3WriteStateError`. A
         committed file is only closed, and a file opened for reading is left
         unchanged. Waits first for a close of the file that was handed over
         to another thread (see :meth:`close`).
@@ -6792,32 +6851,11 @@ class S3File(AbstractBufferedFile):
         self.buffer = None
         self.closed = True
         try:
-            self._abort_write()
+            self._target.abort(self.fs, self._session, self._session.abort)
         finally:
             # The abort has waited for the running parts, unless an interrupt
             # stopped that wait, which this does not repeat.
             self._executor.shutdown(wait=False)
-
-    def _abort_write(self) -> None:
-        """Abort the write, and invalidate the cached listings that the abort changes.
-
-        The abort of :meth:`discard`, which :meth:`_close_without_commit`
-        also runs for a file that it has closed itself.
-        """
-        session = cast(_S3WriteSession, self._session)
-        discarded = session.state is _S3WriteState.ABORTED
-        try:
-            with self.fs._evicting_stale(S3Path(self.bucket, self.key)):
-                session.abort()
-        finally:
-            # Unless the write was already discarded, or is committed
-            # instead, as the abort then sends nothing.
-            if (
-                session.multipart
-                and not discarded
-                and session.state not in (_S3WriteState.COMPLETING, _S3WriteState.COMPLETED)
-            ):
-                self.fs._invalidate_upload_listings(S3Path(self.bucket, self.key))
 
     def _lookup_kwargs(self) -> dict[str, Any]:
         """Select the parameters of the file on which the access to its object depends.
@@ -6952,7 +6990,7 @@ class S3File(AbstractBufferedFile):
             concurrent.futures.CancelledError: If an enclosing stop scope has
                 been stopped.
         """
-        target = cast(S3FileTarget, self._target)
+        target = self._target
         ranges = target.read_ranges(start, end, self.blocksize, self.max_workers)
         if not ranges:
             return b""
@@ -6997,7 +7035,7 @@ class S3File(AbstractBufferedFile):
                 been stopped.
             OSError: If ``outfile`` writes no byte of a body.
         """
-        target = cast(S3FileTarget, self._target)
+        target = self._target
         size = cast(int, self.size)
         # A positive block for the arithmetic of the waves; read_ranges()
         # reads a non-positive block size in one range as well.

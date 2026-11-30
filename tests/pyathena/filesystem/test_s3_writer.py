@@ -26,13 +26,15 @@ from pyathena.filesystem.s3_object import (
     S3CompleteMultipartUpload,
     S3MultipartUpload,
     S3MultipartUploadPart,
+    S3PutObject,
 )
 from pyathena.filesystem.s3_path import S3Path
 from pyathena.filesystem.s3_writer import (
     S3MultipartStateError,
     S3MultipartWriter,
-    _S3WriteSession,
-    _S3WriteState,
+    S3WriteSession,
+    S3WriteState,
+    S3WriteStateError,
 )
 from pyathena.util import RetryConfig, stop_retries_on
 from tests.pyathena.util import (
@@ -324,7 +326,8 @@ def _make_session(
     Returns:
         The session and its recorded requests: ``created``, ``parts`` (the
         numbers of the part requests sent), ``completed`` (the part numbers
-        of each completion), and ``aborts``.
+        of each completion), ``puts`` (the body of each PutObject), and
+        ``aborts``.
     """
     client = boto3.client(
         "s3", region_name="us-east-1", aws_access_key_id="dummy", aws_secret_access_key="dummy"
@@ -334,7 +337,7 @@ def _make_session(
     core.MULTIPART_UPLOAD_MAX_PART_SIZE = 8
     errors = dict(part_errors or {})
     abort_errors = list(abort_errors)
-    requests = SimpleNamespace(created=0, parts=[], completed=[], aborts=0)
+    requests = SimpleNamespace(created=0, parts=[], completed=[], puts=[], aborts=0)
 
     def create(path, **params):
         requests.created += 1
@@ -356,6 +359,10 @@ def _make_session(
             raise complete_error
         return complete() if complete is not None else None
 
+    def put_object(path, body=None, **params):
+        requests.puts.append(body)
+        return S3PutObject({"ETag": '"e"'})
+
     def abort(upload, **params):
         if on_abort is not None:
             on_abort()
@@ -367,7 +374,8 @@ def _make_session(
     core.upload_part = upload_part  # type: ignore[method-assign]
     core.complete_multipart_upload = complete_stub  # type: ignore[method-assign]
     core.abort_multipart_upload = abort  # type: ignore[method-assign]
-    session = _S3WriteSession(
+    core.put_object = put_object  # type: ignore[method-assign]
+    session = S3WriteSession(
         core, S3Path("bucket", "key"), executor, block_size=4, max_workers=max_workers
     )
     return session, requests
@@ -444,7 +452,7 @@ class TestS3WriteSession:
                     else:
                         threading.Timer(0.2, lambda: (stop.set(), gate.set())).start()
                     with pytest.raises(CancelledError):
-                        session.complete()
+                        session.commit()
             session.abort()
         expected_parts = [1] if stopped in ("queued", "completion") else []
         assert (requests.parts, requests.completed) == (expected_parts, [])
@@ -478,7 +486,7 @@ class TestS3WriteSession:
             threading.Thread(target=lambda: (waiting.wait(5), stop.set()), daemon=True).start()
             try:
                 with pytest.raises(CancelledError):
-                    session.complete()
+                    session.commit()
                 assert not gate.is_set()
             finally:
                 gate.set()
@@ -508,7 +516,7 @@ class TestS3WriteSession:
             _start(session)
             session.submit_part(1, b"abcd")
             threading.Thread(target=stop_during_completion, daemon=True).start()
-            assert session.complete() == "success"
+            assert session.commit() == "success"
         assert operation.calls == 2
         assert requests.completed == [[1]]
 
@@ -546,11 +554,9 @@ class TestS3WriteSession:
             for operation in (
                 session.check,
                 lambda: session.submit_part(2, b"abcd"),
-                session.complete,
+                session.commit,
             ):
-                with pytest.raises(
-                    S3MultipartStateError, match="The first failure: AccessDeniedError"
-                ):
+                with pytest.raises(S3WriteStateError, match="The first failure: AccessDeniedError"):
                     operation()
             session.abort()
         finally:
@@ -573,7 +579,7 @@ class TestS3WriteSession:
                 session.check()
                 session.submit_part(1, b"abcd")
             with pytest.raises(CancelledError):
-                session.complete()
+                session.commit()
             session.abort()
         assert requests.completed == []
 
@@ -620,12 +626,12 @@ class TestS3WriteSession:
                     assert session.ready().result(5) is None
                     session.submit_part(2, b"efgh")
                     assert called.acquire(timeout=5)
-                    session.complete()
+                    session.commit()
                 elif operation == "complete":
                     gate.set()
                     session.submit_part(1, b"abcd")
                     assert called.acquire(timeout=5)
-                    session.complete()
+                    session.commit()
                 elif operation == "abort":
                     session.submit_part(1, b"abcd")
                     session.submit_part(2, b"efgh")
@@ -634,15 +640,15 @@ class TestS3WriteSession:
                     assert called.acquire(timeout=5)
                     session.abort()
                 else:
-                    session.complete()
+                    session.commit()
         # Every deferred callback runs after the operation.
         for future in deferred:
             (on_created if operation == "creation" else on_part_done)(future)
         if operation == "abort":
             assert requests.completed == []
             assert session.completed_parts == ()
-            with pytest.raises(S3MultipartStateError, match="has been discarded"):
-                session.complete()
+            with pytest.raises(S3WriteStateError, match="has been discarded"):
+                session.commit()
         else:
             expected = {"creation": [], "ready": [1, 2], "complete": [1]}[operation]
             assert requests.completed == [expected]
@@ -671,7 +677,7 @@ class TestS3WriteSession:
             for waiter in waiters:
                 assert waiter.result(5) is None
             assert wait([first], timeout=5).done == {first}
-            session.complete()
+            session.commit()
         assert requests.completed == [[1]]
 
     @pytest.mark.parametrize(
@@ -691,16 +697,16 @@ class TestS3WriteSession:
             )
             _start(session)
             with pytest.raises(OSError, match="PreconditionFailed"):
-                session.complete()
+                session.commit()
             if aborted:
                 session.abort()
             else:
                 with pytest.raises(FileNotFoundError, match="NoSuchBucket"):
                     session.abort()
-                assert session.state is _S3WriteState.ABORT_FAILED
+                assert session.state is S3WriteState.ABORT_FAILED
                 assert session.upload is not None
             session.abort()
-        assert session.state is _S3WriteState.ABORTED
+        assert session.state is S3WriteState.ABORTED
         assert session.upload is None
         assert requests.aborts == (1 if aborted else 2)
 
@@ -746,7 +752,7 @@ class TestS3WriteSession:
                 def interrupted_done():
                     # Interrupted as the check returns that it is running.
                     result = done()
-                    if not result and session.state is _S3WriteState.ABORTING:
+                    if not result and session.state is S3WriteState.ABORTING:
                         interrupt_once()
                     return result
 
@@ -760,11 +766,11 @@ class TestS3WriteSession:
         assert interrupted == [True]
         assert requests.aborts == 1
         if abort_fails:
-            assert session.state is _S3WriteState.ABORT_FAILED
+            assert session.state is S3WriteState.ABORT_FAILED
             assert session.upload is not None
         else:
             assert str(info.value) == "interrupt"
-            assert session.state is _S3WriteState.ABORTED
+            assert session.state is S3WriteState.ABORTED
             assert session.upload is None
 
     # The code whose interrupt points take the second interrupt.
@@ -780,7 +786,7 @@ class TestS3WriteSession:
         # first, such as a close handed over by a garbage collection, while
         # the interrupted main thread lives on, does not wait forever either.
         attempts = []
-        code = getattr(_S3WriteSession, target)
+        code = getattr(S3WriteSession, target)
 
         def case(interrupter):
             gate = threading.Event()
@@ -794,7 +800,7 @@ class TestS3WriteSession:
 
                 class InterruptedCondition(threading.Condition):
                     def wait(self, timeout=None):
-                        if session.state is _S3WriteState.ABORTING and first_call[0]:
+                        if session.state is S3WriteState.ABORTING and first_call[0]:
                             first_call[0] = False
                             raise KeyboardInterrupt
                         return super().wait(timeout)
@@ -813,7 +819,7 @@ class TestS3WriteSession:
                     call_bounded(session.abort)
                 session.abort()
             attempts.append(interrupted_twice)
-            assert session.state is _S3WriteState.ABORTED
+            assert session.state is S3WriteState.ABORTED
             assert session.upload is None
             assert requests.aborts == 1
 
@@ -845,4 +851,145 @@ class TestS3WriteSession:
             session.abort()
         assert nested == [None]
         assert requests.aborts == 1
-        assert session.state is _S3WriteState.ABORTED
+        assert session.state is S3WriteState.ABORTED
+
+    @pytest.mark.parametrize(
+        ("multipart", "body", "puts", "completed"),
+        [
+            (False, None, [None], []),
+            (False, b"", [b""], []),
+            (False, b"data", [b"data"], []),
+            (True, None, [], [[1]]),
+            (True, b"", [], [[1]]),
+        ],
+    )
+    def test_commit_follows_the_state(self, multipart, body, puts, completed):
+        # GH-1455: commit() sends PutObject for a write that started no
+        # multipart upload, also with an empty body, and completes the upload
+        # of one that did. A repeated commit returns the recorded result
+        # without another request.
+        with S3ThreadPool(max_workers=1) as executor:
+            session, requests = _make_session(
+                executor, complete=lambda: S3CompleteMultipartUpload({"ETag": '"c"'})
+            )
+            if multipart:
+                _start(session)
+                session.submit_part(1, b"abcd")
+            result = session.commit(body)
+            assert session.commit(body) is result
+        assert isinstance(result, S3CompleteMultipartUpload if multipart else S3PutObject)
+        assert session.state is S3WriteState.COMMITTED
+        assert session.commit_attempts == 1
+        assert (requests.puts, requests.completed) == (puts, completed)
+
+    def test_commit_rejects_a_body_of_a_multipart_upload(self):
+        # GH-1455: the data of a multipart upload is in its parts; a body
+        # given to its commit is rejected before any request, and the write
+        # can still be committed.
+        with S3ThreadPool(max_workers=1) as executor:
+            session, requests = _make_session(executor)
+            _start(session)
+            session.submit_part(1, b"abcd")
+            with pytest.raises(ValueError, match="Cannot commit a body"):
+                session.commit(b"efgh")
+            assert (session.state, session.commit_attempts) == (S3WriteState.ACTIVE, 0)
+            session.commit()
+        assert (requests.puts, requests.completed) == ([], [[1]])
+
+    @pytest.mark.parametrize("multipart", [False, True])
+    @pytest.mark.parametrize("withdrawn", [False, True])
+    def test_reserved_commit(self, multipart, withdrawn):
+        # GH-1455: a reserved commit leaves the write to the commit, which
+        # the next commit() sends; abort() meanwhile does nothing. A
+        # withdrawn reservation fails the write: commit() refuses it, and
+        # abort() discards it.
+        with S3ThreadPool(max_workers=1) as executor:
+            session, requests = _make_session(executor)
+            if multipart:
+                _start(session)
+                session.submit_part(1, b"abcd")
+            session.reserve_commit()
+            assert session.state is S3WriteState.COMMITTING
+            session.abort()
+            assert session.state is S3WriteState.COMMITTING
+            if withdrawn:
+                session.withdraw_commit()
+                assert session.state is S3WriteState.FAILED
+                with pytest.raises(S3WriteStateError, match="was withdrawn"):
+                    session.commit()
+                session.abort()
+                assert session.state is S3WriteState.ABORTED
+            else:
+                session.commit()
+                # Taken by the commit, so the withdrawal does nothing.
+                session.withdraw_commit()
+                assert session.state is S3WriteState.COMMITTED
+        sent = [] if withdrawn else ([[1]] if multipart else [None])
+        assert (requests.completed if multipart else requests.puts) == sent
+        assert requests.aborts == (1 if multipart and withdrawn else 0)
+
+    @pytest.mark.parametrize("interrupted", [False, True])
+    def test_abort_or_log(self, interrupted, caplog):
+        # GH-1455: abort_or_log() logs a failed abort with the upload ID
+        # instead of raising it, and raises an interrupt after logging it;
+        # the upload is kept, so that a later abort retries.
+        error = KeyboardInterrupt() if interrupted else PermissionError("denied")
+        with S3ThreadPool(max_workers=1) as executor:
+            session, requests = _make_session(executor, abort_errors=[error])
+            _start(session)
+            with caplog.at_level("WARNING", logger="pyathena.filesystem.s3_writer"):
+                with pytest.raises(KeyboardInterrupt) if interrupted else contextlib.nullcontext():
+                    session.abort_or_log()
+                assert session.state is S3WriteState.ABORT_FAILED
+                assert session.upload is not None
+                session.abort_or_log()
+        verb = "Interrupted the abort of" if interrupted else "Failed to abort"
+        assert caplog.messages == [f"{verb} multipart upload uploadid to s3://bucket/key."]
+        assert session.state is S3WriteState.ABORTED
+        assert requests.aborts == 2
+
+    def test_prepared_params_replace_request_kwargs(self):
+        # GH-1455: the prepared parameters of an operation are sent as given
+        # in place of the session's request_kwargs, which the requests of the
+        # other operations receive where the operation accepts them.
+        client = boto3.client(
+            "s3", region_name="us-east-1", aws_access_key_id="dummy", aws_secret_access_key="dummy"
+        )
+        core = S3Core(client, retry_config=RetryConfig(attempt=1))
+        core.MULTIPART_UPLOAD_MIN_PART_SIZE = 4
+        core.MULTIPART_UPLOAD_MAX_PART_SIZE = 8
+        target = {"Bucket": "bucket", "Key": "key"}
+        upload = {**target, "UploadId": "u", "RequestPayer": "requester"}
+        with Stubber(client) as stubber, S3ThreadPool(max_workers=1) as executor:
+            stubber.add_response(
+                "create_multipart_upload",
+                {**target, "UploadId": "u"},
+                {**target, "ContentType": "image/png"},
+            )
+            stubber.add_response(
+                "upload_part", {"ETag": '"e"'}, {**upload, "PartNumber": 1, "Body": b"abcd"}
+            )
+            stubber.add_response(
+                "complete_multipart_upload",
+                {**target, "ETag": '"c"'},
+                {**upload, "MultipartUpload": {"Parts": [{"ETag": '"e"', "PartNumber": 1}]}},
+            )
+            session = S3WriteSession(
+                core,
+                S3Path("bucket", "key"),
+                executor,
+                block_size=4,
+                max_workers=1,
+                request_kwargs={"ContentType": "text/plain", "RequestPayer": "requester"},
+                prepared_params={"create_multipart_upload": {"ContentType": "image/png"}},
+            )
+            _start(session)
+            session.submit_part(1, b"abcd")
+            session.commit()
+            stubber.assert_no_pending_responses()
+
+
+def test_multipart_state_error_is_the_write_state_error():
+    # GH-1455: the former name refers to the same class, so that code that
+    # catches it keeps catching the errors of a write.
+    assert S3MultipartStateError is S3WriteStateError

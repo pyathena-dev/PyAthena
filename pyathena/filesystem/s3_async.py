@@ -48,7 +48,7 @@ from pyathena.filesystem.s3_object import (
 )
 from pyathena.filesystem.s3_path import S3Path
 from pyathena.filesystem.s3_retry import retries_stopped
-from pyathena.filesystem.s3_writer import _S3WriteSession, _S3WriteState
+from pyathena.filesystem.s3_writer import S3WriteSession, S3WriteState
 from pyathena.filesystem.util import create_in_thread, override
 
 if TYPE_CHECKING:
@@ -2550,8 +2550,6 @@ class AioS3StreamedFile(AbstractAsyncStreamedFile):
     ``ResourceWarning``.
     """
 
-    #: See :attr:`S3File._invalidated_commit_attempts`.
-    _invalidated_commit_attempts = 0
     #: Whether a close waits for the final phase in progress, which then
     #: closes the file before it ends; see :meth:`_close_once`.
     _close_requested = False
@@ -2649,9 +2647,9 @@ class AioS3StreamedFile(AbstractAsyncStreamedFile):
         self.version_id = target.version_id
         self.s3_additional_kwargs: dict[str, Any] = target.request_kwargs
         self._details: S3Object | dict[str, Any] = target.details
-        # The object that is read, which splits and sends the range reads;
-        # None when writing.
-        self._target: S3FileTarget | None = target if mode == "rb" else None
+        # The object that the file reads or writes, which splits and sends
+        # the range reads, and commits and aborts the write.
+        self._target = target
         super().__init__(
             fs=fs,
             path=target.path,
@@ -2665,18 +2663,11 @@ class AioS3StreamedFile(AbstractAsyncStreamedFile):
         )
 
         self.append_block = False
-        # The size of the appended object, as looked up when opening.
-        self._append_size = 0
         # The requests and the state of the write; None when reading.
-        self._session: _S3WriteSession | None = None
+        self._session: S3WriteSession | None = None
         if mode != "rb":
-            self._session = _S3WriteSession(
-                fs.core,
-                S3Path(self.bucket, self.key),
-                self._requests,
-                block_size=block_size,
-                max_workers=self.max_workers,
-                request_kwargs=self.s3_additional_kwargs,
+            self._session = target.write_session(
+                fs._sync_fs, self._requests, block_size=block_size, max_workers=self.max_workers
             )
         if target.appended is not None:
             if target.append_data is not None:
@@ -2684,7 +2675,7 @@ class AioS3StreamedFile(AbstractAsyncStreamedFile):
             else:
                 # Copied with UploadPartCopy as the leading part(s).
                 self.append_block = True
-            self._append_size = self.loc = target.appended.get("size", 0)
+            self.loc = target.appended.get("size", 0)
 
     def __del__(self) -> None:
         # close() is a coroutine, which garbage collection cannot await, so
@@ -2698,7 +2689,7 @@ class AioS3StreamedFile(AbstractAsyncStreamedFile):
         if (
             not getattr(self, "closed", True)
             and session is not None
-            and session.state not in (_S3WriteState.COMPLETING, _S3WriteState.COMPLETED)
+            and session.state not in (S3WriteState.COMMITTING, S3WriteState.COMMITTED)
             # A submitted commit aborts the upload itself if it fails.
             and not self._commit_submitted()
         ):
@@ -2799,7 +2790,7 @@ class AioS3StreamedFile(AbstractAsyncStreamedFile):
         try:
             # See S3File.write.
             with self.fs._evicting_stale(S3Path(self.bucket, self.key)):
-                cast(_S3WriteSession, self._session).check()
+                cast(S3WriteSession, self._session).check()
         except BaseException as e:
             await self._close_without_commit_after(e)
             raise
@@ -3179,7 +3170,7 @@ class AioS3StreamedFile(AbstractAsyncStreamedFile):
 
         Returns:
             Whether the caller has to discard the write; see
-            :meth:`_S3WriteSession.begin_abort`. False for a file without a
+            :meth:`S3WriteSession.begin_abort`. False for a file without a
             write session, and once the commit has been submitted (see
             :meth:`_commit_submitted`).
         """
@@ -3225,14 +3216,14 @@ class AioS3StreamedFile(AbstractAsyncStreamedFile):
         if (
             session is not None
             and not self._commit_submitted()
-            and session.state in (_S3WriteState.IDLE, _S3WriteState.CREATING, _S3WriteState.ACTIVE)
+            and session.state in (S3WriteState.IDLE, S3WriteState.CREATING, S3WriteState.ACTIVE)
         ):
             session.begin_abort()
 
     async def _initiate_upload(self) -> None:
         if not self.append_block and self.tell() < self.blocksize:
             return
-        session = cast(_S3WriteSession, self._session)
+        session = cast(S3WriteSession, self._session)
         path = S3Path(self.bucket, self.key)
         try:
             # See S3File._initiate_upload.
@@ -3243,13 +3234,13 @@ class AioS3StreamedFile(AbstractAsyncStreamedFile):
                 session.check()
                 self.fs._invalidate_upload_listings(path)
                 if self.append_block:
-                    size = self._append_size
-                    whole_source = size <= self.fs.core.MULTIPART_UPLOAD_MAX_PART_SIZE
-                    for part_number, range_ in session.iter_copy_parts(size):
+                    for part_number, range_ in self._target.iter_append_copies(
+                        self.fs._sync_fs, session
+                    ):
                         # The part copies count toward max_workers, as the
                         # parts do.
                         await self._wait_ready()
-                        session.submit_copy(part_number, path, None if whole_source else range_)
+                        session.submit_copy(part_number, path, range_)
         except BaseException as e:
             # A creation that has started may still create an upload, which
             # the abort waits for.
@@ -3280,7 +3271,7 @@ class AioS3StreamedFile(AbstractAsyncStreamedFile):
             if final:
                 await self._commit()
             return not final
-        session = cast(_S3WriteSession, self._session)
+        session = cast(S3WriteSession, self._session)
         buffer = cast(BytesIO, self.buffer)
         buffer.seek(0)
         try:
@@ -3301,9 +3292,9 @@ class AioS3StreamedFile(AbstractAsyncStreamedFile):
         """Wait until another part may be submitted, without blocking the event loop.
 
         A cancellation of the waiting task cancels only its own wait. See
-        :meth:`_S3WriteSession.ready`.
+        :meth:`S3WriteSession.ready`.
         """
-        waiter = cast(_S3WriteSession, self._session).ready()
+        waiter = cast(S3WriteSession, self._session).ready()
         if not waiter.done():
             await asyncio.wrap_future(waiter)
 
@@ -3323,15 +3314,15 @@ class AioS3StreamedFile(AbstractAsyncStreamedFile):
                 queuing of the commit, after which the file is closed without
                 committing it.
         """
-        session = cast(_S3WriteSession, self._session)
+        session = cast(S3WriteSession, self._session)
         # Tracked before it is queued, so that close() also waits for a
         # commit that an interrupt of the queuing has let start.
         commit: Future[None] = Future()
         self._commit_future = commit
         try:
-            # The failure of a part that begin_complete() raises.
+            # The failure of a part that reserve_commit() raises.
             with self.fs._evicting_stale(S3Path(self.bucket, self.key)):
-                session.begin_complete()
+                session.reserve_commit()
             # Passed, as closing the file without committing it drops the buffer.
             self.fs._thread_pool.submit_to(
                 commit, self._complete_upload, cast(BytesIO, self.buffer)
@@ -3341,7 +3332,7 @@ class AioS3StreamedFile(AbstractAsyncStreamedFile):
             if commit.cancel():
                 # Not started, and now never: a commit that was queued by a
                 # submission that an interrupt stopped finds itself cancelled.
-                session.withdraw_complete()
+                session.withdraw_commit()
             await self._close_without_commit_after(e)
             raise
         await self.fs._thread_pool.wait_shielded(commit)
@@ -3364,55 +3355,24 @@ class AioS3StreamedFile(AbstractAsyncStreamedFile):
             FileExistsError: If an object was created at the path after the
                 file was opened in exclusive-create mode.
         """
-        session = cast(_S3WriteSession, self._session)
-        path = S3Path(self.bucket, self.key)
-        # See S3File.commit.
+        session = cast(S3WriteSession, self._session)
         try:
-            with self.fs._evicting_stale(path):
-                if not session.multipart:
-                    body = None
-                    if self.tell():
-                        buffer.seek(0)
-                        body = buffer.read()
-                    # None writes an empty object.
-                    session.put(body)
-                else:
-                    try:
-                        session.complete()
-                    except BaseException:
-                        self._discard()
-                        raise
-        finally:
-            if session.commit_attempts != self._invalidated_commit_attempts:
-                # See S3File._commit.
-                self.fs._invalidate(path)
-                self._invalidated_commit_attempts = session.commit_attempts
+            self._target.commit(self.fs._sync_fs, session, buffer)
+        except BaseException:
+            if session.multipart:
+                self._discard()
+            raise
 
     def _discard(self) -> None:
         """Discard the write, and abort its multipart upload, if any; blocks.
 
-        Runs in a thread. See :meth:`_S3WriteSession.abort`. A failure is
-        logged instead of raised, so that it does not mask the error that the
-        caller is handling, also when no task waits for the abort any more.
+        Runs in a thread. See :meth:`S3WriteSession.abort_or_log`: a failure
+        is logged instead of raised, so that it does not mask the error that
+        the caller is handling, also when no task waits for the abort any
+        more.
         """
-        session = cast(_S3WriteSession, self._session)
-        discarded = session.state is _S3WriteState.ABORTED
-        try:
-            session.abort()
-        except Exception:
-            upload_id = cast(S3MultipartUpload, session.upload).upload_id
-            _logger.exception(
-                f"Failed to abort multipart upload {upload_id} to s3://{self.bucket}/{self.key}."
-            )
-        finally:
-            # Unless the write was already discarded, or is committed
-            # instead, as the abort then sends nothing.
-            if (
-                session.multipart
-                and not discarded
-                and session.state not in (_S3WriteState.COMPLETING, _S3WriteState.COMPLETED)
-            ):
-                self.fs._invalidate_upload_listings(S3Path(self.bucket, self.key))
+        session = cast(S3WriteSession, self._session)
+        self._target.abort(self.fs._sync_fs, session, session.abort_or_log)
 
     async def _fetch_range(self, start: int, end: int) -> bytes:
         """Read a byte range of the object with parallel range requests.
@@ -3441,7 +3401,7 @@ class AioS3StreamedFile(AbstractAsyncStreamedFile):
                 been stopped.
         """
         self._check_process()
-        target = cast(S3FileTarget, self._target)
+        target = self._target
         ranges = target.read_ranges(start, end, self.blocksize, self.max_workers)
         if not ranges:
             return b""
