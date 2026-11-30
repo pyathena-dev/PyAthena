@@ -2344,9 +2344,10 @@ class TestSQLAlchemyAthena:
 
     def test_url_options_reach_sts_and_clients(self, offline_aws_config, monkeypatch):
         # The URL values are strings: an unconverted "false" would be taken as a
-        # CA bundle path, and an unconverted "1800" would fail the connection.
+        # CA bundle path or as true, and an unconverted "1800" would fail the
+        # connection.
         sts = STSResponder()
-        created = record_client_arguments(monkeypatch, "verify")
+        created = record_client_arguments(monkeypatch, "verify", "use_ssl")
         url = sqlalchemy.engine.URL.create(
             "awsathena+rest",
             username="access_key",
@@ -2359,6 +2360,7 @@ class TestSQLAlchemyAthena:
                 "role_arn": "arn:aws:iam::123456789012:role/role",
                 "duration_seconds": "1800",
                 "verify": "false",
+                "use_ssl": "false",
             },
         )
         engine = create_engine(url, connect_args={"botocore_session": sts.botocore_session})
@@ -2373,7 +2375,7 @@ class TestSQLAlchemyAthena:
         ]
         services = ("sts", "athena")
         assert {name: created.get(name) for name in services} == {
-            name: [{"verify": False}] for name in services
+            name: [{"verify": False, "use_ssl": False}] for name in services
         }
 
     def test_datetime_microseconds_through_casts(self, engine):

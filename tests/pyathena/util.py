@@ -1115,7 +1115,10 @@ class STSResponder:
         params = dict(parse_qsl(body))
         self.requests.append(params)
         self.signed_with.append(signing_access_key(request))
-        access_key_id, expiration = next(self._credentials)
+        credentials = next(self._credentials, None)
+        if credentials is None:
+            raise AssertionError(f"unexpected STS request: {params['Action']}")
+        access_key_id, expiration = credentials
         action = params["Action"]
         xml = (
             f'<{action}Response xmlns="https://sts.amazonaws.com/doc/2011-06-15/">'
@@ -1143,8 +1146,8 @@ def record_client_arguments(
 
     Returns:
         The recorded arguments of each client, in order, by service name,
-        filled in as clients are created. An argument that a call leaves out
-        is not recorded.
+        filled in as clients are created. An argument that a call does not
+        pass by keyword is not recorded.
     """
     recorded: dict[str, list[dict[str, Any]]] = {}
     client = boto3.session.Session.client

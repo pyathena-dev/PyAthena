@@ -477,7 +477,8 @@ class TestConnection:
         now = datetime.now(UTC)
         sts = STSResponder(
             [
-                # Expire within botocore's mandatory refresh window.
+                # Expire within the mandatory refresh window, 5 minutes for a
+                # duration of 1800 seconds.
                 ("ASIAEXPIRING", now + timedelta(minutes=1)),
                 ("ASIAREFRESHED", now + timedelta(hours=1)),
             ]
@@ -544,6 +545,8 @@ class TestConnection:
             conn.session.get_credentials().get_frozen_credentials()
 
         assert len(sts.requests) == requests
+        # The duration defaults to an hour.
+        assert all(r["DurationSeconds"] == "3600" for r in sts.requests)
 
     def test_close_closes_built_clients(self):
         conn = placeholder_connection()
@@ -580,7 +583,7 @@ class TestConnection:
 
         sts_close.assert_called_once_with()
 
-    def test_client_arguments_reach_every_client(self, isolated_aws_config, monkeypatch):
+    def test_client_arguments_reach_connection_clients(self, offline_aws_config, monkeypatch):
         sts = STSResponder()
         created = record_client_arguments(monkeypatch, "verify", "use_ssl")
         with contextlib.closing(
