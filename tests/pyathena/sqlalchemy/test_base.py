@@ -751,8 +751,8 @@ class TestAthenaDialect:
 
     def test_create_table_follows_do_connect_changes(self, monkeypatch):
         # A do_connect event handler that changes the connection arguments
-        # changes those that DDL takes from the first connection; later
-        # connections do not.
+        # changes those that DDL takes from the first connection; the arguments
+        # of later connections do not replace them.
         monkeypatch.delenv("AWS_ATHENA_S3_STAGING_DIR", raising=False)
         engine = create_engine(
             "awsathena+rest://access_key:secret_key@athena.us-west-2.amazonaws.com/shared"

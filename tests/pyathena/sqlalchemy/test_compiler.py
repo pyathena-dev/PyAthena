@@ -1127,7 +1127,7 @@ class TestAthenaDDLCompiler:
     ):
         # Without awsathena_location, the location is <base>/<schema>/<table>/ in the
         # database that the statement's cursor runs in. Before the engine connects,
-        # the URL gives them.
+        # the base comes from the URL or the environment variable.
         if env_s3_staging_dir is None:
             monkeypatch.delenv("AWS_ATHENA_S3_STAGING_DIR", raising=False)
         else:

@@ -384,8 +384,9 @@ class AthenaDialect(DefaultDialect):
             and "use_insertmanyvalues" not in self._explicit_engine_options
         ):
             self.use_insertmanyvalues = strtobool(use_insertmanyvalues)
-        # The DDL compiler reads the URL's options until the engine connects,
-        # and the first connection's from then on (see initialize()). A copy,
+        # The DDL compiler reads the URL's options until the dialect is
+        # initialized, and from then on the arguments of the initializing
+        # connection if the dialect created it (see initialize()). A copy,
         # so that neither driver dialects, which call this method and then add
         # to the returned dict, nor SQLAlchemy versions that update it with
         # connect_args change it.
