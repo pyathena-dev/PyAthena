@@ -965,7 +965,7 @@ class TestAthenaStatementCompiler:
             ("events", None, "events_archive AS events"),
             # SQLCompiler cannot render these tables: a schema name with square
             # brackets under schema_translate_map (CompileError), an empty name
-            # (IndexError on SQLAlchemy 2.0), and a name that is not a string.
+            # (IndexError on SQLAlchemy 2.0), and an int name (AttributeError).
             ("events", "tenant[1]", '"events AS archive"'),
             ("", None, "events AS archive"),
             (1, None, "events AS archive"),
@@ -1033,13 +1033,12 @@ class TestAthenaStatementCompiler:
             "\nFROM physical AS archive FOR VERSION AS OF 1, events"
         )
 
-    # SQLCompiler cannot render a name that is not a string, and renders a
-    # UserString name as a UserString.
+    # SQLCompiler cannot render an int name, and renders a UserString name as a
+    # UserString.
     @pytest.mark.parametrize("name", [1, UserString("archive")], ids=["int", "user_string"])
     def test_time_travel_hint_of_alias_named_by_hook(self, name):
-        # A compiler hook that names an alias whose name SQLCompiler does not
-        # render as a string. The hint keeps SQLAlchemy's placement after the
-        # text.
+        # A compiler hook that names an alias whose name is not a str. The
+        # hint keeps SQLAlchemy's placement after the text.
         class NamingHooks(SQLCompiler):
             def visit_alias(self, alias, ashint=False, fromhints=None, **kw):
                 if ashint:
