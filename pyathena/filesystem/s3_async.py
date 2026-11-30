@@ -2611,8 +2611,9 @@ class AioS3StreamedFile(AbstractAsyncStreamedFile):
       that have started are waited for and the multipart upload is aborted,
       so that the existing object is left unchanged.
     - Closing the file, its final ``flush(force=True)``, and closing it
-      without committing it run once; one that another task starts
-      meanwhile waits for it (see :meth:`close`). A close or a final flush
+      without committing it run once; a close, or a close without commit,
+      that another task starts meanwhile waits for it (see :meth:`close`).
+      A close or a final flush
       waits for a write in progress in another task. Writes from several
       tasks at once are not supported.
 
@@ -2989,9 +2990,10 @@ class AioS3StreamedFile(AbstractAsyncStreamedFile):
         ended, also when the close or an earlier read or flush was
         cancelled; the event loop runs meanwhile. The first of a close, a
         final ``flush(force=True)``, and a close without commit, such as an
-        exit of an ``async with`` block with an exception, runs; the others
-        wait for it to end, also if their tasks are cancelled, which they
-        raise afterwards. A close that waits raises the error of the one that
+        exit of an ``async with`` block with an exception, runs. A close or a
+        close without commit that another task starts meanwhile waits for it
+        to end, also if its task is cancelled, which it raises afterwards; a
+        final flush raises ``ValueError``. A close that waits raises the error of the one that
         it waited for, if any, unless its task was cancelled, and the file is
         closed when it returns, also after a final flush, which then closes
         the file before it ends. An exit with an exception that waits begins
