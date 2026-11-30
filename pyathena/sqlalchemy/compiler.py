@@ -665,8 +665,11 @@ class AthenaStatementCompiler(SQLCompiler):
         r"[ \t\r\n]*FOR[ \t\r\n]+(?:TIMESTAMP|SYSTEM_TIME|VERSION|SYSTEM_VERSION)"
         r"[ \t\r\n]+AS[ \t\r\n]+OF"
     )
-    # The AS keyword that starts an alias after a rendered table.
-    _ALIAS_KEYWORD_PATTERN: ClassVar[re.Pattern[str]] = re.compile(r"[ \t\r\n]+[Aa][Ss][ \t\r\n]")
+    # The AS keyword that starts an alias after a rendered table. A match
+    # starts only at the first whitespace of a run, so a search stays linear.
+    _ALIAS_KEYWORD_PATTERN: ClassVar[re.Pattern[str]] = re.compile(
+        r"(?<![ \t\r\n])[ \t\r\n]+[Aa][Ss][ \t\r\n]"
+    )
 
     @util.memoized_property
     def _array_type_inspector(self):
@@ -1213,10 +1216,14 @@ class AthenaStatementCompiler(SQLCompiler):
                 # split after the table. Other text, such as a name that a
                 # subclass hook rendered differently, keeps the default
                 # placement; a DML target and text without AS keep it without
-                # rendering the table again.
+                # rendering the table again, and so does a table that only the
+                # hook can render.
                 if iscrud or self._ALIAS_KEYWORD_PATTERN.search(sqltext) is None:
                     return super().format_from_hint_text(sqltext, table, hint, iscrud)
-                prefix = SQLCompiler.visit_table(self, table, asfrom=True)
+                try:
+                    prefix = SQLCompiler.visit_table(self, table, asfrom=True)
+                except exc.CompileError:
+                    return super().format_from_hint_text(sqltext, table, hint, iscrud)
                 suffix = sqltext.removeprefix(prefix)
                 split = (
                     sqltext.startswith(prefix)
