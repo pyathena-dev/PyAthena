@@ -46,13 +46,13 @@ First check whether an issue already tracks it, and comment what you found there
 Fix it in the current PR when it lies in the code path that the PR changes, or in the PR's documentation, tests, or description, and its fix needs no new design decision.
 Otherwise, use the tracking issue or open one, and fix it in the same session through its own PR, unless the user defers it.
 Reach agreement on the approach first where [the contribution guide](../../../docs/contributing.md) requires it.
-When the current PR is not correct without that fix, keep the current PR Draft until the fix is included or merged.
+When the current PR is not correct without that fix, keep the current PR Draft until the fix is in the current PR or in the branch it merges into.
 An issue records a problem; it does not resolve it.
 
 Before presenting a design decision to the user, consult two reviewers in parallel when they are available, and give both the same facts and options.
 One is another model of the author's family: Claude Opus and Claude Fable for each other, or the Codex models astra and sol for each other.
 The other is an agent of the other family: Codex for a Claude author, and Claude for a Codex author.
-Present each decision with both views and a recommendation.
+Present each decision with both views and a recommendation; when a reviewer is unavailable, say which one, and wait for it unless the user agrees to proceed without it.
 
 ## Validate the affected behavior
 
