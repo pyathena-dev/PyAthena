@@ -1305,7 +1305,8 @@ class S3FileSystem(AbstractFileSystem):
         missing removes the cached listings that list it as a file, an
         object found removes those that do not list it as it is, and a key
         prefix found removes the cached listings above it that do not show
-        it. With
+        it, except in a directory bucket, where it can be the prefix of a
+        multipart upload in progress. With
         ``version_aware``, a cached file entry without a version ID is looked
         up again. With an explicit
         version, the cached entries of the path are skipped, the
