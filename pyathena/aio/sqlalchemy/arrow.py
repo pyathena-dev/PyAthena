@@ -56,7 +56,6 @@ class AthenaAioArrowDialect(AthenaAioDialect):
             cursor_kwargs.update({"unload": strtobool(opts.pop("unload"))})
         if cursor_kwargs:
             opts.update({"cursor_kwargs": cursor_kwargs})
-        self._connect_options = opts
         return [[], opts]
 
     @classmethod

@@ -1605,9 +1605,8 @@ class AthenaDDLCompiler(DDLCompiler):
         mapped to ``None``, it is the dialect's default schema: the database
         that the engine's first connection runs unqualified statements in.
         Before the engine connects, the dialect has no default schema, so a
-        table left without a schema uses the ``schema_name`` of the connection
-        options, taken from ``cursor_kwargs`` over the connection, or Athena's
-        ``default`` database.
+        table left without a schema uses the ``schema_name`` that the
+        connection URL gives, or Athena's ``default`` database.
 
         Args:
             table: The table being created.
