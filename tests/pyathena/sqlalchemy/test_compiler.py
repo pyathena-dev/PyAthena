@@ -1098,6 +1098,14 @@ class TestAthenaStatementCompiler:
         statement = update(table_).values(id=1).with_hint(None)
         assert self._compile_sql(statement) == "UPDATE events SET id=1"
 
+    @pytest.mark.parametrize("hint", [UserString(""), b""], ids=["user_string", "bytes"])
+    def test_empty_hint_that_is_not_a_string_renders_no_hint(self, hint):
+        # An empty hint that is not a string, unlike SQLAlchemy's annotation,
+        # renders nothing, as SQLCompiler does.
+        table_ = Table("events", MetaData(), Column("id", Integer))
+        statement = select(table_.c.id).with_hint(table_, hint)
+        assert self._compile_sql(statement).endswith("\nFROM events")
+
     def test_time_travel_hint_of_dml_target_aliased_by_hook(self):
         # A compiler hook that renders a DML target table with an alias. The
         # hint keeps SQLAlchemy's placement after the target.
