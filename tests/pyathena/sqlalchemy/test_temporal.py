@@ -3,6 +3,7 @@ from datetime import date, datetime
 
 import pytest
 from sqlalchemy import column, exc, literal_column, types
+from sqlalchemy.sql import operators
 
 from pyathena.sqlalchemy.base import AthenaDialect
 from pyathena.sqlalchemy.types import (
@@ -48,6 +49,13 @@ class TestAthenaDate:
             warnings.simplefilter("error", exc.SADeprecationWarning)
             expression = operate(column("c", AthenaDate()), column("d", AthenaDate()))
         assert str(expression.compile(dialect=AthenaDialect())) == expected
+
+    @pytest.mark.skipif(
+        not hasattr(operators, "OperatorClass"), reason="SQLAlchemy 2.0 has no operator classes."
+    )
+    def test_string_match_warns(self):
+        with pytest.warns(exc.SADeprecationWarning):
+            column("c", AthenaDate()).like("x")
 
 
 class TestAthenaTimestamp:
@@ -140,3 +148,10 @@ class TestAthenaTimestamp:
             warnings.simplefilter("error", exc.SADeprecationWarning)
             expression = operate(column("c", AthenaTimestamp()), column("d", AthenaTimestamp()))
         assert str(expression.compile(dialect=AthenaDialect())) == expected
+
+    @pytest.mark.skipif(
+        not hasattr(operators, "OperatorClass"), reason="SQLAlchemy 2.0 has no operator classes."
+    )
+    def test_string_match_warns(self):
+        with pytest.warns(exc.SADeprecationWarning):
+            column("c", AthenaTimestamp()).like("x")
