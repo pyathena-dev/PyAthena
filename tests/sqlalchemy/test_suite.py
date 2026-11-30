@@ -27,8 +27,10 @@ from sqlalchemy import (
     update,
 )
 from sqlalchemy import Table as SATable
+from sqlalchemy import column as sql_column
 from sqlalchemy import exc as sa_exc
 from sqlalchemy import testing as sa_testing
+from sqlalchemy import values as sql_values
 from sqlalchemy.orm import Session, registry
 from sqlalchemy.sql.elements import quoted_name
 from sqlalchemy.testing import eq_, fixtures
@@ -580,6 +582,38 @@ class ArrayExpressionTest(fixtures.TestBase):
         eq_(connection.execute(select(table.c.id).where(predicate)).scalars().all(), [1])
         textual_predicate = literal_column("_pyathena_element_0 + 1") == any_(table.c["items"])
         eq_(connection.execute(select(table.c.id).where(textual_predicate)).scalars().all(), [2])
+
+    def test_operand_with_subquery_aggregate_or_window(self, connection):
+        # Athena rejects these operands inside a lambda, so they are evaluated
+        # outside it.
+        rows = sql_values(
+            sql_column("g", String),
+            sql_column("id", Integer),
+            sql_column("target", Integer),
+            name="v",
+        ).data([("a", 1, 2), ("a", 2, 9), ("b", 4, 1), ("b", 6, 5)])
+        targets = func.array_agg(rows.c.target, type_=AthenaArray(Integer))
+        grouped = (
+            select(rows.c.g)
+            .group_by(rows.c.g)
+            .having(func.max(rows.c.id) == any_(targets))
+            .order_by(rows.c.g)
+        )
+        eq_(connection.execute(grouped).scalars().all(), ["a"])
+        largest = select(func.max(rows.c.target)).scalar_subquery()
+        items = literal([2, 9], AthenaArray(Integer))
+        eq_(
+            connection.execute(select(largest == any_(items), largest < all_(items))).one(),
+            (True, False),
+        )
+        position = func.row_number().over(order_by=rows.c.id)
+        windowed = select(rows.c.id, position == any_(literal([2], AthenaArray(Integer)))).order_by(
+            rows.c.id
+        )
+        eq_(
+            [tuple(row) for row in connection.execute(windowed)],
+            [(1, False), (2, True), (4, False), (6, False)],
+        )
 
 
 class NativeArrayTest(fixtures.TestBase):

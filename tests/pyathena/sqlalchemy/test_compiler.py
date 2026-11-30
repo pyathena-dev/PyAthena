@@ -401,6 +401,32 @@ class TestAthenaStatementCompiler:
         compiler = self.dialect.ddl_compiler(self.dialect, None).sql_compiler
         return compiler.process(expression, literal_binds=True)
 
+    @pytest.mark.parametrize(
+        ("operand", "expected"),
+        [
+            (
+                select(func.max(column("y", Integer))).scalar_subquery(),
+                "(SELECT max(y) AS max_1)",
+            ),
+            (func.max(column("id", Integer)), "max(id)"),
+            (
+                func.row_number().over(order_by=column("id", Integer)),
+                "row_number() OVER (ORDER BY id)",
+            ),
+            (func.abs(column("x", Integer)), "abs(x)"),
+        ],
+    )
+    def test_array_quantified_operand_outside_lambda(self, operand, expected):
+        # Athena rejects a lambda that contains a subquery, an aggregate, or a
+        # window function.
+        items = column("items", AthenaArray(Integer))
+        sql = self._compile_sql(operand < all_(items))
+        assert sql == (
+            f"zip_with(ARRAY[{expected}], ARRAY[(items)], "
+            "(_pyathena_element_1, _pyathena_element_2) -> all_match(_pyathena_element_2, "
+            "_pyathena_element_0 -> _pyathena_element_1 < _pyathena_element_0))[1]"
+        )
+
     @pytest.mark.parametrize(("aggregate", "function"), [(any_, "any_match"), (all_, "all_match")])
     @pytest.mark.parametrize(
         ("op", "sql_operator"),

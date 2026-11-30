@@ -29,11 +29,13 @@ from sqlalchemy.sql.elements import (
     _label_reference,
     _textual_label_reference,
 )
+from sqlalchemy.sql.functions import FunctionElement
 from sqlalchemy.sql.schema import Column
 from sqlalchemy.sql.selectable import (
     CompoundSelect,
     FromClauseAlias,
     ScalarSelect,
+    SelectBase,
     TableClause,
 )
 
@@ -789,6 +791,7 @@ class AthenaStatementCompiler(SQLCompiler):
             variable = self._array_lambda_name(binary)
             predicate = binary._clone()
             item_type = _ArrayTypeInspector.item_type(array_type)
+            operand = binary.right if aggregate_on_left else binary.left
             if aggregate_on_left:
                 predicate.left = Column(variable, item_type)
             else:
@@ -817,8 +820,30 @@ class AthenaStatementCompiler(SQLCompiler):
                             self._original_froms(binary.right._from_objects),
                         )
                     )
-            sql = super().visit_binary(predicate, override_operator=override_operator, **kw)
             function = "any_match" if aggregate.operator is operators.any_op else "all_match"
+            # Athena rejects a lambda that contains a subquery, an aggregate, or a
+            # window function, so an operand with a SELECT or a function call is
+            # evaluated outside the lambda and passed in through zip_with().
+            if any(
+                isinstance(element, (SelectBase, FunctionElement))
+                for element in visitors.iterate(operand)
+            ):
+                operand_variable = self._array_lambda_name(binary)
+                array_variable = self._array_lambda_name(binary)
+                placeholder: Column[Any] = Column(operand_variable, operand.type)
+                if aggregate_on_left:
+                    predicate.right = placeholder
+                else:
+                    predicate.left = placeholder
+                value = self.process(operand, **kw)
+                array = self.process(aggregate.element, **kw)
+                sql = super().visit_binary(predicate, override_operator=override_operator, **kw)
+                return (
+                    f"zip_with(ARRAY[{value}], ARRAY[{array}], "
+                    f"({operand_variable}, {array_variable}) -> "
+                    f"{function}({array_variable}, {variable} -> {sql}))[1]"
+                )
+            sql = super().visit_binary(predicate, override_operator=override_operator, **kw)
             array = self.process(aggregate.element, **kw)
             return f"{function}({array}, {variable} -> {sql})"
         return super().visit_binary(binary, override_operator=override_operator, **kw)
