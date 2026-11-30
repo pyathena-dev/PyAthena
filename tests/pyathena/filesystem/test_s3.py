@@ -1060,6 +1060,52 @@ class TestS3FileSystem:
         fs.exists("s3://bucket/d/key")
         assert requests[0][0] == "head_object"
 
+    @pytest.mark.parametrize("case", ["part_failed", "stopped", "refused", "refused_retry"])
+    def test_unsent_commit_keeps_cache(self, case):
+        # GH-1562: a commit that ends before its request is sent, as when a
+        # part fails, a stop scope is stopped, or the write was discarded or
+        # failed before, leaves the object as it was, so the cached listing
+        # still answers. A refused retry does not invalidate again for the
+        # request of an earlier attempt.
+        fs = self._make_fs()
+        fs.default_cache_type = "none"
+        # The deferred file joins the transaction of fsspec, which
+        # __init__() would set up.
+        fs._transaction = None
+        failing = {"part_failed": "upload_part", "refused_retry": "put_object"}.get(case)
+        requests = self._record_requests(fs, responses={failing: self._denied} if failing else None)
+        path = "s3://bucket/d/key"
+        file = None
+        if case != "part_failed":
+            file = fs.open(
+                path, "wb", block_size=S3Core.MULTIPART_UPLOAD_MIN_PART_SIZE, autocommit=False
+            )
+            file.write(b"aa")
+            file.close()
+            if case == "refused":
+                file.discard()
+            elif case == "refused_retry":
+                with pytest.raises(PermissionError):
+                    file.commit()
+        fs._listing_cache.put_listing("bucket/d", "/", [self._file_object("d/other")])
+
+        def commit():
+            if file is None:
+                self._write_file(fs, path, "wb", S3Core.MULTIPART_UPLOAD_MIN_PART_SIZE + 1)
+            elif case == "stopped":
+                stopped = threading.Event()
+                stopped.set()
+                with stop_retries_on(stopped):
+                    file.commit()
+            else:
+                file.commit()
+
+        with pytest.raises((PermissionError, CancelledError, S3MultipartStateError)):
+            commit()
+        requests.clear()
+        assert not fs.exists(path)
+        assert requests == []
+
     @staticmethod
     def _looked_up_file(key, etag='"e"'):
         # A file entry of 2 bytes in the bucket named "bucket", as HeadObject

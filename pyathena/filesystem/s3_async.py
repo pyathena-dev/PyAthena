@@ -3222,8 +3222,8 @@ class AioS3StreamedFile(AbstractAsyncStreamedFile):
         completes the multipart upload once its parts have been uploaded,
         aborting it if a part or the completion fails (see :meth:`_discard`).
         A failed part is raised as soon as it fails, without waiting for the
-        parts before it. Invalidates the cache of the path afterwards, also
-        when the commit fails.
+        parts before it. Invalidates the cache of the path once the commit
+        request has been sent, as :meth:`S3File.commit` does.
 
         Args:
             buffer: The buffered data that no part has uploaded.
@@ -3233,6 +3233,7 @@ class AioS3StreamedFile(AbstractAsyncStreamedFile):
                 file was opened in exclusive-create mode.
         """
         session = cast(_S3WriteSession, self._session)
+        attempts = session.commit_attempts
         try:
             if not session.multipart:
                 body = None
@@ -3248,8 +3249,9 @@ class AioS3StreamedFile(AbstractAsyncStreamedFile):
                     self._discard()
                     raise
         finally:
-            # See S3File.commit.
-            self.fs._invalidate(S3Path(self.bucket, self.key))
+            if session.commit_attempts != attempts:
+                # See S3File._commit.
+                self.fs._invalidate(S3Path(self.bucket, self.key))
 
     def _discard(self) -> None:
         """Discard the write, and abort its multipart upload, if any; blocks.
