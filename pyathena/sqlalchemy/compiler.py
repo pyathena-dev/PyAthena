@@ -667,10 +667,10 @@ class AthenaStatementCompiler(SQLCompiler):
         r"[ \t\r\n]*FOR[ \t\r\n]+(?:TIMESTAMP|SYSTEM_TIME|VERSION|SYSTEM_VERSION)"
         r"[ \t\r\n]+AS[ \t\r\n]+OF"
     )
-    # The AS keyword that starts an alias after a rendered table. A match
+    # The AS keyword and the name of an alias after a rendered table. A match
     # starts only at the first whitespace of a run, so a search stays linear.
     _ALIAS_KEYWORD_PATTERN: ClassVar[re.Pattern[str]] = re.compile(
-        r"(?<![ \t\r\n])[ \t\r\n]+[Aa][Ss][ \t\r\n]"
+        r"(?<![ \t\r\n])[ \t\r\n]+[Aa][Ss][ \t\r\n]+[^ \t\r\n]"
     )
 
     @util.memoized_property

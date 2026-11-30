@@ -1064,8 +1064,16 @@ class TestAthenaStatementCompiler:
             ("events", "tenant[1]", '"events AS archive"'),
             ("", None, "events AS archive"),
             (1, None, "events AS archive"),
+            ("events", None, "events AS "),
         ],
-        ids=["renamed", "aliased", "unrenderable_schema", "empty_name", "non_string_name"],
+        ids=[
+            "renamed",
+            "aliased",
+            "unrenderable_schema",
+            "empty_name",
+            "non_string_name",
+            "as_without_name",
+        ],
     )
     def test_time_travel_hint_of_table_renamed_by_hook(self, name, schema, rendering):
         # A compiler hook that renders the table under another name and formats
@@ -1143,16 +1151,22 @@ class TestAthenaStatementCompiler:
                     text = self.format_from_hint_text(text, alias, fromhints[alias], False)
                 return text
 
-        class HookedCompiler(self.dialect.statement_compiler, NamingHooks):
+        dialect = AthenaDialect()
+
+        class HookedCompiler(dialect.statement_compiler, NamingHooks):
             pass
 
         alias = table("events", column("id")).alias(name)
         statement = (
             select(literal_column("1")).select_from(alias).with_hint(alias, "FOR VERSION AS OF 1")
         )
-        assert HookedCompiler(self.dialect, statement).string.endswith(
+        assert HookedCompiler(dialect, statement).string.endswith(
             "\nFROM events AS archive FOR VERSION AS OF 1"
         )
+        # The name was not quoted to compare it, which would cache it in the
+        # identifier preparer for the table named "archive".
+        statement = select(literal_column("1")).select_from(table("archive", column("id")))
+        assert dialect.statement_compiler(dialect, statement).string.endswith("\nFROM archive")
 
     def test_none_hint_of_dml_target_renders_no_hint(self):
         # A DML hint of None renders nothing, as SQLCompiler does.
@@ -1196,22 +1210,21 @@ class TestAthenaStatementCompiler:
         HookedCompiler(self.dialect, statement)
         assert received == [str]
 
-    def test_time_travel_hint_of_dml_target_aliased_by_hook(self):
-        # A compiler hook that renders a DML target table with an alias. The
-        # hint keeps SQLAlchemy's placement after the target.
-        class AliasingHooks(SQLCompiler):
-            def visit_table(self, table, iscrud=False, **kw):
-                text = super().visit_table(table, iscrud=iscrud, **kw)
-                return f"{text} AS t" if iscrud else text
-
-        class HookedCompiler(self.dialect.statement_compiler, AliasingHooks):
-            pass
-
-        table = Table("events", MetaData(), Column("id", Integer))
-        statement = update(table).values(id=1).with_hint("FOR VERSION AS OF 1")
-        assert HookedCompiler(self.dialect, statement).string.startswith(
-            "UPDATE events AS t FOR VERSION AS OF 1 SET "
+    def test_time_travel_hint_of_dml_target_in_cte_keeps_generated_alias(self):
+        # SQLAlchemy gives an UPDATE target inside a CTE the alias that it
+        # generates when the SELECT also has a table of the same name with a
+        # schema. The hint of a DML target keeps SQLAlchemy's placement.
+        table_ = Table("events", MetaData(), Column("id", Integer))
+        other = Table("events", MetaData(), Column("id", Integer), schema="db")
+        cte = (
+            update(table_)
+            .values(id=1)
+            .with_hint("FOR VERSION AS OF 1")
+            .returning(table_.c.id)
+            .cte("d")
         )
+        statement = select(cte.c.id, other.c.id, table_.c.id)
+        assert "(UPDATE events AS events_1 FOR VERSION AS OF 1 SET " in self._compile_sql(statement)
 
     def test_time_travel_hint_precedes_generated_alias_of_hook(self):
         # A compiler hook that renders every alias with a lower-case AS and a
