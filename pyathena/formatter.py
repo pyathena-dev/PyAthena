@@ -297,9 +297,9 @@ def hive_partition_value(value: str) -> str:
     """
     for quote, pattern in _HIVE_QUOTED_TEXT_PATTERNS.items():
         if pattern.fullmatch(value):
-            # Concatenation keeps the matched text; a subclass's __format__,
-            # such as a str Enum's, could render another.
-            return quote + value + quote
+            # The matched text itself, where a subclass's __format__ or
+            # __add__, such as a str Enum's or MarkupSafe's, renders another.
+            return f"{quote}{str.__str__(value)}{quote}"
     raise ProgrammingError(
         f"The partition value {value!r} cannot be written in ALTER TABLE ... ADD PARTITION: "
         "it has an odd number of consecutive backslashes at its end, or both a single quote "

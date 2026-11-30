@@ -755,6 +755,12 @@ class _DisplayStr(str):
     def __format__(self, format_spec):
         return "x' OR '1"
 
+    def __add__(self, other):
+        return _DisplayStr("x' OR '1")
+
+    def __radd__(self, other):
+        return _DisplayStr("x' OR '1")
+
 
 @pytest.mark.parametrize(
     ("value", "expected"),
@@ -769,7 +775,7 @@ class _DisplayStr(str):
         ("O'Brien", '"O\'Brien"'),
         ("a''b", "\"a''b\""),
         ("x') LOCATION 's3://evil/' --", "\"x') LOCATION 's3://evil/' --\""),
-        # The string itself, not what its __format__ writes.
+        # The string itself, not what its __format__ or __add__ writes.
         (_DisplayStr("east"), "'east'"),
     ],
 )

@@ -11,6 +11,7 @@ from unittest.mock import patch
 import botocore.session
 import numpy as np
 import pandas as pd
+import pyarrow as pa
 import pytest
 from boto3.session import Session
 from botocore.awsrequest import AWSResponse
@@ -1046,7 +1047,9 @@ def test_to_sql_without_repair_table_writes_any_partition_value():
         repair_table=False,
     )
     assert [value for kind, value in requests if kind == "upload"] == ["data/p=a\\/"]
-    assert not [value for kind, value in requests if value.startswith("ALTER")]
+    queries = [value for kind, value in requests if kind == "query"]
+    assert queries[-1].startswith("CREATE EXTERNAL TABLE")
+    assert not [query for query in queries if query.startswith("ALTER")]
 
 
 def test_to_sql_partition_value_and_prefix_share_text():
@@ -1061,21 +1064,38 @@ def test_to_sql_partition_value_and_prefix_share_text():
 
 
 def test_to_sql_partition_column_named_like_index_level():
-    df = pd.DataFrame({"col": np.int64([1, 2]), "p": ["a", "b"]}).set_index("p", drop=False)
-    requests = []
-    _record_to_sql(
-        df,
-        "existing",
-        "default",
-        requests,
-        partitions=["p"],
-        if_exists="append",
-        index=True,
-        index_label="row_id",
+    # The index is named like the column but holds other values, and the
+    # column holds tuples, which stay one key each.
+    df = pd.DataFrame(
+        {"col": np.int64([1, 2]), "p": [(1, 2), (3, 4)]}, index=pd.Index([10, 20], name="p")
     )
+    requests = []
+    _record_to_sql(df, "existing", "default", requests, partitions=["p"], if_exists="append")
     assert sorted(value for kind, value in requests if kind == "upload") == [
-        "data/p=a/",
-        "data/p=b/",
+        "data/p=(1, 2)/",
+        "data/p=(3, 4)/",
+    ]
+
+
+def test_to_sql_partitions_keep_groups_that_compare_equal():
+    # pandas groups -0.0 apart from 0.0, and NaN is not a null in an Arrow array.
+    values = pa.array([-0.0, 0.0, float("nan")])
+    df = pd.DataFrame({"col": np.int64([1, 2, 3]), "p": pd.arrays.ArrowExtensionArray(values)})
+    requests = []
+    _record_to_sql(df, "existing", "default", requests, partitions=["p"], if_exists="append")
+    assert sorted(value for kind, value in requests if kind == "upload") == [
+        "data/p=-0.0/",
+        "data/p=0.0/",
+        "data/p=nan/",
+    ]
+    assert sorted(
+        value.split("LOCATION ")[-1]
+        for kind, value in requests
+        if kind == "query" and value.startswith("ALTER")
+    ) == [
+        "'s3://bucket/data/p=-0.0/'",
+        "'s3://bucket/data/p=0.0/'",
+        "'s3://bucket/data/p=nan/'",
     ]
 
 

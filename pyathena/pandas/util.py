@@ -311,21 +311,22 @@ def to_sql(
     # The S3 prefix of each partition and, with repair_table, its ALTER TABLE
     # statement, made before any request, so that a value that ALTER TABLE
     # cannot hold leaves the table and the data as they are. Only the keys of
-    # the groups are read here; the groups of rows are made for the upload.
-    # Both group by the columns themselves, so an index level of the same name
-    # does not make a key ambiguous.
-    partition_prefixes: dict[tuple[Any, ...], str] = {}
+    # the groups are read here; the groups of rows are made for the upload,
+    # which groups the same columns and so yields the groups in the same order.
+    # The order, not key equality, pairs them, since -0.0 equals 0.0 and NaN
+    # equals nothing. Both group by the columns themselves, so an index level
+    # of the same name does not make a key ambiguous.
+    partition_prefixes: list[str] = []
     add_partitions: list[str] = []
     if partitions:
         quoted_keys = [hive_quoted_identifier(key) for key in partitions]
-        groups = df.groupby(by=[df[key] for key in partitions], observed=True)
-        for keys in groups.size().index:
+        for keys in df.groupby(by=[df[key] for key in partitions], observed=True).size().index:
             keys = keys if len(partitions) > 1 else (keys,)
             texts = [f"{val}" for val in keys]
             partition_prefix = "/".join(
                 f"{key}={text}" for key, text in zip(partitions, texts, strict=True)
             )
-            partition_prefixes[keys] = partition_prefix
+            partition_prefixes.append(partition_prefix)
             if repair_table:
                 partition_spec = ", ".join(
                     f"{quoted_key} = {hive_partition_value(text)}"
@@ -406,10 +407,9 @@ def to_sql(
         client_kwargs = deepcopy(conn._s3_client_kwargs)
         client_kwargs.update({"region_name": conn.region_name, "config": conn.s3_config})
         if partitions:
-            for keys, group in df.groupby(by=[df[key] for key in partitions], observed=True):
-                keys = keys if isinstance(keys, tuple) else (keys,)
+            groups = df.groupby(by=[df[key] for key in partitions], observed=True)
+            for partition_prefix, (_, group) in zip(partition_prefixes, groups, strict=True):
                 group = group.drop(partitions, axis=1)
-                partition_prefix = partition_prefixes[keys]
                 futures.extend(
                     e.submit(
                         to_parquet,
