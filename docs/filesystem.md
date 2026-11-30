@@ -231,7 +231,9 @@ upload after the parts being uploaded or copied finish. A part that fails after 
 write raises its error at the next write, when the file is closed, or when the
 transaction commits, and the multipart upload is aborted.
 `max_workers` is an argument of `S3FileSystem`, `AioS3FileSystem`, `open`, `put`, and
-`pipe`.
+`pipe`. `open`, `put_file`, and `pipe_file` raise `ValueError` for a `max_workers` that
+is not positive before uploading anything, whatever the size of the data; `get`, `put`,
+`pipe`, `cp`, and `mv` take 0 for the default, as `None`.
 
 The requests that the files and operations of a filesystem run in parallel (range
 reads, parts, part copies, the ACLs of a recursive `chmod`, the DeleteObjects batches of
@@ -349,7 +351,11 @@ limit raises `ValueError` and aborts its multipart upload. Multipart copies with
 use parts large enough to stay within the limit.
 
 `cp` copies an object larger than 5 GiB with a multipart upload instead of a single
-CopyObject request, with the same result as CopyObject. If HeadObject reports a size
+CopyObject request, with the same result as CopyObject. Its `block_size` (5 GiB by
+default) is the size of the copied parts, and its `max_workers` the number of part
+copies at once; 0 or `None` selects the default. `cp` and `mv` raise `ValueError` for a
+`block_size` outside 5 MiB to 5 GiB or a negative `max_workers` before copying anything,
+whatever the size of the source. If HeadObject reports a size
 of at most 5 GiB when the copy starts, for example because the size that `cp` found
 came from a cached listing, the object is copied with CopyObject instead. If CopyObject
 rejects a source with `InvalidRequest` because it has grown past 5 GiB since its size
