@@ -3646,6 +3646,8 @@ class S3FileSystem(AbstractFileSystem):
         if not source.key or not destination.key:
             raise ValueError("Cannot copy buckets.")
 
+        # A stopped copy sends nothing, also not the lookup of its source.
+        raise_if_stopped(f"copy {source.uri} to {destination.uri}")
         # The object that is copied, looked up with the parameters that
         # authorize the access to it, such as its customer-provided key.
         source_kwargs = self.core.copy_source_params(kwargs)
@@ -3700,6 +3702,8 @@ class S3FileSystem(AbstractFileSystem):
         """
         if S3ClientError.code_of(error) != "InvalidRequest":
             return False
+        # A stopped copy does not look the source up again.
+        raise_if_stopped(f"look up {source.uri} again")
         try:
             info = self._info_entry(source, refresh=True, **lookup_kwargs)
         except Exception:

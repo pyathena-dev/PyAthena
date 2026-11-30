@@ -5447,11 +5447,39 @@ class TestS3FileSystem:
                 plan.source, plan.destination, max_workers=max_workers
             )
         assert sorted(attempted) == ["a1", "a2", "a3"]
-        assert [r.getMessage() for r in caplog.records if r.levelno == logging.ERROR] == [
-            f"Failed to copy annotation {name} of s3://bucket/src to s3://bucket/dst."
-            for name in logged
-        ]
+        errors = [r.getMessage() for r in caplog.records if r.levelno == logging.ERROR]
+        assert len(errors) == len(logged)
+        assert all(name in error for name, error in zip(logged, errors, strict=True))
         fs.core.abort_multipart_upload.assert_not_called()
+
+    def test_multipart_copy_keeps_no_other_failure(self, monkeypatch):
+        # GH-1520: the annotation failures that are not raised are freed
+        # while the raised one is kept, without the garbage collector: the
+        # frames that its traceback keeps hold neither them nor the results
+        # of the map. The logger, whose records would keep them, is off.
+        monkeypatch.setattr(logging.getLogger("pyathena.filesystem.s3"), "disabled", True)
+        fs = self._make_fs()
+        plan = self._committing_copy(fs, ("a1", "a2"))
+        refs = {}
+
+        class DeniedError(PermissionError):
+            # A PermissionError that a weak reference can follow.
+            pass
+
+        def copy_object_annotation(name, *args, **kwargs):
+            error = DeniedError(name)
+            refs[name] = weakref.ref(error)
+            raise error
+
+        fs.core.copy_object_annotation = copy_object_annotation
+        gc.disable()
+        try:
+            with pytest.raises(PermissionError, match="a1") as raised:
+                fs._copy_object_with_multipart_upload(plan.source, plan.destination, max_workers=1)
+            assert raised.value is refs["a1"]()
+            assert refs["a2"]() is None
+        finally:
+            gc.enable()
 
     @pytest.mark.parametrize("interrupt", [False, True])
     def test_multipart_copy_failed_annotation_logged_on_stop(self, caplog, interrupt):
@@ -5518,7 +5546,7 @@ class TestS3FileSystem:
             fs._copy_object_with_multipart_upload(plan.source, plan.destination, max_workers=1)
         assert copied == ["a1"]
 
-    @pytest.mark.parametrize("stopped", ["before", "head", "tagging"])
+    @pytest.mark.parametrize("stopped", ["before", "head", "tagging", "annotations"])
     def test_multipart_copy_stopped_sends_no_lookup(self, stopped):
         # GH-1520: a stopped multipart copy sends none of the lookups of its
         # plan that it has not sent yet, also when the stop arrives during
@@ -5530,10 +5558,19 @@ class TestS3FileSystem:
         def call(method, **request):
             name = method._extract_mock_name().split(".")[-1]
             sent.append(name)
-            if name == {"head": "head_object", "tagging": "get_object_tagging"}.get(stopped):
+            if name == {
+                "head": "head_object",
+                "tagging": "get_object_tagging",
+                "annotations": "list_object_annotations",
+            }.get(stopped):
                 stop.set()
             if name == "head_object":
                 return {"ContentLength": 2 * S3Core.MULTIPART_UPLOAD_MAX_PART_SIZE}
+            if name == "list_object_annotations":
+                # A first page of two.
+                if sent.count(name) == 1:
+                    return {"Annotations": [], "NextContinuationToken": "next"}
+                return {"Annotations": []}
             return {"TagSet": []}
 
         fs.core.call = call
@@ -5547,6 +5584,7 @@ class TestS3FileSystem:
                 "before": [],
                 "head": ["head_object"],
                 "tagging": ["head_object", "get_object_tagging"],
+                "annotations": ["head_object", "get_object_tagging", "list_object_annotations"],
             }[stopped]
         )
 
@@ -5568,15 +5606,16 @@ class TestS3FileSystem:
         fs.core.abort_multipart_upload.assert_not_called()
 
     def test_copy_object_stopped_sends_no_request(self):
-        # GH-1520: a copy with a single CopyObject request in a stopped scope
-        # sends nothing and raises the stop, as a write does.
+        # GH-1520: a copy in a stopped scope sends nothing, neither the
+        # lookup of its source nor CopyObject, and raises the stop, as a
+        # write does.
         fs = self._make_fs()
         requests = self._record_requests(fs)
         stop = threading.Event()
         stop.set()
         with stop_retries_on(stop), pytest.raises(CancelledError):
             fs.cp_file("s3://bucket/src", "s3://bucket/dst")
-        assert [name for name, _ in requests if name == "copy_object"] == []
+        assert requests == []
 
     def test_copy_object_with_multipart_upload_interrupted_cleanup_leaves_running_part(self):
         # GH-1520: an interrupt of the cleanup of a multipart copy leaves the

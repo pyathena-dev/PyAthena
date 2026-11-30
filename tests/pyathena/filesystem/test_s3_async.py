@@ -1603,7 +1603,7 @@ class TestAioS3FileSystem:
         stop.set()
         with stop_retries_on(stop), pytest.raises(asyncio.CancelledError):
             await await_bounded(fs._cp_file("s3://bucket/src", "s3://bucket/dst"))
-        assert [name for name, _ in requests if name == "copy_object"] == []
+        assert requests == []
 
     @pytest.mark.asyncio
     async def test_copy_cancelled_while_its_requests_are_queued(self):
@@ -1709,7 +1709,8 @@ class TestAioS3FileSystem:
             # The write runs, and the wait for it is interrupted once its file
             # has joined the transaction, while the write still runs.
             submit(fn, *args, **kwargs)
-            await asyncio.to_thread(opened.wait, EVENT_TIMEOUT)
+            assert await asyncio.to_thread(opened.wait, EVENT_TIMEOUT)
+            assert file in fs.transaction.files
             raise KeyboardInterrupt
 
         fs._thread_pool.run = interrupted_run
@@ -1720,6 +1721,8 @@ class TestAioS3FileSystem:
                 assert file not in fs.transaction.files
         finally:
             release.set()
+        # The stopped write discards its file once it ends.
+        poll_until(lambda: file.discard.called, "the file was not discarded")
         file.commit.assert_not_called()
 
     @pytest.mark.asyncio

@@ -555,8 +555,8 @@ class AioS3FileSystem(AsyncFileSystem):
     async def _write_in_transaction(self, write: Callable[[Callable[..., S3File]], None]) -> None:
         """Run a write of a file of this filesystem's transaction in a thread of the filesystem.
 
-        A cancellation, or an interrupt of the thread of the event loop, such
-        as ``KeyboardInterrupt``, keeps the file out of the transaction, which would
+        A cancellation, or an interrupt such as ``KeyboardInterrupt`` raised
+        in the waiting task, keeps the file out of the transaction, which would
         otherwise commit it, and discards it: a write whose last part was
         running when it was cancelled has nothing left that its stop would
         skip. A write that the cancellation stops discards its file before
@@ -578,7 +578,12 @@ class AioS3FileSystem(AsyncFileSystem):
             # A cancellation, or an interrupt such as KeyboardInterrupt,
             # which stops the write as a cancellation does.
             if transaction_write.cancel():
-                self._thread_pool.submit(transaction_write.discard)
+                try:
+                    self._thread_pool.submit(transaction_write.discard)
+                except RuntimeError:
+                    # Logged instead of raised, so that the cancellation or
+                    # the interrupt is raised.
+                    _logger.exception("Failed to schedule the discard of a stopped write.")
             raise
 
     async def _put_file(

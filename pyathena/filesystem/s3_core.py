@@ -1377,6 +1377,8 @@ class S3Core:
             if not token:
                 return names
             request.update({"ContinuationToken": token})
+            # A stop during a page sends no further one.
+            raise_if_stopped(f"list the annotations of {path.uri}")
 
     def copy_object_annotation(
         self,
