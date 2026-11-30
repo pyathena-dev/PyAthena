@@ -44,7 +44,7 @@ class AthenaMap(TypeEngine[dict[str, Any]]):
 
     if hasattr(operators, "OperatorClass"):  # SQLAlchemy 2.1 and later
         # COMPARISON also allows ordering, which Athena rejects for MAP values;
-        # no OperatorClass name of every 2.1 release covers equality alone.
+        # EQUALITY, which excludes it, exists only from SQLAlchemy 2.1.9.
         operator_classes = operators.OperatorClass.BASE | operators.OperatorClass.COMPARISON
 
     def __init__(self, key_type: Any = None, value_type: Any = None) -> None:

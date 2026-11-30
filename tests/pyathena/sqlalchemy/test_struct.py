@@ -45,7 +45,6 @@ class TestAthenaStruct:
         # outside the operator classes of the type.
         with warnings.catch_warnings():
             warnings.simplefilter("error", exc.SADeprecationWarning)
-            expression = operate(
-                column("c", AthenaStruct(("x", Integer))), column("d", AthenaStruct(("x", Integer)))
-            )
+            type_ = AthenaStruct(("x", Integer))
+            expression = operate(column("c", type_), column("d", type_))
         assert str(expression.compile(dialect=AthenaDialect())) == expected
