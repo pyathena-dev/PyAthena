@@ -1471,7 +1471,10 @@ class S3FileSystem(AbstractFileSystem):
             *(S3Object.directory(path.bucket, c.prefix[:-1]) for c in page.common_prefixes),
             *(S3Object.from_summary(o) for o in page.objects),
         ]
-        complete = not (page.is_truncated or page.next_continuation_token)
+        # A page that counts keys without naming them lists nothing whole.
+        complete = not (page.is_truncated or page.next_continuation_token) and (
+            bool(listed) or not page.key_count
+        )
         if (page.key_count or 0) > 0 or listed:
             # Nothing caches the key prefix, and the cached listing of the
             # parent may predate it.

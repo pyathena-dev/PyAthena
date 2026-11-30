@@ -3665,16 +3665,10 @@ class TestS3FileSystem:
         )
         assert fs.find("s3://bucket") == ["bucket/d/new", "bucket/top"]
 
-    @pytest.mark.parametrize("truncated", [False, True], ids=["complete", "truncated"])
-    def test_prefix_found_compares_the_entries_of_its_page(self, truncated):
-        # GH-1525: the page of the probe of info() lists entries below the
-        # directory: a changed file evicts its lookup and the listings that
-        # show it otherwise, and a directory that the page shows must be in
-        # a recursive listing above. A complete page lists the directory
-        # whole, so a key that it does not list is gone.
-        fs = self._make_fs()
-        objects = {"d/x": (1, '"x"'), "d/old/y": (1, '"y"'), "top": (1, '"t"')}
-        responses = self._store_responses(objects)
+    @staticmethod
+    def _probing(responses, truncated):
+        # Answer the probe of info() (MaxKeys=1) with its page, truncated or
+        # not.
         list_objects_v2 = responses["list_objects_v2"]
 
         def probe(request):
@@ -3684,18 +3678,62 @@ class TestS3FileSystem:
             return response
 
         responses["list_objects_v2"] = probe
-        self._record_requests(fs, responses=responses)
-        assert fs.find("s3://bucket") == ["bucket/d/old/y", "bucket/d/x", "bucket/top"]
+        return responses
+
+    @pytest.mark.parametrize("truncated", [False, True], ids=["complete", "truncated"])
+    def test_prefix_found_compares_a_file_of_its_page(self, truncated):
+        # GH-1525: a file that the probe of info() lists below the directory
+        # evicts its lookup and the listings that show it otherwise.
+        fs = self._make_fs()
+        objects = {"d/x": (1, '"x"')}
+        self._record_requests(
+            fs, responses=self._probing(self._store_responses(objects), truncated)
+        )
         assert fs.info("s3://bucket/d/x").size == 1
+        assert fs.ls("s3://bucket/d", detail=True)[0]["size"] == 1
         objects["d/x"] = (2, '"x2"')
+
+        fs.info("s3://bucket/d", refresh=True)
+        assert fs.info("s3://bucket/d/x").size == 2
+        assert fs.ls("s3://bucket/d", detail=True)[0]["size"] == 2
+
+    @pytest.mark.parametrize("truncated", [False, True], ids=["complete", "truncated"])
+    def test_prefix_found_compares_a_directory_of_its_page(self, truncated):
+        # GH-1525: a common prefix that the probe of info() lists below the
+        # directory must be in a recursive listing above.
+        fs = self._make_fs()
+        objects = {"d/old/y": (1, '"y"'), "top": (1, '"t"')}
+        self._record_requests(
+            fs, responses=self._probing(self._store_responses(objects), truncated)
+        )
+        assert fs.find("s3://bucket") == ["bucket/d/old/y", "bucket/top"]
         del objects["d/old/y"]
         objects["d/new/y"] = (1, '"y"')
 
-        assert fs.info("s3://bucket/d", refresh=True).type == (
-            S3ObjectType.S3_OBJECT_TYPE_DIRECTORY
-        )
-        assert fs.info("s3://bucket/d/x").size == 2
-        assert fs.find("s3://bucket") == ["bucket/d/new/y", "bucket/d/x", "bucket/top"]
+        fs.info("s3://bucket/d", refresh=True)
+        assert fs.find("s3://bucket") == ["bucket/d/new/y", "bucket/top"]
+
+    def test_prefix_found_counted_without_entries_is_no_listing(self):
+        # GH-1525: a probe page that counts keys without naming them does
+        # not list the directory whole.
+        fs = self._make_fs()
+        objects = {"d/x": (1, '"x"')}
+        responses = self._store_responses(objects)
+        list_objects_v2 = responses["list_objects_v2"]
+
+        def counted(request):
+            if request.get("MaxKeys") == 1:
+                return {"KeyCount": 1}
+            return list_objects_v2(request)
+
+        responses["list_objects_v2"] = counted
+        requests = self._record_requests(fs, responses=responses)
+        assert fs.ls("s3://bucket/d") == ["bucket/d/x"]
+
+        fs.info("s3://bucket/d", refresh=True)
+        requests.clear()
+        assert fs.ls("s3://bucket/d") == ["bucket/d/x"]
+        assert requests == []
 
     def test_prefix_found_on_a_complete_page_shows_deleted_keys(self):
         # GH-1525: a complete page of the probe of info() lists the whole
@@ -3742,7 +3780,7 @@ class TestS3FileSystem:
         list_objects_v2 = responses["list_objects_v2"]
 
         def truncated_probe(request):
-            if request.get("MaxKeys") == 1:
+            if request.get("MaxKeys") == 1 and "ContinuationToken" not in request:
                 return dict(page)
             return list_objects_v2(request)
 

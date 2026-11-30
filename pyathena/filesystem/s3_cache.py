@@ -436,9 +436,10 @@ class _FoundDirectory(_Observation):
 
     @override
     def keys(self, stored: dict[Any, Any]) -> list[Any]:
-        # Also the lookups of the listed files.
+        # Also the listings of the directory, and the lookups of the listed
+        # files.
         lookups_key = S3ListingCache.LOOKUPS_KEY
-        keys = super().keys(stored)
+        keys = [*super().keys(stored), (self.name, "/"), (self.name, "")]
         for name in self._files:
             keys.extend((name, (name, lookups_key)))
         return keys
