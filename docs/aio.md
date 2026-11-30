@@ -432,8 +432,9 @@ async with await fs.open_async("s3://my-bucket/data/file.bin", "rb") as f:
   fails, the reads that have not finished are cancelled, and the running ones make no
   further attempt. The file has no read cache, and the `cache_type` and `cache_options`
   arguments of `open_async()` are not used.
-- Only `read()` reads. `readline()`, `readlines()`, `readuntil()`, `readinto()`,
-  `readinto1()`, and iteration raise `io.UnsupportedOperation`.
+- Only `read()` reads and only `write()` writes. `readline()`, `readlines()`,
+  `readuntil()`, `readinto()`, `readinto1()`, iteration, and `writelines()` raise
+  `io.UnsupportedOperation`.
 - A write uploads each full block as a part of a multipart upload, with at most
   `max_workers` parts, including the parts copied from the existing object in an
   append, in flight. A write that would upload another part awaits one of them, so the
