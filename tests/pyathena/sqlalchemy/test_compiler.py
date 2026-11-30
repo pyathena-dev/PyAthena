@@ -1453,7 +1453,7 @@ class TestAthenaDDLCompiler:
         assert str(ctas.compile(dialect=dialect)).startswith(f"CREATE TABLE {expected} AS ")
 
     @pytest.mark.parametrize(("name", "expected"), TRINO_QUOTED_NAMES)
-    def test_drop_view_quotes_names_with_double_quotes(self, name, expected):
+    def test_trino_drop_view_quotes_names_with_double_quotes(self, name, expected):
         # Athena parses DROP VIEW with Trino, which rejects backticks.
         view = Table(name, MetaData(), Column("id", Integer))
         sql = str(DropView(view).compile(dialect=AthenaDialect()))
@@ -1467,14 +1467,21 @@ class TestAthenaDDLCompiler:
         translate_map = {"src": "my src", "dst": "my-dst"}
         with engine.connect().execution_options(schema_translate_map=translate_map) as conn:
             conn.execute(view)
-            conn.execute(DropView(view.table))
             conn.execute(select(source.c.id).into("copy", schema="dst"))
 
-        create_view, drop_view, create_ctas = (sql.strip() for _, sql, _ in calls)
+        create_view, create_ctas = (sql.strip() for _, sql, _ in calls)
         body = 'SELECT "my src".source.id \nFROM "my src".source'
         assert create_view == f'CREATE VIEW "my-dst".events AS {body}'
-        assert drop_view == 'DROP VIEW "my-dst".events'
         assert create_ctas == f'CREATE TABLE "my-dst".copy AS {body}'
+
+    def test_trino_drop_view_applies_schema_translate_map(self):
+        engine, calls = recording_engine()
+        view = Table("events", MetaData(schema="dst"), Column("id", Integer))
+        with engine.connect().execution_options(schema_translate_map={"dst": "my-dst"}) as conn:
+            conn.execute(DropView(view))
+
+        ((_, drop_view, _),) = calls
+        assert drop_view.strip() == 'DROP VIEW "my-dst".events'
 
     @pytest.mark.parametrize(
         ("schema", "schema_translate_map", "cursor_kwargs", "expected_table", "expected_location"),
