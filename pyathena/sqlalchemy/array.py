@@ -285,7 +285,11 @@ class _ArrayValueProcessor:
         self.type_ = type_
         self.dialect = dialect
         self._type_inspector = _ArrayTypeInspector(dialect)
-        self._result_processors: dict[TypeEngine[Any], _ResultProcessorType[Any] | None] = {}
+        # Keyed by id(), with the type kept alive, because a type need not be hashable.
+        self._decorator_impls: dict[int, tuple[TypeEngine[Any], TypeEngine[Any]]] = {}
+        self._result_processors: dict[
+            int, tuple[TypeEngine[Any], _ResultProcessorType[Any] | None]
+        ] = {}
 
     def bind(self, value: Any) -> Any:
         return self._bind(value, self.type_)
@@ -403,8 +407,47 @@ class _ArrayValueProcessor:
             raise exc.CompileError(f"No ARRAY element literal processor for {type_!r}.")
         return str(processor(value))
 
+    def _decorator_impl(self, type_: types.TypeDecorator[Any]) -> TypeEngine[Any]:
+        """Return the implementation of a TypeDecorator, resolved once per decorator.
+
+        ``load_dialect_impl()`` may return a new type on each call, so resolving
+        it once keeps the types of its elements, and their cached processors,
+        the same across values.
+
+        Args:
+            type_: The declared TypeDecorator.
+
+        Returns:
+            Its implementation for this dialect.
+        """
+        entry = self._decorator_impls.get(id(type_))
+        if entry is None:
+            entry = self._decorator_impls[id(type_)] = (
+                type_,
+                self._type_inspector.decorator_impl(type_),
+            )
+        return entry[1]
+
+    def _is_float(self, type_: TypeEngine[Any]) -> bool:
+        """Return whether a type resolves to a Float type through variants and decorators.
+
+        Args:
+            type_: The declared type.
+
+        Returns:
+            True if the dialect uses a Float type for it.
+        """
+        while True:
+            variant = self._type_inspector.variant(type_)
+            if variant is not None:
+                type_ = variant
+            elif isinstance(type_, types.TypeDecorator):
+                type_ = self._decorator_impl(type_)
+            else:
+                return isinstance(type_, types.Float)
+
     def _result_processor(self, type_: TypeEngine[Any]) -> _ResultProcessorType[Any] | None:
-        """Return the dialect's result processor of an element type, created once per type.
+        """Return the dialect's result processor of an element type, cached per type.
 
         Args:
             type_: The declared element type.
@@ -412,18 +455,30 @@ class _ArrayValueProcessor:
         Returns:
             The processor, or None if the type has none.
         """
-        if type_ not in self._result_processors:
-            self._result_processors[type_] = type_.dialect_impl(self.dialect).result_processor(
-                self.dialect, None
+        entry = self._result_processors.get(id(type_))
+        if entry is None:
+            entry = self._result_processors[id(type_)] = (
+                type_,
+                type_.dialect_impl(self.dialect).result_processor(self.dialect, None),
             )
-        return self._result_processors[type_]
+        return entry[1]
 
     def _decode(self, value: Any, type_: TypeEngine[Any], as_tuple: bool = False) -> Any:
         variant = self._type_inspector.variant(type_)
+        if (variant is None and isinstance(type_, types.Float)) or (
+            (variant is not None or isinstance(type_, types.TypeDecorator))
+            and self._is_float(type_)
+        ):
+            # Convert as a column of the declared type: its processor, including
+            # a variant's or a TypeDecorator's, receives the float that the
+            # cursor returns.
+            processor = self._result_processor(type_)
+            value = None if value is None else float(value)
+            return processor(value) if processor else value
         if variant is not None:
             return self._decode(value, variant, as_tuple)
         if isinstance(type_, types.TypeDecorator):
-            value = self._decode(value, self._type_inspector.decorator_impl(type_), as_tuple)
+            value = self._decode(value, self._decorator_impl(type_), as_tuple)
             if type(type_).result_processor is not types.TypeDecorator.result_processor:
                 processor = type_.result_processor(self.dialect, None)
                 return processor(value) if processor else value
@@ -455,11 +510,6 @@ class _ArrayValueProcessor:
             return value if isinstance(value, bool) else value.lower() == "true"
         if isinstance(type_, types.Integer):
             return int(value)
-        # Before SQLAlchemy 2.1, Float is a subclass of Numeric, so check it first.
-        if isinstance(type_, types.Float):
-            processor = self._result_processor(type_)
-            value = float(value)
-            return processor(value) if processor else value
         if isinstance(type_, types.Numeric):
             return Decimal(value) if type_.asdecimal else float(value)
         if isinstance(type_, (types.DateTime, AthenaTimestamp)):

@@ -86,6 +86,28 @@ class TupleArray(types.TypeDecorator):
         return tuple(value) if value is not None else None
 
 
+class RawDouble(types.TypeDecorator):
+    impl = types.Double(asdecimal=True, decimal_return_scale=2)
+    cache_ok = True
+
+    def result_processor(self, dialect, coltype):
+        return lambda value: ("raw", type(self.impl).__name__, type(value), value)
+
+
+class FreshImplementation(types.TypeDecorator):
+    impl = types.String
+    cache_ok = True
+
+    def __init__(self, implementation):
+        super().__init__()
+        self.implementation = implementation
+        self.loads = 0
+
+    def load_dialect_impl(self, dialect):
+        self.loads += 1
+        return dialect.type_descriptor(self.implementation())
+
+
 class PrefixString(types.TypeDecorator):
     impl = types.String
     cache_ok = True
@@ -402,8 +424,8 @@ class TestArrayValueProcessor:
             ),
             (
                 AthenaArray(types.Double(asdecimal=True, decimal_return_scale=2)),
-                '["1.375"]',
-                [Decimal("1.38")],
+                '["2.675"]',
+                [Decimal("2.67")],
             ),
             (AthenaArray(types.Date), '["2025-01-02"]', [date(2025, 1, 2)]),
             (AthenaArray(AthenaDate), '["2025-01-02"]', [date(2025, 1, 2)]),
@@ -442,6 +464,32 @@ class TestArrayValueProcessor:
         assert processor(json.dumps({"_pyathena_array": json.loads(encoded)})) == expected
         assert processor('{"_pyathena_array":null}') is None
         assert processor(None) is None
+
+    @pytest.mark.parametrize(
+        ("item_type", "implementation"),
+        [
+            (RawDouble(), "AthenaDouble"),
+            (OffsetInteger().with_variant(RawDouble(), "awsathena"), "Double"),
+        ],
+    )
+    def test_float_decorator_elements_receive_floats(self, item_type, implementation):
+        processor = AthenaArray(item_type).result_processor(AthenaDialect(), None)
+        assert processor('["1.375",null]') == [
+            ("raw", implementation, float, 1.375),
+            ("raw", implementation, type(None), None),
+        ]
+
+    @pytest.mark.parametrize(
+        ("implementation", "expected"),
+        [(types.Double, [1.0, 2.0, 3.0]), (types.Integer, [1, 2, 3])],
+    )
+    def test_decorator_implementation_loaded_once(self, implementation, expected):
+        decorator = FreshImplementation(implementation)
+        processor = AthenaArray(decorator).result_processor(AthenaDialect(), None)
+        assert processor('["1"]') == expected[:1]
+        loads = decorator.loads
+        assert processor('["1","2","3"]') == expected
+        assert 0 < loads == decorator.loads
 
     def test_array_custom_element_processors(self):
         dialect = AthenaDialect()
