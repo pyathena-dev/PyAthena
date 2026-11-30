@@ -92,19 +92,19 @@ _test-offline:
 _test-offline-sqla version="min":
     #!/usr/bin/env bash
     set -euo pipefail
+    resolve() {
+      uv pip compile pyproject.toml --extra sqlalchemy --extra aiosqlalchemy \
+        --resolution "$1" --no-deps --no-header --no-annotate --quiet \
+        | sed -n 's/^sqlalchemy==//p'
+    }
     case "{{version}}" in
-      min) resolution=lowest-direct ;;
-      latest) resolution=highest ;;
-      *) resolution= ;;
+      min) version=$(resolve lowest-direct) ;;
+      latest) version=$(resolve highest) ;;
+      *) version="{{version}}" ;;
     esac
-    version="{{version}}"
-    if [ -n "$resolution" ]; then
-      version=$(uv pip compile pyproject.toml --extra sqlalchemy --extra aiosqlalchemy \
-        --resolution "$resolution" --no-deps --no-header --no-annotate --quiet \
-        | sed -n 's/^sqlalchemy==//p')
-    fi
     with="sqlalchemy[asyncio]==$version"
-    uv run --no-env-file --with "$with" python -c 'import sqlalchemy; print("SQLAlchemy", sqlalchemy.__version__)'
+    echo "SQLAlchemy $version"
+    uv run --no-env-file --with "$with" true
     run=(uv run --offline --no-sync --no-env-file --with "$with")
     just _offline "${run[@]}" pytest -n auto -p no:rerunfailures -m "not aws" tests/pyathena/sqlalchemy/ tests/pyathena/aio/sqlalchemy/
     just _offline "${run[@]}" pytest -n 0 -p no:rerunfailures --collect-only -qq tests/sqlalchemy/
