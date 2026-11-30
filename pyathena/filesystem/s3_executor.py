@@ -336,7 +336,7 @@ class _S3Batch(Generic[ItemT, T]):
         Args:
             error: The error that the map raises.
         """
-        if error is not self._raised and error.__context__ is None:
+        if self._raised is not None and error is not self._raised and error.__context__ is None:
             error.__context__ = self._raised
 
     def _watch_scopes(self) -> None:
@@ -835,9 +835,9 @@ class S3Executor(metaclass=ABCMeta):
         then ends normally. An interrupt of the waiting thread, such as
         ``KeyboardInterrupt``, or an error raised by iterating ``items`` does
         the same, and is raised once the running calls have ended, also after
-        a failure has stopped the batch, with that failure as its context. A
-        further interrupt stops that wait; the running calls then end in the
-        executor.
+        a failure has stopped the batch, with that failure as its context
+        unless it has one. A further interrupt stops that wait; the running
+        calls then end in the executor.
 
         A thread of a scope's pool that maps on that scope runs the calls
         itself. A thread of a bare :class:`S3ThreadPool` that maps on that
