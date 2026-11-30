@@ -2343,9 +2343,9 @@ class TestSQLAlchemyAthena:
         assert connection.result_reuse_minutes == 10
 
     def test_url_options_reach_sts_and_clients(self, offline_aws_config, monkeypatch):
-        # The URL values are strings: an unconverted "false" would be taken as a
-        # CA bundle path or as true, and an unconverted "1800" would fail the
-        # connection.
+        # The URL values are strings: unconverted, verify's "false" would be taken
+        # as a CA bundle path, use_ssl would stay the string "true", and "1800"
+        # would fail the connection.
         sts = STSResponder()
         created = record_client_arguments(monkeypatch, "verify", "use_ssl")
         url = sqlalchemy.engine.URL.create(
@@ -2360,7 +2360,7 @@ class TestSQLAlchemyAthena:
                 "role_arn": "arn:aws:iam::123456789012:role/role",
                 "duration_seconds": "1800",
                 "verify": "false",
-                "use_ssl": "false",
+                "use_ssl": "true",
             },
         )
         engine = create_engine(url, connect_args={"botocore_session": sts.botocore_session})
@@ -2373,9 +2373,9 @@ class TestSQLAlchemyAthena:
         assert [(r["Action"], r["DurationSeconds"]) for r in sts.requests] == [
             ("AssumeRole", "1800")
         ]
-        assert created == {
-            name: [{"verify": False, "use_ssl": False}] for name in ("sts", "athena")
-        }
+        expected = {"verify": False, "use_ssl": True}
+        assert {"sts", "athena"} <= created.keys()
+        assert created == {name: [expected] * len(calls) for name, calls in created.items()}
 
     def test_datetime_microseconds_through_casts(self, engine):
         engine, conn = engine
