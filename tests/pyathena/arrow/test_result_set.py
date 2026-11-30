@@ -17,7 +17,7 @@ from pyathena.connection import Connection
 from pyathena.error import OperationalError, ProgrammingError
 from pyathena.model import AthenaQueryExecution
 from pyathena.util import RetryConfig
-from tests.pyathena.util import STSResponder, placeholder_connection
+from tests.pyathena.util import STSResponder, placeholder_connection, query_results_response
 
 
 def _csv_result_connection():
@@ -27,22 +27,7 @@ def _csv_result_connection():
         The connection.
     """
     connection = MagicMock()
-    connection.client.get_query_results.return_value = {
-        "ResultSet": {
-            "ResultSetMetadata": {
-                "ColumnInfo": [
-                    {
-                        "Name": "a",
-                        "Type": "integer",
-                        "Precision": 10,
-                        "Scale": 0,
-                        "Nullable": "UNKNOWN",
-                    }
-                ]
-            },
-            "Rows": [],
-        }
-    }
+    connection.client.get_query_results.return_value = query_results_response([("a", "integer")])
     connection.s3_client.head_object.return_value = {"ContentLength": 4}
     return connection
 

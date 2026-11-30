@@ -302,8 +302,8 @@ use the connection's boto3 client and its botocore configuration.
 `s3_filesystem_kwargs` passes keyword arguments to the [`pyarrow.fs.S3FileSystem`](https://arrow.apache.org/docs/python/generated/pyarrow.fs.S3FileSystem.html) that reads the result files.
 Give it to the cursor, in `cursor_kwargs`, or to `execute()`, where it replaces the cursor's value.
 Its keys take precedence over `connect_timeout` and `request_timeout`.
-The region, access key, secret key, and session token come from the connection.
-The result set creates the filesystem when it reads a result file, after the query has run: `region`, `access_key`, `secret_key`, or `session_token` in `s3_filesystem_kwargs` then raises `TypeError`, and PyArrow raises other invalid arguments, such as `role_arn` with the connection's keys.
+The region, access key, secret key, and session token come from the connection, so giving them in `s3_filesystem_kwargs` raises `TypeError`, and PyArrow raises other invalid arguments, such as `role_arn` with the connection's keys.
+Both are raised when the result set creates the filesystem to read a result file, after the query has run.
 A result without a file, such as a failed query, creates no filesystem.
 
 The filesystem does not use the connection's `verify`, `use_ssl`, `s3_config`, or S3 endpoint settings.

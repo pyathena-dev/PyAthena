@@ -33,13 +33,13 @@ _logger = logging.getLogger(__name__)
 class AthenaArrowResultSetMetadataReader(AthenaUnloadResultSetMetadataReader):
     """Reads the metadata of an Arrow result set, and opens the dataset of its Parquet files.
 
-    It owns the pyarrow S3 filesystem of the result files, which uses the
-    region and the credentials of the connection's session, the given timeouts,
-    and the given ``s3_filesystem_kwargs``. An UNLOAD
-    result is described by the schema of the ``ParquetDataset`` of its files,
-    which reads INT96 timestamps at microseconds and has the partition columns
-    of a partitioned UNLOAD. ``AthenaArrowResultSet`` takes the dataset
-    (:meth:`take_parquet_dataset`) and reads its table.
+    It owns the pyarrow S3 filesystem of the result files, which uses the region
+    and the credentials of the connection's session, the given timeouts, and the
+    given ``s3_filesystem_kwargs``. An UNLOAD result is described by the schema of
+    the ``ParquetDataset`` of its files, which reads INT96 timestamps at
+    microseconds and has the partition columns of a partitioned UNLOAD.
+    ``AthenaArrowResultSet`` takes the dataset (:meth:`take_parquet_dataset`) and
+    reads its table.
     """
 
     def __init__(
@@ -132,9 +132,7 @@ class AthenaArrowResultSetMetadataReader(AthenaUnloadResultSetMetadataReader):
     def _create_s3_file_system(self) -> Any:
         """Create a pyarrow ``S3FileSystem`` with the credentials of the connection's session.
 
-        The region and the credentials come from the connection, so the
-        ``s3_filesystem_kwargs`` of the reader cannot give them; its other keyword
-        arguments take precedence over the timeouts.
+        The ``s3_filesystem_kwargs`` of the reader take precedence over the timeouts.
 
         Returns:
             The pyarrow S3 filesystem for reading the query results.
