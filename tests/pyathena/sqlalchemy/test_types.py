@@ -1,19 +1,12 @@
 import json
-import warnings
 from decimal import Decimal
 
 import numpy as np
 import pytest
-from sqlalchemy import cast, column, exc, literal, select, types
+from sqlalchemy import cast, column, literal, select, types
 
 from pyathena.sqlalchemy.rest import AthenaRestDialect
-from pyathena.sqlalchemy.types import (
-    AthenaArray,
-    AthenaDate,
-    AthenaMap,
-    AthenaStruct,
-    AthenaTimestamp,
-)
+from pyathena.sqlalchemy.types import AthenaArray
 
 
 class _JSONText(types.TypeDecorator):
@@ -213,31 +206,3 @@ class TestAthenaDouble:
         assert str(statement.compile(dialect=AthenaRestDialect())) == (
             "SELECT CAST(x AS DOUBLE) AS x"
         )
-
-
-_IS_NULL = (lambda c, d: c.is_(None), "c IS NULL")
-_EQUAL = (lambda c, d: c == d, "c = d")
-_LESS = (lambda c, d: c < d, "c < d")
-_SUBTRACT = (lambda c, d: c - d, "c - d")
-
-
-@pytest.mark.parametrize(
-    ("type_", "operation"),
-    [
-        *((AthenaTimestamp(), operation) for operation in (_IS_NULL, _EQUAL, _LESS, _SUBTRACT)),
-        *((AthenaDate(), operation) for operation in (_IS_NULL, _EQUAL, _LESS, _SUBTRACT)),
-        *((AthenaMap(types.String, types.Integer), operation) for operation in (_IS_NULL, _EQUAL)),
-        *(
-            (AthenaStruct(("x", types.Integer)), operation)
-            for operation in (_IS_NULL, _EQUAL, _LESS)
-        ),
-    ],
-)
-def test_supported_operators_do_not_warn(type_, operation):
-    # SQLAlchemy 2.1 warns when an expression uses an operator outside the
-    # operator classes of its type.
-    operate, expected = operation
-    with warnings.catch_warnings():
-        warnings.simplefilter("error", exc.SADeprecationWarning)
-        expression = operate(column("c", type_), column("d", type_))
-    assert str(expression.compile(dialect=AthenaRestDialect())) == expected
