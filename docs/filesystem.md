@@ -503,7 +503,8 @@ by `open`, and the existence checks of `"xb"`, `mode="create"` and
 `touch(truncate=False)`, send these parameters of the file or the write. A lookup
 whose parameters, over those of `s3_additional_kwargs` and `requester_pays`, are the
 filesystem's own is answered from the cache as a lookup without them, also from cached
-listings, which do not check a customer-provided key; `refresh=True` sends the lookup.
+listings, which check neither a customer-provided key nor `ExpectedBucketOwner`;
+`refresh=True` sends the lookup.
 A lookup with other values uses only the cached results of lookups with the same values,
 not cached listings. HeadBucket sends only `ExpectedBucketOwner`, so a bucket lookup uses
 the cached results of lookups with the same `ExpectedBucketOwner`. The existence checks

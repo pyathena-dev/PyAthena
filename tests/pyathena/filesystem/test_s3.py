@@ -58,6 +58,7 @@ from pyathena.filesystem.s3 import (
     S3FileTarget,
     _handed_over_closes,
 )
+from pyathena.filesystem.s3_cache import S3ListingCache
 from pyathena.filesystem.s3_core import S3Core, S3DeleteBatch, S3MultipartCopyPlan
 from pyathena.filesystem.s3_errors import S3ClientError
 from pyathena.filesystem.s3_executor import S3Executor, S3ThreadPool, _S3Batch, _S3PoolScope
@@ -1588,18 +1589,16 @@ class TestS3FileSystem:
             ("listing", "bucket-other/d", "/"),
         ]
         self._cache(fs, *bucket_entries, *other_entries)
-        # The files that the copies look up.
+        # The files that the copies look up, stored as they are, as _cache()
+        # stores the entries above (a lookup would evict the listings that
+        # do not list it).
         files = [("lookup", S3Path("bucket", "d/key")), ("lookup", S3Path("other", "key"))]
         for _, path in files:
-            fs._listing_cache.put_lookup(
-                path,
-                {},
-                S3Object(
-                    init={"ContentLength": 2, "ETag": '"e"'},
-                    type=S3ObjectType.S3_OBJECT_TYPE_FILE,
-                    bucket=path.bucket,
-                    key=path.key,
-                ),
+            fs.dircache[path.name] = S3Object(
+                init={"ContentLength": 2, "ETag": '"e"'},
+                type=S3ObjectType.S3_OBJECT_TYPE_FILE,
+                bucket=path.bucket,
+                key=path.key,
             )
 
         if operation == "head_bucket":
@@ -3457,11 +3456,22 @@ class TestS3FileSystem:
 
         return {"head_object": head_object, "list_objects_v2": list_objects_v2}
 
+    @pytest.mark.parametrize("with_parameters", [False, True], ids=["plain", "parameters"])
     @pytest.mark.parametrize(
-        ("listing", "key", "size"),
+        ("listing", "key", "etag"),
         [
             pytest.param(
-                lambda fs: fs.ls("s3://bucket/dir", refresh=True), "dir/a", 4, id="ls_changed"
+                lambda fs: fs.ls("s3://bucket/dir", refresh=True),
+                "dir/a",
+                '"a2"',
+                id="ls_changed",
+            ),
+            # The same size: only the ETag tells the objects apart.
+            pytest.param(
+                lambda fs: fs.ls("s3://bucket/dir", refresh=True),
+                "dir/c",
+                '"c2"',
+                id="ls_etag_changed",
             ),
             pytest.param(
                 lambda fs: fs.ls("s3://bucket/dir", refresh=True), "dir/b", None, id="ls_deleted"
@@ -3480,30 +3490,34 @@ class TestS3FileSystem:
                 id="find_deleted",
             ),
             pytest.param(
-                lambda fs: fs.find("s3://bucket", refresh=True), "dir/a", 4, id="find_changed"
+                lambda fs: fs.find("s3://bucket", refresh=True), "dir/a", '"a2"', id="find_changed"
             ),
         ],
     )
-    def test_fresh_listing_evicts_contradicted_lookups(self, listing, key, size):
+    def test_fresh_listing_evicts_contradicted_lookups(self, listing, key, etag, with_parameters):
         # GH-1525: the lookups, with and without lookup parameters, that a
         # fresh listing shows with other values or not at all are not used
         # any more.
         fs = self._make_fs()
-        objects = {"dir/a": (1, '"a"'), "dir/b": (1, '"b"'), "dir/sub/x": (1, '"x"')}
+        objects = {
+            "dir/a": (1, '"a"'),
+            "dir/b": (1, '"b"'),
+            "dir/c": (1, '"c"'),
+            "dir/sub/x": (1, '"x"'),
+        }
         self._record_requests(fs, responses=self._store_responses(objects))
         path = f"s3://bucket/{key}"
-        fs.info(path)
-        fs.info(path, **self.LOOKUP_KWARGS)
+        lookup_kwargs = self.LOOKUP_KWARGS if with_parameters else {}
+        fs.info(path, **lookup_kwargs)
         objects["dir/a"] = (4, '"a2"')
+        objects["dir/c"] = (1, '"c2"')
         del objects["dir/b"], objects["dir/sub/x"]
 
         listing(fs)
-        if size is None:
-            assert not fs.exists(path)
-            assert not fs.exists(path, **self.LOOKUP_KWARGS)
+        if etag is None:
+            assert not fs.exists(path, **lookup_kwargs)
         else:
-            assert fs.info(path).size == size
-            assert fs.info(path, **self.LOOKUP_KWARGS).size == size
+            assert fs.info(path, **lookup_kwargs).etag == etag
 
     def test_fresh_listing_keeps_lookups_that_agree(self):
         fs = self._make_fs()
@@ -3541,9 +3555,21 @@ class TestS3FileSystem:
         assert fs.ls("s3://bucket/dir") == ["bucket/dir/sub"]
         assert requests == []
 
-    def test_empty_listing_evicts_entries_of_the_directory(self):
+    @pytest.mark.parametrize(
+        ("check", "expected"),
+        [
+            pytest.param(lambda fs: fs.isdir("s3://bucket/dir"), False, id="isdir"),
+            pytest.param(lambda fs: fs.ls("s3://bucket"), ["bucket/top"], id="parent_listing"),
+            pytest.param(lambda fs: fs.find("s3://bucket"), ["bucket/top"], id="recursive_above"),
+            pytest.param(lambda fs: fs.find("s3://bucket/dir"), [], id="other_delimiter"),
+            pytest.param(lambda fs: fs.exists("s3://bucket/dir/a"), False, id="lookup_below"),
+        ],
+    )
+    def test_empty_listing_evicts_entries_of_the_directory(self, check, expected):
         # GH-1525: an empty listing shows the directory gone, so the listings
-        # that show it and the entries below it are not used any more.
+        # that show it and the entries below it are not used any more. Each
+        # case checks one of them first, before another request can repair
+        # it.
         fs = self._make_fs()
         objects = {"dir/a": (1, '"a"'), "top": (1, '"t"')}
         self._record_requests(fs, responses=self._store_responses(objects))
@@ -3555,11 +3581,7 @@ class TestS3FileSystem:
 
         with pytest.raises(FileNotFoundError):
             fs.ls("s3://bucket/dir", refresh=True)
-        assert not fs.isdir("s3://bucket/dir")
-        assert fs.ls("s3://bucket") == ["bucket/top"]
-        assert fs.find("s3://bucket") == ["bucket/top"]
-        assert fs.find("s3://bucket/dir") == []
-        assert not fs.exists("s3://bucket/dir/a")
+        assert check(fs) == expected
 
     def test_empty_listing_keeps_upload_prefix_of_directory_bucket(self):
         # GH-1525: a directory bucket lists the key prefix of a multipart
@@ -3599,6 +3621,25 @@ class TestS3FileSystem:
         assert fs.ls(f"s3://{bucket}") == [f"{bucket}/top"]
         assert requests == []
 
+    def test_prefix_found_empty_evicts_listings_of_the_directory(self):
+        # GH-1525: when the probe of info() finds no key below a path, the
+        # directory is gone, as an empty listing shows.
+        fs = self._make_fs()
+        objects = {"dir/x": (1, '"x"'), "top": (1, '"t"')}
+        requests = self._record_requests(fs, responses=self._store_responses(objects))
+        assert fs.ls("s3://bucket") == ["bucket/dir", "bucket/top"]
+        del objects["dir/x"]
+
+        assert not fs.exists("s3://bucket/dir", refresh=True)
+        requests.clear()
+        assert not fs.exists("s3://bucket/dir")
+        assert fs.ls("s3://bucket") == ["bucket/top"]
+        assert [name for name, _ in requests] == [
+            "head_object",
+            "list_objects_v2",
+            "list_objects_v2",
+        ]
+
     @pytest.mark.parametrize("with_parameters", [False, True], ids=["plain", "parameters"])
     @pytest.mark.parametrize("key", ["dir/new", "dir/a"], ids=["created", "changed"])
     def test_lookup_evicts_contradicted_listings(self, with_parameters, key):
@@ -3631,6 +3672,44 @@ class TestS3FileSystem:
         requests.clear()
         assert fs.ls("s3://bucket/dir") == ["bucket/dir/a"]
         assert fs.find("s3://bucket") == ["bucket/dir/a"]
+        assert requests == []
+
+    def test_lookup_evicts_lookup_of_another_version(self):
+        # GH-1525: two current lookups of the same size and ETag that name
+        # other versions describe other objects.
+        fs = self._make_fs()
+        fs.version_aware = True
+        current = ["v1"]
+        requests = self._record_requests(
+            fs,
+            responses={
+                "head_object": lambda request: {
+                    "ContentLength": 2,
+                    "ETag": '"e"',
+                    "VersionId": current[0],
+                }
+            },
+        )
+        assert fs.info("s3://bucket/key").version_id == "v1"
+        current[0] = "v2"
+
+        assert fs.info("s3://bucket/key", refresh=True, **self.LOOKUP_KWARGS).version_id == "v2"
+        requests.clear()
+        assert fs.info("s3://bucket/key").version_id == "v2"
+        assert [name for name, _ in requests] == ["head_object"]
+
+    def test_metadata_lookup_evicts_contradicted_listing(self):
+        # GH-1525: metadata() with only lookup parameters is a lookup, whose
+        # result the cache compares and keeps.
+        fs = self._make_fs()
+        objects = {"dir/a": (1, '"a"')}
+        requests = self._record_requests(fs, responses=self._store_responses(objects))
+        fs.ls("s3://bucket/dir")
+        objects["dir/a"] = (4, '"a2"')
+
+        assert fs.metadata("s3://bucket/dir/a").content_length == 4
+        requests.clear()
+        assert fs.info("s3://bucket/dir/a").size == 4
         assert requests == []
 
     @pytest.mark.parametrize("version_aware", [False, True])
@@ -3723,6 +3802,8 @@ class TestS3FileSystem:
             ("invalidate", False),
             # A listing stored meanwhile that does not list the object.
             ("listed_missing", False),
+            # An empty listing meanwhile, which stores nothing.
+            ("listed_empty", False),
             # An eviction of another bucket.
             ("other_bucket", True),
         ],
@@ -3748,6 +3829,9 @@ class TestS3FileSystem:
                 fs.pipe_file(path, b"aaaa")
             elif change == "invalidate":
                 fs.invalidate_cache(path)
+            elif change == "listed_empty":
+                del objects["dir/a"]
+                assert fs.ls("s3://bucket", refresh=True) == []
             elif change == "listed_missing":
                 del objects["dir/a"]
                 objects["dir/b"] = (1, '"b"')
@@ -3804,6 +3888,59 @@ class TestS3FileSystem:
         requests.clear()
         assert fs.info("s3://bucket/dir/a").size == 4
         assert requests == []
+
+    def test_lookup_stored_while_another_is_compared_is_kept(self):
+        # GH-1525: a lookup whose request was answered first does not
+        # replace one that another call stored while it was being compared.
+        fs = self._make_fs()
+        objects = {"dir/a": (1, '"a"')}
+        self._record_requests(fs, responses=self._store_responses(objects))
+        compare = S3ListingCache._evict_contradicted
+        calls = []
+
+        def compared_then_refreshed(cache, observation):
+            evicted = compare(cache, observation)
+            if not calls:
+                calls.append(observation)
+                objects["dir/a"] = (4, '"a2"')
+                assert fs.info("s3://bucket/dir/a", refresh=True).size == 4
+            return evicted
+
+        with mock.patch.object(S3ListingCache, "_evict_contradicted", compared_then_refreshed):
+            assert fs.info("s3://bucket/dir/a").size == 1
+        assert fs.info("s3://bucket/dir/a").size == 4
+
+    @pytest.mark.parametrize("change", ["listed", "head_bucket"])
+    def test_bucket_listing_answered_before_a_change_is_not_cached(self, change):
+        # GH-1525: a bucket listing answered before another bucket listing,
+        # or before a bucket is found missing, is not cached.
+        fs = self._make_fs()
+        buckets = ["bucket", "gone"]
+        answers = []
+
+        def list_buckets(request):
+            listed = {"Buckets": [{"Name": b} for b in buckets]}
+            if not answers:
+                answers.append(listed)
+                buckets.remove("gone")
+                if change == "listed":
+                    assert fs.ls("", refresh=True) == ["bucket"]
+                else:
+                    assert not fs.exists("s3://gone", refresh=True)
+            return listed
+
+        def head_bucket(request):
+            if request["Bucket"] not in buckets:
+                raise FileNotFoundError(request["Bucket"])
+            return {}
+
+        requests = self._record_requests(
+            fs, responses={"list_buckets": list_buckets, "head_bucket": head_bucket}
+        )
+        fs.ls("")
+        requests.clear()
+        assert not fs.exists("s3://gone")
+        assert [name for name, _ in requests] == ["head_bucket"]
 
     def test_rmdir_deletes_bucket(self):
         fs = self._make_fs()

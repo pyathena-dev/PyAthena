@@ -1456,6 +1456,7 @@ class S3FileSystem(AbstractFileSystem):
 
         # A stopped lookup does not list the keys below the path either.
         raise_if_stopped(f"look up {path.uri}")
+        since = self._listing_cache.generation(path.bucket)
         with self._evicting_stale(S3Path(path.bucket)):
             page = self.core.list_objects_page(
                 path.bucket,
@@ -1464,12 +1465,15 @@ class S3FileSystem(AbstractFileSystem):
                 max_keys=1,
                 **self.core.operation_params("list_objects_v2", lookup_kwargs),
             )
+        directory = S3Object.directory(path.bucket, path.key.rstrip("/") if path.key else None)
         if (page.key_count or 0) > 0 or page.objects or page.common_prefixes:
-            directory = S3Object.directory(path.bucket, path.key.rstrip("/") if path.key else None)
             # Nothing caches the key prefix, and the cached listing of the
             # parent may predate it.
             self._listing_cache.evict_listing_without_directory(path, directory.name)
             return directory
+        if directory.key:
+            # The probe lists the prefix of the directory, which has no keys.
+            self._listing_cache.put_listing(directory.name, "/", [], since)
         raise FileNotFoundError(str(path))
 
     def _find(
@@ -5102,6 +5106,9 @@ class S3FileSystem(AbstractFileSystem):
             path: S3 path (s3://bucket/key) to get metadata for, or an
                 ``S3Path``, whose bucket, key and version are used as they are.
             **kwargs: Additional parameters passed to the HeadObject API.
+                A request with only the lookup parameters of :meth:`info`
+                and ``VersionId`` is a lookup, whose result the listing
+                cache compares with its entries and keeps, as for ``info()``.
 
         Returns:
             S3Metadata, which behaves as a read-only mapping of the
@@ -5114,10 +5121,22 @@ class S3FileSystem(AbstractFileSystem):
             raise ValueError("Cannot get metadata of a bucket.")
         _logger.debug(f"Head object metadata: {s3_path.uri}")
         # A VersionId parameter names the version that is looked up.
-        with self._evicting_stale(
-            s3_path.with_version_id(s3_path.version_id or kwargs.get("VersionId") or None)
-        ):
-            return self.core.head_object(s3_path, **kwargs)
+        looked_up = s3_path.with_version_id(s3_path.version_id or kwargs.get("VersionId") or None)
+        lookup_kwargs = self.core.authorization_params(kwargs)
+        since = self._listing_cache.generation(s3_path.bucket)
+        with self._evicting_stale(looked_up):
+            metadata = self.core.head_object(s3_path, **kwargs)
+        if kwargs.keys() <= {*lookup_kwargs, "VersionId"}:
+            # The request is a lookup, whose result the cache compares and
+            # keeps; other parameters, such as PartNumber or
+            # ResponseContentType, change what it returns.
+            self._listing_cache.put_lookup(
+                looked_up,
+                self._lookup_params(lookup_kwargs, looked_up),
+                S3Object.from_metadata(metadata),
+                since,
+            )
+        return metadata
 
     def getxattr(
         self, path: str | os.PathLike[str] | S3Path, attr_name: str, **kwargs
