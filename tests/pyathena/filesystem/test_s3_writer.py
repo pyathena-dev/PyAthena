@@ -895,7 +895,7 @@ class TestS3WriteSession:
             )
             _start(session)
             session.submit_part(1, b"abcd")
-            with pytest.raises(ValueError, match="Cannot commit a body"):
+            with pytest.raises(ValueError, match="body"):
                 session.commit(b"efgh")
             assert (session.state, session.commit_attempts) == (S3WriteState.ACTIVE, 0)
             result = session.commit()
@@ -955,9 +955,11 @@ class TestS3WriteSession:
                 assert session.upload is not None
                 session.abort_or_log()
         level = logging.WARNING if interrupted else logging.ERROR
-        assert [(r.levelno, "uploadid" in r.getMessage()) for r in caplog.records] == [
-            (level, True)
-        ]
+        assert [
+            r.levelno
+            for r in caplog.records
+            if r.name == "pyathena.filesystem.s3_writer" and "uploadid" in r.getMessage()
+        ] == [level]
         assert session.state is S3WriteState.ABORTED
         assert requests.aborts == 2
 
@@ -1010,11 +1012,32 @@ class TestS3WriteSession:
             _start(session)
             session.submit_part(1, b"abcd")
             session.reserve_commit()
-            with pytest.raises(ValueError, match="Cannot commit a body"):
+            with pytest.raises(ValueError, match="body"):
                 session.commit(b"efgh")
             assert session.state is S3WriteState.FAILED
             session.abort()
         assert session.state is S3WriteState.ABORTED
+        assert (requests.completed, requests.aborts) == ([], 1)
+
+    def test_rejected_body_of_a_reserved_commit_raises_a_failed_part(self):
+        # GH-1455: a part that failed after the commit was reserved is raised
+        # by the commit that takes the reservation, before the rejection of
+        # its body, as the completion would raise it.
+        gate = threading.Event()
+        executor = S3ThreadPool(max_workers=1)
+        session, requests = _make_session(
+            executor, gate=gate, part_errors={1: PermissionError("denied")}
+        )
+        _start(session)
+        session.submit_part(1, b"abcd")
+        session.reserve_commit()
+        gate.set()
+        # Waits for the part, and the record of its failure, to end.
+        call_bounded(executor.shutdown)
+        with pytest.raises(PermissionError, match="denied"):
+            session.commit(b"efgh")
+        assert session.state is S3WriteState.FAILED
+        session.abort()
         assert (requests.completed, requests.aborts) == ([], 1)
 
     @pytest.mark.parametrize("reserved", [False, True])

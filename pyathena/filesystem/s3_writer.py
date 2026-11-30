@@ -431,8 +431,11 @@ class S3WriteSession:
                 operations, by client method name, such as
                 ``create_multipart_upload``, which are sent as given for that
                 operation, so that botocore rejects one that the operation
-                does not accept, under the fields that the core sets itself,
-                such as the checksum algorithm of the upload. They replace
+                does not accept. They must not give the fields that the core
+                sets from the path, the upload and the part, such as
+                ``Bucket``, ``Key``, ``UploadId`` or ``PartNumber``, and
+                yield to those that it sets from the upload, such as its
+                checksum algorithm. They replace
                 ``request_kwargs`` for that operation, whose requests still
                 receive the ``request_kwargs`` of the core that the operation
                 accepts.
@@ -700,8 +703,9 @@ class S3WriteSession:
         """Commit the write.
 
         A write that started no multipart upload is committed with a single
-        PutObject request of ``body``; None or empty bytes send no body, so
-        an empty object is written, as :meth:`S3Core.put_object` writes it.
+        PutObject request of ``body``; None or empty bytes send no body of
+        their own, as with :meth:`S3Core.put_object`, which writes an empty
+        object unless the inherited parameters have ``Body``.
         A write that started one is committed by completing it, once its
         part requests have settled: the first failure among them is raised
         without waiting for the others. A failed or interrupted commit leaves
@@ -748,6 +752,10 @@ class S3WriteSession:
                 else:
                     self._refuse_unless(state, operation="commit")
                 if body and self._multipart:
+                    if reserved:
+                        # The first failure of a request, if any, before the
+                        # error of the caller.
+                        self._refuse_unless(S3WriteState.COMMITTING, operation="commit")
                     raise ValueError(
                         f"Cannot commit a body to {self._path.uri}: the write uploads its "
                         "data as parts of a multipart upload."

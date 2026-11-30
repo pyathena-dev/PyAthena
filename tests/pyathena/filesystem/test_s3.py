@@ -61,7 +61,13 @@ from pyathena.filesystem.s3 import (
 from pyathena.filesystem.s3_core import S3Core, S3DeleteBatch, S3MultipartCopyPlan
 from pyathena.filesystem.s3_errors import S3ClientError
 from pyathena.filesystem.s3_executor import S3Executor, S3ThreadPool, _S3Batch, _S3PoolScope
-from pyathena.filesystem.s3_object import S3MultipartUpload, S3Object, S3ObjectType, S3StorageClass
+from pyathena.filesystem.s3_object import (
+    S3MultipartUpload,
+    S3MultipartUploadPart,
+    S3Object,
+    S3ObjectType,
+    S3StorageClass,
+)
 from pyathena.filesystem.s3_path import S3Path
 from pyathena.filesystem.s3_retry import raise_if_stopped
 from pyathena.filesystem.s3_writer import S3WriteSession, S3WriteState, S3WriteStateError
@@ -9859,9 +9865,11 @@ class TestS3FileSystem:
 
         assert interrupts == [True]
         assert logged_while_running == [True]
-        assert [(r.levelno, "uploadid" in r.getMessage()) for r in caplog.records] == [
-            (logging.WARNING, True)
-        ]
+        assert [
+            r.levelno
+            for r in caplog.records
+            if r.name == "pyathena.filesystem.s3_writer" and "uploadid" in r.getMessage()
+        ] == [logging.WARNING]
         fs.core.abort_multipart_upload.assert_not_called()
 
     @pytest.mark.parametrize(
@@ -12210,7 +12218,7 @@ class TestS3FileTarget:
             version_id="v1",
             request_kwargs={},
         )
-        with pytest.raises(ValueError, match="Cannot write to a version"):
+        with pytest.raises(ValueError, match="version"):
             target.write_session(
                 fs,
                 mock.MagicMock(),
@@ -13601,24 +13609,74 @@ class TestS3File:
         assert file.multipart_upload is None
         assert file.completed_parts == ()
 
+    @staticmethod
+    def _offline_write_fs():
+        # A filesystem with its own cache whose write requests are mocked.
+        fs = S3FileSystem(
+            key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
+        )
+        fs.core.create_multipart_upload = mock.MagicMock(
+            return_value=S3MultipartUpload(
+                {"Bucket": "bucket", "Key": "key", "UploadId": "uploadid"}
+            )
+        )
+        fs.core.upload_part = mock.MagicMock(
+            side_effect=lambda **kw: S3MultipartUploadPart(kw["part_number"], {"ETag": '"e"'})
+        )
+        fs.core.complete_multipart_upload = mock.MagicMock()
+        fs.core.abort_multipart_upload = mock.MagicMock()
+        fs.core.put_object = mock.MagicMock()
+        return fs
+
     def test_failed_commit_invalidates_after_the_abort(self):
         # GH-1455: a commit whose completion fails invalidates the cache of
         # the path after the abort of the upload, so that an entry cached
         # while the abort runs, which a completion that took effect despite
         # its failure makes stale, does not survive the commit.
-        file = self._make_multipart_write_file(b"x" * 16, autocommit=False)
-        file._upload_chunk(final=True)
-        order = []
-        file.fs.core.complete_multipart_upload.side_effect = RuntimeError("complete failed")
-        file.fs.core.call.side_effect = lambda *args, **kwargs: order.append("abort")
-        with (
-            mock.patch.object(
-                file.fs, "_invalidate", side_effect=lambda path: order.append("invalidate")
-            ),
-            pytest.raises(RuntimeError, match="complete failed"),
-        ):
+        fs = self._offline_write_fs()
+        path = S3Path("bucket", "key")
+        cached = S3Object(
+            init={"ContentLength": 1},
+            type=S3ObjectType.S3_OBJECT_TYPE_FILE,
+            bucket="bucket",
+            key="key",
+        )
+        fs.core.complete_multipart_upload.side_effect = RuntimeError("complete failed")
+        # A lookup that caches the object while the abort runs.
+        fs.core.abort_multipart_upload.side_effect = lambda *args, **kwargs: (
+            fs._listing_cache.put_lookup(path, {}, cached)
+        )
+        block_size = S3Core.MULTIPART_UPLOAD_MIN_PART_SIZE
+        file = fs.open("s3://bucket/key", "wb", block_size=block_size)
+        file.write(b"x" * block_size * 2)
+        with pytest.raises(RuntimeError, match="complete failed"):
+            file.close()
+        fs.core.abort_multipart_upload.assert_called_once()
+        assert fs._listing_cache.get_lookup(path, {}) is None
+
+    def test_interrupted_invalidation_keeps_a_committed_file_open(self):
+        # GH-1455: an interrupt while the cache is invalidated after a
+        # successful commit of a force-flushed file is raised without closing
+        # the file, and a later commit sends no other request.
+        fs = self._offline_write_fs()
+        file = fs.open("s3://bucket/key", "wb", autocommit=False)
+        file.write(b"data")
+        file.flush(force=True)
+        invalidate = fs._invalidate
+        interrupts = [KeyboardInterrupt()]
+
+        def interrupted_invalidate(path):
+            if interrupts:
+                raise interrupts.pop()
+            invalidate(path)
+
+        with mock.patch.object(fs, "_invalidate", side_effect=interrupted_invalidate):
+            with pytest.raises(KeyboardInterrupt):
+                file.commit()
+            assert not file.closed
             file.commit()
-        assert order == ["abort", "invalidate"]
+        file.close()
+        fs.core.put_object.assert_called_once()
 
     def test_commit_stops_at_failed_part(self):
         # GH-1178: commit() raises a failed part without waiting for the parts

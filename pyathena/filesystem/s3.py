@@ -5960,7 +5960,7 @@ class S3FileTarget:
         Sends the buffered data with PutObject if the write started no
         multipart upload, and otherwise completes the upload (see
         :meth:`S3WriteSession.commit`). A failure that shows a cached entry
-        to be stale evicts it, and then runs ``on_failure``. Once a commit
+        to be stale evicts it once ``on_failure`` has run. Once a commit
         request has started to be sent since the last invalidation, the
         cache of the path is invalidated last, also when the request fails,
         since a request whose response is lost may have committed the
@@ -5975,18 +5975,20 @@ class S3FileTarget:
                 is raised, such as the abort of the multipart upload.
         """
         path = S3Path(self.bucket, self.key)
-        body = None
-        if buffer is not None and not session.multipart:
-            # None without data, which writes an empty object as well.
-            body = buffer.getvalue() or None
         try:
-            try:
-                with fs._evicting_stale(path):
+            # The eviction after the cleanup, so that an entry cached while
+            # the cleanup runs is evicted too.
+            with fs._evicting_stale(path):
+                try:
+                    body = None
+                    if buffer is not None and not session.multipart:
+                        # None without data, which writes an empty object as well.
+                        body = buffer.getvalue() or None
                     session.commit(body)
-            except BaseException:
-                if on_failure is not None:
-                    on_failure()
-                raise
+                except BaseException:
+                    if on_failure is not None:
+                        on_failure()
+                    raise
         finally:
             if session.commit_attempts != self._invalidated_commit_attempts:
                 # A commit refused, stopped, or ended by a failed part before
@@ -6846,10 +6848,13 @@ class S3File(AbstractBufferedFile):
         # A failed commit closes the file without the buffer, which a failed
         # write cannot commit again; for a multipart upload, it holds only
         # the data of the last part.
+        session = cast(S3WriteSession, self._session)
         self._target.commit(
             self.fs,
-            cast(S3WriteSession, self._session),
-            self.buffer,
+            session,
+            # A multipart upload has its data in its parts; the buffer, which
+            # the error of a failed commit would keep, is not passed.
+            None if session.multipart else self.buffer,
             on_failure=self._close_without_commit,
         )
 

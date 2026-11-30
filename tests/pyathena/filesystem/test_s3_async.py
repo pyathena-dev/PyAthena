@@ -6153,21 +6153,25 @@ class TestAioS3StreamedFile:
         # a failed completion aborts the upload before the cache of the path
         # is invalidated.
         block_size = S3Core.MULTIPART_UPLOAD_MIN_PART_SIZE
-        order = []
+        cache = fs._sync_fs._listing_cache
+        path = S3Path("bucket", "key")
+        cached = S3Object(
+            init={"ContentLength": 1},
+            type=S3ObjectType.S3_OBJECT_TYPE_FILE,
+            bucket="bucket",
+            key="key",
+        )
         fs.core.complete_multipart_upload = mock.MagicMock(side_effect=OSError("complete failed"))
+        # A lookup that caches the object while the abort runs.
         fs.core.abort_multipart_upload = mock.MagicMock(
-            side_effect=lambda *args, **kwargs: order.append("abort")
+            side_effect=lambda *args, **kwargs: cache.put_lookup(path, {}, cached)
         )
         f = await fs.open_async("s3://bucket/key", "wb", block_size=block_size)
         await f.write(b"a" * block_size * 2)
-        with (
-            mock.patch.object(
-                fs._sync_fs, "_invalidate", side_effect=lambda path: order.append("invalidate")
-            ),
-            pytest.raises(OSError, match="complete failed"),
-        ):
+        with pytest.raises(OSError, match="complete failed"):
             await await_bounded(f.close())
-        assert order == ["abort", "invalidate"]
+        fs.core.abort_multipart_upload.assert_called_once()
+        assert cache.get_lookup(path, {}) is None
 
     @pytest.mark.asyncio
     async def test_close_cancelled_before_final_flush_aborts(self, fs):
