@@ -10,6 +10,7 @@ from collections import UserString
 from datetime import date, datetime
 from decimal import Decimal
 from enum import Enum
+from unittest.mock import MagicMock
 
 import pytest
 from sqlalchemy import (
@@ -1072,6 +1073,12 @@ class TestAthenaStatementCompiler:
         table_ = Table("events", MetaData(), Column("id", Integer))
         statement = select(table_.c.id).with_hint(table_, hint)
         assert self._compile_sql(statement).endswith("\nFROM events")
+
+    def test_hint_that_only_passes_isinstance_is_not_read(self):
+        # A mock that isinstance() takes for a str is not read as a hint.
+        alias = Table("events", MetaData(), Column("id", Integer)).alias("a")
+        statement = update(alias).values(id=1).with_hint(MagicMock(spec=str))
+        assert self._compile_sql(statement).startswith("UPDATE events AS a ")
 
     def test_time_travel_hint_of_dml_target_aliased_by_hook(self):
         # A compiler hook that renders a DML target table with an alias. The
