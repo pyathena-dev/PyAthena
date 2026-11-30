@@ -1306,6 +1306,8 @@ class S3FileSystem(AbstractFileSystem):
 
         Raises:
             FileNotFoundError: If the path does not exist.
+            ValueError: If the path is not an S3 path, or a version ID is
+                given with a bucket path.
         """
         return self._info_entry(path, **kwargs).copy()
 
@@ -2042,14 +2044,9 @@ class S3FileSystem(AbstractFileSystem):
 
     @classmethod
     def _strip_protocol(cls, path):
-        """Remove the protocol and the trailing slashes from a path, as fsspec does.
+        """Remove the protocol and the trailing slashes from a path.
 
-        As :meth:`S3Path.strip_protocol` with the protocols of the class:
-        one protocol is removed, also when fsspec chains it as ``s3::``, a
-        path that starts with two raises ``ValueError``, and the slashes that
-        end a version ID are kept, so that ``s3://bucket/key?versionId=v1/``
-        names the version ``v1/``, also when fsspec reopens a file of that
-        version by its path.
+        As :meth:`S3Path.strip_protocol` with the protocols of the class.
 
         Args:
             path: The path, an ``os.PathLike``, or a list of them.

@@ -13,6 +13,7 @@ import os
 import re
 from collections.abc import Collection, Iterable
 from dataclasses import dataclass, replace
+from functools import cache
 from glob import has_magic
 from re import Pattern
 from typing import ClassVar
@@ -90,7 +91,10 @@ class S3Path:
     _NAME_PATTERN: ClassVar[Pattern[str]] = re.compile(rf"\A{_NAME}", re.DOTALL)
     # A path with one of the default protocols, or without one.
     PATTERN: ClassVar[Pattern[str]] = re.compile(
-        r"(^s3://|^s3a://|^s3::|^s3a::|^)" + _NAME,
+        "("
+        + "".join(f"^{re.escape(p)}{sep}|" for p in PROTOCOLS for sep in ("://", "::"))
+        + "^)"
+        + _NAME,
         re.DOTALL,
     )
 
@@ -114,7 +118,7 @@ class S3Path:
             )
 
     @classmethod
-    def parse(cls, path: str, protocols: str | Iterable[str] = PROTOCOLS) -> S3Path:
+    def parse(cls, path: str, protocols: str | tuple[str, ...] = PROTOCOLS) -> S3Path:
         """Parse a string into an S3 path.
 
         One protocol is removed from the string, as :meth:`remove_protocol`
@@ -134,13 +138,14 @@ class S3Path:
                 protocols.
         """
         match = cls._NAME_PATTERN.match(cls.remove_protocol(path, protocols))
-        # A version ID query is read only after a key.
+        # A version ID query is read only after a key. __post_init__() also
+        # rejects a version without a key; this check reports the string.
         if not match or (match.group("version_id") and not match.group("key")):
             raise ValueError(f"Invalid S3 path format {path}.")
         return cls(match.group("bucket"), match.group("key"), match.group("version_id"))
 
     @classmethod
-    def remove_protocol(cls, path: str, protocols: str | Iterable[str] = PROTOCOLS) -> str:
+    def remove_protocol(cls, path: str, protocols: str | tuple[str, ...] = PROTOCOLS) -> str:
         """Remove the protocol from the start of a path string.
 
         At most one protocol is removed, written with ``://`` (``s3://``) or,
@@ -158,20 +163,24 @@ class S3Path:
             ValueError: If another of the protocols follows the one removed,
                 as in ``s3://s3://bucket/key``, which names no bucket.
         """
-        prefixes = tuple(f"{p}{sep}" for p in cls._protocols(protocols) for sep in ("://", "::"))
-        name = next((path[len(p) :] for p in prefixes if path.startswith(p)), path)
-        if name != path and name.startswith(prefixes):
-            raise ValueError(f"Invalid S3 path format {path}.")
-        return name
+        prefixes = cls._protocol_prefixes(protocols)
+        for prefix in prefixes:
+            if path.startswith(prefix):
+                name = path[len(prefix) :]
+                if name.startswith(prefixes):
+                    raise ValueError(f"Invalid S3 path format {path}.")
+                return name
+        return path
 
     @classmethod
-    def strip_protocol(cls, path: str, protocols: str | Iterable[str] = PROTOCOLS) -> str:
+    def strip_protocol(cls, path: str, protocols: str | tuple[str, ...] = PROTOCOLS) -> str:
         """Remove the protocol and the trailing slashes from a path string, as fsspec does.
 
         The protocol is removed as :meth:`remove_protocol` removes it. Unlike
         fsspec, the slashes that end a version ID are kept (see
         :meth:`split_trailing_separators`), so that
-        ``s3://bucket/key?versionId=v1/`` names the version ``v1/``.
+        ``s3://bucket/key?versionId=v1/`` names the version ``v1/``, also
+        when fsspec reopens a file of that version by its path.
 
         Args:
             path: The path string.
@@ -205,7 +214,7 @@ class S3Path:
         return cls.split_version_id(name)[0].rpartition("/")[0]
 
     @classmethod
-    def unstrip_protocol(cls, name: str, protocols: str | Iterable[str] = PROTOCOLS) -> str:
+    def unstrip_protocol(cls, name: str, protocols: str | tuple[str, ...] = PROTOCOLS) -> str:
         """Add the protocol to a path string, as fsspec's ``unstrip_protocol()`` does.
 
         A path that starts with one of the protocols keeps it, written with
@@ -220,7 +229,7 @@ class S3Path:
         Returns:
             The path with a protocol.
         """
-        protos = cls._protocols(protocols)
+        protos = (protocols,) if isinstance(protocols, str) else protocols
         for protocol in protos:
             if name.startswith(f"{protocol}://"):
                 return name
@@ -229,16 +238,19 @@ class S3Path:
         return f"{protos[0]}://{name}"
 
     @staticmethod
-    def _protocols(protocols: str | Iterable[str]) -> tuple[str, ...]:
-        """Return the protocols as a tuple, as fsspec gives a class one or several.
+    @cache
+    def _protocol_prefixes(protocols: str | tuple[str, ...]) -> tuple[str, ...]:
+        """Return the prefixes that start a path with one of the protocols.
 
         Args:
-            protocols: A protocol or several.
+            protocols: A protocol, or several, as fsspec gives a class one or
+                several.
 
         Returns:
-            The protocols.
+            Each protocol followed by ``://`` and by ``::``.
         """
-        return (protocols,) if isinstance(protocols, str) else tuple(protocols)
+        protos = (protocols,) if isinstance(protocols, str) else protocols
+        return tuple(f"{p}{sep}" for p in protos for sep in ("://", "::"))
 
     @classmethod
     def of(cls, path: str | S3Path) -> S3Path:
@@ -317,23 +329,6 @@ class S3Path:
         if name != path and cls.has_version_id(name):
             return path, ""
         return name, path[len(name) :]
-
-    @classmethod
-    def version_separators(cls, path: str) -> str:
-        """Return the trailing slashes of a path string that end its version ID.
-
-        See :meth:`split_trailing_separators`.
-
-        Args:
-            path: The path string.
-
-        Returns:
-            The trailing slashes, or ``""`` if the path ends in no slash or
-            in the slashes of a directory.
-        """
-        if not path.endswith("/") or cls.split_trailing_separators(path)[1]:
-            return ""
-        return path[len(path.rstrip("/")) :]
 
     @classmethod
     def is_glob(cls, path: str) -> bool:
@@ -484,6 +479,9 @@ class S3Path:
 
         Returns:
             The path with the version ID.
+
+        Raises:
+            ValueError: If the path has no key and a version ID is given.
         """
         return replace(self, version_id=version_id)
 

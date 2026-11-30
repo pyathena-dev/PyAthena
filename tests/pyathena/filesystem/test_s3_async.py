@@ -926,7 +926,9 @@ class TestAioS3FileSystem:
     def test_doubled_protocol_paths(self, tmp_path, call, transaction):
         # GH-1491: as in S3FileSystem, a path that starts with two protocols
         # raises ValueError before any request.
-        (tmp_path / "src").write_bytes(b"a")
+        local = tmp_path / "local"
+        local.mkdir()
+        (local / "src").write_bytes(b"a")
         fs = AioS3FileSystem(
             key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
         )
@@ -936,8 +938,8 @@ class TestAioS3FileSystem:
             pytest.raises(ValueError, match="Invalid S3 path format s3://s3://bucket/"),
             fs.transaction if transaction else contextlib.nullcontext(),
         ):
-            call(fs, doubled_s3_uri, tmp_path)
-        assert (requests, sorted(store), [f.name for f in tmp_path.iterdir()]) == (
+            call(fs, doubled_s3_uri, local)
+        assert (requests, sorted(store), [f.name for f in local.iterdir()]) == (
             [],
             before,
             ["src"],
