@@ -1230,6 +1230,7 @@ Athena `Float` uses 32-bit REAL values; use `Double` for 64-bit floating-point e
 
 Typed SQLAlchemy SELECT expressions use a JSON transport projection to preserve nested values and strings containing commas, quotes, whitespace, or the word `null`.
 Scalar leaves for supported Athena table types are decoded according to the declared type, preserving decimal precision, dates, timestamps, and binary values.
+A floating-point leaf is converted as a column of its declared type is: with `asdecimal=True`, it becomes a `Decimal` rounded to the type's `decimal_return_scale`, 10 digits by default for `Float` and `Double`.
 SQL predicates and intermediate subqueries still operate on native arrays.
 Arrays with unknown (`NullType`) elements keep the cursor's native conversion instead of using typed transport.
 For ordered typed ARRAY results, use SQLAlchemy column expressions.

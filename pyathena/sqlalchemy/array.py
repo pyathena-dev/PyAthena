@@ -437,8 +437,12 @@ class _ArrayValueProcessor:
             return value if isinstance(value, bool) else value.lower() == "true"
         if isinstance(type_, types.Integer):
             return int(value)
-        # SQLAlchemy 2.1 no longer makes Float a subclass of Numeric.
-        if isinstance(type_, (types.Numeric, types.Float)):
+        # Before SQLAlchemy 2.1, Float is a subclass of Numeric, so check it first.
+        if isinstance(type_, types.Float):
+            processor = type_.dialect_impl(self.dialect).result_processor(self.dialect, None)
+            value = float(value)
+            return processor(value) if processor else value
+        if isinstance(type_, types.Numeric):
             return Decimal(value) if type_.asdecimal else float(value)
         if isinstance(type_, (types.DateTime, AthenaTimestamp)):
             return value if isinstance(value, datetime) else datetime.fromisoformat(value)
