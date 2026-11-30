@@ -17,6 +17,7 @@ from pyathena.connection import Connection
 from pyathena.error import OperationalError, ProgrammingError
 from pyathena.model import AthenaQueryExecution
 from pyathena.util import RetryConfig
+from tests.pyathena.util import STSResponder
 
 
 class TestAthenaArrowResultSet:
@@ -172,8 +173,8 @@ class TestAthenaArrowResultSetMetadataReader:
     ):
         """The pyarrow filesystem reads with the credentials of the connection's session.
 
-        No AWS calls; the profiles come from temporary config files, and the role
-        assumption is mocked.
+        No AWS calls; the profiles come from temporary config files, and the
+        role's STS request is answered locally.
         """
         process = tmp_path / "credential_process.py"
         process.write_text(
@@ -186,16 +187,16 @@ class TestAthenaArrowResultSetMetadataReader:
             f'[profile process]\ncredential_process = "{sys.executable}" "{process}"\n'
         )
         monkeypatch.setenv("AWS_CONFIG_FILE", str(config))
-        role_credentials = {
-            "AccessKeyId": "ROLEKEY",
-            "SecretAccessKey": "secret",
-            "SessionToken": "token",
-            "Expiration": datetime.now(UTC) + timedelta(hours=1),
-        }
-        with patch.object(Connection, "_assume_role", return_value=role_credentials):
-            connection = Connection(
-                region_name="us-east-1", s3_staging_dir="s3://bucket/path/", **connection_kwargs
-            )
+        assumes_role = "role_arn" in connection_kwargs
+        sts = STSResponder([("ROLEKEY", datetime.now(UTC) + timedelta(hours=1))])
+        if assumes_role:
+            connection_kwargs = {**connection_kwargs, "botocore_session": sts.botocore_session}
+        connection = Connection(
+            region_name="us-east-1", s3_staging_dir="s3://bucket/path/", **connection_kwargs
+        )
+        if assumes_role:
+            # The profile's credentials sign the AssumeRole request.
+            assert sts.signed_with == ["PROCESSKEY"]
         with connection:
             fs = AthenaArrowResultSetMetadataReader(
                 connection, MagicMock(), RetryConfig()
