@@ -998,26 +998,44 @@ class TestS3Core:
         assert len(pages) == 2
         stubber.assert_no_pending_responses()
 
-    @pytest.mark.parametrize("encoded", [False, True])
-    def test_list_objects_page_decodes_keys(self, encoded):
-        # GH-1529: with an explicit EncodingType="url", botocore leaves the keys
-        # and prefixes that S3 encoded, and the page holds them decoded, as
-        # botocore decodes them when it sets the encoding itself. Without it,
-        # a key that looks encoded is kept as it is.
-        core, stubber = _make_core()
-        params = {"EncodingType": "url"} if encoded else {}
+    @pytest.mark.parametrize(
+        ("given_to", "echoed", "decoded"),
+        [
+            (None, False, False),
+            ("call", True, True),
+            ("core", True, True),
+            # A store that ignores the encoding returns the keys themselves.
+            ("call", False, False),
+        ],
+    )
+    def test_list_objects_page_decodes_keys(self, given_to, echoed, decoded):
+        # GH-1529: with an explicit EncodingType="url", given to the call or in
+        # the core's request_kwargs, botocore leaves the keys and prefixes
+        # that S3 encoded, and the page holds them decoded when the response
+        # echoes the encoding. Otherwise a key that looks encoded is kept.
+        if given_to == "core":
+            core, stubber = _make_core(request_kwargs={"EncodingType": "url"})
+        else:
+            core, stubber = _make_core()
+        params = {"EncodingType": "url"} if given_to == "call" else {}
         stubber.add_response(
             "list_objects_v2",
             {
                 "Contents": [{"Key": "d/a%20b%2B%25"}],
                 "CommonPrefixes": [{"Prefix": "d/s+t/"}],
                 "KeyCount": 2,
+                **({"EncodingType": "url"} if echoed else {}),
             },
-            {"Bucket": "bucket", "Prefix": "d/", "Delimiter": "/", **params},
+            {
+                "Bucket": "bucket",
+                "Prefix": "d/",
+                "Delimiter": "/",
+                **({"EncodingType": "url"} if given_to else {}),
+            },
         )
         with stubber:
             page = core.list_objects_page("bucket", prefix="d/", delimiter="/", **params)
-        expected = (["d/a b+%"], ["d/s t/"]) if encoded else (["d/a%20b%2B%25"], ["d/s+t/"])
+        expected = (["d/a b+%"], ["d/s t/"]) if decoded else (["d/a%20b%2B%25"], ["d/s+t/"])
         assert ([o.key for o in page.objects], [p.prefix for p in page.common_prefixes]) == (
             expected
         )
@@ -1041,8 +1059,10 @@ class TestS3Core:
             "list_multipart_uploads",
             {
                 "Uploads": [{"Key": "a%20b%2B%25", "UploadId": "u1"}],
+                "CommonPrefixes": [{"Prefix": "s+t/"}],
                 "IsTruncated": True,
                 "NextKeyMarker": "a%20b%2B%25",
+                "EncodingType": "url",
             },
             {"Bucket": bucket, "EncodingType": "url"},
         )
@@ -1055,6 +1075,7 @@ class TestS3Core:
             pages = list(core.list_multipart_uploads(bucket, EncodingType="url"))
         stubber.assert_no_pending_responses()
         assert [u.key for u in pages[0].uploads] == ["a b+%"]
+        assert [c.prefix for c in pages[0].common_prefixes] == ["s t/"]
 
     @pytest.mark.parametrize("given_to", ["call", "core"])
     def test_list_object_versions_sends_decoded_key_marker(self, given_to):
@@ -1073,9 +1094,11 @@ class TestS3Core:
             {
                 "Versions": [{"Key": "a%20b%2B%25", "VersionId": "v1"}],
                 "DeleteMarkers": [{"Key": "c%2Bd", "VersionId": "m1"}],
+                "CommonPrefixes": [{"Prefix": "s+t/"}],
                 "IsTruncated": True,
                 "NextKeyMarker": "a%20b%2B%25",
                 "NextVersionIdMarker": "v1",
+                "EncodingType": "url",
             },
             {"Bucket": "bucket", "Prefix": "", "EncodingType": "url"},
         )
@@ -1096,6 +1119,7 @@ class TestS3Core:
         # GH-1529: the keys of the versions and delete markers are decoded too.
         assert [v.key for v in pages[0].versions] == ["a b+%"]
         assert [m.key for m in pages[0].delete_markers] == ["c+d"]
+        assert [c.prefix for c in pages[0].common_prefixes] == ["s t/"]
 
     def test_list_multipart_uploads_from_markers(self):
         # The iterator starts at the given markers and then follows the pages.

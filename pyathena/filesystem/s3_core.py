@@ -1712,43 +1712,44 @@ class S3Core:
 
     def _decode_listing(
         self,
-        response: Mapping[str, Any],
+        response: dict[str, Any],
         params: Mapping[str, Any],
         *entries: tuple[str, str],
         markers: Sequence[str] = (),
-    ) -> Mapping[str, Any]:
-        """Decode the fields of a listing that S3 URL-encoded for ``EncodingType="url"``.
+    ) -> dict[str, Any]:
+        """Decode the fields of a listing that S3 encoded for an explicit ``EncodingType="url"``.
 
-        botocore decodes them only when it sets ``EncodingType`` itself; with
-        an explicit one, given to the call or in ``request_kwargs``, S3
-        encodes the keys, prefixes and key markers, and the pages would hold
-        them encoded. They are decoded as botocore decodes them, so that the
-        pages hold the keys themselves and a next key marker is sent as the
-        key it names.
+        botocore decodes the listings of objects and versions only when it
+        sets ``EncodingType`` itself, and never those of uploads. With an
+        explicit one, given to the call or in ``request_kwargs``, a response
+        that echoes ``EncodingType="url"`` has its keys, prefixes and key
+        markers encoded; they are decoded in place with ``unquote_plus``, as
+        botocore decodes them, so that the page holds the keys themselves
+        and a next key marker is sent as the key it names. A response that
+        does not echo the encoding, such as that of a store that ignores it,
+        is left as it is.
 
         Args:
-            response: The response of the listing.
+            response: The parsed response of the listing, which this call owns.
             params: The request parameters of the call.
             *entries: The ``(list, field)`` pairs to decode, such as
                 ``("Contents", "Key")``.
             markers: The top-level fields to decode, such as ``NextKeyMarker``.
 
         Returns:
-            The response, or a copy with the fields decoded.
+            The response.
         """
-        if {**self._request_kwargs, **params}.get("EncodingType") != "url":
+        explicit = {**self._request_kwargs, **params}.get("EncodingType") == "url"
+        if not explicit or response.get("EncodingType") != "url":
             return response
-        decoded = dict(response)
         for name in markers:
-            if decoded.get(name):
-                decoded[name] = unquote_plus(decoded[name])
+            if response.get(name):
+                response[name] = unquote_plus(response[name])
         for name, member in entries:
-            if name in decoded:
-                decoded[name] = [
-                    {**entry, member: unquote_plus(entry[member])} if member in entry else entry
-                    for entry in decoded[name]
-                ]
-        return decoded
+            for entry in response.get(name, []):
+                if member in entry:
+                    entry[member] = unquote_plus(entry[member])
+        return response
 
     def list_objects_page(
         self,
@@ -1771,7 +1772,8 @@ class S3Core:
             **params: Additional request parameters, sent as given.
 
         Returns:
-            The page.
+            The page. With an explicit ``EncodingType="url"``, the keys and
+            common prefixes that S3 encoded are decoded.
         """
         request: dict[str, Any] = {"Bucket": bucket, "Prefix": prefix}
         if delimiter is not None:
@@ -1851,7 +1853,8 @@ class S3Core:
             **params: Additional request parameters, sent as given.
 
         Returns:
-            The page.
+            The page. With an explicit ``EncodingType="url"``, the keys,
+            common prefixes and next key marker that S3 encoded are decoded.
         """
         request: dict[str, Any] = {"Bucket": bucket, "Prefix": prefix}
         if delimiter is not None:
@@ -1895,8 +1898,9 @@ class S3Core:
         Yields:
             The pages, until one is not truncated or has no key marker. With
             ``EncodingType="url"``, in ``params`` or in the core's
-            ``request_kwargs``, S3 encodes the next key marker as it encodes
-            the keys, and it is decoded before it is sent again.
+            ``request_kwargs``, the pages hold the keys and next key marker
+            decoded (see :meth:`list_object_versions_page`), and the marker
+            is sent as the key it names.
 
         Raises:
             TypeError: If ``params`` has ``KeyMarker`` or ``VersionIdMarker``,
@@ -1940,7 +1944,10 @@ class S3Core:
             **params: Additional request parameters, sent as given.
 
         Returns:
-            The page.
+            The page. With an explicit ``EncodingType="url"``, the keys and
+            common prefixes that S3 encoded are decoded, and the next key
+            marker of a general purpose bucket; a directory bucket's, which
+            S3 obfuscates, is kept as given.
 
         Raises:
             FileNotFoundError: If the bucket does not exist.

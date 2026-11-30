@@ -8892,6 +8892,7 @@ class TestS3FileSystem:
                 {"Key": "a+b.bak", "VersionId": "v2", "IsLatest": True},
             ],
             "IsTruncated": False,
+            "EncodingType": "url",
         }
 
         actual = fs.object_version_info("s3://bucket/a b", EncodingType="url")

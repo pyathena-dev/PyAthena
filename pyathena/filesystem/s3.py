@@ -5001,8 +5001,11 @@ class S3FileSystem(AbstractFileSystem):
             # choice is the same with and without them.
             versions.extend(page.delete_markers)
         # The core decodes the keys of an explicit EncodingType="url".
-        keys = [v.key for v in versions]
-        if s3_path.key and not s3_path.key.endswith("/") and s3_path.key in keys:
+        if (
+            s3_path.key
+            and not s3_path.key.endswith("/")
+            and any(v.key == s3_path.key for v in versions)
+        ):
             selected = [v for v in versions if v.key == s3_path.key]
         else:
             prefix = s3_path.subtree_prefix
