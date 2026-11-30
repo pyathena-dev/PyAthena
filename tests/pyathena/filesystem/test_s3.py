@@ -3735,8 +3735,8 @@ class TestS3FileSystem:
         )
         _, requests = serve_s3_keys(fs, {"key"})
         fs.get_mapper("s3::")["bucket/key"]
-        assert [(name, r["Bucket"], r["Key"], r.get("VersionId")) for name, r in requests] == [
-            ("get_object", "bucket", "key", None)
+        assert [(name, r["Bucket"], r["Key"], "VersionId" in r) for name, r in requests] == [
+            ("get_object", "bucket", "key", False)
         ]
 
     @pytest.mark.parametrize("protocol", [("other", "s3", "s3a"), "s3a"])
@@ -3762,8 +3762,8 @@ class TestS3FileSystem:
         first = protocol if isinstance(protocol, str) else protocol[0]
         requests.clear()
         fs.get_mapper(f"{first}::")["bucket/key"]
-        assert [(name, r["Bucket"], r["Key"]) for name, r in requests] == [
-            ("get_object", "bucket", "key")
+        assert [(name, r["Bucket"], r["Key"], "VersionId" in r) for name, r in requests] == [
+            ("get_object", "bucket", "key", False)
         ]
 
     def test_parent_of_subclass_root_marker(self):
