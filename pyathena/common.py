@@ -1292,7 +1292,6 @@ class BaseCursor(metaclass=ABCMeta):
         else:
             query = self._formatter.format(operation, cast(dict[str, Any] | None, parameters))
             execution_parameters = None
-        _logger.debug(query)
         return query, execution_parameters
 
     def _prepare_unload(
@@ -1323,15 +1322,13 @@ class BaseCursor(metaclass=ABCMeta):
                 single quote, which Athena removes from the UNLOAD
                 destination.
         """
-        if not getattr(self, "_unload", False):
-            query, execution_parameters = self._prepare_query(
-                operation, parameters, options.paramstyle
-            )
-            return query, execution_parameters, None
-        s3_staging_dir = options.s3_staging_dir or self._s3_staging_dir
-        if not s3_staging_dir:
+        unload = getattr(self, "_unload", False)
+        s3_staging_dir = (options.s3_staging_dir or self._s3_staging_dir) if unload else None
+        if unload and not s3_staging_dir:
             raise ProgrammingError("If the unload option is used, s3_staging_dir is required.")
         query, execution_parameters = self._prepare_query(operation, parameters, options.paramstyle)
+        if not s3_staging_dir:
+            return query, execution_parameters, None
         query, unload_location = self._formatter.wrap_unload(
             query,
             s3_staging_dir=s3_staging_dir,
@@ -1407,6 +1404,7 @@ class BaseCursor(metaclass=ABCMeta):
         Returns:
             The request parameters.
         """
+        _logger.debug(query)
         return self._build_start_query_execution_request(
             query=query,
             work_group=options.work_group,

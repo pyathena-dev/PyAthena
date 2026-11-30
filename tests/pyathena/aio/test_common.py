@@ -18,7 +18,6 @@ from pyathena.aio.pandas.cursor import AioPandasCursor
 from pyathena.aio.polars.cursor import AioPolarsCursor
 from pyathena.aio.s3fs.cursor import AioS3FSCursor
 from pyathena.error import OperationalError, ProgrammingError
-from pyathena.formatter import DefaultParameterFormatter
 from pyathena.pandas.result_set import PandasDataFrameIterator
 from pyathena.util import RetryConfig, retry_api_call
 from tests.pyathena.util import EVENT_TIMEOUT, ThrottledOperation, retried
@@ -232,10 +231,7 @@ class TestWithAsyncFetch:
     @pytest.mark.parametrize("cursor_class", _ALL_CURSOR_CLASSES)
     async def test_execute_closes_previous_result_set_off_event_loop(self, cursor_class):
         cursor = cursor_class(
-            connection=MagicMock(),
-            converter=None,
-            formatter=DefaultParameterFormatter(),
-            retry_config=None,
+            connection=MagicMock(), converter=None, formatter=MagicMock(), retry_config=None
         )
         cursor.result_set, closes = _result_set_closing_after_loop_responds()
         cursor._execute_query = AsyncMock(side_effect=OperationalError("stop"))
@@ -249,10 +245,7 @@ class TestWithAsyncFetch:
     @pytest.mark.parametrize("cursor_class", _ALL_CURSOR_CLASSES)
     async def test_execute_cancelled_during_close_leaves_cursor_reset(self, cursor_class):
         cursor = cursor_class(
-            connection=MagicMock(),
-            converter=None,
-            formatter=DefaultParameterFormatter(),
-            retry_config=None,
+            connection=MagicMock(), converter=None, formatter=MagicMock(), retry_config=None
         )
         closing = threading.Event()
         released = threading.Event()
@@ -285,10 +278,7 @@ class TestWithAsyncFetch:
         try:
             blocker = loop.run_in_executor(None, busy.wait, EVENT_TIMEOUT)
             cursor = cursor_class(
-                connection=MagicMock(),
-                converter=None,
-                formatter=DefaultParameterFormatter(),
-                retry_config=None,
+                connection=MagicMock(), converter=None, formatter=MagicMock(), retry_config=None
             )
             closed = threading.Event()
             result_set = MagicMock(is_closed=False)
