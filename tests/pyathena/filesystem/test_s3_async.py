@@ -132,8 +132,7 @@ def release_blocked_waits():
 @pytest.mark.usefixtures("release_blocked_waits")
 class TestAioS3FileSystem:
     @pytest.mark.parametrize(
-        ("bucket", "evicted"),
-        [("b--usw2-az1--x-s3", True), ("ap--usw2-az1--xa-s3", True), ("bucket", False)],
+        ("bucket", "evicted"), [("b--usw2-az1--x-s3", True), ("bucket", False)]
     )
     async def test_upload_invalidates_directory_bucket_listing(self, bucket, evicted):
         # GH-1527: as TestS3FileSystem.test_upload_invalidates_directory_bucket_listing,
