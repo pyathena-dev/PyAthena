@@ -1319,7 +1319,8 @@ class BaseCursor(metaclass=ABCMeta):
             ProgrammingError: If UNLOAD is enabled without a staging directory,
                 if the formatter rejects the query or its parameters, or if
                 the UNLOAD destination contains a single quote, which Athena
-                removes from it.
+                removes from it. Other exceptions of the formatter, such as
+                ``KeyError`` for a missing parameter, propagate.
         """
         unload = getattr(self, "_unload", False)
         s3_staging_dir = (options.s3_staging_dir or self._s3_staging_dir) if unload else None
@@ -1372,7 +1373,8 @@ class BaseCursor(metaclass=ABCMeta):
         Args:
             operation: SQL query string.
             parameters: Query parameters.
-            options: The execution options.
+            options: The execution options, used as given, or None for the
+                defaults.
 
         Returns:
             The query execution ID.
@@ -1381,9 +1383,12 @@ class BaseCursor(metaclass=ABCMeta):
             KeyboardInterrupt: If interrupted while starting the query; see
                 ``_start_execution()``.
             ProgrammingError: If the formatter rejects the query or its parameters.
+                Other exceptions of the formatter, such as ``KeyError`` for a
+                missing parameter, propagate.
             DatabaseError: If the ``StartQueryExecution`` request fails.
         """
-        options = ExecuteOptions.resolve(options)
+        if options is None:
+            options = ExecuteOptions()
         query, execution_parameters = self._prepare_query(operation, parameters, options.paramstyle)
         return self._execute_query(query, execution_parameters, options=options)
 

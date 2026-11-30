@@ -48,7 +48,8 @@ class AioBaseCursor(BaseCursor):
         Args:
             operation: SQL query string.
             parameters: Query parameters.
-            options: The execution options.
+            options: The execution options, used as given, or None for the
+                defaults.
 
         Returns:
             The query execution ID.
@@ -57,9 +58,12 @@ class AioBaseCursor(BaseCursor):
             asyncio.CancelledError: If the task is cancelled while starting the
                 query; see ``_start_execution()``.
             ProgrammingError: If the formatter rejects the query or its parameters.
+                Other exceptions of the formatter, such as ``KeyError`` for a
+                missing parameter, propagate.
             DatabaseError: If the ``StartQueryExecution`` request fails.
         """
-        options = ExecuteOptions.resolve(options)
+        if options is None:
+            options = ExecuteOptions()
         query, execution_parameters = self._prepare_query(operation, parameters, options.paramstyle)
         return await self._execute_query(query, execution_parameters, options=options)
 

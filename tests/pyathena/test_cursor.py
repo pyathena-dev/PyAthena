@@ -1,4 +1,5 @@
 import contextlib
+import dataclasses
 import random
 import re
 import string
@@ -1439,6 +1440,24 @@ class TestCursor:
             cache_size=10,
             cache_expiration_time=100,
         )
+
+    def test_execute_merges_options_once(self, offline_connection):
+        """GH-1506: the options of execute() are merged once, as in every cursor."""
+        merges = []
+
+        @dataclasses.dataclass(frozen=True)
+        class CountingOptions(ExecuteOptions):
+            def merge(self, **overrides):
+                merges.append(overrides)
+                return super().merge(**overrides)
+
+        with (
+            offline_connection.cursor() as cursor,
+            answered_requests(offline_connection.client),
+            pytest.raises(OperationalError),
+        ):
+            cursor.execute("SELECT 1", options=CountingOptions())
+        assert len(merges) == 1
 
     @pytest.mark.usefixtures("aws_test_schema")
     def test_connection_level_callback(self):
