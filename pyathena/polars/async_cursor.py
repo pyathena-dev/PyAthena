@@ -343,12 +343,10 @@ class AsyncPolarsCursor(AsyncCursor):
             paramstyle=paramstyle,
             result_set_type_hints=result_set_type_hints,
         )
-        operation, unload_location = self._prepare_unload(operation, options.s3_staging_dir)
-        query_id = self._execute(
-            operation,
-            parameters=parameters,
-            options=options,
+        query, execution_parameters, unload_location = self._prepare_unload(
+            operation, parameters, options
         )
+        query_id = self._execute_query(query, execution_parameters, options=options)
         return (
             query_id,
             self._submit_result_set(

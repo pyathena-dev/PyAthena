@@ -5,6 +5,7 @@
 #
 # SPDX-License-Identifier: MIT
 
+import re
 import textwrap
 from datetime import UTC, date, datetime
 from decimal import Decimal
@@ -12,6 +13,7 @@ from decimal import Decimal
 import pytest
 
 from pyathena.error import ProgrammingError
+from pyathena.formatter import Formatter, _trino_quoted_identifier
 
 # A value whose single quote must not be allowed to terminate the string
 # literal. Trino and Athena do not treat a backslash as an escape character
@@ -601,3 +603,23 @@ class TestDefaultParameterFormatter:
 def test_backslash_before_quote_stays_literal_in_trino_statement(formatter):
     # A backslash is not an escape character in Trino/Presto; it stays literal.
     assert formatter.format("SELECT %(v)s", {"v": "a\\'b"}) == "SELECT 'a\\''b'"
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        ('a"b', '"a""b"'),
+        ("it's 100%", '"it\'s 100%"'),
+        ("a.b", '"a.b"'),
+    ],
+)
+def test_trino_quoted_identifier(value, expected):
+    assert _trino_quoted_identifier(value) == expected
+
+
+def test_wrap_unload_returns_the_destination_as_written():
+    # The statement quotes the destination, and the reader gets it unquoted.
+    operation, location = Formatter.wrap_unload("SELECT 1", "s3://bucket/it's 100%/")
+    assert re.fullmatch(r"s3://bucket/it's 100%/unload/\d{8}/[0-9a-f-]{36}/", location)
+    suffix = location.removeprefix("s3://bucket/it's 100%/")
+    assert f"TO 's3://bucket/it''s 100%/{suffix}'" in operation

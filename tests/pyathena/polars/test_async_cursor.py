@@ -305,7 +305,7 @@ class TestAsyncPolarsCursor:
                 retry_config=RetryConfig(),
                 **cursor_kwargs,
             ) as cursor,
-            patch.object(AsyncPolarsCursor, "_execute", return_value="query_id"),
+            patch.object(AsyncPolarsCursor, "_execute_query", return_value="query_id"),
             patch.object(AsyncPolarsCursor, "_poll", return_value=query_execution),
             patch.object(cursor, "_result_set_class") as result_set_class,
         ):

@@ -43,10 +43,7 @@ class AioBaseCursor(BaseCursor):
         *,
         options: ExecuteOptions | None = None,
     ) -> str:
-        """Start a query execution, or find a previous one to reuse.
-
-        A query with execution parameters (``qmark``) always starts a new
-        execution.
+        """Format a query, then start it or find a previous execution to reuse.
 
         Args:
             operation: SQL query string.
@@ -63,7 +60,36 @@ class AioBaseCursor(BaseCursor):
             DatabaseError: If the ``StartQueryExecution`` request fails.
         """
         options = ExecuteOptions.resolve(options)
-        query, request = self._build_execute_request(operation, parameters, options)
+        query, execution_parameters = self._prepare_query(operation, parameters, options.paramstyle)
+        return await self._execute_query(query, execution_parameters, options=options)
+
+    @override
+    async def _execute_query(  # type: ignore[override]
+        self,
+        query: str,
+        execution_parameters: list[str] | None,
+        *,
+        options: ExecuteOptions,
+    ) -> str:
+        """Start a formatted query, or find a previous execution to reuse.
+
+        A query with execution parameters (``qmark``) always starts a new
+        execution.
+
+        Args:
+            query: The formatted query, which is sent as is.
+            execution_parameters: The execution parameters (``qmark``), or None.
+            options: The resolved execution options.
+
+        Returns:
+            The query execution ID.
+
+        Raises:
+            asyncio.CancelledError: If the task is cancelled while starting the
+                query; see ``_start_execution()``.
+            DatabaseError: If the ``StartQueryExecution`` request fails.
+        """
+        request = self._build_execute_request(query, execution_parameters, options)
         query_id = None
         # Athena does not return the ExecutionParameters of earlier executions,
         # so the cache cannot tell which parameters an execution ran with (#941).
