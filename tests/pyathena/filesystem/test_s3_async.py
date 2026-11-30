@@ -3029,15 +3029,22 @@ class TestAioS3FileSystem:
         assert ended == ["bucket/b"]
 
     @pytest.mark.asyncio
-    async def test_batch_second_cancellation_stops_wait(self):
+    @pytest.mark.parametrize("pending", [False, True])
+    async def test_batch_second_cancellation_stops_wait(self, pending):
         # GH-1456: a second cancellation of a batch stops its wait for the
-        # running calls, and the error that such a call raises when it ends
-        # later is retrieved, so that asyncio does not report it as never
-        # retrieved.
+        # running calls, also when the first was requested before the batch
+        # started, and the error that such a call raises when it ends later
+        # is retrieved, so that asyncio does not report it as never
+        # retrieved. A pending cancellation needs the call to start before
+        # the batch waits, as with an eager task factory.
+        if pending and not hasattr(asyncio, "eager_task_factory"):
+            pytest.skip("eager tasks need Python 3.12")
         fs = AioS3FileSystem(client=mock_client(), skip_instance_cache=True)
         started, stopping, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+        calls = []
 
         async def pipe_file(path, value, **kwargs):
+            calls.append(asyncio.current_task())
             started.set()
             try:
                 await asyncio.sleep(EVENT_TIMEOUT)
@@ -3046,28 +3053,59 @@ class TestAioS3FileSystem:
                 await release.wait()
                 raise ValueError("cleanup failed") from None
 
+        async def batch():
+            if pending:
+                asyncio.current_task().cancel()
+            await fs._pipe({"s3://bucket/a": b"a"})
+
         fs._pipe_file = pipe_file
         loop = asyncio.get_running_loop()
+        handler, factory = loop.get_exception_handler(), loop.get_task_factory()
         reported = []
         loop.set_exception_handler(lambda _, context: reported.append(context))
         try:
-            task = asyncio.ensure_future(fs._pipe({"s3://bucket/a": b"a"}))
+            if pending:
+                loop.set_task_factory(asyncio.eager_task_factory)
+            task = loop.create_task(batch())
+            loop.set_task_factory(factory)
             await await_bounded(started.wait())
-            (call,) = asyncio.all_tasks() - {asyncio.current_task(), task}
-            task.cancel()
+            if not pending:
+                task.cancel()
             await await_bounded(stopping.wait())
             task.cancel()
             with pytest.raises(asyncio.CancelledError):
                 await await_bounded(task)
+            (call,) = calls
             assert not call.done()
             release.set()
             await wait_until(call.done)
+            calls.clear()
             del call
             gc.collect()
             await asyncio.sleep(0)
         finally:
-            loop.set_exception_handler(None)
+            release.set()
+            loop.set_task_factory(factory)
+            loop.set_exception_handler(handler)
         assert reported == []
+
+    @pytest.mark.asyncio
+    async def test_batch_call_cancelled_from_outside(self):
+        # GH-1456: a call that is cancelled other than by its batch fails the
+        # batch with its own cancellation, which keeps its message.
+        fs = AioS3FileSystem(client=mock_client(), skip_instance_cache=True)
+        calls = []
+
+        async def pipe_file(path, value, **kwargs):
+            calls.append(asyncio.current_task())
+            await asyncio.sleep(EVENT_TIMEOUT)
+
+        fs._pipe_file = pipe_file
+        task = asyncio.ensure_future(fs._pipe({"s3://bucket/a": b"a"}))
+        await wait_until(lambda: calls)
+        calls[0].cancel("the reason")
+        with pytest.raises(asyncio.CancelledError, match="the reason"):
+            await await_bounded(task)
 
     @pytest.mark.asyncio
     @pytest.mark.skipif(

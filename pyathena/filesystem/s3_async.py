@@ -797,11 +797,15 @@ class AioS3FileSystem(AsyncFileSystem):
                         # Ended as it was created, as with an eager task
                         # factory: taken before another task starts.
                         break
-                try:
-                    done, _ = await asyncio.wait(running, return_when=asyncio.FIRST_COMPLETED)
-                except asyncio.CancelledError:
-                    cancellations += 1
-                    raise
+                # The tasks that have ended are taken before the event loop
+                # runs the others again.
+                done = {t for t in running if t.done()}
+                if not done:
+                    try:
+                        done = (await asyncio.wait(running, return_when=asyncio.FIRST_COMPLETED))[0]
+                    except asyncio.CancelledError:
+                        cancellations += 1
+                        raise
                 for task in sorted(done, key=running.__getitem__):
                     if task.cancelled():
                         # Raises the cancellation of the task, with its message.
@@ -1105,7 +1109,7 @@ class AioS3FileSystem(AsyncFileSystem):
                 if not isfilelike(lp):
                     os.makedirs(os.path.dirname(cast(str, lp)), exist_ok=True)
 
-        async def get_file(rp: str | S3Path, lp: Any, **file_kwargs: Any) -> Any:
+        async def get_file(rp: str | S3Path, lp: Any, /, **file_kwargs: Any) -> Any:
             """Download a pair, or create the directory that the check found.
 
             Args:
@@ -1248,7 +1252,7 @@ class AioS3FileSystem(AsyncFileSystem):
                 A function that returns the coroutine of the wrapped transfer.
             """
 
-            async def transfer_pair(label1: Any, label2: Any, **transfer_kwargs: Any) -> Any:
+            async def transfer_pair(label1: Any, label2: Any, /, **transfer_kwargs: Any) -> Any:
                 """Transfer the pair, whose branch the labels name.
 
                 Args:
@@ -1315,10 +1319,9 @@ class AioS3FileSystem(AsyncFileSystem):
                 request.
         """
         limit = self._sync_fs._batch_limit(batch_size)
-        items, mapping = self._sync_fs._pipe_items(path, value)
-        if not mapping:
-            # As fsspec's _pipe() passes it, with its protocol.
-            items = [(stringify_path(path), value)]
+        # A single path as given, with its protocol, as fsspec's _pipe()
+        # passes it.
+        items, _ = self._sync_fs._pipe_items(path, value)
         concurrency = min(limit, len(items))
         pipe_kwargs = self._sync_fs._batch_kwargs(concurrency, kwargs)
 
