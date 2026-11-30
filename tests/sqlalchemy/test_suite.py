@@ -1308,12 +1308,18 @@ class TrueDivTest(_TrueDivTest):
         # Athena reads the literal text "5.02797279921331664759" as DOUBLE and
         # rejects an integer literal outside BIGINT, such as 38 digits.
         _RAW_LITERALS_ATHENA_CANNOT_READ = frozenset(
-            ["5.02797279921331664759", "30000000000000000000000000000000000000"]
+            [
+                ("5.02797279921331664759", "0.71828182845904523537"),
+                (
+                    "30000000000000000000000000000000000000",
+                    "10000000000000000000000000000000000000",
+                ),
+            ]
         )
 
         @functools.wraps(_TrueDivTest.test_truediv_divisor)
         def test_truediv_divisor(self, **kwargs):
             # SQLAlchemy's combinations also pass exclusion arguments.
-            if kwargs["left"] in self._RAW_LITERALS_ATHENA_CANNOT_READ:
+            if (kwargs["left"], kwargs["right"]) in self._RAW_LITERALS_ATHENA_CANNOT_READ:
                 pytest.skip("Athena cannot read this literal_column() text as DECIMAL.")
             super().test_truediv_divisor(**kwargs)
