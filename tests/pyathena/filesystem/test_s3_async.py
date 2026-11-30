@@ -5568,7 +5568,7 @@ class TestAioS3StreamedFile:
                 assert not close.done()
                 release.set()
                 # An interrupt ends the event loop, and the task that it hits.
-                interrupt(loop.run_until_complete, write)
+                interrupt(loop.run_until_complete, asyncio.wait({write}, timeout=EVENT_TIMEOUT))
                 done, _ = loop.run_until_complete(asyncio.wait({close}, timeout=EVENT_TIMEOUT))
                 assert done
                 # The outcomes depend on where the interrupt hit; retrieved,
@@ -5581,6 +5581,61 @@ class TestAioS3StreamedFile:
             finally:
                 release.set()
                 loop.close()
+
+        assert interrupt_each_opcode(AioS3StreamedFile._end_walk, case) > 0
+
+    def test_cancelled_write_interrupted_while_releasing_is_not_committed(self):
+        # GH-1546: a write cancelled while a close waits for it, and
+        # interrupted while its cleanup releases the record that the close
+        # waits for, is not committed: the write is sealed before the release.
+        block_size = S3Core.MULTIPART_UPLOAD_MIN_PART_SIZE
+
+        def case(interrupt):
+            fs = AioS3FileSystem(client=mock_client(), skip_instance_cache=True)
+            core = fs._sync_fs.core
+            release = threading.Event()
+
+            def upload_part(**kwargs):
+                if kwargs["part_number"] == 1:
+                    release.wait(EVENT_TIMEOUT)
+                return S3MultipartUploadPart(kwargs["part_number"], {"ETag": '"e"'})
+
+            core.create_multipart_upload = mock.MagicMock(
+                return_value=S3MultipartUpload(
+                    {"Bucket": "bucket", "Key": "key", "UploadId": "uploadid"}
+                )
+            )
+            core.upload_part = mock.MagicMock(side_effect=upload_part)
+            core.complete_multipart_upload = mock.MagicMock()
+            core.abort_multipart_upload = mock.MagicMock()
+            core.operation_params = mock.MagicMock(side_effect=lambda method, params: dict(params))
+            loop = asyncio.new_event_loop()
+            try:
+                f = loop.run_until_complete(
+                    fs.open_async("s3://bucket/key", "wb", block_size=block_size, max_workers=1)
+                )
+                loop.run_until_complete(f.write(b"a" * block_size))
+                # Waits for part 1 before it submits part 2.
+                write = loop.create_task(f.write(b"b" * block_size))
+                close = loop.create_task(f.close())
+                loop.run_until_complete(asyncio.sleep(0.1))
+                release.set()
+                write.cancel()
+                # An interrupt ends the event loop, and the task that it hits.
+                interrupt(loop.run_until_complete, asyncio.wait({write}, timeout=EVENT_TIMEOUT))
+                done, _ = loop.run_until_complete(asyncio.wait({close}, timeout=EVENT_TIMEOUT))
+                assert done
+                # The outcomes depend on where the interrupt hit; retrieved,
+                # since run_until_complete() never returns for a task that
+                # an interrupt ended.
+                for task in (write, close):
+                    if task.done() and not task.cancelled():
+                        task.exception()
+            finally:
+                release.set()
+                loop.close()
+            core.complete_multipart_upload.assert_not_called()
+            core.abort_multipart_upload.assert_called_once()
 
         assert interrupt_each_opcode(AioS3StreamedFile._end_walk, case) > 0
 

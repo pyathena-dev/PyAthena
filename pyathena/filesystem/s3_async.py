@@ -2965,8 +2965,10 @@ class AioS3StreamedFile(AbstractAsyncStreamedFile):
     def _flush_in_progress(self) -> asyncio.Future[None] | None:
         """Return the end of the flush in progress that uploads the buffer, if any.
 
-        A record whose flush has ended without releasing it, as when an
-        interrupt ended its task, is released here.
+        A record whose flush no longer runs is released here: one of the
+        calling task, whose flush has failed or which an interrupt has ended,
+        after the write is sealed (see :meth:`_seal`), as its buffer may have
+        been partly submitted; and one whose task an interrupt has ended.
 
         Returns:
             The future that the flush resolves when it ends, or None.
@@ -2974,6 +2976,12 @@ class AioS3StreamedFile(AbstractAsyncStreamedFile):
         if self._walk is None:
             return None
         walk, task = self._walk
+        if task is asyncio.current_task():
+            # Sealed first, so that an interrupt of the release cannot let a
+            # final flush upload the buffer again.
+            self._seal()
+            self._end_walk(walk)
+            return None
         if task is not None and task.done():
             self._end_walk(walk)
             return None
@@ -3074,11 +3082,10 @@ class AioS3StreamedFile(AbstractAsyncStreamedFile):
             return
         if closing is not None:
             discard = close == self._discard_and_drain
-            if self._walk is not None and self._walk[1] is asyncio.current_task():
-                # A flush of this task, which has failed or which an interrupt
-                # has ended, no longer runs; released, so that the owner, which
-                # waits for it, does not wait for this close.
-                self._end_walk(self._walk[0])
+            # Releases a flush of this task, which has failed or which an
+            # interrupt has ended, so that the owner, which waits for it, does
+            # not wait for this close.
+            self._flush_in_progress()
             if discard:
                 self._seal()
             self._close_requested = True
