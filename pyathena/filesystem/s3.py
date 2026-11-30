@@ -970,7 +970,7 @@ class S3FileSystem(AbstractFileSystem):
         else:
             s3_path = S3Path.parse(path)
             key = s3_path.key
-            if key and s3_path.version_id:
+            if s3_path.version_id:
                 files = self._ls_version(s3_path, refresh=refresh)
             elif versions:
                 files = self._ls_object_versions(path)
@@ -1317,7 +1317,7 @@ class S3FileSystem(AbstractFileSystem):
         prefix = kwargs.pop("prefix", "")
         refresh = kwargs.pop("refresh", False)
 
-        if s3_path.key and s3_path.version_id:
+        if s3_path.version_id:
             return [(f, path) for f in self._ls_version(s3_path, refresh=refresh)]
         return self._find_under(
             S3Object.directory(s3_path.bucket, s3_path.key),
@@ -1954,7 +1954,9 @@ class S3FileSystem(AbstractFileSystem):
             The sorted matching paths.
 
         Raises:
-            ValueError: If ``maxdepth`` is less than 1.
+            ValueError: If ``maxdepth`` is less than 1, or a path with a
+                version ID is not an S3 path, such as a bucket path with a
+                version.
             FileNotFoundError: If nothing matches.
         """
         # The expansion is sorted by name; a name of two paths is returned once.
@@ -1993,12 +1995,17 @@ class S3FileSystem(AbstractFileSystem):
             as the first of them.
 
         Raises:
-            ValueError: If ``maxdepth`` is less than 1.
+            ValueError: If ``maxdepth`` is less than 1, or a path with a
+                version ID is not an S3 path, such as a bucket path with a
+                version.
             FileNotFoundError: If nothing matches.
         """
         if maxdepth is not None and maxdepth < 1:
             raise ValueError("maxdepth must be at least 1")
         versions, others = self._split_version_paths(path)
+        for p in versions:
+            # A version ID query is read only after a key.
+            S3Path.parse(p)
         # Insertion-ordered set of the names and the paths that they name.
         out: dict[tuple[str, str | S3Path], None] = {
             (p, p): None for p in versions if not recursive or self.exists(p)
@@ -2063,7 +2070,7 @@ class S3FileSystem(AbstractFileSystem):
             names.add(name)
 
         for p in paths:
-            if not assume_literal and has_magic(p):
+            if not assume_literal and S3Path.is_glob(p):
                 matches = cast(
                     dict[str, S3Object], self.glob(p, maxdepth=maxdepth, detail=True, **kwargs)
                 )
@@ -4702,7 +4709,7 @@ class S3FileSystem(AbstractFileSystem):
             raise ValueError(f"ACL not in {self.core.BUCKET_ACLS}.")
         if s3_path.key and acl not in self.core.OBJECT_ACLS:
             raise ValueError(f"ACL not in {self.core.OBJECT_ACLS}.")
-        if recursive and not (s3_path.key and s3_path.version_id):
+        if recursive and not s3_path.version_id:
             found = self._find_paths(path, withdirs=False)
             items: list[tuple[str | S3Path, bool]] = [(target, False) for _, target in found]
             name = self._strip_protocol(path)
