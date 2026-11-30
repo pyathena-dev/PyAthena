@@ -33,7 +33,7 @@ from sqlalchemy import (
     text,
     types,
 )
-from sqlalchemy.engine.url import make_url
+from sqlalchemy.engine.url import URL, make_url
 from sqlalchemy.ext.compiler import compiles
 from sqlalchemy.sql import literal, literal_column, operators
 from sqlalchemy.sql.compiler import FROM_LINTING
@@ -1137,10 +1137,30 @@ class TestAthenaDDLCompiler:
         ddl = str(CreateTable(table).compile(engine))
         assert f"LOCATION '{expected}'" in ddl
 
-    def test_create_table_without_base_location_raises(self, monkeypatch):
-        monkeypatch.delenv("AWS_ATHENA_S3_STAGING_DIR", raising=False)
+    @pytest.mark.parametrize(
+        ("query", "env_s3_staging_dir"),
+        [
+            ({"work_group": "wg"}, None),
+            ({"work_group": "wg", "s3_staging_dir": ""}, "s3://bucket/env/"),
+        ],
+        ids=["no_staging_dir", "empty_staging_dir"],
+    )
+    def test_create_table_without_base_location_raises(
+        self, monkeypatch, query, env_s3_staging_dir
+    ):
+        # An empty staging directory, which a URL object can give, disables the
+        # environment variable.
+        if env_s3_staging_dir is None:
+            monkeypatch.delenv("AWS_ATHENA_S3_STAGING_DIR", raising=False)
+        else:
+            monkeypatch.setenv("AWS_ATHENA_S3_STAGING_DIR", env_s3_staging_dir)
         engine = create_engine(
-            "awsathena+rest://athena.us-west-2.amazonaws.com/shared?work_group=wg"
+            URL.create(
+                "awsathena+rest",
+                host="athena.us-west-2.amazonaws.com",
+                database="shared",
+                query=query,
+            )
         )
         table = Table("events", MetaData(), Column("id", Integer))
         with pytest.raises(exc.CompileError):

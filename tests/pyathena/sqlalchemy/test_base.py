@@ -771,6 +771,85 @@ class TestAthenaDialect:
             engine.dispose()
         assert "LOCATION 's3://handler-first/shared/events/'" in ddl
 
+    def test_create_table_takes_arguments_of_initializing_connection(self, monkeypatch):
+        # A connection that the dialect creates while another initializes it, as a
+        # concurrent one can, does not change the arguments that DDL takes.
+        monkeypatch.delenv("AWS_ATHENA_S3_STAGING_DIR", raising=False)
+        engine = create_engine(
+            "awsathena+rest://access_key:secret_key@athena.us-west-2.amazonaws.com/shared"
+            "?s3_staging_dir=s3%3A%2F%2Furl-bucket%2F",
+            connect_args={"location": "s3://args-location/"},
+        )
+
+        @sqlalchemy.event.listens_for(engine.pool, "first_connect")
+        def connect_another(dbapi_connection, connection_record):
+            _, arguments = engine.dialect.create_connect_args(engine.url)
+            engine.dialect.connect(**arguments, location="s3://other-location/").close()
+
+        table = Table("events", MetaData(), Column("id", types.Integer))
+        try:
+            with engine.connect():
+                pass
+            ddl = str(CreateTable(table).compile(engine))
+        finally:
+            engine.dispose()
+        assert "LOCATION 's3://args-location/shared/events/'" in ddl
+
+    def test_create_table_ignores_arguments_of_rejected_connection(self, monkeypatch):
+        # A first connection that fails to initialize the dialect leaves no DDL
+        # options; a retry with a connection that the dialect did not create
+        # keeps the URL's.
+        monkeypatch.delenv("AWS_ATHENA_S3_STAGING_DIR", raising=False)
+        engine = create_engine(
+            "awsathena+rest://access_key:secret_key@athena.us-west-2.amazonaws.com/shared"
+            "?s3_staging_dir=s3%3A%2F%2Furl-bucket%2F&location=s3%3A%2F%2Furl-location%2F"
+        )
+        attempts = []
+
+        @sqlalchemy.event.listens_for(engine, "do_connect")
+        def connect(dialect, connection_record, cargs, cparams):
+            attempts.append(None)
+            if len(attempts) == 1:
+                cparams["location"] = "s3://rejected-location/"
+                return None
+            return placeholder_connection(schema_name="shared")
+
+        @sqlalchemy.event.listens_for(engine.pool, "first_connect")
+        def reject_first(dbapi_connection, connection_record):
+            if len(attempts) == 1:
+                raise OperationalError("rejected")
+
+        table = Table("events", MetaData(), Column("id", types.Integer))
+        try:
+            with pytest.raises(sqlalchemy.exc.OperationalError):
+                engine.connect()
+            with engine.connect():
+                pass
+            ddl = str(CreateTable(table).compile(engine))
+        finally:
+            engine.dispose()
+        assert "LOCATION 's3://url-location/shared/events/'" in ddl
+
+    def test_create_connect_args_keeps_first_connection_arguments(self, monkeypatch):
+        # Building connection arguments again, as a caller of the public
+        # create_connect_args() does, keeps those that DDL took from the first
+        # connection.
+        monkeypatch.delenv("AWS_ATHENA_S3_STAGING_DIR", raising=False)
+        engine = create_engine(
+            "awsathena+rest://access_key:secret_key@athena.us-west-2.amazonaws.com/shared"
+            "?s3_staging_dir=s3%3A%2F%2Furl-bucket%2F",
+            connect_args={"location": "s3://args-location/"},
+        )
+        table = Table("events", MetaData(), Column("id", types.Integer))
+        try:
+            with engine.connect():
+                pass
+            engine.dialect.create_connect_args(engine.url)
+            ddl = str(CreateTable(table).compile(engine))
+        finally:
+            engine.dispose()
+        assert "LOCATION 's3://args-location/shared/events/'" in ddl
+
     def test_create_table_with_creator_ignores_connect_args(self, monkeypatch):
         # SQLAlchemy does not pass connect_args to creator=, and neither does the
         # DDL take them: its options come from the URL.

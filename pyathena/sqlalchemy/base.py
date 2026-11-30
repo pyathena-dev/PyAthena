@@ -291,8 +291,10 @@ class AthenaDialect(DefaultDialect):
             name for name in self._URL_ENGINE_OPTIONS if name in kwargs
         )
         # The cursor options of the engine's first connection, read in
-        # initialize().
+        # initialize(), and the connections that connect() creates until then
+        # with their arguments, by connection identity.
         self._connected = False
+        self._connection_arguments: dict[int, tuple[Any, dict[str, Any]]] = {}
         self._connection_s3_staging_dir: str | None = None
         self._connection_catalog_name: str | None = None
 
@@ -380,22 +382,22 @@ class AthenaDialect(DefaultDialect):
         ):
             self.use_insertmanyvalues = strtobool(use_insertmanyvalues)
         # The DDL compiler reads the URL's options until the engine connects,
-        # and the first connection's from then on (see connect()). A copy, so
-        # that neither driver dialects, which call this method and then add to
-        # the returned dict, nor SQLAlchemy versions that update it with
+        # and the first connection's from then on (see initialize()). A copy,
+        # so that neither driver dialects, which call this method and then add
+        # to the returned dict, nor SQLAlchemy versions that update it with
         # connect_args change it.
-        self._connect_options = dict(opts)
+        if not self._connected:
+            self._connect_options = dict(opts)
         return opts
 
     @override
     def connect(self, *cargs: Any, **cparams: Any) -> DBAPIConnection:
         # SQLAlchemy passes the URL's options merged with connect_args and with
-        # the changes of do_connect event handlers. A connection that the
-        # dialect does not create, such as one that creator= returns, leaves
-        # the URL's.
+        # the changes of do_connect event handlers. initialize() takes those
+        # of the connection that it initializes the dialect with.
         connection = super().connect(*cargs, **cparams)
         if not self._connected:
-            self._connect_options = cparams
+            self._connection_arguments[id(connection)] = (connection, cparams)
         return connection
 
     @staticmethod
@@ -411,13 +413,20 @@ class AthenaDialect(DefaultDialect):
         # override, also when creator= or a do_connect handler returns a
         # connection that differs from the connection options. They are read
         # first, so that a connection without them changes no dialect state.
+        # The DDL options are the arguments that connect() created the
+        # connection with; one that the dialect did not create, such as one
+        # that creator= returns, leaves the URL's.
         raw_connection = self._raw_connection(connection)
         s3_staging_dir = self._cursor_option(raw_connection, "s3_staging_dir") or None
         catalog_name = self._cursor_option(raw_connection, "catalog_name")
+        created = self._connection_arguments.pop(id(raw_connection.dbapi_connection), None)
         super().initialize(connection)
         self._connection_s3_staging_dir = s3_staging_dir
         self._connection_catalog_name = catalog_name
+        if created is not None:
+            self._connect_options = created[1]
         self._connected = True
+        self._connection_arguments.clear()
 
     @property
     def default_s3_staging_dir(self) -> str | None:
@@ -426,9 +435,10 @@ class AthenaDialect(DefaultDialect):
         It is the first connection's once the engine has connected. Before
         that, it comes from the ``s3_staging_dir`` option of the connection
         URL, else from the ``AWS_ATHENA_S3_STAGING_DIR`` environment variable,
-        and an empty string disables it; ``connect_args`` apply from the first
-        connection. A dialect without connection options, such as one that no
-        engine created or a mock engine's, has none.
+        and an empty string, which a ``URL`` object can give, disables it;
+        ``connect_args`` apply from the first connection. A dialect without
+        connection options, such as one that no engine created or a mock
+        engine's, has none.
 
         Returns:
             The staging directory, or ``None`` when there is none.

@@ -229,7 +229,7 @@ location
   This includes a connection that `creator=` or a `do_connect` event handler returns.
   Before the engine first connects, it comes from the `s3_staging_dir` option of the connection string, otherwise the `AWS_ATHENA_S3_STAGING_DIR` environment variable when the statement is compiled.
   `<schema>` is the table's schema after the connection's `schema_translate_map` execution option is applied; for a table left without one, or mapped to `None`, it is the default schema described in [Reflection and identifiers](#reflection-and-identifiers).
-  Before the engine first connects, a table left without a schema uses the database of the connection string, or `default` when that is not set.
+  Before the engine first connects, a table left without a schema uses the `schema_name` query parameter of the connection string, otherwise its database, or `default` when neither is set.
   Except for [Amazon S3 Tables](#amazon-s3-tables), which take no location, compiling `CREATE TABLE` raises `CompileError` when neither `location` nor an S3 staging directory is available.
 
   value: s3://bucket/path/to/
@@ -391,7 +391,7 @@ Write `%` as `%%`, which is `%25%25` when url encoded.
 Dicts given as `serdeproperties` or `tblproperties` in `connect_args` are quoted like the table options.
 
 Table options given in `connect_args` apply once the engine has connected: DDL then uses the options that the dialect passed to the engine's first connection, including changes that a `do_connect` event handler makes to them.
-A statement compiled before the engine connects uses the options of the connection string, as does an engine given `creator=` or `pool=`, or one whose `do_connect` event handler returns the connection.
+A statement compiled before the engine connects uses the options of the connection string, as does an engine given `creator=` or `pool=`, or one whose `do_connect` event handler returns a connection that the dialect did not create.
 
 With the `no_parameters` execution option, the cursor does not format the statement.
 Write `%` once in these strings; a `%` in a dict key or value, a comment, or a location reaches Athena doubled.
