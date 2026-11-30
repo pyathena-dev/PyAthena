@@ -2667,7 +2667,7 @@ class AioS3StreamedFile(AbstractAsyncStreamedFile):
         self._session: S3WriteSession | None = None
         if mode != "rb":
             self._session = target.write_session(
-                fs._sync_fs, self._requests, block_size=block_size, max_workers=self.max_workers
+                fs.core, self._requests, block_size=block_size, max_workers=self.max_workers
             )
         if target.appended is not None:
             if target.append_data is not None:
@@ -3237,7 +3237,7 @@ class AioS3StreamedFile(AbstractAsyncStreamedFile):
                 self.fs._invalidate_upload_listings(path)
                 if self.append_block:
                     for part_number, range_ in self._target.iter_append_copies(
-                        self.fs._sync_fs, session
+                        self.fs.core, session
                     ):
                         # The part copies count toward max_workers, as the
                         # parts do.

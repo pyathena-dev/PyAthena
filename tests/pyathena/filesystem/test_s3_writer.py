@@ -858,7 +858,7 @@ class TestS3WriteSession:
         ("multipart", "body", "puts", "completed"),
         [
             (False, None, [None], []),
-            (False, b"", [b""], []),
+            (False, b"", [None], []),
             (False, b"data", [b"data"], []),
             (True, None, [], [[1]]),
             (True, b"", [], [[1]]),
@@ -881,7 +881,8 @@ class TestS3WriteSession:
         assert isinstance(result, S3CompleteMultipartUpload if multipart else S3PutObject)
         assert session.state is S3WriteState.COMMITTED
         assert session.commit_attempts == 1
-        assert (requests.puts, requests.completed) == (puts, completed)
+        # Empty bytes and None send the same request.
+        assert ([body or None for body in requests.puts], requests.completed) == (puts, completed)
 
     def test_commit_rejects_a_body_of_a_multipart_upload(self):
         # GH-1455: the data of a multipart upload is in its parts; a body
@@ -1022,22 +1023,28 @@ class TestS3WriteSession:
     def test_rejected_body_of_a_reserved_commit_raises_a_failed_part(self):
         # GH-1455: a part that failed after the commit was reserved is raised
         # by the commit that takes the reservation, before the rejection of
-        # its body, as the completion would raise it.
+        # its body, as the completion would raise it, also before the
+        # callback of the part has recorded the failure.
         gate = threading.Event()
-        executor = S3ThreadPool(max_workers=1)
-        session, requests = _make_session(
-            executor, gate=gate, part_errors={1: PermissionError("denied")}
-        )
-        _start(session)
-        session.submit_part(1, b"abcd")
-        session.reserve_commit()
-        gate.set()
-        # Waits for the part, and the record of its failure, to end.
-        call_bounded(executor.shutdown)
-        with pytest.raises(PermissionError, match="denied"):
-            session.commit(b"efgh")
-        assert session.state is S3WriteState.FAILED
-        session.abort()
+        called = threading.Semaphore(0)
+        with S3ThreadPool(max_workers=1) as executor:
+            session, requests = _make_session(
+                executor, gate=gate, part_errors={1: PermissionError("denied")}
+            )
+            _start(session)
+            # The callback of the part is deferred, so that only the commit
+            # can find the failure.
+            with mock.patch.object(
+                session, "_on_part_done", side_effect=lambda request: called.release()
+            ):
+                session.submit_part(1, b"abcd")
+                session.reserve_commit()
+                gate.set()
+                assert called.acquire(timeout=5)
+                with pytest.raises(PermissionError, match="denied"):
+                    session.commit(b"efgh")
+            assert session.state is S3WriteState.FAILED
+            session.abort()
         assert (requests.completed, requests.aborts) == ([], 1)
 
     @pytest.mark.parametrize("reserved", [False, True])

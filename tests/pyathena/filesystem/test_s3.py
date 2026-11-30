@@ -12220,11 +12220,33 @@ class TestS3FileTarget:
         )
         with pytest.raises(ValueError, match="version"):
             target.write_session(
-                fs,
+                fs.core,
                 mock.MagicMock(),
                 block_size=S3Core.MULTIPART_UPLOAD_MIN_PART_SIZE,
                 max_workers=1,
             )
+
+    def test_commit_withdraws_a_reservation_that_it_did_not_take(self):
+        # GH-1455: a commit that fails before the session takes the reserved
+        # commit, such as on a closed buffer, withdraws the reservation, so
+        # that the write fails instead of waiting for a commit that nothing
+        # sends.
+        fs = S3FileSystem(
+            key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
+        )
+        target = self._target()
+        session = target.write_session(
+            fs.core,
+            mock.MagicMock(),
+            block_size=S3Core.MULTIPART_UPLOAD_MIN_PART_SIZE,
+            max_workers=1,
+        )
+        session.reserve_commit()
+        buffer = io.BytesIO(b"data")
+        buffer.close()
+        with pytest.raises(ValueError, match="closed"):
+            target.commit(fs, session, buffer)
+        assert session.state is S3WriteState.FAILED
 
     @pytest.mark.parametrize(("size", "copies"), [(3, []), (4, [(1, None)]), (8, [(1, None)])])
     def test_iter_append_copies(self, size, copies):
@@ -12249,8 +12271,8 @@ class TestS3FileTarget:
                 key="key",
             ),
         )
-        session = target.write_session(fs, mock.MagicMock(), block_size=4, max_workers=1)
-        assert list(target.iter_append_copies(fs, session)) == copies
+        session = target.write_session(fs.core, mock.MagicMock(), block_size=4, max_workers=1)
+        assert list(target.iter_append_copies(fs.core, session)) == copies
 
     @pytest.mark.parametrize(
         ("start", "end", "block_size", "max_workers", "size", "ranges"),
@@ -12664,7 +12686,7 @@ class TestS3File:
             path=file.path, bucket=file.bucket, key=file.key, version_id=None, request_kwargs={}
         )
         file._session = file._target.write_session(
-            file.fs, file._executor, block_size=file.blocksize, max_workers=file.max_workers
+            file.fs.core, file._executor, block_size=file.blocksize, max_workers=file.max_workers
         )
         return file
 
@@ -13653,6 +13675,40 @@ class TestS3File:
             file.close()
         fs.core.abort_multipart_upload.assert_called_once()
         assert fs._listing_cache.get_lookup(path, {}) is None
+
+    @pytest.mark.parametrize("cached", ["before the commit", "during the abort"])
+    def test_missing_bucket_of_a_failed_commit_is_evicted(self, cached):
+        # GH-1455: a completion that finds the bucket missing evicts the
+        # bucket's entries before the cleanup aborts the upload, also when an
+        # interrupt ends that abort, and again once the abort has run, for an
+        # entry cached meanwhile.
+        fs = self._offline_write_fs()
+        sibling = S3Path("bucket", "other")
+        entry = S3Object(
+            init={"ContentLength": 1},
+            type=S3ObjectType.S3_OBJECT_TYPE_FILE,
+            bucket="bucket",
+            key="other",
+        )
+        fs.core.complete_multipart_upload.side_effect = s3_client_error(
+            "NoSuchBucket", 404, bucket_name="bucket"
+        )
+        if cached == "before the commit":
+            fs._listing_cache.put_lookup(sibling, {}, entry)
+            fs.core.abort_multipart_upload.side_effect = KeyboardInterrupt
+            raised = KeyboardInterrupt
+        else:
+            fs.core.abort_multipart_upload.side_effect = lambda *args, **kwargs: (
+                fs._listing_cache.put_lookup(sibling, {}, entry)
+            )
+            raised = FileNotFoundError
+        block_size = S3Core.MULTIPART_UPLOAD_MIN_PART_SIZE
+        file = fs.open("s3://bucket/key", "wb", block_size=block_size)
+        file.write(b"x" * block_size * 2)
+        with pytest.raises(raised):
+            file.close()
+        fs.core.abort_multipart_upload.assert_called_once()
+        assert fs._listing_cache.get_lookup(sibling, {}) is None
 
     def test_interrupted_invalidation_keeps_a_committed_file_open(self):
         # GH-1455: an interrupt while the cache is invalidated after a

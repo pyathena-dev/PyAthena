@@ -424,7 +424,10 @@ class S3WriteSession:
                 :meth:`ready` waits for one of them to finish.
             request_kwargs: Parameters inherited by each request that accepts
                 them, which the core adds under the fields of the request
-                (see :meth:`S3Core.with_request_kwargs`). The mapping is read
+                (see :meth:`S3Core.with_request_kwargs`), except those that
+                describe the payload of the object, such as ``ContentMD5``,
+                which it sends with PutObject only (see :meth:`S3Core.call`).
+                The mapping is read
                 when each request is sent, so later changes to it apply to
                 the requests that follow.
             prepared_params: The parameters of the requests of some
@@ -705,7 +708,8 @@ class S3WriteSession:
         A write that started no multipart upload is committed with a single
         PutObject request of ``body``; None or empty bytes send no body of
         their own, as with :meth:`S3Core.put_object`, which writes an empty
-        object unless the inherited parameters have ``Body``.
+        object unless ``request_kwargs`` or the prepared parameters of
+        ``put_object`` give ``Body``.
         A write that started one is committed by completing it, once its
         part requests have settled: the first failure among them is raised
         without waiting for the others. A failed or interrupted commit leaves
@@ -753,8 +757,10 @@ class S3WriteSession:
                     self._refuse_unless(state, operation="commit")
                 if body and self._multipart:
                     if reserved:
-                        # The first failure of a request, if any, before the
-                        # error of the caller.
+                        # The first failure of a request, if any, also of one
+                        # whose callback has not run yet, before the error of
+                        # the caller.
+                        self._consume_finished()
                         self._refuse_unless(S3WriteState.COMMITTING, operation="commit")
                     raise ValueError(
                         f"Cannot commit a body to {self._path.uri}: the write uploads its "

@@ -5892,7 +5892,7 @@ class S3FileTarget:
             return core.get_object(path, range_)
 
     def write_session(
-        self, fs: S3FileSystem, executor: S3Executor, *, block_size: int, max_workers: int
+        self, core: S3Core, executor: S3Executor, *, block_size: int, max_workers: int
     ) -> S3WriteSession:
         """Create the session of a write of the object, without sending any request.
 
@@ -5901,7 +5901,7 @@ class S3FileTarget:
         commits have invalidated the cache, which a new session starts over.
 
         Args:
-            fs: The filesystem, whose core sends the requests.
+            core: The core of the filesystem, which sends the requests.
             executor: The executor of the creation and part requests.
             block_size: The block size of the file.
             max_workers: The number of part requests of the file in flight.
@@ -5917,7 +5917,7 @@ class S3FileTarget:
         """
         self._invalidated_commit_attempts = 0
         return S3WriteSession(
-            fs.core,
+            core,
             S3Path(self.bucket, self.key, self.version_id),
             executor,
             block_size=block_size,
@@ -5926,12 +5926,12 @@ class S3FileTarget:
         )
 
     def iter_append_copies(
-        self, fs: S3FileSystem, session: S3WriteSession
+        self, core: S3Core, session: S3WriteSession
     ) -> Iterator[tuple[int, tuple[int, int] | None]]:
         """Plan the part copies of the appended object, which lead the multipart upload.
 
         Args:
-            fs: The filesystem, whose core limits the parts.
+            core: The core of the filesystem, which limits the parts.
             session: The session of the write, which numbers the parts.
 
         Yields:
@@ -5942,9 +5942,9 @@ class S3FileTarget:
             which the file rewrites from its buffer (see ``append_data``).
         """
         size = self.appended.get("size", 0) if self.appended is not None else 0
-        if size < fs.core.MULTIPART_UPLOAD_MIN_PART_SIZE:
+        if size < core.MULTIPART_UPLOAD_MIN_PART_SIZE:
             return
-        whole_source = size <= fs.core.MULTIPART_UPLOAD_MAX_PART_SIZE
+        whole_source = size <= core.MULTIPART_UPLOAD_MAX_PART_SIZE
         for part_number, range_ in session.iter_copy_parts(size):
             yield part_number, None if whole_source else range_
 
@@ -5960,7 +5960,11 @@ class S3FileTarget:
         Sends the buffered data with PutObject if the write started no
         multipart upload, and otherwise completes the upload (see
         :meth:`S3WriteSession.commit`). A failure that shows a cached entry
-        to be stale evicts it once ``on_failure`` has run. Once a commit
+        to be stale evicts it before ``on_failure`` runs, and again once it
+        has run, for an entry cached meanwhile. A commit reserved with
+        :meth:`S3WriteSession.reserve_commit` that the failure kept from
+        taking its reservation, such as a failed read of the buffer, is
+        withdrawn. Once a commit
         request has started to be sent since the last invalidation, the
         cache of the path is invalidated last, also when the request fails,
         since a request whose response is lost may have committed the
@@ -5976,16 +5980,18 @@ class S3FileTarget:
         """
         path = S3Path(self.bucket, self.key)
         try:
-            # The eviction after the cleanup, so that an entry cached while
-            # the cleanup runs is evicted too.
+            # Evicts again after the cleanup, for an entry cached meanwhile.
             with fs._evicting_stale(path):
                 try:
-                    body = None
-                    if buffer is not None and not session.multipart:
-                        # None without data, which writes an empty object as well.
-                        body = buffer.getvalue() or None
-                    session.commit(body)
+                    # Evicts before the cleanup, which an interrupt may end.
+                    with fs._evicting_stale(path):
+                        body = None
+                        if buffer is not None and not session.multipart:
+                            # None without data, which writes an empty object as well.
+                            body = buffer.getvalue() or None
+                        session.commit(body)
                 except BaseException:
+                    session.withdraw_commit()
                     if on_failure is not None:
                         on_failure()
                     raise
@@ -6160,7 +6166,7 @@ class S3File(AbstractBufferedFile):
         self._session: S3WriteSession | None = None
         if mode != "rb":
             self._session = target.write_session(
-                fs, self._executor, block_size=block_size, max_workers=max_workers
+                fs.core, self._executor, block_size=block_size, max_workers=max_workers
             )
         negative_read_block = mode == "rb" and isinstance(block_size, int) and block_size < 0
         super().__init__(
@@ -6712,7 +6718,9 @@ class S3File(AbstractBufferedFile):
                 if self.append_block:
                     # Copies the object looked up when opening, on which the
                     # part copies are conditional.
-                    for part_number, range_ in self._target.iter_append_copies(self.fs, session):
+                    for part_number, range_ in self._target.iter_append_copies(
+                        self.fs.core, session
+                    ):
                         # The part copies count toward max_workers, as the
                         # parts do.
                         session.wait_ready()
