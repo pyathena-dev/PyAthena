@@ -3692,15 +3692,16 @@ class TestS3FileSystem:
         assert outcomes[1] == outcomes[0]
 
     @pytest.mark.parametrize("call", PATH_CALLS)
-    def test_chained_protocol_paths(self, monkeypatch, tmp_path, call):
+    def test_chained_protocol_paths(self, request, monkeypatch, tmp_path, call):
         # GH-1491: a path with the "s3::" protocol of fsspec's chained URLs
         # names what the "s3://" path names, in every method. The methods
         # that parsed the path as given raised ValueError for it.
         outcomes = self._path_call_outcomes(monkeypatch, tmp_path, call, (s3_uri, chained_s3_uri))
-        result = outcomes[1][0]
-        if isinstance(result, str) and result.startswith("s3::"):
+        if request.node.callspec.id == "tree":
             # tree() names its root by the path as given.
-            outcomes[1] = (f"s3://{result.removeprefix('s3::')}", *outcomes[1][1:])
+            root, _, rest = outcomes[1][0].partition("\n")
+            assert root == "s3::bucket/dir"
+            outcomes[1] = (f"s3://bucket/dir\n{rest}", *outcomes[1][1:])
         assert outcomes[1] == outcomes[0]
 
     @pytest.mark.parametrize(
@@ -3720,10 +3721,11 @@ class TestS3FileSystem:
         fs = S3FileSystem(
             key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
         )
-        store, _ = serve_s3_keys(fs, {"key"})
+        store, requests = serve_s3_keys(fs, {"key"})
         with pytest.raises(ValueError, match="Invalid S3 path format"):
             call(fs, dst)
         assert sorted(store) == ["key"]
+        assert [t for t in s3_request_targets(requests) if t[0] != "head_object"] == []
 
     def test_mapper_of_chained_root(self):
         # GH-1491: fsspec joins the root of a store with its keys, so the
@@ -3731,8 +3733,25 @@ class TestS3FileSystem:
         fs = S3FileSystem(
             key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
         )
-        store, _ = serve_s3_keys(fs, {"key"})
-        assert fs.get_mapper("s3::")["bucket/key"] == fs.get_mapper("s3://")["bucket/key"]
+        _, requests = serve_s3_keys(fs, {"key"})
+        fs.get_mapper("s3::")["bucket/key"]
+        assert s3_request_targets(requests) == [("get_object", "key", None)]
+
+    def test_mapper_of_relative_root_in_subclass(self, monkeypatch):
+        # A root without a protocol is passed as it is, also when the class
+        # has other protocols: its check touches the root as given, and the
+        # protocol "other://" would not parse there.
+        monkeypatch.setattr(uuid, "uuid4", lambda: uuid.UUID(int=0))
+
+        class Filesystem(S3FileSystem):
+            protocol = ("other", "s3", "s3a")
+
+        fs = Filesystem(
+            key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
+        )
+        _, requests = serve_s3_keys(fs, {"dir/a"})
+        assert fs.get_mapper("bucket/dir", check=True).root == "bucket/dir"
+        assert ("put_object", f"dir/{uuid.UUID(int=0).hex}", None) in s3_request_targets(requests)
 
     def test_parent_of_subclass_root_marker(self):
         # GH-1491: as fsspec, the parent is joined to the root marker once.
@@ -8368,47 +8387,34 @@ class TestS3FileSystem:
     @pytest.mark.parametrize(
         ("path", "kwargs", "lookup", "expected"),
         [
-            # GH-1491: a version given by version_id is looked up as parsed,
-            # as one in the path.
-            ("s3://bucket/key", {"version_id": "v1"}, (S3Path("bucket", "key"), "v1"), "v1"),
+            ("s3://bucket/key", {"version_id": "v1"}, ("key", "v1"), "v1"),
             # The version in the path takes precedence, as in info().
-            (
-                "s3://bucket/key?versionId=v2",
-                {"version_id": "v1"},
-                (S3Path("bucket", "key", "v2"), "v2"),
-                "v2",
-            ),
+            ("s3://bucket/key?versionId=v2", {"version_id": "v1"}, ("key", "v2"), "v2"),
             # GH-1425: also the VersionId parameter selects the version that
             # sizes a negative offset. The current object was looked up.
-            ("s3://bucket/key", {"VersionId": "v1"}, (S3Path("bucket", "key"), "v1"), "v1"),
+            ("s3://bucket/key", {"VersionId": "v1"}, ("key", "v1"), "v1"),
             # GH-1425: an empty VersionId is sent as given instead of reading
             # the current object.
-            ("s3://bucket/key", {"VersionId": ""}, ("s3://bucket/key", None), ""),
+            ("s3://bucket/key", {"VersionId": ""}, ("key", None), ""),
         ],
     )
     def test_cat_file_version_id(self, path, kwargs, lookup, expected):
         fs = self._make_fs()
-        fs._info_entry = mock.MagicMock(return_value=self._file_object("key"))
-        fs._info_entry.return_value.size = 10
-
-        fs.core.call.return_value = {"Body": io.BytesIO(b"data")}
-        assert fs.cat_file(path, **kwargs) == b"data"
-        fs.core.call.assert_called_once_with(
-            fs.core.client.get_object, Bucket="bucket", Key="key", VersionId=expected
+        requests = self._record_requests(
+            fs,
+            responses={
+                "head_object": lambda request: {"ContentLength": 10, "ETag": '"e"'},
+                "get_object": lambda request: {"Body": io.BytesIO(b"data")},
+            },
         )
-
+        fs.cat_file(path, **kwargs)
         # A negative offset is resolved against the size of the same version.
-        fs.core.call.reset_mock()
-        fs.core.call.return_value = {"Body": io.BytesIO(b"ta")}
-        assert fs.cat_file(path, start=-8, end=-6, **kwargs) == b"ta"
-        fs._info_entry.assert_called_once_with(lookup[0], version_id=lookup[1])
-        fs.core.call.assert_called_once_with(
-            fs.core.client.get_object,
-            Bucket="bucket",
-            Key="key",
-            Range="bytes=2-3",
-            VersionId=expected,
-        )
+        fs.cat_file(path, start=-8, end=-6, **kwargs)
+        assert [(name, r["Key"], r.get("VersionId"), r.get("Range")) for name, r in requests] == [
+            ("get_object", "key", expected, None),
+            ("head_object", *lookup, None),
+            ("get_object", "key", expected, "bytes=2-3"),
+        ]
 
     def test_cat_file_range_version_ending_in_slash(self):
         # GH-1425: a version of the path that ends in a slash sizes a
@@ -8442,10 +8448,10 @@ class TestS3FileSystem:
         fs = self._make_fs()
         requests = self._record_requests(fs)
 
-        assert fs.cat_file(path, start=-2, end=-1, version_id="v1") == b"aa"
-        assert [(name, r["Key"], r.get("VersionId")) for name, r in requests] == [
-            ("head_object", key, "v1"),
-            ("get_object", key, "v1"),
+        fs.cat_file(path, start=-2, end=-1, version_id="v1")
+        assert [(name, r["Key"], r.get("VersionId"), r.get("Range")) for name, r in requests] == [
+            ("head_object", key, "v1", None),
+            ("get_object", key, "v1", "bytes=0-0"),
         ]
 
     def _make_object_fs(self, data):

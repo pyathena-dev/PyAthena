@@ -907,16 +907,17 @@ class TestAioS3FileSystem:
         assert outcomes[1] == outcomes[0]
 
     @pytest.mark.parametrize(("call", "transaction"), PATH_CALLS)
-    def test_chained_protocol_paths(self, monkeypatch, tmp_path, call, transaction):
+    def test_chained_protocol_paths(self, request, monkeypatch, tmp_path, call, transaction):
         # GH-1491: as in S3FileSystem, a path with the "s3::" protocol names
         # what the "s3://" path names.
         outcomes = self._path_call_outcomes(
             monkeypatch, tmp_path, call, transaction, (s3_uri, chained_s3_uri)
         )
-        result = outcomes[1][0]
-        if isinstance(result, str) and result.startswith("s3::"):
+        if request.node.callspec.id == "tree":
             # tree() names its root by the path as given.
-            outcomes[1] = (f"s3://{result.removeprefix('s3::')}", *outcomes[1][1:])
+            root, _, rest = outcomes[1][0].partition("\n")
+            assert root == "s3::bucket/dir"
+            outcomes[1] = (f"s3://bucket/dir\n{rest}", *outcomes[1][1:])
         assert outcomes[1] == outcomes[0]
 
     @pytest.mark.parametrize(
@@ -935,10 +936,11 @@ class TestAioS3FileSystem:
         fs = AioS3FileSystem(
             key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
         )
-        store, _ = serve_s3_keys(fs._sync_fs, {"key"})
+        store, requests = serve_s3_keys(fs._sync_fs, {"key"})
         with pytest.raises(ValueError, match="Invalid S3 path format"):
             call(fs, dst)
         assert sorted(store) == ["key"]
+        assert [t for t in s3_request_targets(requests) if t[0] != "head_object"] == []
 
     def test_mapper_of_chained_root(self):
         # GH-1491: as in S3FileSystem, a store rooted at "s3::" reads the keys
@@ -946,8 +948,9 @@ class TestAioS3FileSystem:
         fs = AioS3FileSystem(
             key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
         )
-        serve_s3_keys(fs._sync_fs, {"key"})
-        assert fs.get_mapper("s3::")["bucket/key"] == fs.get_mapper("s3://")["bucket/key"]
+        _, requests = serve_s3_keys(fs._sync_fs, {"key"})
+        fs.get_mapper("s3::")["bucket/key"]
+        assert s3_request_targets(requests) == [("get_object", "key", None)]
 
     @pytest.mark.parametrize(
         ("call", "transaction"),

@@ -1776,7 +1776,8 @@ class AioS3FileSystem(AsyncFileSystem):
         Args:
             root: The root path of the store, as a string or an ``os.PathLike``.
                 A root with the ``s3::`` protocol is written with ``s3://``,
-                which fsspec joins with the keys of the store.
+                which fsspec joins with the keys of the store; any other root
+                is passed as it is.
             check: Whether to check that the root is writable.
             create: Whether to create the root if it does not exist.
             missing_exceptions: The exceptions that mean a missing key.
@@ -1784,8 +1785,13 @@ class AioS3FileSystem(AsyncFileSystem):
         Returns:
             The ``fsspec.mapping.FSMap`` of the root.
         """
+        root = stringify_path(root)
+        if "::" in root.partition("/")[0]:
+            # fsspec joins the root with the keys before it removes the
+            # protocol, which would leave a slash after "s3::".
+            root = self.unstrip_protocol(root)
         return super().get_mapper(
-            self.unstrip_protocol(root),
+            root,
             check=check,
             create=create,
             missing_exceptions=missing_exceptions,
