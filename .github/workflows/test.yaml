@@ -91,8 +91,8 @@ jobs:
       - run: just test offline
 
   # The SQLAlchemy tests that need no AWS, and the collection of the compliance
-  # suites, on the lowest and the highest SQLAlchemy release that the extras
-  # allow; the offline job above runs the dialect tests on the locked version,
+  # suites, on the latest release of each supported SQLAlchemy series; the
+  # offline job above runs the dialect tests on the locked version,
   # and the AWS suites run the compliance suites on it. The AWS suites
   # do not wait for this job, so a new SQLAlchemy release that breaks it does
   # not stop the AWS suites of unrelated pull requests. The Release workflow
@@ -105,12 +105,14 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        # Each series runs on the newest Python version for which its releases
+        # publish wheels, so the versions differ: SQLAlchemy 2.0 publishes none
+        # for Python 3.15, where uv would build it from source. Move a series to
+        # a newer Python version once its releases publish wheels for it.
         include:
-          # The minimum on the oldest supported Python version, whose wheels
-          # the oldest SQLAlchemy release provides.
-          - sqlalchemy: min
-            python-version: '3.11'
-          - sqlalchemy: latest
+          - sqlalchemy: '2.0'
+            python-version: '3.14'
+          - sqlalchemy: '2.1'
             python-version: '3.15'
     steps:
       - name: Checkout
