@@ -394,6 +394,8 @@ class TestArrayValueProcessor:
                 '["0.12345678901234567890"]',
                 [Decimal("0.12345678901234567890")],
             ),
+            (AthenaArray(types.Double()), '["0.1"]', [0.1]),
+            (AthenaArray(types.Float(asdecimal=True)), '["0.1"]', [Decimal("0.1")]),
             (AthenaArray(types.Date), '["2025-01-02"]', [date(2025, 1, 2)]),
             (AthenaArray(AthenaDate), '["2025-01-02"]', [date(2025, 1, 2)]),
             (
