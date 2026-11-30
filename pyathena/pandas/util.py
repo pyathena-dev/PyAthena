@@ -306,27 +306,32 @@ def to_sql(
                 "no data will be written to the table."
             )
 
-    # The S3 prefix of each partition and, with repair_table, its partition
-    # spec, made before any request, so that a value that ALTER TABLE cannot
-    # hold leaves the table and the data as they are. Only the partition keys
-    # are grouped here; the groups of rows are made for the upload.
-    partition_specs: dict[tuple[Any, ...], tuple[str, str | None]] = {}
+    table_name = f"{hive_quoted_identifier(schema)}.{hive_quoted_identifier(name)}"
+    # The S3 prefix of each partition and, with repair_table, its ALTER TABLE
+    # statement, made before any request, so that a value that ALTER TABLE
+    # cannot hold leaves the table and the data as they are. Only the keys of
+    # the groups are read here; the groups of rows are made for the upload.
+    partition_prefixes: dict[tuple[Any, ...], str] = {}
+    add_partitions: list[str] = []
     if partitions:
-        for keys, _ in df[partitions].groupby(by=partitions, observed=True):
+        quoted_keys = [hive_quoted_identifier(key) for key in partitions]
+        for keys in df.groupby(by=partitions, observed=True).size().index:
             keys = keys if isinstance(keys, tuple) else (keys,)
             texts = [f"{val}" for val in keys]
             partition_prefix = "/".join(
                 f"{key}={text}" for key, text in zip(partitions, texts, strict=True)
             )
-            partition_spec = (
-                ", ".join(
-                    f"{hive_quoted_identifier(key)} = {hive_partition_value(text)}"
-                    for key, text in zip(partitions, texts, strict=True)
+            partition_prefixes[keys] = partition_prefix
+            if repair_table:
+                partition_spec = ", ".join(
+                    f"{quoted_key} = {hive_partition_value(text)}"
+                    for quoted_key, text in zip(quoted_keys, texts, strict=True)
                 )
-                if repair_table
-                else None
-            )
-            partition_specs[keys] = (partition_prefix, partition_spec)
+                partition_location = hive_string_literal(f"{location}{partition_prefix}/")
+                add_partitions.append(
+                    f"ALTER TABLE {table_name}\n"
+                    f"ADD IF NOT EXISTS PARTITION ({partition_spec}) LOCATION {partition_location}"
+                )
 
     bucket_name, key_prefix = parse_output_location(location)
     bucket = conn.session.resource(
@@ -337,7 +342,6 @@ def to_sql(
     # that way, so compare lowercase literals.
     schema_literal = trino_string_literal(schema.lower())
     name_literal = trino_string_literal(name.lower())
-    table_name = f"{hive_quoted_identifier(schema)}.{hive_quoted_identifier(name)}"
     with conn._internal_cursor(Cursor) as cursor:
         # The answer decides whether to drop the table, so it must reflect the
         # catalog now and query result reuse is off.
@@ -401,7 +405,7 @@ def to_sql(
             for keys, group in df.groupby(by=partitions, observed=True):
                 keys = keys if isinstance(keys, tuple) else (keys,)
                 group = group.drop(partitions, axis=1)
-                partition_prefix, _ = partition_specs[keys]
+                partition_prefix = partition_prefixes[keys]
                 futures.extend(
                     e.submit(
                         to_parquet,
@@ -448,15 +452,9 @@ def to_sql(
     _logger.info(ddl)
     with conn._internal_cursor(Cursor) as cursor:
         cursor.execute(ddl)
-        if partitions and repair_table:
-            for partition_prefix, partition_spec in partition_specs.values():
-                partition_location = hive_string_literal(f"{location}{partition_prefix}/")
-                add_partition = (
-                    f"ALTER TABLE {table_name}\n"
-                    f"ADD IF NOT EXISTS PARTITION ({partition_spec}) LOCATION {partition_location}"
-                )
-                _logger.info(add_partition)
-                cursor.execute(add_partition)
+        for add_partition in add_partitions:
+            _logger.info(add_partition)
+            cursor.execute(add_partition)
 
 
 def get_column_names_and_types(df: DataFrame, type_mappings) -> OrderedDict[str, str]:

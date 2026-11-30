@@ -263,10 +263,11 @@ def hive_quoted_identifier(value: str) -> str:
     return f"`{escaped}`"
 
 
-# A string literal of the Hive lexer in single or double quotes, in which a
-# backslash takes the next character with it.
-_HIVE_SINGLE_QUOTED_PATTERN = re.compile(r"'(?:[^'\\]|\\.)*+'", re.DOTALL)
-_HIVE_DOUBLE_QUOTED_PATTERN = re.compile(r'"(?:[^"\\]|\\.)*+"', re.DOTALL)
+# The text of a Hive string literal in each quote, in which a backslash takes
+# the next character with it. The single quote is tried first.
+_HIVE_QUOTED_TEXT_PATTERNS = {
+    quote: re.compile(rf"(?:[^{quote}\\]|\\.)*+", re.DOTALL) for quote in ("'", '"')
+}
 
 
 def hive_partition_value(value: str) -> str:
@@ -282,26 +283,19 @@ def hive_partition_value(value: str) -> str:
         value: The partition value to render.
 
     Returns:
-        The value in single quotes if it reads as one single-quoted string, or
-        else in double quotes if it reads as one double-quoted string, such as
-        ``"O'Brien"``. In a string, a backslash takes the next character with
-        it, so the value's quotes are read as part of the string only where an
-        odd number of consecutive backslashes precedes them. A ``%`` is not
-        doubled.
+        The value in single quotes, or in double quotes if it can stand only
+        between them, such as ``"O'Brien"``. A ``%`` is not doubled.
 
     Raises:
-        ProgrammingError: If the value reads as one string in neither quote:
-            it has an odd number of consecutive backslashes at its end, or both
-            a single quote and a double quote that no odd number of
-            consecutive backslashes precedes.
+        ProgrammingError: If the value can stand between neither quote. In a
+            string, a backslash takes the next character with it, so a value
+            cannot when it has an odd number of consecutive backslashes at its
+            end, or both a single quote and a double quote that no odd number
+            of consecutive backslashes precedes.
     """
-    for quote, pattern in (
-        ("'", _HIVE_SINGLE_QUOTED_PATTERN),
-        ('"', _HIVE_DOUBLE_QUOTED_PATTERN),
-    ):
-        literal = f"{quote}{value}{quote}"
-        if pattern.fullmatch(literal):
-            return literal
+    for quote, pattern in _HIVE_QUOTED_TEXT_PATTERNS.items():
+        if pattern.fullmatch(value):
+            return f"{quote}{value}{quote}"
     raise ProgrammingError(
         f"The partition value {value!r} cannot be written in ALTER TABLE ... ADD PARTITION: "
         "it has an odd number of consecutive backslashes at its end, or both a single quote "

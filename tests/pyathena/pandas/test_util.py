@@ -36,6 +36,7 @@ from tests.pyathena.util import (
     RawBody,
     answered_requests,
     connect,
+    placeholder_connection,
     query_results_response,
     succeeded_query_execution_data,
 )
@@ -967,12 +968,7 @@ def _record_to_sql(df, name, schema, requests, **kwargs):
             ``("upload", key prefix)`` for each Parquet upload.
         **kwargs: Other arguments of ``to_sql``.
     """
-    conn = Connection(
-        region_name="us-east-1",
-        s3_staging_dir="s3://bucket/path/",
-        aws_access_key_id="access_key",
-        aws_secret_access_key="secret_key",
-    )
+    conn = placeholder_connection()
 
     def send(request, event_name, **_):
         requests.append(("s3", event_name.rsplit(".", 1)[-1]))
@@ -1005,20 +1001,15 @@ def test_to_sql_quotes_ddl():
     requests = []
     _record_to_sql(df, "ta`ble\n  x", "sch`ema", requests, partitions=["p`k"], if_exists="replace")
     table = "`sch``ema`.`ta``ble\n  x`"
-    assert [value for kind, value in requests if kind == "query"] == [
+    queries = [value for kind, value in requests if kind == "query"]
+    # generate_ddl() writes the CREATE statement, which its own test checks.
+    assert queries.pop(2).startswith(f"CREATE EXTERNAL TABLE IF NOT EXISTS {table} (\n")
+    assert queries == [
         "SELECT table_name\n"
         "FROM information_schema.tables\n"
         "WHERE table_schema = 'sch`ema'\n"
         "AND table_name = 'ta`ble\n  x'",
         f"DROP TABLE {table}",
-        f"CREATE EXTERNAL TABLE IF NOT EXISTS {table} (\n"
-        "`col` BIGINT\n"
-        ")\n"
-        "PARTITIONED BY (\n"
-        "`p``k` STRING\n"
-        ")\n"
-        "STORED AS PARQUET\n"
-        "LOCATION 's3://bucket/data/'",
         f"ALTER TABLE {table}\n"
         'ADD IF NOT EXISTS PARTITION (`p``k` = "O\'Brien") '
         "LOCATION 's3://bucket/data/p`k=O\\'Brien/'",
@@ -1053,11 +1044,9 @@ def test_to_sql_without_repair_table_writes_any_partition_value():
         if_exists="append",
         repair_table=False,
     )
-    assert [(kind, value.split()[0]) for kind, value in requests] == [
-        ("query", "SELECT"),
-        ("upload", "data/p=a\\/"),
-        ("query", "CREATE"),
-    ]
+    assert [kind for kind, _ in requests] == ["query", "upload", "query"]
+    assert requests[1] == ("upload", "data/p=a\\/")
+    assert requests[2][1].startswith("CREATE EXTERNAL TABLE")
 
 
 def test_to_sql_invalid_args(offline_connection):
