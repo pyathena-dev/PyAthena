@@ -907,8 +907,8 @@ class TestS3FileSystem:
         raise PermissionError("Access Denied")
 
     @staticmethod
-    def _write_file(fs, path, mode, size):
-        with fs.open(path, mode, block_size=S3Core.MULTIPART_UPLOAD_MIN_PART_SIZE) as f:
+    def _write_file(fs, path, mode, size, **kwargs):
+        with fs.open(path, mode, block_size=S3Core.MULTIPART_UPLOAD_MIN_PART_SIZE, **kwargs) as f:
             f.write(b"a" * size)
 
     @pytest.mark.parametrize(
@@ -1140,6 +1140,32 @@ class TestS3FileSystem:
                 True,
                 id="commit_multipart",
             ),
+            # With one worker, the failed part is raised when the next part
+            # waits, before the commit.
+            pytest.param(
+                lambda fs: TestS3FileSystem._write_file(
+                    fs,
+                    "s3://bucket/new",
+                    "wb",
+                    3 * S3Core.MULTIPART_UPLOAD_MIN_PART_SIZE,
+                    max_workers=1,
+                ),
+                "upload_part",
+                "bucket",
+                True,
+                id="upload_part",
+            ),
+            # The append copies the existing object in parts, and the failed
+            # copy is raised when the next copy waits.
+            pytest.param(
+                lambda fs: TestS3FileSystem._write_file(
+                    fs, "s3://bucket/d/key", "ab", 1, max_workers=1
+                ),
+                "upload_part_copy",
+                "bucket",
+                True,
+                id="append",
+            ),
             pytest.param(
                 lambda fs: fs.rm_file("s3://bucket/new"),
                 "delete_object",
@@ -1195,7 +1221,14 @@ class TestS3FileSystem:
                 raise s3_client_error("404", 404)
             raise s3_client_error("NoSuchBucket", 404, bucket_name=bucket_name)
 
-        requests = self._record_requests(fs, exists=exists, responses={operation: missing})
+        responses = {operation: missing}
+        if operation == "upload_part_copy":
+            fs.core.MULTIPART_UPLOAD_MAX_PART_SIZE = S3Core.MULTIPART_UPLOAD_MIN_PART_SIZE
+            responses["head_object"] = lambda request: {
+                "ContentLength": 3 * S3Core.MULTIPART_UPLOAD_MIN_PART_SIZE,
+                "ETag": '"e"',
+            }
+        requests = self._record_requests(fs, exists=exists, responses=responses)
         bucket_entries = [
             ("lookup", S3Path("bucket")),
             ("lookups", S3Path("bucket")),
@@ -1230,6 +1263,34 @@ class TestS3FileSystem:
             files[1],
             *other_entries,
         ]
+
+    def test_copy_finding_unnamed_bucket_missing_evicts_both_buckets(self):
+        # GH-1492: a NoSuchBucket that names no bucket, as some S3-compatible
+        # services answer, can be the source or the destination of a copy,
+        # so the entries of both buckets are evicted.
+        fs = self._make_fs()
+
+        def copy_object(request):
+            raise s3_client_error("NoSuchBucket", 404)
+
+        self._record_requests(fs, responses={"copy_object": copy_object})
+        entries = [("lookup", S3Path("src")), ("lookup", S3Path("dst"))]
+        others = [("lookup", S3Path("bucket-other"))]
+        self._cache(fs, *entries, *others)
+        fs._listing_cache.put_lookup(
+            S3Path("src", "key"),
+            {},
+            S3Object(
+                init={"ContentLength": 2},
+                type=S3ObjectType.S3_OBJECT_TYPE_FILE,
+                bucket="src",
+                key="key",
+            ),
+        )
+
+        with pytest.raises(FileNotFoundError):
+            fs.cp_file("s3://src/key", "s3://dst/new")
+        assert self._cached(fs, entries + others) == others
 
     def test_copy_failing_on_missing_upload_keeps_source_cache(self):
         # NoSuchUpload, of a multipart copy whose upload was aborted, says

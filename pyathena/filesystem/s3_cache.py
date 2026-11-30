@@ -55,11 +55,13 @@ class S3ListingCache:
 
     The ``use_listings_cache`` and ``listings_expiry_time`` of the
     ``DirCache`` apply. With ``max_paths``, an entry stays usable while it is
-    among the ``max_paths`` + 1 entries that were stored or read last; only
-    the reads of stored entries count, so that a lookup of a path that is
-    not cached, or a scan of the entries of a bucket, does not push the
-    others out. The cache returns the stored entries without copying them,
-    so callers must not change them, and copy those that they return.
+    among the ``max_paths`` + 1 entries that were stored or read last. A
+    lookup of a path that has no entry, or a scan of the entries of a
+    bucket, does not count. Reading an entry that has left them counts, as
+    in fsspec, since the ``DirCache`` keeps it until it is read; that read
+    finds nothing and can push out another entry. The cache returns the
+    stored entries without copying them, so callers must not change them,
+    and copy those that they return.
 
     The cache also keeps, outside the ``DirCache``, a weak reference to the
     current dictionary of lookups with parameters of each lookup key, and
@@ -265,8 +267,9 @@ class S3ListingCache:
         # Updated in place: a copy written back could replace a result that
         # another thread has cached since for other parameters. The results
         # are listed with list(), which takes each one present when the
-        # listing starts, and a result that another thread caches meanwhile
-        # for the same parameters is newer, and is not dropped.
+        # listing starts. An expired result is dropped only if it is still
+        # the one listed; another thread can renew it just before the
+        # deletion, which then costs only a new lookup.
         for lookup_id, cached in list(lookups.items()):
             if self._expired(dircache, cached[0]):
                 with contextlib.suppress(KeyError):

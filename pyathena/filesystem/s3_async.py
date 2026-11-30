@@ -1472,7 +1472,7 @@ class AioS3FileSystem(AsyncFileSystem):
         size1 = info1.get("size", 0)
         try:
             # See S3FileSystem._copy_file.
-            with self._evicting_stale(source):
+            with self._evicting_stale(source, other_bucket=destination.bucket):
                 if size1 <= self.core.MULTIPART_UPLOAD_MAX_PART_SIZE:
                     try:
                         await self._thread_pool.run(
@@ -2463,21 +2463,24 @@ class AioS3FileSystem(AsyncFileSystem):
         self._sync_fs._invalidate(path)
 
     def _evicting_stale(
-        self, path: S3Path, if_match_from_lookup: bool = False
+        self, path: S3Path, if_match_from_lookup: bool = False, other_bucket: str | None = None
     ) -> contextlib.AbstractContextManager[None]:
         """Evict the cached entries of a path that the requests in the block show to be stale.
 
         See :meth:`S3FileSystem._evicting_stale`.
 
         Args:
-            path: The path of the object that the requests address.
+            path: The path of the bucket or the object that the requests
+                address.
             if_match_from_lookup: Whether the requests are conditioned with
                 ``IfMatch`` on the ETag of the entry looked up for them.
+            other_bucket: The other bucket that the requests address, such as
+                the bucket of the destination of a copy.
 
         Returns:
             The context manager.
         """
-        return self._sync_fs._evicting_stale(path, if_match_from_lookup)
+        return self._sync_fs._evicting_stale(path, if_match_from_lookup, other_bucket)
 
     def _invalidate_upload_listings(self, path: S3Path) -> None:
         """Invalidate the cached listings that the creation or abort of a multipart upload changes.
@@ -3061,22 +3064,23 @@ class AioS3StreamedFile(AbstractAsyncStreamedFile):
         if not self.append_block and self.tell() < self.blocksize:
             return
         session = cast(_S3WriteSession, self._session)
+        path = S3Path(self.bucket, self.key)
         try:
             # See S3File._initiate_upload.
-            with self.fs._evicting_stale(S3Path(self.bucket, self.key)):
+            with self.fs._evicting_stale(path):
                 session.start()
                 await self._wait_ready()
                 # Raises the failure of the creation.
                 session.check()
-            self.fs._invalidate_upload_listings(S3Path(self.bucket, self.key))
-            if self.append_block:
-                size = self._append_size
-                whole_source = size <= self.fs.core.MULTIPART_UPLOAD_MAX_PART_SIZE
-                source = S3Path(self.bucket, self.key)
-                for part_number, range_ in session.iter_copy_parts(size):
-                    # The part copies count toward max_workers, as the parts do.
-                    await self._wait_ready()
-                    session.submit_copy(part_number, source, None if whole_source else range_)
+                self.fs._invalidate_upload_listings(path)
+                if self.append_block:
+                    size = self._append_size
+                    whole_source = size <= self.fs.core.MULTIPART_UPLOAD_MAX_PART_SIZE
+                    for part_number, range_ in session.iter_copy_parts(size):
+                        # The part copies count toward max_workers, as the
+                        # parts do.
+                        await self._wait_ready()
+                        session.submit_copy(part_number, path, None if whole_source else range_)
         except BaseException:
             # A creation that has started may still create an upload, which
             # the abort waits for.
@@ -3111,10 +3115,12 @@ class AioS3StreamedFile(AbstractAsyncStreamedFile):
         buffer = cast(BytesIO, self.buffer)
         buffer.seek(0)
         try:
-            for part_number, data in session.iter_parts(buffer):
-                # Otherwise the parts waiting for a thread pile up in memory.
-                await self._wait_ready()
-                session.submit_part(part_number, data)
+            # See S3File._upload_chunk.
+            with self.fs._evicting_stale(S3Path(self.bucket, self.key)):
+                for part_number, data in session.iter_parts(buffer):
+                    # Otherwise the parts waiting for a thread pile up in memory.
+                    await self._wait_ready()
+                    session.submit_part(part_number, data)
         except BaseException:
             await self._close_without_commit()
             raise

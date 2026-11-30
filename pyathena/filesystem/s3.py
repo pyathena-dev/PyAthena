@@ -3490,7 +3490,7 @@ class S3FileSystem(AbstractFileSystem):
         size1 = info1.get("size", 0)
         try:
             # A source found missing is evicted, as a lookup evicts it.
-            with self._evicting_stale(source):
+            with self._evicting_stale(source, other_bucket=destination.bucket):
                 if size1 <= self.core.MULTIPART_UPLOAD_MAX_PART_SIZE:
                     raise_if_stopped(f"copy {source.uri} to {destination.uri}")
                     try:
@@ -4974,14 +4974,15 @@ class S3FileSystem(AbstractFileSystem):
 
     @contextlib.contextmanager
     def _evicting_stale(
-        self, path: S3Path, if_match_from_lookup: bool = False
+        self, path: S3Path, if_match_from_lookup: bool = False, other_bucket: str | None = None
     ) -> Generator[None, None, None]:
         """Evict the cached entries of a path that the requests in the block show to be stale.
 
         Only an error that S3 returned is considered, and is raised again.
         ``NoSuchBucket`` evicts the bucket that the error names, or else the
-        bucket of the path, and every entry cached below it, as
-        :meth:`S3ListingCache.evict_missing` does for a bucket. Another
+        bucket of the path and the other bucket, if any, and every entry
+        cached below them, as :meth:`S3ListingCache.evict_missing` does for
+        a bucket. Another
         ``FileNotFoundError``, such as one translated from ``NoSuchKey`` or a
         HeadObject 404, evicts the entries of the path as
         :meth:`S3ListingCache.evict_missing` does; ``NoSuchUpload``, of a
@@ -4995,6 +4996,9 @@ class S3FileSystem(AbstractFileSystem):
                 possibly in the cache. A ``PreconditionFailed`` error then
                 shows that another object replaced that one, and invalidates
                 the path as a write does, so that the next lookup finds it.
+            other_bucket: The other bucket that the requests address, such as
+                the bucket of the destination of a copy, either of which can
+                be the missing one.
         """
         try:
             yield
@@ -5006,7 +5010,12 @@ class S3FileSystem(AbstractFileSystem):
             if if_match_from_lookup and code == "PreconditionFailed":
                 self._listing_cache.invalidate(path)
             elif code == "NoSuchBucket":
-                self._listing_cache.evict_missing(S3Path(response.bucket_name or path.bucket))
+                if response.bucket_name:
+                    buckets = {response.bucket_name}
+                else:
+                    buckets = {path.bucket, other_bucket or path.bucket}
+                for bucket in buckets:
+                    self._listing_cache.evict_missing(S3Path(bucket))
             elif isinstance(e, FileNotFoundError) and code != "NoSuchUpload":
                 self._listing_cache.evict_missing(path)
             raise
@@ -6141,23 +6150,24 @@ class S3File(AbstractBufferedFile):
             return
 
         session = cast(_S3WriteSession, self._session)
+        path = S3Path(self.bucket, self.key)
         try:
-            with self.fs._evicting_stale(S3Path(self.bucket, self.key)):
+            with self.fs._evicting_stale(path):
                 session.start()
                 session.wait_ready()
                 # Raises the failure of the creation.
                 session.check()
-            self.fs._invalidate_upload_listings(S3Path(self.bucket, self.key))
-            if self.append_block:
-                # The size of the object looked up when opening, which the
-                # part copies are conditional on.
-                size = self._append_size
-                whole_source = size <= self.fs.core.MULTIPART_UPLOAD_MAX_PART_SIZE
-                source = S3Path(self.bucket, self.key)
-                for part_number, range_ in session.iter_copy_parts(size):
-                    # The part copies count toward max_workers, as the parts do.
-                    session.wait_ready()
-                    session.submit_copy(part_number, source, None if whole_source else range_)
+                self.fs._invalidate_upload_listings(path)
+                if self.append_block:
+                    # The size of the object looked up when opening, which the
+                    # part copies are conditional on.
+                    size = self._append_size
+                    whole_source = size <= self.fs.core.MULTIPART_UPLOAD_MAX_PART_SIZE
+                    for part_number, range_ in session.iter_copy_parts(size):
+                        # The part copies count toward max_workers, as the
+                        # parts do.
+                        session.wait_ready()
+                        session.submit_copy(part_number, path, None if whole_source else range_)
         except BaseException:
             # A creation that has started may still create an upload, which
             # the abort waits for.
@@ -6209,10 +6219,12 @@ class S3File(AbstractBufferedFile):
         buffer = cast(BytesIO, self.buffer)
         buffer.seek(0)
         try:
-            for part_number, data in session.iter_parts(buffer):
-                # Otherwise the parts waiting for a worker pile up in memory.
-                session.wait_ready()
-                session.submit_part(part_number, data)
+            # A failed part is raised by a later wait or submission.
+            with self.fs._evicting_stale(S3Path(self.bucket, self.key)):
+                for part_number, data in session.iter_parts(buffer):
+                    # Otherwise the parts waiting for a worker pile up in memory.
+                    session.wait_ready()
+                    session.submit_part(part_number, data)
         except BaseException:
             self._close_without_commit()
             raise
