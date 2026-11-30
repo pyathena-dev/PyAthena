@@ -6,7 +6,7 @@ import os
 import re
 from collections.abc import Mapping
 from itertools import product
-from typing import TYPE_CHECKING, Any, ClassVar, NamedTuple, cast
+from typing import TYPE_CHECKING, Any, ClassVar, cast
 
 from sqlalchemy import exc, select, type_coerce, types, util
 from sqlalchemy.sql import operators, visitors
@@ -29,7 +29,13 @@ from sqlalchemy.sql.elements import (
     _textual_label_reference,
 )
 from sqlalchemy.sql.schema import Column
-from sqlalchemy.sql.selectable import Alias, CompoundSelect, ScalarSelect, TableClause
+from sqlalchemy.sql.selectable import (
+    Alias,
+    CompoundSelect,
+    FromClauseAlias,
+    ScalarSelect,
+    TableClause,
+)
 
 from pyathena.connection import Connection
 from pyathena.model import (
@@ -634,19 +640,6 @@ class _AthenaLambda(types.String):
         return process
 
 
-class _TimeTravelHint(NamedTuple):
-    """The time-travel hint of an alias, passed to the visit of its table.
-
-    The type tells the hint that ``AthenaStatementCompiler.visit_alias()``
-    passes on from any value a caller gives under the same keyword.
-
-    Attributes:
-        text: The hint as given to ``with_hint()``, unchanged.
-    """
-
-    text: Any
-
-
 class AthenaStatementCompiler(SQLCompiler):
     """SQL statement compiler for Amazon Athena queries.
 
@@ -1187,76 +1180,42 @@ class AthenaStatementCompiler(SQLCompiler):
         return text
 
     @override
-    def visit_alias(self, alias, *args, **kw):
-        """Render a time-travel hint of an aliased table before the alias.
+    def format_from_hint_text(self, sqltext, table, hint, iscrud):
+        """Place a time-travel hint of an aliased table before the alias.
 
-        Athena reads ``FOR ... AS OF`` between a table and its alias, so the
-        table renders the hint, keeping its quoting and schema translation.
-        The arguments are passed on as received, with the hint removed from
-        ``fromhints``.
+        Athena reads ``FOR ... AS OF`` between a table and its alias.
+        ``SQLCompiler.visit_alias()`` passes the rendered table followed by the
+        alias, so the hint goes before that alias suffix and the table keeps its
+        quoting and schema translation. Other hints, unaliased tables, and
+        subqueries keep SQLAlchemy's placement after the text.
 
         Args:
-            alias: The alias to render.
-            *args: Positional compiler arguments in the order of
-                ``SQLCompiler.visit_alias()``, whose fourth is ``fromhints``.
-            **kw: Compiler keyword arguments.
+            sqltext: The rendered FROM element.
+            table: The element that the hint applies to.
+            hint: The hint text.
+            iscrud: Whether the element is the target of a DML statement.
 
         Returns:
-            The rendered alias.
+            The FROM element with the hint.
         """
-        fromhints: Any = args[3] if len(args) > 3 else kw.get("fromhints")
-        hint = fromhints.get(alias) if fromhints else None
-        if hint is not None and hint.upper().startswith(self._TIME_TRAVEL_HINTS):
-            element = alias.element
+        if (
+            isinstance(table, FromClauseAlias)
+            and hint
+            and hint.upper().startswith(self._TIME_TRAVEL_HINTS)
+        ):
+            element = table.element
             while isinstance(element, Alias):
                 element = element.element
             if isinstance(element, TableClause):
-                # Removed by key: an ORM alias is an annotated copy that is equal to the key.
-                fromhints = dict(fromhints)
-                del fromhints[alias]
-                args, kw = self._with_fromhints(args, kw, fromhints)
-                kw["athena_time_travel_hint"] = _TimeTravelHint(hint)
-        return super().visit_alias(alias, *args, **kw)
-
-    @override
-    def visit_table(self, table, *args, **kw):
-        """Render a table with the time-travel hint of its alias.
-
-        The arguments are passed on as received. When ``visit_alias()`` passes
-        a time-travel hint in ``athena_time_travel_hint``, the keyword is
-        removed and ``fromhints`` is replaced by the hint.
-
-        Args:
-            table: The table to render.
-            *args: Positional compiler arguments in the order of
-                ``SQLCompiler.visit_table()``, whose fourth is ``fromhints``.
-            **kw: Compiler keyword arguments.
-
-        Returns:
-            The rendered table.
-        """
-        hint = kw.get("athena_time_travel_hint")
-        if isinstance(hint, _TimeTravelHint):
-            del kw["athena_time_travel_hint"]
-            args, kw = self._with_fromhints(args, kw, {table: hint.text})
-        return super().visit_table(table, *args, **kw)
-
-    @staticmethod
-    def _with_fromhints(args, kw, fromhints):
-        """Replace ``fromhints`` where the caller passed it.
-
-        Args:
-            args: Positional arguments of ``visit_alias()`` or ``visit_table()``,
-                whose fourth is ``fromhints``.
-            kw: Keyword arguments of the same call.
-            fromhints: The hints of the FROM clause by element to pass on.
-
-        Returns:
-            The positional and keyword arguments with ``fromhints`` replaced.
-        """
-        if len(args) > 3:
-            return (*args[:3], fromhints, *args[4:]), kw
-        return args, {**kw, "fromhints": fromhints}
+                # SQLCompiler's own alias name, as visit_alias() rendered it,
+                # without what a subclass hook may append.
+                suffix = self.get_render_as_alias_suffix(
+                    SQLCompiler.visit_alias(self, table, ashint=True)
+                )
+                if sqltext.endswith(suffix):
+                    prefix = sqltext[: len(sqltext) - len(suffix)]
+                    return super().format_from_hint_text(prefix, table, hint, iscrud) + suffix
+        return super().format_from_hint_text(sqltext, table, hint, iscrud)
 
 
 class AthenaDDLCompiler(DDLCompiler):
