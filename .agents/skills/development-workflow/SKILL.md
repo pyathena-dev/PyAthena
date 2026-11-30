@@ -41,9 +41,11 @@ Keep unrelated worktrees and changes intact.
 
 ## Resolve found defects
 
-Fix a bug or problem found while working, including one that a review reports, in the current PR when the PR can contain the fix.
-Open an issue only when the fix needs its own PR: it is in another code path, needs a design decision, or belongs to another tracked issue's scope.
-Then fix that issue in the same session, unless the user defers it.
+During PR delivery, resolve a bug or problem found while working, including one that a review reports, instead of only recording it.
+Fix it in the current PR when it lies in the code path that the PR changes and its fix needs no new design decision.
+Otherwise, use the issue that already tracks it, or open one, and fix it in the same session through its own PR, unless the user defers it.
+Reach agreement on the approach first where [the contribution guide](../../../docs/contributing.md) requires it.
+Leave an issue that another session already works on to that session.
 An issue records a problem; it does not resolve it.
 
 ## Validate the affected behavior
@@ -103,7 +105,7 @@ After rebasing, inspect upstream changes that affect those contracts even if the
 Do not substitute a tree diff between rebased heads or reset a branch to a moving base to squash it.
 When rewriting a published branch is necessary, verify the expected remote head and use an explicit `--force-with-lease=<ref>:<expected-sha>`.
 
-Record each round separately: perspective, full base/head SHAs, covered surfaces, `CLEAN` or `FINDINGS`, concrete scenarios with `file:line`, repairs, and reasoned deferrals.
+Record each round separately: perspective, full base/head SHAs, covered surfaces, `CLEAN` or `FINDINGS`, concrete scenarios with `file:line`, repairs, and the deferrals that the user decided.
 `CLEAN` means no actionable findings within the stated scope, not that unrun tests passed.
 Publish review records as inline comments on relevant diff lines through `gh api repos/OWNER/REPO/pulls/NUMBER/reviews`, using a `comments` array and an empty review body.
 Use `event: COMMENT`, not approval of your own PR, and store the JSON request in a temporary file passed with `--input`.

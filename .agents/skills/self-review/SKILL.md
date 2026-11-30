@@ -29,7 +29,7 @@ Trace shared helpers into their actual callers rather than assuming every backen
 For a change to, or a refactor of, a caller-visible rule shared by more than one path, confirm that a [differential check](../development-workflow/SKILL.md#check-shared-behavior-differentially) with its expected differences exists, and rerun it on the reviewed head; a missing check, a missing expected difference, or any other difference is a finding.
 Check dependency behavior against the versions resolved by the repository and the supported compatibility range when relevant.
 Treat potential findings as hypotheses: verify the named code and a concrete failure scenario before editing.
-Apply verified defects and useful simplifications within the task's scope, and run affected checks.
+Apply verified fixes and useful simplifications, and run affected checks.
 Distinguish pre-existing defects from introduced regressions, and resolve each as [Resolve found defects](../development-workflow/SKILL.md#resolve-found-defects) describes.
 
 Record the covered inventory, findings, repairs, and limitations as round one.

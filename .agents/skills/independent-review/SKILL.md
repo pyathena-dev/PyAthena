@@ -47,7 +47,7 @@ Label the result as a static review unless the reviewer was separately authorize
 
 Verify findings against the code before acting.
 Record why any finding is rejected or identified as pre-existing, and resolve a valid finding as [Resolve found defects](../development-workflow/SKILL.md#resolve-found-defects) describes.
-The author fixes verified regressions, runs affected validation, applies both self-review perspectives to the repair, and obtains an independent follow-up.
+The author fixes the verified findings that the PR resolves, runs affected validation, applies both self-review perspectives to the repair, and obtains an independent follow-up.
 A repair that expands the contract requires a full review of the expanded scope.
 
 Publish the result inline, clearly identifying a relayed reviewer result and preserving its material findings and limits.
