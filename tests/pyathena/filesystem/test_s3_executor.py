@@ -2174,6 +2174,42 @@ class TestS3Executor:
             await asyncio.to_thread(shutdown_bounded, scope)
             pool.shutdown()
 
+    @pytest.mark.asyncio
+    async def test_map_async_failure_seen_before_its_thread_leaves_it(self):
+        # GH-1613: a call records its failure, which wakes the waiting task,
+        # before its thread clears the frames of the traceback of the
+        # failure. The map raises the failure once that thread has left it;
+        # on Python 3.11 and 3.12, clearing the suspended frame of the map
+        # would close it, and its task would never end.
+        loop_thread = threading.get_ident()
+        draining = threading.Event()
+        latch = _S3Batch._latch
+        drain_async = _S3Batch.drain_async
+
+        def late_latch(self, error):
+            latch(self, error)
+            if threading.get_ident() != loop_thread:
+                # Leaves the call only once the waiting task has seen the failure.
+                assert draining.wait(EVENT_TIMEOUT)
+
+        async def watched_drain_async(self):
+            draining.set()
+            await drain_async(self)
+
+        def call(i):
+            raise ValueError(i)
+
+        pool = S3ThreadPool(1)
+        try:
+            with (
+                mock.patch.object(_S3Batch, "_latch", late_latch),
+                mock.patch.object(_S3Batch, "drain_async", watched_drain_async),
+                pytest.raises(ValueError, match=r"^0$"),
+            ):
+                await await_bounded(pool.map_async(call, range(1)))
+        finally:
+            await asyncio.to_thread(pool.shutdown)
+
     def test_map_async_at_loop_shutdown(self):
         # GH-1332 (B6): the end of asyncio.run() cancels a waiting map, which
         # waits for its running call before the loop closes.

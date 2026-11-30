@@ -291,7 +291,17 @@ class _S3Batch(Generic[ItemT, T]):
             self._end()
 
     def wait(self) -> None:
-        """Wait until every call has ended or a failure has stopped the batch.
+        """Wait until every call has ended, or has been cancelled by a stop of the batch.
+
+        Once a failure or an error has stopped the batch, the batch is
+        drained (see :meth:`drain`), so that its error is raised only after
+        the calls that have started have ended. A call records its failure
+        before its thread leaves the call, and that thread then clears the
+        frames of the traceback of the error (see :meth:`_S3WorkItem.run`);
+        an error raised before then would add the frames of the waiting
+        thread to that traceback, and on Python 3.11 and 3.12, clearing the
+        frame of a suspended coroutine, such as that of
+        :meth:`S3Executor.map_async`, closes it.
 
         The states are also checked every second, since an interrupt of a
         cancellation can skip the callbacks that end the wait, and so are the
@@ -302,13 +312,20 @@ class _S3Batch(Generic[ItemT, T]):
             # results whenever the scopes stop.
             self._watch_scopes()
             wait([self._ended], timeout=1.0)
+        if self._stopped():
+            self.drain()
 
     async def wait_async(self) -> None:
-        """Await until every call has ended or a failure has stopped the batch."""
+        """Await until every call has ended, or has been cancelled by a stop of the batch.
+
+        As :meth:`wait`.
+        """
         ended = S3Executor.waiter(self._ended)
         while not self._ended_or_settled():
             self._watch_scopes()
             await asyncio.wait([ended], timeout=1.0)
+        if self._stopped():
+            await self.drain_async()
 
     def _watch_scopes(self) -> None:
         """Abort the batch if an enclosing stop scope of the waiting thread has stopped.
