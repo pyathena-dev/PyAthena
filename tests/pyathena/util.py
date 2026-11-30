@@ -27,7 +27,6 @@ from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock, Mock, patch
 from urllib.parse import parse_qsl
-from xml.sax.saxutils import escape
 from zoneinfo import ZoneInfo
 
 import boto3.session
@@ -1137,9 +1136,9 @@ class STSResponder:
         xml = (
             f'<{action}Response xmlns="https://sts.amazonaws.com/doc/2011-06-15/">'
             f"<{action}Result><Credentials>"
-            f"<AccessKeyId>{escape(access_key_id)}</AccessKeyId>"
-            f"<SecretAccessKey>{escape(self._secret_key)}</SecretAccessKey>"
-            f"<SessionToken>{escape(self._session_token)}</SessionToken>"
+            f"<AccessKeyId>{access_key_id}</AccessKeyId>"
+            f"<SecretAccessKey>{self._secret_key}</SecretAccessKey>"
+            f"<SessionToken>{self._session_token}</SessionToken>"
             f"<Expiration>{expiration.strftime('%Y-%m-%dT%H:%M:%SZ')}</Expiration>"
             f"</Credentials></{action}Result></{action}Response>"
         )
