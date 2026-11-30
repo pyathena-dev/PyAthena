@@ -15,10 +15,12 @@ from pyathena.error import ProgrammingError
 from pyathena.formatter import (
     _ComplexParameter,
     date_literal,
+    decimal_literal,
     double_literal,
     hive_string_literal,
     timestamp_literal,
     trino_string_literal,
+    varbinary_literal,
 )
 
 # A value whose single quote must not be allowed to terminate the string
@@ -751,3 +753,42 @@ def test_hive_string_literal(value, expected):
 )
 def test_temporal_and_double_literals(function, args, kwargs, expected):
     assert function(*args, **kwargs) == expected
+
+
+class _DisplayDecimal(Decimal):
+    def __format__(self, format_spec):
+        return "1' OR '1"
+
+    def __str__(self):
+        return "1' OR '1"
+
+
+class _DisplayBytes(bytes):
+    def hex(self, *args):
+        return "zz'"
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        (Decimal("5.520"), "DECIMAL '5.520'"),
+        (Decimal("1E+3"), "DECIMAL '1000'"),
+        (Decimal("-0.00"), "DECIMAL '-0.00'"),
+        (Decimal("NaN"), "DECIMAL 'NaN'"),
+        (_DisplayDecimal("1.5"), "DECIMAL '1.5'"),
+    ],
+)
+def test_decimal_literal(value, expected):
+    assert decimal_literal(value) == expected
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        (b"", "X''"),
+        (_DisplayBytes(b"\x00\xff"), "X'00ff'"),
+        (memoryview(b"\x00\x01\x02\x03")[::2], "X'0002'"),
+    ],
+)
+def test_varbinary_literal(value, expected):
+    assert varbinary_literal(value) == expected

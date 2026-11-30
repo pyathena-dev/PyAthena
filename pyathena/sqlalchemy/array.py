@@ -15,7 +15,7 @@ from sqlalchemy.sql.schema import Column
 from sqlalchemy.sql.type_api import TypeEngine
 from sqlalchemy.sql.visitors import InternalTraversal
 
-from pyathena.formatter import _ComplexParameter
+from pyathena.formatter import _ComplexParameter, varbinary_literal
 from pyathena.sqlalchemy.map import AthenaMap
 from pyathena.sqlalchemy.struct import AthenaStruct
 from pyathena.sqlalchemy.temporal import AthenaDate, AthenaTimestamp
@@ -394,7 +394,7 @@ class _ArrayValueProcessor:
         if isinstance(value, (list, tuple, Mapping)):
             raise TypeError("ARRAY element shape does not match its declared type.")
         if isinstance(type_, (types.LargeBinary, types.BINARY, types.VARBINARY)):
-            return f"X'{bytes(value).hex()}'"
+            return varbinary_literal(bytes(value))
         processor = type_.dialect_impl(self.dialect).literal_processor(self.dialect)
         if processor is None:
             raise exc.CompileError(f"No ARRAY element literal processor for {type_!r}.")

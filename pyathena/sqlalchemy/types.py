@@ -6,12 +6,16 @@ so existing ``pyathena.sqlalchemy.types`` imports remain supported.
 
 from __future__ import annotations
 
+import contextlib
+import math
+import numbers
+from decimal import Decimal
 from typing import TYPE_CHECKING, Any
 
 from sqlalchemy import types
 from sqlalchemy.sql import sqltypes
 
-from pyathena.formatter import _non_finite_literal, double_literal
+from pyathena.formatter import decimal_literal, double_literal, varbinary_literal
 from pyathena.sqlalchemy.array import ARRAY, AthenaArray
 from pyathena.sqlalchemy.map import MAP, AthenaMap
 from pyathena.sqlalchemy.struct import STRUCT, AthenaStruct
@@ -34,6 +38,7 @@ __all__ = [
     "AthenaFloat",
     "AthenaJSON",
     "AthenaMap",
+    "AthenaNumeric",
     "AthenaStruct",
     "AthenaTimestamp",
     "Tinyint",
@@ -46,7 +51,41 @@ class AthenaBinary(types.LargeBinary):
     @override
     def literal_processor(self, dialect: Dialect) -> _LiteralProcessorType[bytes]:
         def process(value: bytes) -> str:
-            return f"X'{value.hex()}'"
+            return varbinary_literal(value)
+
+        return process
+
+
+class AthenaNumeric(types.Numeric):  # type: ignore[type-arg]
+    """SQLAlchemy fixed-point type with Athena DECIMAL literals.
+
+    The dialect adapts ``Numeric`` and its subclasses other than ``Float``, such
+    as ``DECIMAL`` and ``NUMERIC``, to this type. A subclass of ``Numeric`` is
+    adapted too, so its own processors do not apply to Athena; subclass this
+    type or use a ``TypeDecorator`` instead.
+    """
+
+    @override
+    def literal_processor(self, dialect: Dialect) -> _LiteralProcessorType[Any]:
+        """Return a processor that renders a value as an Athena literal.
+
+        A ``Decimal`` renders as a DECIMAL literal with ``decimal_literal()``, a
+        float as a DOUBLE with ``double_literal()``, and other values, such as
+        an ``int``, with ``str()``.
+
+        Args:
+            dialect: The dialect rendering the value.
+
+        Returns:
+            The processor.
+        """
+
+        def process(value: Any) -> str:
+            if isinstance(value, Decimal):
+                return decimal_literal(value)
+            if isinstance(value, float):
+                return double_literal(value)
+            return str(value)
 
         return process
 
@@ -78,7 +117,17 @@ class AthenaFloat(types.Float):  # type: ignore[type-arg]
         def process(value: Any) -> str:
             if isinstance(value, float):
                 return double_literal(value)
-            return _non_finite_literal(value) or str(value)
+            if isinstance(value, Decimal):
+                if value.is_nan():
+                    return "nan()"
+                if value.is_infinite():
+                    return "-infinity()" if value.is_signed() else "infinity()"
+            elif isinstance(value, numbers.Real) and not isinstance(value, numbers.Integral):
+                with contextlib.suppress(OverflowError):
+                    number = float(value)
+                    if not math.isfinite(number):
+                        return double_literal(number)
+            return str(value)
 
         return process
 

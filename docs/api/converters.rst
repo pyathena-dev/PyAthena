@@ -48,6 +48,10 @@ The string literal functions do not double ``%``.
 
 .. autofunction:: pyathena.formatter.double_literal
 
+.. autofunction:: pyathena.formatter.decimal_literal
+
+.. autofunction:: pyathena.formatter.varbinary_literal
+
 In 5.0, these functions replace the following private helpers of ``pyathena.formatter``, which are removed:
 
 - ``_escape_trino`` (which replaced ``_escape_presto`` in 4.0): use ``trino_string_literal``.

@@ -46,14 +46,74 @@ class TestAthenaJSON:
         assert self._process(types.JSON(), {"a": 1}, "json", dialect) == {"a": 1}
 
 
-class TestAthenaFloat:
-    @staticmethod
-    def _literal_sql(expression):
-        statement = select(expression)
-        return str(
-            statement.compile(dialect=AthenaRestDialect(), compile_kwargs={"literal_binds": True})
+def _literal_sql(expression, compile_kwargs=None):
+    statement = select(expression)
+    return str(
+        statement.compile(
+            dialect=AthenaRestDialect(), compile_kwargs=compile_kwargs or {"literal_binds": True}
+        )
+    )
+
+
+class TestAthenaNumeric:
+    @pytest.mark.parametrize(
+        "type_",
+        [types.Numeric(10, 2), types.DECIMAL(10, 2), types.Numeric(10, 2, asdecimal=False)],
+    )
+    @pytest.mark.parametrize(
+        ("value", "expected"),
+        [
+            (Decimal("5.520"), "DECIMAL '5.520'"),
+            (Decimal("1E+3"), "DECIMAL '1000'"),
+            (Decimal("NaN"), "DECIMAL 'NaN'"),
+            (float("nan"), "nan()"),
+            (0.1, "0.1"),
+            (5, "5"),
+        ],
+    )
+    @pytest.mark.parametrize(
+        ("literal_execute", "compile_kwargs"),
+        [(False, {"literal_binds": True}), (True, {"render_postcompile": True})],
+    )
+    def test_literal(self, type_, value, expected, literal_execute, compile_kwargs):
+        expression = literal(value, type_, literal_execute=literal_execute)
+        assert _literal_sql(expression, compile_kwargs) == f"SELECT {expected} AS anon_1"
+
+    @pytest.mark.parametrize(
+        ("expression", "expected"),
+        [
+            (literal(Decimal("5.52")), "DECIMAL '5.52'"),
+            (column("p", types.Integer) == Decimal("5.52"), "p = DECIMAL '5.52'"),
+            (
+                column("p", types.Numeric(10, 2)).in_([Decimal("1.5"), Decimal("2")]),
+                "p IN (DECIMAL '1.5', DECIMAL '2')",
+            ),
+        ],
+    )
+    def test_inferred_type_literal(self, expression, expected):
+        assert _literal_sql(expression) == f"SELECT {expected} AS anon_1"
+
+    def test_array_element_literal(self):
+        compiled = _literal_sql(
+            literal([Decimal("0.12345678901234567890")], AthenaArray(types.Numeric(30, 20)))
+        )
+        assert "CAST(ARRAY[DECIMAL '0.12345678901234567890'] AS ARRAY(DECIMAL(30, 20)))" in (
+            compiled
         )
 
+    @pytest.mark.parametrize(
+        ("type_", "expected"),
+        [(types.Numeric(10, 2), Decimal("1.5")), (types.Numeric(10, 2, asdecimal=False), 1.5)],
+    )
+    def test_result(self, type_, expected):
+        dialect = AthenaRestDialect()
+        processor = type_.dialect_impl(dialect).result_processor(dialect, None)
+        result = processor(Decimal("1.5")) if processor else Decimal("1.5")
+        assert type(result) is type(expected)
+        assert result == expected
+
+
+class TestAthenaFloat:
     @pytest.mark.parametrize("type_", [types.Float(), types.Double(), types.REAL()])
     @pytest.mark.parametrize(
         ("value", "expected"),
@@ -74,10 +134,10 @@ class TestAthenaFloat:
         ],
     )
     def test_literal(self, type_, value, expected):
-        assert self._literal_sql(literal(value, type_)) == f"SELECT {expected} AS anon_1"
+        assert _literal_sql(literal(value, type_)) == f"SELECT {expected} AS anon_1"
 
     def test_array_element_literal(self):
-        compiled = self._literal_sql(
+        compiled = _literal_sql(
             literal([float("nan"), float("-inf"), 1e-20], AthenaArray(types.Float))
         )
         assert "CAST(ARRAY[nan(), -infinity(), 1e-20] AS ARRAY(REAL))" in compiled
