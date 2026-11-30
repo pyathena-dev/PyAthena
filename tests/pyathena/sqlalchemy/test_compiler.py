@@ -1013,12 +1013,23 @@ class TestAthenaStatementCompiler:
             "UPDATE events /* table */ FOR VERSION AS OF 1 SET "
         )
 
-    def test_time_travel_hint_of_table_renamed_by_hook(self):
+    @pytest.mark.parametrize(
+        ("schema", "rendering"),
+        [
+            # SQLCompiler cannot render this table under schema_translate_map,
+            # because its schema name has square brackets.
+            ("tenant[1]", "{name}_archive"),
+            (None, "{name}_archive AS {name}"),
+        ],
+        ids=["unrenderable_schema", "aliased"],
+    )
+    def test_time_travel_hint_of_table_renamed_by_hook(self, schema, rendering):
         # A compiler hook that renders the table under another name and formats
-        # its hint, as SQLCompiler.visit_table() does.
+        # its hint, as SQLCompiler.visit_table() does. The hint keeps
+        # SQLAlchemy's placement after the text.
         class RenamingHooks(SQLCompiler):
             def visit_table(self, table, asfrom=False, iscrud=False, fromhints=None, **kw):
-                text = f"{table.name}_archive"
+                text = rendering.format(name=table.name)
                 if fromhints and table in fromhints:
                     text = self.format_from_hint_text(text, table, fromhints[table], iscrud)
                 return text
@@ -1026,13 +1037,15 @@ class TestAthenaStatementCompiler:
         class HookedCompiler(self.dialect.statement_compiler, RenamingHooks):
             pass
 
-        table = Table("events", MetaData(), Column("id", Integer))
+        table = Table("events", MetaData(), Column("id", Integer), schema=schema)
         statement = (
             select(literal_column("1")).select_from(table).with_hint(table, "FOR VERSION AS OF 1")
         )
-        assert HookedCompiler(self.dialect, statement).string.endswith(
-            "\nFROM events_archive FOR VERSION AS OF 1"
+        compiler = HookedCompiler(
+            self.dialect, statement, schema_translate_map={"other": "physical"}
         )
+        expected = rendering.format(name="events")
+        assert compiler.string.endswith(f"\nFROM {expected} FOR VERSION AS OF 1")
 
     def test_time_travel_hint_of_dml_target_aliased_by_hook(self):
         # A compiler hook that renders a DML target table with an alias. The
@@ -1053,10 +1066,11 @@ class TestAthenaStatementCompiler:
 
     def test_time_travel_hint_precedes_generated_alias_of_hook(self):
         # A compiler hook that renders every alias with a lower-case AS and a
-        # trailing comment, including the alias that SQLAlchemy generates.
+        # comment that reads the alias name, including the alias that
+        # SQLAlchemy generates.
         class AliasSuffixHooks(SQLCompiler):
             def get_render_as_alias_suffix(self, alias_name_text):
-                return f" as {alias_name_text} /* alias */"
+                return f" as {alias_name_text} /* {alias_name_text[0]} */"
 
         class HookedCompiler(self.dialect.statement_compiler, AliasSuffixHooks):
             pass
@@ -1065,7 +1079,7 @@ class TestAthenaStatementCompiler:
         other = Table("events", MetaData(), Column("id", Integer), schema="db")
         statement = select(table.c.id, other.c.id).with_hint(table, "FOR VERSION AS OF 1")
         assert HookedCompiler(self.dialect, statement).string.endswith(
-            "\nFROM events FOR VERSION AS OF 1 as events_1 /* alias */, db.events"
+            "\nFROM events FOR VERSION AS OF 1 as events_1 /* e */, db.events"
         )
 
     def test_time_travel_hint_of_alias_applies_schema_translate_map(self):

@@ -1259,8 +1259,8 @@ class AthenaStatementCompiler(SQLCompiler):
         a schema followed by the alias that it can generate when the FROM
         clause also has an unaliased table of the same name with a schema. The
         hint goes between the table and the alias, so the table keeps its
-        quoting and schema translation. Other hints, tables without an alias, a
-        table that is a DML target, and subqueries keep SQLAlchemy's placement
+        quoting and schema translation. Other hints, tables without an alias,
+        unaliased DML target tables, and subqueries keep SQLAlchemy's placement
         after the text.
 
         Args:
@@ -1277,15 +1277,18 @@ class AthenaStatementCompiler(SQLCompiler):
             element = element.element
         if isinstance(element, TableClause) and self._TIME_TRAVEL_HINT_PATTERN.match(hint.upper()):
             if element is table:
-                # The table as visit_table() renders it without the generated
-                # alias, followed by that alias, not by text that a subclass
-                # hook appended or a name that it rendered differently. A DML
-                # target keeps the default placement.
+                # Text that continues the table as visit_table() renders it
+                # with AS and a name, such as the alias that it generates, is
+                # split after the table. Other text, such as a name that a
+                # subclass hook rendered differently, keeps the default
+                # placement; a DML target and text without AS keep it without
+                # rendering the table again.
+                if iscrud or self._ALIAS_KEYWORD_PATTERN.search(sqltext) is None:
+                    return super().format_from_hint_text(sqltext, table, hint, iscrud)
                 prefix = SQLCompiler.visit_table(self, table, asfrom=True)
                 suffix = sqltext.removeprefix(prefix)
                 split = (
-                    not iscrud
-                    and sqltext.startswith(prefix)
+                    sqltext.startswith(prefix)
                     and self._ALIAS_KEYWORD_PATTERN.match(suffix) is not None
                 )
             else:
