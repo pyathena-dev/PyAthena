@@ -3381,6 +3381,14 @@ class TestS3FileSystem:
                 [],
                 [],
             ),
+            # GH-1529: an access point of a directory bucket behaves as the
+            # bucket.
+            (
+                ["s3://example--usw2-az1--xa-s3/a?versionId=null"],
+                ["s3://example--usw2-az1--xa-s3/a"],
+                [],
+                [],
+            ),
             (
                 ["s3://example--usw2-az1--x-s3/a?versionId=null", "s3://example--usw2-az1--x-s3/a"],
                 ["s3://example--usw2-az1--x-s3/b", "s3://example--usw2-az1--x-s3/c"],
@@ -3397,6 +3405,7 @@ class TestS3FileSystem:
             "null-version",
             "same-version",
             "directory-bucket-onto-key",
+            "access-point-onto-key",
             "directory-bucket-with-key",
         ],
     )
@@ -5003,12 +5012,13 @@ class TestS3FileSystem:
             self._multipart_copy(fs, TaggingDirective="REPLACE", **sse_c)
             stubber.assert_no_pending_responses()
 
-    def test_copy_object_with_multipart_upload_directory_bucket_source(self):
+    # GH-1529: also from an access point of a directory bucket.
+    @pytest.mark.parametrize("bucket", ["bucket--usw2-az1--x-s3", "ap--usw2-az1--xa-s3"])
+    def test_copy_object_with_multipart_upload_directory_bucket_source(self, bucket):
         # GH-973: objects in a directory bucket have neither tags nor
         # annotations, and the bucket supports neither GetObjectTagging nor
         # ListObjectAnnotations.
         fs = self._stubbed_copy_fs()
-        bucket = "bucket--usw2-az1--x-s3"
         with Stubber(fs.core.client) as stubber:
             stubber.add_response(
                 "head_object",
@@ -8552,6 +8562,8 @@ class TestS3FileSystem:
             ("s3://b--usw2-az1--x-s3/dir/data/", "dir/data/", ["dir/data/part.csv"]),
             # The key /data starts with the delimiter.
             ("s3://b--usw2-az1--x-s3//data", "/", ["/data"]),
+            # GH-1529: an access point of a directory bucket.
+            ("s3://ap--usw2-az1--xa-s3/dir/data", "dir/", ["dir/data", "dir/data/part.csv"]),
         ],
     )
     def test_list_multipart_uploads_directory_bucket_prefix(self, path, prefix, expected):
@@ -8587,7 +8599,8 @@ class TestS3FileSystem:
         assert prefixes == [prefix]
 
     @pytest.mark.parametrize(
-        ("bucket", "evicted"), [("b--usw2-az1--x-s3", True), ("bucket", False)]
+        ("bucket", "evicted"),
+        [("b--usw2-az1--x-s3", True), ("ap--usw2-az1--xa-s3", True), ("bucket", False)],
     )
     def test_upload_invalidates_directory_bucket_listing(self, bucket, evicted):
         # GH-1527: a delimited listing of a directory bucket shows the prefix
