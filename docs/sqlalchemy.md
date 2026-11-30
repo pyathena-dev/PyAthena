@@ -579,6 +579,20 @@ the table without a schema an alias such as `events_1`. When the SELECT uses tha
     SELECT snapshot.id FROM table_name FOR VERSION AS OF 949530903748831860 AS snapshot
 ```
 
+When a statement selects the alias itself, as in `select(snapshot)`, `Select.params()` and `Select.unique_params()` can
+drop the hint of the alias without an error, and the query then reads the current table. For such a statement, pass the
+parameters to `execute()` instead.
+
+```python
+    snapshot = table.alias("snapshot")
+    query = (
+        select(snapshot)
+        .where(snapshot.c.id == bindparam("id"))
+        .with_hint(snapshot, "FOR VERSION AS OF 949530903748831860")
+    )
+    connection.execute(query, {"id": 1})
+```
+
 (sqlalchemy-query-execution-callback)=
 
 ## Query Execution Callback
