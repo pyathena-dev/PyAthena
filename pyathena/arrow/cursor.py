@@ -179,7 +179,9 @@ class ArrowCursor(WithFetch):
             Self reference for method chaining.
 
         Raises:
-            ProgrammingError: If the cursor is closed.
+            ProgrammingError: If the cursor is closed, if the unload option is
+                used without ``s3_staging_dir``, or if a query is converted to
+                UNLOAD while ``s3_staging_dir`` contains a single quote.
 
         Example:
             >>> cursor.execute("SELECT * FROM sales WHERE year = 2023")

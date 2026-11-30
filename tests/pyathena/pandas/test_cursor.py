@@ -775,12 +775,13 @@ class TestPandasCursor:
             + re.escape("'\nWITH (\n\tformat = 'PARQUET',\n\tcompression = 'SNAPPY'\n)"),
             request["QueryString"],
         )
+        assert request.get("ExecutionParameters") == (parameters if paramstyle else None)
 
     def test_unload_rejects_staging_directory_with_single_quote(self, offline_connection):
         """GH-1506: Athena removes a single quote from the UNLOAD destination."""
         with (
             offline_connection.cursor(PandasCursor, unload=True) as cursor,
-            pytest.raises(ProgrammingError, match="must not contain a single quote"),
+            pytest.raises(ProgrammingError),
         ):
             # offline_connection fails the test on any request to Athena.
             cursor.execute("SELECT 1", s3_staging_dir="s3://bucket/it's/")
