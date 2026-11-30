@@ -7,7 +7,20 @@
 
 """Utility classes for PyAthena SQLAlchemy dialect."""
 
+from typing import Any, cast
+
+from sqlalchemy.sql import operators
+
 from pyathena.util import override
+
+# The operator classes of PyAthena's own types. SQLAlchemy 2.1 added
+# OperatorClass and warns about operators outside a type's operator_classes;
+# SQLAlchemy 2.0 has neither and does not read the attribute.
+if hasattr(operators, "OperatorClass"):
+    DATETIME_OPERATOR_CLASSES = operators.OperatorClass.DATETIME
+    COMPARISON_OPERATOR_CLASSES = operators.OperatorClass.BASE | operators.OperatorClass.COMPARISON
+else:
+    DATETIME_OPERATOR_CLASSES = COMPARISON_OPERATOR_CLASSES = cast(Any, None)
 
 
 def _split_type_arguments(value: str) -> list[str]:
