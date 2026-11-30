@@ -2108,8 +2108,12 @@ class TestCursor:
 
     @pytest.mark.parametrize(
         "offline_connection",
-        [{"retry_config": RetryConfig(attempt=1), "catalog_name": None}],
+        [
+            {"retry_config": RetryConfig(attempt=1), "catalog_name": None},
+            {"retry_config": RetryConfig(attempt=1), "catalog_name": ""},
+        ],
         indirect=True,
+        ids=["none", "empty"],
     )
     def test_throttled_metadata_tries_glue_without_catalog_name(
         self, offline_connection, monkeypatch

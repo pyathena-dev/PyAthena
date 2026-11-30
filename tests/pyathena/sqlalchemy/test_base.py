@@ -1148,11 +1148,19 @@ class TestAthenaDialect:
             ("MetadataException", "AwsDataCatalog", [], OperationalError, 0),
             # Without a catalog, the lookup reads AwsDataCatalog (GH-1604).
             ("MetadataException", None, [], OperationalError, 0),
+            ("MetadataException", "", [], OperationalError, 0),
             # information_schema has no comment or options, so a throttled
             # lookup of an existing table could only fail after the query.
             ("ThrottlingException", "federated_catalog", [], OperationalError, 0),
         ],
-        ids=["federated-absent", "federated-present", "glue", "glue-unset", "throttled"],
+        ids=[
+            "federated-absent",
+            "federated-present",
+            "glue",
+            "glue-none",
+            "glue-empty",
+            "throttled",
+        ],
     )
     def test_table_level_reflection_of_failed_lookup(
         self, method, code, catalog_name, rows, expected, expected_queries
@@ -1297,8 +1305,9 @@ class TestAthenaDialect:
             ("other_catalog", 2, ["Events table", "events table"]),
             # Without a catalog, the lookups read AwsDataCatalog (GH-1604).
             (None, 1, ["events table", "events table"]),
+            ("", 1, ["events table", "events table"]),
         ],
-        ids=["glue", "case_sensitive", "unset"],
+        ids=["glue", "case_sensitive", "none", "empty"],
     )
     def test_table_metadata_cache_follows_catalog_case_sensitivity(
         self, catalog_name, requests_, comments
