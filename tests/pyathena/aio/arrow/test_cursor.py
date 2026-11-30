@@ -62,7 +62,7 @@ class TestAioArrowCursor:
             **cursor_kwargs,
         )
         with (
-            patch.object(AioArrowCursor, "_execute", return_value="query_id"),
+            patch.object(AioArrowCursor, "_execute_query", return_value="query_id"),
             patch.object(AioArrowCursor, "_poll", return_value=query_execution),
             patch("pyathena.aio.arrow.cursor.AthenaArrowResultSet") as result_set_class,
         ):

@@ -5,6 +5,7 @@
 #
 # SPDX-License-Identifier: MIT
 
+import re
 import textwrap
 from datetime import UTC, date, datetime
 from decimal import Decimal
@@ -13,11 +14,13 @@ import pytest
 
 from pyathena.error import ProgrammingError
 from pyathena.formatter import (
+    Formatter,
     _ComplexParameter,
     date_literal,
     double_literal,
     hive_string_literal,
     timestamp_literal,
+    trino_quoted_identifier,
     trino_string_literal,
 )
 
@@ -719,6 +722,26 @@ def test_backslash_before_quote_stays_literal_in_trino_statement(formatter):
 )
 def test_trino_string_literal(value, expected):
     assert trino_string_literal(value) == expected
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        ('a"b', '"a""b"'),
+        ("it's 100%", '"it\'s 100%"'),
+        ("a.b", '"a.b"'),
+    ],
+)
+def test_trino_quoted_identifier(value, expected):
+    assert trino_quoted_identifier(value) == expected
+
+
+def test_wrap_unload_returns_the_destination_as_written():
+    # The statement quotes the destination, and the reader gets it unquoted.
+    operation, location = Formatter.wrap_unload("SELECT 1", "s3://bucket/it's 100%/")
+    assert re.fullmatch(r"s3://bucket/it's 100%/unload/\d{8}/[0-9a-f-]{36}/", location)
+    suffix = location.removeprefix("s3://bucket/it's 100%/")
+    assert f"TO 's3://bucket/it''s 100%/{suffix}'" in operation
 
 
 @pytest.mark.parametrize(

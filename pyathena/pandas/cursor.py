@@ -233,12 +233,10 @@ class PandasCursor(WithFetch):
             on_start_query_execution=on_start_query_execution,
             result_set_type_hints=result_set_type_hints,
         )
-        operation, unload_location = self._prepare_unload(operation, options.s3_staging_dir)
-        self.query_id = self._execute(
-            operation,
-            parameters=parameters,
-            options=options,
+        query, execution_parameters, unload_location = self._prepare_unload(
+            operation, parameters, options
         )
+        self.query_id = self._execute_query(query, execution_parameters, options=options)
 
         query_execution = cast(AthenaQueryExecution, self._poll(self.query_id, options))
         if query_execution.state == AthenaQueryExecution.STATE_SUCCEEDED:

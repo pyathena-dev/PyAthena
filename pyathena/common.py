@@ -1298,28 +1298,52 @@ class BaseCursor(metaclass=ABCMeta):
     def _prepare_unload(
         self,
         operation: str,
-        s3_staging_dir: str | None,
-    ) -> tuple[str, str | None]:
-        """Wrap operation with UNLOAD if enabled.
+        parameters: dict[str, Any] | list[str] | None,
+        options: ExecuteOptions,
+    ) -> tuple[str, list[str] | None, str | None]:
+        """Format a query, and wrap it with UNLOAD if enabled. No I/O.
+
+        The query is formatted before it is wrapped, so the formatter never
+        reads the UNLOAD destination: a ``%`` in the staging directory is kept
+        as written.
 
         Args:
             operation: SQL query string.
-            s3_staging_dir: S3 location for query results.
+            parameters: Query parameters.
+            options: The resolved execution options.
 
         Returns:
-            Tuple of (possibly-wrapped operation, unload_location or None).
+            Tuple of (query, execution_parameters, unload_location). The
+            location is ``None`` unless the query was wrapped.
+
+        Raises:
+            ProgrammingError: If UNLOAD is enabled without a staging directory,
+                if the formatter rejects the query or its parameters, or if
+                the query is wrapped and the staging directory contains a
+                single quote, which Athena removes from the UNLOAD
+                destination.
         """
         if not getattr(self, "_unload", False):
-            return operation, None
-        s3_staging_dir = s3_staging_dir if s3_staging_dir else self._s3_staging_dir
+            query, execution_parameters = self._prepare_query(
+                operation, parameters, options.paramstyle
+            )
+            return query, execution_parameters, None
+        s3_staging_dir = options.s3_staging_dir or self._s3_staging_dir
         if not s3_staging_dir:
             raise ProgrammingError("If the unload option is used, s3_staging_dir is required.")
-        return self._formatter.wrap_unload(
-            operation,
+        query, execution_parameters = self._prepare_query(operation, parameters, options.paramstyle)
+        query, unload_location = self._formatter.wrap_unload(
+            query,
             s3_staging_dir=s3_staging_dir,
             format_=AthenaFileFormat.FILE_FORMAT_PARQUET,
             compression=AthenaCompression.COMPRESSION_SNAPPY,
         )
+        if unload_location and "'" in unload_location:
+            raise ProgrammingError(
+                "If the unload option is used, s3_staging_dir must not contain a single quote: "
+                "Athena removes it from the UNLOAD destination, so the result cannot be read."
+            )
+        return query, execution_parameters, unload_location
 
     def _call_on_start_query_execution(self, query_id: str, options: ExecuteOptions) -> None:
         """Invoke the connection-level and execute-level query-start callbacks.
@@ -1339,36 +1363,6 @@ class BaseCursor(metaclass=ABCMeta):
         if options.on_start_query_execution:
             options.on_start_query_execution(query_id)
 
-    def _build_execute_request(
-        self,
-        operation: str,
-        parameters: dict[str, Any] | list[str] | None,
-        options: ExecuteOptions,
-    ) -> tuple[str, dict[str, Any]]:
-        """Format a query and build its ``StartQueryExecution`` request. No I/O.
-
-        Args:
-            operation: SQL query string.
-            parameters: Query parameters.
-            options: The resolved execution options.
-
-        Returns:
-            Tuple of (formatted_query, request).
-
-        Raises:
-            ProgrammingError: If the formatter rejects the query or its parameters.
-        """
-        query, execution_parameters = self._prepare_query(operation, parameters, options.paramstyle)
-        request = self._build_start_query_execution_request(
-            query=query,
-            work_group=options.work_group,
-            s3_staging_dir=options.s3_staging_dir,
-            result_reuse_enable=options.result_reuse_enable,
-            result_reuse_minutes=options.result_reuse_minutes,
-            execution_parameters=execution_parameters,
-        )
-        return query, request
-
     def _execute(
         self,
         operation: str,
@@ -1376,10 +1370,7 @@ class BaseCursor(metaclass=ABCMeta):
         *,
         options: ExecuteOptions | None = None,
     ) -> str:
-        """Start a query execution, or find a previous one to reuse.
-
-        A query with execution parameters (``qmark``) always starts a new
-        execution.
+        """Format a query, then start it or find a previous execution to reuse.
 
         Args:
             operation: SQL query string.
@@ -1396,7 +1387,60 @@ class BaseCursor(metaclass=ABCMeta):
             DatabaseError: If the ``StartQueryExecution`` request fails.
         """
         options = ExecuteOptions.resolve(options)
-        query, request = self._build_execute_request(operation, parameters, options)
+        query, execution_parameters = self._prepare_query(operation, parameters, options.paramstyle)
+        return self._execute_query(query, execution_parameters, options=options)
+
+    def _build_execute_request(
+        self,
+        query: str,
+        execution_parameters: list[str] | None,
+        options: ExecuteOptions,
+    ) -> dict[str, Any]:
+        """Build the ``StartQueryExecution`` request of a formatted query. No I/O.
+
+        Args:
+            query: The formatted query.
+            execution_parameters: The execution parameters (``qmark``), or None.
+            options: The resolved execution options.
+
+        Returns:
+            The request parameters.
+        """
+        return self._build_start_query_execution_request(
+            query=query,
+            work_group=options.work_group,
+            s3_staging_dir=options.s3_staging_dir,
+            result_reuse_enable=options.result_reuse_enable,
+            result_reuse_minutes=options.result_reuse_minutes,
+            execution_parameters=execution_parameters,
+        )
+
+    def _execute_query(
+        self,
+        query: str,
+        execution_parameters: list[str] | None,
+        *,
+        options: ExecuteOptions,
+    ) -> str:
+        """Start a formatted query, or find a previous execution to reuse.
+
+        A query with execution parameters (``qmark``) always starts a new
+        execution.
+
+        Args:
+            query: The formatted query, which is sent as is.
+            execution_parameters: The execution parameters (``qmark``), or None.
+            options: The resolved execution options.
+
+        Returns:
+            The query execution ID.
+
+        Raises:
+            KeyboardInterrupt: If interrupted while starting the query; see
+                ``_start_execution()``.
+            DatabaseError: If the ``StartQueryExecution`` request fails.
+        """
+        request = self._build_execute_request(query, execution_parameters, options)
         query_id = None
         # Athena does not return the ExecutionParameters of earlier executions,
         # so the cache cannot tell which parameters an execution ran with (#941).

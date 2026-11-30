@@ -967,6 +967,25 @@ class TestAthenaDialect:
         AthenaDialect().get_view_definition(connection, "v")
         assert executed == ['SHOW CREATE VIEW "default"."v";']
 
+    @pytest.mark.parametrize(
+        ("schema", "view_name", "expected"),
+        [
+            ('s"x', 'a"b', 'SHOW CREATE VIEW "s""x"."a""b";'),
+            ("s%x", "100%", 'SHOW CREATE VIEW "s%x"."100%";'),
+        ],
+    )
+    def test_get_view_definition_quotes_names(self, schema, view_name, expected):
+        """GH-1506: a double quote in a name stays inside its identifier."""
+        executed = []
+
+        def execute(operation, **kwargs):
+            executed.append(operation)
+
+        AthenaDialect().get_view_definition(
+            self._view_connection(execute), view_name, schema=schema
+        )
+        assert executed == [expected]
+
     def test_empty_information_schema_result_is_a_missing_table(self):
         # A throttled lookup that finds no columns means the table is absent, so
         # has_table() can report False instead of propagating the throttling.

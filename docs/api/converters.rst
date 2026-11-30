@@ -54,3 +54,8 @@ In 5.0, these functions replace the following private helpers of ``pyathena.form
 - ``_escape_hive``: use ``hive_string_literal``.
 - ``_date_literal``, ``_timestamp_literal``, and ``_float_literal``: use ``date_literal``,
   ``timestamp_literal``, and ``double_literal``.
+
+SQL Identifiers
+---------------
+
+.. autofunction:: pyathena.formatter.trino_quoted_identifier
