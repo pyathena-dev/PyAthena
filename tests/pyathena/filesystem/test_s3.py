@@ -1060,8 +1060,17 @@ class TestS3FileSystem:
         fs.exists("s3://bucket/d/key")
         assert requests[0][0] == "head_object"
 
-    @pytest.mark.parametrize("case", ["part_failed", "stopped", "refused", "refused_retry"])
-    def test_unsent_commit_keeps_cache(self, case):
+    @pytest.mark.parametrize(
+        ("case", "error"),
+        [
+            ("part_failed", PermissionError),
+            ("stopped", CancelledError),
+            ("stopped_multipart", CancelledError),
+            ("refused", S3MultipartStateError),
+            ("refused_retry", S3MultipartStateError),
+        ],
+    )
+    def test_unsent_commit_keeps_cache(self, case, error):
         # GH-1562: a commit that ends before its request is sent, as when a
         # part fails, a stop scope is stopped, or the write was discarded or
         # failed before, leaves the object as it was, so the cached listing
@@ -1075,12 +1084,11 @@ class TestS3FileSystem:
         failing = {"part_failed": "upload_part", "refused_retry": "put_object"}.get(case)
         requests = self._record_requests(fs, responses={failing: self._denied} if failing else None)
         path = "s3://bucket/d/key"
+        block_size = S3Core.MULTIPART_UPLOAD_MIN_PART_SIZE
         file = None
         if case != "part_failed":
-            file = fs.open(
-                path, "wb", block_size=S3Core.MULTIPART_UPLOAD_MIN_PART_SIZE, autocommit=False
-            )
-            file.write(b"aa")
+            file = fs.open(path, "wb", block_size=block_size, autocommit=False)
+            file.write(b"a" * (block_size + 1 if case == "stopped_multipart" else 2))
             file.close()
             if case == "refused":
                 file.discard()
@@ -1091,8 +1099,8 @@ class TestS3FileSystem:
 
         def commit():
             if file is None:
-                self._write_file(fs, path, "wb", S3Core.MULTIPART_UPLOAD_MIN_PART_SIZE + 1)
-            elif case == "stopped":
+                self._write_file(fs, path, "wb", block_size + 1)
+            elif case.startswith("stopped"):
                 stopped = threading.Event()
                 stopped.set()
                 with stop_retries_on(stopped):
@@ -1100,11 +1108,45 @@ class TestS3FileSystem:
             else:
                 file.commit()
 
-        with pytest.raises((PermissionError, CancelledError, S3MultipartStateError)):
+        with pytest.raises(error):
             commit()
         requests.clear()
         assert not fs.exists(path)
         assert requests == []
+
+    def test_commit_retry_after_interrupted_invalidation(self):
+        # GH-1562: an interrupt that stops the invalidation after a commit
+        # leaves it to the next commit, which returns the result of the
+        # committed request without sending another and then invalidates.
+        fs = self._make_fs()
+        fs.default_cache_type = "none"
+        fs._transaction = None
+        requests = self._record_requests(fs)
+        path = "s3://bucket/d/key"
+        file = fs.open(
+            path, "wb", block_size=S3Core.MULTIPART_UPLOAD_MIN_PART_SIZE, autocommit=False
+        )
+        file.write(b"aa")
+        file.close()
+        fs._listing_cache.put_listing("bucket/d", "/", [self._file_object("d/other")])
+        invalidate = fs._invalidate
+        calls = []
+
+        def interrupt_once(path):
+            calls.append(path)
+            if len(calls) == 1:
+                raise KeyboardInterrupt
+            invalidate(path)
+
+        with mock.patch.object(fs, "_invalidate", side_effect=interrupt_once):
+            with pytest.raises(KeyboardInterrupt):
+                file.commit()
+            file.commit()
+
+        assert [name for name, _ in requests].count("put_object") == 1
+        requests.clear()
+        assert fs.exists(path)
+        assert [name for name, _ in requests] == ["head_object"]
 
     @staticmethod
     def _looked_up_file(key, etag='"e"'):

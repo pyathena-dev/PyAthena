@@ -5232,37 +5232,6 @@ class TestAioS3StreamedFile:
                 await f.write(b"a" * (block_size + 1 if multipart else 2))
         assert (await fs._info("s3://bucket/key"))["size"] == 4
 
-    @pytest.mark.asyncio
-    async def test_failed_part_keeps_cache(self, fs):
-        # GH-1562: a commit whose part fails before the completion is sent
-        # leaves the object as it was, so the cached lookup still answers.
-        # The part fails once the commit is reserved, so that the commit runs
-        # and finds the failure before its request.
-        reserved = threading.Event()
-
-        def fail_part(**kwargs):
-            assert reserved.wait(EVENT_TIMEOUT)
-            raise PermissionError("Access Denied")
-
-        fs._sync_fs.core.upload_part.side_effect = fail_part
-        begin_complete = _S3WriteSession.begin_complete
-
-        def reserve(session):
-            begin_complete(session)
-            reserved.set()
-
-        self._cache_file(fs, "key")
-        block_size = S3Core.MULTIPART_UPLOAD_MIN_PART_SIZE
-
-        with (
-            mock.patch.object(_S3WriteSession, "begin_complete", reserve),
-            pytest.raises(PermissionError),
-        ):
-            async with await fs.open_async("s3://bucket/key", "wb", block_size=block_size) as f:
-                await f.write(b"a" * (block_size + 1))
-        fs._sync_fs.core.complete_multipart_upload.assert_not_called()
-        assert (await fs._info("s3://bucket/key"))["size"] == 2
-
     @pytest.mark.parametrize(
         ("code", "status"),
         [
@@ -5664,7 +5633,9 @@ class TestAioS3StreamedFile:
         # before it, and stops the retries of the running ones before the
         # abort, as S3File does (GH-1178). The parts before and after it
         # throttle, and their backoff wait would take at least EVENT_TIMEOUT
-        # seconds.
+        # seconds. GH-1562: the commit ends before its request, so the cached
+        # lookup still answers.
+        self._cache_file(fs, "key")
         block_size = S3Core.MULTIPART_UPLOAD_MIN_PART_SIZE
         events = []
         operations = {
@@ -5714,6 +5685,7 @@ class TestAioS3StreamedFile:
         assert sorted(events) == ["abort", "part 1 ended", "part 2 ended", "part 3 ended"]
         assert events[-1] == "abort"
         fs.core.complete_multipart_upload.assert_not_called()
+        assert (await fs._info("s3://bucket/key"))["size"] == 2
 
     @pytest.mark.asyncio
     async def test_write_after_failed_part(self, fs):

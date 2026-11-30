@@ -5687,6 +5687,10 @@ class S3File(AbstractBufferedFile):
     Instances are returned by ``S3FileSystem.open()``.
     """
 
+    #: The commit requests of the write session counted when the cache of
+    #: the path was last invalidated after a commit.
+    _invalidated_commit_attempts = 0
+
     fs: S3FileSystem
     buffer: BytesIO | None
 
@@ -6449,12 +6453,12 @@ class S3File(AbstractBufferedFile):
         its buffer is dropped, and its multipart upload, if any, is aborted;
         if the abort also fails, the upload is kept so that :meth:`discard`
         can abort it. Committing again after a successful commit sends no
-        request. Once the commit request has been sent, the cache of the
-        path is invalidated, also when the request fails, since a request
-        whose response is lost may have committed the object, and a
+        request. Once the commit request has started to be sent, the cache
+        of the path is invalidated, also when the request fails, since a
+        request whose response is lost may have committed the object, and a
         rejected conditional write shows that an object exists; a commit
-        refused, stopped, or ended by a failed part before its request keeps
-        the cache. Does nothing for a file
+        refused, stopped, or ended by a failed part before its request does
+        not invalidate it itself. Does nothing for a file
         opened for reading. Waits first for a close of the file that was
         handed over to another thread (see :meth:`close`).
 
@@ -6497,7 +6501,6 @@ class S3File(AbstractBufferedFile):
         file also runs. See :meth:`commit`.
         """
         session = cast(_S3WriteSession, self._session)
-        attempts = session.commit_attempts
         try:
             if not session.multipart:
                 body = None
@@ -6515,13 +6518,16 @@ class S3File(AbstractBufferedFile):
             self._close_without_commit()
             raise
         finally:
-            if session.commit_attempts != attempts:
-                # Once this commit sent its request, also after a failure,
-                # which may have committed the object, and after a 412, which
-                # shows that an object exists. A commit refused, stopped, or
-                # ended by a failed part before its request leaves the object
-                # as it was.
+            if session.commit_attempts != self._invalidated_commit_attempts:
+                # Once a commit request has started to be sent since the
+                # last invalidation, also after a failure, which may have
+                # committed the object, and after a 412, which shows that an
+                # object exists. A commit refused, stopped, or ended by a
+                # failed part before its request leaves the object as it
+                # was. Recorded after the invalidation, so that a later
+                # commit invalidates again if an interrupt stopped it.
                 self.fs._invalidate(S3Path(self.bucket, self.key))
+                self._invalidated_commit_attempts = session.commit_attempts
 
     def discard(self) -> None:
         """Discard the written data, close the file, and abort the multipart upload, if any.
