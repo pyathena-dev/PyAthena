@@ -269,7 +269,14 @@ def test_cursor_execute_unknown_keyword(offline_connection, cursor_class):
 @pytest.mark.parametrize(
     ("cursor_class", "kwargs"),
     [
-        (cursor_class, {"block_size": 64, "connect_timeout": 1, "request_timeout": 2})
+        (
+            cursor_class,
+            {
+                "block_size": 64,
+                "connect_timeout": 1,
+                "request_timeout": 2,
+            },
+        )
         for cursor_class in (ArrowCursor, AsyncArrowCursor)
     ]
     + [
