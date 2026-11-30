@@ -227,9 +227,9 @@ location
   `<base>` is the `location` connection option or, when that option is not set, the dialect's `default_s3_staging_dir`.
   Once the engine has connected, `default_s3_staging_dir` is the S3 staging directory of its first connection, which the connection's `cursor_kwargs` override; the connection read `AWS_ATHENA_S3_STAGING_DIR` when it was created.
   This includes a connection that `creator=` or a `do_connect` event handler returns.
-  Before the engine first connects, it comes from the connection options: `s3_staging_dir` in `cursor_kwargs` if given, otherwise the `s3_staging_dir` connection option, otherwise the `AWS_ATHENA_S3_STAGING_DIR` environment variable when the statement is compiled.
+  Before the engine first connects, it comes from the `s3_staging_dir` option of the connection string, otherwise the `AWS_ATHENA_S3_STAGING_DIR` environment variable when the statement is compiled.
   `<schema>` is the table's schema after the connection's `schema_translate_map` execution option is applied; for a table left without one, or mapped to `None`, it is the default schema described in [Reflection and identifiers](#reflection-and-identifiers).
-  Before the engine first connects, a table left without a schema uses the `schema_name` connection option (which `cursor_kwargs` can override), or `default` when that is not set.
+  Before the engine first connects, a table left without a schema uses the database of the connection string, or `default` when that is not set.
   Except for [Amazon S3 Tables](#amazon-s3-tables), which take no location, compiling `CREATE TABLE` raises `CompileError` when neither `location` nor an S3 staging directory is available.
 
   value: s3://bucket/path/to/
@@ -390,6 +390,9 @@ Within a string literal, escape a backslash or a single quote with a backslash.
 Write `%` as `%%`, which is `%25%25` when url encoded.
 Dicts given as `serdeproperties` or `tblproperties` in `connect_args` are quoted like the table options.
 
+Table options given in `connect_args` apply once the engine has connected: DDL then uses the options that the dialect passed to the engine's first connection, including changes that a `do_connect` event handler makes to them.
+A statement compiled before the engine connects uses the options of the connection string, as does an engine whose connections `creator=` or a `do_connect` event handler returns.
+
 With the `no_parameters` execution option, the cursor does not format the statement.
 Write `%` once in these strings; a `%` in a dict key or value, a comment, or a location reaches Athena doubled.
 
@@ -508,7 +511,7 @@ database.
 Athena does not accept a three-part `catalog.namespace.table` identifier in DDL, so select the catalog on the
 **connection** with `catalog_name` (or `cursor_kwargs`) and use the namespace as the table `schema`.
 The dialect reads the catalog as `default_catalog_name`: from the engine's first connection once it has connected,
-and from the connection options before that. Because S3
+and from the connection string before that. Because S3
 Tables use managed storage, the dialect omits the `LOCATION`, `ROW FORMAT`, and `STORED AS` clauses automatically.
 Tables must declare `awsathena_tblproperties={"table_type": "ICEBERG"}` (S3 Tables support only Iceberg), and
 `awsathena_location` must not be set — the dialect raises a compile-time error otherwise.
