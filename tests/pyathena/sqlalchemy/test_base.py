@@ -849,6 +849,25 @@ class TestAthenaDialect:
             engine.dispose()
         assert "LOCATION 's3://url-location/shared/events/'" in ddl
 
+    def test_create_table_ignores_schema_of_rejected_connection(self):
+        # GH-1572: a connection that fails initialize() after SQLAlchemy has set
+        # default_schema_name, as a label_length above the limit does, leaves none.
+        engine = create_engine(
+            "awsathena+rest://athena.us-west-2.amazonaws.com/shared"
+            "?location=s3%3A%2F%2Furl-location%2F",
+            creator=lambda: placeholder_connection(schema_name="rejected"),
+            label_length=1000,
+        )
+        table = Table("events", MetaData(), Column("id", types.Integer))
+        try:
+            with pytest.raises(sqlalchemy.exc.ArgumentError):
+                engine.connect()
+            assert engine.dialect.default_schema_name is None
+            ddl = str(CreateTable(table).compile(engine))
+        finally:
+            engine.dispose()
+        assert "LOCATION 's3://url-location/shared/events/'" in ddl
+
     def test_uninitialized_dialect_keeps_no_closed_connections(self):
         # A pool without an engine never initializes the dialect; the connections
         # that it closes are not kept alive.

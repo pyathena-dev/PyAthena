@@ -292,9 +292,9 @@ class AthenaDialect(DefaultDialect):
         self._explicit_engine_options = frozenset(
             name for name in self._URL_ENGINE_OPTIONS if name in kwargs
         )
-        # The cursor options of the engine's first connection, read in
-        # initialize(), and the arguments of the connections that connect()
-        # creates until then, by connection identity. An entry holds its
+        # The cursor options of the connection that initializes the dialect,
+        # read in initialize(), and the arguments of the connections that
+        # connect() creates until then, by connection identity. An entry holds its
         # connection weakly and goes with it, so a dialect that is never
         # initialized keeps no closed connections.
         self._connected = False
@@ -415,20 +415,27 @@ class AthenaDialect(DefaultDialect):
 
     @override
     def initialize(self, connection: Connection) -> None:
-        # SQLAlchemy calls this on an engine's first connection, and again on the
-        # next one if it raised. From then on, DDL uses that
-        # connection's staging directory and catalog, which its cursor_kwargs
-        # override, also when creator= or a do_connect handler returns a
-        # connection that differs from the connection options. They are read
-        # first, so that a connection without them changes no dialect state.
-        # The DDL options are the arguments that connect() created the
+        # SQLAlchemy calls this on the first connection that the pool creates
+        # for the engine, and again on the next one if it raised. From then on,
+        # DDL uses that connection's staging directory and catalog, which its
+        # cursor_kwargs override, also when creator= or a do_connect handler
+        # returns a connection that differs from the connection options. They
+        # are read first, so that a connection without them changes no dialect
+        # state. The DDL options are the arguments that connect() created the
         # connection with; one that the dialect did not create, such as one
         # that creator= returns, leaves the URL's.
         raw_connection = self._raw_connection(connection)
         s3_staging_dir = self._cursor_option(raw_connection, "s3_staging_dir") or None
         catalog_name = self._cursor_option(raw_connection, "catalog_name")
         created = self._connection_arguments.pop(id(raw_connection.dbapi_connection), None)
-        super().initialize(connection)
+        # super() sets default_schema_name before checks that can raise, such
+        # as the label_length check; a connection that fails them leaves none.
+        default_schema_name = self.default_schema_name
+        try:
+            super().initialize(connection)
+        except BaseException:
+            self.default_schema_name = default_schema_name
+            raise
         self._connection_s3_staging_dir = s3_staging_dir
         self._connection_catalog_name = catalog_name
         if created is not None:
@@ -440,11 +447,12 @@ class AthenaDialect(DefaultDialect):
     def default_s3_staging_dir(self) -> str | None:
         """The S3 staging directory of the cursors that run the engine's statements.
 
-        It is the first connection's once the engine has connected. Before
-        that, it comes from the ``s3_staging_dir`` option of the connection
-        URL, else from the ``AWS_ATHENA_S3_STAGING_DIR`` environment variable,
-        and an empty string, which a ``URL`` object can give, disables it;
-        ``connect_args`` apply from the first connection. A dialect without
+        Once the dialect is initialized, it is the staging directory of the
+        connection that initialized it, normally the engine's first, which
+        ``connect_args`` can set. Before that, it comes from the
+        ``s3_staging_dir`` option of the connection URL, else from the
+        ``AWS_ATHENA_S3_STAGING_DIR`` environment variable, and an empty
+        string, which a ``URL`` object can give, disables it. A dialect without
         connection options, such as one that no engine created or a mock
         engine's, has none.
 
@@ -466,14 +474,15 @@ class AthenaDialect(DefaultDialect):
     def default_catalog_name(self) -> str | None:
         """The catalog of the cursors that run the engine's statements.
 
-        It is the first connection's once the engine has connected, and comes
-        from the ``catalog_name`` option of the connection URL before that;
-        ``connect_args`` apply from the first connection.
+        Once the dialect is initialized, it is the catalog of the connection
+        that initialized it, normally the engine's first, which
+        ``connect_args`` can set. Before that, it comes from the
+        ``catalog_name`` option of the connection URL.
 
         Returns:
             The catalog name, or ``None`` when none is given, such as before
-            the engine connects with a URL without ``catalog_name``, or when
-            ``cursor_kwargs`` set it to ``None``.
+            the dialect is initialized when the URL has no ``catalog_name``,
+            or when ``cursor_kwargs`` set it to ``None``.
         """
         if self._connected:
             return self._connection_catalog_name
@@ -483,7 +492,7 @@ class AthenaDialect(DefaultDialect):
     def _ddl_schema_name(self) -> str:
         """The schema in the location of a table that DDL leaves without one.
 
-        It is ``default_schema_name`` once the engine has connected. Before
+        It is ``default_schema_name`` once the dialect is initialized. Before
         that, it is the ``schema_name`` that the connection URL gives, or
         Athena's ``default`` database.
         """
@@ -508,10 +517,10 @@ class AthenaDialect(DefaultDialect):
 
     @override
     def _get_default_schema_name(self, connection: Connection) -> str:
-        # SQLAlchemy calls this once per engine, on its first connection. The
-        # default schema is the database that unqualified statements and
-        # reflection without a schema use on that connection; no query is needed
-        # to find it.
+        # SQLAlchemy calls this from initialize(), on the connection that
+        # initializes the dialect. The default schema is the database that
+        # unqualified statements and reflection without a schema use on that
+        # connection; no query is needed to find it.
         return self._reflection_schema(self._raw_connection(connection), None)
 
     @staticmethod
