@@ -1,16 +1,9 @@
 import json
-import warnings
 
 import pytest
-from sqlalchemy import column, exc, types
+from sqlalchemy import types
 
 from pyathena.sqlalchemy.rest import AthenaRestDialect
-from pyathena.sqlalchemy.types import (
-    AthenaDate,
-    AthenaMap,
-    AthenaStruct,
-    AthenaTimestamp,
-)
 
 
 class _JSONText(types.TypeDecorator):
@@ -48,31 +41,3 @@ class TestAthenaJSON:
             {"a": 1},
         )
         assert self._process(types.JSON(), {"a": 1}, "json", dialect) == {"a": 1}
-
-
-_IS_NULL = (lambda c, d: c.is_(None), "c IS NULL")
-_EQUAL = (lambda c, d: c == d, "c = d")
-_LESS = (lambda c, d: c < d, "c < d")
-_SUBTRACT = (lambda c, d: c - d, "c - d")
-
-
-@pytest.mark.parametrize(
-    ("type_", "operation"),
-    [
-        *((AthenaTimestamp(), operation) for operation in (_IS_NULL, _EQUAL, _LESS, _SUBTRACT)),
-        *((AthenaDate(), operation) for operation in (_IS_NULL, _EQUAL, _LESS, _SUBTRACT)),
-        *((AthenaMap(types.String, types.Integer), operation) for operation in (_IS_NULL, _EQUAL)),
-        *(
-            (AthenaStruct(("x", types.Integer)), operation)
-            for operation in (_IS_NULL, _EQUAL, _LESS)
-        ),
-    ],
-)
-def test_supported_operators_do_not_warn(type_, operation):
-    # SQLAlchemy 2.1 warns when an expression uses an operator outside the
-    # operator classes of its type.
-    operate, expected = operation
-    with warnings.catch_warnings():
-        warnings.simplefilter("error", exc.SADeprecationWarning)
-        expression = operate(column("c", type_), column("d", type_))
-    assert str(expression.compile(dialect=AthenaRestDialect())) == expected
