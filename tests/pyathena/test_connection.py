@@ -53,7 +53,6 @@ from tests.pyathena.util import (
     placeholder_connection,
     record_client_arguments,
     signing_access_key,
-    sts_credentials,
 )
 
 # Cursors whose arraysize is the GetQueryResults page size, capped at 1000.
@@ -479,8 +478,8 @@ class TestConnection:
         sts = STSResponder(
             [
                 # Expire within botocore's mandatory refresh window.
-                sts_credentials("ASIAEXPIRING", now + timedelta(minutes=1)),
-                sts_credentials("ASIAREFRESHED", now + timedelta(hours=1)),
+                ("ASIAEXPIRING", now + timedelta(minutes=1)),
+                ("ASIAREFRESHED", now + timedelta(hours=1)),
             ]
         )
         codes = iter(["111111", "222222"])
@@ -534,8 +533,8 @@ class TestConnection:
             [
                 # Within the advisory refresh window of a duration of an hour (15
                 # minutes), but not within the mandatory one (10 minutes).
-                sts_credentials("ASIAADVISORY", now + timedelta(minutes=12)),
-                sts_credentials("ASIAREFRESHED", now + timedelta(hours=1)),
+                ("ASIAADVISORY", now + timedelta(minutes=12)),
+                ("ASIAREFRESHED", now + timedelta(hours=1)),
             ]
         )
         monkeypatch.setattr("builtins.input", lambda _: "123456")
@@ -572,7 +571,7 @@ class TestConnection:
     def test_close_closes_sts_client(self, isolated_aws_config):
         # GH-1343: the STS client that refreshes the credentials of role_arn is
         # closed with the connection.
-        sts = STSResponder([sts_credentials("ASIAROLE", datetime.now(UTC) + timedelta(hours=1))])
+        sts = STSResponder()
         conn = placeholder_connection(
             role_arn="arn:aws:iam::123456789012:role/role", botocore_session=sts.botocore_session
         )
@@ -582,7 +581,7 @@ class TestConnection:
         sts_close.assert_called_once_with()
 
     def test_client_arguments_reach_every_client(self, isolated_aws_config, monkeypatch):
-        sts = STSResponder([sts_credentials("ASIAROLE", datetime.now(UTC) + timedelta(hours=1))])
+        sts = STSResponder()
         created = record_client_arguments(monkeypatch, "verify", "use_ssl")
         with contextlib.closing(
             placeholder_connection(
@@ -596,12 +595,9 @@ class TestConnection:
             conn.s3_client  # noqa: B018
             conn._glue.client  # noqa: B018
 
-        expected = [{"verify": False, "use_ssl": False}]
-        assert {name: created.get(name) for name in ("sts", "athena", "s3", "glue")} == {
-            "sts": expected,
-            "athena": expected,
-            "s3": expected,
-            "glue": expected,
+        services = ("sts", "athena", "s3", "glue")
+        assert {name: created.get(name) for name in services} == {
+            name: [{"verify": False, "use_ssl": False}] for name in services
         }
 
     def test_internal_cursor_leaves_out_default_cursor_options(self):
