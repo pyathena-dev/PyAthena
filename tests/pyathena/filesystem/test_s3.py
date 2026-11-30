@@ -7238,7 +7238,7 @@ class TestS3FileSystem:
                 id="block_size-above_max",
             ),
             pytest.param(
-                {"max_workers": -1}, "max_workers must be greater than 0", id="max_workers-negative"
+                {"max_workers": -1}, "max_workers must not be negative", id="max_workers-negative"
             ),
         ],
     )
@@ -7252,6 +7252,17 @@ class TestS3FileSystem:
         with pytest.raises(ValueError, match=match):
             fs.cp_file("s3://bucket/src", "s3://bucket/dst", **kwargs)
         assert requests == []
+
+    @pytest.mark.parametrize("kwargs", [{"block_size": 0}, {"max_workers": 0}])
+    def test_cp_file_falsy_multipart_options(self, kwargs):
+        # GH-1619: 0 selects the default of a multipart copy option, as None
+        # does, also for a source that one CopyObject copies.
+        fs = self._make_fs()
+        requests = self._record_requests(fs)
+
+        fs.cp_file("s3://bucket/src", "s3://bucket/dst", **kwargs)
+
+        assert [n for n, _ in requests] == ["head_object", "copy_object"]
 
     def test_open_max_workers(self):
         # GH-1158: a file opened without max_workers takes the default of the

@@ -2957,7 +2957,9 @@ class S3FileSystem(AbstractFileSystem):
                 which is checked before anything is copied. A source without
                 an object at its key, such as a directory, writes no
                 destination and does not conflict. Also if ``batch_size`` is
-                neither positive, -1, nor None.
+                neither positive, -1, nor None, and, after the pairs are
+                planned and before anything is copied, if ``block_size`` or
+                ``max_workers`` is invalid, as for :meth:`cp_file`.
             FileNotFoundError: If a source does not exist, once the running
                 copies have ended; nothing is deleted.
             OSError: If bucket versioning cannot be read.
@@ -3213,7 +3215,10 @@ class S3FileSystem(AbstractFileSystem):
             ValueError: If two sources have the same destination, or a
                 destination is another source, except for a source without an
                 object at its key, such as a directory, which is not copied.
-                Also if ``batch_size`` is neither positive, -1, nor None.
+                Also if ``batch_size`` is neither positive, -1, nor None, and,
+                after the pairs are planned and before anything is copied, if
+                ``block_size`` or ``max_workers`` is invalid, as for
+                :meth:`cp_file`.
             OSError: If bucket versioning cannot be read for the checks.
         """
         path1, path2 = self._stringify_paths(path1), self._stringify_paths(path2)
@@ -3685,7 +3690,7 @@ class S3FileSystem(AbstractFileSystem):
         if block_size:
             self.core.check_block_size(block_size)
         if max_workers is not None and max_workers < 0:
-            raise ValueError("max_workers must be greater than 0")
+            raise ValueError("max_workers must not be negative")
 
         # A stopped copy sends nothing, also not the lookup of its source.
         raise_if_stopped(f"copy {source.uri} to {destination.uri}")

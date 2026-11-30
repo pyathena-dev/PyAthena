@@ -230,10 +230,11 @@ raises its error instead of uploading the rest of the data, and aborts the multi
 upload after the parts being uploaded or copied finish. A part that fails after the last
 write raises its error at the next write, when the file is closed, or when the
 transaction commits, and the multipart upload is aborted.
-`max_workers` is an argument of `S3FileSystem`, `AioS3FileSystem`, `open`, `put`, and
-`pipe`. `open`, `put_file`, and `pipe_file` raise `ValueError` for a `max_workers` that
-is not positive before uploading anything, whatever the size of the data; `get`, `put`,
-`pipe`, `cp`, and `mv` take 0 for the default, as `None`.
+`max_workers` is an argument of `S3FileSystem`, `AioS3FileSystem`, `open`, and the
+transfer methods, such as `get`, `put`, `pipe`, `cp`, and `mv`. `open`, `get_file`,
+`put_file`, and `pipe_file` raise `ValueError` for a `max_workers` that is not positive,
+whatever the size of the data, before transferring anything; `get`, `put`, `pipe`, `cp`,
+`cp_file`, and `mv` take 0 for the default, as `None`.
 
 The requests that the files and operations of a filesystem run in parallel (range
 reads, parts, part copies, the ACLs of a recursive `chmod`, the DeleteObjects batches of
