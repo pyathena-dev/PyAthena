@@ -967,8 +967,8 @@ def _record_to_sql(df, name, schema, requests, rows=None, **kwargs):
         requests: A list that receives ``("query", query string)`` for each query,
             ``("s3", operation name)`` for each S3 request, and
             ``("upload", key prefix)`` for each Parquet upload.
-        rows: A list that receives ``(key prefix, values of the column col)``
-            for each Parquet upload, if given.
+        rows: A list that receives ``(key prefix, {column: values})`` for each
+            Parquet upload, if given.
         **kwargs: Other arguments of ``to_sql``.
     """
     conn = placeholder_connection()
@@ -989,7 +989,7 @@ def _record_to_sql(df, name, schema, requests, rows=None, **kwargs):
     def upload(df, bucket_name, prefix, *args):
         requests.append(("upload", prefix))
         if rows is not None:
-            rows.append((prefix, df["col"].tolist()))
+            rows.append((prefix, df.to_dict("list")))
 
     try:
         with (
@@ -1060,6 +1060,9 @@ class _WestStr(str):
     def __format__(self, format_spec):
         return "west"
 
+    def __str__(self):
+        return "west"
+
 
 class _EastKey:
     def __format__(self, format_spec):
@@ -1110,10 +1113,10 @@ def test_to_sql_partitions_keep_groups_that_compare_equal():
     _record_to_sql(
         df, "existing", "default", requests, rows, partitions=["p"], if_exists="append", index=True
     )
-    assert sorted(rows) == [
-        ("data/p=-0.0/", [3]),
-        ("data/p=0.0/", [2]),
-        ("data/p=nan/", [1]),
+    assert sorted(rows, key=lambda row: row[0]) == [
+        ("data/p=-0.0/", {"index": [1], "col": [3]}),
+        ("data/p=0.0/", {"index": [0], "col": [2]}),
+        ("data/p=nan/", {"index": [2], "col": [1]}),
     ]
     assert sorted(
         value.split("PARTITION ")[-1]
