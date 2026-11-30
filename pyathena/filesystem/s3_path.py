@@ -262,11 +262,8 @@ class S3Path:
 
     @property
     def is_directory_bucket(self) -> bool:
-        """Whether the bucket is a directory bucket (S3 Express One Zone).
-
-        The names of directory buckets end with ``--x-s3``.
-        """
-        return self.bucket.endswith("--x-s3")
+        """Whether the bucket is a directory bucket or an access point of one."""
+        return self.bucket.endswith(("--x-s3", "--xa-s3"))
 
     @property
     def name(self) -> str:

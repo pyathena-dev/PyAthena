@@ -2900,7 +2900,8 @@ class S3FileSystem(AbstractFileSystem):
         Comparing a ``null`` version with its unversioned key calls
         GetBucketVersioning once per bucket during the move's planning and
         requires ``s3:GetBucketVersioning``. The result is not cached across
-        moves. Directory buckets do not support versioning and need no lookup.
+        moves. Directory buckets and their access points do not support
+        versioning and need no lookup.
         A source without a version whose destination conflicts with another
         pair is looked up with HeadObject during the planning too.
 
@@ -4936,8 +4937,9 @@ class S3FileSystem(AbstractFileSystem):
                 "s3://bucket/prefix"). If the path contains a key, only the
                 uploads to that key and to the keys under ``key/`` are
                 listed, not those to sibling keys that merely start with the
-                same characters (e.g., ``prefix2/a``). In a directory bucket,
-                which accepts only a prefix that ends with ``/``, the uploads
+                same characters (e.g., ``prefix2/a``). In a directory bucket or
+                an access point of one, which accept only a prefix that ends
+                with ``/``, the uploads
                 under the directory of the key are requested and filtered.
 
         Returns:
@@ -5058,9 +5060,10 @@ class S3FileSystem(AbstractFileSystem):
     def _invalidate_upload_listings(self, path: S3Path) -> None:
         """Invalidate the cached listings that the creation or abort of a multipart upload changes.
 
-        A delimited listing of a directory bucket includes the prefix of a
-        multipart upload in progress, which its creation adds and its abort
-        removes, so the path and the directories above it are invalidated.
+        A delimited listing of a directory bucket, or of an access point of
+        one, includes the prefix of a multipart upload in progress, so its
+        creation can add a prefix and its abort can remove one; the path and
+        the directories above it are invalidated.
         The listings of a general purpose bucket do not show uploads.
 
         Args:
