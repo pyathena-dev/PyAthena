@@ -1031,6 +1031,19 @@ def create_async_test_engine(driver: str = "aiorest", **options: Any) -> AsyncEn
     return create_async_engine(_engine_url(driver, options))
 
 
+def signing_access_key(request: Any) -> str:
+    """Return the access key ID that signed a prepared AWS request.
+
+    Args:
+        request: The prepared request, as a ``before-send`` handler receives it.
+
+    Returns:
+        The access key ID of the request's ``Authorization`` header.
+    """
+    authorization = request.headers["Authorization"].decode()
+    return re.search(r"Credential=([^/]+)/", authorization).group(1)
+
+
 def sts_credentials(access_key_id: str, expiration: datetime) -> tuple[str, datetime]:
     """Describe the credentials of an STS response.
 
@@ -1074,8 +1087,7 @@ class STSResponder:
         body = request.body.decode() if isinstance(request.body, bytes) else request.body
         params = dict(parse_qsl(body))
         self.requests.append(params)
-        authorization = request.headers["Authorization"].decode()
-        self.signed_with.append(re.search(r"Credential=([^/]+)/", authorization).group(1))
+        self.signed_with.append(signing_access_key(request))
         access_key_id, expiration = next(self._credentials)
         action = params["Action"]
         xml = (
@@ -1092,7 +1104,7 @@ class STSResponder:
 
 def record_client_arguments(
     monkeypatch: pytest.MonkeyPatch, *names: str
-) -> dict[str, dict[str, Any]]:
+) -> dict[str, list[dict[str, Any]]]:
     """Record arguments of the clients that boto3 sessions create.
 
     ``boto3.session.Session.client()`` keeps working; only the named keyword
@@ -1103,16 +1115,18 @@ def record_client_arguments(
         *names: The keyword arguments to record, such as ``verify``.
 
     Returns:
-        The recorded arguments, by service name, filled in as clients are
-        created. An argument that a call leaves out is not recorded.
+        The recorded arguments of each client, in order, by service name,
+        filled in as clients are created. An argument that a call leaves out
+        is not recorded.
     """
-    recorded: dict[str, dict[str, Any]] = {}
+    recorded: dict[str, list[dict[str, Any]]] = {}
     client = boto3.session.Session.client
 
     def recording_client(
         self: boto3.session.Session, service_name: str, *args: Any, **kwargs: Any
     ) -> Any:
-        recorded[service_name] = {name: kwargs[name] for name in names if name in kwargs}
+        arguments = {name: kwargs[name] for name in names if name in kwargs}
+        recorded.setdefault(service_name, []).append(arguments)
         return client(self, service_name, *args, **kwargs)
 
     monkeypatch.setattr(boto3.session.Session, "client", recording_client)

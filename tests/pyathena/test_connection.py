@@ -7,7 +7,6 @@
 
 import contextlib
 import inspect
-import re
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
@@ -53,6 +52,7 @@ from tests.pyathena.util import (
     answered_requests,
     placeholder_connection,
     record_client_arguments,
+    signing_access_key,
     sts_credentials,
 )
 
@@ -488,8 +488,7 @@ class TestConnection:
         signed_with = []
 
         def send(request, **_):
-            authorization = request.headers["Authorization"].decode()
-            signed_with.append(re.search(r"Credential=([^/]+)/", authorization).group(1))
+            signed_with.append(signing_access_key(request))
             # Athena answers in JSON, S3 in XML.
             body = b"{}" if "athena" in request.url else b"<ListAllMyBucketsResult/>"
             return AWSResponse(request.url, 200, {}, RawBody(body))
@@ -593,13 +592,16 @@ class TestConnection:
                 use_ssl=False,
             )
         ) as conn:
-            conn.s3_client  # noqa: B018  # S3's client is created on first use.
+            # The S3 and Glue clients are created on first use.
+            conn.s3_client  # noqa: B018
+            conn._glue.client  # noqa: B018
 
-        expected = {"verify": False, "use_ssl": False}
-        assert {name: created.get(name) for name in ("sts", "athena", "s3")} == {
+        expected = [{"verify": False, "use_ssl": False}]
+        assert {name: created.get(name) for name in ("sts", "athena", "s3", "glue")} == {
             "sts": expected,
             "athena": expected,
             "s3": expected,
+            "glue": expected,
         }
 
     def test_internal_cursor_leaves_out_default_cursor_options(self):
