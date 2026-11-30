@@ -196,10 +196,11 @@ class _Observation:
         name: The name of the file or the directory that the result
             describes.
         weak_directories: Whether the bucket is a directory bucket, whose
-            listings also show the key prefixes of the multipart uploads in
-            progress: a directory that its listings show may have no key, so
-            the directories that its listings show, or do not show, are not
-            compared.
+            listings with the delimiter ``/`` also show the key prefixes of
+            the multipart uploads in progress: a directory that they show may
+            have no key, so it does not require a key in a recursive listing,
+            and an empty listing of it does not refute a listing above that
+            shows it.
     """
 
     __slots__ = ("name", "weak_directories")
@@ -490,10 +491,10 @@ class _Listed(_Observation):
             names = prefix
         elif self.prefix.startswith(prefix):
             # A listing above the listed directory shows it, or a directory
-            # above it, unless the listed directory has only the prefixes of
-            # uploads of a directory bucket.
-            if not self.weak_directories or self.index.files:
-                yield self.name, False
+            # above it. In a directory bucket, a directory that shows only
+            # the prefixes of uploads is shown by the listings with the
+            # delimiter "/" alone (see _contradicts_listing()).
+            yield self.name, False
             if delimiter:
                 # The keys below the listed directory lie in the directory
                 # that the listing above shows for it.
@@ -503,9 +504,8 @@ class _Listed(_Observation):
             return
         for name in self.index.file_names_below(names):
             yield name, True
-        if not self.weak_directories:
-            for name in self.index.directory_names_below(names):
-                yield name, False
+        for name in self.index.directory_names_below(names):
+            yield name, False
 
 
 class _Lookups(dict[tuple[tuple[str, Any], ...], tuple[float, "S3Object"]]):
