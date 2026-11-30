@@ -1211,9 +1211,12 @@ class AthenaStatementCompiler(SQLCompiler):
             element = element.element
         if (
             isinstance(element, TableClause)
-            # A DML target table has no generated alias, and its text may end
+            # A DML target table keeps the default placement: its text may end
             # with what a subclass hook appended.
             and not (element is table and iscrud)
+            # A hint that is not a string, unlike SQLAlchemy's annotation, is
+            # not read.
+            and isinstance(hint, str)
             and self._TIME_TRAVEL_HINT_PATTERN.match(hint.upper())
         ):
             try:
@@ -1254,8 +1257,9 @@ class AthenaStatementCompiler(SQLCompiler):
                 return prefix, suffix
             return None
         suffix = self.get_render_as_alias_suffix(SQLCompiler.visit_alias(self, table, ashint=True))
-        if sqltext.endswith(suffix):
-            return sqltext.removesuffix(suffix), suffix
+        prefix = sqltext.removesuffix(suffix)
+        if prefix != sqltext:
+            return prefix, suffix
         return None
 
 
