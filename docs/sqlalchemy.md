@@ -865,7 +865,7 @@ The `/` operator performs true division.
 | A `Float` operand | `CAST(a AS DOUBLE) / CAST(b AS DOUBLE)` |
 | Otherwise, a `Numeric` operand | `a / b`, with each `literal_column()` typed `Numeric(p, s)` or `DECIMAL(p, s)` cast to `DECIMAL(38, s)` |
 
-An operand of a `TypeDecorator` divides as its `impl` type, and an operand of a type made with `with_variant()` as the type that `with_variant()` was called on.
+An operand of a `TypeDecorator` divides as its declared `impl` type, and an operand of a type made with `with_variant()` as the type that `with_variant()` was called on.
 
 In a `Numeric` division, Athena types the operands.
 Columns, expressions, aggregates, and `cast()` keep their Athena types, and a bind parameter takes its type from its value, such as `DECIMAL '1.2345'` for a `Decimal`.
@@ -890,7 +890,8 @@ So is a quotient of a `Numeric` dividend and a `Float` divisor with SQLAlchemy 2
 A result column of such a quotient returns a `float`.
 In an ARRAY of the quotient, such as one built with `func.array_agg()`, the elements are returned as `Decimal`, and a list concatenated with `concat()` is cast to `ARRAY(DECIMAL(p, s))` with the precision and scale of the quotient type, which rounds `0.255` to `0.26` for `DECIMAL(10, 2)`, or raises `CompileError` if the type has no precision.
 A quotient typed `Float` casts such a list to `ARRAY(REAL)`, which keeps about seven significant digits.
-Use `type_coerce()` with `Double` to give the quotient the type that Athena computes:
+A quotient of two `Numeric` operands has the type of the divisor in SQLAlchemy, while Athena gives it the larger scale of the two.
+Use `type_coerce()` with the type that Athena computes, such as `Double` for a `DOUBLE` quotient:
 
 ```python
 from sqlalchemy import Double, func, select, type_coerce

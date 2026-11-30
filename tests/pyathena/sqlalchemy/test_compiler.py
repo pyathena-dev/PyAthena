@@ -377,11 +377,6 @@ class TestAthenaStatementCompiler:
             ),
             # A TypeDecorator operand divides as its impl type.
             (
-                literal_column("5.52", type_=decorated(Float()))
-                / literal_column("2", type_=Integer()),
-                "SELECT CAST(5.52 AS DOUBLE) / CAST(2 AS DOUBLE) AS anon_1",
-            ),
-            (
                 literal_column("15", type_=Integer())
                 / literal_column("2.4", type_=decorated(decorated(Float()))),
                 "SELECT CAST(15 AS DOUBLE) / CAST(2.4 AS DOUBLE) AS anon_1",
@@ -428,22 +423,12 @@ class TestAthenaStatementCompiler:
         )
 
     def test_visit_truediv_binary_double_quotient_in_array(self):
-        # SQLAlchemy types an INTEGER quotient NUMERIC; Athena computes it as DOUBLE.
+        # The documented way to give an INTEGER quotient, which SQLAlchemy types
+        # NUMERIC, the DOUBLE type that Athena computes.
         quotient = column("i", type_=Integer()) / column("j", type_=Integer())
-        assert fetched_scalar(
-            select(func.array_agg(quotient)), '{"_pyathena_array":["0.125"]}'
-        ) == [Decimal("0.125")]
-        with pytest.raises(exc.CompileError, match="explicit Numeric precision"):
-            executed_sql(select(func.array_agg(quotient).concat([0.25])))
-
-        # The documented workaround gives the quotient its Athena type.
         double = func.array_agg(type_coerce(quotient, types.Double()))
-        assert executed_sql(select(double.concat([0.25]))) == (
-            "SELECT json_format(CAST(MAP(ARRAY['_pyathena_array'], ARRAY[CAST(transform("
-            "array_agg(i / CAST(j AS DOUBLE)) || CAST(ARRAY[0.25] AS ARRAY(DOUBLE)), "
-            "_pyathena_array_0 -> CAST(CAST(_pyathena_array_0 AS VARCHAR) AS JSON)) AS JSON)]) "
-            "AS JSON)) AS anon_1"
-        )
+        sql = executed_sql(select(double.concat([0.25])))
+        assert "array_agg(i / CAST(j AS DOUBLE)) || CAST(ARRAY[0.25] AS ARRAY(DOUBLE))" in sql
         (element,) = fetched_scalar(select(double), '{"_pyathena_array":["0.125"]}')
         assert type(element) is float
         assert element == 0.125

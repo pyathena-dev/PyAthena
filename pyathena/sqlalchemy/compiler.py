@@ -1110,7 +1110,7 @@ class AthenaStatementCompiler(SQLCompiler):
         ``DECIMAL(38, scale)`` with its own scale, since Athena reads a decimal
         literal as DOUBLE; the widest precision keeps the cast from overflowing.
         An INTEGER divisor of an INTEGER dividend is made DOUBLE.
-        A ``TypeDecorator`` operand is classified by its ``impl`` type.
+        A ``TypeDecorator`` operand is classified by its declared ``impl`` type.
 
         Args:
             binary: The division expression.
@@ -1133,9 +1133,9 @@ class AthenaStatementCompiler(SQLCompiler):
 
         if isinstance(left_type, types.Numeric) or isinstance(right_type, types.Numeric):
             return (
-                self.process(self._cast_decimal_literal_column(binary.left), **kw)
+                self.process(self._cast_decimal_literal_column(binary.left, left_type), **kw)
                 + " / "
-                + self.process(self._cast_decimal_literal_column(binary.right), **kw)
+                + self.process(self._cast_decimal_literal_column(binary.right, right_type), **kw)
             )
 
         if isinstance(left_type, types.Integer) and isinstance(right_type, types.Integer):
@@ -1165,7 +1165,7 @@ class AthenaStatementCompiler(SQLCompiler):
             type_ = type_.impl_instance
         return type_
 
-    def _cast_decimal_literal_column(self, operand):
+    def _cast_decimal_literal_column(self, operand, operand_type):
         """Cast a ``literal_column()`` typed DECIMAL with a precision to ``DECIMAL(38, scale)``.
 
         Athena reads a decimal literal such as ``5.52`` as DOUBLE, so a literal column
@@ -1173,12 +1173,13 @@ class AthenaStatementCompiler(SQLCompiler):
         the cast from overflowing.
 
         Args:
-            operand: An operand of an arithmetic expression.
+            operand: An operand of a division.
+            operand_type: The type that classifies the operand, from
+                ``_division_operand_type()``.
 
         Returns:
             The cast operand, or the operand itself if it is not such a literal column.
         """
-        operand_type = self._division_operand_type(operand)
         if (
             isinstance(operand, ColumnClause)
             and operand.is_literal
