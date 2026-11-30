@@ -73,6 +73,7 @@ from tests.pyathena.util import (
     retried,
     run_bounded,
     run_in_forked_child,
+    s3_client_error,
     s3_copy_targets,
     s3_request_targets,
     serve_s3_keys,
@@ -136,7 +137,7 @@ class TestAioS3FileSystem:
         # GH-1527: as TestS3FileSystem.test_upload_invalidates_directory_bucket_listing,
         # the async file invalidates the listings above its upload in a
         # directory bucket once the creation has succeeded and once the abort
-        # after a failed commit has been sent.
+        # of a failed write has been sent.
         fs = AioS3FileSystem(
             key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
         )
@@ -150,22 +151,28 @@ class TestAioS3FileSystem:
                 return {"Bucket": bucket, "Key": request["Key"], "UploadId": "u1"}
             if method.__name__ == "upload_part":
                 return {"ETag": '"e"'}
-            if method.__name__ == "complete_multipart_upload":
-                raise PermissionError("Access Denied")
             return {}
 
         fs.core.call = mock.MagicMock(side_effect=call)
         cache.put_listing(f"{bucket}/dir", "/", listing)
         evictions = []
 
+        async def write():
+            async with await fs.open_async(
+                f"s3://{bucket}/dir/upload/key", "wb", block_size=4
+            ) as file:
+                await file.write(b"abcdefgh")
+                await file.flush()
+                evictions.append(cache.get_listing(f"{bucket}/dir", "/") is None)
+                cache.put_listing(f"{bucket}/dir", "/", listing)
+                raise RuntimeError("write failed")
+
         async def write_and_fail():
-            file = await fs.open_async(f"s3://{bucket}/dir/upload/key", "wb", block_size=4)
-            await file.write(b"abcdefgh")
-            await file.flush()
-            evictions.append(cache.get_listing(f"{bucket}/dir", "/") is None)
-            cache.put_listing(f"{bucket}/dir", "/", listing)
-            with pytest.raises(PermissionError):
-                await file.close()
+            # The write fails before its commit, which would invalidate the
+            # listings above it in any bucket (GH-1523), so that only the
+            # abort is seen.
+            with pytest.raises(RuntimeError, match="write failed"):
+                await write()
             evictions.append(cache.get_listing(f"{bucket}/dir", "/") is None)
 
         await await_bounded(write_and_fail())
@@ -384,6 +391,26 @@ class TestAioS3FileSystem:
         assert fs._sync_fs._info_entry.call_args_list[1] == mock.call(
             S3Path("bucket", "src"), refresh=True
         )
+
+    @pytest.mark.asyncio
+    async def test_cp_file_missing_source_evicts_cache(self):
+        # GH-1523: see TestS3FileSystem.test_request_finding_object_missing_evicts_it.
+        fs = AioS3FileSystem(client=mock_client(), skip_instance_cache=True)
+        sync_fs = fs._sync_fs
+        source = S3Object(
+            init={"ContentLength": 2},
+            type=S3ObjectType.S3_OBJECT_TYPE_FILE,
+            bucket="bucket",
+            key="src",
+        )
+        sync_fs._listing_cache.put_lookup(S3Path("bucket", "src"), {}, source)
+        sync_fs.core.copy_object = mock.MagicMock(side_effect=s3_client_error("NoSuchKey", 404))
+        sync_fs.core.head_object = mock.MagicMock(side_effect=FileNotFoundError("src"))
+        sync_fs.core.list_objects_page = mock.MagicMock(side_effect=FileNotFoundError("src"))
+
+        with pytest.raises(FileNotFoundError):
+            await fs._cp_file("s3://bucket/src", "s3://bucket/dst")
+        assert not await fs._exists("s3://bucket/src")
 
     @pytest.mark.asyncio
     async def test_copy_object_with_multipart_upload_max_workers(self):
@@ -5137,6 +5164,90 @@ class TestAioS3StreamedFile:
             release.set()
         assert results == [commit_error, commit_error]
         assert events == ["completed"]
+
+    @staticmethod
+    def _cache_file(fs, key):
+        # Cache the lookup of a file of 2 bytes, and answer later lookups
+        # with a file of 4 bytes.
+        fs._sync_fs._listing_cache.put_lookup(
+            S3Path("bucket", key),
+            {},
+            S3Object(
+                init={"ContentLength": 2, "ETag": '"e"'},
+                type=S3ObjectType.S3_OBJECT_TYPE_FILE,
+                bucket="bucket",
+                key=key,
+            ),
+        )
+        fs._sync_fs.core.head_object = mock.MagicMock(
+            return_value=S3Metadata(
+                {"ContentLength": 4, "ETag": '"new"'}, path=S3Path("bucket", key)
+            )
+        )
+
+    @pytest.mark.parametrize("multipart", [False, True])
+    @pytest.mark.asyncio
+    async def test_failed_commit_invalidates_cache(self, fs, multipart):
+        # GH-1523: see TestS3FileSystem.test_failed_write_invalidates_cache.
+        core = fs._sync_fs.core
+        failing = core.complete_multipart_upload if multipart else core.put_object
+        failing.side_effect = PermissionError("Access Denied")
+        self._cache_file(fs, "key")
+        block_size = S3Core.MULTIPART_UPLOAD_MIN_PART_SIZE
+
+        with pytest.raises(PermissionError):
+            async with await fs.open_async("s3://bucket/key", "wb", block_size=block_size) as f:
+                await f.write(b"a" * (block_size + 1 if multipart else 2))
+        assert (await fs._info("s3://bucket/key"))["size"] == 4
+
+    @pytest.mark.parametrize(
+        ("code", "status"),
+        [
+            pytest.param("NoSuchKey", 404, id="missing"),
+            pytest.param("PreconditionFailed", 412, id="replaced"),
+        ],
+    )
+    @pytest.mark.asyncio
+    async def test_failed_read_evicts_cache(self, fs, code, status):
+        # GH-1523: see TestS3FileSystem.test_request_finding_object_missing_evicts_it
+        # and TestS3FileSystem.test_read_failing_on_cached_etag_evicts_it.
+        self._cache_file(fs, "key")
+        fs._sync_fs.core.get_object = mock.MagicMock(side_effect=s3_client_error(code, status))
+
+        f = await fs.open_async("s3://bucket/key", "rb")
+        with pytest.raises(OSError, match="The message of the error"):
+            await f.read()
+        await f.close()
+        assert (await fs._info("s3://bucket/key"))["size"] == 4
+
+    @pytest.mark.asyncio
+    async def test_cancelled_read_evicts_cache(self, fs):
+        # GH-1523: a range that finds the object replaced after the read was
+        # cancelled evicts its entry, although the read raises the
+        # cancellation instead of the error of the range.
+        self._cache_file(fs, "key")
+        started, release = threading.Event(), threading.Event()
+
+        def get_object(path, range_, **kwargs):
+            started.set()
+            assert release.wait(EVENT_TIMEOUT)
+            if kwargs.get("IfMatch") == '"e"':
+                # The cached ETag, of the object that has been replaced.
+                raise s3_client_error("PreconditionFailed", 412)
+            return b"bb"
+
+        fs._sync_fs.core.get_object = mock.MagicMock(side_effect=get_object)
+        f = await fs.open_async("s3://bucket/key", "rb")
+        task = asyncio.create_task(f.read())
+        await wait_until(started.is_set)
+        # The range fails only after the cancellation has been requested.
+        task.cancel()
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            # The cancelled read waits for its running range.
+            await await_bounded(task)
+        assert (await fs._info("s3://bucket/key"))["size"] == 4
+        await await_bounded(f.close())
 
     @pytest.mark.asyncio
     async def test_reopen_keeps_parameters_and_pin(self, fs):

@@ -2196,8 +2196,11 @@ class S3FileSystem(AbstractFileSystem):
             if name in kwargs:
                 raise TypeError(f"rm_file() got multiple values for keyword argument '{name}'")
         _logger.debug(f"Delete object: {s3_path.uri}")
-        self.core.delete_object(s3_path, **self.core.operation_params("delete_object", kwargs))
-        self.invalidate_cache(path)
+        try:
+            self.core.delete_object(s3_path, **self.core.operation_params("delete_object", kwargs))
+        finally:
+            # Also after a failure, which may have deleted the object.
+            self.invalidate_cache(path)
 
     def rm(self, path, recursive=False, maxdepth=None, batch_size=None, **kwargs) -> None:
         """Delete objects with DeleteObjects requests.
@@ -2698,7 +2701,8 @@ class S3FileSystem(AbstractFileSystem):
                 raise
             raise ValueError(exists) from e
         finally:
-            # Also after a 412, which shows that the object exists.
+            # Also after a failure, which may have written the object, and
+            # after a 412, which shows that the object exists.
             self.invalidate_cache(path)
 
     def mv(self, path1, path2, recursive=False, maxdepth=None, batch_size=None, **kwargs) -> None:
@@ -3475,21 +3479,23 @@ class S3FileSystem(AbstractFileSystem):
             return False
         size1 = info1.get("size", 0)
         try:
-            if size1 <= self.core.MULTIPART_UPLOAD_MAX_PART_SIZE:
-                raise_if_stopped(f"copy {source.uri} to {destination.uri}")
-                try:
-                    self.core.copy_object(source, destination, **kwargs)
-                    return True
-                except OSError as e:
-                    if not self._copy_source_outgrown(e, source, source_kwargs):
-                        raise
-            self._copy_object_with_multipart_upload(
-                source,
-                destination,
-                max_workers=max_workers,
-                block_size=block_size,
-                **kwargs,
-            )
+            # A source found missing is evicted, as a lookup evicts it.
+            with self._evicting_stale(source):
+                if size1 <= self.core.MULTIPART_UPLOAD_MAX_PART_SIZE:
+                    raise_if_stopped(f"copy {source.uri} to {destination.uri}")
+                    try:
+                        self.core.copy_object(source, destination, **kwargs)
+                        return True
+                    except OSError as e:
+                        if not self._copy_source_outgrown(e, source, source_kwargs):
+                            raise
+                self._copy_object_with_multipart_upload(
+                    source,
+                    destination,
+                    max_workers=max_workers,
+                    block_size=block_size,
+                    **kwargs,
+                )
         finally:
             # A multipart copy that fails to copy an annotation has already
             # written the destination.
@@ -3816,8 +3822,12 @@ class S3FileSystem(AbstractFileSystem):
             value = bytes(value)
 
         raise_if_stopped(f"put {s3_path.uri}")
-        self.core.put_object(s3_path, value, **request_kwargs)
-        self.invalidate_cache(path)
+        try:
+            self.core.put_object(s3_path, value, **request_kwargs)
+        finally:
+            # Also after a failure, which may have written the object, and
+            # after a 412, which shows that an object exists.
+            self.invalidate_cache(path)
 
     def cat(self, path, recursive=False, on_error="raise", batch_size=None, **kwargs):
         """Read the contents of one or more paths.
@@ -4076,8 +4086,10 @@ class S3FileSystem(AbstractFileSystem):
                     # S3 would return the whole object for an empty range.
                     return b""
                 ranges = (start, end)
+        path = path.with_version_id(version_id)
         try:
-            return self.core.get_object(path.with_version_id(version_id), ranges, **kwargs)
+            with self._evicting_stale(path):
+                return self.core.get_object(path, ranges, **kwargs)
         except OSError as e:
             if ranges and S3ClientError.code_of(e) == "InvalidRange":
                 # The range starts at or past the end of the object.
@@ -4378,10 +4390,11 @@ class S3FileSystem(AbstractFileSystem):
         read a range drops its body when its call returns (see
         :meth:`S3File._download`). The reads are
         conditional on the version and the ETag of the object looked up when
-        the download starts, as with ``open()``, so that an object replaced
-        during the download fails it instead of mixing two objects, unless
-        the download reads a version other than ``null``, which a
-        replacement does not change. A failed
+        the download starts, possibly in the listing cache, as with
+        ``open()``, so that an object replaced during the download fails it
+        instead of mixing two objects, unless the download reads a version
+        other than ``null``, which a replacement does not change. An
+        ``IfMatch`` given is sent instead. A failed
         download leaves the part written so far in a local file ``lpath``,
         as fsspec's ``AbstractFileSystem.get_file()`` does.
 
@@ -4533,7 +4546,11 @@ class S3FileSystem(AbstractFileSystem):
         if not s3_path.key:
             raise ValueError("Cannot get metadata of a bucket.")
         _logger.debug(f"Head object metadata: {s3_path.uri}")
-        return self.core.head_object(s3_path, **kwargs)
+        # A VersionId parameter names the version that is looked up.
+        with self._evicting_stale(
+            s3_path.with_version_id(s3_path.version_id or kwargs.get("VersionId") or None)
+        ):
+            return self.core.head_object(s3_path, **kwargs)
 
     def getxattr(
         self, path: str | os.PathLike[str] | S3Path, attr_name: str, **kwargs
@@ -4611,8 +4628,11 @@ class S3FileSystem(AbstractFileSystem):
                 metadata.pop(k, None)
             else:
                 metadata[k] = v
-        self.core.replace_object_metadata(s3_path, head, metadata, **copy_kwargs)
-        self._invalidate(s3_path)
+        try:
+            self.core.replace_object_metadata(s3_path, head, metadata, **copy_kwargs)
+        finally:
+            # Also after a failure, which may have rewritten the object.
+            self._invalidate(s3_path)
 
     def get_tags(self, path: str | os.PathLike[str]) -> dict[str, str]:
         """Retrieve the tag key/values for the given path.
@@ -4627,7 +4647,8 @@ class S3FileSystem(AbstractFileSystem):
         s3_path = S3Path.parse(path)
         if not s3_path.key:
             raise ValueError("Cannot get tags of a bucket.")
-        return self.core.get_object_tagging(s3_path)
+        with self._evicting_stale(s3_path):
+            return self.core.get_object_tagging(s3_path)
 
     def put_tags(self, path: str | os.PathLike[str], tags: dict[str, str], mode: str = "o") -> None:
         """Set the tags for the given existing key.
@@ -4649,13 +4670,11 @@ class S3FileSystem(AbstractFileSystem):
         s3_path = S3Path.parse(path)
         if not s3_path.key:
             raise ValueError("Cannot put tags of a bucket.")
-        if mode == "m":
-            new_tags = {**self.core.get_object_tagging(s3_path), **tags}
-        elif mode == "o":
-            new_tags = tags
-        else:
+        if mode not in ("o", "m"):
             raise ValueError(f"Mode must be {{'o', 'm'}}, not {mode}.")
-        self.core.put_object_tagging(s3_path, new_tags)
+        with self._evicting_stale(s3_path):
+            new_tags = {**self.core.get_object_tagging(s3_path), **tags} if mode == "m" else tags
+            self.core.put_object_tagging(s3_path, new_tags)
 
     def chmod(
         self, path: str | os.PathLike[str], acl: str, recursive: bool = False, **kwargs
@@ -4696,12 +4715,12 @@ class S3FileSystem(AbstractFileSystem):
             if s3_path.key:
                 return
         if s3_path.key:
-            self.core.put_object_acl(s3_path, acl, **kwargs)
+            self._chmod_object(s3_path, False, acl, **kwargs)
         else:
             self.core.put_bucket_acl(s3_path.bucket, acl, **kwargs)
 
     def _chmod_object(self, path: str | S3Path, missing_ok: bool, acl: str, **kwargs) -> None:
-        """Apply a canned ACL to an object in a recursive ``chmod``.
+        """Apply a canned ACL to an object for :meth:`chmod`.
 
         Args:
             path: S3 path of the object.
@@ -4713,10 +4732,13 @@ class S3FileSystem(AbstractFileSystem):
             FileNotFoundError: If the object does not exist and ``missing_ok``
                 is False.
         """
+        s3_path = S3Path.parse(path) if isinstance(path, str) else path
         try:
-            self.core.put_object_acl(
-                S3Path.parse(path) if isinstance(path, str) else path, acl, **kwargs
-            )
+            # A VersionId parameter names the version that is updated.
+            with self._evicting_stale(
+                s3_path.with_version_id(s3_path.version_id or kwargs.get("VersionId") or None)
+            ):
+                self.core.put_object_acl(s3_path, acl, **kwargs)
         except FileNotFoundError:
             if not missing_ok:
                 raise
@@ -4933,6 +4955,39 @@ class S3FileSystem(AbstractFileSystem):
         """
         self._listing_cache.invalidate(path)
 
+    @contextlib.contextmanager
+    def _evicting_stale(
+        self, path: S3Path, if_match_from_lookup: bool = False
+    ) -> Generator[None, None, None]:
+        """Evict the cached entries of a path that the requests in the block show to be stale.
+
+        Only an error that S3 returned is considered, and is raised again. A
+        ``FileNotFoundError``, such as one translated from ``NoSuchKey`` or a
+        HeadObject 404, evicts the entries of the path as
+        :meth:`S3ListingCache.evict_missing` does; ``NoSuchUpload``, of a
+        multipart upload that no longer exists, says nothing about the path.
+
+        Args:
+            path: The path of the object that the requests address, with its
+                version, if any.
+            if_match_from_lookup: Whether the requests are conditioned with
+                ``IfMatch`` on the ETag of the entry looked up for them,
+                possibly in the cache. A ``PreconditionFailed`` error then
+                shows that another object replaced that one, and invalidates
+                the path as a write does, so that the next lookup finds it.
+        """
+        try:
+            yield
+        except OSError as e:
+            code = S3ClientError.code_of(e)
+            if code is None:
+                raise
+            if if_match_from_lookup and code == "PreconditionFailed":
+                self._listing_cache.invalidate(path)
+            elif isinstance(e, FileNotFoundError) and code != "NoSuchUpload":
+                self._listing_cache.evict_missing(path)
+            raise
+
     def _key_exists(self, path: S3Path, lookup_kwargs: Mapping[str, Any]) -> bool:
         """Check whether an object exists at the key of the path as written.
 
@@ -4955,22 +5010,22 @@ class S3FileSystem(AbstractFileSystem):
     def _object_exists(self, path: str | S3Path, lookup_kwargs: Mapping[str, Any]) -> bool:
         """Check whether an object exists at the path, for a write that must not replace one.
 
-        A key that is only a prefix of other keys has no object, as when
-        reading.
+        The object is looked up with HeadObject, without the listing cache,
+        whose entries may predate a change by another client. A key that is
+        only a prefix of other keys has no object, as when reading.
 
         Args:
-            path: S3 path (s3://bucket/key).
+            path: S3 path (s3://bucket/key) with a key, normalized as
+                ``open()`` normalizes it, or an ``S3Path``, whose key is looked
+                up as it is.
             lookup_kwargs: The lookup parameters (see :meth:`S3Core.authorization_params`)
-                to send with the requests.
+                to send with the request.
 
         Returns:
             True if an object exists at the path.
         """
-        try:
-            info = self._info_entry(path, **lookup_kwargs)
-        except FileNotFoundError:
-            return False
-        return bool(info.get("type") != S3ObjectType.S3_OBJECT_TYPE_DIRECTORY)
+        s3_path = path if isinstance(path, S3Path) else S3Path.parse(self._strip_protocol(path))
+        return self._head_object(s3_path, refresh=True, lookup_kwargs=lookup_kwargs) is not None
 
     @staticmethod
     def _get_read_kwargs(kwargs: Mapping[str, Any]) -> dict[str, Any]:
@@ -5099,11 +5154,14 @@ _OBJECT_LOCK_PARAMS = frozenset(
 class S3FileTarget:
     """The object that a file reads or writes, resolved when it is opened.
 
-    In read mode, the object is looked up, and the reads are made conditional
-    on its ETag (``IfMatch``). In append mode, an existing object is looked
-    up; one smaller than ``S3Core.MULTIPART_UPLOAD_MIN_PART_SIZE`` is also
-    read, so that the file rewrites it from its buffer, and a larger one is
-    copied by the file as the first parts of a multipart upload. In
+    In read mode, the object is looked up, possibly in the listing cache, and
+    the reads are made conditional on its ETag (``IfMatch``), unless the
+    caller gives ``IfMatch``; a read that fails on the ETag looked up evicts
+    the cached entry. In append mode, an existing
+    object is looked up; one smaller than
+    ``S3Core.MULTIPART_UPLOAD_MIN_PART_SIZE`` is also read, so that the file
+    rewrites it from its buffer, and a larger one is copied by the file as the
+    first parts of a multipart upload. In
     exclusive-create mode, the object must not exist, and the upload is
     committed with ``IfNoneMatch="*"``.
 
@@ -5126,6 +5184,10 @@ class S3FileTarget:
         appended: The existing object in append mode, if any.
         append_data: The data of an appended object that the file rewrites
             from its buffer, if any.
+        if_match_from_lookup: Whether the reads are conditioned with
+            ``IfMatch`` on the ETag of the object looked up for reading,
+            possibly in the listing cache, rather than on the caller's
+            condition or none.
     """
 
     path: str
@@ -5140,6 +5202,7 @@ class S3FileTarget:
     size: int | None = None
     appended: S3Object | None = None
     append_data: bytes | None = field(default=None, repr=False)
+    if_match_from_lookup: bool = False
 
     @classmethod
     def resolve(
@@ -5243,6 +5306,7 @@ class S3FileTarget:
         details: S3Object | dict[str, Any] = {}
         appended: S3Object | None = None
         append_data: bytes | None = None
+        if_match_from_lookup = False
         # The lookups need the parameters of the file on which their
         # authorization depends, such as the customer-provided key.
         lookup_kwargs = fs.core.authorization_params(kwargs)
@@ -5267,6 +5331,7 @@ class S3FileTarget:
                 # A caller's condition is sent as given, so that a read of
                 # another object fails as S3 answers it (412).
                 kwargs.setdefault("IfMatch", etag)
+                if_match_from_lookup = kwargs["IfMatch"] == etag
             details = info.copy()
             if size is None:
                 size = info.get("size")
@@ -5291,7 +5356,9 @@ class S3FileTarget:
                     # the whole object is read, and an object replaced since
                     # is not.
                     condition = {"IfMatch": etag} if etag else {}
-                    append_data = fs.cat_file(target, **condition, **lookup_kwargs)
+                    # A 412 shows that the entry just cached is stale.
+                    with fs._evicting_stale(s3_path, if_match_from_lookup=bool(etag)):
+                        append_data = fs.cat_file(target, **condition, **lookup_kwargs)
                 # The attributes of the object looked up are kept where the
                 # caller gives none: the encryption as a whole, so that its
                 # fields are not combined with another encryption, and
@@ -5328,6 +5395,7 @@ class S3FileTarget:
             size=size,
             appended=appended,
             append_data=append_data,
+            if_match_from_lookup=if_match_from_lookup,
         )
 
     def read_ranges(
@@ -5360,15 +5428,20 @@ class S3FileTarget:
             return [(start, end)]
         return [(offset, min(offset + block_size, end)) for offset in range(start, end, block_size)]
 
-    def read_range(self, core: S3Core, range_: tuple[int, int], /, **kwargs: Any) -> bytes:
+    def read_range(self, fs: S3FileSystem, range_: tuple[int, int], /, **kwargs: Any) -> bytes:
         """Read a byte range of the object with GetObject unless the read has been stopped.
 
         A range that waited behind other requests checks the stop scopes of
         its context when it starts, since the retry stop does not cover the
-        first attempt.
+        first attempt. A range that finds the object missing, or replaced
+        since the ETag of its condition was looked up, evicts the cached
+        entries of the object in the thread that reads it, so that the next
+        open looks it up again, also when another range has failed first or
+        the read has been cancelled.
 
         Args:
-            core: The S3 core of the filesystem.
+            fs: The filesystem, which sends the request and caches the
+                object.
             range_: The range, with an exclusive end.
             **kwargs: The GetObject parameters.
 
@@ -5381,7 +5454,8 @@ class S3FileTarget:
         """
         path = S3Path(self.bucket, self.key, self.version_id)
         raise_if_stopped(f"read {path.uri}")
-        return core.get_object(path, range_, **kwargs)
+        with fs._evicting_stale(path, self.if_match_from_lookup):
+            return fs.core.get_object(path, range_, **kwargs)
 
 
 class S3File(AbstractBufferedFile):
@@ -5411,8 +5485,11 @@ class S3File(AbstractBufferedFile):
     ) -> None:
         """Initialize the file for the path and mode.
 
-        In read mode, the object is looked up with ``info()`` and the reads
-        are made conditional on its ETag (``IfMatch``). In append mode, an
+        In read mode, the object is looked up with ``info()``, which can
+        answer from the listing cache, and the reads are made conditional on
+        its ETag (``IfMatch``), unless ``IfMatch`` is given; a read that fails
+        on the ETag looked up evicts the cached entry, so that a file opened
+        afterwards looks the object up again. In append mode, an
         existing object smaller than ``S3Core.MULTIPART_UPLOAD_MIN_PART_SIZE`` is
         read into the write buffer; a larger one is copied with
         ``UploadPartCopy`` as the first parts of a multipart upload, whatever
@@ -6131,9 +6208,12 @@ class S3File(AbstractBufferedFile):
         the file is closed without committing it, and its upload is aborted;
         if the abort also fails, the upload is kept so that :meth:`discard`
         can abort it. Committing again after a successful commit sends no
-        request. Invalidates the cache of the path afterwards. Does nothing
-        for a file opened for reading. Waits first for a close of the file
-        that was handed over to another thread (see :meth:`close`).
+        request. Invalidates the cache of the path afterwards, also when the
+        commit fails, since a request whose response is lost, such as the
+        completion, may have committed the object. Does nothing for a file
+        opened for reading. Waits first
+        for a close of the file that was handed over to another thread (see
+        :meth:`close`).
 
         Raises:
             FileExistsError: If an object was created at the path after the
@@ -6151,23 +6231,26 @@ class S3File(AbstractBufferedFile):
             # A file opened for reading has nothing to commit.
             return
         session = self._session
-        if not session.multipart:
-            body = None
-            if self.buffer is not None and self.tell():
-                self.buffer.seek(0)
-                body = self.buffer.read()
-            # None writes an empty object.
-            session.put(body)
-        else:
-            try:
-                session.complete()
-            except BaseException:
-                # Closed without the buffer, which holds only the data of the
-                # last part.
-                self._close_without_commit()
-                raise
-
-        self.fs._invalidate(S3Path(self.bucket, self.key))
+        try:
+            if not session.multipart:
+                body = None
+                if self.buffer is not None and self.tell():
+                    self.buffer.seek(0)
+                    body = self.buffer.read()
+                # None writes an empty object.
+                session.put(body)
+            else:
+                try:
+                    session.complete()
+                except BaseException:
+                    # Closed without the buffer, which holds only the data of
+                    # the last part.
+                    self._close_without_commit()
+                    raise
+        finally:
+            # Also after a failure, which may have committed the object, and
+            # after a 412, which shows that an object exists.
+            self.fs._invalidate(S3Path(self.bucket, self.key))
 
     def discard(self) -> None:
         """Discard the written data, and abort the multipart upload, if any.
@@ -6343,7 +6426,7 @@ class S3File(AbstractBufferedFile):
         if not ranges:
             return b""
         read = functools.partial(
-            target.read_range, self.fs.core, **self._get_request_kwargs("get_object")
+            target.read_range, self.fs, **self._get_request_kwargs("get_object")
         )
         if len(ranges) > 1:
             # Not kept by a variable of this frame, which the traceback of an
@@ -6392,7 +6475,7 @@ class S3File(AbstractBufferedFile):
         block = self.blocksize if self.blocksize > 0 else max(size, 1)
         window = min(self.max_workers, self.fs._request_pool.max_workers)
         read = functools.partial(
-            target.read_range, self.fs.core, **self._get_request_kwargs("get_object")
+            target.read_range, self.fs, **self._get_request_kwargs("get_object")
         )
         wave = window * block
         result: S3MapResult[bytes] | None = None

@@ -185,8 +185,10 @@ callback counts what each write takes; a `write()` that takes nothing fails the 
 with `OSError`. `cache_type`
 and `cache_options` do not apply: no data cache reads the object. The range reads are
 conditional on the ETag, and the version, if any, of the object looked up when the
-download starts: an object replaced during the download fails it with `OSError`, unless
-the download reads a version other than `null`, which a replacement does not change. A
+download starts, which can come from the listing cache, as with `open` below: an object
+replaced during the download fails it with `OSError`, unless the download reads a version
+other than `null`, which a replacement does not change. An `IfMatch` given is sent
+instead. A
 failed download leaves the part written so far in the local file, as fsspec's
 `get_file` does. With `compression`, the object is decompressed into the destination,
 read in order through a block cache, which reads ahead of the decompressor; a block size
@@ -418,9 +420,9 @@ with fs.open("s3://YOUR_S3_BUCKET/path/to/data.csv", "wb", ContentType="text/csv
 `info` and `exists` accept `ExpectedBucketOwner`, `RequestPayer`, and the
 `SSECustomer*` parameters of an object encrypted with a customer-provided key (SSE-C)
 as keyword arguments, and ignore other request parameters. The lookups of the object
-by `open`, and the existence check of `pipe` with `mode="create"`, send these
-parameters of the file or the write. A lookup with them uses only the cached results of
-lookups with the same values, not cached listings.
+by `open`, and the existence checks of `"xb"`, `mode="create"` and
+`touch(truncate=False)`, send these parameters of the file or the write. A lookup with them uses only the cached results of lookups with the same
+values, not cached listings. The existence checks do not use the listing cache.
 
 ```python
 sse_c = {"SSECustomerAlgorithm": "AES256", "SSECustomerKey": YOUR_32_BYTE_KEY}
@@ -450,7 +452,9 @@ fs.cp_file(
 
 A file opened for reading sends its reads on the condition of the ETag looked up when it
 was opened (`IfMatch`), so reading an object replaced since raises `OSError`; an
-`IfMatch` given to `open` is sent instead. An unpickled file is reopened as a file of
+`IfMatch` given to `open` is sent instead. The lookup can answer from the listing cache,
+and a read that fails on the ETag looked up evicts the cached entry, so a file opened
+afterwards without `IfMatch` reads the object that replaced it. An unpickled file is reopened as a file of
 the same class, with the same `max_workers`, and keeps the request parameters of the
 file, including the `SSECustomerKey` of an SSE-C object, and this condition. `metadata()`, `getxattr()`,
 `url()`, and `setxattr()` of a file send its lookup parameters; `setxattr()` sends them
