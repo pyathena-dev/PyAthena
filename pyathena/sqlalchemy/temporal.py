@@ -8,6 +8,7 @@ from functools import partial
 from typing import TYPE_CHECKING, Any
 
 from sqlalchemy import types
+from sqlalchemy.sql import operators
 from sqlalchemy.sql.type_api import TypeEngine
 
 from pyathena.formatter import _date_literal, _escape_trino, _timestamp_literal
@@ -44,6 +45,9 @@ class AthenaTimestamp(TypeEngine[datetime]):
     """
 
     __visit_name__ = "TIMESTAMP"
+
+    if hasattr(operators, "OperatorClass"):  # SQLAlchemy 2.1 and later
+        operator_classes = operators.OperatorClass.DATETIME
 
     def __init__(self, precision: int | None = None) -> None:
         """Initialize the type.
@@ -158,6 +162,9 @@ class AthenaDate(TypeEngine[date]):
     """
 
     __visit_name__ = "DATE"
+
+    if hasattr(operators, "OperatorClass"):  # SQLAlchemy 2.1 and later
+        operator_classes = operators.OperatorClass.DATETIME
 
     @property
     @override
