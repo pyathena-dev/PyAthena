@@ -2062,8 +2062,9 @@ class AioS3FileSystem(AsyncFileSystem):
         path = self._strip_protocol(path)
         # The file takes the defaults of the filesystem for the arguments
         # that are None. A shallow copy of the caller's parameters is taken
-        # before the file is created in the thread, so that a change made
-        # while the creation waits for a thread does not reach the file.
+        # before the file is created in the thread, so that a change to their
+        # keys made while the creation waits for a thread does not reach the
+        # file; nested values, such as Metadata, are shared.
         return await create_in_thread(
             functools.partial(
                 AioS3StreamedFile,
