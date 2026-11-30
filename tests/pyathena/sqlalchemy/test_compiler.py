@@ -802,6 +802,8 @@ class TestAthenaStatementCompiler:
                 " FOR SYSTEM_TIME AS OF current_timestamp AS a",
             ),
             (("a",), "for version as of 1", " for version as of 1 AS a"),
+            (("a",), " FOR VERSION AS OF 1", "  FOR VERSION AS OF 1 AS a"),
+            (("a",), "FOR\nVERSION\tAS  OF 1", " FOR\nVERSION\tAS  OF 1 AS a"),
             (("a", "b"), "FOR VERSION AS OF 1", " FOR VERSION AS OF 1 AS b"),
             (("a",), "TABLESAMPLE BERNOULLI (50)", " AS a TABLESAMPLE BERNOULLI (50)"),
             (("a",), _VersionHint.VERSION, " FOR VERSION AS OF 1 AS a"),
@@ -812,6 +814,8 @@ class TestAthenaStatementCompiler:
             "timestamp",
             "system_time",
             "lower_case",
+            "leading_whitespace",
+            "whitespace_between_keywords",
             "nested_alias",
             "other_hint_follows_alias",
             "str_enum",
@@ -836,6 +840,26 @@ class TestAthenaStatementCompiler:
         event = aliased(Event, name="a")
         statement = select(event.id).with_hint(event, "FOR VERSION AS OF 1")
         assert self._compile_sql(statement).endswith("\nFROM events FOR VERSION AS OF 1 AS a")
+
+    @pytest.mark.parametrize(
+        ("name", "expected"),
+        [
+            ("events", 'events FOR VERSION AS OF 1 AS events_1, "My Schema".events'),
+            (
+                "Weird AS Table",
+                '"Weird AS Table" FOR VERSION AS OF 1 AS "Weird_AS_Table_1", '
+                '"My Schema"."Weird AS Table"',
+            ),
+        ],
+        ids=["plain", "quoted_with_as"],
+    )
+    def test_time_travel_hint_precedes_generated_alias(self, name, expected):
+        # SQLAlchemy aliases a table without a schema that shares its name with
+        # a table with a schema.
+        table = Table(name, MetaData(), Column("id", Integer))
+        other = Table(name, MetaData(), Column("id", Integer), schema="My Schema")
+        statement = select(table.c.id, other.c.id).with_hint(table, "FOR VERSION AS OF 1")
+        assert self._compile_sql(statement).endswith(f"\nFROM {expected}")
 
     @pytest.mark.parametrize("name", ["BASIC", "my AS t"])
     def test_time_travel_hint_of_unaliased_table_with_as_in_name(self, name):
@@ -866,23 +890,32 @@ class TestAthenaStatementCompiler:
 
     def test_time_travel_hint_under_appending_hook(self):
         # A compiler hook after the Athena compiler in the MRO that appends text
-        # to every rendered alias. A SELECT appends it after the hint is placed;
-        # an UPDATE target is rendered with it first, so the hint stays after it.
+        # to every rendered table and alias. A SELECT appends it after the hint
+        # is placed; an UPDATE target is rendered with it first, so the hint
+        # stays after it.
         class AppendingHooks(SQLCompiler):
+            def visit_table(self, table, **kw):
+                return f"{super().visit_table(table, **kw)} /* table */"
+
             def visit_alias(self, alias, **kw):
-                return f"{super().visit_alias(alias, **kw)} /* hook */"
+                return f"{super().visit_alias(alias, **kw)} /* alias */"
 
         class HookedCompiler(self.dialect.statement_compiler, AppendingHooks):
             pass
 
-        alias = Table("events", MetaData(), Column("id", Integer)).alias("a")
+        table = Table("events", MetaData(), Column("id", Integer))
+        alias = table.alias("a")
         statement = select(alias.c.id).with_hint(alias, "FOR VERSION AS OF 1")
         assert HookedCompiler(self.dialect, statement).string.endswith(
-            "\nFROM events FOR VERSION AS OF 1 AS a /* hook */"
+            "\nFROM events /* table */ FOR VERSION AS OF 1 AS a /* alias */"
         )
         statement = update(alias).values(id=1).with_hint("FOR VERSION AS OF 1")
         assert HookedCompiler(self.dialect, statement).string.startswith(
-            "UPDATE events AS a /* hook */ FOR VERSION AS OF 1 SET "
+            "UPDATE events /* table */ AS a /* alias */ FOR VERSION AS OF 1 SET "
+        )
+        statement = update(table).values(id=1).with_hint("FOR VERSION AS OF 1")
+        assert HookedCompiler(self.dialect, statement).string.startswith(
+            "UPDATE events /* table */ FOR VERSION AS OF 1 SET "
         )
 
     def test_time_travel_hint_of_alias_applies_schema_translate_map(self):

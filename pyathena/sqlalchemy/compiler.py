@@ -659,11 +659,11 @@ class AthenaStatementCompiler(SQLCompiler):
         https://docs.aws.amazon.com/athena/latest/ug/ddl-sql-reference.html
     """
 
-    _TIME_TRAVEL_HINTS: ClassVar[tuple[str, ...]] = (
-        "FOR TIMESTAMP AS OF",
-        "FOR SYSTEM_TIME AS OF",
-        "FOR VERSION AS OF",
-        "FOR SYSTEM_VERSION AS OF",
+    # The start of a time-travel hint, in any case and with any whitespace
+    # between and before the keywords.
+    _TIME_TRAVEL_HINT_PATTERN: ClassVar[re.Pattern[str]] = re.compile(
+        r"\s*FOR\s+(?:TIMESTAMP|SYSTEM_TIME|VERSION|SYSTEM_VERSION)\s+AS\s+OF\b",
+        re.IGNORECASE,
     )
 
     @util.memoized_property
@@ -1180,13 +1180,16 @@ class AthenaStatementCompiler(SQLCompiler):
 
     @override
     def format_from_hint_text(self, sqltext, table, hint, iscrud):
-        """Place a time-travel hint of an aliased table before the alias.
+        """Place a time-travel hint of a table before the table's alias.
 
         Athena reads ``FOR ... AS OF`` between a table and its alias.
         ``SQLCompiler.visit_alias()`` passes the rendered table followed by the
-        alias, so the hint goes before that alias suffix and the table keeps its
-        quoting and schema translation. Other hints, unaliased tables, and
-        subqueries keep SQLAlchemy's placement after the text.
+        alias. In a SELECT, ``SQLCompiler.visit_table()`` passes a table without
+        a schema followed by the alias that SQLAlchemy generates when another
+        table in the statement has the same name. The hint goes between the
+        table and the alias, so the table keeps its quoting and schema
+        translation. Other hints, tables without an alias, and subqueries keep
+        SQLAlchemy's placement after the text.
 
         Args:
             sqltext: The rendered FROM element.
@@ -1201,17 +1204,24 @@ class AthenaStatementCompiler(SQLCompiler):
         while isinstance(element, FromClauseAlias):
             element = element.element
         if (
-            element is not table
-            and isinstance(element, TableClause)
-            and hint.upper().startswith(self._TIME_TRAVEL_HINTS)
+            isinstance(element, TableClause)
+            and (element is not table or not iscrud)
+            and self._TIME_TRAVEL_HINT_PATTERN.match(hint)
         ):
-            # SQLCompiler's own alias name, as visit_alias() rendered it,
-            # without what a subclass hook may append.
-            suffix = self.get_render_as_alias_suffix(
-                SQLCompiler.visit_alias(self, table, ashint=True)
-            )
-            prefix = sqltext.removesuffix(suffix)
-            if prefix != sqltext:
+            if element is table:
+                # The table as visit_table() renders it without the alias that
+                # it generates in a SELECT. A DML target has no generated
+                # alias, and its text may end with what a subclass hook appended.
+                prefix = SQLCompiler.visit_table(self, table, asfrom=True)
+                suffix = sqltext.removeprefix(prefix)
+            else:
+                # SQLCompiler's own alias name, as visit_alias() rendered it,
+                # without what a subclass hook may append.
+                suffix = self.get_render_as_alias_suffix(
+                    SQLCompiler.visit_alias(self, table, ashint=True)
+                )
+                prefix = sqltext.removesuffix(suffix)
+            if prefix + suffix == sqltext:
                 return super().format_from_hint_text(prefix, table, hint, iscrud) + suffix
         return super().format_from_hint_text(sqltext, table, hint, iscrud)
 
