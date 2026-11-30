@@ -1314,9 +1314,11 @@ class TestS3FileSystem:
                 request_bucket(fs)
             # The error of S3 is raised as it is, except by info() of a
             # version, which raises its own for a missing version.
-            assert S3ClientError.code_of(e.value) == (
-                None if operation == "head_object" else "NoSuchBucket"
-            )
+            if operation == "head_object":
+                assert S3ClientError.code_of(e.value) is None
+                assert str(e.value) == "bucket/d/key?versionId=v1"
+            else:
+                assert S3ClientError.code_of(e.value) == "NoSuchBucket"
         assert operation in [name for name, _ in requests]
         assert self._cached(fs, bucket_entries + files + other_entries) == [
             files[1],
@@ -3064,7 +3066,8 @@ class TestS3FileSystem:
 
         def list_objects_v2(request):
             fs._listing_cache.put_listing(parent, "/", [listed])
-            return {"KeyCount": 1, "CommonPrefixes": [{"Prefix": "dir/sub/"}]}
+            # A key below the prefix, as S3 lists the key prefix/x.
+            return {"KeyCount": 1, "Contents": [{"Key": request["Prefix"] + "x", "Size": 1}]}
 
         self._record_requests(fs, exists=False, responses={"list_objects_v2": list_objects_v2})
 
