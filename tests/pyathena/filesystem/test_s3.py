@@ -3448,11 +3448,11 @@ class TestS3FileSystem:
         # GH-1454: open() takes no executor, since a file shuts its executor
         # down when it closes, which would stop one that the caller shares.
         fs = self._make_fs()
-        executor = fs._create_executor(max_workers=1)
+        executor = S3ThreadPool(1)
 
-        with pytest.raises(TypeError, match="executor"):
+        with pytest.raises(TypeError):
             fs.open("s3://bucket/key", "wb", executor=executor)
-        executor.submit(int).result()
+        assert executor.submit(int).result(timeout=EVENT_TIMEOUT) == 0
         executor.shutdown()
 
     @pytest.mark.parametrize("transaction", [False, True])

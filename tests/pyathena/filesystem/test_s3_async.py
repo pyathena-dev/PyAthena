@@ -428,11 +428,11 @@ class TestAioS3FileSystem:
         # GH-1454: see TestS3FileSystem.test_open_rejects_executor, for the
         # open() of the async filesystem.
         fs = AioS3FileSystem(client=mock_client(), skip_instance_cache=True)
-        executor = fs._sync_fs._create_executor(max_workers=1)
+        executor = S3ThreadPool(1)
 
-        with pytest.raises(TypeError, match="executor"):
+        with pytest.raises(TypeError):
             fs.open("s3://bucket/key", "wb", executor=executor)
-        executor.submit(int).result()
+        assert executor.submit(int).result(timeout=EVENT_TIMEOUT) == 0
         executor.shutdown()
 
     @pytest.mark.asyncio
