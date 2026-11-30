@@ -453,6 +453,86 @@ class TestAthenaDialect:
             engine.dispose()
 
     @pytest.mark.parametrize(
+        ("connect_args", "expected"),
+        [
+            ({"location": "s3://args-location/"}, "LOCATION 's3://args-location/shared/events/'"),
+            ({"file_format": "PARQUET"}, "STORED AS PARQUET"),
+            ({"row_format": "SERDE 'org.example.Serde'"}, "ROW FORMAT SERDE 'org.example.Serde'"),
+            (
+                {"file_format": "PARQUET", "compression": "ZSTD"},
+                "'parquet.compression' = 'ZSTD'",
+            ),
+            (
+                {"serdeproperties": {"field.delim": ","}},
+                "WITH SERDEPROPERTIES (\n\t'field.delim' = ','\n)",
+            ),
+            (
+                {"tblproperties": {"classification": "csv"}},
+                "TBLPROPERTIES (\n\t'classification' = 'csv'\n)",
+            ),
+            ({"partition": "name"}, "PARTITIONED BY (\n\tname STRING\n)"),
+            ({"cluster": "id", "bucket_count": 4}, "CLUSTERED BY (\n\tid\n) INTO 4 BUCKETS"),
+        ],
+        ids=[
+            "location",
+            "file_format",
+            "row_format",
+            "compression",
+            "serdeproperties",
+            "tblproperties",
+            "partition",
+            "cluster",
+        ],
+    )
+    def test_create_table_takes_connect_args_from_first_connection(
+        self, monkeypatch, connect_args, expected
+    ):
+        # GH-1542: from SQLAlchemy 2.0.48, create_engine() passes connect_args to
+        # the connection without adding them to the dict that create_connect_args()
+        # returned, so DDL ignored them. Once the engine has connected, DDL takes
+        # them from the arguments of its first connection.
+        monkeypatch.delenv("AWS_ATHENA_S3_STAGING_DIR", raising=False)
+        engine = create_engine(
+            "awsathena+rest://access_key:secret_key@athena.us-west-2.amazonaws.com/shared"
+            "?s3_staging_dir=s3%3A%2F%2Furl-bucket%2F",
+            connect_args=connect_args,
+        )
+        table = Table(
+            "events", MetaData(), Column("id", types.Integer), Column("name", types.String)
+        )
+        try:
+            with engine.connect():
+                pass
+            after = str(CreateTable(table).compile(engine))
+        finally:
+            engine.dispose()
+        assert expected in after
+
+    def test_create_table_follows_do_connect_changes(self, monkeypatch):
+        # A do_connect event handler that changes the connection arguments
+        # changes those that DDL takes from the first connection; the arguments
+        # of later connections do not replace them.
+        monkeypatch.delenv("AWS_ATHENA_S3_STAGING_DIR", raising=False)
+        engine = create_engine(
+            "awsathena+rest://access_key:secret_key@athena.us-west-2.amazonaws.com/shared"
+            "?s3_staging_dir=s3%3A%2F%2Furl-bucket%2F&location=s3%3A%2F%2Furl-location%2F"
+        )
+        locations = iter(["s3://handler-first/", "s3://handler-second/"])
+
+        @sqlalchemy.event.listens_for(engine, "do_connect")
+        def set_location(dialect, connection_record, cargs, cparams):
+            cparams["location"] = next(locations)
+
+        table = Table("events", MetaData(), Column("id", types.Integer))
+        try:
+            with engine.connect(), engine.connect():
+                pass
+            ddl = str(CreateTable(table).compile(engine))
+        finally:
+            engine.dispose()
+        assert "LOCATION 's3://handler-first/shared/events/'" in ddl
+
+    @pytest.mark.parametrize(
         ("schema_name", "cursor_kwargs"),
         [("shared", {"schema_name": None}), ("shared", {"schema_name": ""}), (None, {})],
         ids=["cursor_kwargs_none", "cursor_kwargs_empty", "connection_none"],
