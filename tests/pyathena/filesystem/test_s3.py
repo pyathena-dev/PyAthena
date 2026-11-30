@@ -12248,32 +12248,6 @@ class TestS3FileTarget:
             target.commit(fs, session, buffer)
         assert session.state is S3WriteState.FAILED
 
-    @pytest.mark.parametrize(("size", "copies"), [(3, []), (4, [(1, None)]), (8, [(1, None)])])
-    def test_iter_append_copies(self, size, copies):
-        # GH-1455: an appended object smaller than the minimum part size is
-        # rewritten from the buffer of the file, so it has no part copy; a
-        # larger one that fits in a part is copied whole.
-        fs = S3FileSystem(
-            key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
-        )
-        fs.core.MULTIPART_UPLOAD_MIN_PART_SIZE = 4
-        fs.core.MULTIPART_UPLOAD_MAX_PART_SIZE = 8
-        target = S3FileTarget(
-            path="bucket/key",
-            bucket="bucket",
-            key="key",
-            version_id=None,
-            request_kwargs={},
-            appended=S3Object(
-                init={"ContentLength": size},
-                type=S3ObjectType.S3_OBJECT_TYPE_FILE,
-                bucket="bucket",
-                key="key",
-            ),
-        )
-        session = target.write_session(fs.core, mock.MagicMock(), block_size=4, max_workers=1)
-        assert list(target.iter_append_copies(fs.core, session)) == copies
-
     @pytest.mark.parametrize(
         ("start", "end", "block_size", "max_workers", "size", "ranges"),
         [

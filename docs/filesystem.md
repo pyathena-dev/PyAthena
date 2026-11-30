@@ -1128,7 +1128,7 @@ with S3ThreadPool(max_workers=4) as executor:
         raise
 ```
 
-`start()` creates the multipart upload, which needs at least one part before `commit()`; without it, `commit(body)` writes `body` with PutObject, and `None` or empty bytes send no body of their own, as with `S3Core.put_object()`, so a `Body` in `request_kwargs` or in the prepared parameters of `put_object` is sent instead.
+`start()` creates the multipart upload, which needs at least one part before `commit()`; without it, `commit(body)` writes `body` with PutObject, and `None` or empty bytes send no body of their own, as with `S3Core.put_object()`, so a `Body` among the parameters of that PutObject request is sent instead: the prepared parameters of `put_object`, if any, or else the `request_kwargs` of the session, and those of the core.
 After `start()`, `commit()` completes the upload once its parts have been uploaded, and rejects a non-empty `body`.
 A successful commit returns its result again without another request.
 `ready()` returns a future, and `wait_ready()` blocks, until another part may be submitted.
@@ -1140,7 +1140,7 @@ A successful commit returns its result again without another request.
 A driver that cannot block reserves the commit with `reserve_commit()` before it queues the call to `commit()`, withdraws the reservation with `withdraw_commit()` if that call never runs, and begins an abort with `begin_abort()`.
 `commit_attempts` counts the commit requests that have started to be sent, including failed ones, which may have committed the object.
 
-The `request_kwargs` of the session are added to each request whose operation accepts them, except those that describe the payload of the object, such as `ContentMD5`, which `S3Core` sends with PutObject only (see `S3Core.call()`).
+The `request_kwargs` of the session are added to each request whose operation accepts them, except those that describe the payload of the object, such as `ContentMD5`, which `S3Core` sends with PutObject only, and, as the checksums of a `FULL_OBJECT` upload, with its completion (see `S3Core.call()`).
 `prepared_params` gives the parameters of the requests of an operation by client method name, such as `create_multipart_upload`; they are sent as given, must not give the fields that `S3Core` sets from the path, the upload, and the part, such as `Bucket` or `UploadId`, yield to those that it sets from the upload, such as its checksum algorithm, and replace the `request_kwargs` of the session for that operation.
 The session does not invalidate the filesystem cache; call `fs.invalidate_cache()` after a direct write.
 

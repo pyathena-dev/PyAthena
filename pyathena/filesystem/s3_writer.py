@@ -426,7 +426,9 @@ class S3WriteSession:
                 them, which the core adds under the fields of the request
                 (see :meth:`S3Core.with_request_kwargs`), except those that
                 describe the payload of the object, such as ``ContentMD5``,
-                which it sends with PutObject only (see :meth:`S3Core.call`).
+                which it sends with PutObject only, and, for the checksums of
+                a ``FULL_OBJECT`` upload, with its completion (see
+                :meth:`S3Core.call`).
                 The mapping is read
                 when each request is sent, so later changes to it apply to
                 the requests that follow.
@@ -708,8 +710,9 @@ class S3WriteSession:
         A write that started no multipart upload is committed with a single
         PutObject request of ``body``; None or empty bytes send no body of
         their own, as with :meth:`S3Core.put_object`, which writes an empty
-        object unless ``request_kwargs`` or the prepared parameters of
-        ``put_object`` give ``Body``.
+        object unless the parameters of the PutObject request give ``Body``:
+        the prepared parameters of ``put_object``, if any, or else
+        ``request_kwargs``, and the ``request_kwargs`` of the core.
         A write that started one is committed by completing it, once its
         part requests have settled: the first failure among them is raised
         without waiting for the others. A failed or interrupted commit leaves
@@ -756,12 +759,13 @@ class S3WriteSession:
                 else:
                     self._refuse_unless(state, operation="commit")
                 if body and self._multipart:
-                    if reserved:
-                        # The first failure of a request, if any, also of one
-                        # whose callback has not run yet, before the error of
-                        # the caller.
-                        self._consume_finished()
-                        self._refuse_unless(S3WriteState.COMMITTING, operation="commit")
+                    # The first failure of a request, if any, also of one
+                    # whose callback has not run yet, before the error of the
+                    # caller.
+                    self._consume_finished()
+                    self._refuse_unless(
+                        S3WriteState.COMMITTING if reserved else state, operation="commit"
+                    )
                     raise ValueError(
                         f"Cannot commit a body to {self._path.uri}: the write uploads its "
                         "data as parts of a multipart upload."

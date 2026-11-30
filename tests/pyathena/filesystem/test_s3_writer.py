@@ -1020,11 +1020,12 @@ class TestS3WriteSession:
         assert session.state is S3WriteState.ABORTED
         assert (requests.completed, requests.aborts) == ([], 1)
 
-    def test_rejected_body_of_a_reserved_commit_raises_a_failed_part(self):
-        # GH-1455: a part that failed after the commit was reserved is raised
-        # by the commit that takes the reservation, before the rejection of
-        # its body, as the completion would raise it, also before the
-        # callback of the part has recorded the failure.
+    @pytest.mark.parametrize("reserved", [False, True])
+    def test_rejected_body_raises_a_failed_part(self, reserved):
+        # GH-1455: a failed part is raised by a commit, also one that takes a
+        # reservation, before the rejection of its body, as the completion
+        # would raise it, also before the callback of the part has recorded
+        # the failure.
         gate = threading.Event()
         called = threading.Semaphore(0)
         with S3ThreadPool(max_workers=1) as executor:
@@ -1038,7 +1039,8 @@ class TestS3WriteSession:
                 session, "_on_part_done", side_effect=lambda request: called.release()
             ):
                 session.submit_part(1, b"abcd")
-                session.reserve_commit()
+                if reserved:
+                    session.reserve_commit()
                 gate.set()
                 assert called.acquire(timeout=5)
                 with pytest.raises(PermissionError, match="denied"):

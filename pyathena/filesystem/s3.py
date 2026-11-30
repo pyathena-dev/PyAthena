@@ -5930,6 +5930,10 @@ class S3FileTarget:
     ) -> Iterator[tuple[int, tuple[int, int] | None]]:
         """Plan the part copies of the appended object, which lead the multipart upload.
 
+        For an appended object that the file copies, which :meth:`resolve`
+        leaves without ``append_data``; one that it reads into
+        ``append_data`` is rewritten from the buffer of the file instead.
+
         Args:
             core: The core of the filesystem, which limits the parts.
             session: The session of the write, which numbers the parts.
@@ -5937,13 +5941,9 @@ class S3FileTarget:
         Yields:
             The part number and the source range of each copy, with an
             exclusive end, or None to copy an object that fits in one part
-            whole. Nothing if no object is appended, or if the appended
-            object is smaller than ``S3Core.MULTIPART_UPLOAD_MIN_PART_SIZE``,
-            which the file rewrites from its buffer (see ``append_data``).
+            whole. Nothing if no object is appended.
         """
         size = self.appended.get("size", 0) if self.appended is not None else 0
-        if size < core.MULTIPART_UPLOAD_MIN_PART_SIZE:
-            return
         whole_source = size <= core.MULTIPART_UPLOAD_MAX_PART_SIZE
         for part_number, range_ in session.iter_copy_parts(size):
             yield part_number, None if whole_source else range_
