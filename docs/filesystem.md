@@ -952,7 +952,8 @@ upload_url = core.generate_presigned_url(path, "put_object", ContentType="text/c
 filesystem's `mkdir`/`makedirs` and `rmdir`, not to calls through the core.
 `get_bucket_versioning()` returns the versioning state of a bucket, `Enabled` or
 `Suspended`, or `None` if versioning has never been enabled on it.
-`S3Path.is_directory_bucket` tells whether the bucket of a path is a directory bucket.
+`S3Path.is_directory_bucket` tells whether the bucket of a path is a directory bucket
+or an access point of one (a name that ends with `--x-s3` or `--xa-s3`).
 
 `create_bucket()` sends a `LocationConstraint` for the `region_name` argument, or for
 the client's region by default, except in `us-east-1`. The fields of a

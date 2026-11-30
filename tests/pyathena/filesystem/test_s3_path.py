@@ -141,6 +141,9 @@ class TestS3Path:
             (S3Path("bucket--usw2-az1--x-s3"), True),
             (S3Path("bucket", "key--x-s3"), False),
             (S3Path("bucket--x-s3-other"), False),
+            # GH-1529: an access point of a directory bucket.
+            (S3Path("ap--usw2-az1--xa-s3", "key"), True),
+            (S3Path("bucket--xa-s3-other"), False),
         ],
     )
     def test_is_directory_bucket(self, path, expected):
