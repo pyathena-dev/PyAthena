@@ -456,7 +456,7 @@ class S3Core:
             "content-length",
             *(f"x-amz-checksum-{a.lower()}" for a in algorithms),
         }
-        return self._members_where("payload", method, lambda name, header: header in headers)
+        return self._select_input_members("payload", method, lambda name, header: header in headers)
 
     def _access_control_members(self, method: str) -> frozenset[str]:
         """Return the input members of an S3 operation that set access control.
@@ -471,20 +471,21 @@ class S3Core:
         Returns:
             The names of the members, such as ``ACL`` and ``GrantRead``.
         """
-        return self._members_where(
+        return self._select_input_members(
             "access_control",
             method,
             lambda name, header: name == "AccessControlPolicy"
             or header.startswith(("x-amz-acl", "x-amz-grant-")),
         )
 
-    def _members_where(
+    def _select_input_members(
         self, kind: str, method: str, selects: Callable[[str, str], bool]
     ) -> frozenset[str]:
-        """Return the input members of an S3 operation that a predicate selects.
+        """Select input members of an S3 operation from botocore's model.
 
-        The result is computed once for each kind and method, for this core
-        and its copies.
+        Each member is selected by its name and by the header that it is
+        serialized as. The result is computed once for each kind and method,
+        for this core and its copies.
 
         Args:
             kind: The name of the selection, which keys the cache.
