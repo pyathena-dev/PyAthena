@@ -533,10 +533,37 @@ class _ArrayUpdate(ColumnElement[Any]):
 
     @classmethod
     def rewrite(cls, statement, dialect):
+        """Rewrite the partial ARRAY assignments of an UPDATE into whole-column ones.
+
+        The values of ``ordered_values()`` keep their order: SQLAlchemy 2.0
+        keeps them in ``_ordered_values``, and SQLAlchemy 2.1, which removed
+        that attribute, keeps them in ``_values`` with ``_maintain_values_ordering``,
+        which ``_clone()`` copies.
+
+        Args:
+            statement: The UPDATE statement.
+            dialect: The dialect that compiles it.
+
+        Returns:
+            A copy of the statement with each partial ARRAY assignment replaced
+            by an assignment of the whole column, or the statement itself when
+            it assigns no ARRAY element or slice.
+
+        Raises:
+            CompileError: If a partial ARRAY assignment does not target a
+                ``Column`` of the table being updated, uses a slice before its
+                final index, or shares its column key with another assignment
+                of the statement. SQLAlchemy 2.1 keeps only the last value of a
+                key passed more than once to ``ordered_values()``, before this
+                method runs.
+        """
         inspector = _ArrayTypeInspector(dialect)
-        values = statement._ordered_values
-        if values is None:
-            values = list((statement._values or {}).items())
+        ordered_values = getattr(statement, "_ordered_values", None)
+        values = (
+            ordered_values
+            if ordered_values is not None
+            else list((statement._values or {}).items())
+        )
         rewritten = []
         seen = set()
         partial = set()
@@ -571,7 +598,7 @@ class _ArrayUpdate(ColumnElement[Any]):
         if not partial:
             return statement
         result = statement._clone()
-        if statement._ordered_values is not None:
+        if ordered_values is not None:
             result._ordered_values = rewritten
         else:
             result._values = util.immutabledict(rewritten)

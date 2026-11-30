@@ -1297,12 +1297,13 @@ Use `AthenaArray` for open-ended slices with `zero_indexes=True`; SQLAlchemy's g
 Indexing a multidimensional array retains the remaining dimensions, while slicing retains its array type.
 
 `any_(array)` and `all_(array)`, and the legacy `array.any(value)` and `array.all(value)` methods, compile to Athena's `any_match` and `all_match` functions.
+SQLAlchemy 2.1 deprecates the legacy methods; use `any_()` and `all_()`.
 Comparisons use SQL three-valued logic: NULL elements can produce NULL when no decisive true or false result exists.
 For an empty array, ANY is false and ALL is true.
 A NULL array produces NULL for both.
 SQLAlchemy comparison flipping is preserved.
 SQLAlchemy can rewrite negation into an element-wise comparison before dialect compilation, depending on the version and operand types.
-For example, `~(any_(flags) == True)` can become an element-wise `!= True` comparison; older SQLAlchemy 2.0 releases also rewrite non-boolean comparisons this way.
+For example, SQLAlchemy 2.0 turns `~(any_(flags) == True)` into an element-wise `!= True` comparison, and older 2.0 releases also rewrite non-boolean comparisons this way; SQLAlchemy 2.1 negates the whole match instead.
 To negate the whole match, always explicitly group the comparison first: `~(any_(flags) == True).self_group()`.
 Quantifiers over subqueries retain their usual SQL compilation.
 
@@ -1361,6 +1362,7 @@ Decimal partial updates require a declared `Numeric` precision, including SQL-ex
 Validation can raise `CompileError` during compilation, `StatementError` during binding, or `DBAPIError` from Athena; the exception class can differ when a compiled statement is reused.
 Only `step=None` and `step=1` are supported, and only the final component of a nested update path may be a slice.
 PyAthena rejects multiple partial assignments to the same array column, or a partial assignment combined with a whole-column assignment to that column.
+When one element or slice expression object is passed more than once to `ordered_values()`, SQLAlchemy 2.1 keeps only the last value for that expression, and the rules above apply to the assignments that remain; with SQLAlchemy 2.0, PyAthena raises `CompileError`.
 Use one whole-array expression when an update needs several changes to the same array.
 Partial updates can evaluate indices, boundaries, and replacement SQL expressions more than once; use deterministic expressions.
 
