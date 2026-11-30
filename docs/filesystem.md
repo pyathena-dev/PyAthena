@@ -191,19 +191,19 @@ object that was copied, so a replacement with another ETag is kept. Such a sourc
 copied with `CopySourceIfMatch` on the ETag of its lookup, which can come from the
 cache. If that condition fails with 412, the source is looked up again without the cache
 and copied once more on the ETag of that lookup. The source is then deleted on the ETag
-that it was copied with. If another client replaces a source after its copy, S3 keeps
-the replacement, and once every request has ended, `mv` raises an `OSError` that lists
-it with `PreconditionFailed`. A source that another client deleted after its copy,
-including one whose current version is a delete marker, is no error. A
-`CopySourceIfMatch` given as a keyword argument is sent instead, and the source is
-deleted on that ETag. With a `CopySourceIfUnmodifiedSince` given as a keyword argument,
-no `CopySourceIfMatch` is added to a CopyObject request, and the source is looked up
-without the cache and deleted on the ETag of that lookup; if the source is replaced
-between that lookup and its copy, the deletion fails with `PreconditionFailed`. A 412 of
-another condition, such as `IfNoneMatch="*"` on the destination, fails the move without
-another copy. A source with a `?versionId=` suffix, including `null`, is deleted by its
-version ID without an ETag, which S3 does not accept together with a version ID, so a
-write that replaces a `null` version after its copy is deleted. In a bucket with
+that it was copied with. If another client replaces a source after its copy with an
+object of another ETag, S3 keeps the replacement, and once every request has ended, `mv`
+raises an `OSError` that lists it with `PreconditionFailed`. A source that another
+client deleted after its copy, including one whose current version is a delete marker,
+is no error. A `CopySourceIfMatch` given as a keyword argument is sent instead, and the
+source is deleted on that ETag. With a `CopySourceIfUnmodifiedSince` given as a keyword
+argument, no `CopySourceIfMatch` is added to a CopyObject request, and the source is
+looked up without the cache and deleted on the ETag of that lookup; if the source is
+replaced between that lookup and its copy, the deletion fails with `PreconditionFailed`.
+A 412 of another condition, such as `IfNoneMatch="*"` on the destination, fails the move
+without another copy. A source with a `?versionId=` suffix, including `null`, is deleted
+by its version ID without an ETag, which S3 does not accept together with a version ID,
+so a write that replaces a `null` version after its copy is deleted. In a bucket with
 versioning enabled, the deletion of a key adds a delete marker. Deleting on an ETag
 needs `s3:GetObject` on the source in addition to `s3:DeleteObject`.
 
@@ -1196,22 +1196,21 @@ ranges of the parts that copy it, by the part limits `MULTIPART_UPLOAD_MIN_PART_
 `MULTIPART_UPLOAD_MAX_PARTS` parts of the block size, the check that `put` and `pipe`
 make before uploading.
 
-`copy_object()` copies an object with one CopyObject request, which accepts objects
-up to `MULTIPART_UPLOAD_MAX_PART_SIZE`. For a larger object, `plan_multipart_copy()`
-reads the source and returns an `S3MultipartCopyPlan`: the version to copy, the byte
-ranges of the parts, the parameters of each multipart upload request (with
-`CopySourceIfMatch` on the ETag of a source without a version to pin, and the given
-source conditions also sent to HeadObject), and the
-annotations to copy, so that the multipart upload writes the metadata, tags and
-annotations that CopyObject would. It sends HeadObject, then GetObjectTagging and
-ListObjectAnnotations unless the directives or the source exclude them, and writes
-nothing. If HeadObject reports a size that fits in one CopyObject request, nothing else
-is read, and the plan's `fits_single_request` says to copy with `copy_object()`
-instead. `copy_object_annotation()` copies one annotation onto the destination after
-the upload completes, with GetObjectAnnotation and PutObjectAnnotation. As with
-`get_object()`, the payload is closed after the read, and a failure to read it raises
-the botocore exception and is not retried. The filesystems' `cp_file()`, `copy()` and
-`mv()` run these plans.
+`copy_object()` copies an object with one CopyObject request, which accepts objects up
+to `MULTIPART_UPLOAD_MAX_PART_SIZE`. For a larger object, `plan_multipart_copy()` reads
+the source and returns an `S3MultipartCopyPlan`: the version to copy, the byte ranges of
+the parts, the parameters of each multipart upload request (with `CopySourceIfMatch` on
+the ETag of a source without a version to pin, and the given `CopySourceIfMatch` and
+`CopySourceIfUnmodifiedSince` also sent to HeadObject), and the annotations to copy, so
+that the multipart upload writes the metadata, tags and annotations that CopyObject
+would. It sends HeadObject, then GetObjectTagging and ListObjectAnnotations unless the
+directives or the source exclude them, and writes nothing. If HeadObject reports a size
+that fits in one CopyObject request, nothing else is read, and the plan's
+`fits_single_request` says to copy with `copy_object()` instead.
+`copy_object_annotation()` copies one annotation onto the destination after the upload
+completes, with GetObjectAnnotation and PutObjectAnnotation. As with `get_object()`, the
+payload is closed after the read, and a failure to read it raises the botocore exception
+and is not retried. The filesystems' `cp_file()`, `copy()` and `mv()` run these plans.
 
 The plan reads the directives from the parameters of the copy and the `request_kwargs`
 of the core together, as CopyObject would receive them, and reads the source with their

@@ -555,7 +555,7 @@ def interrupt_each_opcode(target, case, limit=2000):
             return n - 1
 
 
-def s3_client_error(code, status, condition=None, bucket_name=None):
+def s3_client_error(code, status, condition=None, bucket_name=None, operation="operation"):
     """Return the error that ``S3Core.call`` raises for an S3 error response.
 
     Args:
@@ -565,6 +565,8 @@ def s3_client_error(code, status, condition=None, bucket_name=None):
             for a write that must not replace an object, if any.
         bucket_name: The ``BucketName`` of the error, such as the missing
             bucket of ``NoSuchBucket``, if any.
+        operation: The name of the operation that failed, such as
+            ``HeadObject``.
 
     Returns:
         The translated ``OSError``, raised from the botocore ``ClientError``,
@@ -576,7 +578,7 @@ def s3_client_error(code, status, condition=None, bucket_name=None):
     if bucket_name:
         error_info["BucketName"] = bucket_name
     error = ClientError(
-        {"Error": error_info, "ResponseMetadata": {"HTTPStatusCode": status}}, "operation"
+        {"Error": error_info, "ResponseMetadata": {"HTTPStatusCode": status}}, operation
     )
     os_error = S3ClientError(error).os_error
     os_error.__cause__ = error
@@ -2375,7 +2377,8 @@ def serve_s3_objects(fs, objects, after_copy=None, size=2):
     Args:
         fs: The ``S3FileSystem``.
         objects: The ETag of each key of "bucket".
-        after_copy: What another client does to the source after each copy:
+        after_copy: What another client does to the source after each
+            single-request copy (CopyObject):
             ``"replace"`` it with an object whose ETag is ``'"new"'``, or
             ``"delete"`` it.
         size: The size of every object; above 5 GiB, a copy is a multipart
@@ -2395,7 +2398,7 @@ def serve_s3_objects(fs, objects, after_copy=None, size=2):
                 raise FileNotFoundError(key)
             if request.get("IfMatch", objects[key]) != objects[key]:
                 # The 412 of a HEAD request has no body.
-                raise s3_client_error("412", 412)
+                raise s3_client_error("412", 412, operation="HeadObject")
             return {"ContentLength": size, "ETag": objects[key]}
         if name == "list_objects_v2":
             prefix = request.get("Prefix", "")

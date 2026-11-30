@@ -13,7 +13,14 @@ import pytest
 from pyathena.filesystem.s3_errors import S3ClientError
 
 
-def _client_error(code, message="error message", status_code=None, condition=None, headers=None):
+def _client_error(
+    code,
+    message="error message",
+    status_code=None,
+    condition=None,
+    headers=None,
+    operation="TestOperation",
+):
     error_response = {"Error": {"Code": code, "Message": message}}
     if condition is not None:
         error_response["Error"]["Condition"] = condition
@@ -22,7 +29,7 @@ def _client_error(code, message="error message", status_code=None, condition=Non
     if headers is not None:
         # botocore lowercases the names of the response headers.
         error_response.setdefault("ResponseMetadata", {})["HTTPHeaders"] = headers
-    return botocore.exceptions.ClientError(error_response, "TestOperation")
+    return botocore.exceptions.ClientError(error_response, operation)
 
 
 class TestS3ClientError:
@@ -144,24 +151,30 @@ class TestS3ClientError:
         assert "error message" in str(actual)
 
     @pytest.mark.parametrize(
-        ("code", "status_code", "condition", "expected"),
+        ("operation", "code", "status_code", "condition", "expected"),
         [
             # GH-1521: the ETag condition on the source of a copy fails.
-            ("PreconditionFailed", 412, "x-amz-copy-source-If-Match", True),
-            ("PreconditionFailed", 412, "x-amz-copy-source-if-match", True),
+            ("CopyObject", "PreconditionFailed", 412, "x-amz-copy-source-If-Match", True),
+            ("UploadPartCopy", "PreconditionFailed", 412, "x-amz-copy-source-if-match", True),
             # The HeadObject of a multipart copy on IfMatch: no body.
-            ("412", 412, None, True),
+            ("HeadObject", "412", 412, None, True),
+            # Another operation's 412 without a body names nothing.
+            ("CopyObject", "412", 412, None, False),
             # A 412 with a body that names no condition.
-            ("PreconditionFailed", 412, None, False),
+            ("CopyObject", "PreconditionFailed", 412, None, False),
             # Other conditions of the caller.
-            ("PreconditionFailed", 412, "x-amz-copy-source-If-None-Match", False),
-            ("PreconditionFailed", 412, "If-None-Match", False),
-            ("PreconditionFailed", 412, "If-Match", False),
-            ("NoSuchKey", 404, None, False),
+            ("CopyObject", "PreconditionFailed", 412, "x-amz-copy-source-If-None-Match", False),
+            ("CopyObject", "PreconditionFailed", 412, "If-None-Match", False),
+            ("CopyObject", "PreconditionFailed", 412, "If-Match", False),
+            ("CopyObject", "NoSuchKey", 404, None, False),
         ],
     )
-    def test_is_copy_source_precondition_failed(self, code, status_code, condition, expected):
-        client_error = _client_error(code, status_code=status_code, condition=condition)
+    def test_is_copy_source_precondition_failed(
+        self, operation, code, status_code, condition, expected
+    ):
+        client_error = _client_error(
+            code, status_code=status_code, condition=condition, operation=operation
+        )
         error = S3ClientError(client_error).os_error
         error.__cause__ = client_error
         assert S3ClientError.is_copy_source_precondition_failed(error) is expected

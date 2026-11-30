@@ -4835,10 +4835,12 @@ class TestS3FileSystem:
         assert fs.info("s3://bucket/src")["etag"] == '"newer"'
         assert [name for name, _ in requests] == ["head_object"]
 
-    def test_mv_source_gone_during_the_retry(self):
+    @pytest.mark.parametrize("prefix", [True, False], ids=["key-prefix", "gone"])
+    def test_mv_source_gone_during_the_retry(self, prefix):
         # GH-1521: a source that is no object with an ETag when it is looked
-        # up again, such as a key prefix that replaced it, fails the move with
-        # the 412 of its copy, without another copy.
+        # up again fails the move without another copy: a key prefix that
+        # replaced it with the 412 of its copy, and a deleted one with
+        # FileNotFoundError.
         fs = self._make_fs()
         objects, requests = serve_s3_objects(fs, {"src": '"old"'})
         fs.ls("s3://bucket/")
@@ -4846,17 +4848,70 @@ class TestS3FileSystem:
         head = fs.core.client.head_object
 
         def head_object(**request):
-            # Another client replaces the object with keys below it.
+            # Another client deletes the object, or replaces it with keys
+            # below it.
             objects.pop("src", None)
-            objects["src/child"] = '"child"'
+            if prefix:
+                objects["src/child"] = '"child"'
             return head(**request)
 
         fs.core.client.head_object = head_object
         with pytest.raises(OSError) as exc_info:  # noqa: PT011
             fs.mv("s3://bucket/src", "s3://bucket/dst")
-        assert S3ClientError.is_copy_source_precondition_failed(exc_info.value)
+        if prefix:
+            assert S3ClientError.is_copy_source_precondition_failed(exc_info.value)
+        else:
+            assert type(exc_info.value) is FileNotFoundError
         assert [name for name, _ in requests].count("copy_object") == 1
         assert "dst" not in objects
+
+    def test_mv_stopped_after_a_stale_etag_invalidates_the_source(self):
+        # GH-1521: the cached entry whose ETag failed the copy is invalidated
+        # also when a stop ends the move before the source is looked up again.
+        fs = self._make_fs()
+        # The source is listed in a directory that the copy does not write.
+        objects, requests = serve_s3_objects(fs, {"a/src": '"old"'})
+        fs.ls("s3://bucket/a/")
+        objects["a/src"] = '"new"'
+        stop = threading.Event()
+        copy = fs.core.client.copy_object
+
+        def copy_object(**request):
+            stop.set()
+            return copy(**request)
+
+        fs.core.client.copy_object = copy_object
+        with stop_retries_on(stop), pytest.raises(CancelledError):
+            fs.mv("s3://bucket/a/src", "s3://bucket/b/dst")
+        requests.clear()
+        assert fs.info("s3://bucket/a/src")["etag"] == '"new"'
+        assert [name for name, _ in requests] == ["head_object"]
+
+    def test_cp_file_stopped_during_the_lookup_of_a_grown_source(self):
+        # GH-1521: a stop during the lookup that follows an InvalidRequest of
+        # CopyObject is raised, not replaced by that error.
+        fs = self._make_fs()
+        objects, requests = serve_s3_objects(fs, {"src": '"e"'})
+        stop = threading.Event()
+        head = fs.core.client.head_object
+        heads = []
+
+        def head_object(**request):
+            heads.append(request)
+            if len(heads) == 2:
+                # The lookup after the InvalidRequest finds no object.
+                stop.set()
+                objects.pop("src", None)
+            return head(**request)
+
+        def copy_object(**request):
+            raise s3_client_error("InvalidRequest", 400)
+
+        fs.core.client.head_object = head_object
+        fs.core.client.copy_object = copy_object
+        with stop_retries_on(stop), pytest.raises(CancelledError):
+            fs.cp_file("s3://bucket/src", "s3://bucket/dst")
+        assert "list_objects_v2" not in [name for name, _ in requests]
 
     def test_mv_destination_condition_is_not_retried(self):
         # GH-1521: a 412 of a condition on the destination fails the move

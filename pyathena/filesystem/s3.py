@@ -3860,6 +3860,9 @@ class S3FileSystem(AbstractFileSystem):
         raise_if_stopped(f"look up {source.uri} again")
         try:
             info = self._info_entry(source, refresh=True, **lookup_kwargs)
+        except CancelledError:
+            # A stop during the lookup is raised as the stop of the copy.
+            raise
         except Exception:
             return False
         return bool(info.get("size", 0) > self.core.MULTIPART_UPLOAD_MAX_PART_SIZE)

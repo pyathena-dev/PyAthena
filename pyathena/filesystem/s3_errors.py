@@ -109,6 +109,7 @@ class S3ClientError:
         self._code: str = str(error_info.get("Code", ""))
         self._message: str = str(error_info.get("Message", error))
         self._condition: str = str(error_info.get("Condition", ""))
+        self._operation_name: str | None = getattr(error, "operation_name", None)
         bucket_name = error_info.get("BucketName")
         self._bucket_name: str | None = str(bucket_name) if bucket_name else None
         response_metadata = error.response.get("ResponseMetadata", {})
@@ -187,7 +188,8 @@ class S3ClientError:
         CopyObject and UploadPartCopy name the failed
         ``x-amz-copy-source-If-Match`` condition, compared without regard to
         case. The 412 of the HeadObject that reads the source of a multipart
-        copy on ``IfMatch`` has no body, so its code is ``412``. A 412 of
+        copy on ``IfMatch`` has no body, so its code is ``412``; another
+        operation's 412 without a body is not one. A 412 of
         another condition, such as ``x-amz-copy-source-If-None-Match`` or
         ``If-None-Match`` on the destination, names that condition.
 
@@ -203,7 +205,7 @@ class S3ClientError:
             response is not None
             and response.http_status_code == 412
             and (
-                response.code == "412"
+                (response.code == "412" and response._operation_name == "HeadObject")
                 or response._condition.lower() == "x-amz-copy-source-if-match"
             )
         )

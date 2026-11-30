@@ -1971,6 +1971,9 @@ class TestS3Core:
             )
         stubber.assert_no_pending_responses()
         assert plan.part_params == {**(condition if given_by == "params" else {}), **added}
+        # A condition of the core reaches the parts through the requests of
+        # the plan's core.
+        assert plan.request_kwargs == (condition if given_by == "request_kwargs" else {})
 
     @pytest.mark.parametrize("size", [0, S3Core.MULTIPART_UPLOAD_MAX_PART_SIZE])
     def test_plan_multipart_copy_fits_single_request(self, size):
