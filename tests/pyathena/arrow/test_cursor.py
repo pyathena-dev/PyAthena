@@ -119,14 +119,16 @@ class TestArrowCursor:
         arrow_cursor.execute("SELECT * FROM many_rows LIMIT 20")
         assert len(arrow_cursor.fetchmany()) == 5
 
-    def test_arraysize_default(self, arrow_cursor):
-        assert arrow_cursor.arraysize == AthenaArrowResultSet.DEFAULT_FETCH_SIZE
+    def test_arraysize_default(self, offline_connection):
+        with offline_connection.cursor(ArrowCursor) as arrow_cursor:
+            assert arrow_cursor.arraysize == AthenaArrowResultSet.DEFAULT_FETCH_SIZE
 
-    def test_invalid_arraysize(self, arrow_cursor):
-        arrow_cursor.arraysize = 10000
-        assert arrow_cursor.arraysize == 10000
-        with pytest.raises(ProgrammingError):
-            arrow_cursor.arraysize = -1
+    def test_invalid_arraysize(self, offline_connection):
+        with offline_connection.cursor(ArrowCursor) as arrow_cursor:
+            arrow_cursor.arraysize = 10000
+            assert arrow_cursor.arraysize == 10000
+            with pytest.raises(ProgrammingError):
+                arrow_cursor.arraysize = -1
 
     @pytest.mark.parametrize(
         ("arrow_cursor", "unload"),
@@ -335,12 +337,13 @@ class TestArrowCursor:
             )
         ]
 
-    def test_fetch_no_data(self, arrow_cursor):
-        pytest.raises(ProgrammingError, arrow_cursor.fetchone)
-        pytest.raises(ProgrammingError, arrow_cursor.fetchmany)
-        pytest.raises(ProgrammingError, arrow_cursor.fetchall)
-        pytest.raises(ProgrammingError, arrow_cursor.as_arrow)
-        pytest.raises(ProgrammingError, arrow_cursor.as_polars)
+    def test_fetch_no_data(self, offline_connection):
+        with offline_connection.cursor(ArrowCursor) as arrow_cursor:
+            pytest.raises(ProgrammingError, arrow_cursor.fetchone)
+            pytest.raises(ProgrammingError, arrow_cursor.fetchmany)
+            pytest.raises(ProgrammingError, arrow_cursor.fetchall)
+            pytest.raises(ProgrammingError, arrow_cursor.as_arrow)
+            pytest.raises(ProgrammingError, arrow_cursor.as_polars)
 
     @pytest.mark.parametrize(
         "arrow_cursor",
@@ -544,8 +547,9 @@ class TestArrowCursor:
                 ),
             )
 
-    def test_cancel_initial(self, arrow_cursor):
-        pytest.raises(ProgrammingError, arrow_cursor.cancel)
+    def test_cancel_initial(self, offline_connection):
+        with offline_connection.cursor(ArrowCursor) as arrow_cursor:
+            pytest.raises(ProgrammingError, arrow_cursor.cancel)
 
     def test_closed(self, arrow_cursor):
         """GH-1207: a closed cursor rejects operations."""
@@ -578,8 +582,8 @@ class TestArrowCursor:
 
         stop.assert_called_once_with(QueryExecutionId=reported[0])
 
-    def test_no_ops(self):
-        conn = connect()
+    def test_no_ops(self, offline_connection):
+        conn = offline_connection
         cursor = conn.cursor(ArrowCursor)
         cursor.close()
         conn.close()

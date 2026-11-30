@@ -62,20 +62,23 @@ class TestPolarsCursor:
         polars_cursor.execute("SELECT * FROM many_rows LIMIT 20")
         assert len(polars_cursor.fetchmany()) == 5
 
-    def test_arraysize_default(self, polars_cursor):
-        assert polars_cursor.arraysize == AthenaPolarsResultSet.DEFAULT_FETCH_SIZE
+    def test_arraysize_default(self, offline_connection):
+        with offline_connection.cursor(PolarsCursor) as polars_cursor:
+            assert polars_cursor.arraysize == AthenaPolarsResultSet.DEFAULT_FETCH_SIZE
 
-    def test_invalid_arraysize(self, polars_cursor):
-        polars_cursor.arraysize = 10000
-        assert polars_cursor.arraysize == 10000
-        with pytest.raises(ProgrammingError):
-            polars_cursor.arraysize = -1
+    def test_invalid_arraysize(self, offline_connection):
+        with offline_connection.cursor(PolarsCursor) as polars_cursor:
+            polars_cursor.arraysize = 10000
+            assert polars_cursor.arraysize == 10000
+            with pytest.raises(ProgrammingError):
+                polars_cursor.arraysize = -1
 
-    def test_fetch_no_data(self, polars_cursor):
-        pytest.raises(ProgrammingError, polars_cursor.fetchone)
-        pytest.raises(ProgrammingError, polars_cursor.fetchmany)
-        pytest.raises(ProgrammingError, polars_cursor.fetchall)
-        pytest.raises(ProgrammingError, polars_cursor.as_polars)
+    def test_fetch_no_data(self, offline_connection):
+        with offline_connection.cursor(PolarsCursor) as polars_cursor:
+            pytest.raises(ProgrammingError, polars_cursor.fetchone)
+            pytest.raises(ProgrammingError, polars_cursor.fetchmany)
+            pytest.raises(ProgrammingError, polars_cursor.fetchall)
+            pytest.raises(ProgrammingError, polars_cursor.as_polars)
 
     @pytest.mark.parametrize(
         "polars_cursor",
@@ -602,8 +605,9 @@ class TestPolarsCursor:
                 ),
             )
 
-    def test_cancel_initial(self, polars_cursor):
-        pytest.raises(ProgrammingError, polars_cursor.cancel)
+    def test_cancel_initial(self, offline_connection):
+        with offline_connection.cursor(PolarsCursor) as polars_cursor:
+            pytest.raises(ProgrammingError, polars_cursor.cancel)
 
     def test_closed(self, polars_cursor):
         """GH-1207: a closed cursor rejects operations."""
@@ -638,8 +642,8 @@ class TestPolarsCursor:
 
         stop.assert_called_once_with(QueryExecutionId=reported[0])
 
-    def test_no_ops(self):
-        conn = connect()
+    def test_no_ops(self, offline_connection):
+        conn = offline_connection
         cursor = conn.cursor(PolarsCursor)
         cursor.close()
         conn.close()

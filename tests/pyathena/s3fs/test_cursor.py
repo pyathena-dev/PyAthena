@@ -47,14 +47,16 @@ class TestS3FSCursor:
         s3fs_cursor.execute("SELECT * FROM many_rows LIMIT 20")
         assert len(s3fs_cursor.fetchmany()) == 5
 
-    def test_arraysize_default(self, s3fs_cursor):
-        assert s3fs_cursor.arraysize == AthenaS3FSResultSet.DEFAULT_FETCH_SIZE
+    def test_arraysize_default(self, offline_connection):
+        with offline_connection.cursor(S3FSCursor) as s3fs_cursor:
+            assert s3fs_cursor.arraysize == AthenaS3FSResultSet.DEFAULT_FETCH_SIZE
 
-    def test_invalid_arraysize(self, s3fs_cursor):
-        s3fs_cursor.arraysize = 10000
-        assert s3fs_cursor.arraysize == 10000
-        with pytest.raises(ProgrammingError):
-            s3fs_cursor.arraysize = -1
+    def test_invalid_arraysize(self, offline_connection):
+        with offline_connection.cursor(S3FSCursor) as s3fs_cursor:
+            s3fs_cursor.arraysize = 10000
+            assert s3fs_cursor.arraysize == 10000
+            with pytest.raises(ProgrammingError):
+                s3fs_cursor.arraysize = -1
 
     def test_temporal_types(self, s3fs_cursor):
         """Temporal values convert as the contract of #1212 defines."""
@@ -151,11 +153,13 @@ class TestS3FSCursor:
                 ),
             )
 
-    def test_cancel_initial(self, s3fs_cursor):
-        pytest.raises(ProgrammingError, s3fs_cursor.cancel)
+    def test_cancel_initial(self, offline_connection):
+        with offline_connection.cursor(S3FSCursor) as s3fs_cursor:
+            pytest.raises(ProgrammingError, s3fs_cursor.cancel)
 
-    def test_closed(self, s3fs_cursor):
+    def test_closed(self, offline_connection):
         """GH-1207: a closed cursor rejects execute()."""
+        s3fs_cursor = offline_connection.cursor(S3FSCursor)
         s3fs_cursor.close()
 
         with pytest.raises(ProgrammingError):
@@ -180,8 +184,8 @@ class TestS3FSCursor:
 
         stop.assert_called_once_with(QueryExecutionId=reported[0])
 
-    def test_no_ops(self):
-        conn = connect(schema_name=ENV.schema)
+    def test_no_ops(self, offline_connection):
+        conn = offline_connection
         cursor = conn.cursor(S3FSCursor)
         cursor.close()
         conn.close()

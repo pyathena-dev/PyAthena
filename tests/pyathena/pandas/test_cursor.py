@@ -453,14 +453,16 @@ class TestPandasCursor:
         )
         assert len(pandas_cursor.fetchmany()) == 5
 
-    def test_arraysize_default(self, pandas_cursor):
-        assert pandas_cursor.arraysize == AthenaPandasResultSet.DEFAULT_FETCH_SIZE
+    def test_arraysize_default(self, offline_connection):
+        with offline_connection.cursor(PandasCursor) as pandas_cursor:
+            assert pandas_cursor.arraysize == AthenaPandasResultSet.DEFAULT_FETCH_SIZE
 
-    def test_invalid_arraysize(self, pandas_cursor):
-        pandas_cursor.arraysize = 10000
-        assert pandas_cursor.arraysize == 10000
-        with pytest.raises(ProgrammingError):
-            pandas_cursor.arraysize = -1
+    def test_invalid_arraysize(self, offline_connection):
+        with offline_connection.cursor(PandasCursor) as pandas_cursor:
+            pandas_cursor.arraysize = 10000
+            assert pandas_cursor.arraysize == 10000
+            with pytest.raises(ProgrammingError):
+                pandas_cursor.arraysize = -1
 
     @pytest.mark.parametrize(
         ("pandas_cursor", "unload"),
@@ -743,11 +745,12 @@ class TestPandasCursor:
             )
         ]
 
-    def test_fetch_no_data(self, pandas_cursor):
-        pytest.raises(ProgrammingError, pandas_cursor.fetchone)
-        pytest.raises(ProgrammingError, pandas_cursor.fetchmany)
-        pytest.raises(ProgrammingError, pandas_cursor.fetchall)
-        pytest.raises(ProgrammingError, pandas_cursor.as_pandas)
+    def test_fetch_no_data(self, offline_connection):
+        with offline_connection.cursor(PandasCursor) as pandas_cursor:
+            pytest.raises(ProgrammingError, pandas_cursor.fetchone)
+            pytest.raises(ProgrammingError, pandas_cursor.fetchmany)
+            pytest.raises(ProgrammingError, pandas_cursor.fetchall)
+            pytest.raises(ProgrammingError, pandas_cursor.as_pandas)
 
     @pytest.mark.parametrize(
         ("pandas_cursor", "parquet_engine", "chunksize"),
@@ -1138,8 +1141,9 @@ class TestPandasCursor:
                 ),
             )
 
-    def test_cancel_initial(self, pandas_cursor):
-        pytest.raises(ProgrammingError, pandas_cursor.cancel)
+    def test_cancel_initial(self, offline_connection):
+        with offline_connection.cursor(PandasCursor) as pandas_cursor:
+            pytest.raises(ProgrammingError, pandas_cursor.cancel)
 
     def test_closed(self, pandas_cursor):
         """GH-1207: a closed cursor rejects operations."""
@@ -1172,8 +1176,8 @@ class TestPandasCursor:
 
         stop.assert_called_once_with(QueryExecutionId=reported[0])
 
-    def test_no_ops(self):
-        conn = connect()
+    def test_no_ops(self, offline_connection):
+        conn = offline_connection
         cursor = conn.cursor(PandasCursor)
         cursor.close()
         conn.close()
