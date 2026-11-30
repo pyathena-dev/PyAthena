@@ -236,7 +236,9 @@ class AthenaAioAdaptedConnection(AdaptedConnection):
     ``AthenaAioAdaptedCursor``.
     """
 
-    __slots__ = ("_connection", "dbapi")
+    # The dialect holds the connections that it creates weakly until it is
+    # initialized.
+    __slots__ = ("__weakref__", "_connection", "dbapi")
 
     def __init__(self, dbapi: AthenaAioAdaptedDBAPI, connection: AioConnection) -> None:
         """Initialize the adapted connection.
@@ -394,7 +396,10 @@ class AthenaAioDialect(AthenaDialect):
     @override
     def create_connect_args(self, url: URL) -> tuple[tuple[str], MutableMapping[str, Any]]:
         opts = self._create_connect_args(url)
-        self._connect_options = opts
+        # The options of the engine's first connection, once it has connected,
+        # are kept (see AthenaDialect.initialize()).
+        if not self._connected:
+            self._connect_options = opts
         return cast(tuple[str], ()), opts
 
     @override

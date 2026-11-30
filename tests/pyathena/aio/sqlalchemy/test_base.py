@@ -10,6 +10,7 @@ import sqlalchemy
 from botocore.stub import Stubber
 from sqlalchemy import select, text, types
 from sqlalchemy.ext.asyncio import create_async_engine
+from sqlalchemy.sql.ddl import CreateTable
 from sqlalchemy.sql.schema import Column, MetaData, Table
 from sqlalchemy.util.concurrency import greenlet_spawn
 
@@ -104,6 +105,27 @@ class TestAthenaAioDialect:
             conn.close()
         assert raised.value.__cause__.response["Error"]["Code"] == "InvalidRequestException"
         assert queries == ["SELECT 1"]
+
+    @pytest.mark.parametrize("driver", ["aiorest", "aiopandas", "aioarrow", "aiopolars", "aios3fs"])
+    async def test_create_table_takes_connect_args_from_first_connection(self, monkeypatch, driver):
+        # GH-1542: once the engine has connected, DDL takes connect_args from the
+        # arguments of its first connection, also after a later
+        # create_connect_args() call, which each async dialect overrides.
+        monkeypatch.delenv("AWS_ATHENA_S3_STAGING_DIR", raising=False)
+        engine = create_async_engine(
+            f"awsathena+{driver}://access_key:secret_key@athena.us-west-2.amazonaws.com/shared"
+            "?s3_staging_dir=s3%3A%2F%2Furl-bucket%2F",
+            connect_args={"location": "s3://args-location/", "file_format": "PARQUET"},
+        )
+        table = Table("events", MetaData(), Column("id", types.Integer))
+        try:
+            async with engine.connect():
+                pass
+            engine.dialect.create_connect_args(engine.url)
+            after = str(CreateTable(table).compile(dialect=engine.dialect))
+        finally:
+            await engine.dispose()
+        assert "STORED AS PARQUET\nLOCATION 's3://args-location/shared/events/'" in after
 
     async def test_default_schema_name_is_cursor_database(self):
         # The async adapter exposes the cursor options that decide the default schema.

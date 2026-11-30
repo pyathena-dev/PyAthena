@@ -372,6 +372,9 @@ These strings, and the `row_format` and `file_format` options, are inserted into
 Within a string literal, escape a backslash or a single quote with a backslash.
 Write `%` as `%%` under the default `pyformat` parameter style, which is `%25%25` when url encoded.
 
+Connection options given in `connect_args`, such as the table options, `s3_staging_dir`, `catalog_name`, and `cursor_kwargs`, apply to DDL once the dialect is initialized, which normally happens on the engine's first connection: DDL then uses the options that the dialect passed to the connection that initialized it, including changes that a `do_connect` event handler makes to them.
+Before that, and for an engine whose initializing connection the dialect did not create, such as one that `creator=`, `pool=`, or a `do_connect` event handler returns, DDL uses the options that `create_engine()` gave the dialect: those of the connection string, which SQLAlchemy 2.0.47 and earlier also update in place with `connect_args` and with the changes of `do_connect` event handlers.
+
 Under the `pyformat` parameter style with the `no_parameters` execution option, the cursor does not format the statement.
 Write `%` once in these strings and in dict keys and values; a `%` in a comment or a location reaches Athena doubled.
 

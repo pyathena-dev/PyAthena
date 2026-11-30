@@ -46,7 +46,10 @@ class AthenaAioS3FSDialect(AthenaAioDialect):
 
         opts = super()._create_connect_args(url)
         opts.update({"cursor_class": AioS3FSCursor})
-        self._connect_options = opts
+        # The options of the engine's first connection, once it has connected,
+        # are kept (see AthenaDialect.initialize()).
+        if not self._connected:
+            self._connect_options = opts
         return [[], opts]
 
     @classmethod
