@@ -3727,8 +3727,11 @@ class S3FileSystem(AbstractFileSystem):
             raise ValueError("Cannot copy to a versioned file.")
         if not source.key or not destination.key:
             raise ValueError("Cannot copy buckets.")
-        # Checked whatever the size of the source; falsy values select the
-        # defaults.
+        # The parameters of a multipart copy, which _copy_object takes out
+        # of the S3 parameters, are checked whatever the size of the source;
+        # falsy values select the defaults.
+        block_size = kwargs.get("block_size")
+        max_workers = kwargs.get("max_workers")
         if block_size:
             self.core.check_block_size(block_size)
         if max_workers is not None and max_workers < 0:
