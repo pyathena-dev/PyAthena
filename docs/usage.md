@@ -777,7 +777,7 @@ A connection builds one S3 client on first use and shares it with the result set
 The result sets of `Cursor`, `DictCursor`, and their asynchronous versions do not use it, so these cursors build no S3 client.
 `ArrowCursor`, and `PolarsCursor` for Parquet (`unload=True`) and chunked CSV results, read the query results through their libraries' own S3 clients and use the shared client for their other S3 requests.
 `PolarsCursor` reads chunked Parquet results through the shared client instead when PyArrow is installed and `execute()` is given no read options.
-Those libraries' S3 clients do not use the connection's `verify`, `use_ssl`, `s3_config`, or S3 endpoint settings; set them with `s3_filesystem_kwargs` for `ArrowCursor` (see {ref}`arrow-s3-filesystem-options`) and with `storage_options` for `PolarsCursor` (see {ref}`polars-s3-read-options`).
+Those libraries' S3 clients do not use the connection's `verify`, `use_ssl`, or `s3_config`; set them with `s3_filesystem_kwargs` for `ArrowCursor` (see {ref}`arrow-s3-filesystem-options`) and with `storage_options` for `PolarsCursor` (see {ref}`polars-s3-read-options`).
 
 The S3 client is built from the connection's session, region, and client arguments, with the botocore `config` merged with `s3_config`.
 It does not use the connection's `endpoint_url` and `api_version`, which are Athena's, and neither do the S3 requests of `pyathena.pandas.util.to_sql()`.

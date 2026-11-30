@@ -302,8 +302,9 @@ use the connection's boto3 client and its botocore configuration.
 `s3_filesystem_kwargs` passes keyword arguments to the [`pyarrow.fs.S3FileSystem`](https://arrow.apache.org/docs/python/generated/pyarrow.fs.S3FileSystem.html) that reads the result files.
 Give it to the cursor, in `cursor_kwargs`, or to `execute()`, where it replaces the cursor's value.
 Its keys take precedence over `connect_timeout` and `request_timeout`.
-The region, access key, secret key, and session token come from the connection; `region`, `access_key`, `secret_key`, or `session_token` in `s3_filesystem_kwargs` raises `TypeError`.
-PyArrow raises other invalid arguments, such as `role_arn` with the connection's keys, when the result set creates the filesystem after the query has run.
+The region, access key, secret key, and session token come from the connection.
+The result set creates the filesystem when it reads a result file, after the query has run: `region`, `access_key`, `secret_key`, or `session_token` in `s3_filesystem_kwargs` then raises `TypeError`, and PyArrow raises other invalid arguments, such as `role_arn` with the connection's keys.
+A result without a file, such as a failed query, creates no filesystem.
 
 The filesystem does not use the connection's `verify`, `use_ssl`, `s3_config`, or S3 endpoint settings.
 These keyword arguments of `S3FileSystem` set the same things:
@@ -512,6 +513,7 @@ cursor = connect(s3_staging_dir="s3://YOUR_S3_BUCKET/path/to/",
 ```
 
 AsyncArrowCursor also takes the same `connect_timeout`, `request_timeout`, and `s3_filesystem_kwargs` parameters as ArrowCursor (see {ref}`arrow-s3-filesystem-options`).
+`description(query_id)` reads with the cursor's values, not those given to `execute()`.
 
 ```python
 from pyathena import connect

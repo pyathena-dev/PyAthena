@@ -34,7 +34,8 @@ class AthenaArrowResultSetMetadataReader(AthenaUnloadResultSetMetadataReader):
     """Reads the metadata of an Arrow result set, and opens the dataset of its Parquet files.
 
     It owns the pyarrow S3 filesystem of the result files, which uses the
-    credentials of the connection's session and the given timeouts. An UNLOAD
+    region and the credentials of the connection's session, the given timeouts,
+    and the given ``s3_filesystem_kwargs``. An UNLOAD
     result is described by the schema of the ``ParquetDataset`` of its files,
     which reads INT96 timestamps at microseconds and has the partition columns
     of a partitioned UNLOAD. ``AthenaArrowResultSet`` takes the dataset
@@ -109,6 +110,8 @@ class AthenaArrowResultSetMetadataReader(AthenaUnloadResultSetMetadataReader):
 
         Raises:
             OperationalError: If opening the files or reading the schema fails.
+            TypeError: If creating the pyarrow S3 filesystem fails, as for an
+                invalid ``s3_filesystem_kwargs``; pyarrow can raise ValueError too.
         """
         from pyarrow import parquet
 
@@ -260,6 +263,9 @@ class AthenaArrowResultSet(AthenaResultSet):
         Raises:
             ProgrammingError: If ``query_execution`` is not given.
             OperationalError: If reading the query results fails.
+            TypeError: If creating the pyarrow S3 filesystem to read a result file
+                fails, as for an invalid ``s3_filesystem_kwargs``; pyarrow can raise
+                ValueError too.
         """
         super().__init__(
             connection=connection,
@@ -398,6 +404,8 @@ class AthenaArrowResultSet(AthenaResultSet):
 
         Raises:
             OperationalError: If reading the results fails.
+            TypeError: If creating the pyarrow S3 filesystem fails, as for an
+                invalid ``s3_filesystem_kwargs``; pyarrow can raise ValueError too.
         """
         import pyarrow as pa
         from pyarrow import csv
@@ -488,7 +496,7 @@ class AthenaArrowResultSet(AthenaResultSet):
         # Created here, outside the try, only to read a result file, so that an error
         # creating it is raised as it is and a result without a file creates none.
         filesystem = (
-            cast(AthenaArrowResultSetMetadataReader, self._metadata_reader).filesystem
+            cast(AthenaArrowResultSetMetadataReader, self._reader).filesystem
             if data is None
             else None
         )

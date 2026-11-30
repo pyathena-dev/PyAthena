@@ -176,7 +176,7 @@ class AsyncArrowCursor(AsyncCursor):
             query_execution: The query execution in a terminal state.
             unload_location: The S3 location of the ``UNLOAD`` output.
             kwargs: Options of ``execute()``, from which the reader options are
-                taken; the reader takes the timeouts.
+                taken; the reader takes the timeouts and ``s3_filesystem_kwargs``.
 
         Returns:
             The keyword arguments for ``AthenaArrowResultSetMetadataReader``.

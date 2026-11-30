@@ -409,8 +409,9 @@ Of the latter, a file of up to 32 MiB is read at once, and a larger one is read 
 With `storage_options` given to `execute()`, the given options replace PyAthena's S3 settings, and `block_size` and `cache_type` do not apply.
 For a CSV result read without the chunksize option, the options are passed to `fsspec.open()`, which uses the filesystem registered for the `s3` protocol, PyAthena's S3FileSystem unless another one is registered (see {ref}`filesystem-fsspec-registration`); for the other reads, they are passed to the Polars read function, which uses its native S3 access by default and fsspec with `use_pyarrow=True`.
 
-Polars' native S3 access does not use the connection's `verify`, `use_ssl`, `s3_config`, or S3 endpoint settings.
-For those reads, pass Polars' storage options instead, such as `aws_endpoint_url`, `allow_http`, `proxy_url`, or `allow_invalid_certificates`; they replace PyAthena's S3 settings, so give the region and credentials too.
+Polars' native S3 access does not use the connection's `verify`, `use_ssl`, or `s3_config`; it reads the endpoint settings of the environment and AWS config files, such as `AWS_ENDPOINT_URL_S3`, itself.
+For the reads that use it, pass Polars' storage options, such as `aws_endpoint_url`, `allow_http`, `proxy_url`, or `allow_invalid_certificates`, and the region and credentials, which they replace; Polars has no option for a CA bundle.
+The options apply to every read of the query, so a CSV result read without the chunksize option, which takes fsspec options instead, no longer uses the connection's S3 settings.
 
 (async-polars-cursor)=
 
