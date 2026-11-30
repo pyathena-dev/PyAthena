@@ -312,7 +312,7 @@ _CREATE_TABLE_PATTERN = re.compile(
 _AS_KEYWORD_PATTERN = re.compile(r"\bAS\b", re.IGNORECASE)
 
 # A query that wrap_unload() converts, after its leading comments.
-_UNLOAD_QUERY_PATTERN = re.compile(r"(?:SELECT|WITH)\b", re.IGNORECASE | re.ASCII)
+_UNLOAD_QUERY_PATTERN = re.compile(r"(?ai:SELECT|WITH)\b")
 
 # An odd run of backslashes before a quote or at the end of a string. The Hive
 # lexer reads a literal written by trino_string_literal() as one or more

@@ -748,6 +748,7 @@ def test_trino_quoted_identifier(value, expected):
         ("/* c */ SHOW TABLES", None),
         ("/* c */ WITHIN", None),
         ("/* c */ W\u0130TH", None),
+        ("/* c */ WITH\u00e9", None),
     ],
 )
 def test_wrap_unload_converts_select_and_with_after_comments(operation, embedded):
