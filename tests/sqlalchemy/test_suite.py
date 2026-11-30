@@ -1,3 +1,4 @@
+import functools
 import json as _json
 import logging
 from datetime import date
@@ -53,6 +54,7 @@ from sqlalchemy.testing.suite import QuotedNameArgumentTest as _QuotedNameArgume
 from sqlalchemy.testing.suite import RowFetchTest as _RowFetchTest
 from sqlalchemy.testing.suite import SameNamedSchemaTableTest as _SameNamedSchemaTableTest
 from sqlalchemy.testing.suite import SimpleUpdateDeleteTest as _SimpleUpdateDeleteTest
+from sqlalchemy.testing.suite import TrueDivTest as _TrueDivTest
 from sqlalchemy.testing.suite import WindowFunctionTest as _WindowFunctionTest
 
 from pyathena.error import OperationalError
@@ -1299,3 +1301,19 @@ class SameNamedSchemaTableTest(_InsertFixtureRowsOnce, _SameNamedSchemaTableTest
 
 class WindowFunctionTest(_InsertFixtureRowsOnce, _WindowFunctionTest):
     pass
+
+
+class TrueDivTest(_TrueDivTest):
+    if hasattr(_TrueDivTest, "test_truediv_divisor"):  # SQLAlchemy 2.0.55 and later
+        # Athena reads the literal text "5.02797279921331664759" as DOUBLE and
+        # rejects an integer literal outside BIGINT, such as 38 digits.
+        _RAW_LITERALS_ATHENA_CANNOT_READ = frozenset(
+            ["5.02797279921331664759", "30000000000000000000000000000000000000"]
+        )
+
+        @functools.wraps(_TrueDivTest.test_truediv_divisor)
+        def test_truediv_divisor(self, **kwargs):
+            # SQLAlchemy's combinations also pass exclusion arguments.
+            if kwargs["left"] in self._RAW_LITERALS_ATHENA_CANNOT_READ:
+                pytest.skip("Athena cannot read this literal_column() text as DECIMAL.")
+            super().test_truediv_divisor(**kwargs)
