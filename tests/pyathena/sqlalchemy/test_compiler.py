@@ -32,6 +32,7 @@ from sqlalchemy import (
     table,
     text,
     types,
+    update,
 )
 from sqlalchemy.engine.url import make_url
 from sqlalchemy.ext.compiler import compiles
@@ -817,11 +818,13 @@ class TestAthenaStatementCompiler:
         ],
     )
     def test_time_travel_hint_precedes_alias(self, aliases, hint, expected):
-        from_ = Table("Weird Table", MetaData(), Column("id", Integer), schema="My Schema")
+        from_ = Table("Weird AS Table", MetaData(), Column("id", Integer), schema="My Schema")
         for alias in aliases:
             from_ = from_.alias(alias)
         statement = select(from_.c.id).with_hint(from_, hint)
-        assert self._compile_sql(statement).endswith(f'\nFROM "My Schema"."Weird Table"{expected}')
+        assert self._compile_sql(statement).endswith(
+            f'\nFROM "My Schema"."Weird AS Table"{expected}'
+        )
 
     def test_time_travel_hint_of_orm_alias_precedes_alias(self):
         base = declarative_base()
@@ -861,9 +864,10 @@ class TestAthenaStatementCompiler:
         statement = select(subquery.c.id).with_hint(subquery, "FOR VERSION AS OF 1")
         assert " ".join(self._compile_sql(statement).split()) == expected
 
-    def test_time_travel_hint_precedes_alias_under_appending_hook(self):
+    def test_time_travel_hint_under_appending_hook(self):
         # A compiler hook after the Athena compiler in the MRO that appends text
-        # to every rendered alias.
+        # to every rendered alias. A SELECT appends it after the hint is placed;
+        # an UPDATE target is rendered with it first, so the hint stays after it.
         class AppendingHooks(SQLCompiler):
             def visit_alias(self, alias, **kw):
                 return f"{super().visit_alias(alias, **kw)} /* hook */"
@@ -875,6 +879,10 @@ class TestAthenaStatementCompiler:
         statement = select(alias.c.id).with_hint(alias, "FOR VERSION AS OF 1")
         assert HookedCompiler(self.dialect, statement).string.endswith(
             "\nFROM events FOR VERSION AS OF 1 AS a /* hook */"
+        )
+        statement = update(alias).values(id=1).with_hint("FOR VERSION AS OF 1")
+        assert HookedCompiler(self.dialect, statement).string.startswith(
+            "UPDATE events AS a /* hook */ FOR VERSION AS OF 1 SET "
         )
 
     def test_time_travel_hint_of_alias_applies_schema_translate_map(self):
