@@ -998,6 +998,64 @@ class TestS3Core:
         assert len(pages) == 2
         stubber.assert_no_pending_responses()
 
+    @pytest.mark.parametrize("encoded", [False, True])
+    def test_list_objects_page_decodes_keys(self, encoded):
+        # GH-1529: with an explicit EncodingType="url", botocore leaves the keys
+        # and prefixes that S3 encoded, and the page holds them decoded, as
+        # botocore decodes them when it sets the encoding itself. Without it,
+        # a key that looks encoded is kept as it is.
+        core, stubber = _make_core()
+        params = {"EncodingType": "url"} if encoded else {}
+        stubber.add_response(
+            "list_objects_v2",
+            {
+                "Contents": [{"Key": "d/a%20b%2B%25"}],
+                "CommonPrefixes": [{"Prefix": "d/s+t/"}],
+                "KeyCount": 2,
+            },
+            {"Bucket": "bucket", "Prefix": "d/", "Delimiter": "/", **params},
+        )
+        with stubber:
+            page = core.list_objects_page("bucket", prefix="d/", delimiter="/", **params)
+        expected = (["d/a b+%"], ["d/s t/"]) if encoded else (["d/a%20b%2B%25"], ["d/s+t/"])
+        assert ([o.key for o in page.objects], [p.prefix for p in page.common_prefixes]) == (
+            expected
+        )
+
+    @pytest.mark.parametrize(
+        ("bucket", "next_key_marker"),
+        [
+            # A general purpose bucket encodes the key of its marker.
+            ("bucket", "a b+%"),
+            # A directory bucket, or an access point of one, obfuscates its
+            # marker, which is sent as given.
+            ("b--usw2-az1--x-s3", "a%20b%2B%25"),
+            ("ap--usw2-az1--xa-s3", "a%20b%2B%25"),
+        ],
+    )
+    def test_list_multipart_uploads_decodes_keys(self, bucket, next_key_marker):
+        # GH-1529: the keys of the uploads are decoded, and the next key marker
+        # of a general purpose bucket.
+        core, stubber = _make_core()
+        stubber.add_response(
+            "list_multipart_uploads",
+            {
+                "Uploads": [{"Key": "a%20b%2B%25", "UploadId": "u1"}],
+                "IsTruncated": True,
+                "NextKeyMarker": "a%20b%2B%25",
+            },
+            {"Bucket": bucket, "EncodingType": "url"},
+        )
+        stubber.add_response(
+            "list_multipart_uploads",
+            {"IsTruncated": False},
+            {"Bucket": bucket, "EncodingType": "url", "KeyMarker": next_key_marker},
+        )
+        with stubber:
+            pages = list(core.list_multipart_uploads(bucket, EncodingType="url"))
+        stubber.assert_no_pending_responses()
+        assert [u.key for u in pages[0].uploads] == ["a b+%"]
+
     @pytest.mark.parametrize("given_to", ["call", "core"])
     def test_list_object_versions_sends_decoded_key_marker(self, given_to):
         # GH-1527: with an explicit EncodingType="url", given to the call or
@@ -1012,7 +1070,13 @@ class TestS3Core:
             params = {"EncodingType": "url"}
         stubber.add_response(
             "list_object_versions",
-            {"IsTruncated": True, "NextKeyMarker": "a%20b%2B%25", "NextVersionIdMarker": "v1"},
+            {
+                "Versions": [{"Key": "a%20b%2B%25", "VersionId": "v1"}],
+                "DeleteMarkers": [{"Key": "c%2Bd", "VersionId": "m1"}],
+                "IsTruncated": True,
+                "NextKeyMarker": "a%20b%2B%25",
+                "NextVersionIdMarker": "v1",
+            },
             {"Bucket": "bucket", "Prefix": "", "EncodingType": "url"},
         )
         stubber.add_response(
@@ -1027,8 +1091,11 @@ class TestS3Core:
             },
         )
         with stubber:
-            assert len(list(core.list_object_versions("bucket", **params))) == 2
+            pages = list(core.list_object_versions("bucket", **params))
         stubber.assert_no_pending_responses()
+        # GH-1529: the keys of the versions and delete markers are decoded too.
+        assert [v.key for v in pages[0].versions] == ["a b+%"]
+        assert [m.key for m in pages[0].delete_markers] == ["c+d"]
 
     def test_list_multipart_uploads_from_markers(self):
         # The iterator starts at the given markers and then follows the pages.

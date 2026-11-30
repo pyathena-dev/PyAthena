@@ -8883,7 +8883,9 @@ class TestS3FileSystem:
 
     def test_object_version_info_matches_url_encoded_keys(self):
         fs = self._make_fs()
-        # With an explicit EncodingType="url", botocore leaves the keys encoded.
+        # With an explicit EncodingType="url", botocore leaves the keys
+        # encoded, and the core decodes them (GH-1529): the versions hold the
+        # keys themselves.
         fs.core.call.return_value = {
             "Versions": [
                 {"Key": "a+b", "VersionId": "v1", "IsLatest": True},
@@ -8893,7 +8895,9 @@ class TestS3FileSystem:
         }
 
         actual = fs.object_version_info("s3://bucket/a b", EncodingType="url")
-        assert [(v.key, v.version_id) for v in actual] == [("a+b", "v1")]
+        assert [(v.key, v.path, v.version_id) for v in actual] == [
+            ("a b", S3Path("bucket", "a b", "v1"), "v1")
+        ]
 
     def test_ls_versions_requires_version_aware(self):
         fs = self._make_fs()
