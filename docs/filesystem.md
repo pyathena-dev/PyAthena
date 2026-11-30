@@ -832,7 +832,8 @@ the version.
 `cp_file()` and a non-recursive `chmod()`, and the bucket for `info()` and the listings,
 such as `ls()` and `find()`, which remove trailing slashes. A recursive `chmod()` of it
 changes the ACLs of the objects that `find()` lists, including the key `/`, and not the
-ACL of the bucket. A write to it, such as `pipe_file()`, raises `ValueError`.
+ACL of the bucket. `touch()` and the destination of `cp_file()` write the key `/`,
+while `pipe_file()` and `put_file()` raise `ValueError`.
 
 ## Bucket lifecycle
 
