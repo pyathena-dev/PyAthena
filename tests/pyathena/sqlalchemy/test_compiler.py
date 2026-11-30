@@ -198,6 +198,16 @@ class TestAthenaTypeCompiler:
         assert str(cast(column("x"), type_).compile(dialect=dialect)) == f"CAST(x AS {cast_type})"
 
 
+class _ShiftedInteger(types.TypeDecorator):
+    """An integer whose bound value adds a column that only SQL text names."""
+
+    impl = Integer
+    cache_ok = True
+
+    def bind_expression(self, bindvalue):
+        return bindvalue + literal_column("_pyathena_element_0")
+
+
 class _DecoratedDateTime(types.TypeDecorator):
     impl = types.DateTime
     cache_ok = True
@@ -444,6 +454,27 @@ class TestAthenaStatementCompiler:
         items = column("items", AthenaArray(Integer))
         sql = compiler.process(column("_pyathena_element_0", Integer) == any_(items))
         assert "_pyathena_element_1 -> _pyathena_element_0 = _pyathena_element_1" in sql
+
+    @pytest.mark.parametrize("stored", [False, True])
+    def test_array_lambda_does_not_capture_names_outside_the_comparison(self, stored):
+        # The comparison names _pyathena_element_0 only through SQL that
+        # bind_expression() renders; the statement selects that column.
+        events = Table(
+            "events",
+            MetaData(),
+            Column("_pyathena_element_0", Integer),
+            Column("items", AthenaArray(Integer)),
+        )
+        statement = select(events.c["_pyathena_element_0"]).where(
+            literal(1, _ShiftedInteger()) == any_(events.c["items"])
+        )
+        if stored:
+            # As for the SELECT of CreateView and Select.into().
+            compiler = self.dialect.ddl_compiler(self.dialect, None).sql_compiler
+            sql = compiler.process(statement, literal_binds=True)
+        else:
+            sql = self._compile_sql(statement)
+        assert "_pyathena_element_1 -> 1 + _pyathena_element_0 = _pyathena_element_1" in sql
 
     @requires_create_view
     @pytest.mark.parametrize("construct", ["view", "into"])

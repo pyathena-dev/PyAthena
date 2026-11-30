@@ -5,7 +5,7 @@ from __future__ import annotations
 import operator
 import re
 from collections.abc import Mapping
-from itertools import product
+from itertools import chain, product
 from typing import TYPE_CHECKING, Any, ClassVar, cast
 
 from sqlalchemy import exc, select, type_coerce, types, util
@@ -68,7 +68,7 @@ if TYPE_CHECKING:
         UniqueConstraint,
     )
     from sqlalchemy.sql.ddl import CreateTable
-    from sqlalchemy.sql.elements import BinaryExpression
+    from sqlalchemy.sql.elements import BinaryExpression, ClauseElement
     from sqlalchemy.sql.functions import Function
     from sqlalchemy.sql.selectable import GenerativeSelect
     from sqlalchemy.sql.type_api import TypeEngine, _LiteralProcessorType
@@ -719,22 +719,28 @@ class AthenaStatementCompiler(SQLCompiler):
         """Return a lambda variable name for an ARRAY quantified comparison.
 
         The comparison becomes the body of the lambda, so the name avoids the
-        names that the comparison renders: its columns, tables, and aliases, the
-        schemas of its tables, and its textual SQL. The comparison is used
-        instead of the whole statement because a SELECT that ``CreateView`` or
-        ``Select.into()`` stores is compiled without one. Schemas are checked
-        as declared: a compiled statement is reused with any
-        ``schema_translate_map``, so the translated names are not known here.
+        names in the comparison and in the statement: element names, textual
+        SQL, and the names and schemas of the tables of their elements. The
+        statement is the compiled one, or, when the compiler has none, the
+        outermost SELECT being compiled, as for the SELECT that ``CreateView``
+        or ``Select.into()`` stores. Schemas are checked as declared: a
+        compiled statement is reused with any ``schema_translate_map``, so the
+        translated names are not known here.
 
         Args:
             comparison: The comparison with an ``any_()`` or ``all_()`` operand.
 
         Returns:
-            A ``_pyathena_element_<n>`` name that the comparison does not contain
+            A ``_pyathena_element_<n>`` name that none of these names contains
             and that this compiler has not returned before.
         """
+        scopes: list[ClauseElement] = [comparison]
+        if self.statement is not None:
+            scopes.append(self.statement)
+        elif self.stack:
+            scopes.append(self.stack[0]["selectable"])
         names: set[str] = set()
-        for element in visitors.iterate(comparison):
+        for element in chain.from_iterable(visitors.iterate(scope) for scope in scopes):
             if isinstance(element, TextClause):
                 names.add(element.text.lower())
                 continue
