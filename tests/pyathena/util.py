@@ -1086,31 +1086,20 @@ def signing_access_key(request: Any) -> str:
 class STSResponder:
     """Answer the STS requests of a botocore session with the given credentials, in order."""
 
-    def __init__(
-        self,
-        credentials: list[tuple[str, datetime]] | None = None,
-        *,
-        secret_key: str = "secret_key",
-        session_token: str = "session_token",
-    ) -> None:
+    def __init__(self, credentials: list[tuple[str, datetime]] | None = None) -> None:
         """Register the responder on a new botocore session.
 
-        The values are written into the XML response as they are; STS key IDs,
-        secret keys and session tokens use only letters, digits and "+/=".
+        Each response carries the secret key ``secret_key`` and the session
+        token ``session_token``.
 
         Args:
             credentials: The access key ID and expiration of each response;
                 by default, one response with the key ID ``ASIAROLE`` valid for
                 an hour.
-            secret_key: The secret access key of the responses.
-            session_token: The session token of the responses; an empty one
-                stands for long-term credentials, which sign without a token.
         """
         if credentials is None:
             credentials = [("ASIAROLE", datetime.now(UTC) + timedelta(hours=1))]
         self._credentials = iter(credentials)
-        self._secret_key = secret_key
-        self._session_token = session_token
         #: The parameters of each request, by name.
         self.requests: list[dict[str, str]] = []
         #: The access key ID that signed each request.
@@ -1141,8 +1130,8 @@ class STSResponder:
             f'<{action}Response xmlns="https://sts.amazonaws.com/doc/2011-06-15/">'
             f"<{action}Result><Credentials>"
             f"<AccessKeyId>{access_key_id}</AccessKeyId>"
-            f"<SecretAccessKey>{self._secret_key}</SecretAccessKey>"
-            f"<SessionToken>{self._session_token}</SessionToken>"
+            "<SecretAccessKey>secret_key</SecretAccessKey>"
+            "<SessionToken>session_token</SessionToken>"
             f"<Expiration>{expiration.strftime('%Y-%m-%dT%H:%M:%SZ')}</Expiration>"
             f"</Credentials></{action}Result></{action}Response>"
         )

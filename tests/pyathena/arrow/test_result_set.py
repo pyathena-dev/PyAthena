@@ -200,6 +200,7 @@ class TestAthenaArrowResultSetMetadataReader:
         # pyarrow exposes the filesystem options only through its pickle support.
         options = fs.__reduce__()[1][0]
         assert options["access_key"] == expected_access_key
+        assert options["secret_key"] == ("secret" if sts is None else "secret_key")
         assert options["role_arn"] == ""
         if sts is not None:
             # The profile's credentials sign the AssumeRole request, and the
