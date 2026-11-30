@@ -1016,14 +1016,16 @@ class TestAthenaStatementCompiler:
     @pytest.mark.parametrize(
         ("name", "schema", "rendering"),
         [
-            # SQLCompiler cannot render a table under schema_translate_map when
-            # its schema name has square brackets, or a table without a name.
-            ("events", "tenant[1]", "events_archive"),
-            ("events", "tenant[1]", '"events AS archive"'),
-            ("", None, "events"),
+            ("events", None, "events_archive"),
             ("events", None, "events_archive AS events"),
+            # SQLCompiler cannot render these tables: a schema name with square
+            # brackets under schema_translate_map (CompileError), an empty name
+            # (IndexError on SQLAlchemy 2.0), and a name that is not a string.
+            ("events", "tenant[1]", '"events AS archive"'),
+            ("", None, "events AS archive"),
+            (1, None, "events AS archive"),
         ],
-        ids=["unrenderable_schema", "unrenderable_schema_with_as", "empty_name", "aliased"],
+        ids=["renamed", "aliased", "unrenderable_schema", "empty_name", "non_string_name"],
     )
     def test_time_travel_hint_of_table_renamed_by_hook(self, name, schema, rendering):
         # A compiler hook that renders the table under another name and formats
@@ -1039,14 +1041,43 @@ class TestAthenaStatementCompiler:
         class HookedCompiler(self.dialect.statement_compiler, RenamingHooks):
             pass
 
-        table = Table(name, MetaData(), Column("id", Integer), schema=schema)
+        # Table() converts a name to a string; table() keeps it.
+        from_ = (
+            Table(name, MetaData(), Column("id", Integer), schema=schema)
+            if isinstance(name, str)
+            else table(name, column("id"))
+        )
         statement = (
-            select(literal_column("1")).select_from(table).with_hint(table, "FOR VERSION AS OF 1")
+            select(literal_column("1")).select_from(from_).with_hint(from_, "FOR VERSION AS OF 1")
         )
         compiler = HookedCompiler(
             self.dialect, statement, schema_translate_map={"other": "physical"}
         )
         assert compiler.string.endswith(f"\nFROM {rendering} FOR VERSION AS OF 1")
+
+    def test_time_travel_hint_of_alias_named_by_hook(self):
+        # A compiler hook that names an alias whose name SQLCompiler cannot
+        # render, because it is not a string. The hint keeps SQLAlchemy's
+        # placement after the text.
+        class NamingHooks(SQLCompiler):
+            def visit_alias(self, alias, ashint=False, fromhints=None, **kw):
+                if ashint:
+                    return "archive"
+                text = "events AS archive"
+                if fromhints and alias in fromhints:
+                    text = self.format_from_hint_text(text, alias, fromhints[alias], False)
+                return text
+
+        class HookedCompiler(self.dialect.statement_compiler, NamingHooks):
+            pass
+
+        alias = table("events", column("id")).alias(1)
+        statement = (
+            select(literal_column("1")).select_from(alias).with_hint(alias, "FOR VERSION AS OF 1")
+        )
+        assert HookedCompiler(self.dialect, statement).string.endswith(
+            "\nFROM events AS archive FOR VERSION AS OF 1"
+        )
 
     def test_time_travel_hint_of_dml_target_aliased_by_hook(self):
         # A compiler hook that renders a DML target table with an alias. The
