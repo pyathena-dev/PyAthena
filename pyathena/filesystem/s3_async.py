@@ -2672,6 +2672,8 @@ class AioS3StreamedFile(AbstractAsyncStreamedFile):
         if target.appended is not None:
             if target.append_data is not None:
                 cast(BytesIO, self.buffer).write(target.append_data)
+                # Not kept twice while the file is open: the target is.
+                target.append_data = None
             else:
                 # Copied with UploadPartCopy as the leading part(s).
                 self.append_block = True

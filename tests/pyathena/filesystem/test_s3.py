@@ -9834,12 +9834,13 @@ class TestS3FileSystem:
         fs.core.call.return_value = {"ContentLength": 2 * S3Core.MULTIPART_UPLOAD_MAX_PART_SIZE}
         fs.core.abort_multipart_upload = mock.MagicMock()
         handler = UploadIdLogged()
-        logger = logging.getLogger("pyathena.filesystem.s3")
+        # The logger of the session, whose abort_or_log() logs the upload ID.
+        logger = logging.getLogger("pyathena.filesystem.s3_writer")
         logger.addHandler(handler)
 
         try:
             with (
-                caplog.at_level(logging.WARNING, logger="pyathena.filesystem.s3"),
+                caplog.at_level(logging.WARNING, logger="pyathena.filesystem.s3_writer"),
                 mock.patch.object(S3WriteSession, "__init__", init_with_interrupt),
                 pytest.raises(KeyboardInterrupt),
             ):
@@ -9858,6 +9859,9 @@ class TestS3FileSystem:
 
         assert interrupts == [True]
         assert logged_while_running == [True]
+        assert caplog.messages == [
+            "Interrupted the abort of multipart upload uploadid to s3://bucket/dst."
+        ]
         fs.core.abort_multipart_upload.assert_not_called()
 
     @pytest.mark.parametrize(

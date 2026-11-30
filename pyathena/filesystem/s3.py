@@ -5609,7 +5609,8 @@ class S3FileTarget:
         size: The size of the object that is read, if known.
         appended: The existing object in append mode, if any.
         append_data: The data of an appended object that the file rewrites
-            from its buffer, if any.
+            from its buffer, if any, until the file has written it into its
+            buffer.
         if_match_from_lookup: Whether the reads are conditioned with
             ``IfMatch`` on the ETag of the object looked up for reading,
             possibly in the listing cache, rather than on the caller's
@@ -5895,6 +5896,10 @@ class S3FileTarget:
     ) -> S3WriteSession:
         """Create the session of a write of the object, without sending any request.
 
+        A target creates the session of one file: :meth:`commit` and
+        :meth:`abort` take that session, and the target records which of its
+        commits have invalidated the cache.
+
         Args:
             fs: The filesystem, whose core sends the requests.
             executor: The executor of the creation and part requests.
@@ -5902,9 +5907,9 @@ class S3FileTarget:
             max_workers: The number of part requests of the file in flight.
 
         Returns:
-            The session, whose requests inherit ``request_kwargs``, read
-            when each request is sent; a mapping assigned to the attribute
-            later is not read.
+            The session, whose requests inherit the mapping of
+            ``request_kwargs``, read when each request is sent; a mapping
+            assigned to ``request_kwargs`` later is not read.
         """
         return S3WriteSession(
             fs.core,
@@ -6161,6 +6166,8 @@ class S3File(AbstractBufferedFile):
         if target.appended is not None:
             if target.append_data is not None:
                 self.write(target.append_data)
+                # Not kept twice while the file is open: the target is.
+                target.append_data = None
             else:
                 # Copied with UploadPartCopy as the leading part(s).
                 self.append_block = True

@@ -885,15 +885,25 @@ class TestS3WriteSession:
     def test_commit_rejects_a_body_of_a_multipart_upload(self):
         # GH-1455: the data of a multipart upload is in its parts; a body
         # given to its commit is rejected before any request, and the write
-        # can still be committed.
+        # can still be committed. Once committed, a commit with the body
+        # returns the recorded result, and a discarded write refuses it with
+        # its state rather than the body.
         with S3ThreadPool(max_workers=1) as executor:
-            session, requests = _make_session(executor)
+            session, requests = _make_session(
+                executor, complete=lambda: S3CompleteMultipartUpload({"ETag": '"c"'})
+            )
             _start(session)
             session.submit_part(1, b"abcd")
             with pytest.raises(ValueError, match="Cannot commit a body"):
                 session.commit(b"efgh")
             assert (session.state, session.commit_attempts) == (S3WriteState.ACTIVE, 0)
-            session.commit()
+            result = session.commit()
+            assert session.commit(b"efgh") is result
+            discarded, _ = _make_session(executor)
+            _start(discarded)
+            discarded.abort()
+            with pytest.raises(S3WriteStateError, match="has been discarded"):
+                discarded.commit(b"efgh")
         assert (requests.puts, requests.completed) == ([], [[1]])
 
     @pytest.mark.parametrize("multipart", [False, True])

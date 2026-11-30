@@ -1115,17 +1115,20 @@ with S3ThreadPool(max_workers=4) as executor:
         max_workers=4,
     )
     try:
-        session.start()
-        for number, body in session.iter_parts(stream):
-            session.wait_ready()
-            session.submit_part(number, body)
-        result = session.commit()
+        if size >= 5 * 2**20:
+            session.start()
+            for part_number, body in session.iter_parts(stream):
+                session.wait_ready()
+                session.submit_part(part_number, body)
+            result = session.commit()
+        else:
+            result = session.commit(stream.read())
     except BaseException:
         session.abort_or_log()
         raise
 ```
 
-`start()` creates the multipart upload; without it, `commit(body)` writes `body` with PutObject, and `None` or empty bytes write an empty object.
+`start()` creates the multipart upload, which needs at least one part before `commit()`; without it, `commit(body)` writes `body` with PutObject, and `None` or empty bytes write an empty object.
 After `start()`, `commit()` completes the upload once its parts have been uploaded, and rejects a non-empty `body`.
 A successful commit returns its result again without another request.
 `ready()` returns a future, and `wait_ready()` blocks, until another part may be submitted.

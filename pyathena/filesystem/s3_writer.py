@@ -13,9 +13,9 @@ import contextlib
 import enum
 import logging
 import threading
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from concurrent.futures import CancelledError, Future, wait
-from typing import Any, BinaryIO, TypeVar, cast
+from typing import Any, BinaryIO, cast
 
 from pyathena.filesystem.s3_core import S3Core
 from pyathena.filesystem.s3_errors import S3ClientError
@@ -28,8 +28,6 @@ from pyathena.filesystem.s3_object import (
 )
 from pyathena.filesystem.s3_path import S3Path
 from pyathena.filesystem.s3_retry import raise_if_stopped, stop_retries_on, unstoppable_retries
-
-T = TypeVar("T")
 
 _logger = logging.getLogger(__name__)
 
@@ -722,22 +720,54 @@ class S3WriteSession:
         Raises:
             BaseException: The first failure of a request, if it has not been
                 raised yet, or the failure of the commit request.
-            S3WriteStateError: If the write is being created or aborted, or
-                failed earlier, or has been discarded.
+            S3WriteStateError: If the multipart upload is being created, the
+                write is being committed by another call or aborted, or the
+                write failed earlier or has been discarded.
             ValueError: If ``body`` is not empty for a write that started a
                 multipart upload.
             concurrent.futures.CancelledError: If an enclosing stop scope has
                 been stopped before the request (see
                 :func:`~pyathena.filesystem.s3_retry.raise_if_stopped`); the write fails then.
         """
-        if not self._multipart:
-            return self._commit(S3WriteState.IDLE, lambda: self._put_object(body))
-        if body:
-            raise ValueError(
-                f"Cannot commit a body to {self._path.uri}: the write uploads its data as "
-                "parts of a multipart upload."
-            )
-        return self._commit(S3WriteState.ACTIVE, self._complete_parts)
+        reserved = False
+        try:
+            with self._lock:
+                if self._state is S3WriteState.COMMITTED:
+                    return cast(S3PutObject | S3CompleteMultipartUpload, self._result)
+                # IDLE for PutObject, or ACTIVE for the completion.
+                state = S3WriteState.ACTIVE if self._multipart else S3WriteState.IDLE
+                taken = self._state is S3WriteState.COMMITTING and self._reservation is state
+                if not taken:
+                    self._refuse_unless(state, operation="commit")
+                if body and self._multipart:
+                    raise ValueError(
+                        f"Cannot commit a body to {self._path.uri}: the write uploads its "
+                        "data as parts of a multipart upload."
+                    )
+                # Set first, so that an interrupt right after the state
+                # changes leaves the write failed, for the caller to abort,
+                # rather than being committed.
+                reserved = True
+                if taken:
+                    # Reserved by reserve_commit().
+                    self._reservation = None
+                else:
+                    self._state = S3WriteState.COMMITTING
+            result = self._complete_parts() if self._multipart else self._put_object(body)
+            with self._lock:
+                # The result first, as the state publishes it.
+                self._result = result
+                self._state = S3WriteState.COMMITTED
+                waiters = self._publish()
+            self._notify(waiters)
+        except BaseException as e:
+            if reserved and self._state is not S3WriteState.COMMITTED:
+                with self._lock:
+                    self._fail(e, raised=True)
+                    waiters = self._publish()
+                self._notify(waiters)
+            raise
+        return result
 
     def reserve_commit(self) -> None:
         """Reserve the commit before the call that sends it is queued.
@@ -758,7 +788,7 @@ class S3WriteSession:
                 return
             state = S3WriteState.ACTIVE if self._multipart else S3WriteState.IDLE
             self._refuse_unless(state, operation="commit")
-            # Set first, so that a COMPLETING state that this sets always has
+            # Set first, so that a COMMITTING state that this sets always has
             # its reservation for the commit to take.
             self._reservation = state
             self._state = S3WriteState.COMMITTING
@@ -776,7 +806,7 @@ class S3WriteSession:
         with self._lock:
             if self._state is S3WriteState.COMMITTING and self._reservation is not None:
                 # Failed first, so that an interrupt in between never leaves
-                # a COMPLETING state without its reservation, which abort()
+                # a COMMITTING state without its reservation, which abort()
                 # leaves to a commit that nothing sends.
                 self._fail(
                     S3WriteStateError(
@@ -1100,49 +1130,6 @@ class S3WriteSession:
         return self._request_core("put_object").put_object(
             self._path, body, **self._params("put_object")
         )
-
-    def _commit(self, state: S3WriteState, send: Callable[[], T]) -> T:
-        """Reserve the commit, send its request, and record the outcome.
-
-        Args:
-            state: The state that allows the commit: IDLE for PutObject, or
-                ACTIVE for the completion of the multipart upload.
-            send: Sends the request and returns its result.
-
-        Returns:
-            The result of the request, or of the earlier successful commit.
-        """
-        reserved = False
-        try:
-            with self._lock:
-                if self._state is S3WriteState.COMMITTED:
-                    return cast(T, self._result)
-                if self._state is S3WriteState.COMMITTING and self._reservation is state:
-                    # Reserved by reserve_commit().
-                    reserved = True
-                    self._reservation = None
-                else:
-                    self._refuse_unless(state, operation="commit")
-                    # Set first, so that an interrupt right after the state
-                    # changes leaves the write failed, for the caller to
-                    # abort, rather than being committed.
-                    reserved = True
-                    self._state = S3WriteState.COMMITTING
-            result = send()
-            with self._lock:
-                # The result first, as the state publishes it.
-                self._result = cast(S3PutObject | S3CompleteMultipartUpload, result)
-                self._state = S3WriteState.COMMITTED
-                waiters = self._publish()
-            self._notify(waiters)
-        except BaseException as e:
-            if reserved and self._state is not S3WriteState.COMMITTED:
-                with self._lock:
-                    self._fail(e, raised=True)
-                    waiters = self._publish()
-                self._notify(waiters)
-            raise
-        return result
 
     def _complete_parts(self) -> S3CompleteMultipartUpload:
         """Complete the upload once its part requests have settled.
