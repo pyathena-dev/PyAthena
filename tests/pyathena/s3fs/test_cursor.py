@@ -184,8 +184,8 @@ class TestS3FSCursor:
 
         stop.assert_called_once_with(QueryExecutionId=reported[0])
 
-    def test_no_ops(self):
-        conn = connect(schema_name=ENV.schema)
+    def test_no_ops(self, offline_connection):
+        conn = offline_connection
         cursor = conn.cursor(S3FSCursor)
         cursor.close()
         conn.close()

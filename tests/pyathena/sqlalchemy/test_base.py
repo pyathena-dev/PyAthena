@@ -1820,34 +1820,46 @@ class TestSQLAlchemyAthena:
             )
         ]
 
-    @pytest.mark.parametrize("offline_engine", [{"verify": "false"}], indirect=True)
+    @pytest.mark.parametrize(
+        "offline_engine", [{"verify": "false"}], indirect=True, ids=["engine0"]
+    )
     def test_conn_str_verify(self, offline_engine):
         engine, conn = offline_engine
         kwargs = conn.connection._kwargs
         assert not kwargs["verify"]
 
-    @pytest.mark.parametrize("offline_engine", [{"duration_seconds": "1800"}], indirect=True)
+    @pytest.mark.parametrize(
+        "offline_engine", [{"duration_seconds": "1800"}], indirect=True, ids=["engine0"]
+    )
     def test_conn_str_duration_seconds(self, offline_engine):
         engine, conn = offline_engine
         kwargs = conn.connection._kwargs
         assert kwargs["duration_seconds"] == 1800
 
-    @pytest.mark.parametrize("offline_engine", [{"poll_interval": "5"}], indirect=True)
+    @pytest.mark.parametrize(
+        "offline_engine", [{"poll_interval": "5"}], indirect=True, ids=["engine0"]
+    )
     def test_conn_str_poll_interval(self, offline_engine):
         engine, conn = offline_engine
         assert conn.connection.poll_interval == 5
 
-    @pytest.mark.parametrize("offline_engine", [{"kill_on_interrupt": "false"}], indirect=True)
+    @pytest.mark.parametrize(
+        "offline_engine", [{"kill_on_interrupt": "false"}], indirect=True, ids=["engine0"]
+    )
     def test_conn_str_kill_on_interrupt(self, offline_engine):
         engine, conn = offline_engine
         assert not conn.connection.kill_on_interrupt
 
-    @pytest.mark.parametrize("offline_engine", [{"result_reuse_enable": "true"}], indirect=True)
+    @pytest.mark.parametrize(
+        "offline_engine", [{"result_reuse_enable": "true"}], indirect=True, ids=["engine0"]
+    )
     def test_conn_str_result_reuse_enable(self, offline_engine):
         engine, conn = offline_engine
-        assert conn.connection.result_reuse_enable
+        assert conn.connection.result_reuse_enable is True
 
-    @pytest.mark.parametrize("offline_engine", [{"result_reuse_minutes": "10"}], indirect=True)
+    @pytest.mark.parametrize(
+        "offline_engine", [{"result_reuse_minutes": "10"}], indirect=True, ids=["engine0"]
+    )
     def test_conn_str_result_reuse_minutes(self, offline_engine):
         engine, conn = offline_engine
         assert conn.connection.result_reuse_minutes == 10

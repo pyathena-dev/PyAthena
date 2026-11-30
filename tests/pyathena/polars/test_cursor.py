@@ -642,8 +642,8 @@ class TestPolarsCursor:
 
         stop.assert_called_once_with(QueryExecutionId=reported[0])
 
-    def test_no_ops(self):
-        conn = connect()
+    def test_no_ops(self, offline_connection):
+        conn = offline_connection
         cursor = conn.cursor(PolarsCursor)
         cursor.close()
         conn.close()

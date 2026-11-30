@@ -6,6 +6,7 @@ from random import randint
 
 import pytest
 
+import pyathena
 from pyathena.async_cursor import AsyncCursor, AsyncDictCursor
 from pyathena.error import NotSupportedError, ProgrammingError
 from pyathena.model import AthenaQueryExecution
@@ -171,11 +172,14 @@ class TestAsyncCursor:
         assert result_set.fetchall() == []
 
     def test_open_close(self):
-        with contextlib.closing(connect()) as conn, conn.cursor(AsyncCursor):
+        with (
+            contextlib.closing(placeholder_connection(pyathena.connect)) as conn,
+            conn.cursor(AsyncCursor),
+        ):
             pass
 
-    def test_no_ops(self):
-        conn = connect()
+    def test_no_ops(self, offline_connection):
+        conn = offline_connection
         cursor = conn.cursor(AsyncCursor)
         pytest.raises(NotSupportedError, lambda: cursor.executemany("SELECT * FROM one_row", []))
         cursor.close()
