@@ -529,8 +529,11 @@ class S3Core:
         members = self._payload_members(method)
         return {k: v for k, v in self._request_kwargs.items() if k in members and k not in params}
 
-    def _source_core(self, params: Mapping[str, Any]) -> S3Core:
-        """Return the copy of the core that reads the source of a copy.
+    def _with_copy_source_params(self, params: Mapping[str, Any]) -> S3Core:
+        """Return a copy of the core with the copy-source parameters as its request_kwargs.
+
+        For the requests that read the source of a copy, which take neither
+        the destination's expected bucket owner nor its SSE-C parameters.
 
         Args:
             params: The CopyObject parameters of the copy.
@@ -1259,7 +1262,7 @@ class S3Core:
         if annotation_directive not in ("COPY", "EXCLUDE"):
             raise ValueError(f"Invalid AnnotationDirective: {annotation_directive}.")
 
-        source_core = self._source_core(params)
+        source_core = self._with_copy_source_params(params)
         _logger.debug(f"Head object to copy: {source.uri}")
         head = source_core.head_object(source)
         if head.content_length is None:
@@ -1421,7 +1424,7 @@ class S3Core:
         if source.version_id:
             get_request.update({"VersionId": source.version_id})
         _logger.debug(f"Copy object annotation {name} from {source.uri} to {destination.uri}.")
-        source_core = self._source_core(params)
+        source_core = self._with_copy_source_params(params)
         response = source_core.call(source_core.client.get_object_annotation, **get_request)
         put_request: dict[str, Any] = {
             "Bucket": destination.bucket,
