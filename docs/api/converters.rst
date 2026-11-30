@@ -25,11 +25,32 @@ Type Converters
 Parameter Formatters
 --------------------
 
-In 4.0, the private ``pyathena.formatter._escape_presto`` helper is removed.
-Callers of that helper can use ``pyathena.formatter._escape_trino`` instead.
-
 .. autoclass:: pyathena.formatter.Formatter
    :members:
 
 .. autoclass:: pyathena.formatter.DefaultParameterFormatter
    :members:
+
+SQL Literals
+------------
+
+These functions render a Python value as an Athena SQL literal, or, for NaN and infinity in
+``double_literal``, as an expression such as ``nan()`` or ``-infinity()``.
+The string literal functions do not double ``%``.
+
+.. autofunction:: pyathena.formatter.trino_string_literal
+
+.. autofunction:: pyathena.formatter.hive_string_literal
+
+.. autofunction:: pyathena.formatter.date_literal
+
+.. autofunction:: pyathena.formatter.timestamp_literal
+
+.. autofunction:: pyathena.formatter.double_literal
+
+In 5.0, these functions replace the following private helpers of ``pyathena.formatter``, which are removed:
+
+- ``_escape_trino`` (which replaced ``_escape_presto`` in 4.0): use ``trino_string_literal``.
+- ``_escape_hive``: use ``hive_string_literal``.
+- ``_date_literal``, ``_timestamp_literal``, and ``_float_literal``: use ``date_literal``,
+  ``timestamp_literal``, and ``double_literal``.

@@ -198,8 +198,51 @@ class Formatter(metaclass=ABCMeta):
         return operation, location
 
 
-def _escape_trino(val: str) -> str:
-    escaped = val.replace("'", "''")
+def trino_string_literal(value: str) -> str:
+    """Render a string as a string literal of a statement that Athena parses with Trino.
+
+    Trino reads a single quote doubled as one quote and a backslash as an
+    ordinary character. A literal written by this function is unsafe in a
+    statement that Athena parses with Hive, such as ``ALTER TABLE``, where a
+    backslash escapes the next character; use ``hive_string_literal()`` there.
+
+    Args:
+        value: The string to render.
+
+    Returns:
+        The value in single quotes, with each single quote doubled, such as
+        ``'it''s'``. A ``%`` is not doubled.
+    """
+    escaped = value.replace("'", "''")
+    return f"'{escaped}'"
+
+
+def hive_string_literal(value: str) -> str:
+    r"""Render a string as a string literal of a statement that Athena parses with Hive.
+
+    Athena parses most DDL statements, such as ``CREATE EXTERNAL TABLE`` and
+    ``ALTER TABLE``, with Hive, where a backslash escapes the next character in
+    a string literal. A literal written by this function is unsafe in a
+    statement that Athena parses with Trino, such as ``SELECT``,
+    ``CREATE TABLE AS SELECT``, or ``CREATE VIEW``, where a backslash is an
+    ordinary character; use ``trino_string_literal()`` there.
+
+    Args:
+        value: The string to render.
+
+    Returns:
+        The value in single quotes, with each backslash and single quote
+        preceded by a backslash, and each carriage return, line feed, and tab
+        written as ``\r``, ``\n``, and ``\t``, such as ``'it\'s'``. A ``%`` is
+        not doubled.
+    """
+    escaped = (
+        value.replace("\\", "\\\\")
+        .replace("'", "\\'")
+        .replace("\r", "\\r")
+        .replace("\n", "\\n")
+        .replace("\t", "\\t")
+    )
     return f"'{escaped}'"
 
 
@@ -213,9 +256,9 @@ _KEYWORD_SEPARATOR = r"(?:\s|/\*.*?\*/|--[^\r\n]*)++"
 _LEADING_COMMENT_PATTERN = re.compile(rf"^{_KEYWORD_SEPARATOR}", re.DOTALL)
 
 # Statements that Athena parses with the Hive DDL engine, where a backslash
-# escapes the next character in a string literal, as _escape_hive() writes it.
-# Athena parses everything else with Trino, which requires single quotes to be
-# doubled and treats a backslash as an ordinary character.
+# escapes the next character in a string literal, as hive_string_literal()
+# writes it. Athena parses everything else with Trino, which requires single
+# quotes to be doubled and treats a backslash as an ordinary character.
 #
 # A statement is treated as Hive DDL only when its keywords identify it, and
 # every other statement gets the Trino escaper: backslash-escaping a quote in a
@@ -245,10 +288,11 @@ _CREATE_TABLE_PATTERN = re.compile(
 _AS_KEYWORD_PATTERN = re.compile(r"\bAS\b", re.IGNORECASE)
 
 # An odd run of backslashes before a quote or at the end of a string. The Hive
-# lexer reads a literal written by _escape_trino() as one or more adjacent
-# string literals over the same text, unless the value has such a run: then
-# it reads the last backslash as an escape of the next quote, and part of the
-# value or of the statement after it falls outside a string literal.
+# lexer reads a literal written by trino_string_literal() as one or more
+# adjacent string literals over the same text, unless the value has such a
+# run: then it reads the last backslash as an escape of the next quote, and
+# part of the value or of the statement after it falls outside a string
+# literal.
 _HIVE_ESCAPED_QUOTE_PATTERN = re.compile(r"(?<!\\)(?:\\\\)*\\(?='|\Z)")
 
 
@@ -268,25 +312,26 @@ def _get_escaper(operation: str) -> Callable[[str], str]:
     """Select the escaper matching the engine that will parse the statement."""
     operation = _strip_leading_comments(operation)
     if _HIVE_STATEMENT_PATTERN.match(operation):
-        return _escape_hive
+        return hive_string_literal
     if _CREATE_TABLE_PATTERN.match(operation):
         if _AS_KEYWORD_PATTERN.search(operation):
             return _escape_hive_or_trino
-        return _escape_hive
-    return _escape_trino
+        return hive_string_literal
+    return trino_string_literal
 
 
-def _escape_hive_or_trino(val: str) -> str:
+def _escape_hive_or_trino(value: str) -> str:
     """Quote a string for a statement that Athena may parse with Trino or Hive.
 
-    The value is quoted as ``_escape_trino()`` quotes it. The Hive lexer reads
-    that text as one or more adjacent string literals, which Hive DDL rejects
-    when there are several, unless the value has an odd run of backslashes
-    before a quote or at its end: the Hive lexer reads the last backslash as an
-    escape, so part of the value or of the statement falls outside a literal.
+    The value is quoted as ``trino_string_literal()`` quotes it. The Hive
+    lexer reads that text as one or more adjacent string literals, which Hive
+    DDL rejects when there are several, unless the value has an odd run of
+    backslashes before a quote or at its end: the Hive lexer reads the last
+    backslash as an escape, so part of the value or of the statement falls
+    outside a literal.
 
     Args:
-        val: The string to quote.
+        value: The string to quote.
 
     Returns:
         The quoted string literal.
@@ -295,24 +340,13 @@ def _escape_hive_or_trino(val: str) -> str:
         ProgrammingError: If the value has an odd run of backslashes before a
             quote or at its end.
     """
-    if _HIVE_ESCAPED_QUOTE_PATTERN.search(val):
+    if _HIVE_ESCAPED_QUOTE_PATTERN.search(value):
         raise ProgrammingError(
             "A string parameter with an odd number of consecutive backslashes before a quote "
             "or at its end cannot be quoted for a CREATE TABLE statement containing "
             "AS, which Athena may parse as CREATE TABLE AS SELECT or as Hive DDL."
         )
-    return _escape_trino(val)
-
-
-def _escape_hive(val: str) -> str:
-    escaped = (
-        val.replace("\\", "\\\\")
-        .replace("'", "\\'")
-        .replace("\r", "\\r")
-        .replace("\n", "\\n")
-        .replace("\t", "\\t")
-    )
-    return f"'{escaped}'"
+    return trino_string_literal(value)
 
 
 def _format_none(formatter: Formatter, escaper: Callable[[str], str], val: Any) -> Any:
@@ -353,8 +387,11 @@ def _non_finite_literal(value: object) -> str | None:
     return None
 
 
-def _float_literal(value: float) -> str:
+def double_literal(value: float) -> str:
     """Render a float as an Athena DOUBLE expression.
+
+    Athena (engine version 3) reads a number with a decimal point or an
+    exponent as a DOUBLE, such as ``0.1``.
 
     Args:
         value: The float to render, which may be a subclass such as
@@ -384,12 +421,12 @@ def _format_float(formatter: Formatter, escaper: Callable[[str], str], val: floa
 
     Returns:
         A finite value unchanged, so that a placeholder such as ``%(x).2f`` can
-        format it, or the expression of ``_float_literal()`` otherwise.
+        format it, or the expression of ``double_literal()`` otherwise.
     """
-    return val if math.isfinite(val) else _float_literal(val)
+    return val if math.isfinite(val) else double_literal(val)
 
 
-def _date_literal(value: date) -> str:
+def date_literal(value: date) -> str:
     """Render a date as an Athena DATE literal.
 
     Args:
@@ -402,10 +439,10 @@ def _date_literal(value: date) -> str:
 
 
 def _format_date(formatter: Formatter, escaper: Callable[[str], str], val: Any) -> Any:
-    return _date_literal(val)
+    return date_literal(val)
 
 
-def _timestamp_literal(value: datetime, precision: int | None = None) -> str:
+def timestamp_literal(value: datetime, precision: int | None = None) -> str:
     """Render a datetime as an Athena TIMESTAMP literal.
 
     Without a precision, values with a sub-millisecond part keep all six
@@ -429,7 +466,7 @@ def _timestamp_literal(value: datetime, precision: int | None = None) -> str:
 
 
 def _format_datetime(formatter: Formatter, escaper: Callable[[str], str], val: Any) -> Any:
-    return _timestamp_literal(val)
+    return timestamp_literal(val)
 
 
 def _format_bool(formatter: Formatter, escaper: Callable[[str], str], val: Any) -> Any:
@@ -450,7 +487,7 @@ def _format_seq(formatter: Formatter, escaper: Callable[[str], str], val: Any) -
     """Format a list, set, or tuple parameter as a parenthesized list.
 
     Each element is formatted with the function for its type. A float result
-    is written by ``_float_literal()``, a ``Decimal`` result in fixed-point
+    is written by ``double_literal()``, a ``Decimal`` result in fixed-point
     notation, and any other result that is not a string with ``str()``.
 
     Args:
@@ -471,7 +508,7 @@ def _format_seq(formatter: Formatter, escaper: Callable[[str], str], val: Any) -
             raise TypeError(f"{type(v)} is not defined formatter.")
         formatted = func(formatter, escaper, v)
         if isinstance(formatted, float):
-            formatted = _float_literal(formatted)
+            formatted = double_literal(formatted)
         elif isinstance(formatted, Decimal):
             formatted = f"{formatted:f}"
         elif not isinstance(formatted, str):

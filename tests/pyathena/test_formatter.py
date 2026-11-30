@@ -12,7 +12,14 @@ from decimal import Decimal
 import pytest
 
 from pyathena.error import ProgrammingError
-from pyathena.formatter import _ComplexParameter
+from pyathena.formatter import (
+    _ComplexParameter,
+    date_literal,
+    double_literal,
+    hive_string_literal,
+    timestamp_literal,
+    trino_string_literal,
+)
 
 # A value whose single quote must not be allowed to terminate the string
 # literal. Trino and Athena do not treat a backslash as an escape character
@@ -700,3 +707,47 @@ class TestDefaultParameterFormatter:
 def test_backslash_before_quote_stays_literal_in_trino_statement(formatter):
     # A backslash is not an escape character in Trino/Presto; it stays literal.
     assert formatter.format("SELECT %(v)s", {"v": "a\\'b"}) == "SELECT 'a\\''b'"
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        ("it's", "'it''s'"),
+        ("a\r\n\tb", "'a\r\n\tb'"),
+        ("50%", "'50%'"),
+    ],
+)
+def test_trino_string_literal(value, expected):
+    assert trino_string_literal(value) == expected
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        ("it's", "'it\\'s'"),
+        ("a\\b\\", "'a\\\\b\\\\'"),
+        ("a\rb\nc\td", "'a\\rb\\nc\\td'"),
+        ("a\\nb", "'a\\\\nb'"),
+        ("50%", "'50%'"),
+    ],
+)
+def test_hive_string_literal(value, expected):
+    assert hive_string_literal(value) == expected
+
+
+@pytest.mark.parametrize(
+    ("function", "args", "kwargs", "expected"),
+    [
+        (date_literal, (date(2024, 1, 2),), {}, "DATE '2024-01-02'"),
+        (
+            timestamp_literal,
+            (datetime(2024, 1, 2, 3, 4, 5, 678901),),
+            {"precision": 2},
+            "TIMESTAMP '2024-01-02 03:04:05.67'",
+        ),
+        (double_literal, (0.1,), {}, "0.1"),
+        (double_literal, (float("-inf"),), {}, "-infinity()"),
+    ],
+)
+def test_temporal_and_double_literals(function, args, kwargs, expected):
+    assert function(*args, **kwargs) == expected

@@ -32,6 +32,7 @@ from sqlalchemy.sql.elements import (
 from sqlalchemy.sql.schema import Column
 from sqlalchemy.sql.selectable import CompoundSelect, ScalarSelect
 
+from pyathena.formatter import hive_string_literal
 from pyathena.model import (
     AthenaFileFormat,
     AthenaPartitionTransform,
@@ -1322,11 +1323,10 @@ class AthenaDDLCompiler(DDLCompiler):
         )
 
     def _escape_string_literal(self, value: str) -> str:
-        """Return ``value`` as a single-quoted DDL string literal.
+        """Return ``value`` as a DDL string literal.
 
-        Backslashes and single quotes are escaped with a backslash, and percent
-        signs are doubled for the ``pyformat`` parameter style, because the
-        cursor formats DDL statements with their (empty) parameters.
+        Percent signs are doubled for the ``pyformat`` parameter style, because
+        the cursor formats DDL statements with their (empty) parameters.
 
         Args:
             value: The string to quote.
@@ -1334,10 +1334,10 @@ class AthenaDDLCompiler(DDLCompiler):
         Returns:
             The quoted string literal.
         """
-        value = value.replace("\\", "\\\\").replace("'", r"\'")
+        literal = hive_string_literal(value)
         if self.dialect.identifier_preparer._double_percents:
-            value = value.replace("%", "%%")
-        return f"'{value}'"
+            literal = literal.replace("%", "%%")
+        return literal
 
     def _get_comment_specification(self, comment: str) -> str:
         return f"COMMENT {self._escape_string_literal(comment)}"
