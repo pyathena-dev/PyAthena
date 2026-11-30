@@ -838,6 +838,7 @@ An `AthenaStruct` without fields raises `CompileError` in both.
 Athena `FLOAT` and `REAL` are the same 32-bit floating-point type, which keeps about seven significant digits.
 Use `Double` for 64-bit values.
 `Float(precision)` does not change the Athena type.
+A value of a floating-point or fixed-point type rendered inline, as with `literal_binds` or `literal_execute`, is written by SQLAlchemy, which raises `CompileError` for a value that is not a number, such as a string or a NumPy integer.
 
 ## Bulk inserts
 
