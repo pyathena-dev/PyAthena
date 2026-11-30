@@ -12,13 +12,13 @@ from pyathena.error import NotSupportedError, ProgrammingError
 from pyathena.model import AthenaQueryExecution
 from pyathena.result_set import AthenaDictResultSet, AthenaResultSet
 from tests import ENV
-from tests.pyathena.conftest import connect
 from tests.pyathena.util import (
     EVENT_TIMEOUT,
     answered_requests,
     assert_close_stops_waiting_futures,
     assert_closes_result_sets_after_close,
     assert_description_reads_only_metadata,
+    connect,
     csv_result_responses,
     placeholder_connection,
 )

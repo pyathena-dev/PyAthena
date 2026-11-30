@@ -65,7 +65,6 @@ from pyathena.filesystem.s3_writer import S3MultipartStateError, _S3WriteSession
 from pyathena.fs import s3_filesystem
 from pyathena.util import RetryConfig, stop_retries_on
 from tests import ENV
-from tests.pyathena.conftest import connect
 from tests.pyathena.util import (
     EVENT_TIMEOUT,
     MOVE_SOURCE_PARAMS,
@@ -77,6 +76,7 @@ from tests.pyathena.util import (
     PathTuple,
     ThrottledOperation,
     call_bounded,
+    connect,
     forking,
     interrupt_each_opcode,
     mock_client,

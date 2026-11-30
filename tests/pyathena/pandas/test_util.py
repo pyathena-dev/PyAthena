@@ -32,10 +32,10 @@ from pyathena.pandas.util import (
 )
 from pyathena.util import RetryConfig
 from tests import ENV
-from tests.pyathena.conftest import connect
 from tests.pyathena.util import (
     RawBody,
     answered_requests,
+    connect,
     query_results_response,
     succeeded_query_execution_data,
 )

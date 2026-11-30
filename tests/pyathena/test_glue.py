@@ -13,7 +13,7 @@ from botocore.exceptions import ParamValidationError
 
 from pyathena.glue import GlueMetadataClient
 from tests import ENV
-from tests.pyathena.conftest import connect
+from tests.pyathena.util import connect
 
 
 class TestGlueMetadataClient:
