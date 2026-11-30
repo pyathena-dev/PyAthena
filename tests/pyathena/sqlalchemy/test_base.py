@@ -2373,9 +2373,8 @@ class TestSQLAlchemyAthena:
         assert [(r["Action"], r["DurationSeconds"]) for r in sts.requests] == [
             ("AssumeRole", "1800")
         ]
-        services = ("sts", "athena")
-        assert {name: created.get(name) for name in services} == {
-            name: [{"verify": False, "use_ssl": False}] for name in services
+        assert created == {
+            name: [{"verify": False, "use_ssl": False}] for name in ("sts", "athena")
         }
 
     def test_datetime_microseconds_through_casts(self, engine):

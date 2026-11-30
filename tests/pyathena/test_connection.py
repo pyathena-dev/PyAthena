@@ -598,9 +598,8 @@ class TestConnection:
             conn.s3_client  # noqa: B018
             conn._glue.client  # noqa: B018
 
-        services = ("sts", "athena", "s3", "glue")
-        assert {name: created.get(name) for name in services} == {
-            name: [{"verify": False, "use_ssl": False}] for name in services
+        assert created == {
+            name: [{"verify": False, "use_ssl": False}] for name in ("sts", "athena", "s3", "glue")
         }
 
     def test_internal_cursor_leaves_out_default_cursor_options(self):
