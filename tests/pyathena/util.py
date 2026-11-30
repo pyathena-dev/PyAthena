@@ -64,7 +64,7 @@ from pyathena.glue import GlueMetadataClient
 from pyathena.model import AthenaCalculationExecutionStatus, AthenaQueryExecution
 from pyathena.spark.common import SparkBaseCursor
 from pyathena.util import RetryConfig, override
-from tests import ASYNC_SQLALCHEMY_CONNECTION_STRING, ENV, SQLALCHEMY_CONNECTION_STRING
+from tests import ENV, SQLALCHEMY_CONNECTION_STRING
 
 _queries = Environment(
     loader=FileSystemLoader(Path(__file__).parents[1].resolve() / "resources" / "queries")
@@ -1003,12 +1003,10 @@ ENGINE_OPTIONS = frozenset(
 )
 
 
-def _engine_url(connection_string: str, driver: str, options: dict[str, Any]) -> URL:
-    """Build the URL of an engine helper from a connection string of ``tests``.
+def _engine_url(driver: str, options: dict[str, Any]) -> URL:
+    """Build the URL of an engine helper from ``SQLALCHEMY_CONNECTION_STRING``.
 
     Args:
-        connection_string: ``SQLALCHEMY_CONNECTION_STRING`` or
-            ``ASYNC_SQLALCHEMY_CONNECTION_STRING``.
         driver: The driver, such as ``rest`` or ``aiopandas``.
         options: Connection options from ``ENGINE_OPTIONS``, with plain values
             that the URL query encodes, such as ``"col_1,col_2"``.
@@ -1022,7 +1020,7 @@ def _engine_url(connection_string: str, driver: str, options: dict[str, Any]) ->
     if unknown := sorted(options.keys() - ENGINE_OPTIONS):
         raise TypeError(f"Unknown engine options: {', '.join(unknown)}")
     url = make_url(
-        connection_string.format(
+        SQLALCHEMY_CONNECTION_STRING.format(
             region_name=ENV.region_name,
             schema_name=ENV.schema,
             s3_staging_dir=ENV.s3_staging_dir,
@@ -1047,7 +1045,7 @@ def create_test_engine(driver: str = "rest", **options: Any) -> Engine:
     Raises:
         TypeError: If an option is not in ``ENGINE_OPTIONS``.
     """
-    return create_engine(_engine_url(SQLALCHEMY_CONNECTION_STRING, driver, options))
+    return create_engine(_engine_url(driver, options))
 
 
 def create_async_test_engine(driver: str = "aiorest", **options: Any) -> AsyncEngine:
@@ -1063,7 +1061,7 @@ def create_async_test_engine(driver: str = "aiorest", **options: Any) -> AsyncEn
     Raises:
         TypeError: If an option is not in ``ENGINE_OPTIONS``.
     """
-    return create_async_engine(_engine_url(ASYNC_SQLALCHEMY_CONNECTION_STRING, driver, options))
+    return create_async_engine(_engine_url(driver, options))
 
 
 def placeholder_connection(connection_class=Connection, **kwargs):
