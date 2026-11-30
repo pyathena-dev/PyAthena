@@ -5,13 +5,18 @@
 #
 # SPDX-License-Identifier: MIT
 
+import warnings
+
 import pytest
 from sqlalchemy import (
     Integer,
     String,
+    column,
+    exc,
 )
 from sqlalchemy.sql import sqltypes
 
+from pyathena.sqlalchemy.base import AthenaDialect
 from pyathena.sqlalchemy.types import AthenaStruct
 
 
@@ -26,3 +31,21 @@ class TestAthenaStruct:
         assert isinstance(struct_type.fields["name"], sqltypes.String)
         assert isinstance(struct_type.fields["age"], sqltypes.Integer)
         assert isinstance(struct_type.fields["active"], sqltypes.String)
+
+    @pytest.mark.parametrize(
+        ("operate", "expected"),
+        [
+            (lambda c, d: c.is_(None), "c IS NULL"),
+            (lambda c, d: c == d, "c = d"),
+            (lambda c, d: c < d, "c < d"),
+        ],
+    )
+    def test_supported_operators_do_not_warn(self, operate, expected):
+        # SQLAlchemy 2.1 warns, when the expression is built, about an operator
+        # outside the operator classes of the type.
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", exc.SADeprecationWarning)
+            expression = operate(
+                column("c", AthenaStruct(("x", Integer))), column("d", AthenaStruct(("x", Integer)))
+            )
+        assert str(expression.compile(dialect=AthenaDialect())) == expected
