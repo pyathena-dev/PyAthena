@@ -1817,7 +1817,8 @@ class TestS3Executor:
     def test_map_raises_items_error_after_failure(self):
         # GH-1472: an error raised by iterating the items is raised, as an
         # interrupt of the waiting thread is, also when the failure of a
-        # call has stopped the batch while the next item was being taken.
+        # call has stopped the batch while the next item was being taken,
+        # with that failure as its context (GH-1613).
         pool = S3ThreadPool(1)
         taking = threading.Event()
         recorded = threading.Event()
@@ -1842,9 +1843,10 @@ class TestS3Executor:
         try:
             with (
                 mock.patch.object(_S3Batch, "_record", recording),
-                pytest.raises(LookupError, match="items"),
+                pytest.raises(LookupError, match="items") as info,
             ):
                 call_bounded(pool.map, call, items())
+            assert isinstance(info.value.__context__, ValueError)
         finally:
             pool.shutdown()
 
@@ -2245,7 +2247,7 @@ class TestS3Executor:
             both_started.wait()
             if i == 0:
                 raise ValueError(i)
-            release.wait(EVENT_TIMEOUT)
+            assert release.wait(EVENT_TIMEOUT)
             ended.append(i)
             return i
 
@@ -2302,7 +2304,7 @@ class TestS3Executor:
             both_started.wait()
             if i == 0:
                 raise ValueError(i)
-            release.wait(EVENT_TIMEOUT)
+            assert release.wait(EVENT_TIMEOUT)
             ended.append(i)
             return i
 
