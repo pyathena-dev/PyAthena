@@ -34,6 +34,7 @@ from pyathena.filesystem.s3_object import (
     S3Bucket,
     S3CommonPrefix,
     S3CopyObject,
+    S3DeletedObject,
     S3DeleteError,
     S3DeleteObject,
     S3DeleteResult,
@@ -183,7 +184,16 @@ class TestS3Core:
     @pytest.mark.usefixtures("isolated_aws_config")
     @pytest.mark.parametrize("bound", [False, True], ids=["request", "partial"])
     @pytest.mark.parametrize("seekable", [True, False], ids=["seekable", "unseekable"])
-    def test_call_retries_stream_body(self, seekable, bound):
+    @pytest.mark.parametrize(
+        ("method_name", "payload", "params"),
+        [
+            ("put_object", "Body", {}),
+            # GH-1522: the streamed payload of the operation, whatever its name.
+            ("put_object_annotation", "AnnotationPayload", {"AnnotationName": "a"}),
+        ],
+        ids=["body", "annotation_payload"],
+    )
+    def test_call_retries_stream_body(self, method_name, payload, params, seekable, bound):
         # GH-1375: each attempt of the policy sends a stream body, given to the
         # call or bound by a partial, from where the call found it, after the
         # previous attempt has read it to its end; a stream that cannot seek
@@ -213,15 +223,17 @@ class TestS3Core:
                 return AWSResponse(request.url, 500, {}, RawBody(error))
             return AWSResponse(request.url, 200, {"ETag": '"e"'}, RawBody(b""))
 
-        client.meta.events.register("before-send.s3.PutObject", send)
+        operation = client.meta.method_to_api_mapping[method_name]
+        client.meta.events.register(f"before-send.s3.{operation}", send)
         core = S3Core(client, retry_config=RetryConfig(attempt=2, multiplier=0))
         body = io.BytesIO(b"--data") if seekable else _UnseekableStream(b"--data")
         body.read(2)
+        request = {"Bucket": "bucket", "Key": "key", payload: body, **params}
         if bound:
-            method = functools.partial(client.put_object, Bucket="bucket", Key="key", Body=body)
+            method = functools.partial(getattr(client, method_name), **request)
             request = {}
         else:
-            method, request = "put_object", {"Bucket": "bucket", "Key": "key", "Body": body}
+            method = method_name
         if seekable:
             core.call(method, **request)
             assert sent == [b"data", b"data"]
@@ -372,11 +384,26 @@ class TestS3Core:
         ) == ("GOVERNANCE", MODIFIED, "ON")
 
     def test_head_bucket(self):
+        # GH-1527: the bucket keeps the fields that HeadBucket returns.
         core, stubber = _make_core()
-        stubber.add_response("head_bucket", {"BucketRegion": "us-west-2"}, {"Bucket": "bucket"})
+        response = {
+            "BucketRegion": "us-west-2",
+            "BucketArn": "arn:aws:s3:::bucket",
+            "BucketLocationType": "AvailabilityZone",
+            "BucketLocationName": "usw2-az1",
+            "AccessPointAlias": False,
+        }
+        stubber.add_response("head_bucket", response, {"Bucket": "bucket"})
         stubber.add_client_error("head_bucket", service_error_code="404", http_status_code=404)
         with stubber:
-            assert core.head_bucket("bucket") == S3Bucket("bucket", bucket_region="us-west-2")
+            assert core.head_bucket("bucket") == S3Bucket(
+                "bucket",
+                bucket_region="us-west-2",
+                bucket_arn="arn:aws:s3:::bucket",
+                bucket_location_type="AvailabilityZone",
+                bucket_location_name="usw2-az1",
+                access_point_alias=False,
+            )
             with pytest.raises(FileNotFoundError):
                 core.head_bucket("bucket")
 
@@ -835,7 +862,14 @@ class TestS3Core:
         stubber.add_response(
             "list_buckets",
             {
-                "Buckets": [{"Name": "a", "CreationDate": MODIFIED, "BucketRegion": "us-east-1"}],
+                "Buckets": [
+                    {
+                        "Name": "a",
+                        "CreationDate": MODIFIED,
+                        "BucketRegion": "us-east-1",
+                        "BucketArn": "arn:aws:s3:::a",
+                    }
+                ],
                 "ContinuationToken": "t1",
             },
             {},
@@ -848,7 +882,14 @@ class TestS3Core:
         stubber.assert_no_pending_responses()
         assert pages == [
             S3ListBucketsPage(
-                buckets=(S3Bucket("a", creation_date=MODIFIED, bucket_region="us-east-1"),),
+                buckets=(
+                    S3Bucket(
+                        "a",
+                        creation_date=MODIFIED,
+                        bucket_region="us-east-1",
+                        bucket_arn="arn:aws:s3:::a",
+                    ),
+                ),
                 continuation_token="t1",
             ),
             S3ListBucketsPage(buckets=(S3Bucket("b"),)),
@@ -905,16 +946,9 @@ class TestS3Core:
             assert core.list_multipart_uploads_page("bucket", prefix=prefix).uploads == ()
         stubber.assert_no_pending_responses()
 
-    @pytest.mark.parametrize(
-        "markers",
-        [
-            {},
-            {"NextKeyMarker": "a"},
-            {"NextUploadIdMarker": "u1"},
-        ],
-    )
+    @pytest.mark.parametrize("markers", [{}, {"NextUploadIdMarker": "u1"}])
     def test_list_multipart_uploads_stops_without_markers(self, markers):
-        # A truncated page without both next markers is the last one.
+        # A truncated page without a next key marker is the last one.
         core, stubber = _make_core()
         stubber.add_response(
             "list_multipart_uploads",
@@ -923,6 +957,57 @@ class TestS3Core:
         )
         with stubber:
             assert len(list(core.list_multipart_uploads("bucket", prefix="k"))) == 1
+        stubber.assert_no_pending_responses()
+
+    def test_list_multipart_uploads_key_marker_only(self):
+        # GH-1527: a directory bucket pages with NextKeyMarker alone, which
+        # the next request sends without an upload ID marker.
+        core, stubber = _make_core()
+        stubber.add_response(
+            "list_multipart_uploads",
+            {"IsTruncated": True, "NextKeyMarker": "a/1"},
+            {"Bucket": "bucket--usw2-az1--x-s3", "Prefix": "a/"},
+        )
+        stubber.add_response(
+            "list_multipart_uploads",
+            {"IsTruncated": False},
+            {"Bucket": "bucket--usw2-az1--x-s3", "Prefix": "a/", "KeyMarker": "a/1"},
+        )
+        with stubber:
+            pages = list(core.list_multipart_uploads("bucket--usw2-az1--x-s3", prefix="a/"))
+        assert len(pages) == 2
+        stubber.assert_no_pending_responses()
+
+    @pytest.mark.parametrize("given_to", ["call", "core"])
+    def test_list_object_versions_sends_decoded_key_marker(self, given_to):
+        # GH-1527: with an explicit EncodingType="url", given to the call or
+        # in the core's request_kwargs, S3 encodes the next key marker as it
+        # encodes the keys, and botocore leaves it encoded; the next request
+        # sends the key itself.
+        if given_to == "core":
+            core, stubber = _make_core(request_kwargs={"EncodingType": "url"})
+            params = {}
+        else:
+            core, stubber = _make_core()
+            params = {"EncodingType": "url"}
+        stubber.add_response(
+            "list_object_versions",
+            {"IsTruncated": True, "NextKeyMarker": "a%20b%2B%25", "NextVersionIdMarker": "v1"},
+            {"Bucket": "bucket", "Prefix": "", "EncodingType": "url"},
+        )
+        stubber.add_response(
+            "list_object_versions",
+            {"IsTruncated": False},
+            {
+                "Bucket": "bucket",
+                "Prefix": "",
+                "EncodingType": "url",
+                "KeyMarker": "a b+%",
+                "VersionIdMarker": "v1",
+            },
+        )
+        with stubber:
+            assert len(list(core.list_object_versions("bucket", **params))) == 2
         stubber.assert_no_pending_responses()
 
     def test_list_multipart_uploads_from_markers(self):
@@ -1002,12 +1087,14 @@ class TestS3Core:
         )
         with stubber:
             result = core.delete_objects(batch, ExpectedBucketOwner="111122223333")
-        # A 200 response with errors is a result, not an exception.
+        # A 200 response with errors is a result, not an exception. GH-1527:
+        # the deleted objects keep their delete marker fields.
         assert result == S3DeleteResult(
             "bucket",
             deleted=(S3Path("bucket", "a"),),
             errors=(S3DeleteError(S3Path("bucket", "b", "v1"), "AccessDenied", "Denied"),),
         )
+        assert result.deleted_objects == (S3DeletedObject(S3Path("bucket", "a"), True, "m1"),)
 
     def test_delete_objects_quiet(self):
         core, stubber = _make_core()
@@ -1511,8 +1598,15 @@ class TestS3Core:
     )
     @pytest.mark.parametrize("size", [0, S3Core.MULTIPART_UPLOAD_MAX_PART_SIZE + 1])
     def test_plan_multipart_copy_source_version(self, version_id, head_version_id, expected, size):
+        # GH-1522: a source that has no version to pin is copied on the
+        # condition of the ETag that HeadObject reported, so that a source
+        # replaced during the copy fails it instead of mixing two objects.
         core, stubber = _make_core()
-        self._stub_head(stubber, {"ContentLength": size, "VersionId": head_version_id}, version_id)
+        self._stub_head(
+            stubber,
+            {"ContentLength": size, "VersionId": head_version_id, "ETag": '"e"'},
+            version_id,
+        )
         with stubber:
             plan = core.plan_multipart_copy(
                 S3Path("bucket", "src", version_id),
@@ -1524,6 +1618,43 @@ class TestS3Core:
         stubber.assert_no_pending_responses()
         assert plan.source == S3Path("bucket", "src", expected)
         assert plan.fits_single_request is (size == 0)
+        pinned = expected not in (None, "null")
+        assert plan.part_params == ({} if size == 0 or pinned else {"CopySourceIfMatch": '"e"'})
+
+    @pytest.mark.parametrize("given_by", ["params", "request_kwargs"])
+    @pytest.mark.parametrize(
+        ("condition", "added"),
+        [
+            ({"CopySourceIfMatch": '"given"'}, {}),
+            # S3 ignores CopySourceIfUnmodifiedSince when CopySourceIfMatch
+            # holds, so it is not combined with the ETag condition,
+            ({"CopySourceIfUnmodifiedSince": MODIFIED}, {}),
+            # unlike the conditions that it does not override.
+            ({"CopySourceIfNoneMatch": '"other"'}, {"CopySourceIfMatch": '"e"'}),
+            ({"CopySourceIfModifiedSince": MODIFIED}, {"CopySourceIfMatch": '"e"'}),
+        ],
+    )
+    def test_plan_multipart_copy_source_condition(self, condition, added, given_by):
+        # GH-1522: a condition given for the source, with the copy or as a
+        # default of the core, is sent as given, with the ETag condition of an
+        # unversioned source unless S3 would let one override the other.
+        core, stubber = _make_core(
+            request_kwargs=condition if given_by == "request_kwargs" else None
+        )
+        self._stub_head(
+            stubber, {"ContentLength": core.MULTIPART_UPLOAD_MAX_PART_SIZE + 1, "ETag": '"e"'}
+        )
+        with stubber:
+            plan = core.plan_multipart_copy(
+                S3Path("bucket", "src"),
+                S3Path("bucket", "dst"),
+                MetadataDirective="REPLACE",
+                TaggingDirective="REPLACE",
+                AnnotationDirective="EXCLUDE",
+                **(condition if given_by == "params" else {}),
+            )
+        stubber.assert_no_pending_responses()
+        assert plan.part_params == {**(condition if given_by == "params" else {}), **added}
 
     @pytest.mark.parametrize("size", [0, S3Core.MULTIPART_UPLOAD_MAX_PART_SIZE])
     def test_plan_multipart_copy_fits_single_request(self, size):
@@ -2063,3 +2194,20 @@ class TestS3DeleteBatch:
 def test_models_importable_from_s3_core(name):
     # GH-1383: the response models moved to s3_object keep their names here.
     assert getattr(s3_core, name) is getattr(s3_object, name)
+
+
+def test_multipart_copy_plan_repr_leaves_out_parameters():
+    # GH-1527: the representation, which logs may show, leaves out the
+    # request parameters, which can hold customer-provided keys.
+    params = {"SSECustomerKey": "secret-key", "CopySourceSSECustomerKey": "secret-source-key"}
+    plan = S3MultipartCopyPlan(
+        S3Path("bucket", "source"),
+        S3Path("bucket", "destination"),
+        10,
+        create_params=params,
+        part_params=params,
+        complete_params=params,
+        abort_params=params,
+    )
+    assert "secret" not in repr(plan)
+    assert plan.part_params == params

@@ -120,6 +120,12 @@ S3 Objects
 .. autoclass:: pyathena.filesystem.s3_object.S3ObjectSummary
    :members:
 
+.. autoclass:: pyathena.filesystem.s3_object.S3RestoreStatus
+   :members:
+
+.. autoclass:: pyathena.filesystem.s3_object.S3Owner
+   :members:
+
 .. autoclass:: pyathena.filesystem.s3_object.S3CommonPrefix
    :members:
 
@@ -159,13 +165,19 @@ S3 Operation Results
 .. autoclass:: pyathena.filesystem.s3_object.S3DeleteObject
    :members:
 
-.. autoclass:: pyathena.filesystem.s3_object.S3DeleteBatch
-   :members:
-
 .. autoclass:: pyathena.filesystem.s3_object.S3DeleteResult
    :members:
 
+.. autoclass:: pyathena.filesystem.s3_object.S3DeletedObject
+   :members:
+
 .. autoclass:: pyathena.filesystem.s3_object.S3DeleteError
+   :members:
+
+S3 Requests
+-----------
+
+.. autoclass:: pyathena.filesystem.s3_object.S3DeleteBatch
    :members:
 
 Multipart Writer

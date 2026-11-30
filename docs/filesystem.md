@@ -212,7 +212,9 @@ The requests that the files and operations of a filesystem run in parallel (rang
 reads, parts, part copies, the ACLs of a recursive `chmod`, the DeleteObjects batches of
 `rm`, and the aborts of `clear_multipart_uploads`) share one request pool of the
 filesystem, with `max_workers` threads. Each file or operation runs at most its own
-`max_workers` requests at once in that pool. The `max_workers` of the filesystem
+`max_workers` requests at once in that pool. A request submitted from a thread of the
+pool runs in that thread without counting toward the limit, so that the thread does not
+wait for a place that it holds. The `max_workers` of the filesystem
 defaults to the `max_pool_connections` of its S3 client: 10 unless configured, or that
 of the given `client`, such as the client of the connection. A client that the
 filesystem builds takes its `max_pool_connections` from `max_workers` unless
@@ -311,7 +313,9 @@ use parts large enough to stay within the limit.
 `cp` copies an object larger than 5 GiB with a multipart upload instead of a single
 CopyObject request, with the same result as CopyObject. If HeadObject reports a size
 of at most 5 GiB when the copy starts, for example because the size that `cp` found
-came from a cached listing, the object is copied with CopyObject instead. CopyObject parameters given as
+came from a cached listing, the object is copied with CopyObject instead. If CopyObject
+rejects a source with `InvalidRequest` because it has grown past 5 GiB since its size
+was cached, `cp` looks it up again and copies it with a multipart upload. CopyObject parameters given as
 keyword arguments are sent to the multipart requests that accept them, such as
 `CopySourceIfMatch` to each part copy. With the default `COPY` value of
 `MetadataDirective`, `TaggingDirective`, and `AnnotationDirective`, the content headers
@@ -323,8 +327,13 @@ copying the annotations needs `s3:ListObjectAnnotations` and `s3:GetObjectAnnota
 the source and `s3:PutObjectAnnotation` on the destination. A source without a
 `?versionId=` suffix whose HeadObject reports a version ID other than `null` is copied
 from that version, which needs `s3:GetObjectVersion` and, to copy the tags,
-`s3:GetObjectVersionTagging` on the source. A `null` version is not pinned. The annotations are listed before anything is written and copied after the
-upload completes, so the destination exists without them until the last one is
+`s3:GetObjectVersionTagging` on the source. A source without a version, or with the
+`null` version, is copied on the condition of the ETag that HeadObject reported: each
+part copy is sent with `CopySourceIfMatch`, and a part copy that finds the source
+replaced fails the copy and aborts its multipart upload. A `CopySourceIfMatch` or
+`CopySourceIfUnmodifiedSince` given as a keyword argument is sent instead. The tags are
+read and the annotations listed before anything is written; each annotation is read from
+the source and copied after the upload completes, so the destination exists without them until the last one is
 written. If an annotation fails to copy, the error is raised and the destination is
 kept. A failed part copy aborts the multipart upload. So does an interrupt, or the
 cancellation of an `AioS3FileSystem` copy, including one by the shutdown of the event
@@ -333,7 +342,8 @@ CreateMultipartUpload request and the part copies in flight finish first, withou
 further attempt. The CompleteMultipartUpload request of an `AioS3FileSystem` copy
 also finishes first, with its retries; the requests of an `AioS3FileSystem` copy that
 have not started are cancelled. A further interrupt
-while the CreateMultipartUpload request is waited for is ignored. One while the part
+while the CreateMultipartUpload request is waited for does not stop that wait, and it is
+raised once the upload is aborted. One while the part
 copies are waited for or the upload is aborted stops the cleanup, and the upload ID is
 logged.
 
@@ -444,7 +454,9 @@ the existing object was read or copied. The appended object keeps the attributes
 existing object that neither the call nor the `s3_additional_kwargs` of the filesystem
 give: its system-defined metadata, such as `ContentType`, its user-defined metadata, its
 storage class, and its encryption, unless they give any encryption parameter, such as
-`ServerSideEncryption`. It does not keep the object lock of the existing object. A key that is only a prefix of other keys has no object: reading it raises
+`ServerSideEncryption`. It does not keep the object lock of the existing object, nor an
+`Expires` value that botocore cannot parse as a date, which `S3Metadata.expires_string`
+holds, since botocore sends `Expires` as a date. A key that is only a prefix of other keys has no object: reading it raises
 `FileNotFoundError`, and appending, exclusive creation (`"xb"`), and `pipe`/`put` with
 `mode="create"` write a new object.
 
@@ -555,8 +567,9 @@ to 24 times before the operation raises the error, or up to 40 times with botoco
 earlier than 1.44.0. The waits of the policy, which add up to 127 seconds plus jitter,
 come on top of botocore's own.
 
-A request body given as a stream, such as `S3Core.put_object(path, Body=file)`, is sent
-from the position where the call found it on each attempt of the policy. A stream whose
+A request body given as a stream, such as `S3Core.put_object(path, Body=file)` or the
+`AnnotationPayload` of a PutObjectAnnotation sent with `S3Core.call()`, is sent from
+the position where the call found it on each attempt of the policy. A stream whose
 position cannot be read with `tell()` and restored with `seek()` is sent without the
 retries of the policy.
 
@@ -592,8 +605,8 @@ time. The copy keeps the system-defined metadata (such as `ContentType` and
 key of the object; parameters given in `copy_kwargs` take precedence over them, and any
 encryption parameter replaces all of the kept encryption settings. HeadObject does not
 return the KMS encryption context, so pass it in `copy_kwargs` together with the other
-encryption parameters. An `Expires` value that botocore cannot parse as a date is not
-kept. A path with a `?versionId=` suffix raises `ValueError`, since the metadata of an
+encryption parameters. An `Expires` value that botocore cannot parse as a date, which
+`S3Metadata.expires_string` holds, is not kept. A path with a `?versionId=` suffix raises `ValueError`, since the metadata of an
 existing version cannot be changed.
 
 ## Multipart upload management
@@ -859,7 +872,9 @@ not have a version ID. The copy retains the content headers (`CacheControl`,
 `WebsiteRedirectLocation`, `StorageClass`, and the `ServerSideEncryption`,
 `SSEKMSKeyId` and `BucketKeyEnabled` of the object. Additional CopyObject parameters
 take precedence over the retained fields, and any encryption parameter replaces all of
-the retained encryption fields. It returns the `S3CopyObject` of the copy.
+the retained encryption fields. An `Expires` value that botocore cannot parse as a date,
+which `S3Metadata.expires_string` holds, is not retained. It returns the `S3CopyObject`
+of the copy.
 
 ```python
 path = S3Path.parse("s3://YOUR_S3_BUCKET/path/to/object")
@@ -927,7 +942,7 @@ except BaseException:
 ```
 
 `iter_parts()` consumes a blocking binary stream from its current position and produces numbered part bodies without sending requests.
-It merges a short tail into the preceding block and splits the result if it reaches the maximum part size.
+It merges a short tail into the preceding block and splits the result if it exceeds the maximum part size.
 A stream shorter than the minimum part size must be the final part.
 `iter_copy_parts(size)` produces numbered source ranges for copying an existing object before appending data.
 A source smaller than the minimum part size must be the final part; `S3File` reads a small existing object into its buffer when appending.
@@ -941,9 +956,10 @@ The writer does not invalidate the filesystem cache; call `fs.invalidate_cache()
 
 When an `S3File` wait for multipart creation is interrupted, it waits for any creation that has already started and recovers the successful response before aborting.
 It drops the buffer and closes the file before waiting, so a later close cannot upload the interrupted write, and a deferred commit raises `S3MultipartStateError`.
-It suppresses Ctrl-C during the blocking recovery wait and re-raises the original error when cleanup finishes.
+A Ctrl-C during the blocking recovery wait does not stop it; it is raised once the upload is aborted, and otherwise the original error is re-raised.
 An additional interruption outside that wait can stop cleanup; once the upload identity is known, `discard()` can retry the abort.
 An abort failure retains the upload identity for `discard()` to retry.
+An abort answered with `NoSuchUpload` discards the write, since the upload no longer exists; after a completion that took effect although it failed, such as one whose response was lost, the object holds the written data.
 A failed multipart `commit()` also closes the file without its buffered data and aborts the upload; a later `commit()` raises `S3MultipartStateError`.
 Cancelling an async buffered write through `asyncio.to_thread` still allows its writer thread to finish.
 
@@ -962,7 +978,8 @@ make before uploading.
 `copy_object()` copies an object with one CopyObject request, which accepts objects
 up to `MULTIPART_UPLOAD_MAX_PART_SIZE`. For a larger object, `plan_multipart_copy()`
 reads the source and returns an `S3MultipartCopyPlan`: the version to copy, the byte
-ranges of the parts, the parameters of each multipart upload request, and the
+ranges of the parts, the parameters of each multipart upload request (with
+`CopySourceIfMatch` on the ETag of a source without a version to pin), and the
 annotations to copy, so that the multipart upload writes the metadata, tags and
 annotations that CopyObject would. It sends HeadObject, then GetObjectTagging and
 ListObjectAnnotations unless the directives or the source exclude them, and writes

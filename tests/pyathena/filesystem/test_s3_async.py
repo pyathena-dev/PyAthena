@@ -9,6 +9,7 @@ import gzip
 import io
 import os
 import pickle
+import sys
 import threading
 import time
 import traceback
@@ -21,6 +22,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 import boto3
+import botocore.exceptions
 import pytest
 from botocore.stub import Stubber
 from fsspec import config as fsspec_config
@@ -36,6 +38,7 @@ from pyathena.filesystem.s3_async import (
     _S3TransactionWrite,
 )
 from pyathena.filesystem.s3_core import S3Core, S3MultipartCopyPlan
+from pyathena.filesystem.s3_errors import S3ClientError
 from pyathena.filesystem.s3_executor import S3ThreadPool, _S3PoolScope
 from pyathena.filesystem.s3_object import (
     S3Metadata,
@@ -126,6 +129,53 @@ def release_blocked_waits():
 
 @pytest.mark.usefixtures("release_blocked_waits")
 class TestAioS3FileSystem:
+    @pytest.mark.parametrize(
+        ("bucket", "evicted"), [("b--usw2-az1--x-s3", True), ("bucket", False)]
+    )
+    async def test_upload_invalidates_directory_bucket_listing(self, bucket, evicted):
+        # GH-1527: as TestS3FileSystem.test_upload_invalidates_directory_bucket_listing,
+        # the async file invalidates the listings above its upload in a
+        # directory bucket once the creation has succeeded and once the abort
+        # after a failed commit has been sent.
+        fs = AioS3FileSystem(
+            key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
+        )
+        fs.core.MULTIPART_UPLOAD_MIN_PART_SIZE = 4
+        fs.core.MULTIPART_UPLOAD_MAX_PART_SIZE = 8
+        cache = fs._sync_fs._listing_cache
+        listing = [S3Object.directory(bucket, "dir/upload")]
+
+        def call(method, **request):
+            if method.__name__ == "create_multipart_upload":
+                return {"Bucket": bucket, "Key": request["Key"], "UploadId": "u1"}
+            if method.__name__ == "upload_part":
+                return {"ETag": '"e"'}
+            if method.__name__ == "complete_multipart_upload":
+                raise PermissionError("Access Denied")
+            return {}
+
+        fs.core.call = mock.MagicMock(side_effect=call)
+        cache.put_listing(f"{bucket}/dir", "/", listing)
+        evictions = []
+
+        async def write_and_fail():
+            file = await fs.open_async(f"s3://{bucket}/dir/upload/key", "wb", block_size=4)
+            await file.write(b"abcdefgh")
+            await file.flush()
+            evictions.append(cache.get_listing(f"{bucket}/dir", "/") is None)
+            cache.put_listing(f"{bucket}/dir", "/", listing)
+            with pytest.raises(PermissionError):
+                await file.close()
+            evictions.append(cache.get_listing(f"{bucket}/dir", "/") is None)
+
+        await await_bounded(write_and_fail())
+        assert evictions == [evicted, evicted]
+        assert [
+            c.kwargs["UploadId"]
+            for c in fs.core.call.call_args_list
+            if c.args[0].__name__ == "abort_multipart_upload"
+        ] == ["u1"]
+
     @staticmethod
     async def _multipart_copy(release, fs=None, **kwargs):
         # max_workers=1 runs the stubbed requests in a deterministic order.
@@ -289,6 +339,42 @@ class TestAioS3FileSystem:
         with pytest.raises(PermissionError):
             await fs._cp_file("s3://bucket/src", "s3://bucket/dst")
         assert cache.get_lookup(S3Path("bucket", "dst"), {}) is None
+
+    @pytest.mark.asyncio
+    async def test_cp_file_source_outgrown(self):
+        # GH-1522: see TestS3FileSystem.test_cp_file_source_outgrown; the async
+        # copy has its own CopyObject branch.
+        fs = AioS3FileSystem(client=mock_client(), skip_instance_cache=True)
+        sizes = [1, S3Core.MULTIPART_UPLOAD_MAX_PART_SIZE + 1]
+        fs._sync_fs._info_entry = mock.MagicMock(
+            side_effect=[
+                S3Object(
+                    init={"ContentLength": size},
+                    type=S3ObjectType.S3_OBJECT_TYPE_FILE,
+                    bucket="bucket",
+                    key="src",
+                )
+                for size in sizes
+            ]
+        )
+        error = botocore.exceptions.ClientError(
+            {"Error": {"Code": "InvalidRequest", "Message": "x"}, "ResponseMetadata": {}},
+            "CopyObject",
+        )
+
+        def copy_object(*args, **kwargs):
+            raise S3ClientError(error).os_error from error
+
+        fs._sync_fs.core.copy_object = mock.MagicMock(side_effect=copy_object)
+        fs._copy_object_with_multipart_upload = mock.AsyncMock()
+
+        await fs._cp_file("s3://bucket/src", "s3://bucket/dst")
+        fs._copy_object_with_multipart_upload.assert_awaited_once_with(
+            S3Path("bucket", "src"), S3Path("bucket", "dst"), max_workers=None, block_size=None
+        )
+        assert fs._sync_fs._info_entry.call_args_list[1] == mock.call(
+            S3Path("bucket", "src"), refresh=True
+        )
 
     @pytest.mark.asyncio
     async def test_copy_object_with_multipart_upload_max_workers(self):
@@ -868,6 +954,68 @@ class TestAioS3FileSystem:
         assert list(fs.walk("s3://bucket/missing")) == [("bucket/missing", [], [])]
 
     @pytest.mark.asyncio
+    async def test_walk_skips_directories_removed_from_the_names(self):
+        # GH-1519: as in fsspec, a directory that the caller removes from the
+        # names of a directory yielded before those below it is not walked.
+        fs = AioS3FileSystem(
+            key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
+        )
+        _, requests = serve_s3_keys(fs._sync_fs, {"a/b/x", "a/c/y"})
+        steps = []
+        async for step in fs._walk("s3://bucket/a"):
+            steps.append(step)
+            if step[0] == "bucket/a":
+                step[1].remove("b")
+        assert steps == [("bucket/a", ["c"], []), ("bucket/a/c", [], ["y"])]
+        assert [r["Prefix"] for _, r in requests] == ["a/", "a/c/"]
+
+    @pytest.mark.parametrize(
+        ("path", "kwargs", "expected"),
+        [
+            pytest.param(
+                "s3://bucket/missing",
+                {"yield_failed": False},
+                [("bucket/missing", [], [])],
+                id="yield_failed",
+            ),
+            pytest.param(
+                "s3://bucket/a", {"directory": "x"}, [("bucket/a", [], ["x"])], id="directory"
+            ),
+        ],
+    )
+    @pytest.mark.asyncio
+    async def test_walk_ignores_other_keyword_arguments(self, path, kwargs, expected):
+        # GH-1519: as S3FileSystem.walk() does, in both forms.
+        fs = AioS3FileSystem(
+            key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
+        )
+        serve_s3_keys(fs._sync_fs, {"a/x"})
+        assert [step async for step in fs._walk(path, **kwargs)] == expected
+        assert list(fs.walk(path, **kwargs)) == expected
+
+    @pytest.mark.asyncio
+    async def test_walk_calls_on_error_while_handling_the_error(self):
+        # GH-1519: as in fsspec, so that the error is also the one that is
+        # handled, which a bare raise in on_error raises again.
+        fs = AioS3FileSystem(
+            key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
+        )
+        serve_s3_keys(fs._sync_fs, set())
+        seen = []
+
+        def on_error(e):
+            seen.append((e, sys.exc_info()[1]))
+
+        assert [s async for s in fs._walk("s3://bucket/missing", on_error=on_error)] == [
+            ("bucket/missing", [], [])
+        ]
+        assert list(fs.walk("s3://bucket/missing", on_error=on_error)) == [
+            ("bucket/missing", [], [])
+        ]
+        assert len(seen) == 2
+        assert all(isinstance(e, FileNotFoundError) and handled is e for e, handled in seen)
+
+    @pytest.mark.asyncio
     async def test_walk_reports_errors_in_the_event_loop(self):
         # GH-1401: as in fsspec, _walk() calls on_error in the event loop.
         fs = AioS3FileSystem(
@@ -931,9 +1079,10 @@ class TestAioS3FileSystem:
                 id="cat",
             ),
             pytest.param(
-                lambda fs: fs._du("s3://bucket/a"),
-                4,
-                [("head_object", "a/x", None), ("head_object", "a/x?versionId=v1", None)],
+                # GH-1519: the sizes are those of the listed keys, with no lookup.
+                lambda fs: fs._du("s3://bucket/a", total=False),
+                {"bucket/a/x": 2, "bucket/a/x?versionId=v1": 2},
+                [],
                 id="du",
             ),
         ],
@@ -1305,32 +1454,6 @@ class TestAioS3FileSystem:
         # The waiting wrapper was cancelled, and waited for, before _put() raised.
         assert stopped == ["bucket/up/x"]
         assert store == set()
-
-    @pytest.mark.asyncio
-    async def test_du_cancellation_sends_no_further_lookup(self):
-        # GH-1402: as fsspec's _du(), the lookups of the found entries are
-        # awaited one by one, so a cancellation during one sends no other.
-        fs = AioS3FileSystem(
-            key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
-        )
-        _, requests = serve_s3_keys(fs._sync_fs, {"a/x", "a/y"})
-        serve = fs._sync_fs._core.call
-        started, release = threading.Event(), threading.Event()
-
-        def call(method, **request):
-            if getattr(method, "__name__", "") == "head_object" and not started.is_set():
-                started.set()
-                release.wait(EVENT_TIMEOUT)
-            return serve(method, **request)
-
-        fs.core.call = call
-        task = asyncio.ensure_future(fs._du("s3://bucket/a"))
-        assert await asyncio.to_thread(started.wait, EVENT_TIMEOUT)
-        task.cancel()
-        release.set()
-        with pytest.raises(asyncio.CancelledError):
-            await await_bounded(task)
-        assert [name for name, _ in requests].count("head_object") == 1
 
     @pytest.mark.parametrize("path", ["s3://bucket/dir", None])
     def test_invalidate_cache(self, path):
@@ -1971,6 +2094,45 @@ class TestAioS3FileSystem:
                 fs._copy_object_with_multipart_upload(plan.source, plan.destination)
             )
         assert operation.calls == 1
+
+    @pytest.mark.asyncio
+    async def test_copy_object_with_multipart_upload_annotations_retry_after_stop(self):
+        # GH-1472: as in S3FileSystem, the annotations of a committed
+        # multipart copy are copied to the end also once an enclosing stop
+        # scope has stopped, retries included.
+        fs = AioS3FileSystem(client=mock_client(), skip_instance_cache=True)
+        sync_fs = fs._sync_fs
+        stop = threading.Event()
+        plan = S3MultipartCopyPlan(
+            source=S3Path("bucket", "src"),
+            destination=S3Path("bucket", "dst"),
+            size=1,
+            ranges=((0, 1),),
+            annotations=("a",),
+        )
+        sync_fs.core.plan_multipart_copy = mock.MagicMock(return_value=plan)
+        sync_fs.core.create_multipart_upload = mock.MagicMock(
+            return_value=S3MultipartUpload({"Bucket": "bucket", "Key": "dst", "UploadId": "id"})
+        )
+        sync_fs.core.upload_part_copy = mock.MagicMock(
+            side_effect=lambda **kw: SimpleNamespace(etag='"e"', part_number=kw["part_number"])
+        )
+
+        def complete(*args, **kwargs):
+            # The scope stops once the object is committed.
+            stop.set()
+            return SimpleNamespace(version_id="v1", etag='"e"')
+
+        sync_fs.core.complete_multipart_upload = mock.MagicMock(side_effect=complete)
+        operation = ThrottledOperation(failures=1, operation_name="PutObjectAnnotation")
+        sync_fs.core.copy_object_annotation = retried(
+            operation, RetryConfig(attempt=2, multiplier=0)
+        )
+        with stop_retries_on(stop):
+            await await_bounded(
+                fs._copy_object_with_multipart_upload(plan.source, plan.destination)
+            )
+        assert operation.calls == 2
 
     @pytest.mark.asyncio
     async def test_copy_object_with_multipart_upload_cancelled_annotation_copy(self):

@@ -17,7 +17,7 @@ import logging
 import os
 import threading
 import warnings
-from collections.abc import AsyncIterator, Awaitable, Callable, Iterable
+from collections.abc import Awaitable, Callable, Iterable
 from concurrent.futures import CancelledError, Future, wait
 from io import BytesIO
 from typing import IO, TYPE_CHECKING, Any, ClassVar, cast
@@ -51,7 +51,7 @@ from pyathena.filesystem.s3_object import (
     S3ObjectVersion,
 )
 from pyathena.filesystem.s3_path import S3Path
-from pyathena.filesystem.s3_retry import retries_stopped
+from pyathena.filesystem.s3_retry import retries_stopped, unstoppable_retries
 from pyathena.filesystem.s3_writer import _S3WriteSession, _S3WriteState
 from pyathena.filesystem.util import create_in_thread, override
 
@@ -1345,10 +1345,10 @@ class AioS3FileSystem(AsyncFileSystem):
     async def _du(self, path, total=True, maxdepth=None, **kwargs):
         """Return the sizes of the objects below a path, as fsspec's ``_du()`` does.
 
-        As fsspec does, looks up the entries that ``find()`` returns one at
-        a time, each in a thread of the filesystem, so that a cancellation
-        sends no further lookup of an entry. A listed entry is looked up by
-        its bucket and key, never by parsing its name.
+        Unlike fsspec, which looks up each path that ``find()`` returns, the
+        sizes are those of the entries that ``find()`` lists in a thread of
+        the filesystem, named as in :meth:`S3FileSystem.du`, with no further
+        request.
 
         Args:
             path: The path to search under.
@@ -1359,15 +1359,13 @@ class AioS3FileSystem(AsyncFileSystem):
             **kwargs: Additional arguments passed to ``find()``.
 
         Returns:
-            The total size, or the sizes by the names that ``info()`` gives.
+            The total size, or the sizes by name.
         """
-        found = await self._thread_pool.run(
-            self._sync_fs._find_paths, path, maxdepth=maxdepth, **kwargs
-        )
+        found = await self._thread_pool.run(self._sync_fs._find, path, maxdepth=maxdepth, **kwargs)
         sizes: dict[str, int] = {}
-        for _, target in found:
-            info = await self._thread_pool.run(self._sync_fs._info_entry, target)
-            sizes[info["name"]] = info["size"]
+        for entry in found:
+            name = entry.to_path().name
+            sizes[name] = sizes.get(name, 0) + entry["size"]
         return sum(sizes.values()) if total else sizes
 
     async def _cat_ranges(
@@ -1472,9 +1470,8 @@ class AioS3FileSystem(AsyncFileSystem):
 
         # Looked up with the parameters that authorize the access to the
         # source; see S3FileSystem._copy_file.
-        info1 = await self._thread_pool.run(
-            self._sync_fs._info_entry, path1, **self.core.copy_source_params(kwargs)
-        )
+        source_kwargs = self.core.copy_source_params(kwargs)
+        info1 = await self._thread_pool.run(self._sync_fs._info_entry, path1, **source_kwargs)
         if info1.get("type") == S3ObjectType.S3_OBJECT_TYPE_DIRECTORY:
             # Recursive copy() passes the directories too; see
             # S3FileSystem.cp_file.
@@ -1482,15 +1479,23 @@ class AioS3FileSystem(AsyncFileSystem):
         size1 = info1.get("size", 0)
         try:
             if size1 <= self.core.MULTIPART_UPLOAD_MAX_PART_SIZE:
-                await self._thread_pool.run(self.core.copy_object, source, destination, **kwargs)
-            else:
-                await self._copy_object_with_multipart_upload(
-                    source,
-                    destination,
-                    max_workers=max_workers,
-                    block_size=block_size,
-                    **kwargs,
-                )
+                try:
+                    await self._thread_pool.run(
+                        self.core.copy_object, source, destination, **kwargs
+                    )
+                    return True
+                except OSError as e:
+                    if not await self._thread_pool.run(
+                        self._sync_fs._copy_source_outgrown, e, source, source_kwargs
+                    ):
+                        raise
+            await self._copy_object_with_multipart_upload(
+                source,
+                destination,
+                max_workers=max_workers,
+                block_size=block_size,
+                **kwargs,
+            )
         finally:
             # See S3FileSystem._copy_file.
             self._sync_fs._invalidate(destination)
@@ -1620,19 +1625,22 @@ class AioS3FileSystem(AsyncFileSystem):
             await self._thread_pool.run_shielded(_abort)
             raise
 
-        # At most max_workers copies at once in the request pool.
-        await self._map_async(
-            lambda name: self.core.copy_object_annotation(
-                name,
-                plan.source,
-                plan.destination,
-                completed.version_id,
-                completed.etag,
-                **kwargs,
-            ),
-            plan.annotations,
-            max_workers=max_workers,
-        )
+        # At most max_workers copies at once in the request pool. The
+        # destination is committed, so, as in S3FileSystem, an enclosing stop
+        # scope does not stop its annotation copies.
+        with unstoppable_retries():
+            await self._map_async(
+                lambda name: self.core.copy_object_annotation(
+                    name,
+                    plan.source,
+                    plan.destination,
+                    completed.version_id,
+                    completed.etag,
+                    **kwargs,
+                ),
+                plan.annotations,
+                max_workers=max_workers,
+            )
 
     async def _find(
         self,
@@ -1684,18 +1692,13 @@ class AioS3FileSystem(AsyncFileSystem):
             on_error: ``"omit"``, ``"raise"``, or a callable that receives the
                 error of the listing of the path, as in
                 :meth:`S3FileSystem.walk`.
-            **kwargs: Additional arguments passed to ``ls()``.
+            **kwargs: As in :meth:`S3FileSystem.walk`.
 
         Yields:
             Tuples of a directory path, its directories, and its files.
         """
         yield from self._sync_fs._walk_tree(
-            self._strip_protocol(path),
-            maxdepth=maxdepth,
-            topdown=topdown,
-            on_error=on_error,
-            yield_failed=True,
-            **kwargs,
+            self._strip_protocol(path), maxdepth, topdown, on_error, True, kwargs
         )
 
     async def _walk(self, path, maxdepth=None, topdown=True, on_error="omit", **kwargs):
@@ -1717,7 +1720,7 @@ class AioS3FileSystem(AsyncFileSystem):
             on_error: ``"omit"``, ``"raise"``, or a callable that receives the
                 error of the listing of the path, as in
                 :meth:`S3FileSystem.walk`.
-            **kwargs: Additional arguments passed to ``ls()``.
+            **kwargs: As in :meth:`S3FileSystem.walk`.
 
         Yields:
             Tuples of a directory path, its directories, and its files.
@@ -1725,73 +1728,34 @@ class AioS3FileSystem(AsyncFileSystem):
         Raises:
             ValueError: If ``maxdepth`` is less than 1.
         """
-        async for step in self._walk_directory(
-            self._strip_protocol(path), None, maxdepth, topdown, on_error, **kwargs
-        ):
-            yield step
-
-    async def _walk_directory(
-        self,
-        path: str,
-        directory: S3Object | None,
-        maxdepth: int | None,
-        topdown: bool,
-        on_error: Any,
-        **kwargs,
-    ) -> AsyncIterator[tuple[str, Any, Any]]:
-        """Walk a path, or a listed directory by its key prefix, as :meth:`_walk` describes.
-
-        Args:
-            path: The path to walk, without the protocol, or the name of
-                ``directory``.
-            directory: The listed directory to walk, or None to list
-                ``path`` with ``ls()``.
-            maxdepth: Maximum number of levels to walk, at least 1.
-            topdown: Whether to yield a directory before those below it.
-            on_error: What to do with an error of the listing of the path.
-            **kwargs: Additional arguments passed to ``ls()``.
-
-        Yields:
-            Tuples of a directory path, its directories, and its files.
-
-        Raises:
-            ValueError: If ``maxdepth`` is less than 1.
-        """
-        if maxdepth is not None and maxdepth < 1:
-            raise ValueError("maxdepth must be at least 1")
-        detail = kwargs.pop("detail", False)
-        try:
-            listing = await self._thread_pool.run(
-                self._sync_fs._walk_listing, path, directory, **kwargs
-            )
-        except (FileNotFoundError, OSError) as e:
-            if on_error == "raise":
-                raise
-            if callable(on_error):
-                on_error(e)
-            yield path, {} if detail else [], {} if detail else []
-            return
-        dirs, files = self._sync_fs._walk_entries(path, listing)
-        # The copies are yielded, and the listed entries are walked.
-        names: Any = {k: v.copy() for k, v in dirs.items()} if detail else list(dirs)
-        listed: Any = {k: v.copy() for k, v in files.items()} if detail else list(files)
-
-        if topdown:
-            yield path, names, listed
-        if maxdepth is not None:
-            maxdepth -= 1
-            if maxdepth < 1:
-                if not topdown:
-                    yield path, names, listed
+        steps = self._sync_fs._walk_steps(
+            self._strip_protocol(path),
+            None,
+            maxdepth,
+            topdown,
+            on_error,
+            True,
+            kwargs.get("detail", False),
+        )
+        reply: list[S3Object] | OSError | None = None
+        while True:
+            try:
+                step = steps.send(reply)
+            except StopIteration:
                 return
-        for d in names:
-            # As in fsspec, on_error applies to the path itself.
-            async for step in self._walk_directory(
-                dirs[d].name, dirs[d], maxdepth, topdown, "omit", detail=detail, **kwargs
-            ):
+            if isinstance(step, tuple):
+                reply = None
                 yield step
-        if not topdown:
-            yield path, names, listed
+                continue
+            try:
+                reply = await self._thread_pool.run(
+                    self._sync_fs._walk_listing,
+                    step,
+                    kwargs.get("refresh", False),
+                    kwargs.get("versions", False),
+                )
+            except OSError as e:
+                reply = e
 
     async def _tree(
         self,
@@ -2512,6 +2476,17 @@ class AioS3FileSystem(AsyncFileSystem):
         """
         self._sync_fs._invalidate(path)
 
+    def _invalidate_upload_listings(self, path: S3Path) -> None:
+        """Invalidate the cached listings that the creation or abort of a multipart upload changes.
+
+        See :meth:`S3FileSystem._invalidate_upload_listings`.
+
+        Args:
+            path: The path of an upload that has been created, or whose abort
+                has been sent.
+        """
+        self._sync_fs._invalidate_upload_listings(path)
+
     async def _touch(
         self, path: str | os.PathLike[str], truncate: bool = True, **kwargs
     ) -> dict[str, Any]:
@@ -2984,6 +2959,7 @@ class AioS3StreamedFile(AbstractAsyncStreamedFile):
             await self._wait_ready()
             # Raises the failure of the creation.
             session.check()
+            self.fs._invalidate_upload_listings(S3Path(self.bucket, self.key))
             if self.append_block:
                 size = self._append_size
                 whole_source = size <= self.fs.core.MULTIPART_UPLOAD_MAX_PART_SIZE
@@ -3125,6 +3101,7 @@ class AioS3StreamedFile(AbstractAsyncStreamedFile):
         caller is handling, also when no task waits for the abort any more.
         """
         session = cast(_S3WriteSession, self._session)
+        discarded = session.state is _S3WriteState.ABORTED
         try:
             session.abort()
         except Exception:
@@ -3132,6 +3109,15 @@ class AioS3StreamedFile(AbstractAsyncStreamedFile):
             _logger.exception(
                 f"Failed to abort multipart upload {upload_id} to s3://{self.bucket}/{self.key}."
             )
+        finally:
+            # Unless the write was already discarded, or is committed
+            # instead, as the abort then sends nothing.
+            if (
+                session.multipart
+                and not discarded
+                and session.state not in (_S3WriteState.COMPLETING, _S3WriteState.COMPLETED)
+            ):
+                self.fs._invalidate_upload_listings(S3Path(self.bucket, self.key))
 
     async def _fetch_range(self, start: int, end: int) -> bytes:
         """Read a byte range of the object with parallel range requests.

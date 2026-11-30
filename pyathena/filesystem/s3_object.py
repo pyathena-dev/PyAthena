@@ -8,6 +8,7 @@ import logging
 from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime
+from types import MappingProxyType
 from typing import Any, ClassVar
 
 from pyathena.filesystem.s3_path import S3Path
@@ -96,6 +97,11 @@ class S3StorageClass:
         - BUCKET: Pseudo storage class PyAthena assigns to bucket entries
         - DIRECTORY: Pseudo storage class PyAthena assigns to directory entries
 
+    The constants do not cover every storage class that S3 reports, such as
+    ``EXPRESS_ONEZONE`` of directory buckets, ``SNOW``, or the classes of
+    FSx and AWS Backup; the entries and the models keep the value that S3
+    returns.
+
     See Also:
         AWS S3 storage classes documentation:
         https://docs.aws.amazon.com/s3/latest/userguide/storage-class-intro.html
@@ -137,16 +143,16 @@ class S3Object(dict[str, Any]):
         >>> print(s3_obj["content_length"])  # 1024
         >>> s3_obj.storage_class = "STANDARD_IA"
 
-    Note:
-        This class is primarily used internally by S3FileSystem for
-        representing S3 objects in filesystem operations.
+    It is the type of the entries that ``info()``, ``ls(detail=True)``,
+    ``find(detail=True)``, ``glob(detail=True)`` and ``walk(detail=True)``
+    return.
     """
 
     __slots__ = ()
 
     def __init__(
         self,
-        init: Mapping[str, Any],
+        init: Mapping[str, Any] = MappingProxyType({}),
         **kwargs,
     ) -> None:
         """Initialize the object from an S3 API response.
@@ -160,7 +166,10 @@ class S3Object(dict[str, Any]):
 
         Args:
             init: An S3 API response or listing entry, such as a HeadObject
-                response or a ListObjectsV2 ``Contents`` entry.
+                response or a ListObjectsV2 ``Contents`` entry; empty by
+                default, so that ``S3Object()`` and ``S3Object.fromkeys()``
+                work, with the fields that the constructor sets for an empty
+                ``init``.
             **kwargs: Additional fields stored as-is, such as ``type``,
                 ``bucket``, ``key`` and ``version_id``. S3 API field names
                 are stored under their property names.
@@ -242,6 +251,10 @@ class S3Object(dict[str, Any]):
             entry["metadata"] = dict(metadata)
         return entry
 
+    def __copy__(self) -> S3Object:
+        # copy.copy() copies the metadata mapping too, as copy() does.
+        return self.copy()
+
     def to_path(self) -> S3Path:
         """Return the path of the bucket and key of the entry, without a version.
 
@@ -287,7 +300,8 @@ class S3Object(dict[str, Any]):
         Returns:
             Dictionary keyed by S3 API field names (e.g., ``ContentType``) of
             the fields that are set, excluding ``ETag``, ``ContentLength`` and
-            ``LastModified``.
+            ``LastModified``. ``Metadata`` is a copy of the ``metadata``
+            mapping of the object.
         """
         fields = {}
         for k, v in _API_FIELD_TO_S3_OBJECT_PROPERTY.items():
@@ -296,7 +310,7 @@ class S3Object(dict[str, Any]):
                 continue
             field = self.get(v)
             if field is not None:
-                fields[k] = field
+                fields[k] = dict(field) if k == "Metadata" else field
         return fields
 
     @classmethod
@@ -373,8 +387,12 @@ class S3Object(dict[str, Any]):
     def from_metadata(cls, metadata: S3Metadata, version_id: str | None = None) -> S3Object:
         """Build the file entry of an object looked up with HeadObject.
 
-        The fields that the response does not have are left out, except
-        ``Metadata``, which botocore always returns.
+        The S3 API fields that the response does not have are left out,
+        except ``Metadata``, which botocore always returns. ``version_id`` is
+        always set, to None for an entry without a version, and ``type``,
+        ``bucket``, ``key``, ``name``, ``size``, ``content_length`` (0
+        without ``ContentLength``) and ``storage_class`` are set as the
+        constructor sets them.
 
         Args:
             metadata: The metadata of the object, with the looked up path.
@@ -611,6 +629,33 @@ class S3Metadata(_S3Response, Mapping[str, str]):
             like), which HeadObject returns with ``ChecksumMode=ENABLED``.
         checksum_type: The ``ChecksumType`` of the object: ``COMPOSITE`` or
             ``FULL_OBJECT``.
+        expires_string: The ``Expires`` header as S3 returned it
+            (``ExpiresString``), which botocore returns with any ``Expires``
+            header. When botocore cannot parse the header as a date,
+            ``expires`` is None and only this field holds it; a rewrite of
+            the object, such as an append or ``replace_object_metadata()``,
+            cannot keep such a value, since botocore sends ``Expires`` as a
+            date.
+        restore: The ``Restore`` header of an archived object.
+        archive_status: The ``ArchiveStatus`` of an object in an archive
+            access tier.
+        parts_count: The ``PartsCount`` of the object, returned for a
+            request with ``PartNumber``.
+        replication_status: The ``ReplicationStatus`` of the object.
+        tag_count: The ``TagCount`` of the object.
+        sse_customer_key_md5: The ``SSECustomerKeyMD5`` of the
+            customer-provided key for the object.
+        request_charged: The ``RequestCharged`` field of the response.
+        accept_ranges: The ``AcceptRanges`` header of the object.
+        missing_meta: The ``MissingMeta`` count of user-defined metadata
+            that the response could not include.
+        content_range: The ``ContentRange`` of a request for a part or range.
+        delete_marker: The ``DeleteMarker`` field of the response.
+        object_lock_event_hold: The ``ObjectLockEventHold`` of the object.
+        object_lock_event_hold_duration_days: The
+            ``ObjectLockEventHoldDurationDays`` of the object.
+        object_lock_event_hold_duration_years: The
+            ``ObjectLockEventHoldDurationYears`` of the object.
     """
 
     path: S3Path | None
@@ -646,6 +691,23 @@ class S3Metadata(_S3Response, Mapping[str, str]):
     checksum_xxhash128: str | None
     checksum_type: str | None
     _user_metadata: dict[str, str]
+    # Defaults for the instances that pickles of earlier versions restore
+    # without these fields.
+    expires_string: str | None = None
+    restore: str | None = None
+    archive_status: str | None = None
+    parts_count: int | None = None
+    replication_status: str | None = None
+    tag_count: int | None = None
+    sse_customer_key_md5: str | None = None
+    request_charged: str | None = None
+    accept_ranges: str | None = None
+    missing_meta: int | None = None
+    content_range: str | None = None
+    delete_marker: bool | None = None
+    object_lock_event_hold: str | None = None
+    object_lock_event_hold_duration_days: int | None = None
+    object_lock_event_hold_duration_years: int | None = None
 
     def __init__(self, response: Mapping[str, Any], path: S3Path | None = None) -> None:
         """Initialize the metadata from a HeadObject response.
@@ -684,6 +746,21 @@ class S3Metadata(_S3Response, Mapping[str, str]):
             # A copy, so that a change to the response does not change the
             # frozen model.
             _user_metadata=dict(response.get("Metadata", {})),
+            expires_string=response.get("ExpiresString"),
+            restore=response.get("Restore"),
+            archive_status=response.get("ArchiveStatus"),
+            parts_count=response.get("PartsCount"),
+            replication_status=response.get("ReplicationStatus"),
+            tag_count=response.get("TagCount"),
+            sse_customer_key_md5=response.get("SSECustomerKeyMD5"),
+            request_charged=response.get("RequestCharged"),
+            accept_ranges=response.get("AcceptRanges"),
+            missing_meta=response.get("MissingMeta"),
+            content_range=response.get("ContentRange"),
+            delete_marker=response.get("DeleteMarker"),
+            object_lock_event_hold=response.get("ObjectLockEventHold"),
+            object_lock_event_hold_duration_days=response.get("ObjectLockEventHoldDurationDays"),
+            object_lock_event_hold_duration_years=response.get("ObjectLockEventHoldDurationYears"),
         )
 
     @override
@@ -714,6 +791,38 @@ class S3Metadata(_S3Response, Mapping[str, str]):
 
 
 @dataclass(frozen=True)
+class S3RestoreStatus:
+    """The restoration of an archived object (a ``RestoreStatus`` field).
+
+    Attributes:
+        is_restore_in_progress: Whether the restoration is in progress
+            (``IsRestoreInProgress``).
+        restore_expiry_date: When the restored copy expires
+            (``RestoreExpiryDate``), once it is restored.
+    """
+
+    is_restore_in_progress: bool | None = None
+    restore_expiry_date: datetime | None = None
+
+    @classmethod
+    def from_response(cls, response: Mapping[str, Any] | None) -> S3RestoreStatus | None:
+        """Build the status from a ``RestoreStatus`` field.
+
+        Args:
+            response: The ``RestoreStatus`` field of a listing entry, or None.
+
+        Returns:
+            The status, or None if the entry has none.
+        """
+        if not response:
+            return None
+        return cls(
+            is_restore_in_progress=response.get("IsRestoreInProgress"),
+            restore_expiry_date=response.get("RestoreExpiryDate"),
+        )
+
+
+@dataclass(frozen=True)
 class S3ObjectSummary:
     """An object listed by ListObjectsV2 (a ``Contents`` entry).
 
@@ -728,6 +837,10 @@ class S3ObjectSummary:
             (``ChecksumAlgorithm``), if any.
         checksum_type: The ``ChecksumType`` of the object: ``COMPOSITE`` or
             ``FULL_OBJECT``.
+        owner: The ``Owner`` of the object, returned for a listing with
+            ``FetchOwner``.
+        restore_status: The ``RestoreStatus`` of an archived object, if
+            returned.
     """
 
     bucket: str
@@ -738,6 +851,8 @@ class S3ObjectSummary:
     storage_class: str | None = None
     checksum_algorithm: tuple[str, ...] = ()
     checksum_type: str | None = None
+    owner: S3Owner | None = None
+    restore_status: S3RestoreStatus | None = None
 
     @classmethod
     def from_response(cls, bucket: str, entry: Mapping[str, Any]) -> S3ObjectSummary:
@@ -759,6 +874,8 @@ class S3ObjectSummary:
             storage_class=entry.get("StorageClass"),
             checksum_algorithm=tuple(entry.get("ChecksumAlgorithm", ())),
             checksum_type=entry.get("ChecksumType"),
+            owner=S3Owner(owner) if (owner := entry.get("Owner")) else None,
+            restore_status=S3RestoreStatus.from_response(entry.get("RestoreStatus")),
         )
 
     @property
@@ -789,6 +906,8 @@ class S3ObjectVersion(_S3Response):
             markers.
         owner: The ``Owner`` of the version, or None if the response has
             none.
+        restore_status: The ``RestoreStatus`` of an archived version, if
+            returned; None for delete markers.
     """
 
     bucket: str
@@ -803,6 +922,8 @@ class S3ObjectVersion(_S3Response):
     checksum_algorithm: tuple[str, ...]
     checksum_type: str | None
     owner: S3Owner | None
+    # A default for the instances that pickles of earlier versions restore.
+    restore_status: S3RestoreStatus | None = None
 
     def __init__(self, bucket: str, is_delete_marker: bool, response: Mapping[str, Any]) -> None:
         """Initialize the version from a ListObjectVersions entry.
@@ -828,6 +949,7 @@ class S3ObjectVersion(_S3Response):
             checksum_algorithm=tuple(response.get("ChecksumAlgorithm", ())),
             checksum_type=response.get("ChecksumType"),
             owner=S3Owner(owner) if owner else None,
+            restore_status=S3RestoreStatus.from_response(response.get("RestoreStatus")),
         )
 
     @property
@@ -879,11 +1001,22 @@ class S3Bucket:
         name: The name of the bucket.
         creation_date: When the bucket was created, if returned.
         bucket_region: The region of the bucket, if returned.
+        bucket_arn: The ``BucketArn`` of the bucket, if returned.
+        bucket_location_type: The ``BucketLocationType`` of a directory
+            bucket, which HeadBucket returns.
+        bucket_location_name: The ``BucketLocationName`` of a directory
+            bucket, which HeadBucket returns.
+        access_point_alias: Whether the name is an access point alias
+            (``AccessPointAlias``), which HeadBucket returns.
     """
 
     name: str
     creation_date: datetime | None = None
     bucket_region: str | None = None
+    bucket_arn: str | None = None
+    bucket_location_type: str | None = None
+    bucket_location_name: str | None = None
+    access_point_alias: bool | None = None
 
     @classmethod
     def from_response(cls, entry: Mapping[str, Any]) -> S3Bucket:
@@ -899,6 +1032,27 @@ class S3Bucket:
             name=entry["Name"],
             creation_date=entry.get("CreationDate"),
             bucket_region=entry.get("BucketRegion"),
+            bucket_arn=entry.get("BucketArn"),
+        )
+
+    @classmethod
+    def from_head_response(cls, name: str, response: Mapping[str, Any]) -> S3Bucket:
+        """Build the bucket from a HeadBucket response.
+
+        Args:
+            name: The name of the bucket that was looked up.
+            response: The HeadBucket response.
+
+        Returns:
+            The bucket.
+        """
+        return cls(
+            name=name,
+            bucket_region=response.get("BucketRegion"),
+            bucket_arn=response.get("BucketArn"),
+            bucket_location_type=response.get("BucketLocationType"),
+            bucket_location_name=response.get("BucketLocationName"),
+            access_point_alias=response.get("AccessPointAlias"),
         )
 
 
@@ -914,6 +1068,7 @@ class S3ListObjectsPage:
             (``KeyCount``), if returned.
         is_truncated: Whether more pages follow.
         next_continuation_token: The token of the next page, if any.
+        request_charged: The ``RequestCharged`` field of the response.
     """
 
     bucket: str
@@ -922,6 +1077,8 @@ class S3ListObjectsPage:
     key_count: int | None = None
     is_truncated: bool = False
     next_continuation_token: str | None = None
+    # Not compared, so that pages compare as before the field was added.
+    request_charged: str | None = field(default=None, compare=False)
 
     @classmethod
     def from_response(cls, bucket: str, response: Mapping[str, Any]) -> S3ListObjectsPage:
@@ -945,6 +1102,7 @@ class S3ListObjectsPage:
             key_count=response.get("KeyCount"),
             is_truncated=response.get("IsTruncated", False),
             next_continuation_token=response.get("NextContinuationToken"),
+            request_charged=response.get("RequestCharged"),
         )
 
 
@@ -961,6 +1119,7 @@ class S3ListObjectVersionsPage:
         next_key_marker: The key marker of the next page, if any.
         next_version_id_marker: The version ID marker of the next page, if
             any.
+        request_charged: The ``RequestCharged`` field of the response.
     """
 
     bucket: str
@@ -970,6 +1129,8 @@ class S3ListObjectVersionsPage:
     is_truncated: bool = False
     next_key_marker: str | None = None
     next_version_id_marker: str | None = None
+    # Not compared, so that pages compare as before the field was added.
+    request_charged: str | None = field(default=None, compare=False)
 
     @classmethod
     def from_response(cls, bucket: str, response: Mapping[str, Any]) -> S3ListObjectVersionsPage:
@@ -998,6 +1159,7 @@ class S3ListObjectVersionsPage:
             is_truncated=response.get("IsTruncated", False),
             next_key_marker=response.get("NextKeyMarker"),
             next_version_id_marker=response.get("NextVersionIdMarker"),
+            request_charged=response.get("RequestCharged"),
         )
 
 
@@ -1040,6 +1202,9 @@ class S3ListMultipartUploadsPage:
         is_truncated: Whether more pages follow.
         next_key_marker: The key marker of the next page, if any.
         next_upload_id_marker: The upload ID marker of the next page, if any.
+        common_prefixes: The key prefixes of the uploads listed with a
+            delimiter (``CommonPrefixes``).
+        request_charged: The ``RequestCharged`` field of the response.
     """
 
     bucket: str
@@ -1047,6 +1212,9 @@ class S3ListMultipartUploadsPage:
     is_truncated: bool = False
     next_key_marker: str | None = None
     next_upload_id_marker: str | None = None
+    common_prefixes: tuple[S3CommonPrefix, ...] = ()
+    # Not compared, so that pages compare as before the field was added.
+    request_charged: str | None = field(default=None, compare=False)
 
     @classmethod
     def from_response(cls, bucket: str, response: Mapping[str, Any]) -> S3ListMultipartUploadsPage:
@@ -1067,6 +1235,10 @@ class S3ListMultipartUploadsPage:
             is_truncated=response.get("IsTruncated", False),
             next_key_marker=response.get("NextKeyMarker"),
             next_upload_id_marker=response.get("NextUploadIdMarker"),
+            common_prefixes=tuple(
+                S3CommonPrefix.from_response(bucket, c) for c in response.get("CommonPrefixes", [])
+            ),
+            request_charged=response.get("RequestCharged"),
         )
 
 
@@ -1168,6 +1340,41 @@ class S3DeleteError:
 
 
 @dataclass(frozen=True)
+class S3DeletedObject:
+    """An object that DeleteObjects deleted (a ``Deleted`` entry).
+
+    Attributes:
+        path: The path of the object, with the version ID of the request, if
+            any.
+        delete_marker: Whether the deleted version, or the version that the
+            request created, is a delete marker (``DeleteMarker``).
+        delete_marker_version_id: The ``DeleteMarkerVersionId`` of the delete
+            marker that the request created or deleted, if any.
+    """
+
+    path: S3Path
+    delete_marker: bool | None = None
+    delete_marker_version_id: str | None = None
+
+    @classmethod
+    def from_response(cls, bucket: str, entry: Mapping[str, Any]) -> S3DeletedObject:
+        """Build the deleted object from a ``Deleted`` entry of DeleteObjects.
+
+        Args:
+            bucket: The bucket of the request.
+            entry: The ``Deleted`` entry.
+
+        Returns:
+            The deleted object.
+        """
+        return cls(
+            path=S3Path(bucket, entry["Key"], entry.get("VersionId")),
+            delete_marker=entry.get("DeleteMarker"),
+            delete_marker_version_id=entry.get("DeleteMarkerVersionId"),
+        )
+
+
+@dataclass(frozen=True)
 class S3DeleteResult:
     """The result of a DeleteObjects request.
 
@@ -1176,14 +1383,24 @@ class S3DeleteResult:
 
     Attributes:
         bucket: The bucket of the request.
-        deleted: The deleted objects, with the version ID of the request, if
-            any. Empty for a quiet batch.
+        deleted: The paths of the deleted objects, with the version ID of the
+            request, if any. Empty for a quiet batch.
         errors: The objects that S3 could not delete.
+        deleted_objects: The deleted objects with the delete marker fields
+            of their ``Deleted`` entries, in the order of ``deleted``, as
+            :meth:`from_response` builds them; empty in a result built
+            without them.
+        request_charged: The ``RequestCharged`` field of the response.
+
+    ``deleted_objects`` and ``request_charged`` take no part in the equality
+    of results, which compare by their bucket, paths and errors.
     """
 
     bucket: str
     deleted: tuple[S3Path, ...] = ()
     errors: tuple[S3DeleteError, ...] = ()
+    deleted_objects: tuple[S3DeletedObject, ...] = field(default=(), compare=False)
+    request_charged: str | None = field(default=None, compare=False)
 
     @classmethod
     def from_response(cls, bucket: str, response: Mapping[str, Any]) -> S3DeleteResult:
@@ -1196,14 +1413,17 @@ class S3DeleteResult:
         Returns:
             The result.
         """
+        deleted_objects = tuple(
+            S3DeletedObject.from_response(bucket, d) for d in response.get("Deleted", [])
+        )
         return cls(
             bucket=bucket,
-            deleted=tuple(
-                S3Path(bucket, d["Key"], d.get("VersionId")) for d in response.get("Deleted", [])
-            ),
+            deleted=tuple(d.path for d in deleted_objects),
             errors=tuple(
                 S3DeleteError.from_response(bucket, e) for e in response.get("Errors", [])
             ),
+            deleted_objects=deleted_objects,
+            request_charged=response.get("RequestCharged"),
         )
 
     @staticmethod
@@ -1244,10 +1464,13 @@ class S3DeleteObject(_S3Response):
             versioned.
         delete_marker: Whether the deleted version, or the version that the
             request created, is a delete marker (``DeleteMarker``).
+        request_charged: The ``RequestCharged`` field of the response.
     """
 
     version_id: str | None
     delete_marker: bool
+    # A default for the instances that pickles of earlier versions restore.
+    request_charged: str | None = None
 
     def __init__(self, response: Mapping[str, Any]) -> None:
         """Initialize the result from a DeleteObject response.
@@ -1258,6 +1481,7 @@ class S3DeleteObject(_S3Response):
         self._set_fields(
             version_id=response.get("VersionId"),
             delete_marker=response.get("DeleteMarker", False),
+            request_charged=response.get("RequestCharged"),
         )
 
 
@@ -1338,6 +1562,7 @@ class S3PutObject(_S3Response):
         bucket_key_enabled: Whether the uploaded object uses an S3 Bucket
             Key (``BucketKeyEnabled``).
         request_charged: The ``RequestCharged`` field of the response.
+        size: The ``Size`` of the uploaded object in bytes, if returned.
 
     Note:
         This class is used internally by S3FileSystem operations and
@@ -1366,6 +1591,8 @@ class S3PutObject(_S3Response):
     sse_kms_encryption_context: str | None = field(repr=False)
     bucket_key_enabled: bool | None
     request_charged: str | None
+    # A default for the instances that pickles of earlier versions restore.
+    size: int | None = None
 
     def __init__(self, response: Mapping[str, Any]) -> None:
         """Initialize the result from a PutObject response.
@@ -1386,6 +1613,7 @@ class S3PutObject(_S3Response):
             sse_kms_encryption_context=response.get("SSEKMSEncryptionContext"),
             bucket_key_enabled=response.get("BucketKeyEnabled"),
             request_charged=response.get("RequestCharged"),
+            size=response.get("Size"),
         )
 
     def to_dict(self) -> dict[str, Any]:

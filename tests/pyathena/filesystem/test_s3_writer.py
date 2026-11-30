@@ -5,6 +5,7 @@
 #
 # SPDX-License-Identifier: MIT
 
+import contextlib
 import gc
 import io
 import threading
@@ -14,10 +15,12 @@ from types import SimpleNamespace
 from unittest import mock
 
 import boto3
+import botocore.exceptions
 import pytest
 from botocore.stub import Stubber
 
 from pyathena.filesystem.s3_core import S3Core
+from pyathena.filesystem.s3_errors import S3ClientError
 from pyathena.filesystem.s3_executor import S3ThreadPool
 from pyathena.filesystem.s3_object import (
     S3CompleteMultipartUpload,
@@ -29,9 +32,16 @@ from pyathena.filesystem.s3_writer import (
     S3MultipartStateError,
     S3MultipartWriter,
     _S3WriteSession,
+    _S3WriteState,
 )
 from pyathena.util import RetryConfig, stop_retries_on
-from tests.pyathena.util import poll_until
+from tests.pyathena.util import (
+    call_bounded,
+    forking,
+    interrupt_each_opcode,
+    poll_until,
+    run_in_forked_child,
+)
 
 
 def _make_writer(block_size=4, **kwargs):
@@ -55,7 +65,9 @@ class TestS3MultipartWriter:
             (b"abc", 4, [3]),
             (b"abcdefghij", 4, [4, 6]),
             (b"abcdefghijkl", 4, [4, 4, 4]),
-            (b"abcdefgh", 6, [4, 4]),
+            # GH-1526: a merged tail of the maximum part size is one part.
+            (b"abcdefgh", 6, [8]),
+            (b"abcdefghi", 6, [4, 5]),
         ],
     )
     def test_writer_parts(self, data, block_size, sizes):
@@ -248,7 +260,17 @@ class _DroppingExecutor(S3ThreadPool):
             super().submit_to(future, fn, *args, **kwargs)
 
 
-def _make_session(executor, *, max_workers=1, part_errors=None, gate=None):
+def _make_session(
+    executor,
+    *,
+    max_workers=1,
+    part_errors=None,
+    gate=None,
+    creation_gate=None,
+    complete_error=None,
+    abort_errors=(),
+    on_abort=None,
+):
     """Build a session whose requests are stubbed and recorded.
 
     Args:
@@ -256,6 +278,10 @@ def _make_session(executor, *, max_workers=1, part_errors=None, gate=None):
         max_workers: The part requests in flight after which ready() waits.
         part_errors: The error that each numbered part request raises.
         gate: An event that each part request waits for, if any.
+        creation_gate: An event that the creation waits for, if any.
+        complete_error: The error that the completion raises, if any.
+        abort_errors: The errors that the first abort requests raise, in order.
+        on_abort: A callable that each abort request calls first, if any.
 
     Returns:
         The session and its recorded requests: ``created``, ``parts`` (the
@@ -269,10 +295,13 @@ def _make_session(executor, *, max_workers=1, part_errors=None, gate=None):
     core.MULTIPART_UPLOAD_MIN_PART_SIZE = 4
     core.MULTIPART_UPLOAD_MAX_PART_SIZE = 8
     errors = dict(part_errors or {})
+    abort_errors = list(abort_errors)
     requests = SimpleNamespace(created=0, parts=[], completed=[], aborts=0)
 
     def create(path, **params):
         requests.created += 1
+        if creation_gate is not None:
+            assert creation_gate.wait(5)
         return S3MultipartUpload({"Bucket": "bucket", "Key": "key", "UploadId": "uploadid"})
 
     def upload_part(upload, part_number, body, **params):
@@ -285,9 +314,15 @@ def _make_session(executor, *, max_workers=1, part_errors=None, gate=None):
 
     def complete(upload, parts, **params):
         requests.completed.append([part.part_number for part in parts])
+        if complete_error is not None:
+            raise complete_error
 
     def abort(upload, **params):
+        if on_abort is not None:
+            on_abort()
         requests.aborts += 1
+        if abort_errors:
+            raise abort_errors.pop(0)
 
     core.create_multipart_upload = create  # type: ignore[method-assign]
     core.upload_part = upload_part  # type: ignore[method-assign]
@@ -305,15 +340,37 @@ def _start(session):
     session.check()
 
 
+def _s3_error(code, status):
+    """Build the error that S3Core raises for an S3 error response.
+
+    Args:
+        code: The S3 error code.
+        status: The HTTP status code.
+
+    Returns:
+        The translated error, raised from the botocore ``ClientError``.
+    """
+    cause = botocore.exceptions.ClientError(
+        {"Error": {"Code": code, "Message": code}, "ResponseMetadata": {"HTTPStatusCode": status}},
+        "AbortMultipartUpload",
+    )
+    error = S3ClientError(cause).os_error
+    error.__cause__ = cause
+    return error
+
+
 class TestS3WriteSession:
-    @pytest.mark.parametrize("stopped", ["start", "submit", "queued", "completion"])
+    @pytest.mark.parametrize(
+        "stopped", ["start", "queued_creation", "submit", "queued", "completion"]
+    )
     def test_stopped_write_sends_nothing_more(self, stopped):
         # GH-1322 (B2): once an enclosing stop scope is stopped, such as that
         # of a batch operation after another object failed, the write sends
         # no creation, part, or completion: not when it is asked to, not for
-        # a part that waited behind another request, and not after the wait
-        # for the parts. The stop of the retries does not cover these first
-        # attempts. The write fails, and the abort aborts the upload.
+        # a creation (GH-1526) or a part that waited behind another request,
+        # and not after the wait for the parts. The stop of the retries does
+        # not cover these first attempts. The write fails, and the abort
+        # aborts the upload, if any.
         stop = threading.Event()
         gate = threading.Event()
         with S3ThreadPool(max_workers=1) as executor, stop_retries_on(stop):
@@ -322,6 +379,15 @@ class TestS3WriteSession:
                 stop.set()
                 with pytest.raises(CancelledError):
                     session.start()
+            elif stopped == "queued_creation":
+                # Waits behind another request in the only thread.
+                executor.submit(gate.wait, 5)
+                session.start()
+                stop.set()
+                gate.set()
+                assert session.ready().result(5) is None
+                with pytest.raises(CancelledError):
+                    session.check()
             else:
                 _start(session)
                 if stopped == "submit":
@@ -343,7 +409,9 @@ class TestS3WriteSession:
             session.abort()
         expected_parts = [1] if stopped in ("queued", "completion") else []
         assert (requests.parts, requests.completed) == (expected_parts, [])
-        assert (requests.created, requests.aborts) == ((0, 0) if stopped == "start" else (1, 1))
+        assert (requests.created, requests.aborts) == (
+            (0, 0) if stopped in ("start", "queued_creation") else (1, 1)
+        )
 
     def test_failed_part_is_released(self):
         # GH-1211: the session drops the request of a failed part, whose body
@@ -506,3 +574,176 @@ class TestS3WriteSession:
             assert wait([first], timeout=5).done == {first}
             session.complete()
         assert requests.completed == [[1]]
+
+    @pytest.mark.parametrize(
+        ("error", "aborted"),
+        [(("NoSuchUpload", 404), True), (("NoSuchBucket", 404), False)],
+    )
+    def test_abort_finds_upload_gone(self, error, aborted):
+        # GH-1526: an abort answered with NoSuchUpload, such as after a
+        # completion that took effect although it failed, finds nothing to
+        # abort: the write is discarded, and a later abort sends nothing.
+        # Another error keeps the upload for a retry.
+        with S3ThreadPool(max_workers=1) as executor:
+            session, requests = _make_session(
+                executor,
+                complete_error=_s3_error("PreconditionFailed", 412),
+                abort_errors=[_s3_error(*error)],
+            )
+            _start(session)
+            with pytest.raises(OSError, match="PreconditionFailed"):
+                session.complete()
+            if aborted:
+                session.abort()
+            else:
+                with pytest.raises(FileNotFoundError, match="NoSuchBucket"):
+                    session.abort()
+                assert session.state is _S3WriteState.ABORT_FAILED
+                assert session.upload is not None
+            session.abort()
+        assert session.state is _S3WriteState.ABORTED
+        assert session.upload is None
+        assert requests.aborts == (1 if aborted else 2)
+
+    @pytest.mark.parametrize(
+        ("interrupted_at", "abort_fails"), [("wait", False), ("wait", True), ("check", False)]
+    )
+    def test_interrupt_while_creation_is_waited_for(self, interrupted_at, abort_fails):
+        # GH-1526: an interrupt while the abort waits for a running creation,
+        # also as it checks whether the creation is done, does not stop the
+        # wait, so that the upload is recovered and aborted, and it is raised
+        # once the upload is aborted. A failed abort raises its failure
+        # instead, which the callers log with the upload ID.
+        creation_gate = threading.Event()
+        interrupted = []
+
+        def interrupt_once():
+            if not interrupted:
+                interrupted.append(True)
+                raise KeyboardInterrupt("interrupt")
+
+        def interrupted_wait(futures):
+            if interrupted_at == "wait":
+                interrupt_once()
+            # The creation finishes only if the wait goes on after the
+            # interrupt.
+            creation_gate.set()
+            return wait(futures)
+
+        with S3ThreadPool(max_workers=1) as executor:
+            session, requests = _make_session(
+                executor,
+                creation_gate=creation_gate,
+                abort_errors=[PermissionError("Access Denied")] if abort_fails else (),
+            )
+            session.start()
+            poll_until(lambda: requests.created == 1, "the creation did not start")
+            if interrupted_at == "check":
+                # The future of the running creation, which only the session
+                # holds.
+                creation = session._creation
+                done = creation.done
+
+                def interrupted_done():
+                    # Interrupted as the check returns that it is running.
+                    result = done()
+                    if not result and session.state is _S3WriteState.ABORTING:
+                        interrupt_once()
+                    return result
+
+                creation.done = interrupted_done
+            # The wait of the abort for the creation; no public seam observes it.
+            with (
+                mock.patch("pyathena.filesystem.s3_writer.wait", side_effect=interrupted_wait),
+                pytest.raises(PermissionError if abort_fails else KeyboardInterrupt) as info,
+            ):
+                call_bounded(session.abort)
+        assert interrupted == [True]
+        assert requests.aborts == 1
+        if abort_fails:
+            assert session.state is _S3WriteState.ABORT_FAILED
+            assert session.upload is not None
+        else:
+            assert str(info.value) == "interrupt"
+            assert session.state is _S3WriteState.ABORTED
+            assert session.upload is None
+
+    # The code whose interrupt points take the second interrupt.
+    @forking
+    @pytest.mark.parametrize("target", ["abort", "_end_abort"])
+    @pytest.mark.parametrize("retried_in", ["same thread", "another thread"])
+    def test_abort_after_two_interrupts(self, retried_in, target):
+        # GH-1526: an interrupt of the abort's wait for the parts, and a
+        # second one at any point of the abort, such as one that stops the
+        # handling of the first before it records the outcome, leave a
+        # session that a later abort() in the same thread aborts instead of
+        # waiting for the interrupted call forever. A call in another thread
+        # first, such as a close handed over by a garbage collection, while
+        # the interrupted main thread lives on, does not wait forever either.
+        attempts = []
+        code = getattr(_S3WriteSession, target)
+
+        def case(interrupter):
+            gate = threading.Event()
+            with S3ThreadPool(max_workers=1) as executor:
+                session, requests = _make_session(executor, gate=gate)
+                _start(session)
+                session.submit_part(1, b"abcd")
+                # Running, so that the abort waits for it.
+                poll_until(lambda: requests.parts == [1], "part 1 did not start")
+                first_call = [True]
+
+                class InterruptedCondition(threading.Condition):
+                    def wait(self, timeout=None):
+                        if session.state is _S3WriteState.ABORTING and first_call[0]:
+                            first_call[0] = False
+                            raise KeyboardInterrupt
+                        return super().wait(timeout)
+
+                # The wait of the abort for the running part; no public seam
+                # observes it.
+                session._changed = InterruptedCondition(session._lock)
+                with contextlib.suppress(KeyboardInterrupt):
+                    interrupter(session.abort)
+                # Both fired only if the interrupter fired after the first
+                # interrupt, which ends the call otherwise.
+                interrupted_twice = not first_call[0] and interrupter.fired
+                first_call[0] = False
+                gate.set()
+                if retried_in == "another thread":
+                    call_bounded(session.abort)
+                session.abort()
+            attempts.append(interrupted_twice)
+            assert session.state is _S3WriteState.ABORTED
+            assert session.upload is None
+            assert requests.aborts == 1
+
+        def run():
+            # Some attempts interrupted the handling of the first interrupt.
+            return interrupt_each_opcode(code, case) > 0 and any(attempts)
+
+        # The interrupted calls run in the main thread, which interrupts
+        # reach; a forked child, whose main thread is the forking one, bounds
+        # the run, as the retries run in that thread.
+        assert threading.current_thread() is threading.main_thread()
+        assert run_in_forked_child(run, timeout=120) == 0
+
+    def test_abort_in_another_thread_during_main_thread_abort(self):
+        # GH-1526: a call in another thread, such as a close that a garbage
+        # collection handed over, while the main thread aborts the upload,
+        # returns without waiting for that abort or sending another one.
+        nested = []
+
+        def abort_in_another_thread():
+            if not nested:
+                nested.append(None)
+                call_bounded(session.abort)
+
+        assert threading.current_thread() is threading.main_thread()
+        with S3ThreadPool(max_workers=1) as executor:
+            session, requests = _make_session(executor, on_abort=abort_in_another_thread)
+            _start(session)
+            session.abort()
+        assert nested == [None]
+        assert requests.aborts == 1
+        assert session.state is _S3WriteState.ABORTED
