@@ -35,7 +35,7 @@ lint: license-headers
 license-headers:
     uv run python scripts/check_license_headers.py
 
-# Run tests: just test (pyathena|offline|offline-sqla <min|latest|VERSION>|sqla|sqla-async)
+# Run tests: just test (pyathena|offline|offline-sqla [min|latest|VERSION]|sqla|sqla-async)
 test target="help" *args:
     @just _test-{{ if target =~ "^-" { "help" } else { target } }} {{args}}
 
@@ -45,7 +45,7 @@ _test-help:
     @echo "Targets:"
     @echo "  pyathena    Run the PyAthena tests, including AWS integration tests (runs lint first)"
     @echo "  offline     Run the PyAthena tests that need no AWS, with no AWS credentials"
-    @echo "  offline-sqla <min|latest|VERSION>"
+    @echo "  offline-sqla [min|latest|VERSION]"
     @echo "              Run the SQLAlchemy tests that need no AWS and collect the compliance"
     @echo "              suites on the declared minimum, the latest release, or a version"
     @echo "  sqla        Run SQLAlchemy dialect tests"
@@ -87,8 +87,9 @@ _test-offline:
 # suites (which imports them without connecting), on another SQLAlchemy:
 # "min" and "latest" are the lowest and the highest release that the extras
 # allow, resolved by uv; any other value is a version. The packages are
-# resolved before _offline removes the proxy settings.
-_test-offline-sqla version:
+# resolved and cached before _offline removes the proxy settings, and the runs
+# inside it use that cache only (--offline).
+_test-offline-sqla version="min":
     #!/usr/bin/env bash
     set -euo pipefail
     case "{{version}}" in
@@ -104,10 +105,10 @@ _test-offline-sqla version:
     fi
     with="sqlalchemy[asyncio]==$version"
     uv run --no-env-file --with "$with" python -c 'import sqlalchemy; print("SQLAlchemy", sqlalchemy.__version__)'
-    run="uv run --no-sync --no-env-file --with $with"
-    just _offline $run pytest -n auto -p no:rerunfailures -m "not aws" tests/pyathena/sqlalchemy/ tests/pyathena/aio/sqlalchemy/
-    just _offline $run pytest -n 0 -p no:rerunfailures --collect-only -qq tests/sqlalchemy/
-    just _offline $run pytest -n 0 -p no:rerunfailures --collect-only -qq tests/sqlalchemy/ --dburi async
+    run=(uv run --offline --no-sync --no-env-file --with "$with")
+    just _offline "${run[@]}" pytest -n auto -p no:rerunfailures -m "not aws" tests/pyathena/sqlalchemy/ tests/pyathena/aio/sqlalchemy/
+    just _offline "${run[@]}" pytest -n 0 -p no:rerunfailures --collect-only -qq tests/sqlalchemy/
+    just _offline "${run[@]}" pytest -n 0 -p no:rerunfailures --collect-only -qq tests/sqlalchemy/ --dburi async
 
 _test-sqla:
     uv run pytest -n 8 {{PYTEST_RERUN}} --cov pyathena --cov-report html --cov-report term tests/sqlalchemy/

@@ -154,6 +154,13 @@ It then unsets every `AWS_*` and `FSSPEC_*` variable, including those of a loade
 The recipe also runs without the rerun plugin, whose reruns cover only service-side errors of Athena and S3.
 A test that reaches AWS in `just test offline` gets a connection error or a rejected request; make it request `aws_test_schema`, as described above, which also gives it the `aws` mark.
 
+The offline target covers a change whose behavior these tests exercise without AWS, such as parameter formatting, SQL compilation, the conversion of result files, or filesystem logic checked with stubbed responses.
+When a change affects a request to AWS, or how PyAthena reads what AWS returns, also run the affected `aws` tests against your AWS environment, for example:
+
+```bash
+uv run --env-file .env pytest -n 1 -m aws tests/pyathena/test_cursor.py
+```
+
 `just test offline` runs the SQLAlchemy tests on the locked SQLAlchemy.
 `just test offline-sqla` runs the SQLAlchemy tests that need no AWS (`tests/pyathena/sqlalchemy/` and `tests/pyathena/aio/sqlalchemy/`) on another release, in the same environment, and collects the compliance suites (`tests/sqlalchemy/`, synchronous and `--dburi async`), which imports them without connecting:
 
@@ -163,14 +170,7 @@ just test offline-sqla latest  # the highest release that they allow
 just test offline-sqla 2.1.9   # a given release
 ```
 
-uv resolves `min` and `latest` from `pyproject.toml`, and the recipe prints the SQLAlchemy version that it runs.
-
-The offline target covers a change whose behavior these tests exercise without AWS, such as parameter formatting, SQL compilation, the conversion of result files, or filesystem logic checked with stubbed responses.
-When a change affects a request to AWS, or how PyAthena reads what AWS returns, also run the affected `aws` tests against your AWS environment, for example:
-
-```bash
-uv run --env-file .env pytest -n 1 -m aws tests/pyathena/test_cursor.py
-```
+uv resolves `min`, the default, and `latest` from `pyproject.toml`, and the recipe prints the SQLAlchemy version that it runs.
 
 ### S3 null-version moves
 
@@ -282,7 +282,7 @@ Retain dtype and schema checks, option contexts, and resource cleanup where appl
 
 The Test workflow runs for pull requests that change files other than `docs/` and Markdown.
 It runs the offline checks (`just lint`, and `just test offline` on the newest supported Python version) on each of them, including Drafts and external forks.
-It also runs `just test offline-sqla min` on the oldest supported Python version and `just test offline-sqla latest` on the newest, which the AWS suites do not wait for.
+It also runs `just test offline-sqla min` on the oldest supported Python version and `just test offline-sqla latest` on the newest; the AWS suites do not wait for these, and the Release workflow requires them.
 The AWS suites start only after the offline checks pass, and run as follows:
 
 | Trigger | PyAthena suite | SQLAlchemy tests | Spark tests | Python versions |
