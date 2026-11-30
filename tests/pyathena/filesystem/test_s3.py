@@ -58,7 +58,6 @@ from pyathena.filesystem.s3 import (
     S3FileTarget,
     _handed_over_closes,
 )
-from pyathena.filesystem.s3_cache import S3ListingCache
 from pyathena.filesystem.s3_core import S3Core, S3DeleteBatch, S3MultipartCopyPlan
 from pyathena.filesystem.s3_errors import S3ClientError
 from pyathena.filesystem.s3_executor import S3Executor, S3ThreadPool, _S3Batch, _S3PoolScope
@@ -3882,21 +3881,18 @@ class TestS3FileSystem:
     @pytest.mark.parametrize(
         ("change", "cached"),
         [
-            ("delete", False),
             ("write", False),
+            ("delete", False),
             ("invalidate", False),
-            # A listing stored meanwhile that does not list the object.
-            ("listed_missing", False),
-            # An empty listing meanwhile, which stores nothing.
-            ("listed_empty", False),
-            # An eviction of another bucket.
+            ("clear", False),
+            # An invalidation of another bucket.
             ("other_bucket", True),
         ],
     )
     def test_lookup_answered_before_an_eviction_is_not_cached(self, change, cached):
-        # GH-1525: a lookup whose request was answered before an eviction of
-        # its bucket, such as a write or another lookup finding the object
-        # missing, does not cache a result that may be stale.
+        # GH-1525: a lookup whose request was answered before an
+        # invalidation of its bucket through the filesystem, such as a write,
+        # does not cache a result that may be stale.
         fs = self._make_fs()
         objects = {"dir/a": (1, '"a"')}
         responses = self._store_responses(objects)
@@ -3907,20 +3903,14 @@ class TestS3FileSystem:
         def answered_then_changed(request):
             response = head_object(request)
             responses["head_object"] = head_object
-            if change == "delete":
-                del objects["dir/a"]
-                assert not fs.exists(path, refresh=True)
-            elif change == "write":
+            if change == "write":
                 fs.pipe_file(path, b"aaaa")
+            elif change == "delete":
+                fs.rm(path)
             elif change == "invalidate":
                 fs.invalidate_cache(path)
-            elif change == "listed_empty":
-                del objects["dir/a"]
-                assert fs.ls("s3://bucket", refresh=True) == []
-            elif change == "listed_missing":
-                del objects["dir/a"]
-                objects["dir/b"] = (1, '"b"')
-                assert fs.ls("s3://bucket/dir", refresh=True) == ["bucket/dir/b"]
+            elif change == "clear":
+                fs.invalidate_cache()
             else:
                 fs.invalidate_cache("s3://other/dir/a")
             return response
@@ -3977,8 +3967,8 @@ class TestS3FileSystem:
 
     def test_refresh_answered_before_an_eviction_still_evicts_stale_entries(self):
         # GH-1525: a refreshed listing that is not cached, because another
-        # request of its bucket found a key missing meanwhile, still evicts
-        # the cached listing that it contradicts.
+        # key of its bucket was written meanwhile, still evicts the cached
+        # listing that it contradicts.
         fs = self._make_fs()
         objects = {"dir/a": (1, '"a"')}
         responses = self._store_responses(objects)
@@ -3987,44 +3977,23 @@ class TestS3FileSystem:
         assert fs.ls("s3://bucket/dir", detail=True)[0]["size"] == 1
         objects["dir/a"] = (4, '"a2"')
 
-        def answered_then_missing(request):
+        def answered_then_written(request):
             responses["list_objects_v2"] = list_objects_v2
             response = list_objects_v2(request)
-            assert not fs.exists("s3://bucket/other", refresh=True)
+            fs.pipe_file("s3://bucket/other/key", b"o")
             return response
 
-        responses["list_objects_v2"] = answered_then_missing
+        responses["list_objects_v2"] = answered_then_written
         assert fs.ls("s3://bucket/dir", refresh=True, detail=True)[0]["size"] == 4
         requests.clear()
         assert fs.ls("s3://bucket/dir", detail=True)[0]["size"] == 4
         assert [name for name, _ in requests] == ["list_objects_v2"]
 
-    def test_lookup_stored_while_another_is_compared_is_kept(self):
-        # GH-1525: a lookup whose request was answered first does not
-        # replace one that another call stored while it was being compared.
+    def test_bucket_listing_answered_before_a_bucket_deletion_is_not_cached(self):
+        # GH-1525: a bucket listing answered before the filesystem deletes a
+        # bucket is not cached.
         fs = self._make_fs()
-        objects = {"dir/a": (1, '"a"')}
-        self._record_requests(fs, responses=self._store_responses(objects))
-        compare = S3ListingCache._evict_contradicted
-        calls = []
-
-        def compared_then_refreshed(cache, observation):
-            evicted = compare(cache, observation)
-            if not calls:
-                calls.append(observation)
-                objects["dir/a"] = (4, '"a2"')
-                assert fs.info("s3://bucket/dir/a", refresh=True).size == 4
-            return evicted
-
-        with mock.patch.object(S3ListingCache, "_evict_contradicted", compared_then_refreshed):
-            assert fs.info("s3://bucket/dir/a").size == 1
-        assert fs.info("s3://bucket/dir/a").size == 4
-
-    @pytest.mark.parametrize("change", ["listed", "head_bucket"])
-    def test_bucket_listing_answered_before_a_change_is_not_cached(self, change):
-        # GH-1525: a bucket listing answered before another bucket listing,
-        # or before a bucket is found missing, is not cached.
-        fs = self._make_fs()
+        fs.allow_bucket_deletion = True
         buckets = ["bucket", "gone"]
         answers = []
 
@@ -4032,25 +4001,15 @@ class TestS3FileSystem:
             listed = {"Buckets": [{"Name": b} for b in buckets]}
             if not answers:
                 answers.append(listed)
+                fs.rmdir("s3://gone")
                 buckets.remove("gone")
-                if change == "listed":
-                    assert fs.ls("", refresh=True) == ["bucket"]
-                else:
-                    assert not fs.exists("s3://gone", refresh=True)
             return listed
 
-        def head_bucket(request):
-            if request["Bucket"] not in buckets:
-                raise FileNotFoundError(request["Bucket"])
-            return {}
-
-        requests = self._record_requests(
-            fs, responses={"list_buckets": list_buckets, "head_bucket": head_bucket}
-        )
-        fs.ls("")
+        requests = self._record_requests(fs, responses={"list_buckets": list_buckets})
+        assert fs.ls("") == ["bucket", "gone"]
         requests.clear()
-        assert not fs.exists("s3://gone")
-        assert [name for name, _ in requests] == ["head_bucket"]
+        assert fs.ls("") == ["bucket"]
+        assert [name for name, _ in requests] == ["list_buckets"]
 
     def test_rmdir_deletes_bucket(self):
         fs = self._make_fs()
