@@ -90,6 +90,45 @@ jobs:
           tool: just
       - run: just test offline
 
+  # The SQLAlchemy tests that need no AWS, and the collection of the compliance
+  # suites, on the lowest and the highest SQLAlchemy release that the extras
+  # allow; the offline job above runs them on the locked version. The AWS suites
+  # do not wait for this job, so a new SQLAlchemy release that breaks it does
+  # not stop the AWS suites of unrelated pull requests.
+  offline-sqla:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # The minimum on the oldest supported Python version, whose wheels
+          # the oldest SQLAlchemy release provides.
+          - sqlalchemy: min
+            python-version: '3.11'
+          - sqlalchemy: latest
+            python-version: '3.15'
+    steps:
+      - name: Checkout
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7.6.0
+        with:
+          python-version: ${{ matrix.python-version }}
+          enable-cache: true
+      # As in the offline job, uv's Python 3.13+ cannot compile Python.h.
+      - if: matrix.python-version == '3.15'
+        uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
+        with:
+          python-version: ${{ matrix.python-version }}
+      - uses: taiki-e/install-action@7a79fe8c3a13344501c80d99cae481c1c9085912 # v2.81.10
+        with:
+          tool: just
+      - run: just test offline-sqla ${{ matrix.sqlalchemy }}
+
   # Selects the AWS suites and Python versions. Draft and external-fork pull
   # requests run none. A ready pull request runs the PyAthena suite only when
   # the package, the tests, setup.cfg, the dependencies, or this workflow
