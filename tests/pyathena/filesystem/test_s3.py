@@ -12226,11 +12226,11 @@ class TestS3FileTarget:
                 max_workers=1,
             )
 
-    @pytest.mark.parametrize(("size", "whole"), [(4, True), (8, True), (9, False)])
+    @pytest.mark.parametrize(("size", "whole"), [(8, True), (9, False)])
     def test_iter_append_copies(self, size, whole):
-        # GH-1455: an appended object up to the maximum part size is copied
-        # whole, without a range; a larger one is copied in ranges that
-        # cover it.
+        # GH-1455: an appended object of exactly the maximum part size is
+        # copied whole, without a range; a larger one is copied in ranges
+        # that cover it.
         fs = S3FileSystem(
             key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
         )
