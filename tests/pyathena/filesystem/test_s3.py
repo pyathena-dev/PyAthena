@@ -3601,14 +3601,15 @@ class TestS3FileSystem:
         assert fs.ls(f"s3://{bucket}") == listed
         assert requests == []
 
-    def test_prefix_found_keeps_listings_of_directory_bucket(self):
+    def test_prefix_found_evicts_listing_of_directory_bucket(self):
         # GH-1525: in a directory bucket, a key prefix that the probe of
-        # info() finds can be that of a multipart upload in progress, so the
-        # listings above it are kept.
+        # info() finds can be that of a multipart upload in progress, which
+        # a listing of the bucket shows too, so a cached listing that does
+        # not show it is evicted, and info() answers as the probe did.
         fs = self._make_fs()
         bucket = "bucket--usw2-az1--x-s3"
         uploads = []
-        requests = self._record_requests(
+        self._record_requests(
             fs, exists=False, responses=self._store_responses({"top": (1, '"t"')}, uploads)
         )
         assert fs.ls(f"s3://{bucket}") == [f"{bucket}/top"]
@@ -3617,9 +3618,8 @@ class TestS3FileSystem:
         assert fs.info(f"s3://{bucket}/dir", refresh=True).type == (
             S3ObjectType.S3_OBJECT_TYPE_DIRECTORY
         )
-        requests.clear()
-        assert fs.ls(f"s3://{bucket}") == [f"{bucket}/top"]
-        assert requests == []
+        assert fs.info(f"s3://{bucket}/dir").type == S3ObjectType.S3_OBJECT_TYPE_DIRECTORY
+        assert fs.ls(f"s3://{bucket}") == [f"{bucket}/dir", f"{bucket}/top"]
 
     def test_prefix_found_empty_evicts_listings_of_the_directory(self):
         # GH-1525: when the probe of info() finds no key below a path, the
@@ -3711,6 +3711,25 @@ class TestS3FileSystem:
         requests.clear()
         assert fs.info("s3://bucket/dir/a").size == 4
         assert requests == []
+
+    def test_metadata_with_version_parameter_is_not_cached(self):
+        # GH-1525: a VersionId parameter names a version that the path does
+        # not name, so its result is not cached as the lookup of the version,
+        # which info() names with the version.
+        fs = self._make_fs()
+        self._record_requests(
+            fs,
+            responses={
+                "head_object": lambda request: {
+                    "ContentLength": 2,
+                    "ETag": '"e"',
+                    "VersionId": request.get("VersionId", "v2"),
+                }
+            },
+        )
+
+        assert fs.metadata("s3://bucket/key", VersionId="v1").version_id == "v1"
+        assert fs.info("s3://bucket/key?versionId=v1")["name"] == "bucket/key?versionId=v1"
 
     @pytest.mark.parametrize("version_aware", [False, True])
     @pytest.mark.parametrize(("missing", "evicted"), [("v1", True), ("v0", False)])
@@ -3865,10 +3884,10 @@ class TestS3FileSystem:
         fs.ls("s3://bucket/dir")
         assert [name for name, _ in requests] == ["list_objects_v2"]
 
-    def test_result_answered_before_an_eviction_changes_nothing(self):
-        # GH-1525: a listing whose request was answered before a write does
-        # not evict the lookup that a later request made of the written
-        # object.
+    def test_result_answered_before_an_eviction_leaves_fresh_answers(self):
+        # GH-1525: a listing whose request was answered before a write is
+        # not cached, and the lookup of the written object answers as it is
+        # now, whether or not the stale listing evicted it.
         fs = self._make_fs()
         objects = {"dir/a": (1, '"a"')}
         responses = self._store_responses(objects)
@@ -3884,10 +3903,35 @@ class TestS3FileSystem:
             return response
 
         responses["list_objects_v2"] = answered_then_written
-        fs.ls("s3://bucket/dir")
-        requests.clear()
+        assert fs.ls("s3://bucket/dir", detail=True)[0]["size"] == 1
         assert fs.info("s3://bucket/dir/a").size == 4
-        assert requests == []
+        requests.clear()
+        assert fs.ls("s3://bucket/dir", detail=True)[0]["size"] == 4
+        assert [name for name, _ in requests] == ["list_objects_v2"]
+
+    def test_refresh_answered_before_an_eviction_still_evicts_stale_entries(self):
+        # GH-1525: a refreshed listing that is not cached, because another
+        # request of its bucket found a key missing meanwhile, still evicts
+        # the cached listing that it contradicts.
+        fs = self._make_fs()
+        objects = {"dir/a": (1, '"a"')}
+        responses = self._store_responses(objects)
+        list_objects_v2 = responses["list_objects_v2"]
+        requests = self._record_requests(fs, responses=responses)
+        assert fs.ls("s3://bucket/dir", detail=True)[0]["size"] == 1
+        objects["dir/a"] = (4, '"a2"')
+
+        def answered_then_missing(request):
+            responses["list_objects_v2"] = list_objects_v2
+            response = list_objects_v2(request)
+            assert not fs.exists("s3://bucket/other", refresh=True)
+            return response
+
+        responses["list_objects_v2"] = answered_then_missing
+        assert fs.ls("s3://bucket/dir", refresh=True, detail=True)[0]["size"] == 4
+        requests.clear()
+        assert fs.ls("s3://bucket/dir", detail=True)[0]["size"] == 4
+        assert [name for name, _ in requests] == ["list_objects_v2"]
 
     def test_lookup_stored_while_another_is_compared_is_kept(self):
         # GH-1525: a lookup whose request was answered first does not

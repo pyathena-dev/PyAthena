@@ -1305,8 +1305,7 @@ class S3FileSystem(AbstractFileSystem):
         missing removes the cached listings that list it as a file, an
         object found removes those that do not list it as it is, and a key
         prefix found removes the cached listings above it that do not show
-        it, except in a directory bucket, where it can be the prefix of a
-        multipart upload in progress. With
+        it. With
         ``version_aware``, a cached file entry without a version ID is looked
         up again. With an explicit
         version, the cached entries of the path are skipped, the
@@ -5107,8 +5106,8 @@ class S3FileSystem(AbstractFileSystem):
                 ``S3Path``, whose bucket, key and version are used as they are.
             **kwargs: Additional parameters passed to the HeadObject API.
                 A request with only the lookup parameters of :meth:`info`
-                and ``VersionId`` is a lookup, whose result the listing
-                cache compares with its entries and keeps, as for ``info()``.
+                is a lookup, whose result the listing cache compares with its
+                entries and keeps, as for ``info()``.
 
         Returns:
             S3Metadata, which behaves as a read-only mapping of the
@@ -5126,10 +5125,11 @@ class S3FileSystem(AbstractFileSystem):
         since = self._listing_cache.generation(s3_path.bucket)
         with self._evicting_stale(looked_up):
             metadata = self.core.head_object(s3_path, **kwargs)
-        if kwargs.keys() <= {*lookup_kwargs, "VersionId"}:
+        if kwargs.keys() <= lookup_kwargs.keys():
             # The request is a lookup, whose result the cache compares and
-            # keeps; other parameters, such as PartNumber or
-            # ResponseContentType, change what it returns.
+            # keeps; other parameters, such as PartNumber, ResponseContentType
+            # or a VersionId that the path does not name, change what it
+            # returns or how it is named.
             self._listing_cache.put_lookup(
                 looked_up,
                 self._lookup_params(lookup_kwargs, looked_up),
