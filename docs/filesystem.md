@@ -203,6 +203,12 @@ With the `compression` argument (a codec of fsspec, or `"infer"` from the extens
 the path), `pipe`/`pipe_file` compress the data before uploading it, and the sizes in
 this section apply to the compressed data.
 
+A binary file that `open` returns with a codec, given as `compression` or inferred from
+the extension of the path, is an `S3CompressedFile`, which reads or writes the object
+through the codec, and a text file wraps one. Its close also closes the file of the
+object, so that a written file is committed when it is closed, unless `autocommit` is
+False, as inside a transaction, which commits it.
+
 A multipart write of a file returned by `open` keeps at most `max_workers` parts in
 flight, counting the parts of the written data and the parts copied from the existing
 object in an append, and waits for one of them to finish before it submits another. The
@@ -299,6 +305,16 @@ discarded, cannot be committed: its `commit()` raises `S3MultipartStateError`. I
 transaction, a write error that the caller catches therefore makes the transaction fail
 when it commits, and fsspec discards the files of the transaction that are not
 committed yet.
+
+`commit()` of an `S3File` opened for writing that is still open, and not flushed with
+`flush(force=True)`, closes it first, which uploads the rest of the written data, and
+then commits it once; a transaction commits a
+file that was not closed in this way. A text or compressed file that wraps the `S3File`
+keeps data of its own until it is closed, so close it before the transaction commits.
+
+`discard()` of an `S3File` opened for writing drops the buffered data, closes the file,
+and aborts its multipart upload, so that a later `close()`, also at the end of a `with`
+block, commits nothing.
 
 The block size for writing, given by the `block_size` argument of `open` or by the
 filesystem's `default_block_size`, must be between 5 MiB and 5 GiB, inclusive, the part
@@ -996,7 +1012,7 @@ A Ctrl-C during the blocking recovery wait does not stop it; it is raised once t
 An additional interruption outside that wait can stop cleanup; once the upload identity is known, `discard()` can retry the abort.
 An abort failure retains the upload identity for `discard()` to retry.
 An abort answered with `NoSuchUpload` discards the write, since the upload no longer exists; after a completion that took effect although it failed, such as one whose response was lost, the object holds the written data.
-A failed multipart `commit()` also closes the file without its buffered data and aborts the upload; a later `commit()` raises `S3MultipartStateError`.
+A failed `commit()` also closes the file without its buffered data and aborts the multipart upload, if any; a later `commit()` raises `S3MultipartStateError`.
 Cancelling a `write()` of a file from `open_async()` while it waits to submit a part closes the file without committing and aborts its multipart upload after the running part requests finish; a commit that `close()` or `flush(force=True)` has already queued still completes.
 
 ### Multipart requests

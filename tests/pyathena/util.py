@@ -2208,3 +2208,64 @@ def serve_s3_keys(fs, keys):
     fs.core.call = call
     fs.core.generate_presigned_url = generate_presigned_url
     return store, requests
+
+
+def store_s3_objects(fs, objects=None):
+    """Store the objects of "bucket" that a filesystem writes, and serve their reads.
+
+    A PutObject stores its body; a multipart upload stores its parts in
+    the order that its completion lists them. A write with ``IfNoneMatch``
+    of a key that exists raises ``FileExistsError``. The requests may come
+    from several threads at once.
+
+    Args:
+        fs: The ``S3FileSystem``.
+        objects: The objects that exist, by key.
+
+    Returns:
+        The objects by key, which the writes change, and the operation names
+        of the requests.
+    """
+    objects = dict(objects or {})
+    parts: dict[tuple[str, int], bytes] = {}
+    requests: list[str] = []
+    lock = threading.Lock()
+
+    def call(method, **request):
+        name = method if isinstance(method, str) else method.__name__
+        key = request.get("Key")
+        with lock:
+            requests.append(name)
+            if name in {"put_object", "complete_multipart_upload"} and (
+                request.get("IfNoneMatch") == "*" and key in objects
+            ):
+                # S3 rejects the conditional write with 412.
+                raise FileExistsError(key)
+            if name == "put_object":
+                objects[key] = bytes(request.get("Body") or b"")
+            elif name == "create_multipart_upload":
+                return {"Bucket": "bucket", "Key": key, "UploadId": "uploadid"}
+            elif name == "upload_part":
+                parts[(key, request["PartNumber"])] = bytes(request["Body"])
+                return {"ETag": f'"{request["PartNumber"]}"'}
+            elif name == "complete_multipart_upload":
+                numbers = [p["PartNumber"] for p in request["MultipartUpload"]["Parts"]]
+                objects[key] = b"".join(parts[(key, number)] for number in numbers)
+                return {"Bucket": "bucket", "Key": key, "ETag": '"e"'}
+            elif name in {"head_object", "get_object"}:
+                if key not in objects:
+                    raise FileNotFoundError(key)
+                data = objects[key]
+                if name == "head_object":
+                    return {"ContentLength": len(data), "ETag": '"e"'}
+                start, _, end = (
+                    request.get("Range", "bytes=0-").removeprefix("bytes=").partition("-")
+                )
+                data = data[int(start) : int(end) + 1 if end else None]
+                return {"Body": io.BytesIO(data), "ContentLength": len(data), "ETag": '"e"'}
+            elif name == "list_objects_v2":
+                return {"KeyCount": 0}
+            return {"ETag": '"e"'}
+
+    fs.core.call = call
+    return objects, requests

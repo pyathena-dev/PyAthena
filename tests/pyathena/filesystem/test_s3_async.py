@@ -78,6 +78,7 @@ from tests.pyathena.util import (
     s3_request_targets,
     serve_s3_keys,
     shutdown_bounded,
+    store_s3_objects,
     stub_move_with_source_params,
     stub_multipart_copy,
     wait_until,
@@ -3760,6 +3761,24 @@ class TestAioS3FileSystem:
             == local
         )
         assert not [r for name, r in requests if name == "get_object" and r["Key"].endswith("/")]
+
+    def test_open_compressed_write_raises_commit_failure(self):
+        # GH-1518: as S3FileSystem.open() does, the close of the compressed
+        # file commits the file of the object and raises the failure of the
+        # commit.
+        fs = AioS3FileSystem(
+            key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
+        )
+        objects, _ = store_s3_objects(fs._sync_fs)
+
+        f = fs.open("s3://bucket/key", "xb", compression="gzip")
+        f.write(b"data")
+        # Another client creates the object before the commit.
+        objects["key"] = b"other"
+
+        with pytest.raises(FileExistsError):
+            f.close()
+        assert objects["key"] == b"other"
 
     @pytest.mark.asyncio
     async def test_get_looks_up_directories_once(self, tmp_path):

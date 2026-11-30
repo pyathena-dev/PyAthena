@@ -20,7 +20,7 @@ from copy import deepcopy
 from dataclasses import dataclass, field
 from datetime import datetime
 from glob import has_magic
-from io import BufferedRandom, BufferedReader, BufferedWriter, BytesIO, FileIO
+from io import BufferedIOBase, BufferedRandom, BufferedReader, BufferedWriter, BytesIO, FileIO
 from stat import S_ISDIR, S_ISREG
 from typing import TYPE_CHECKING, Any, BinaryIO, ClassVar, cast
 from urllib.parse import unquote_plus
@@ -145,6 +145,176 @@ class CompressedBuffer(BytesIO):
         with compr[compression](buffer, mode="w") as f:
             f.write(value)
         return buffer.getvalue()
+
+
+class S3CompressedFile(BufferedIOBase):
+    """A file of ``open()`` that reads or writes its object through a codec of fsspec.
+
+    The stream of a codec does not close the file that it reads from or
+    writes to. Closing this closes the stream and then the file, which
+    commits a written file, unless the file belongs to a transaction, which
+    commits it afterwards. If closing the stream of a written file fails,
+    the file is discarded instead, so that no object is committed without
+    the end of its compressed data. Other attributes are those of the
+    stream.
+
+    Args:
+        stream: The stream of the codec, which reads from or writes to the
+            file. The streams of the codecs share no common base class.
+        file: The file of the object.
+    """
+
+    def __init__(self, stream: Any, file: S3File) -> None:
+        """Initialize the file.
+
+        Args:
+            stream: The stream of the codec, which reads from or writes to
+                the file.
+            file: The file of the object.
+        """
+        super().__init__()
+        self._stream = stream
+        self._file = file
+        self._closed = False
+
+    @classmethod
+    def open(cls, file: S3File, compression: str) -> S3CompressedFile:
+        """Read or write a file through a codec of fsspec.
+
+        Args:
+            file: The file of the object, opened in a binary mode.
+            compression: Name of a codec in ``fsspec.compression.compr``.
+
+        Returns:
+            The file that reads or writes through the codec.
+        """
+        try:
+            stream = compr[compression](file, mode=file.mode[0])
+        except BaseException:
+            cls._release(file)
+            raise
+        return cls(stream, file)
+
+    @property
+    def file(self) -> S3File:
+        """The file of the object, which the codec reads from or writes to."""
+        return self._file
+
+    @property
+    @override
+    def closed(self) -> bool:
+        return self._closed
+
+    @override
+    def close(self) -> None:
+        if self._closed:
+            # Waits for a close of the file that was handed over to another
+            # thread (see S3File.close()).
+            self._file.close()
+            return
+        self._closed = True
+        try:
+            self._stream.close()
+        except BaseException:
+            self._release(self._file)
+            raise
+        self._file.close()
+
+    @override
+    def __del__(self) -> None:
+        """Close nothing when the file is finalized without having been closed.
+
+        The stream of the codec and the file of the object are finalized
+        themselves, as without this file: the stream writes the end of the
+        compressed data, and the file, which commits the data then, hands
+        its close over to another thread where a wait could last forever,
+        such as during a garbage collection or in a thread of an
+        :class:`S3ThreadPool` (see :meth:`S3File.__del__`). Closing them
+        here, as ``IOBase`` does, would close the file in this thread.
+        """
+
+    @staticmethod
+    def _release(file: S3File) -> None:
+        """Release a file whose codec failed: close it, or discard it if it is written.
+
+        A failure is logged instead of raised, so that it does not mask the
+        error of the codec.
+
+        Args:
+            file: The file of the object.
+        """
+        try:
+            if "r" in file.mode:
+                file.close()
+            else:
+                file.discard()
+        except Exception:
+            _logger.exception(f"Failed to release s3://{file.path}.")
+
+    @override
+    def readable(self) -> bool:
+        return bool(self._stream.readable())
+
+    @override
+    def writable(self) -> bool:
+        return bool(self._stream.writable())
+
+    @override
+    def seekable(self) -> bool:
+        return bool(self._stream.seekable())
+
+    @override
+    def read(self, *args: Any, **kwargs: Any) -> bytes:
+        # Passes the arguments of a codec, whose names differ, such as `n` of
+        # zipfile.ZipExtFile.read().
+        return cast(bytes, self._stream.read(*args, **kwargs))
+
+    @override
+    def read1(self, *args: Any, **kwargs: Any) -> bytes:
+        read1 = getattr(self._stream, "read1", None) or self._stream.read
+        return cast(bytes, read1(*args, **kwargs))
+
+    @override
+    def readline(self, *args: Any, **kwargs: Any) -> bytes:
+        return cast(bytes, self._stream.readline(*args, **kwargs))
+
+    @override
+    def readinto(self, buffer: Any) -> int:
+        return cast(int, self._stream.readinto(buffer))
+
+    @override
+    def write(self, data: Any) -> int:
+        return cast(int, self._stream.write(data))
+
+    @override
+    def flush(self, *args: Any, **kwargs: Any) -> None:
+        # Passes the arguments of a codec, such as the mode of GzipFile.flush().
+        self._stream.flush(*args, **kwargs)
+
+    @override
+    def seek(self, offset: int, whence: int = 0) -> int:
+        return cast(int, self._stream.seek(offset, whence))
+
+    @override
+    def tell(self) -> int:
+        return cast(int, self._stream.tell())
+
+    def __getattr__(self, name: str) -> Any:
+        """Look up the other attributes on the stream of the codec.
+
+        Args:
+            name: The name of the attribute.
+
+        Returns:
+            The attribute of the stream.
+
+        Raises:
+            AttributeError: If the stream has no such attribute.
+        """
+        if name in {"_stream", "_file", "_closed"}:
+            # Not set yet, such as during initialization.
+            raise AttributeError(name)
+        return getattr(self._stream, name)
 
 
 class _S3LockedCallback(Callback):
@@ -5073,6 +5243,52 @@ class S3FileSystem(AbstractFileSystem):
         """
         return self._listing_cache.get_entries(path)
 
+    def open(
+        self,
+        path: Any,
+        mode: str = "rb",
+        block_size: int | None = None,
+        cache_options: dict[Any, Any] | None = None,
+        compression: str | None = None,
+        **kwargs,
+    ) -> Any:
+        """Open a file, as fsspec's ``open()`` does.
+
+        With ``compression``, a binary file is returned as an
+        :class:`S3CompressedFile`, whose close also closes the file of the
+        object, so that a written file is committed when it is closed, or,
+        in a transaction, can be committed afterwards. fsspec's ``open()``
+        returns the stream of the codec, whose close leaves that file open.
+        A text file wraps it, as in fsspec.
+
+        Args:
+            path: S3 path (s3://bucket/key).
+            mode: The mode, as in fsspec's ``open()``.
+            block_size: The block size, as in fsspec's ``open()``.
+            cache_options: The options of the cache, as in fsspec's ``open()``.
+            compression: A codec of fsspec, or ``"infer"`` to infer it from
+                the extension of the path.
+            **kwargs: The other arguments of ``open()``.
+
+        Returns:
+            The file.
+        """
+        if compression is None or "b" not in mode:
+            # A text file reopens the path in binary mode through this method.
+            return super().open(
+                path,
+                mode,
+                block_size=block_size,
+                cache_options=cache_options,
+                compression=compression,
+                **kwargs,
+            )
+        codec = get_compression(self._strip_protocol(path), compression)
+        file = super().open(
+            path, mode, block_size=block_size, cache_options=cache_options, **kwargs
+        )
+        return S3CompressedFile.open(file, codec) if codec is not None else file
+
     def _open_path(self, path: str | os.PathLike[str] | S3Path, mode: str, **kwargs) -> S3File:
         """Open a binary file as ``open()`` does, also for an ``S3Path``.
 
@@ -5975,11 +6191,14 @@ class S3File(AbstractBufferedFile):
         return data
 
     def flush(self, force: bool = False) -> None:
-        """Upload the buffered data as a part once a block is full, or all of it with ``force``.
+        """Upload the buffered data as a part once a block is full; ``force`` ends the writing.
 
         Args:
-            force: Whether to upload the remaining data and commit the file,
-                after which it cannot be written.
+            force: Whether this is the final flush, after which the file
+                cannot be written: the remaining data is uploaded as parts,
+                or kept for the PutObject of :meth:`commit` if no multipart
+                upload was needed, and the file is committed if
+                ``autocommit`` is set.
 
         Raises:
             RuntimeError: In a forked child process of the process that
@@ -6028,8 +6247,10 @@ class S3File(AbstractBufferedFile):
                 committing it.
             RuntimeError: In a forked child process of the process that
                 opened the file.
-            S3MultipartStateError: If the write was discarded.
-            ValueError: If the file is not open for writing.
+            S3MultipartStateError: If the write was committed after
+                ``flush(force=True)``.
+            ValueError: If the file is not open for writing, also after
+                :meth:`discard`.
         """
         self._check_process()
         if self._session is not None and not self.closed:
@@ -6050,15 +6271,23 @@ class S3File(AbstractBufferedFile):
         does not mask the error that the caller is handling; the upload is
         then kept, so that :meth:`discard` can abort it. The executor is shut
         down here, as fsspec does not close a closed file again when it is
-        garbage collected.
+        garbage collected. In a forked child process of the process that
+        opened the file, the buffered data is dropped and the file is marked
+        closed, without aborting anything or shutting the executor down,
+        since the upload is the parent's.
         """
         if self.buffer is None and getattr(self, "closed", False):
             return
         self.buffer = None
         self.closed = True
+        if self._inherited():
+            return
         try:
             if self._wait_for_close_later():
-                self.discard()
+                # The abort of discard(); the file is closed above, and its
+                # executor shut down below.
+                if self._session is not None:
+                    self._abort_write()
             else:
                 # The handed-over close, which cannot be waited for here,
                 # discards the write once it ends.
@@ -6183,7 +6412,7 @@ class S3File(AbstractBufferedFile):
         if not self.append_block and self.tell() < self.blocksize:
             # Files smaller than block size in size cannot be multipart uploaded.
             if self.autocommit and final:
-                self.commit()
+                self._commit()
             return not final
 
         session = cast(_S3WriteSession, self._session)
@@ -6201,26 +6430,30 @@ class S3File(AbstractBufferedFile):
             raise
 
         if self.autocommit and final:
-            self.commit()
+            self._commit()
         return not final
 
     def commit(self) -> None:
         """Commit the written data.
 
-        Creates an empty object if nothing was written, uploads the buffered
-        data with PutObject if no multipart upload was started, and otherwise
-        completes the multipart upload once its parts have been uploaded. A
-        failed part is raised as soon as it fails, without waiting for the
-        parts before it. If a part or the completion fails or is interrupted,
-        the file is closed without committing it, and its upload is aborted;
+        A file that is still open is closed first, which uploads the rest of
+        the written data, including the parts that an append copies (see
+        :meth:`close`); with ``autocommit``, the close commits the file
+        itself. A file flushed with ``flush(force=True)`` is committed
+        without being closed. Creates an empty object if nothing was
+        written, uploads the buffered data with PutObject if no multipart
+        upload was started, and otherwise completes the multipart upload
+        once its parts have been uploaded. A failed part is raised as soon as
+        it fails, without waiting for the parts before it. If the commit
+        fails or is interrupted, the file is closed without committing it,
+        its buffer is dropped, and its multipart upload, if any, is aborted;
         if the abort also fails, the upload is kept so that :meth:`discard`
         can abort it. Committing again after a successful commit sends no
         request. Invalidates the cache of the path afterwards, also when the
         commit fails, since a request whose response is lost, such as the
         completion, may have committed the object. Does nothing for a file
-        opened for reading. Waits first
-        for a close of the file that was handed over to another thread (see
-        :meth:`close`).
+        opened for reading. Waits first for a close of the file that was
+        handed over to another thread (see :meth:`close`).
 
         Raises:
             FileExistsError: If an object was created at the path after the
@@ -6237,7 +6470,30 @@ class S3File(AbstractBufferedFile):
         if self._session is None:
             # A file opened for reading has nothing to commit.
             return
-        session = self._session
+        if not self.closed and not self.forced:
+            # The final flush of the close uploads the rest of the data, and
+            # commits the file if autocommit is set; fsspec sets forced
+            # before it, so that a commit from it does not close again.
+            try:
+                self.close()
+            except BaseException:
+                # As _commit() does after a failure: a failed request of the
+                # final flush, such as a part copy that finds the object
+                # changed, can show that the cached entry is stale.
+                self.fs._invalidate(S3Path(self.bucket, self.key))
+                raise
+            # A close during a garbage collection is handed over, and waited
+            # for here unless this cannot wait.
+            self._raise_unless_closed_later()
+        self._commit()
+
+    def _commit(self) -> None:
+        """Send the commit of the written data, whose upload the final flush has prepared.
+
+        The part of :meth:`commit` that the final flush of an ``autocommit``
+        file also runs. See :meth:`commit`.
+        """
+        session = cast(_S3WriteSession, self._session)
         try:
             if not session.multipart:
                 body = None
@@ -6247,30 +6503,32 @@ class S3File(AbstractBufferedFile):
                 # None writes an empty object.
                 session.put(body)
             else:
-                try:
-                    session.complete()
-                except BaseException:
-                    # Closed without the buffer, which holds only the data of
-                    # the last part.
-                    self._close_without_commit()
-                    raise
+                session.complete()
+        except BaseException:
+            # Closed without the buffer, which a failed write cannot commit
+            # again; for a multipart upload, it holds only the data of the
+            # last part.
+            self._close_without_commit()
+            raise
         finally:
             # Also after a failure, which may have committed the object, and
             # after a 412, which shows that an object exists.
             self.fs._invalidate(S3Path(self.bucket, self.key))
 
     def discard(self) -> None:
-        """Discard the written data, and abort the multipart upload, if any.
+        """Discard the written data, close the file, and abort the multipart upload, if any.
 
+        The buffered data is dropped and the file is closed, so that a later
+        :meth:`close`, also at the end of a ``with`` block, commits nothing.
         The part requests that have not started are cancelled, and the
         running ones make no further attempt and are waited for before the
         abort, whose own retries are not stopped. If the abort fails or is
         interrupted, the upload is kept, and calling this again retries the
         abort. Afterwards, :meth:`commit` raises
-        :class:`~pyathena.filesystem.s3_writer.S3MultipartStateError`. Does
-        nothing for a committed file or a file opened for reading. Waits
-        first for a close of the file that was handed over to another thread
-        (see :meth:`close`).
+        :class:`~pyathena.filesystem.s3_writer.S3MultipartStateError`. A
+        committed file is only closed, and a file opened for reading is left
+        unchanged. Waits first for a close of the file that was handed over
+        to another thread (see :meth:`close`).
 
         Raises:
             RuntimeError: In a forked child process of the process that
@@ -6280,20 +6538,36 @@ class S3File(AbstractBufferedFile):
         """
         self._check_process()
         self._raise_unless_closed_later()
-        if self._session is not None:
-            discarded = self._session.state is _S3WriteState.ABORTED
-            try:
-                self._session.abort()
-            finally:
-                # Unless the write was already discarded, or is committed
-                # instead, as the abort then sends nothing.
-                if (
-                    self._session.multipart
-                    and not discarded
-                    and self._session.state
-                    not in (_S3WriteState.COMPLETING, _S3WriteState.COMPLETED)
-                ):
-                    self.fs._invalidate_upload_listings(S3Path(self.bucket, self.key))
+        if self._session is None:
+            return
+        self.buffer = None
+        self.closed = True
+        try:
+            self._abort_write()
+        finally:
+            # The abort has waited for the running parts, unless an interrupt
+            # stopped that wait, which this does not repeat.
+            self._executor.shutdown(wait=False)
+
+    def _abort_write(self) -> None:
+        """Abort the write, and invalidate the cached listings that the abort changes.
+
+        The abort of :meth:`discard`, which :meth:`_close_without_commit`
+        also runs for a file that it has closed itself.
+        """
+        session = cast(_S3WriteSession, self._session)
+        discarded = session.state is _S3WriteState.ABORTED
+        try:
+            session.abort()
+        finally:
+            # Unless the write was already discarded, or is committed
+            # instead, as the abort then sends nothing.
+            if (
+                session.multipart
+                and not discarded
+                and session.state not in (_S3WriteState.COMPLETING, _S3WriteState.COMPLETED)
+            ):
+                self.fs._invalidate_upload_listings(S3Path(self.bucket, self.key))
 
     def _lookup_kwargs(self) -> dict[str, Any]:
         """Select the parameters of the file on which the access to its object depends.

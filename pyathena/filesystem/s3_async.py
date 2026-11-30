@@ -31,10 +31,12 @@ from fsspec.asyn import (
     sync,
 )
 from fsspec.callbacks import _DEFAULT_CALLBACK
+from fsspec.core import get_compression
 from fsspec.utils import isfilelike, stringify_path
 
 from pyathena.filesystem.s3 import (
     _UNPICKLABLE_CLIENT_MESSAGE,
+    S3CompressedFile,
     S3File,
     S3FileSystem,
     S3FileTarget,
@@ -1933,6 +1935,49 @@ class AioS3FileSystem(AsyncFileSystem):
         return await self._thread_pool.run(
             self._sync_fs.expand_path, path, recursive=recursive, maxdepth=maxdepth, **kwargs
         )
+
+    def open(
+        self,
+        path: Any,
+        mode: str = "rb",
+        block_size: int | None = None,
+        cache_options: dict[Any, Any] | None = None,
+        compression: str | None = None,
+        **kwargs,
+    ) -> Any:
+        """Open a file, as :meth:`S3FileSystem.open` does.
+
+        With ``compression``, a binary file is returned as an
+        :class:`~pyathena.filesystem.s3.S3CompressedFile`, whose close also
+        closes the file of the object.
+
+        Args:
+            path: S3 path (s3://bucket/key).
+            mode: The mode, as in fsspec's ``open()``.
+            block_size: The block size, as in fsspec's ``open()``.
+            cache_options: The options of the cache, as in fsspec's ``open()``.
+            compression: A codec of fsspec, or ``"infer"`` to infer it from
+                the extension of the path.
+            **kwargs: The other arguments of ``open()``.
+
+        Returns:
+            The file.
+        """
+        if compression is None or "b" not in mode:
+            # A text file reopens the path in binary mode through this method.
+            return super().open(
+                path,
+                mode,
+                block_size=block_size,
+                cache_options=cache_options,
+                compression=compression,
+                **kwargs,
+            )
+        codec = get_compression(self._strip_protocol(path), compression)
+        file = super().open(
+            path, mode, block_size=block_size, cache_options=cache_options, **kwargs
+        )
+        return S3CompressedFile.open(file, codec) if codec is not None else file
 
     def _open(
         self,
