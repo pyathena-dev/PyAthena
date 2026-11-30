@@ -464,6 +464,7 @@ class TestAthenaStatementCompiler:
         # The comparison names _pyathena_element_0 only through SQL that
         # bind_expression() renders. It sits in a subquery and only the outer
         # SELECT names that column, so the outermost statement must be scanned.
+        # The alias keeps the subquery from correlating away its FROM.
         events = Table(
             "events",
             MetaData(),

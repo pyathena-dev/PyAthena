@@ -1322,8 +1322,8 @@ SQLAlchemy can rewrite negation into an element-wise comparison before dialect c
 For example, SQLAlchemy 2.0 turns `~(any_(flags) == True)` into an element-wise `!= True` comparison, and older 2.0 releases also rewrite non-boolean comparisons this way; SQLAlchemy 2.1 negates the whole match instead.
 To negate the whole match, always explicitly group the comparison first: `~(any_(flags) == True).self_group()`.
 Quantifiers over subqueries retain their usual SQL compilation.
-The lambda variable of `any_match` and `all_match` is an identifier `_pyathena_element_<n>` that no name or textual SQL in the comparison or the statement contains, including the names of the tables and named aliases, and the declared schemas, that qualify their columns.
-Do not use names that start with `_pyathena_element` in SQL that the statement's elements do not show before compilation, which is not checked: a `filter()` lambda given as a bind parameter, SQL that `TypeDecorator.bind_expression()` or an `@compiles` hook renders, a schema name from `schema_translate_map`, and the names that SQLAlchemy gives anonymous aliases and labels, such as `_pyathena_element_1` for `table.alias()` of a table named `_pyathena_element`.
+The lambda variable of `any_match` and `all_match` is `_pyathena_element_<n>`, where no name or textual SQL in the comparison or the statement contains it, including the table names, named alias names, and declared schemas that qualify their columns.
+PyAthena does not check names that appear only during compilation, so do not start them with `_pyathena_element`; for example, a `filter()` lambda given as a bind parameter, SQL that `TypeDecorator.bind_expression()` or an `@compiles` hook renders, a schema name from `schema_translate_map`, and the names SQLAlchemy generates for anonymous aliases and labels.
 
 `func.filter(array, lambda)` compiles to Athena's `filter()` function.
 A string, or a bind parameter of type `String` or without a type, as the second argument is the text of the lambda expression, which is inserted into the SQL unquoted when the statement runs, so pass only trusted text.
