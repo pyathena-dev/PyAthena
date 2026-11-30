@@ -5367,27 +5367,13 @@ class TestS3FileSystem:
         # included, so that the object keeps all of them.
         fs = self._make_fs()
         stop = threading.Event()
-        plan = S3MultipartCopyPlan(
-            source=S3Path("bucket", "src"),
-            destination=S3Path("bucket", "dst"),
-            size=2,
-            ranges=((0, 1), (1, 2)),
-            annotations=("a",),
-        )
-        fs.core.plan_multipart_copy = mock.MagicMock(return_value=plan)
-        fs.core.create_multipart_upload = mock.MagicMock(
-            return_value=S3MultipartUpload({"Bucket": "bucket", "Key": "dst", "UploadId": "id"})
-        )
-        fs.core.upload_part_copy = lambda part_number, **kwargs: SimpleNamespace(
-            etag='"e"', part_number=part_number
-        )
 
         def complete(*args, **kwargs):
             # The batch stops once the object is committed.
             stop.set()
             return SimpleNamespace(version_id="v1", etag='"e"')
 
-        fs.core.complete_multipart_upload = complete
+        plan = self._committing_copy(fs, ("a",), complete=complete)
         operation = ThrottledOperation(failures=1, operation_name="PutObjectAnnotation")
         fs.core.copy_object_annotation = retried(operation, RetryConfig(attempt=2, multiplier=0))
         # GH-1520: the stop is raised once the annotations have been copied.

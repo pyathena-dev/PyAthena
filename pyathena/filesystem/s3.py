@@ -67,7 +67,6 @@ from pyathena.filesystem.s3_retry import (
     RetryPolicy,
     S3RetryConfig,
     raise_if_stopped,
-    retries_stopped,
     unstoppable_retries,
 )
 from pyathena.filesystem.s3_writer import _S3WriteSession, _S3WriteState
@@ -3853,7 +3852,6 @@ class S3FileSystem(AbstractFileSystem):
                 been stopped.
         """
         failures: dict[str, BaseException] = {}
-        error: BaseException | None = None
 
         def copy_annotation(name: str) -> None:
             """Copy an annotation, and record its failure.
@@ -3877,41 +3875,35 @@ class S3FileSystem(AbstractFileSystem):
         def log_failures() -> None:
             """Log the failed annotation copies by name, in the order of the annotations."""
             for name in plan.annotations:
-                if (error := failures.get(name)) is not None:
+                if (failure := failures.get(name)) is not None:
                     _logger.error(
                         f"Failed to copy annotation {name} of {plan.source.uri} "
                         f"to {plan.destination.uri}.",
-                        exc_info=error,
+                        exc_info=failure,
                     )
 
         try:
             if plan.annotations:
-                try:
-                    with unstoppable_retries():
-                        self._map(
-                            copy_annotation,
-                            plan.annotations,
-                            max_workers=max_workers,
-                            stop_on_failure=False,
-                        )
-                except BaseException:
-                    log_failures()
-                    raise
-            if retries_stopped():
-                # Also without annotations, so that a committed copy reports
-                # the stop whatever annotations its source has.
-                log_failures()
-                raise_if_stopped(f"finish the copy to {plan.destination.uri}, which is committed")
+                with unstoppable_retries():
+                    self._map(
+                        copy_annotation,
+                        plan.annotations,
+                        max_workers=max_workers,
+                        stop_on_failure=False,
+                    )
+            # Also without annotations, so that a committed copy reports the
+            # stop whatever annotations its source has.
+            raise_if_stopped(f"finish the copy to {plan.destination.uri}, which is committed")
             first = next((name for name in plan.annotations if name in failures), None)
             if first is not None:
-                error = failures.pop(first)
-                # The others are not raised.
-                log_failures()
-                raise error
+                raise failures.pop(first)
+        except BaseException:
+            # Whatever is raised, the failures that are not are logged.
+            log_failures()
+            raise
         finally:
             # Not kept by this frame, which the traceback of the error keeps.
             failures.clear()
-            error = None
 
     def pipe(self, path, value=None, batch_size=None, **kwargs) -> None:
         """Write bytes into one or more paths.

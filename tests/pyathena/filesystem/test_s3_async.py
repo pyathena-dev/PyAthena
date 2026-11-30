@@ -1613,7 +1613,6 @@ class TestAioS3FileSystem:
         # sends nothing.
         fs = AioS3FileSystem(client=mock_client(), max_workers=1, skip_instance_cache=True)
         sync_fs = fs._sync_fs
-        self._large_source(sync_fs)
         sync_fs.core.call = mock.MagicMock(
             return_value={"ContentLength": 2 * S3Core.MULTIPART_UPLOAD_MAX_PART_SIZE}
         )
@@ -1621,6 +1620,18 @@ class TestAioS3FileSystem:
         sync_fs.core.abort_multipart_upload = mock.MagicMock()
         release = threading.Event()
         held = sync_fs._request_pool.submit(release.wait, EVENT_TIMEOUT)
+        queued = threading.Event()
+        submit_to = _S3PoolScope.submit_to
+
+        def record_creation(scope, future, fn, *args, **kwargs):
+            # The first request of the copy is its creation.
+            submit_to(scope, future, fn, *args, **kwargs)
+            queued.set()
+
+        patch = mock.patch.object(
+            _S3PoolScope, "submit_to", autospec=True, side_effect=record_creation
+        )
+        patch.start()
         task = asyncio.ensure_future(
             fs._copy_file(
                 "bucket/src",
@@ -1632,13 +1643,14 @@ class TestAioS3FileSystem:
         )
         try:
             # The creation is queued behind the held thread.
-            await asyncio.sleep(0.3)
+            assert await asyncio.to_thread(queued.wait, EVENT_TIMEOUT)
             task.cancel()
             with pytest.raises(asyncio.CancelledError):
                 await await_bounded(task, timeout=3)
             assert not held.done()
         finally:
             release.set()
+            patch.stop()
         sync_fs.core.create_multipart_upload.assert_not_called()
         sync_fs.core.abort_multipart_upload.assert_not_called()
 
@@ -1941,8 +1953,8 @@ class TestAioS3FileSystem:
     async def test_copy_object_with_multipart_upload_failed_part_with_threads_taken(self):
         # GH-1230: a part copy that fails after the last one was submitted
         # stops the copy at once, also when a part copy that it frees the only
-        # thread of the request pool for retries; a completion queued behind it
-        # would notice the failure only after its backoff wait of at least
+        # thread of the request pool for retries; a completion that waits for
+        # it would notice the failure only after its backoff wait of at least
         # EVENT_TIMEOUT seconds.
         fs = AioS3FileSystem(client=mock_client(), max_workers=1, skip_instance_cache=True)
         sync_fs = fs._sync_fs
@@ -1969,14 +1981,10 @@ class TestAioS3FileSystem:
             if kwargs.get("part_number") == 2:
                 submitted.set()
 
-        loop = asyncio.get_running_loop()
-
         def upload_part_copy(part_number, **kwargs):
             if part_number == 1:
-                # Fails once part 2 waits for the only thread, and the copy
-                # has gone on from its submission until it waits.
+                # Fails once part 2 waits for the only thread.
                 assert submitted.wait(EVENT_TIMEOUT)
-                asyncio.run_coroutine_threadsafe(asyncio.sleep(0), loop).result(EVENT_TIMEOUT)
                 raise PermissionError("Access Denied")
             return throttled()
 

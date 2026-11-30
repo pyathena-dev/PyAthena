@@ -362,7 +362,7 @@ once it has been sent, and the aborts of multipart uploads. A copy whose upload 
 completed copies every annotation before the cancellation is raised, as with a stop of
 an `S3FileSystem` batch.
 The call, the range reads of a file from `open_async()`, the DeleteObjects requests of
-`_rm()`, and the annotation copies of a multipart copy are waited for before the
+`_rm()` are waited for before the
 cancellation is raised, also when the shutdown of the event loop at the end of
 `asyncio.run()` cancels the coroutine; a second cancellation stops that wait, and the
 call then ends in its thread. A copy invalidates the cached entries of its destination

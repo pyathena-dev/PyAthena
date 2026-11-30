@@ -413,7 +413,7 @@ class _S3WriteSession:
         self._requests: set[Future[S3MultipartUploadPart]] = set()
         self._next_part_number = 1
         self._parts: dict[int, S3MultipartUploadPart] = {}
-        # The waiters of ready() and settled(), each with the number of part
+        # The waiters of ready(), each with the number of part
         # requests in flight below which it resolves.
         self._waiters: list[tuple[Future[None], int]] = []
         # Set by abort(), so that the creation and the running part requests
@@ -546,19 +546,6 @@ class _S3WriteSession:
             A future whose result is None.
         """
         return self._waiter(self._max_workers)
-
-    def settled(self) -> Future[None]:
-        """Return a future that resolves when no part request is in flight.
-
-        It resolves once the upload is created and its part requests have
-        settled, or, as for :meth:`ready`, when the write can no longer submit
-        parts, such as after a failure, which the next operation raises. Each
-        call returns a new future, which the caller may cancel.
-
-        Returns:
-            A future whose result is None.
-        """
-        return self._waiter(1)
 
     def wait_ready(self) -> None:
         """Block until another part may be submitted; see :meth:`ready`.

@@ -358,8 +358,7 @@ replaced fails the copy and aborts its multipart upload. A `CopySourceIfMatch` o
 read and the annotations listed before anything is written; each annotation is read from
 the source and copied after the upload completes, so the destination exists without them until the last one is
 written. Once the upload has completed, every annotation is attempted, at most
-`max_workers` at once, also after another has failed, since S3 can refuse any of them,
-and the first failure in the order of the annotations is raised once all of them have
+`max_workers` at once, also after another has failed, and the first failure in the order of the annotations is raised once all of them have
 ended; the destination is kept. A stop of an enclosing batch, or the cancellation of an
 `AioS3FileSystem` copy, during the annotation copies is raised once they have ended,
 with their failures logged by name; an interrupt, such as Ctrl+C, stops the annotation
