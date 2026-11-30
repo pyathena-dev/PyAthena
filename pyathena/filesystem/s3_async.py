@@ -2625,6 +2625,9 @@ class AioS3StreamedFile(AbstractAsyncStreamedFile):
     ``ResourceWarning``.
     """
 
+    #: See :attr:`S3File._invalidated_commit_attempts`.
+    _invalidated_commit_attempts = 0
+
     fs: AioS3FileSystem
     buffer: BytesIO | None
     closed: bool
@@ -3214,8 +3217,8 @@ class AioS3StreamedFile(AbstractAsyncStreamedFile):
         completes the multipart upload once its parts have been uploaded,
         aborting it if a part or the completion fails (see :meth:`_discard`).
         A failed part is raised as soon as it fails, without waiting for the
-        parts before it. Invalidates the cache of the path afterwards, also
-        when the commit fails.
+        parts before it. Invalidates the cache of the path once the commit
+        request has started to be sent, as :meth:`S3File.commit` does.
 
         Args:
             buffer: The buffered data that no part has uploaded.
@@ -3240,8 +3243,10 @@ class AioS3StreamedFile(AbstractAsyncStreamedFile):
                     self._discard()
                     raise
         finally:
-            # See S3File.commit.
-            self.fs._invalidate(S3Path(self.bucket, self.key))
+            if session.commit_attempts != self._invalidated_commit_attempts:
+                # See S3File._commit.
+                self.fs._invalidate(S3Path(self.bucket, self.key))
+                self._invalidated_commit_attempts = session.commit_attempts
 
     def _discard(self) -> None:
         """Discard the write, and abort its multipart upload, if any; blocks.
