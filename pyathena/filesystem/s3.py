@@ -1252,7 +1252,9 @@ class S3FileSystem(AbstractFileSystem):
             key = path.key.rstrip("/") if path.key else None
             # Nothing caches the key prefix, and the cached listing of the
             # parent may predate it.
-            self._listing_cache.evict_listing_without_directory(S3Path(path.bucket, key))
+            self._listing_cache.evict_listing_without_directory(
+                S3Path(path.bucket, key) if key else path
+            )
             return S3Object.directory(path.bucket, key, version_id)
         raise FileNotFoundError(str(path))
 
