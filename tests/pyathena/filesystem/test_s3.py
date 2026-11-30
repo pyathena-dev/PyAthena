@@ -3713,6 +3713,18 @@ class TestS3FileSystem:
         fs.info("s3://bucket/d", refresh=True)
         assert fs.find("s3://bucket") == ["bucket/d/new/y", "bucket/top"]
 
+    def test_prefix_found_on_a_truncated_page_evicts_recursive_listing_of_it(self):
+        # GH-1525: a file that a truncated page of the probe of info() lists
+        # must be in the recursive listing of the directory itself.
+        fs = self._make_fs()
+        objects = {"d/z": (1, '"z"')}
+        self._record_requests(fs, responses=self._probing(self._store_responses(objects), True))
+        assert fs.find("s3://bucket/d") == ["bucket/d/z"]
+        objects["d/a"] = (1, '"a"')
+
+        fs.info("s3://bucket/d", refresh=True)
+        assert fs.find("s3://bucket/d") == ["bucket/d/a", "bucket/d/z"]
+
     def test_prefix_found_counted_without_entries_is_no_listing(self):
         # GH-1525: a probe page that counts keys without naming them does
         # not list the directory whole.
@@ -3734,6 +3746,27 @@ class TestS3FileSystem:
         requests.clear()
         assert fs.ls("s3://bucket/d") == ["bucket/d/x"]
         assert requests == []
+
+    def test_prefix_found_counted_without_entries_evicts_recursive_listing_above(self):
+        # GH-1525: a probe page that counts keys without naming them still
+        # shows the directory, which a recursive listing above must show.
+        fs = self._make_fs()
+        objects = {"top": (1, '"t"')}
+        responses = self._store_responses(objects)
+        list_objects_v2 = responses["list_objects_v2"]
+
+        def counted(request):
+            if request.get("MaxKeys") == 1:
+                return {"KeyCount": 1}
+            return list_objects_v2(request)
+
+        responses["list_objects_v2"] = counted
+        self._record_requests(fs, responses=responses)
+        assert fs.find("s3://bucket") == ["bucket/top"]
+        objects["d/x"] = (1, '"x"')
+
+        fs.info("s3://bucket/d", refresh=True)
+        assert fs.find("s3://bucket") == ["bucket/d/x", "bucket/top"]
 
     def test_prefix_found_on_a_complete_page_shows_deleted_keys(self):
         # GH-1525: a complete page of the probe of info() lists the whole
