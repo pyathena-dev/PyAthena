@@ -550,9 +550,12 @@ class _ArrayUpdate(ColumnElement[Any]):
             it assigns no ARRAY element or slice.
 
         Raises:
-            CompileError: If an ARRAY assignment targets a column of another
-                table, assigns the same ARRAY column more than once, or uses a
-                slice before its final index.
+            CompileError: If a partial ARRAY assignment does not target a
+                ``Column`` of the table being updated, uses a slice before its
+                final index, or shares its column key with another assignment
+                of the statement. SQLAlchemy 2.1 keeps only the last value of a
+                key passed more than once to ``ordered_values()``, before this
+                method runs.
         """
         inspector = _ArrayTypeInspector(dialect)
         ordered_values = getattr(statement, "_ordered_values", None)
