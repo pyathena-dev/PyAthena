@@ -319,7 +319,7 @@ block, commits nothing.
 The block size for writing, given by the `block_size` argument of `open`, `put`, and
 `pipe` or, if it is omitted or `None`, by the filesystem's `default_block_size`, must be
 between 5 MiB and 5 GiB, inclusive, the part size limits of a multipart upload.
-Otherwise, `open`, `put`, and `pipe` raise `ValueError` before sending any request,
+Otherwise, `open`, `put`, and `pipe` raise `ValueError` before uploading anything,
 whatever the size of the data and also in a transaction. A block size of 0 or a negative
 one is not valid for writing.
 

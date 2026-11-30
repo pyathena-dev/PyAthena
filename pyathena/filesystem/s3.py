@@ -3988,11 +3988,11 @@ class S3FileSystem(AbstractFileSystem):
         # the path that the size of the value selects.
         path = self._strip_protocol(path)
         compression = get_compression(path, kwargs.pop("compression", None))
+        block_size = self._write_block_size(kwargs.pop("block_size", None))
         if compression is not None:
             # Compressed up front, so that every path uploads the compressed
             # bytes, and open() returns the file instead of a wrapper.
             value = CompressedBuffer.compress(value, compression)
-        block_size = self._write_block_size(kwargs.pop("block_size", None))
         # The size in bytes; the length of a memoryview counts its items.
         size = memoryview(value).nbytes
         self.core.check_multipart_upload_size(size, block_size)
