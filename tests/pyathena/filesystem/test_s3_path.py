@@ -56,10 +56,22 @@ class TestS3Path:
             ("bucket/a\nb", S3Path("bucket", "a\nb")),
             ("bucket/a\n", S3Path("bucket", "a\n")),
             ("bucket/a\n?versionId=v1", S3Path("bucket", "a\n", "v1")),
+            # GH-1491: the protocol of fsspec's chained URLs.
+            ("s3::bucket", S3Path("bucket")),
+            ("s3::bucket/obj", S3Path("bucket", "obj")),
+            ("s3a::bucket/dir/", S3Path("bucket", "dir/")),
+            ("s3::bucket/obj?versionId=v1", S3Path("bucket", "obj", "v1")),
         ],
     )
     def test_parse(self, path, expected):
         assert S3Path.parse(path) == expected
+        # The public pattern reads the same parts.
+        match = S3Path.PATTERN.search(path)
+        assert (match["bucket"], match["key"] or None, match["version_id"]) == (
+            expected.bucket,
+            expected.key,
+            expected.version_id,
+        )
 
     def test_of(self):
         # GH-1403: a string is parsed, and an S3Path, such as a listed key
@@ -111,11 +123,77 @@ class TestS3Path:
             "s3://bucket/?versionId=v1",
             "bucket/?versionId=v1/",
             "bucket?versionId=/",
+            # GH-1491: one protocol is removed; another one after it names no
+            # bucket.
+            "s3://s3://bucket/key",
+            "s3::s3://bucket/key",
+            "s3a://s3://bucket/key",
+            "s3://s3a://bucket/key",
+            "s3://s3::bucket/key",
+            "s3::",
         ],
     )
     def test_parse_invalid(self, path):
         with pytest.raises(ValueError, match="Invalid S3 path format"):
             S3Path.parse(path)
+
+    def test_parse_protocols(self):
+        # GH-1491: the protocols of a filesystem class may differ from the
+        # default ones.
+        assert S3Path.parse("other://bucket/key", ("other",)) == S3Path("bucket", "key")
+        assert S3Path.parse("other::bucket/key", "other") == S3Path("bucket", "key")
+        with pytest.raises(ValueError, match="Invalid S3 path format"):
+            S3Path.parse("s3://bucket/key", ("other",))
+        with pytest.raises(ValueError, match="Invalid S3 path format"):
+            S3Path.parse("other://s3://bucket/key", ("other", "s3"))
+
+    @pytest.mark.parametrize(
+        ("path", "expected"),
+        [
+            ("s3://bucket/key", "bucket/key"),
+            ("s3a::bucket/key", "bucket/key"),
+            ("bucket/key/", "bucket/key/"),
+            ("s3://", ""),
+            # A protocol after the key's first character is part of the key.
+            ("s3://bucket/s3://key", "bucket/s3://key"),
+            ("http://bucket/key", "http://bucket/key"),
+        ],
+    )
+    def test_remove_protocol(self, path, expected):
+        # GH-1491: at most one protocol is removed, and nothing else.
+        assert S3Path.remove_protocol(path) == expected
+
+    @pytest.mark.parametrize(
+        "path", ["s3://s3://bucket/key", "s3://s3a://bucket/key", "s3a::s3://bucket/key"]
+    )
+    def test_remove_protocol_doubled(self, path):
+        # GH-1491: another protocol after the removed one raises here, so
+        # that a method that removes a protocol twice cannot reach the key.
+        with pytest.raises(ValueError, match="Invalid S3 path format"):
+            S3Path.remove_protocol(path)
+
+    @pytest.mark.parametrize(
+        ("name", "expected"),
+        [
+            ("bucket/key", "s3://bucket/key"),
+            ("s3://bucket/key", "s3://bucket/key"),
+            ("s3a://bucket/key", "s3a://bucket/key"),
+            # GH-1491: was s3://s3::bucket/key.
+            ("s3::bucket/key", "s3://bucket/key"),
+            ("s3a::bucket/key", "s3a://bucket/key"),
+        ],
+    )
+    def test_unstrip_protocol(self, name, expected):
+        assert S3Path.unstrip_protocol(name) == expected
+
+    @pytest.mark.parametrize("key", [None, ""])
+    def test_version_without_key(self, key):
+        # GH-1491: a version names an object, which a bucket path does not;
+        # S3Path("bucket", None, "v1") named the bucket.
+        with pytest.raises(ValueError, match="needs a key"):
+            S3Path("bucket", key, "v1")
+        with pytest.raises(ValueError, match="needs a key"):
+            S3Path("bucket", key).with_version_id("v1")
 
     @pytest.mark.parametrize(
         ("path", "expected"),
@@ -123,10 +201,8 @@ class TestS3Path:
             (S3Path("bucket"), True),
             (S3Path("bucket", "/"), True),
             (S3Path("bucket", "//"), True),
-            # GH-1491: a version of the key "/" is an object, while a path
-            # without a key is the bucket.
+            # GH-1491: a version of the key "/" is an object.
             (S3Path("bucket", "/", "v1"), False),
-            (S3Path("bucket", None, "v1"), True),
             (S3Path("bucket", "key"), False),
             (S3Path("bucket", "dir/"), False),
         ],

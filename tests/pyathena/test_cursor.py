@@ -57,6 +57,7 @@ from tests.pyathena.util import (
     connect,
     interrupt_start_waits,
     placeholder_connection,
+    query_results_response,
     started_queries,
     succeeded_query_execution,
     succeeded_query_execution_data,
@@ -156,7 +157,8 @@ class TestCursor:
         assert cursor.rownumber == 1
         assert cursor.fetchone() is None
         assert cursor.database == ENV.schema
-        assert cursor.catalog
+        # The execution context names no catalog for awsdatacatalog.
+        assert cursor.catalog is None
         assert cursor.query_id
         assert cursor.query
         assert cursor.statement_type == AthenaQueryExecution.STATEMENT_TYPE_DML
@@ -376,19 +378,8 @@ class TestCursor:
         schema = "this_schema"
 
         def execution(catalog):
-            return AthenaQueryExecution(
-                {
-                    "QueryExecution": {
-                        "QueryExecutionId": f"query_id_{catalog}",
-                        "Query": query,
-                        "StatementType": AthenaQueryExecution.STATEMENT_TYPE_DML,
-                        "QueryExecutionContext": {"Database": schema, "Catalog": catalog},
-                        "Status": {
-                            "State": AthenaQueryExecution.STATE_SUCCEEDED,
-                            "CompletionDateTime": datetime.now(UTC),
-                        },
-                    }
-                }
+            return succeeded_query_execution(
+                f"query_id_{catalog}", query, datetime.now(UTC), schema, catalog
             )
 
         cursor = Cursor.__new__(Cursor)
@@ -406,6 +397,20 @@ class TestCursor:
                 cursor._find_previous_query_id(query, None, cache_size=100)
                 == "query_id_awsdatacatalog"
             )
+        # A named catalog matches only itself, in any case.
+        with patch.object(
+            Cursor, "_list_query_executions", return_value=(None, [execution("finance")])
+        ):
+            cursor._catalog_name = "sales"
+            assert cursor._find_previous_query_id(query, None, cache_size=100) is None
+            cursor._catalog_name = "Finance"
+            assert cursor._find_previous_query_id(query, None, cache_size=100) == "query_id_finance"
+        # GH-1604: a context without a catalog is AwsDataCatalog, as in Athena.
+        with patch.object(Cursor, "_list_query_executions", return_value=(None, [execution(None)])):
+            cursor._catalog_name = "AwsDataCatalog"
+            assert cursor._find_previous_query_id(query, None, cache_size=100) == "query_id_None"
+            cursor._catalog_name = "other_catalog"
+            assert cursor._find_previous_query_id(query, None, cache_size=100) is None
 
     def test_cache_search_stops_at_expired_execution(self):
         query = "SELECT * FROM one_row"
@@ -658,6 +663,69 @@ class TestCursor:
         finally:
             connection.close()
         assert started_queries(requests) == [expected]
+
+    @pytest.mark.parametrize(
+        ("catalog_name", "context"),
+        [
+            ("awsdatacatalog", {"Database": "this_schema"}),
+            ("AwsDataCatalog", {"Database": "this_schema"}),
+            ("Sales", {"Database": "this_schema", "Catalog": "Sales"}),
+        ],
+    )
+    def test_execution_context_names_catalog_other_than_default(self, catalog_name, context):
+        # GH-1604: with AwsDataCatalog named in the context, Athena stores a run
+        # of spaces in a Hive DDL string literal as one space. The cursor's
+        # catalog_name decides, and its catalog property reports the context.
+        execution = succeeded_query_execution_data("query-id", "SELECT 1", datetime.now(UTC))
+        execution.update(
+            QueryExecutionContext=context,
+            ResultConfiguration={"OutputLocation": "s3://bucket/path/query-id.csv"},
+        )
+        responses = {
+            "StartQueryExecution": {"QueryExecutionId": "query-id"},
+            "GetQueryExecution": {"QueryExecution": execution},
+            "GetQueryResults": query_results_response([("_col0", "integer")]),
+        }
+        connection = placeholder_connection(schema_name="this_schema")
+        try:
+            with answered_requests(connection.client, responses) as requests:
+                cursor = connection.cursor(catalog_name=catalog_name)
+                cursor.execute("SELECT 1")
+        finally:
+            connection.close()
+        assert dict(requests)["StartQueryExecution"]["QueryExecutionContext"] == context
+        assert cursor.catalog == context.get("Catalog")
+
+    @pytest.mark.parametrize(
+        ("operation", "call", "response"),
+        [
+            (
+                "GetTableMetadata",
+                lambda cursor: cursor.get_table_metadata("t", schema_name="this_schema"),
+                {"TableMetadata": {"Name": "t"}},
+            ),
+            (
+                "ListTableMetadata",
+                lambda cursor: cursor.list_table_metadata(schema_name="this_schema"),
+                {"TableMetadataList": []},
+            ),
+            ("ListDatabases", lambda cursor: cursor.list_databases(None), {"DatabaseList": []}),
+        ],
+        ids=["get_table_metadata", "list_table_metadata", "list_databases"],
+    )
+    @pytest.mark.parametrize("catalog_name", [None, ""])
+    def test_metadata_requests_name_default_catalog_without_catalog_name(
+        self, catalog_name, operation, call, response
+    ):
+        # GH-1604: no catalog_name means AwsDataCatalog, which the metadata
+        # requests require by name.
+        connection = placeholder_connection(catalog_name=catalog_name)
+        try:
+            with answered_requests(connection.client, {operation: response}) as requests:
+                call(connection.cursor())
+        finally:
+            connection.close()
+        assert dict(requests)[operation]["CatalogName"] == "awsdatacatalog"
 
     def test_null_param(self, cursor):
         cursor.execute("SELECT %(param)s FROM one_row", {"param": None})
@@ -2037,6 +2105,29 @@ class TestCursor:
 
             assert calls == ["get_table_metadata"]
             assert glue.reachable
+
+    @pytest.mark.parametrize(
+        "offline_connection",
+        [
+            {"retry_config": RetryConfig(attempt=1), "catalog_name": None},
+            {"retry_config": RetryConfig(attempt=1), "catalog_name": ""},
+        ],
+        indirect=True,
+        ids=["none", "empty"],
+    )
+    def test_throttled_metadata_tries_glue_without_catalog_name(
+        self, offline_connection, monkeypatch
+    ):
+        # GH-1604: without a catalog_name, the lookup reads AwsDataCatalog, which
+        # Glue can answer.
+        with offline_connection.cursor() as cursor:
+            throttle_metadata_api(cursor.connection.client, monkeypatch)
+            glue = self._unreachable_glue(cursor.connection, monkeypatch)
+
+            with pytest.raises(OperationalError):
+                cursor.get_table_metadata("one_row")
+
+            assert not glue.reachable
 
 
 class TestDictCursor:

@@ -11,6 +11,7 @@ from sqlalchemy import types
 from sqlalchemy.sql.type_api import TypeEngine
 
 from pyathena.formatter import date_literal, timestamp_literal, trino_string_literal
+from pyathena.sqlalchemy.util import DATETIME_OPERATOR_CLASSES
 from pyathena.util import override
 
 if TYPE_CHECKING:
@@ -44,6 +45,8 @@ class AthenaTimestamp(TypeEngine[datetime]):
     """
 
     __visit_name__ = "TIMESTAMP"
+
+    operator_classes = DATETIME_OPERATOR_CLASSES
 
     def __init__(self, precision: int | None = None) -> None:
         """Initialize the type.
@@ -158,6 +161,8 @@ class AthenaDate(TypeEngine[date]):
     """
 
     __visit_name__ = "DATE"
+
+    operator_classes = DATETIME_OPERATOR_CLASSES
 
     @property
     @override

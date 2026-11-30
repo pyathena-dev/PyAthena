@@ -51,6 +51,11 @@ _T = TypeVar("_T")
 # interrupted by signals (Windows before Python 3.14).
 _INTERRUPT_CHECK_INTERVAL = 0.1
 
+# The catalog that Athena uses when a query names none in its execution
+# context. Named in the context, it makes Athena store a run of spaces in a
+# string literal of Hive DDL as one space (measured on engine version 3).
+_DEFAULT_CATALOG = "awsdatacatalog"
+
 OnPollCallback = Callable[[AthenaQueryExecution | AthenaCalculationExecutionStatus], None]
 """Type of the optional ``on_poll`` callback.
 
@@ -339,13 +344,32 @@ class BaseCursor(metaclass=ABCMeta):
         result_reuse_minutes: int | None = None,
         execution_parameters: list[str] | None = None,
     ) -> dict[str, Any]:
+        """Build the parameters of a ``StartQueryExecution`` request. No I/O.
+
+        The execution context names the catalog only when it is not
+        ``AwsDataCatalog`` (case-insensitive), the catalog that Athena uses when
+        the context names none.
+
+        Args:
+            query: The query string.
+            work_group: The work group, or None for the cursor's.
+            s3_staging_dir: The output location, or None for the cursor's.
+            result_reuse_enable: Whether Athena may reuse a previous result, or
+                None for the cursor's setting.
+            result_reuse_minutes: The maximum age of a reused result, or None
+                for the cursor's setting.
+            execution_parameters: The values of the query's ``?`` placeholders.
+
+        Returns:
+            The request parameters.
+        """
         request: dict[str, Any] = {
             "QueryString": query,
             "QueryExecutionContext": {},
         }
         if self._schema_name:
             request["QueryExecutionContext"].update({"Database": self._schema_name})
-        if self._catalog_name:
+        if (self._catalog_name or _DEFAULT_CATALOG).lower() != _DEFAULT_CATALOG:
             request["QueryExecutionContext"].update({"Catalog": self._catalog_name})
         result_configuration: dict[str, Any] = {}
         if self._s3_staging_dir or s3_staging_dir:
@@ -418,7 +442,7 @@ class BaseCursor(metaclass=ABCMeta):
         max_results: int | None = None,
     ) -> dict[str, Any]:
         request: dict[str, Any] = {
-            "CatalogName": catalog_name if catalog_name else self._catalog_name,
+            "CatalogName": catalog_name or self._catalog_name or _DEFAULT_CATALOG,
             "DatabaseName": schema_name if schema_name else self._schema_name,
             "MaxResults": max_results if max_results else self.LIST_TABLE_METADATA_MAX_RESULTS,
         }
@@ -440,7 +464,7 @@ class BaseCursor(metaclass=ABCMeta):
             The catalog name if the fallback is on, the catalog is Glue-backed and
             Glue is still reachable; otherwise None.
         """
-        catalog = catalog_name if catalog_name else self._catalog_name
+        catalog = catalog_name or self._catalog_name or _DEFAULT_CATALOG
         connection = self._connection
         if connection.glue_metadata_fallback and connection._glue.usable_for(catalog):
             return catalog
@@ -536,7 +560,7 @@ class BaseCursor(metaclass=ABCMeta):
         max_results: int | None = None,
     ):
         request: dict[str, Any] = {
-            "CatalogName": catalog_name if catalog_name else self._catalog_name,
+            "CatalogName": catalog_name or self._catalog_name or _DEFAULT_CATALOG,
             "MaxResults": max_results if max_results else self.LIST_DATABASES_MAX_RESULTS,
         }
         if next_token:
@@ -644,7 +668,7 @@ class BaseCursor(metaclass=ABCMeta):
         schema_name: str | None = None,
     ) -> dict[str, Any]:
         request: dict[str, Any] = {
-            "CatalogName": catalog_name if catalog_name else self._catalog_name,
+            "CatalogName": catalog_name or self._catalog_name or _DEFAULT_CATALOG,
             "DatabaseName": schema_name if schema_name else self._schema_name,
             "TableName": table_name,
         }
@@ -1187,7 +1211,8 @@ class BaseCursor(metaclass=ABCMeta):
         """Find the latest reusable execution of a query in one page. No I/O.
 
         Reusable executions are succeeded DML queries with the same query
-        string, schema, and catalog (case-insensitive). Executions are checked
+        string, schema, and catalog (case-insensitive, with no catalog meaning
+        ``AwsDataCatalog``, as in Athena). Executions are checked
         from the latest completion; the check stops at the first one completed
         before ``expiration_time``.
 
@@ -1201,6 +1226,7 @@ class BaseCursor(metaclass=ABCMeta):
             The matching query ID or None, and whether the check reached an
             expired execution.
         """
+        catalog = (self._catalog_name or _DEFAULT_CATALOG).lower()
         for execution in sorted(
             (
                 e
@@ -1221,7 +1247,7 @@ class BaseCursor(metaclass=ABCMeta):
             if (
                 execution.query == query
                 and execution.database == self._schema_name
-                and (execution.catalog or "").lower() == (self._catalog_name or "").lower()
+                and (execution.catalog or _DEFAULT_CATALOG).lower() == catalog
             ):
                 return execution.query_id, False
         return None, False

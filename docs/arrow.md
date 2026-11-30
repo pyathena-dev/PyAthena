@@ -265,6 +265,7 @@ These parameters are particularly useful when experiencing timeout errors due to
 
 By default, PyArrow uses AWS SDK default timeouts (typically 1 second for connection, 3 seconds for requests).
 You can increase these values to accommodate slower network conditions.
+PyArrow applies `request_timeout` on Windows and macOS only.
 
 ```python
 from pyathena import connect
@@ -295,6 +296,50 @@ The timeout parameters accept float values in seconds and apply to the PyArrow S
 The PyArrow S3 filesystem uses the credentials of the connection's boto3 session, including the credentials of an assumed role.
 The other S3 requests, the HeadObject request for the result file size and the GetObject request for the UNLOAD data manifest,
 use the connection's boto3 client and its botocore configuration.
+
+(arrow-s3-filesystem-options)=
+
+### S3 filesystem options
+
+`s3_filesystem_kwargs` passes keyword arguments to the [`pyarrow.fs.S3FileSystem`](https://arrow.apache.org/docs/python/generated/pyarrow.fs.S3FileSystem.html) that reads the result files.
+Give it to the cursor, in `cursor_kwargs`, or to `execute()`, where it replaces the cursor's value.
+Its keys take precedence over `connect_timeout` and `request_timeout`.
+The region, access key, secret key, and session token come from the connection, so giving them in `s3_filesystem_kwargs` raises `TypeError`, and PyArrow raises other invalid arguments, such as `role_arn` with the connection's keys.
+Both are raised when the result set creates the filesystem to read a result file, after the query has run.
+A result without a file, such as a failed query, creates no filesystem.
+
+The filesystem does not use the connection's `verify`, `use_ssl`, `s3_config`, or S3 endpoint settings.
+These keyword arguments of `S3FileSystem` set the same things:
+
+| Connection setting | `s3_filesystem_kwargs` |
+| --- | --- |
+| `verify="/path/to/ca.pem"` | `"tls_ca_file_path": "/path/to/ca.pem"` |
+| `use_ssl=False` | `"scheme": "http"` |
+| S3 endpoint, such as `AWS_ENDPOINT_URL_S3` | `"endpoint_override": "host:port"` |
+| Proxies in `s3_config` | `"proxy_options": "http://proxy.example.com:3128"` |
+
+`verify=False` has no equivalent in `S3FileSystem`, and Arrow notes that `tls_ca_file_path` may be ignored on Windows and macOS.
+
+```python
+from pyathena import connect
+from pyathena.arrow.cursor import ArrowCursor
+
+cursor = connect(
+    s3_staging_dir="s3://YOUR_S3_BUCKET/path/to/",
+    region_name="us-west-2",
+    verify="/path/to/ca.pem",
+    cursor_class=ArrowCursor,
+    cursor_kwargs={
+        "s3_filesystem_kwargs": {
+            "tls_ca_file_path": "/path/to/ca.pem",
+            "proxy_options": "http://proxy.example.com:3128",
+        }
+    },
+).cursor()
+```
+
+With SQLAlchemy, pass it in `connect_args={"cursor_kwargs": {"s3_filesystem_kwargs": {...}}}`.
+These `cursor_kwargs` replace those that the dialect sets from the URL, so include `"unload": True` in them for an `unload=true` URL.
 
 (async-arrow-cursor)=
 
@@ -469,7 +514,8 @@ cursor = connect(s3_staging_dir="s3://YOUR_S3_BUCKET/path/to/",
                  cursor_class=AsyncArrowCursor).cursor(unload=True)
 ```
 
-AsyncArrowCursor also supports S3 timeout configuration using the same `connect_timeout` and `request_timeout` parameters as ArrowCursor.
+AsyncArrowCursor also takes the same `connect_timeout`, `request_timeout`, and `s3_filesystem_kwargs` parameters as ArrowCursor (see {ref}`arrow-s3-filesystem-options`).
+`description(query_id)` reads with the cursor's values, not those given to `execute()`.
 
 ```python
 from pyathena import connect
@@ -557,7 +603,7 @@ async with await aio_connect(s3_staging_dir="s3://YOUR_S3_BUCKET/path/to/",
     table = await cursor.as_arrow()
 ```
 
-AioArrowCursor also supports S3 timeout configuration:
+AioArrowCursor also takes the same `connect_timeout`, `request_timeout`, and `s3_filesystem_kwargs` parameters as ArrowCursor (see {ref}`arrow-s3-filesystem-options`):
 
 ```python
 from pyathena import aio_connect

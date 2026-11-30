@@ -906,13 +906,13 @@ def test_generate_ddl_quotes_names_and_literals():
 
 
 def test_to_sql_with_partition_values_with_quotes(cursor):
-    df = pd.DataFrame({"col_int": np.int64([1, 2]), "part": ["O'Brien", "a\\b c"]})
+    df = pd.DataFrame({"col_int": np.int64([1, 2]), "part": ["O'Brien", "a\\b  c"]})
     table_name = f"""to_sql_{str(uuid.uuid4()).replace("-", "")}"""
     location = f"{ENV.s3_staging_dir}{ENV.schema}/{table_name}/"
     to_sql(df, table_name, cursor._connection, location, schema=ENV.schema, partitions=["part"])
     # The rows come from the partitions' locations, with their stored values.
     cursor.execute(f"SELECT part, col_int FROM {table_name} ORDER BY col_int")
-    assert cursor.fetchall() == [("O'Brien", 1), ("a\\b c", 2)]
+    assert cursor.fetchall() == [("O'Brien", 1), ("a\\b  c", 2)]
 
 
 def test_to_sql_with_partitions(cursor):

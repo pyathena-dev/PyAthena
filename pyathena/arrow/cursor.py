@@ -70,6 +70,7 @@ class ArrowCursor(WithFetch):
         result_reuse_minutes: int = CursorIterator.DEFAULT_RESULT_REUSE_MINUTES,
         connect_timeout: float | None = None,
         request_timeout: float | None = None,
+        s3_filesystem_kwargs: dict[str, Any] | None = None,
         **kwargs,
     ) -> None:
         """Initialize an ArrowCursor.
@@ -90,12 +91,16 @@ class ArrowCursor(WithFetch):
                 Defaults to AWS SDK default (typically 1 second) if not specified.
             request_timeout: Request timeout in seconds for S3 operations.
                 Defaults to AWS SDK default (typically 3 seconds) if not specified.
-                Increase this value if you experience timeout errors when using
-                role assumption with STS or have high latency to S3.
+                PyArrow applies it on Windows and macOS only.
+            s3_filesystem_kwargs: Keyword arguments for the pyarrow ``S3FileSystem``
+                that reads the results, such as ``endpoint_override``, ``scheme``,
+                ``proxy_options`` or ``tls_ca_file_path``. They take precedence over
+                ``connect_timeout`` and ``request_timeout``; the region, access key,
+                secret key, and session token come from the connection.
             **kwargs: Additional connection parameters.
 
         Example:
-            >>> # Use higher timeouts for role assumption scenarios
+            >>> # Use higher timeouts for slow reads of the result files from S3
             >>> cursor = connection.cursor(
             ...     ArrowCursor,
             ...     connect_timeout=10,
@@ -118,6 +123,9 @@ class ArrowCursor(WithFetch):
         self._unload = unload
         self._connect_timeout = connect_timeout
         self._request_timeout = request_timeout
+        self._s3_filesystem_kwargs = (
+            {**s3_filesystem_kwargs} if s3_filesystem_kwargs is not None else None
+        )
 
     @staticmethod
     @override
@@ -171,9 +179,11 @@ class ArrowCursor(WithFetch):
                 :class:`~pyathena.options.ExecuteOptions` instance. Individual
                 keyword arguments take precedence over ``options`` fields.
             **kwargs: Result-set overrides: ``block_size``, ``connect_timeout``,
-                and ``request_timeout``. Unknown names raise TypeError.
+                ``request_timeout``, and ``s3_filesystem_kwargs``. Unknown names raise
+                TypeError.
                 ``block_size`` sets the read block size for this query, and
-                ``connect_timeout`` and ``request_timeout`` override the cursor's values.
+                ``connect_timeout``, ``request_timeout``, and ``s3_filesystem_kwargs``
+                override the cursor's values.
 
         Returns:
             Self reference for method chaining.
@@ -189,7 +199,9 @@ class ArrowCursor(WithFetch):
             >>> table = cursor.as_arrow()  # Returns Apache Arrow Table
         """
         self._ensure_open()
-        self._validate_execute_kwargs(kwargs, ("block_size", "connect_timeout", "request_timeout"))
+        self._validate_execute_kwargs(
+            kwargs, ("block_size", "connect_timeout", "request_timeout", "s3_filesystem_kwargs")
+        )
         self._reset_state()
         options = ExecuteOptions.resolve(
             options,
@@ -220,6 +232,7 @@ class ArrowCursor(WithFetch):
                 unload_location=unload_location,
                 connect_timeout=kwargs.pop("connect_timeout", self._connect_timeout),
                 request_timeout=kwargs.pop("request_timeout", self._request_timeout),
+                s3_filesystem_kwargs=kwargs.pop("s3_filesystem_kwargs", self._s3_filesystem_kwargs),
                 result_set_type_hints=options.result_set_type_hints,
                 **kwargs,
             )

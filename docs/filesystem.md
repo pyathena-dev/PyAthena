@@ -785,6 +785,19 @@ command and required test permissions.
 
 ## Path addressing
 
+### Protocols
+
+A path passed to a method of the filesystem may start with `s3://` or `s3a://`, with
+`s3::` or `s3a::` as fsspec chains a protocol, or with no protocol:
+`s3::YOUR_S3_BUCKET/key` names what `s3://YOUR_S3_BUCKET/key` names. fsspec's own
+functions, such as `fsspec.open_files()` and `fsspec.get_mapper()`, read `::` as the
+separator of a chained URL, so pass them `s3://` paths. One protocol is removed, so a
+method that reads a path that starts with two, such as `s3://s3://YOUR_S3_BUCKET/key`,
+raises `ValueError`, except that `isfile()` returns `False`, and that `cat_ranges()` with
+the default `on_error="return"` returns the error for that range, as for any invalid
+path. `unstrip_protocol()` writes
+`s3::YOUR_S3_BUCKET/key` as `s3://YOUR_S3_BUCKET/key`, and does not check the path.
+
 ### Keys that look like version paths
 
 A path string that ends in a version ID query names that version:
@@ -834,7 +847,8 @@ the version.
 `cp_file()` and a non-recursive `chmod()`, and the bucket for `info()` and the listings,
 such as `ls()` and `find()`, which remove trailing slashes. A recursive `chmod()` of it
 changes the ACLs of the objects that `find()` lists, including the key `/`, and not the
-ACL of the bucket. A write to it, such as `pipe_file()`, raises `ValueError`.
+ACL of the bucket. `touch()` and the destination of `cp_file()` write the key `/`,
+while `pipe_file()` and `put_file()` raise `ValueError`.
 
 ## Bucket lifecycle
 
