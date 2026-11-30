@@ -3746,10 +3746,9 @@ class S3FileSystem(AbstractFileSystem):
                 (e.g., ContentType, StorageClass) on the single-request
                 path, as given, except that ``mode="create"`` sends
                 ``IfNoneMatch="*"``, and that the ``Bucket`` and ``Key`` of
-                the path, and the value (compressed, if ``compression`` is
-                given) as ``Body`` unless it is empty, replace parameters of
-                the same names. The ``block_size``,
-                ``max_workers``, ``s3_additional_kwargs`` and
+                the path, and the value after any compression as ``Body``
+                unless it is empty, replace parameters of the same names. The
+                ``block_size``, ``max_workers``, ``s3_additional_kwargs`` and
                 ``compression`` parameters of ``open()`` are also accepted;
                 ``compression`` is the codec to compress the value with
                 before it is uploaded, or ``"infer"`` to take it from the
