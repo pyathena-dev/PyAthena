@@ -264,6 +264,7 @@ These parameters are particularly useful when experiencing timeout errors due to
 
 By default, PyArrow uses AWS SDK default timeouts (typically 1 second for connection, 3 seconds for requests).
 You can increase these values to accommodate slower network conditions.
+PyArrow applies `request_timeout` on Windows and macOS only.
 
 ```python
 from pyathena import connect

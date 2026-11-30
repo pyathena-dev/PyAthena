@@ -91,8 +91,7 @@ class ArrowCursor(WithFetch):
                 Defaults to AWS SDK default (typically 1 second) if not specified.
             request_timeout: Request timeout in seconds for S3 operations.
                 Defaults to AWS SDK default (typically 3 seconds) if not specified.
-                Increase this value if you experience timeout errors when using
-                role assumption with STS or have high latency to S3.
+                PyArrow applies it on Windows and macOS only.
             s3_filesystem_kwargs: Keyword arguments for the pyarrow ``S3FileSystem``
                 that reads the results, such as ``endpoint_override``, ``scheme``,
                 ``proxy_options`` or ``tls_ca_file_path``. They take precedence over
@@ -124,7 +123,9 @@ class ArrowCursor(WithFetch):
         self._unload = unload
         self._connect_timeout = connect_timeout
         self._request_timeout = request_timeout
-        self._s3_filesystem_kwargs = dict(s3_filesystem_kwargs or {})
+        self._s3_filesystem_kwargs = (
+            {**s3_filesystem_kwargs} if s3_filesystem_kwargs is not None else None
+        )
 
     @staticmethod
     @override

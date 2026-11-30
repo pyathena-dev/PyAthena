@@ -1,6 +1,7 @@
 import copy
 import random
 import string
+import threading
 import time
 from datetime import datetime
 from random import randint
@@ -14,6 +15,7 @@ from pyathena.model import AthenaQueryExecution
 from pyathena.util import RetryConfig
 from tests import ENV
 from tests.pyathena.util import (
+    EVENT_TIMEOUT,
     assert_close_stops_waiting_futures,
     assert_closes_result_sets_after_close,
     assert_description_reads_only_metadata,
@@ -299,8 +301,15 @@ class TestAsyncArrowCursor:
             "request_timeout": 2.0,
             "s3_filesystem_kwargs": {"scheme": "http"},
         }
+        execute_kwargs = copy.deepcopy(execute_kwargs)
         expected = copy.deepcopy({**cursor_kwargs, **execute_kwargs})
         query_execution = MagicMock(state=AthenaQueryExecution.STATE_SUCCEEDED)
+        released = threading.Event()
+
+        def poll(*_args, **_kwargs):
+            assert released.wait(EVENT_TIMEOUT)
+            return query_execution
+
         with (
             AsyncArrowCursor(
                 connection=MagicMock(),
@@ -310,13 +319,16 @@ class TestAsyncArrowCursor:
                 **cursor_kwargs,
             ) as cursor,
             patch.object(AsyncArrowCursor, "_execute", return_value="query_id"),
-            patch.object(AsyncArrowCursor, "_poll", return_value=query_execution),
+            patch.object(AsyncArrowCursor, "_poll", side_effect=poll),
             patch.object(cursor, "_result_set_class") as result_set_class,
         ):
             # The cursor keeps a copy of the caller's options.
             cursor_kwargs["s3_filesystem_kwargs"]["scheme"] = "https"
             _, future = cursor.execute("SELECT 1", **execute_kwargs)
-            future.result()
+            # The query keeps a copy of those given to execute() while it runs.
+            execute_kwargs.get("s3_filesystem_kwargs", {})["scheme"] = "https"
+            released.set()
+            future.result(EVENT_TIMEOUT)
         kwargs = result_set_class.call_args.kwargs
         assert {key: kwargs[key] for key in expected} == expected
 

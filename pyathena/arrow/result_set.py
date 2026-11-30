@@ -53,7 +53,7 @@ class AthenaArrowResultSetMetadataReader(AthenaUnloadResultSetMetadataReader):
         request_timeout: float | None = None,
         s3_filesystem_kwargs: dict[str, Any] | None = None,
     ) -> None:
-        """Initialize the reader and the filesystem of the result files; it sends no request.
+        """Initialize the reader, which creates the filesystem of the result files on first use.
 
         Args:
             connection: The connection that ran the query.
@@ -75,7 +75,9 @@ class AthenaArrowResultSetMetadataReader(AthenaUnloadResultSetMetadataReader):
         )
         self._connect_timeout = connect_timeout
         self._request_timeout = request_timeout
-        self._s3_filesystem_kwargs = dict(s3_filesystem_kwargs or {})
+        self._s3_filesystem_kwargs = (
+            {**s3_filesystem_kwargs} if s3_filesystem_kwargs is not None else {}
+        )
         # Created on first use, so that a description of a CSV result creates none.
         self._filesystem: Any = None
         # The dataset of the Parquet files of an UNLOAD result, which read() opens; None

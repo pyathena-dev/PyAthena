@@ -79,7 +79,8 @@ class AioArrowCursor(WithAsyncFetch):
             connect_timeout: Connection timeout in seconds of the pyarrow S3 filesystem
                 that reads the results. If None, the pyarrow default is used.
             request_timeout: Request timeout in seconds of the pyarrow S3 filesystem
-                that reads the results. If None, the pyarrow default is used.
+                that reads the results, which PyArrow applies on Windows and macOS
+                only. If None, the pyarrow default is used.
             s3_filesystem_kwargs: Keyword arguments for the pyarrow ``S3FileSystem``
                 that reads the results, such as ``endpoint_override``, ``scheme``,
                 ``proxy_options`` or ``tls_ca_file_path``. They take precedence over
@@ -104,7 +105,9 @@ class AioArrowCursor(WithAsyncFetch):
         self._unload = unload
         self._connect_timeout = connect_timeout
         self._request_timeout = request_timeout
-        self._s3_filesystem_kwargs = dict(s3_filesystem_kwargs or {})
+        self._s3_filesystem_kwargs = (
+            {**s3_filesystem_kwargs} if s3_filesystem_kwargs is not None else None
+        )
         self._result_set: AthenaArrowResultSet | None = None
 
     @staticmethod
