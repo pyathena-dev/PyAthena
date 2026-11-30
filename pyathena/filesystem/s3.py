@@ -2044,31 +2044,29 @@ class S3FileSystem(AbstractFileSystem):
     def _strip_protocol(cls, path):
         """Remove the protocol and the trailing slashes from a path, as fsspec does.
 
-        Unlike fsspec, the slashes that end a version ID are kept (see
-        :meth:`S3Path.split_trailing_separators`), so that
-        ``s3://bucket/key?versionId=v1/`` names the version ``v1/``, also
-        when fsspec reopens a file of that version by its path.
+        As :meth:`S3Path.strip_protocol` with the protocols of the class:
+        one protocol is removed, also when fsspec chains it as ``s3::``, a
+        path that starts with two raises ``ValueError``, and the slashes that
+        end a version ID are kept, so that ``s3://bucket/key?versionId=v1/``
+        names the version ``v1/``, also when fsspec reopens a file of that
+        version by its path.
 
         Args:
             path: The path, an ``os.PathLike``, or a list of them.
 
         Returns:
             The path without the protocol, or a list of them.
+
+        Raises:
+            ValueError: If a path starts with two protocols.
         """
         if isinstance(path, list):
             return [cls._strip_protocol(p) for p in path]
-        # fsspec strips the slashes of a version ID too.
-        return super()._strip_protocol(path) + S3Path.version_separators(stringify_path(path))
+        return S3Path.strip_protocol(stringify_path(path), cls.protocol) or cls.root_marker
 
     @classmethod
     def _parent(cls, path):
-        """Return the parent of a path, as fsspec's ``_parent()`` does.
-
-        A path with a version ID is split at the last slash before its version
-        ID query, also when the version ID contains slashes:
-        ``bucket/a/key?versionId=x/y`` is in ``bucket/a``, and the version
-        ``bucket/a/dir/?versionId=v1`` of a folder marker in ``bucket/a/dir``,
-        as fsspec splits it.
+        """Return the parent of a path, as :meth:`S3Path.parent_name` does.
 
         Args:
             path: The path.
@@ -2076,25 +2074,18 @@ class S3FileSystem(AbstractFileSystem):
         Returns:
             The parent path, without the protocol.
         """
-        stripped = cls._strip_protocol(path)
-        name, version_id = S3Path.split_version_id(stripped)
-        if version_id is None:
-            return super()._parent(path)
-        if "/" not in name:
-            return cls.root_marker
-        # As fsspec joins the parent to the root marker.
-        return cls.root_marker + name.rsplit("/", 1)[0].lstrip(cls.root_marker)
+        return cls.root_marker + S3Path.parent_name(cls._strip_protocol(path))
 
     def unstrip_protocol(self, name: str | os.PathLike[str]) -> str:
-        """Add the protocol to a path, as fsspec's ``unstrip_protocol()`` does.
+        """Add the protocol to a path, as :meth:`S3Path.unstrip_protocol` does.
 
         Args:
             name: The path, as a string or an ``os.PathLike``.
 
         Returns:
-            The path with the ``s3://`` protocol.
+            The path with a protocol of the class, written with ``://``.
         """
-        return cast(str, super().unstrip_protocol(stringify_path(name)))
+        return S3Path.unstrip_protocol(stringify_path(name), self.protocol)
 
     @staticmethod
     def _stringify_paths(path: Any) -> Any:

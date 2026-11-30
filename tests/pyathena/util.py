@@ -2176,6 +2176,42 @@ class OpaquePath:
         return self._path
 
 
+def s3_uri(path):
+    """Write an S3 path of a path test with the ``s3://`` protocol, and a local path as it is.
+
+    Args:
+        path: The path, an S3 path such as ``bucket/key`` or a local path.
+
+    Returns:
+        The path string.
+    """
+    return f"s3://{path}" if path.startswith("bucket") else path
+
+
+def chained_s3_uri(path):
+    """Write an S3 path of a path test with the ``s3::`` protocol of fsspec's chained URLs.
+
+    Args:
+        path: The path, an S3 path such as ``bucket/key`` or a local path.
+
+    Returns:
+        The path string.
+    """
+    return f"s3::{path}" if path.startswith("bucket") else path
+
+
+def doubled_s3_uri(path):
+    """Write an S3 path of a path test with two protocols, ``s3://s3://``.
+
+    Args:
+        path: The path, an S3 path such as ``bucket/key`` or a local path.
+
+    Returns:
+        The path string.
+    """
+    return f"s3://s3://{path}" if path.startswith("bucket") else path
+
+
 class BranchRecordingCallback(Callback):
     """A progress callback that records the source and destination paths of its branches."""
 

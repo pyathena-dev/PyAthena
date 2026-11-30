@@ -774,6 +774,15 @@ command and required test permissions.
 
 ## Path addressing
 
+### Protocols
+
+A path may start with `s3://` or `s3a://`, with `s3::` or `s3a::` as fsspec chains a
+protocol, or with no protocol: `s3::YOUR_S3_BUCKET/key` names what
+`s3://YOUR_S3_BUCKET/key` names. One protocol is removed, so a path that starts with two,
+such as `s3://s3://YOUR_S3_BUCKET/key`, raises `ValueError`, except that `isfile()`
+returns `False` for it. `unstrip_protocol()` writes `s3::YOUR_S3_BUCKET/key` as
+`s3://YOUR_S3_BUCKET/key`.
+
 ### Keys that look like version paths
 
 A path string that ends in a version ID query names that version:

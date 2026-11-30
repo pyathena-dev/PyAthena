@@ -80,7 +80,9 @@ from tests.pyathena.util import (
     ThrottledOperation,
     answer_s3_requests,
     call_bounded,
+    chained_s3_uri,
     connect,
+    doubled_s3_uri,
     forking,
     interrupt_each_opcode,
     mock_client,
@@ -92,6 +94,7 @@ from tests.pyathena.util import (
     s3_client_error,
     s3_copy_targets,
     s3_request_targets,
+    s3_uri,
     serve_s3_keys,
     shutdown_bounded,
     sigint_when,
@@ -105,6 +108,52 @@ from tests.pyathena.util import (
 S3_CLIENT = boto3.client(
     "s3", region_name="us-east-1", aws_access_key_id="dummy", aws_secret_access_key="dummy"
 )
+
+
+PATH_CALLS = [
+    pytest.param(lambda fs, p, local: fs.rm_file(p("bucket/key")), id="rm_file"),
+    pytest.param(lambda fs, p, local: fs.rm(p("bucket/key")), id="rm"),
+    pytest.param(lambda fs, p, local: fs.rm([p("bucket/key")]), id="rm-list"),
+    pytest.param(lambda fs, p, local: fs.touch(p("bucket/new")), id="touch"),
+    pytest.param(lambda fs, p, local: fs.mv(p("bucket/key"), p("bucket/new")), id="mv"),
+    pytest.param(lambda fs, p, local: fs.copy(p("bucket/key"), p("bucket/new")), id="copy"),
+    pytest.param(
+        lambda fs, p, local: fs.copy([p("bucket/key")], [p("bucket/new")]),
+        id="copy-list",
+    ),
+    pytest.param(lambda fs, p, local: fs.cp_file(p("bucket/key"), p("bucket/new")), id="cp_file"),
+    pytest.param(lambda fs, p, local: fs.pipe(p("bucket/new"), b"x"), id="pipe"),
+    pytest.param(lambda fs, p, local: fs.cat_file(p("bucket/key")), id="cat_file"),
+    pytest.param(lambda fs, p, local: fs.glob(p("bucket/dir/*")), id="glob"),
+    pytest.param(
+        lambda fs, p, local: fs.put_file(p(f"{local}/src"), p("bucket/new")),
+        id="put_file",
+    ),
+    pytest.param(lambda fs, p, local: fs.put(p(f"{local}/src"), p("bucket/new")), id="put"),
+    # GH-1482: the paths of a tuple are converted as those of a list.
+    pytest.param(lambda fs, p, local: fs.rm((p("bucket/key"), p("bucket/dir/a"))), id="rm-tuple"),
+    pytest.param(lambda fs, p, local: fs.get(p("bucket/key"), p(f"{local}/dst")), id="get"),
+    pytest.param(lambda fs, p, local: fs.sign(p("bucket/key")), id="sign"),
+    pytest.param(lambda fs, p, local: fs.metadata(p("bucket/key")), id="metadata"),
+    pytest.param(lambda fs, p, local: fs.setxattr(p("bucket/key"), m="2"), id="setxattr"),
+    pytest.param(lambda fs, p, local: fs.get_tags(p("bucket/key")), id="get_tags"),
+    pytest.param(lambda fs, p, local: fs.put_tags(p("bucket/key"), {"a": "2"}), id="put_tags"),
+    pytest.param(lambda fs, p, local: fs.chmod(p("bucket/key"), "private"), id="chmod"),
+    pytest.param(
+        lambda fs, p, local: [vars(u) for u in fs.list_multipart_uploads(p("bucket/dir"))],
+        id="list_multipart_uploads",
+    ),
+    pytest.param(
+        lambda fs, p, local: [vars(v) for v in fs.object_version_info(p("bucket/key"))],
+        id="object_version_info",
+    ),
+    pytest.param(lambda fs, p, local: fs.unstrip_protocol(p("bucket/key")), id="unstrip_protocol"),
+    pytest.param(lambda fs, p, local: fs.tree(p("bucket/dir")), id="tree"),
+    pytest.param(
+        lambda fs, p, local: fs.get_mapper(p("bucket/dir"), check=True).root,
+        id="get_mapper",
+    ),
+]
 
 
 @pytest.fixture(scope="class")
@@ -3621,65 +3670,61 @@ class TestS3FileSystem:
 
     @pytest.mark.parametrize(
         "call",
-        [
-            pytest.param(lambda fs, p, local: fs.rm_file(p("bucket/key")), id="rm_file"),
-            pytest.param(lambda fs, p, local: fs.rm(p("bucket/key")), id="rm"),
-            pytest.param(lambda fs, p, local: fs.rm([p("bucket/key")]), id="rm-list"),
-            pytest.param(lambda fs, p, local: fs.touch(p("bucket/new")), id="touch"),
-            pytest.param(lambda fs, p, local: fs.mv(p("bucket/key"), p("bucket/new")), id="mv"),
-            pytest.param(lambda fs, p, local: fs.copy(p("bucket/key"), p("bucket/new")), id="copy"),
-            pytest.param(
-                lambda fs, p, local: fs.copy([p("bucket/key")], [p("bucket/new")]),
-                id="copy-list",
-            ),
-            pytest.param(
-                lambda fs, p, local: fs.cp_file(p("bucket/key"), p("bucket/new")), id="cp_file"
-            ),
-            pytest.param(lambda fs, p, local: fs.pipe(p("bucket/new"), b"x"), id="pipe"),
-            pytest.param(lambda fs, p, local: fs.cat_file(p("bucket/key")), id="cat_file"),
-            pytest.param(lambda fs, p, local: fs.glob(p("bucket/dir/*")), id="glob"),
-            pytest.param(
-                lambda fs, p, local: fs.put_file(p(f"{local}/src"), p("bucket/new")),
-                id="put_file",
-            ),
-            pytest.param(lambda fs, p, local: fs.put(p(f"{local}/src"), p("bucket/new")), id="put"),
-            # GH-1482: the paths of a tuple are converted as those of a list.
-            pytest.param(
-                lambda fs, p, local: fs.rm((p("bucket/key"), p("bucket/dir/a"))), id="rm-tuple"
-            ),
-            pytest.param(lambda fs, p, local: fs.get(p("bucket/key"), p(f"{local}/dst")), id="get"),
-            pytest.param(lambda fs, p, local: fs.sign(p("bucket/key")), id="sign"),
-            pytest.param(lambda fs, p, local: fs.metadata(p("bucket/key")), id="metadata"),
-            pytest.param(lambda fs, p, local: fs.setxattr(p("bucket/key"), m="2"), id="setxattr"),
-            pytest.param(lambda fs, p, local: fs.get_tags(p("bucket/key")), id="get_tags"),
-            pytest.param(
-                lambda fs, p, local: fs.put_tags(p("bucket/key"), {"a": "2"}), id="put_tags"
-            ),
-            pytest.param(lambda fs, p, local: fs.chmod(p("bucket/key"), "private"), id="chmod"),
-            pytest.param(
-                lambda fs, p, local: [vars(u) for u in fs.list_multipart_uploads(p("bucket/dir"))],
-                id="list_multipart_uploads",
-            ),
-            pytest.param(
-                lambda fs, p, local: [vars(v) for v in fs.object_version_info(p("bucket/key"))],
-                id="object_version_info",
-            ),
-            pytest.param(
-                lambda fs, p, local: fs.unstrip_protocol(p("bucket/key")), id="unstrip_protocol"
-            ),
-            pytest.param(lambda fs, p, local: fs.tree(p("bucket/dir")), id="tree"),
-            pytest.param(
-                lambda fs, p, local: fs.get_mapper(p("bucket/dir"), check=True).root,
-                id="get_mapper",
-            ),
-        ],
+        PATH_CALLS,
     )
     def test_path_like_paths(self, monkeypatch, tmp_path, call):
         # GH-1380: an os.PathLike path is used as its string.
+        outcomes = self._path_call_outcomes(monkeypatch, tmp_path, call, (str, OpaquePath))
+        # Each call either sends a request or returns a value.
+        assert outcomes[0][0] is not None or outcomes[0][1]
+        assert outcomes[1] == outcomes[0]
+
+    @pytest.mark.parametrize(
+        "call",
+        # tree() names its root by the path as given.
+        [c for c in PATH_CALLS if c.id != "tree"],
+    )
+    def test_chained_protocol_paths(self, monkeypatch, tmp_path, call):
+        # GH-1491: a path with the "s3::" protocol of fsspec's chained URLs
+        # names what the "s3://" path names, in every method. The methods
+        # that parsed the path as given raised ValueError for it.
+        outcomes = self._path_call_outcomes(monkeypatch, tmp_path, call, (s3_uri, chained_s3_uri))
+        assert outcomes[1] == outcomes[0]
+
+    @pytest.mark.parametrize("call", [c for c in PATH_CALLS if c.id != "unstrip_protocol"])
+    def test_doubled_protocol_paths(self, monkeypatch, tmp_path, call):
+        # GH-1491: one protocol is removed, and a path that starts with
+        # another one names no bucket. The methods that removed the protocol
+        # before parsing removed both, and wrote to "bucket/new".
+        local = tmp_path / "local"
+        local.mkdir()
+        (local / "src").write_bytes(b"a")
+        fs = S3FileSystem(
+            key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
+        )
+        store, requests = serve_s3_keys(fs, {"key", "dir/a"})
+        before = sorted(store)
+        with pytest.raises(ValueError, match="Invalid S3 path format s3://s3://bucket/"):
+            call(fs, doubled_s3_uri, local)
+        assert (requests, sorted(store), [f.name for f in local.iterdir()]) == ([], before, ["src"])
+
+    def _path_call_outcomes(self, monkeypatch, tmp_path, call, converters):
+        """Run a call of ``PATH_CALLS`` with each converter of its paths, on a fresh store.
+
+        Args:
+            monkeypatch: The pytest fixture.
+            tmp_path: The local directory of the calls.
+            call: The call.
+            converters: The converters of the paths.
+
+        Returns:
+            The result, the requests, the keys of the store and the local
+            files of each call.
+        """
         # The check of get_mapper() writes a key named by uuid4().
         monkeypatch.setattr(uuid, "uuid4", lambda: uuid.UUID(int=0))
         outcomes = []
-        for convert in (str, OpaquePath):
+        for convert in converters:
             local = tmp_path / convert.__name__
             local.mkdir()
             (local / "src").write_bytes(b"a")
@@ -3690,9 +3735,7 @@ class TestS3FileSystem:
             result = call(fs, convert, local)
             files = sorted(f.relative_to(local).as_posix() for f in local.rglob("*"))
             outcomes.append((result, sorted(map(repr, requests)), sorted(store), files))
-        # Each call either sends a request or returns a value.
-        assert outcomes[0][0] is not None or outcomes[0][1]
-        assert outcomes[1] == outcomes[0]
+        return outcomes
 
     @pytest.mark.parametrize(
         ("call", "expected"),

@@ -29,6 +29,11 @@ class TestS3Path:
             ("bucket//", S3Path("bucket", "/")),
             ("s3://bucket/obj?versionId=v1", S3Path("bucket", "obj", "v1")),
             ("s3a://bucket/obj?versionId=v1", S3Path("bucket", "obj", "v1")),
+            # GH-1491: the protocol of fsspec's chained URLs.
+            ("s3::bucket", S3Path("bucket")),
+            ("s3::bucket/obj", S3Path("bucket", "obj")),
+            ("s3a::bucket/dir/", S3Path("bucket", "dir/")),
+            ("s3::bucket/obj?versionId=v1", S3Path("bucket", "obj", "v1")),
             ("bucket/obj?versionId=v1", S3Path("bucket", "obj", "v1")),
             ("bucket/obj?versionID=v1", S3Path("bucket", "obj", "v1")),
             ("bucket/obj?versionid=v1", S3Path("bucket", "obj", "v1")),
@@ -111,11 +116,59 @@ class TestS3Path:
             "s3://bucket/?versionId=v1",
             "bucket/?versionId=v1/",
             "bucket?versionId=/",
+            # GH-1491: one protocol is removed; another one after it names no
+            # bucket.
+            "s3://s3://bucket/key",
+            "s3::s3://bucket/key",
+            "s3a://s3://bucket/key",
+            "s3://s3a://bucket/key",
+            "s3://s3::bucket/key",
+            "s3::",
         ],
     )
     def test_parse_invalid(self, path):
         with pytest.raises(ValueError, match="Invalid S3 path format"):
             S3Path.parse(path)
+
+    def test_parse_protocols(self):
+        # GH-1491: the protocols of a filesystem class may differ from the
+        # default ones.
+        assert S3Path.parse("other://bucket/key", ("other",)) == S3Path("bucket", "key")
+        assert S3Path.parse("other::bucket/key", "other") == S3Path("bucket", "key")
+        with pytest.raises(ValueError, match="Invalid S3 path format"):
+            S3Path.parse("s3://bucket/key", ("other",))
+        with pytest.raises(ValueError, match="Invalid S3 path format"):
+            S3Path.parse("other://s3://bucket/key", ("other", "s3"))
+
+    @pytest.mark.parametrize(
+        ("path", "expected"),
+        [
+            ("s3://bucket/key", "bucket/key"),
+            ("s3a::bucket/key", "bucket/key"),
+            ("bucket/key/", "bucket/key/"),
+            ("s3://", ""),
+            # A protocol after the key's first character is part of the key.
+            ("s3://bucket/s3://key", "bucket/s3://key"),
+            ("http://bucket/key", "http://bucket/key"),
+        ],
+    )
+    def test_remove_protocol(self, path, expected):
+        # GH-1491: at most one protocol is removed, and nothing else.
+        assert S3Path.remove_protocol(path) == expected
+
+    @pytest.mark.parametrize(
+        ("name", "expected"),
+        [
+            ("bucket/key", "s3://bucket/key"),
+            ("s3://bucket/key", "s3://bucket/key"),
+            ("s3a://bucket/key", "s3a://bucket/key"),
+            # GH-1491: was s3://s3::bucket/key.
+            ("s3::bucket/key", "s3://bucket/key"),
+            ("s3a::bucket/key", "s3a://bucket/key"),
+        ],
+    )
+    def test_unstrip_protocol(self, name, expected):
+        assert S3Path.unstrip_protocol(name) == expected
 
     @pytest.mark.parametrize(
         ("path", "expected"),
