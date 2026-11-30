@@ -1322,8 +1322,8 @@ SQLAlchemy can rewrite negation into an element-wise comparison before dialect c
 For example, SQLAlchemy 2.0 turns `~(any_(flags) == True)` into an element-wise `!= True` comparison, and older 2.0 releases also rewrite non-boolean comparisons this way; SQLAlchemy 2.1 negates the whole match instead.
 To negate the whole match, always explicitly group the comparison first: `~(any_(flags) == True).self_group()`.
 Quantifiers over subqueries retain their usual SQL compilation.
-The lambda variable of `any_match` and `all_match` is `_pyathena_element_<n>`, with an `<n>` chosen so that the column, table, alias, and schema names and the `text()` SQL written in the comparison and the statement do not contain it.
-PyAthena cannot see every name, such as the columns that `select(table)` expands to, a `filter()` lambda given as a bind parameter, or a schema name from `schema_translate_map`, so do not start other names in the statement with `_pyathena_element`.
+The lambda variable of `any_match` and `all_match` is `_pyathena_element_<n>`, with an `<n>` that the names and `text()` SQL PyAthena finds in the comparison and the statement do not contain.
+PyAthena does not find every name, such as the columns that `select(table)` expands to, a string ORDER BY label, a `filter()` lambda given as a bind parameter, or a schema name from `schema_translate_map`, so do not start names in the statement with `_pyathena_element`.
 
 `func.filter(array, lambda)` compiles to Athena's `filter()` function.
 A string, or a bind parameter of type `String` or without a type, as the second argument is the text of the lambda expression, which is inserted into the SQL unquoted when the statement runs, so pass only trusted text.
