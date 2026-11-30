@@ -1910,7 +1910,9 @@ def stub_move_with_source_params(stubber):
     stubber.add_client_error("head_object", **missing_a)
     stubber.add_response(
         "list_objects_v2",
-        {"KeyCount": 1, "Contents": [{"Key": "a/x"}]},
+        # As the lookup of bucket/a/x found it (GH-1525: a probe that lists it
+        # otherwise evicts that lookup).
+        {"KeyCount": 1, "Contents": [{"Key": "a/x", "Size": 1}]},
         {
             "Bucket": "bucket",
             "Prefix": "a/",

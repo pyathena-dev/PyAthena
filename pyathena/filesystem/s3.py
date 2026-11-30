@@ -1465,16 +1465,21 @@ class S3FileSystem(AbstractFileSystem):
                 **self.core.operation_params("list_objects_v2", lookup_kwargs),
             )
         directory = S3Object.directory(path.bucket, path.key.rstrip("/") if path.key else None)
-        if (page.key_count or 0) > 0 or page.objects or page.common_prefixes:
+        # The page lists the directory as _ls_prefix() does, and lists all
+        # of it unless it is truncated.
+        listed = [
+            *(S3Object.directory(path.bucket, c.prefix[:-1]) for c in page.common_prefixes),
+            *(S3Object.from_summary(o) for o in page.objects),
+        ]
+        complete = not (page.is_truncated or page.next_continuation_token)
+        if (page.key_count or 0) > 0 or listed:
             # Nothing caches the key prefix, and the cached listing of the
             # parent may predate it.
             self._listing_cache.evict_listing_without_directory(
-                path,
-                directory.name,
-                S3Object.from_summary(page.objects[0]) if page.objects else None,
+                path, directory.name, listed, complete
             )
             return directory
-        if not (page.is_truncated or page.next_continuation_token):
+        if complete:
             # The probe lists the prefix of the directory, which has no keys.
             self._listing_cache.put_listing(directory.name, "/", [], since, below=False)
         raise FileNotFoundError(str(path))

@@ -3665,6 +3665,51 @@ class TestS3FileSystem:
         )
         assert fs.find("s3://bucket") == ["bucket/d/new", "bucket/top"]
 
+    @pytest.mark.parametrize("truncated", [False, True], ids=["complete", "truncated"])
+    def test_prefix_found_compares_the_entries_of_its_page(self, truncated):
+        # GH-1525: the page of the probe of info() lists entries below the
+        # directory: a changed file evicts its lookup and the listings that
+        # show it otherwise, and a directory that the page shows must be in
+        # a recursive listing above. A complete page lists the directory
+        # whole, so a key that it does not list is gone.
+        fs = self._make_fs()
+        objects = {"d/x": (1, '"x"'), "d/old/y": (1, '"y"'), "top": (1, '"t"')}
+        responses = self._store_responses(objects)
+        list_objects_v2 = responses["list_objects_v2"]
+
+        def probe(request):
+            response = list_objects_v2(request)
+            if request.get("MaxKeys") == 1 and truncated:
+                response["IsTruncated"] = True
+            return response
+
+        responses["list_objects_v2"] = probe
+        self._record_requests(fs, responses=responses)
+        assert fs.find("s3://bucket") == ["bucket/d/old/y", "bucket/d/x", "bucket/top"]
+        assert fs.info("s3://bucket/d/x").size == 1
+        objects["d/x"] = (2, '"x2"')
+        del objects["d/old/y"]
+        objects["d/new/y"] = (1, '"y"')
+
+        assert fs.info("s3://bucket/d", refresh=True).type == (
+            S3ObjectType.S3_OBJECT_TYPE_DIRECTORY
+        )
+        assert fs.info("s3://bucket/d/x").size == 2
+        assert fs.find("s3://bucket") == ["bucket/d/new/y", "bucket/d/x", "bucket/top"]
+
+    def test_prefix_found_on_a_complete_page_shows_deleted_keys(self):
+        # GH-1525: a complete page of the probe of info() lists the whole
+        # directory, so a recursive listing above that lists another key in
+        # it is stale, although the listed key agrees.
+        fs = self._make_fs()
+        objects = {"d/a": (1, '"a"'), "d/b": (1, '"b"')}
+        self._record_requests(fs, responses=self._store_responses(objects))
+        assert fs.find("s3://bucket") == ["bucket/d/a", "bucket/d/b"]
+        del objects["d/b"]
+
+        fs.info("s3://bucket/d", refresh=True)
+        assert fs.find("s3://bucket") == ["bucket/d/a"]
+
     def test_prefix_found_empty_of_slash_key_evicts_listing(self):
         # GH-1525: the directory of the key "/", which a listing names
         # "bucket/", is found empty as other directories are.
@@ -3705,8 +3750,8 @@ class TestS3FileSystem:
         requests = self._record_requests(fs, responses=responses)
         assert fs.ls("s3://bucket") == ["bucket/dir", "bucket/top"]
 
-        with pytest.raises(FileNotFoundError):
-            fs.info("s3://bucket/dir", refresh=True)
+        # The probe reads one page, whatever it answers.
+        fs.exists("s3://bucket/dir", refresh=True)
         requests.clear()
         assert fs.ls("s3://bucket") == ["bucket/dir", "bucket/top"]
         assert requests == []
@@ -4105,8 +4150,10 @@ class TestS3FileSystem:
             ("arn:aws:s3:us-east-1:111122223333:accesspoint/myap", "dir/k"),
             ("arn:aws:s3:us-east-1:111122223333:accesspoint:myap", "logs/accesspoint/k"),
             ("arn:aws:s3-outposts:us-east-1:111122223333:outpost/op-1/accesspoint/myap", "k"),
+            ("arn:aws:s3-outposts:us-east-1:111122223333:outpost/op-1/accesspoint:myap", "k"),
+            ("arn:aws:s3-object-lambda:us-east-1:111122223333:accesspoint/myol", "dir/k"),
         ],
-        ids=["slash", "colon", "outposts"],
+        ids=["slash", "colon", "outposts", "outposts_colon", "object_lambda"],
     )
     def test_access_point_arn_lookup_answered_before_an_invalidation_is_not_cached(self, arn, key):
         # GH-1525: the bucket of an access point ARN, which contains the name

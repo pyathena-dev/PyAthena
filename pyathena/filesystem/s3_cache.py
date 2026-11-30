@@ -411,40 +411,53 @@ class _FoundDirectory(_Observation):
     """A key prefix found to have keys, such as by the prefix probe of ``info()``.
 
     Attributes:
-        entry: The file directly below the directory that the probe listed,
-            if any, rather than only a common prefix, which in a directory
-            bucket can be that of an upload in progress.
+        entries: The entries directly below the directory that the probe
+            listed: files, and directories named after common prefixes,
+            which in a directory bucket can be those of uploads in
+            progress.
     """
 
-    __slots__ = ("entry",)
+    __slots__ = ("_files", "entries")
 
-    def __init__(self, name: str, entry: S3Object | None = None) -> None:
+    def __init__(self, name: str, entries: list[S3Object] | None = None) -> None:
         """Create the observation.
 
         Args:
             name: The name of the directory.
-            entry: The file that the probe listed below it, if any.
+            entries: The entries that the probe listed below it, if any.
         """
         super().__init__(name)
-        self.entry = entry
+        self.entries = entries or []
+        self._files = {
+            e["name"]: e
+            for e in self.entries
+            if e.get("type") != S3ObjectType.S3_OBJECT_TYPE_DIRECTORY
+        }
+
+    @override
+    def keys(self, stored: dict[Any, Any]) -> list[Any]:
+        # Also the lookups of the listed files.
+        lookups_key = S3ListingCache.LOOKUPS_KEY
+        keys = super().keys(stored)
+        for name in self._files:
+            keys.extend((name, (name, lookups_key)))
+        return keys
 
     @override
     def file(self, name: str) -> Any:
-        if self.entry is not None and name == self.entry["name"]:
-            return self.entry
-        return _UNKNOWN
+        return self._files.get(name, _UNKNOWN)
 
     @override
     def listed_files(self, index: _ListingIndex) -> Iterator[str]:
-        if self.entry is not None and self.entry["name"] in index.files:
-            yield self.entry["name"]
+        return (name for name in self._files if name in index.files)
 
     @override
     def found(self, prefix: str, delimiter: str) -> Iterator[tuple[str, bool]]:
         if self.name.startswith(prefix):
             yield self.name, False
-        if self.entry is not None and self.entry["name"].startswith(prefix):
-            yield self.entry["name"], True
+        for entry in self.entries:
+            if entry["name"].startswith(prefix):
+                yield entry["name"], entry["name"] in self._files
 
 
 class _Listed(_Observation):
@@ -489,6 +502,10 @@ class _Listed(_Observation):
         # lookups of explicit versions are not compared.
         keys: list[Any] = [*self._listings_above(), (self.name, "/"), (self.name, "")]
         if not self.below:
+            # The lookups of the listed files, which take no scan.
+            lookups_key = S3ListingCache.LOOKUPS_KEY
+            for name in self.index.files:
+                keys.extend((name, (name, lookups_key)))
             return keys
         prefix, lookups_key = self.prefix, S3ListingCache.LOOKUPS_KEY
         for key in list(stored):
@@ -624,9 +641,9 @@ class S3ListingCache:
     store and its removal, and no other order is kept, so that of the
     results of overlapping requests an older one can stay cached until it is
     invalidated, a later result contradicts it, or it expires. The probe of
-    ``info()`` that finds a key prefix empty compares only the listings of
-    the directory and those above it, not the entries below it (see
-    :meth:`put_listing`).
+    ``info()`` compares only the listings of the directory and those above
+    it, and the lookups of the files that it lists, not the other entries
+    below the directory (see :meth:`put_listing`).
 
     Attributes:
         dircache: The ``DirCache`` that stores the entries, which the
@@ -1018,16 +1035,20 @@ class S3ListingCache:
         self._evict_contradicted(observation)
 
     def evict_listing_without_directory(
-        self, path: S3Path, name: str, entry: S3Object | None = None
+        self,
+        path: S3Path,
+        name: str,
+        entries: list[S3Object] | None = None,
+        complete: bool = False,
     ) -> None:
         """Remove the listings above a path found to be a directory that do not show it.
 
         The listing that would hold the path is removed unless it lists the
         directory, and the listings of the directories above it unless they
         show it: one with the delimiter ``/`` lists the directory that leads
-        to it, and a recursive one lists a key below it, and the file that
-        the probe listed, if any, as it is. The entries below the directory
-        are kept, since the probe does not list them. In a directory bucket,
+        to it, and a recursive one lists a key below it, and the entries that
+        the probe listed, files as they are. The other entries cached below
+        the directory are not compared. In a directory bucket,
         whose listings with the delimiter ``/`` also show the key prefixes
         of multipart uploads in progress, a directory found only as a common
         prefix does not require a key in a recursive listing.
@@ -1035,15 +1056,25 @@ class S3ListingCache:
         Args:
             path: The path that was found to be a key prefix.
             name: The name of the directory that the path was found to be.
-            entry: The file that the probe listed directly below the
-                directory, if any.
+            entries: The entries that the probe listed directly below the
+                directory: files, and directories named after common
+                prefixes.
+            complete: Whether the probe's page lists the whole directory,
+                which is then compared as a listing with the delimiter
+                ``/`` is (see :meth:`put_listing` with ``below=False``),
+                without caching it.
         """
         key, files = self._parent_listing(path)
         if files is not None and not any(
             f.name == name and f.type == S3ObjectType.S3_OBJECT_TYPE_DIRECTORY for f in files
         ):
             self._evict(key)
-        self._evict_contradicted(_FoundDirectory(name, entry))
+        observation: _Observation
+        if complete:
+            observation = _Listed(name, "/", _Listing(entries or []), below=False)
+        else:
+            observation = _FoundDirectory(name, entries)
+        self._evict_contradicted(observation)
 
     def _parent_listing(self, path: S3Path) -> tuple[str | tuple[str, str], list[S3Object] | None]:
         """Get the key and the cached entries of the listing that would hold a path.
@@ -1278,9 +1309,9 @@ class S3ListingCache:
                 is cached. None caches it regardless.
             below: Whether to compare the cached entries below the
                 directory, which takes a scan of the cached keys; False
-                compares only its own listings and those above it, as for
-                the probe of ``info()``, whose lookups would otherwise each
-                scan the cache.
+                compares only its own listings, those above it and the
+                lookups of the listed files, as for the probe of ``info()``,
+                whose lookups would otherwise each scan the cache.
         """
         bucket = self._bucket_of(name)
         listing = _Listing(files)
