@@ -3425,7 +3425,7 @@ class TestS3FileSystem:
                 key="key",
             )
         )
-        fs.core.put_object = mock.MagicMock()
+        requests = self._record_requests(fs)
         open_file = fs.open if create == "open" else functools.partial(S3File, fs)
 
         with open_file("s3://bucket/key", "rb") as f:
@@ -3440,9 +3440,18 @@ class TestS3FileSystem:
         ) as f:
             f.write(b"x")
 
-        fs.core.put_object.assert_called_once_with(
-            S3Path("bucket", "key"), b"x", ServerSideEncryption="AES256", StorageClass="GLACIER_IR"
-        )
+        assert requests == [
+            (
+                "put_object",
+                {
+                    "Bucket": "bucket",
+                    "Key": "key",
+                    "Body": b"x",
+                    "ServerSideEncryption": "AES256",
+                    "StorageClass": "GLACIER_IR",
+                },
+            )
+        ]
 
     def test_open_rejects_executor(self):
         # GH-1454: open() takes no executor, since a file shuts its executor

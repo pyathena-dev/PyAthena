@@ -62,6 +62,7 @@ from tests.pyathena.util import (
     BranchRecordingCallback,
     OpaquePath,
     ThrottledOperation,
+    answer_s3_requests,
     await_bounded,
     cancel_when_started,
     connect,
@@ -387,7 +388,13 @@ class TestAioS3FileSystem:
                 key="key",
             )
         )
-        fs.core.put_object = mock.MagicMock()
+        requests = []
+
+        def answer(name, request):
+            requests.append((name, request))
+            return {"ETag": '"e"'}
+
+        answer_s3_requests(fs._sync_fs, answer)
 
         async def open_file(mode, **kwargs):
             if create == "open":
@@ -420,9 +427,18 @@ class TestAioS3FileSystem:
             f.write(b"x")
         await close(f)
 
-        fs.core.put_object.assert_called_once_with(
-            S3Path("bucket", "key"), b"x", ServerSideEncryption="AES256", StorageClass="GLACIER_IR"
-        )
+        assert requests == [
+            (
+                "put_object",
+                {
+                    "Bucket": "bucket",
+                    "Key": "key",
+                    "Body": b"x",
+                    "ServerSideEncryption": "AES256",
+                    "StorageClass": "GLACIER_IR",
+                },
+            )
+        ]
 
     def test_open_rejects_executor(self):
         # GH-1454: see TestS3FileSystem.test_open_rejects_executor, for the
