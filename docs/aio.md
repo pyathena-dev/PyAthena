@@ -359,7 +359,7 @@ discarded and left out of the commit. A request that has already been sent still
 thread. The requests that run to their end after a cancellation keep their retries: the
 commit of a file, the CompleteMultipartUpload request of a multipart upload or copy
 once it has been sent, and the aborts of multipart uploads. A copy whose upload has
-completed copies every annotation before the cancellation is raised, as with a stop of
+completed attempts every annotation before the cancellation is raised, as with a stop of
 an `S3FileSystem` batch.
 The call, the range reads of a file from `open_async()`, the DeleteObjects requests of
 `_rm()` are waited for before the

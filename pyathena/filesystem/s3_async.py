@@ -1448,7 +1448,7 @@ class AioS3FileSystem(AsyncFileSystem):
         a request that has not been sent is not sent, the running requests
         make no further attempt, and a multipart upload that has not
         completed is aborted; once the upload has completed, every
-        annotation is still copied. The cancellation is raised once the copy
+        annotation is still attempted. The cancellation is raised once the copy
         has ended, which then invalidates the cached entries of the
         destination; a repeated cancellation stops that wait, and the copy
         ends in the thread.

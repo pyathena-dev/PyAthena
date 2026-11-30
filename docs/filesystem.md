@@ -360,8 +360,8 @@ the source and copied after the upload completes, so the destination exists with
 written. Once the upload has completed, every annotation is attempted, at most
 `max_workers` at once, also after another has failed, and the first failure in the order of the annotations is raised once all of them have
 ended; the destination is kept. A stop of an enclosing batch, or the cancellation of an
-`AioS3FileSystem` copy, during the annotation copies is raised once they have ended,
-with their failures logged by name; an interrupt, such as Ctrl+C, stops the annotation
+`AioS3FileSystem` copy, that reaches a copy whose upload has completed is raised once its
+annotations, if any, have ended, with their failures logged by name; an interrupt, such as Ctrl+C, stops the annotation
 copies that have not started and is raised with the failures logged. A failed part
 copy aborts the multipart upload. So does an interrupt, a stop of an enclosing batch,
 or the cancellation of an `AioS3FileSystem` copy, including one by the shutdown of the

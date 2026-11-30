@@ -3732,8 +3732,9 @@ class S3FileSystem(AbstractFileSystem):
         without waiting for the part copies that still run, and the upload ID
         is logged. A stop of an enclosing stop scope, such as that of a batch
         operation, sends no further part or completion, and the upload is
-        aborted; a completion that has been sent keeps its retries, and the
-        destination it commits gets its annotations. If HeadObject reports a
+        aborted; a completion that has been sent keeps its retries, the
+        annotations of the destination that it commits are attempted, and
+        the stop is then raised. If HeadObject reports a
         size that fits in a single CopyObject request, the reported version is
         copied with CopyObject instead.
 
