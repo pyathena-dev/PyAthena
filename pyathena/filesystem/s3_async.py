@@ -3195,8 +3195,8 @@ class AioS3StreamedFile(AbstractAsyncStreamedFile):
         """
         session = cast(_S3WriteSession, self._session)
         path = S3Path(self.bucket, self.key)
+        # See S3File.commit.
         try:
-            # See S3File.commit.
             with self.fs._evicting_stale(path):
                 if not session.multipart:
                     body = None
@@ -3212,7 +3212,6 @@ class AioS3StreamedFile(AbstractAsyncStreamedFile):
                         self._discard()
                         raise
         finally:
-            # See S3File.commit.
             self.fs._invalidate(path)
 
     def _discard(self) -> None:

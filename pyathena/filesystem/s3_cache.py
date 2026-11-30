@@ -109,11 +109,9 @@ class S3ListingCache:
     def _stored(dircache: DirCache) -> dict[Any, Any]:
         """Return the dictionary in which a ``DirCache`` stores its entries.
 
-        fsspec's ``DirCache`` passes each key that it reads, also an absent
-        one, and each key that ``__iter__`` lists, through the least recently
-        used set of ``max_paths``, so that reading an absent key, or listing
-        the keys, removes entries that were valid. This is the only place
-        that reads the dictionary itself, for the keys that are present.
+        fsspec's ``DirCache`` passes each key that it reads or lists through
+        the least recently used set of ``max_paths`` (see the class
+        docstring). This is the only place that reads the dictionary itself.
 
         Args:
             dircache: The ``DirCache``.
@@ -226,7 +224,8 @@ class S3ListingCache:
         if cached is None:
             return None
         cached_at, file = cached
-        if self._expired(dircache, cached_at):
+        expiry_time = dircache.listings_expiry_time
+        if expiry_time and time.time() - cached_at > expiry_time:
             # Caching the result of any parameters renews the dircache entry
             # of the path, so each result expires on its own.
             return None
@@ -265,33 +264,18 @@ class S3ListingCache:
             lookups = _Lookups()
             self._lookups[key] = lookups
         # Updated in place: a copy written back could replace a result that
-        # another thread has cached since for other parameters. The results
-        # are listed with list(), which takes each one present when the
-        # listing starts. An expired result is dropped only if it is still
-        # the one listed; another thread can renew it just before the
-        # deletion, which then costs only a new lookup.
-        for lookup_id, cached in list(lookups.items()):
-            if self._expired(dircache, cached[0]):
-                with contextlib.suppress(KeyError):
-                    if lookups[lookup_id] is cached:
-                        del lookups[lookup_id]
-        lookups[self._lookup_id(lookup_kwargs)] = (time.time(), file)
+        # another thread has cached since for other parameters. A result
+        # that another thread renews just before it is dropped costs only a
+        # new lookup.
+        now = time.time()
+        expiry_time = dircache.listings_expiry_time
+        if expiry_time:
+            for lookup_id, cached in list(lookups.items()):
+                if now - cached[0] > expiry_time and lookups.get(lookup_id) is cached:
+                    lookups.pop(lookup_id, None)
+        lookups[self._lookup_id(lookup_kwargs)] = (now, file)
         # Set again so that the expiry time of the entry is renewed.
         dircache[(key, self.LOOKUPS_KEY)] = lookups
-
-    @staticmethod
-    def _expired(dircache: DirCache, cached_at: float) -> bool:
-        """Tell whether a lookup with parameters cached at a time has expired.
-
-        Args:
-            dircache: The ``DirCache`` whose ``listings_expiry_time`` applies.
-            cached_at: The time at which the result was cached.
-
-        Returns:
-            True if the ``listings_expiry_time`` has passed since then.
-        """
-        expiry_time = dircache.listings_expiry_time
-        return bool(expiry_time and time.time() - cached_at > expiry_time)
 
     def _current_lookups(
         self, dircache: DirCache, key: str | tuple[str, str, str]
@@ -334,10 +318,8 @@ class S3ListingCache:
             self._evict_entries_of(path.bucket)
         if path.version_id:
             return
-        key = self._parent_listing_key(path)
-        files = self._get(self.dircache, key)
-        name = path.name
-        if files and any(f.name == name for f in files):
+        key, files = self._parent_listing(path)
+        if files and any(f.name == path.name for f in files):
             self._evict(key)
 
     def evict_listing_without_directory(self, path: S3Path) -> None:
@@ -346,13 +328,24 @@ class S3ListingCache:
         Args:
             path: The path of the directory.
         """
-        key = self._parent_listing_key(path)
-        files = self._get(self.dircache, key)
-        name = path.name
+        key, files = self._parent_listing(path)
         if files is not None and not any(
-            f.name == name and f.type == S3ObjectType.S3_OBJECT_TYPE_DIRECTORY for f in files
+            f.name == path.name and f.type == S3ObjectType.S3_OBJECT_TYPE_DIRECTORY for f in files
         ):
             self._evict(key)
+
+    def _parent_listing(self, path: S3Path) -> tuple[str | tuple[str, str], list[S3Object] | None]:
+        """Get the key and the cached entries of the listing that would hold a path.
+
+        Args:
+            path: The path of the bucket or the object.
+
+        Returns:
+            The key (see :meth:`_parent_listing_key`) and the cached listing,
+            or None if it is not cached.
+        """
+        key = self._parent_listing_key(path)
+        return key, cast("list[S3Object] | None", self._get(self.dircache, key))
 
     def get_buckets(self) -> list[S3Object] | None:
         """Get the cached bucket listing.
@@ -395,8 +388,6 @@ class S3ListingCache:
         Args:
             bucket: The name of the bucket.
         """
-        # The keys are listed with list(), which takes each key present when
-        # the listing starts.
         for key in list(self._stored(self.dircache)):
             if self._in_bucket(key, bucket):
                 self._evict(key)

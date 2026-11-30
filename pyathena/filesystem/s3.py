@@ -4982,9 +4982,8 @@ class S3FileSystem(AbstractFileSystem):
         ``NoSuchBucket`` evicts the bucket that the error names, or else the
         bucket of the path and the other bucket, if any, and every entry
         cached below them, as :meth:`S3ListingCache.evict_missing` does for
-        a bucket. Another
-        ``FileNotFoundError``, such as one translated from ``NoSuchKey`` or a
-        HeadObject 404, evicts the entries of the path as
+        a bucket. Another ``FileNotFoundError``, such as one translated from
+        ``NoSuchKey`` or a HeadObject 404, evicts the entries of the path as
         :meth:`S3ListingCache.evict_missing` does; ``NoSuchUpload``, of a
         multipart upload that no longer exists, says nothing about the path.
 
@@ -5013,7 +5012,7 @@ class S3FileSystem(AbstractFileSystem):
                 if response.bucket_name:
                     buckets = {response.bucket_name}
                 else:
-                    buckets = {path.bucket, other_bucket or path.bucket}
+                    buckets = {b for b in (path.bucket, other_bucket) if b}
                 for bucket in buckets:
                     self._listing_cache.evict_missing(S3Path(bucket))
             elif isinstance(e, FileNotFoundError) and code != "NoSuchUpload":
