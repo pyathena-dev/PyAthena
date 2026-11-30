@@ -779,6 +779,100 @@ class TestAthenaStatementCompiler:
         ((_, operation, _),) = calls
         assert " ".join(operation.split()) == f"SELECT {expected}.events.id FROM {expected}.events"
 
+    @pytest.mark.parametrize(
+        ("name", "schema", "aliases", "hint", "expected"),
+        [
+            (
+                "Weird Table",
+                "My Schema",
+                ("a",),
+                "FOR VERSION AS OF 1",
+                '"My Schema"."Weird Table" FOR VERSION AS OF 1 AS a',
+            ),
+            (
+                "Weird Table",
+                "My Schema",
+                ("a",),
+                "FOR SYSTEM_VERSION AS OF 1",
+                '"My Schema"."Weird Table" FOR SYSTEM_VERSION AS OF 1 AS a',
+            ),
+            (
+                "Weird Table",
+                "My Schema",
+                ("a",),
+                "FOR TIMESTAMP AS OF current_timestamp",
+                '"My Schema"."Weird Table" FOR TIMESTAMP AS OF current_timestamp AS a',
+            ),
+            (
+                "Weird Table",
+                "My Schema",
+                ("a",),
+                "FOR SYSTEM_TIME AS OF current_timestamp",
+                '"My Schema"."Weird Table" FOR SYSTEM_TIME AS OF current_timestamp AS a',
+            ),
+            (
+                "Weird Table",
+                "My Schema",
+                ("a",),
+                "for version as of 1",
+                '"My Schema"."Weird Table" for version as of 1 AS a',
+            ),
+            (
+                "Weird Table",
+                "My Schema",
+                ("a", "b"),
+                "FOR VERSION AS OF 1",
+                '"My Schema"."Weird Table" FOR VERSION AS OF 1 AS b',
+            ),
+            (
+                "Weird Table",
+                "My Schema",
+                ("a",),
+                "TABLESAMPLE BERNOULLI (50)",
+                '"My Schema"."Weird Table" AS a TABLESAMPLE BERNOULLI (50)',
+            ),
+            ("BASIC", None, (), "FOR VERSION AS OF 1", '"BASIC" FOR VERSION AS OF 1'),
+            ("my AS t", None, (), "FOR VERSION AS OF 1", '"my AS t" FOR VERSION AS OF 1'),
+        ],
+        ids=[
+            "version",
+            "system_version",
+            "timestamp",
+            "system_time",
+            "lower_case",
+            "nested_alias",
+            "other_hint_follows_alias",
+            "unaliased_basic",
+            "unaliased_name_with_as",
+        ],
+    )
+    def test_time_travel_hint_precedes_alias(self, name, schema, aliases, hint, expected):
+        from_ = Table(name, MetaData(), Column("id", Integer), schema=schema)
+        for alias in aliases:
+            from_ = from_.alias(alias)
+        statement = select(from_.c.id).with_hint(from_, hint)
+        assert str(statement.compile(dialect=self.dialect)).endswith(f"\nFROM {expected}")
+
+    def test_time_travel_hint_of_subquery_is_not_applied_to_its_tables(self):
+        table = Table("events", MetaData(), Column("id", Integer))
+        subquery = select(table.c.id).subquery("sq")
+        statement = select(subquery.c.id).with_hint(subquery, "FOR VERSION AS OF 1")
+        assert " ".join(str(statement.compile(dialect=self.dialect)).split()) == (
+            "SELECT sq.id FROM (SELECT events.id AS id FROM events) AS sq FOR VERSION AS OF 1"
+        )
+
+    def test_time_travel_hint_of_alias_applies_schema_translate_map(self):
+        engine, calls = recording_engine()
+        alias = Table("events", MetaData(schema="logical"), Column("id", Integer)).alias("a")
+        statement = select(alias.c.id).with_hint(alias, "FOR VERSION AS OF 1")
+        with engine.connect().execution_options(schema_translate_map={"logical": "tenant"}) as conn:
+            conn.execute(statement)
+
+        ((_, operation, _),) = calls
+        assert " ".join(operation.split()) == (
+            "SELECT a.id FROM tenant.events FOR VERSION AS OF 1 AS a"
+        )
+
 
 class TestAthenaDDLCompiler:
     """Compile-only (no AWS) tests for the DDL compiler.

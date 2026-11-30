@@ -6,7 +6,7 @@ import os
 import re
 from collections.abc import Mapping
 from itertools import product
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, ClassVar, cast
 
 from sqlalchemy import exc, select, type_coerce, types, util
 from sqlalchemy.sql import operators, visitors
@@ -29,7 +29,7 @@ from sqlalchemy.sql.elements import (
     _textual_label_reference,
 )
 from sqlalchemy.sql.schema import Column
-from sqlalchemy.sql.selectable import CompoundSelect, ScalarSelect
+from sqlalchemy.sql.selectable import Alias, CompoundSelect, ScalarSelect, TableClause
 
 from pyathena.connection import Connection
 from pyathena.model import (
@@ -654,6 +654,13 @@ class AthenaStatementCompiler(SQLCompiler):
         https://docs.aws.amazon.com/athena/latest/ug/ddl-sql-reference.html
     """
 
+    _TIME_TRAVEL_HINTS: ClassVar[tuple[str, ...]] = (
+        "FOR TIMESTAMP AS OF",
+        "FOR SYSTEM_TIME AS OF",
+        "FOR VERSION AS OF",
+        "FOR SYSTEM_VERSION AS OF",
+    )
+
     @util.memoized_property
     def _array_type_inspector(self):
         return _ArrayTypeInspector(self.dialect)
@@ -1167,23 +1174,49 @@ class AthenaStatementCompiler(SQLCompiler):
         return text
 
     @override
-    def format_from_hint_text(self, sqltext, table, hint, iscrud):
-        hint_upper = hint.upper()
-        if (
-            any(
-                [
-                    hint_upper.startswith("FOR TIMESTAMP AS OF"),
-                    hint_upper.startswith("FOR SYSTEM_TIME AS OF"),
-                    hint_upper.startswith("FOR VERSION AS OF"),
-                    hint_upper.startswith("FOR SYSTEM_VERSION AS OF"),
-                ]
-            )
-            and "AS" in sqltext
-        ):
-            _, alias = sqltext.split(" AS ", 1)
-            return f"{table.original.fullname} {hint} AS {alias}"
+    def visit_alias(self, alias, fromhints=None, **kw):
+        """Render a time-travel hint of an aliased table before the alias.
 
-        return f"{sqltext} {hint}"
+        Athena reads ``FOR ... AS OF`` between a table and its alias, so the
+        table renders the hint, keeping its quoting and schema translation.
+
+        Args:
+            alias: The alias to render.
+            fromhints: The hints of the FROM clause by element.
+            **kw: Compiler keyword arguments.
+
+        Returns:
+            The rendered alias.
+        """
+        hint = fromhints.get(alias) if fromhints else None
+        element = alias.element
+        while isinstance(element, Alias):
+            element = element.element
+        if (
+            hint is not None
+            and isinstance(element, TableClause)
+            and hint.upper().startswith(self._TIME_TRAVEL_HINTS)
+        ):
+            fromhints = {from_: text for from_, text in fromhints.items() if from_ is not alias}
+            kw["time_travel_hint"] = hint
+        return super().visit_alias(alias, fromhints=fromhints, **kw)
+
+    @override
+    def visit_table(self, table, fromhints=None, time_travel_hint=None, **kw):
+        """Render a table with the time-travel hint of its alias.
+
+        Args:
+            table: The table to render.
+            fromhints: The hints of the FROM clause by element.
+            time_travel_hint: The time-travel hint of the alias being rendered.
+            **kw: Compiler keyword arguments.
+
+        Returns:
+            The rendered table.
+        """
+        if time_travel_hint is not None:
+            fromhints = {**(fromhints or {}), table: time_travel_hint}
+        return super().visit_table(table, fromhints=fromhints, **kw)
 
 
 class AthenaDDLCompiler(DDLCompiler):
