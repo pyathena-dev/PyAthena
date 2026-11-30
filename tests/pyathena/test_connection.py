@@ -48,7 +48,12 @@ from pyathena.spark.async_cursor import AsyncSparkCursor
 from pyathena.spark.common import SparkBaseCursor
 from pyathena.spark.cursor import SparkCursor
 from pyathena.util import RetryConfig
-from tests.pyathena.util import EVENT_TIMEOUT, RawBody, answered_requests
+from tests.pyathena.util import (
+    EVENT_TIMEOUT,
+    RawBody,
+    answered_requests,
+    placeholder_connection,
+)
 
 # Cursors whose arraysize is the GetQueryResults page size, capped at 1000.
 PAGED_CURSORS = [Cursor, DictCursor, AsyncCursor, AsyncDictCursor, AioCursor, AioDictCursor]
@@ -207,16 +212,6 @@ class _STSResponder:
         return AWSResponse(request.url, 200, {}, RawBody(xml.encode()))
 
 
-def _connection(**kwargs: Any) -> Connection[Any]:
-    return Connection(
-        region_name="us-east-1",
-        s3_staging_dir="s3://bucket/path/",
-        aws_access_key_id="access_key",
-        aws_secret_access_key="secret_key",
-        **kwargs,
-    )
-
-
 def _open_cursor(conn: Connection[Any], cursor_class: type[Any], **kwargs: Any) -> Any:
     if issubclass(cursor_class, SparkBaseCursor):
         # The session was not started, so closing the cursor must not terminate it.
@@ -372,7 +367,7 @@ class TestConnection:
     )
     def test_cursor_arguments_override_cursor_kwargs(self, key, configured, explicit):
         cursor_kwargs = {key: configured}
-        conn = _connection(cursor_kwargs=cursor_kwargs)
+        conn = placeholder_connection(cursor_kwargs=cursor_kwargs)
 
         cursor = conn.cursor(RecordingCursor, **{key: explicit})
 
@@ -382,7 +377,7 @@ class TestConnection:
         assert conn.cursor(RecordingCursor).kwargs[key] is configured
 
     def test_cursor_kwargs_override_connection_defaults(self):
-        conn = _connection(
+        conn = placeholder_connection(
             schema_name="connection",
             kill_on_interrupt=True,
             cursor_kwargs={"schema_name": "configured", "kill_on_interrupt": False},
@@ -395,33 +390,54 @@ class TestConnection:
 
     @pytest.mark.parametrize("cursor_class", PAGED_CURSORS + UNCAPPED_CURSORS)
     def test_cursor_arraysize(self, cursor_class):
-        conn = _connection(cursor_kwargs={"arraysize": 25})
+        conn = placeholder_connection(cursor_kwargs={"arraysize": 25})
 
         assert conn.cursor(cursor_class).arraysize == 25
         assert conn.cursor(cursor_class, arraysize=50).arraysize == 50
+
+    @pytest.mark.parametrize("cursor_class", PAGED_CURSORS + UNCAPPED_CURSORS)
+    def test_cursor_arraysize_default(self, offline_connection, cursor_class):
+        with contextlib.closing(offline_connection.cursor(cursor_class)) as cursor:
+            assert cursor.arraysize == 1000
 
     def test_cursor_arraysize_default_fetch_size(self):
         class SmallPageCursor(Cursor):
             DEFAULT_FETCH_SIZE = 500
 
-        assert _connection().cursor(SmallPageCursor).arraysize == 500
+        assert placeholder_connection().cursor(SmallPageCursor).arraysize == 500
 
     @pytest.mark.parametrize("cursor_class", PAGED_CURSORS)
     def test_cursor_arraysize_over_page_size(self, cursor_class):
         with pytest.raises(ProgrammingError):
-            _connection().cursor(cursor_class, arraysize=1001)
+            placeholder_connection().cursor(cursor_class, arraysize=1001)
 
     @pytest.mark.parametrize("cursor_class", UNCAPPED_CURSORS)
     def test_cursor_arraysize_uncapped(self, cursor_class):
-        assert _connection().cursor(cursor_class, arraysize=1001).arraysize == 1001
+        assert placeholder_connection().cursor(cursor_class, arraysize=1001).arraysize == 1001
 
     @pytest.mark.parametrize("cursor_class", PAGED_CURSORS + UNCAPPED_CURSORS)
     def test_cursor_arraysize_not_positive(self, cursor_class):
         with pytest.raises(ProgrammingError):
-            _connection().cursor(cursor_class, arraysize=0)
+            placeholder_connection().cursor(cursor_class, arraysize=0)
+
+    @pytest.mark.parametrize("cursor_class", PAGED_CURSORS)
+    def test_cursor_arraysize_assignment_paged(self, offline_connection, cursor_class):
+        with contextlib.closing(offline_connection.cursor(cursor_class)) as cursor:
+            for value in (0, -1, 1001):
+                with pytest.raises(ProgrammingError):
+                    cursor.arraysize = value
+
+    @pytest.mark.parametrize("cursor_class", UNCAPPED_CURSORS)
+    def test_cursor_arraysize_assignment_uncapped(self, offline_connection, cursor_class):
+        with contextlib.closing(offline_connection.cursor(cursor_class)) as cursor:
+            for value in (0, -1):
+                with pytest.raises(ProgrammingError):
+                    cursor.arraysize = value
+            cursor.arraysize = 10_000
+            assert cursor.arraysize == 10_000
 
     def test_s3_client_built_once_across_threads(self):
-        conn = _connection()
+        conn = placeholder_connection()
         created = []
         session_client = conn.session.client
 
@@ -452,7 +468,7 @@ class TestConnection:
 
     def test_s3_client_leaves_out_athena_endpoint(self, isolated_aws_config):
         # GH-576: Athena's endpoint_url (e.g. its VPC endpoint) was sent to S3.
-        conn = _connection(
+        conn = placeholder_connection(
             endpoint_url="https://athena.us-east-1.amazonaws.com",
             # Athena's API version, which S3 does not have.
             api_version="2017-05-18",
@@ -464,7 +480,7 @@ class TestConnection:
 
     def test_s3_client_uses_s3_endpoint_setting(self, isolated_aws_config, monkeypatch):
         monkeypatch.setenv("AWS_ENDPOINT_URL_S3", "http://localhost:4566")
-        conn = _connection(endpoint_url="https://athena.us-east-1.amazonaws.com")
+        conn = placeholder_connection(endpoint_url="https://athena.us-east-1.amazonaws.com")
 
         assert conn.s3_client.meta.endpoint_url == "http://localhost:4566"
         assert conn.client.meta.endpoint_url == "https://athena.us-east-1.amazonaws.com"
@@ -472,7 +488,7 @@ class TestConnection:
     def test_s3_filesystem_uses_connection_s3_client(self):
         # A policy with the default codes gets a copy with the S3 codes
         # (GH-1375); one with other codes is used as is.
-        conn = _connection(retry_config=RetryConfig(exceptions=["SlowDown"], attempt=3))
+        conn = placeholder_connection(retry_config=RetryConfig(exceptions=["SlowDown"], attempt=3))
 
         fs = s3_filesystem(conn, skip_instance_cache=True)
 
@@ -480,13 +496,13 @@ class TestConnection:
         assert fs.core.retry_config is conn.retry_config
 
     def test_s3_config_defaults_to_config(self):
-        conn = _connection(config=Config(max_pool_connections=20))
+        conn = placeholder_connection(config=Config(max_pool_connections=20))
 
         assert conn.s3_config is conn.config
         assert conn.s3_client.meta.config.max_pool_connections == 20
 
     def test_s3_config_merged_over_config(self):
-        conn = _connection(
+        conn = placeholder_connection(
             config=Config(connect_timeout=3, max_pool_connections=20),
             s3_config=Config(max_pool_connections=50, user_agent_extra="s3-agent"),
         )
@@ -537,7 +553,7 @@ class TestConnection:
             return AWSResponse(request.url, 200, {}, RawBody(body))
 
         with contextlib.closing(
-            _connection(botocore_session=sts.botocore_session, **kwargs)
+            placeholder_connection(botocore_session=sts.botocore_session, **kwargs)
         ) as conn:
             for client in (conn.client, conn.s3_client):
                 client.meta.events.register("before-send", send)
@@ -579,14 +595,14 @@ class TestConnection:
         )
         monkeypatch.setattr("builtins.input", lambda _: "123456")
         with contextlib.closing(
-            _connection(botocore_session=sts.botocore_session, **kwargs)
+            placeholder_connection(botocore_session=sts.botocore_session, **kwargs)
         ) as conn:
             conn.session.get_credentials().get_frozen_credentials()
 
         assert len(sts.requests) == requests
 
     def test_close_closes_built_clients(self):
-        conn = _connection()
+        conn = placeholder_connection()
         with (
             patch.object(conn.session, "client") as build,
             patch.object(conn.client, "close") as athena_close,
@@ -612,7 +628,7 @@ class TestConnection:
         # GH-1343: the STS client that refreshes the credentials of role_arn is
         # closed with the connection.
         sts = _STSResponder([_sts_credentials("ASIAROLE", datetime.now(UTC) + timedelta(hours=1))])
-        conn = _connection(
+        conn = placeholder_connection(
             role_arn="arn:aws:iam::123456789012:role/role", botocore_session=sts.botocore_session
         )
         with patch.object(conn._sts_client, "close") as sts_close:
@@ -627,7 +643,7 @@ class TestConnection:
             "arraysize": 5000,
             "schema_name": "configured",
         }
-        conn = _connection(
+        conn = placeholder_connection(
             cursor_class=PandasCursor,
             cursor_kwargs=cursor_kwargs,
             converter=PandasCursor.get_default_converter(True),
@@ -650,7 +666,7 @@ class TestConnection:
                 self.trace_id = kwargs.pop("trace_id")
                 super().__init__(**kwargs)
 
-        conn = _connection(cursor_class=CustomCursor, cursor_kwargs={"trace_id": "x"})
+        conn = placeholder_connection(cursor_class=CustomCursor, cursor_kwargs={"trace_id": "x"})
 
         assert conn.cursor().trace_id == "x"
         assert type(conn._internal_cursor(Cursor)) is Cursor
@@ -661,6 +677,6 @@ class TestConnection:
                 self.custom_cursor = cursor
                 super().__init__(**kwargs)
 
-        conn = _connection(cursor_class=CustomCursor, cursor_kwargs={"cursor": "x"})
+        conn = placeholder_connection(cursor_class=CustomCursor, cursor_kwargs={"cursor": "x"})
 
         assert conn.cursor().custom_cursor == "x"

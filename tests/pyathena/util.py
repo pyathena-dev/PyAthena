@@ -47,7 +47,11 @@ from sqlalchemy import (
     text,
     types,
 )
+from sqlalchemy.engine import URL, Engine, make_url
+from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 
+import pyathena
+from pyathena.aio.connection import AioConnection
 from pyathena.connection import Connection
 from pyathena.error import ProgrammingError
 from pyathena.filesystem import s3_retry
@@ -60,6 +64,7 @@ from pyathena.glue import GlueMetadataClient
 from pyathena.model import AthenaCalculationExecutionStatus, AthenaQueryExecution
 from pyathena.spark.common import SparkBaseCursor
 from pyathena.util import RetryConfig, override
+from tests import ENV, SQLALCHEMY_CONNECTION_STRING
 
 _queries = Environment(
     loader=FileSystemLoader(Path(__file__).parents[1].resolve() / "resources" / "queries")
@@ -942,6 +947,121 @@ COMPLETED_CALCULATION_RESPONSES = {
         "Result": {},
     },
 }
+
+
+def connect(schema_name: str = "default", **kwargs: Any) -> Connection[Any]:
+    """Connect to Athena with the settings of the test environment.
+
+    Args:
+        schema_name: The schema name.
+        **kwargs: More connection arguments. Without ``work_group``, the
+            connection uses ``ENV.default_work_group``.
+
+    Returns:
+        The connection.
+    """
+    kwargs.setdefault("work_group", ENV.default_work_group)
+    return pyathena.connect(schema_name=schema_name, **kwargs)
+
+
+async def connect_aio(schema_name: str = "default", **kwargs: Any) -> AioConnection:
+    """Connect to Athena with an ``AioConnection`` and the settings of the test environment.
+
+    Args:
+        schema_name: The schema name.
+        **kwargs: More connection arguments. Without ``work_group``, the
+            connection uses ``ENV.default_work_group``.
+
+    Returns:
+        The connection.
+    """
+    kwargs.setdefault("work_group", ENV.default_work_group)
+    return await pyathena.aio_connect(schema_name=schema_name, **kwargs)
+
+
+# The connection options that the engine helpers accept and add to the URL query.
+ENGINE_OPTIONS = frozenset(
+    {
+        "bucket_count",
+        "catalog_name",
+        "cluster",
+        "compression",
+        "duration_seconds",
+        "file_format",
+        "glue_metadata_fallback",
+        "kill_on_interrupt",
+        "partition",
+        "poll_interval",
+        "result_reuse_enable",
+        "result_reuse_minutes",
+        "row_format",
+        "serdeproperties",
+        "tblproperties",
+        "unload",
+        "verify",
+    }
+)
+
+
+def _engine_url(driver: str, options: dict[str, Any]) -> URL:
+    """Build the URL of an engine helper from ``SQLALCHEMY_CONNECTION_STRING``.
+
+    Args:
+        driver: The driver, such as ``rest`` or ``aiopandas``.
+        options: Connection options from ``ENGINE_OPTIONS``, with plain values
+            that the URL query encodes, such as ``"col_1,col_2"``.
+
+    Returns:
+        The URL of ``ENV.schema``, with the options added to its query.
+
+    Raises:
+        TypeError: If an option is not in ``ENGINE_OPTIONS``.
+    """
+    if unknown := sorted(options.keys() - ENGINE_OPTIONS):
+        raise TypeError(f"Unknown engine options: {', '.join(unknown)}")
+    url = make_url(
+        SQLALCHEMY_CONNECTION_STRING.format(
+            region_name=ENV.region_name,
+            schema_name=ENV.schema,
+            s3_staging_dir=ENV.s3_staging_dir,
+            location=ENV.s3_staging_dir,
+        )
+    )
+    return url.set(drivername=f"awsathena+{driver}").update_query_dict(
+        {key: str(value) for key, value in options.items()}
+    )
+
+
+def create_test_engine(driver: str = "rest", **options: Any) -> Engine:
+    """Create an engine for ``ENV.schema`` with the settings of the test environment.
+
+    Args:
+        driver: The driver, such as ``rest`` or ``pandas``.
+        **options: Connection options from ``ENGINE_OPTIONS``.
+
+    Returns:
+        The engine.
+
+    Raises:
+        TypeError: If an option is not in ``ENGINE_OPTIONS``.
+    """
+    return create_engine(_engine_url(driver, options))
+
+
+def create_async_test_engine(driver: str = "aiorest", **options: Any) -> AsyncEngine:
+    """Create an async engine for ``ENV.schema`` with the settings of the test environment.
+
+    Args:
+        driver: The driver, such as ``aiorest`` or ``aiopandas``.
+        **options: Connection options from ``ENGINE_OPTIONS``.
+
+    Returns:
+        The engine.
+
+    Raises:
+        TypeError: If an option is not in ``ENGINE_OPTIONS``.
+    """
+    return create_async_engine(_engine_url(driver, options))
 
 
 def placeholder_connection(connection_class=Connection, **kwargs):

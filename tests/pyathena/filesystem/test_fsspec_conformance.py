@@ -17,7 +17,7 @@ import pytest
 from pyathena.filesystem.s3_async import AioS3FileSystem
 from pyathena.fs import s3_filesystem
 from tests import ENV
-from tests.pyathena.conftest import connect
+from tests.pyathena.util import connect
 
 
 class S3Fixtures(abstract.AbstractFixtures):
