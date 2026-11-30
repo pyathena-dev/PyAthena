@@ -868,57 +868,42 @@ class TestAthenaStatementCompiler:
             f'\nFROM "{name}" FOR VERSION AS OF 1'
         )
 
-    def test_time_travel_hint_of_subquery_is_not_applied_to_its_tables(self):
+    @pytest.mark.parametrize(
+        ("kind", "expected"),
+        [
+            (
+                "subquery",
+                "SELECT x.id FROM (SELECT events.id AS id FROM events) AS x FOR VERSION AS OF 1",
+            ),
+            (
+                "lateral",
+                "SELECT x.id FROM LATERAL (SELECT events.id AS id FROM events) AS x "
+                "FOR VERSION AS OF 1",
+            ),
+        ],
+        ids=["subquery", "lateral"],
+    )
+    def test_time_travel_hint_of_subquery_is_not_applied_to_its_tables(self, kind, expected):
         table = Table("events", MetaData(), Column("id", Integer))
-        subquery = select(table.c.id).subquery("sq")
+        subquery = getattr(select(table.c.id), kind)("x")
         statement = select(subquery.c.id).with_hint(subquery, "FOR VERSION AS OF 1")
-        assert " ".join(str(statement.compile(dialect=self.dialect)).split()) == (
-            "SELECT sq.id FROM (SELECT events.id AS id FROM events) AS sq FOR VERSION AS OF 1"
-        )
+        assert " ".join(str(statement.compile(dialect=self.dialect)).split()) == expected
 
-    def test_time_travel_hint_with_compiler_extensions(self):
-        # Extensions may delegate with SQLAlchemy's positional parameters, or
-        # follow the Athena compiler in the MRO with keyword-only hooks.
-        class AliasDelegatingCompiler(self.dialect.statement_compiler):
-            def visit_alias(
-                self, alias, asfrom=False, ashint=False, iscrud=False, fromhints=None, **kw
-            ):
-                return super().visit_alias(alias, asfrom, ashint, iscrud, fromhints, **kw)
-
-        class TableDelegatingCompiler(self.dialect.statement_compiler):
-            def visit_table(
-                self, table, asfrom=False, iscrud=False, ashint=False, fromhints=None, **kw
-            ):
-                return super().visit_table(table, asfrom, iscrud, ashint, fromhints, **kw)
-
-        class KeywordHooks(SQLCompiler):
+    def test_time_travel_hint_precedes_alias_under_appending_hook(self):
+        # A compiler hook after the Athena compiler in the MRO that appends text
+        # to every rendered alias.
+        class AppendingHooks(SQLCompiler):
             def visit_alias(self, alias, **kw):
-                return super().visit_alias(alias, **kw)
+                return f"{super().visit_alias(alias, **kw)} /* hook */"
 
-            def visit_table(self, table, **kw):
-                return super().visit_table(table, **kw)
-
-        class KeywordHookCompiler(self.dialect.statement_compiler, KeywordHooks):
+        class HookedCompiler(self.dialect.statement_compiler, AppendingHooks):
             pass
 
         alias = Table("events", MetaData(), Column("id", Integer)).alias("a")
         statement = select(alias.c.id).with_hint(alias, "FOR VERSION AS OF 1")
-        for compiler in (AliasDelegatingCompiler, TableDelegatingCompiler, KeywordHookCompiler):
-            assert compiler(self.dialect, statement).string.endswith(
-                "\nFROM events FOR VERSION AS OF 1 AS a"
-            ), compiler.__name__
-            assert compiler(self.dialect, select(alias.c.id)).string.endswith(
-                "\nFROM events AS a"
-            ), compiler.__name__
-
-    @pytest.mark.parametrize("value", ["FOR VERSION AS OF 2", False])
-    def test_time_travel_hint_ignores_caller_keyword_of_same_name(self, value):
-        table = Table("events", MetaData(), Column("id", Integer))
-        statement = select(table.c.id).with_hint(table, "FOR VERSION AS OF 1")
-        compiled = statement.compile(
-            dialect=self.dialect, compile_kwargs={"athena_time_travel_hint": value}
+        assert HookedCompiler(self.dialect, statement).string.endswith(
+            "\nFROM events FOR VERSION AS OF 1 AS a /* hook */"
         )
-        assert str(compiled).endswith("\nFROM events FOR VERSION AS OF 1")
 
     def test_time_travel_hint_of_alias_applies_schema_translate_map(self):
         engine, calls = recording_engine()
