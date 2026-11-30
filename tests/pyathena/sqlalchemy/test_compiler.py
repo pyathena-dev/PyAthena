@@ -84,6 +84,44 @@ DIFFICULT_PARAMETER_NAMES = [
 ]
 
 
+class _StrProxy:
+    """A proxy of a string that isinstance() takes for a str, as Werkzeug's LocalProxy."""
+
+    def __init__(self, value):
+        self._value = value
+
+    @property
+    def __class__(self):
+        return str
+
+    def __getattr__(self, name):
+        return getattr(self._value, name)
+
+    def __str__(self):
+        return self._value
+
+    def __hash__(self):
+        return hash(self._value)
+
+    def __eq__(self, other):
+        return self._value == other
+
+    def __getitem__(self, index):
+        return self._value[index]
+
+    def __len__(self):
+        return len(self._value)
+
+    def __iter__(self):
+        return iter(self._value)
+
+    def __add__(self, other):
+        return self._value + other
+
+    def __radd__(self, other):
+        return other + self._value
+
+
 class _VersionHint(str, Enum):
     VERSION = "FOR VERSION AS OF 1"
 
@@ -961,13 +999,16 @@ class TestAthenaStatementCompiler:
         )
         assert compiler.string.endswith(f"\nFROM {rendering} FOR VERSION AS OF 1")
 
-    def test_time_travel_hint_of_hooked_table_keeps_quoting_cache(self):
-        # A compiler hook that renders a table named by a UserString. Quoting
-        # that name to compare it would cache the UserString in the identifier
-        # preparer, which then returns it for the table named "events".
+    @pytest.mark.parametrize(
+        "name", [UserString("events"), _StrProxy("events")], ids=["user_string", "str_proxy"]
+    )
+    def test_time_travel_hint_of_hooked_table_keeps_quoting_cache(self, name):
+        # A compiler hook that renders a table whose name is not a str. Quoting
+        # that name to compare it would cache it in the identifier preparer,
+        # which then returns it for the table named "events".
         class RenamingHooks(SQLCompiler):
             def visit_table(self, table, asfrom=False, iscrud=False, fromhints=None, **kw):
-                if not isinstance(table.name, UserString):
+                if type(table.name) is str:
                     return super().visit_table(
                         table, asfrom=asfrom, iscrud=iscrud, fromhints=fromhints, **kw
                     )
@@ -981,7 +1022,7 @@ class TestAthenaStatementCompiler:
         class HookedCompiler(dialect.statement_compiler, RenamingHooks):
             pass
 
-        hooked = table(UserString("events"), column("id"))
+        hooked = table(name, column("id"))
         statement = (
             select(literal_column("1"))
             .select_from(hooked, table("events", column("id")))
