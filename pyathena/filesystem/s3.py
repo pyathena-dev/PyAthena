@@ -3899,7 +3899,9 @@ class S3FileSystem(AbstractFileSystem):
                 for name, result in zip(plan.annotations, mapped.results, strict=True):
                     if isinstance(result, BaseException):
                         failures.setdefault(name, result)
-                mapped.results.clear()
+                # Not kept by this frame, which the traceback of the error
+                # keeps.
+                del mapped, result
             # Also without annotations, so that a committed copy reports the
             # stop whatever annotations its source has.
             raise_if_stopped(f"finish the copy to {plan.destination.uri}, which is committed")

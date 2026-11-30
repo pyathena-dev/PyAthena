@@ -53,6 +53,7 @@ from pyathena.filesystem.s3_retry import (
     RetryPolicy,
     S3RetryConfig,
     _PolicyT,
+    raise_if_stopped,
     retry_api_call,
     unstoppable_retries,
     with_exceptions,
@@ -1297,6 +1298,8 @@ class S3Core:
             # Directory buckets do not support GetObjectTagging, and their
             # objects have no tags.
             if not source.is_directory_bucket:
+                # A stop during an earlier lookup sends no further one.
+                raise_if_stopped(f"read the tags of {source.uri}")
                 tags = source_core.get_object_tagging(source)
                 if tags:
                     request.update({"Tagging": urlencode(tags)})
@@ -1310,13 +1313,15 @@ class S3Core:
         ranges = tuple(self.part_ranges(head.content_length, block_size))
         # The annotations are listed before the caller writes anything, so
         # that a missing permission fails first.
-        annotations = (
-            tuple(source_core.list_object_annotations(source))
-            if annotation_directive == "COPY"
+        annotations: tuple[str, ...] = ()
+        if (
+            annotation_directive == "COPY"
             and "CopySourceSSECustomerAlgorithm" not in given
             and not source.is_directory_bucket
-            else ()
-        )
+        ):
+            # A stop during an earlier lookup sends no further one.
+            raise_if_stopped(f"list the annotations of {source.uri}")
+            annotations = tuple(source_core.list_object_annotations(source))
         part_params = self.operation_params("upload_part_copy", params)
         if (
             source.version_id in (None, "null")

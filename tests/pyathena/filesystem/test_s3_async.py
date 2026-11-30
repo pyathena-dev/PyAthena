@@ -1687,6 +1687,41 @@ class TestAioS3FileSystem:
         shutdown_bounded(fs._thread_pool)
         copy_file.assert_not_called()
 
+    def test_transaction_write_interrupted_is_not_committed(self):
+        # GH-1520: an interrupt, such as KeyboardInterrupt, that reaches a
+        # write of a transaction while it waits keeps its file out of the
+        # transaction, as a cancellation does, so that a caller that handles
+        # the interrupt and ends the transaction does not commit the file
+        # before the stopped write discards it.
+        fs = AioS3FileSystem(client=mock_client(), skip_instance_cache=True)
+        file = mock.MagicMock()
+        fs._open = mock.MagicMock(return_value=file)
+        opened, release = threading.Event(), threading.Event()
+
+        def write(open_file):
+            open_file("bucket/key", "wb")
+            opened.set()
+            release.wait(EVENT_TIMEOUT)
+
+        submit = fs._thread_pool.submit
+
+        async def interrupted_run(fn, /, *args, **kwargs):
+            # The write runs, and the wait for it is interrupted once its file
+            # has joined the transaction, while the write still runs.
+            submit(fn, *args, **kwargs)
+            await asyncio.to_thread(opened.wait, EVENT_TIMEOUT)
+            raise KeyboardInterrupt
+
+        fs._thread_pool.run = interrupted_run
+        try:
+            with fs.transaction:
+                with pytest.raises(KeyboardInterrupt):
+                    asyncio.run(fs._write_in_transaction(write))
+                assert file not in fs.transaction.files
+        finally:
+            release.set()
+        file.commit.assert_not_called()
+
     @pytest.mark.asyncio
     async def test_copy_cancelled_during_lookup_sends_no_further_request(self):
         # GH-1520: a copy cancelled while it looks up its source, whose size

@@ -466,7 +466,16 @@ class TestS3WriteSession:
             poll_until(lambda: requests.parts == [1], "part 1 did not start")
             # Waits for the thread that part 1 holds.
             session.submit_part(2, b"efgh")
-            threading.Timer(0.1, stop.set).start()
+            waiting = threading.Event()
+            wait = session._changed.wait
+
+            def wait_for_parts(timeout=None):
+                waiting.set()
+                return wait(timeout)
+
+            session._changed.wait = wait_for_parts
+            # Stops once the completion waits for the parts.
+            threading.Thread(target=lambda: (waiting.wait(5), stop.set()), daemon=True).start()
             try:
                 with pytest.raises(CancelledError):
                     session.complete()

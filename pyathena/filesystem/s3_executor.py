@@ -637,10 +637,11 @@ class S3Executor(metaclass=ABCMeta):
         :func:`~pyathena.filesystem.s3_retry.raise_if_stopped`); the task waits
         for the call to end before it re-raises the cancellation, also when the
         event loop shuts down with ``asyncio.run()``. A repeated cancellation
-        stops that wait, and the call then ends in the executor. An interrupt
-        of the waiting thread, such as ``KeyboardInterrupt``, cancels a call
-        that has not started and stops a running one as a cancellation does,
-        and is raised without the wait.
+        stops that wait, and the call then ends in the executor. An interrupt,
+        such as ``KeyboardInterrupt``, raised in the waiting task cancels a
+        call that has not started and stops a running one as a cancellation
+        does, and is raised without the wait; one that interrupts the event
+        loop outside the task leaves the call to the executor.
 
         Args:
             fn: The blocking callable.

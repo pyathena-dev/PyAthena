@@ -367,7 +367,8 @@ copy aborts the multipart upload. So does a stop of an enclosing batch, or the
 cancellation of an `AioS3FileSystem` copy, including one by the shutdown of the event
 loop at the end of `asyncio.run()`, unless the CompleteMultipartUpload request has been
 sent, and so does an interrupt of the thread that runs the copy, such as Ctrl+C, also
-during that request or its retries. A CreateMultipartUpload request and the part copies
+during that request or its retries, unless S3 has already completed the upload, which
+then stays committed without its annotations. A CreateMultipartUpload request and the part copies
 in flight finish first, without a further attempt, and the requests that have not been
 sent are not sent. A CompleteMultipartUpload request that has been sent when a stop or
 a cancellation arrives finishes first, with its retries, as the commit of a file does. A further interrupt while the CreateMultipartUpload request
