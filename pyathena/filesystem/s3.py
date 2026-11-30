@@ -2403,6 +2403,13 @@ class S3FileSystem(AbstractFileSystem):
         one set of requests per bucket. A path with a version ID deletes that
         version without expansion.
 
+        Unlike the other batch operations, ``rm`` sends every DeleteObjects
+        request, also after another has failed, and raises once all of them
+        have ended: the first exception that a request raised, in the order
+        of the requests, with a note that lists the objects that S3 reported
+        as not deleted, or else an ``OSError`` that lists them. An interrupt
+        cancels the requests that have not started.
+
         Args:
             path: S3 path (s3://bucket/key) or list of paths to delete.
             recursive: Whether to delete all objects below the paths.
@@ -3193,9 +3200,10 @@ class S3FileSystem(AbstractFileSystem):
                 list.
             recursive: Whether to copy the directories with their contents.
             maxdepth: Maximum depth of a recursive copy.
-            on_error: ``"raise"`` or ``"ignore"`` for a missing source; by
-                default ``"ignore"`` with ``recursive`` and ``"raise"``
-                otherwise.
+            on_error: ``"ignore"`` to skip a missing source; any other value
+                raises its ``FileNotFoundError``, as in fsspec's
+                ``AsyncFileSystem._copy()``. By default ``"ignore"`` with
+                ``recursive`` and ``"raise"`` otherwise.
             batch_size: Number of copies to run at the same time. By default
                 the ``batch_size`` of the filesystem; None or -1 there is
                 ``max_workers``. With ``n`` copies at once, the smaller of
@@ -3238,7 +3246,7 @@ class S3FileSystem(AbstractFileSystem):
             copy_pair,
             pairs,
             concurrency,
-            counts=None if on_error == "raise" else lambda e: not isinstance(e, FileNotFoundError),
+            counts=None if on_error != "ignore" else lambda e: not isinstance(e, FileNotFoundError),
         )
 
     def get(
@@ -3947,31 +3955,32 @@ class S3FileSystem(AbstractFileSystem):
     def pipe(self, path, value=None, batch_size=None, **kwargs) -> None:
         """Write bytes into one or more paths.
 
-        As fsspec's ``pipe()``, except that the values of a dict are written
-        in parallel with ``pipe_file()``, as ``copy()`` copies its files.
+        As fsspec's ``pipe()``, except that the values of a mapping are
+        written in parallel with ``pipe_file()``, as ``copy()`` copies its
+        files. As in fsspec's ``AsyncFileSystem._pipe()``, the mapping may be
+        any object other than a string with an ``items()`` method, such as a
+        ``dict`` or a ``types.MappingProxyType``.
 
         Args:
-            path: S3 path to write ``value`` to, or a dict of the values to
-                write by path.
-            value: The bytes to write to a single path; ignored with a dict.
+            path: S3 path to write ``value`` to, or a mapping of the values
+                to write by path.
+            value: The bytes to write to a single path; ignored with a
+                mapping.
             batch_size: Number of writes to run at the same time, as in
                 ``copy()``.
             **kwargs: Additional parameters passed to ``pipe_file()``.
 
         Raises:
-            ValueError: If ``path`` is neither a string nor a dict, two paths
-                of a dict name the same object, or ``batch_size`` is neither
-                positive, -1, nor None.
+            ValueError: If ``path`` is neither a path nor a mapping, two paths
+                of a mapping name the same object, or ``batch_size`` is
+                neither positive, -1, nor None.
         """
-        if not isinstance(path, dict):
-            path = stringify_path(path)
         limit = self._batch_limit(batch_size)
-        if isinstance(path, str):
-            self.pipe_file(self._strip_protocol(path), value, **kwargs)
+        items, mapping = self._pipe_items(path, value)
+        if not mapping:
+            # A single path, which is written without a batch.
+            self.pipe_file(self._strip_protocol(items[0][0]), value, **kwargs)
             return
-        if not isinstance(path, dict):
-            raise ValueError("path must be str or dict")
-        items = self._pipe_items(path)
         if not items:
             return
         concurrency = min(limit, len(items))
@@ -3987,22 +3996,34 @@ class S3FileSystem(AbstractFileSystem):
 
         self._run_batch(pipe_item, items, concurrency)
 
-    def _pipe_items(self, values: Mapping[Any, Any]) -> list[tuple[str, Any]]:
-        """Return the paths and values of a ``pipe()`` of a dict, which are written in parallel.
+    def _pipe_items(self, path: Any, value: Any = None) -> tuple[list[tuple[str, Any]], bool]:
+        """Return the paths and values that ``pipe()`` writes.
 
         Args:
-            values: The values to write by path.
+            path: The ``path`` argument of ``pipe()``: a mapping of the
+                values by path, which is any object other than a string with
+                an ``items()`` method, or a single path, a string or an
+                ``os.PathLike`` object.
+            value: The value of a single path.
 
         Returns:
-            The paths without the protocol, and their values.
+            The paths and their values, those of a mapping without the
+            protocol and a single path as a string as it is given; and
+            whether ``path`` is a mapping.
 
         Raises:
-            ValueError: If two paths name the same object.
+            ValueError: If ``path`` is neither a path nor a mapping, or two
+                paths of a mapping name the same object.
         """
-        items = [(self._strip_protocol(k), v) for k, v in values.items()]
+        if isinstance(path, str) or not callable(getattr(path, "items", None)):
+            path = stringify_path(path)
+            if not isinstance(path, str):
+                raise ValueError("path must be a str or a mapping")
+            return [(path, value)], False
+        items = [(self._strip_protocol(k), v) for k, v in path.items()]
         if len({k for k, _ in items}) != len(items):
             raise ValueError("Cannot pipe several values to the same destination.")
-        return items
+        return items, True
 
     def pipe_file(
         self,
@@ -4169,11 +4190,9 @@ class S3FileSystem(AbstractFileSystem):
             ValueError: If ``batch_size`` is neither positive, -1, nor None.
         """
         limit = self._batch_limit(batch_size)
-        targets = self._first_targets(self._expand_paths(path, recursive=recursive, **kwargs))
-        kwargs = self._get_read_kwargs(kwargs)
-        paths = list(targets)
-        if not (len(paths) > 1 or isinstance(path, list) or paths[0] != self._strip_protocol(path)):
-            return self.cat_file(targets[paths[0]], **kwargs)
+        targets, kwargs, by_name = self._cat_targets(path, recursive=recursive, **kwargs)
+        if not by_name:
+            return self.cat_file(next(iter(targets.values())), **kwargs)
         results: list[Any] | None = None
         contents: dict[str, Any] | None = None
         result = None
@@ -4181,11 +4200,11 @@ class S3FileSystem(AbstractFileSystem):
             results = self._run_batch(
                 functools.partial(self.cat_file, **kwargs),
                 list(targets.values()),
-                min(limit, len(paths)),
+                min(limit, len(targets)),
                 counts=None if on_error == "raise" else lambda e: False,
             ).results
             contents = {}
-            for p, result in zip(paths, results, strict=True):
+            for p, result in zip(targets, results, strict=True):
                 if on_error != "omit" or not isinstance(result, Exception):
                     contents[p] = result
             return contents
@@ -4195,9 +4214,10 @@ class S3FileSystem(AbstractFileSystem):
             contents = results = result = None
             raise
 
-    @staticmethod
-    def _first_targets(expanded: list[tuple[str, str | S3Path]]) -> dict[str, str | S3Path]:
-        """Return the first path that each name of an expansion names.
+    def _cat_targets(
+        self, path: Any, recursive: bool = False, **kwargs: Any
+    ) -> tuple[dict[str, str | S3Path], dict[str, Any], bool]:
+        """Expand the paths of a ``cat()`` and select the arguments of its reads.
 
         An explicit version and a listed key that ends in the same query
         share a name. The contents are returned by name, so a name is read
@@ -4205,16 +4225,65 @@ class S3FileSystem(AbstractFileSystem):
         caller passed.
 
         Args:
-            expanded: The names and the paths that they name, as
-                :meth:`_expand_paths` returns them.
+            path: S3 path, glob pattern, or list of them.
+            recursive: Whether to include the files below the directories.
+            **kwargs: The keyword arguments of ``cat()``, which are passed to
+                the expansion (see :meth:`_expand_paths`).
 
         Returns:
-            The paths by name, in the order of the names.
+            The first path that each name of the expansion names, by name in
+            the order of the names; the keyword arguments of the reads, which
+            leave out those of the expansion, such as ``prefix``, since they
+            are not sent with GetObject; and whether the contents are
+            returned by name, as they are unless ``path`` is a single path
+            that names only itself.
         """
         targets: dict[str, str | S3Path] = {}
-        for name, target in expanded:
+        for name, target in self._expand_paths(path, recursive=recursive, **kwargs):
             targets.setdefault(name, target)
-        return targets
+        by_name = (
+            len(targets) > 1
+            or isinstance(path, list)
+            or next(iter(targets)) != self._strip_protocol(path)
+        )
+        read_kwargs = {k: v for k, v in kwargs.items() if k not in _EXPANSION_KWARGS}
+        return targets, read_kwargs, by_name
+
+    @staticmethod
+    def _range_items(
+        paths: Any, starts: Any, ends: Any, max_gap: Any = None
+    ) -> list[tuple[Any, Any, Any]]:
+        """Return the path, start and end of each range that ``cat_ranges()`` reads.
+
+        As in fsspec's ``AsyncFileSystem._cat_ranges()``, a start or an end
+        that is not iterable is the same for every path; a sequence, such as
+        a list or a tuple, gives one for each path.
+
+        Args:
+            paths: The ``paths`` argument of ``cat_ranges()``.
+            starts: The ``starts`` argument of ``cat_ranges()``.
+            ends: The ``ends`` argument of ``cat_ranges()``.
+            max_gap: The ``max_gap`` argument of ``cat_ranges()``.
+
+        Returns:
+            The ranges, in the order of the paths.
+
+        Raises:
+            NotImplementedError: If ``max_gap`` is given.
+            TypeError: If ``paths`` is not a list.
+            ValueError: If the numbers of paths, starts, and ends differ.
+        """
+        if max_gap is not None:
+            raise NotImplementedError
+        if not isinstance(paths, list):
+            raise TypeError
+        if not isinstance(starts, Iterable):
+            starts = [starts] * len(paths)
+        if not isinstance(ends, Iterable):
+            ends = [ends] * len(paths)
+        if len(starts) != len(paths) or len(ends) != len(paths):
+            raise ValueError
+        return list(zip(paths, starts, ends, strict=True))
 
     def cat_ranges(
         self, paths, starts, ends, max_gap=None, on_error="return", batch_size=None, **kwargs
@@ -4222,14 +4291,18 @@ class S3FileSystem(AbstractFileSystem):
         """Read byte ranges of one or more paths.
 
         As fsspec's ``cat_ranges()``, except that the ranges are read in
-        parallel with ``cat_file()``, as ``copy()`` copies its files. Unless
-        ``on_error`` is ``"return"``, an error starts no further read and is
-        raised once the running reads have ended.
+        parallel with ``cat_file()``, as ``copy()`` copies its files, and
+        that, as in fsspec's ``AsyncFileSystem._cat_ranges()``, the starts or
+        the ends may be any sequence, such as a tuple. Unless ``on_error`` is
+        ``"return"``, an error starts no further read and is raised once the
+        running reads have ended.
 
         Args:
             paths: The S3 paths, one per range.
-            starts: The start offset of each range, or one for all of them.
-            ends: The end offset of each range, or one for all of them.
+            starts: The start offset of each range, as a list, a tuple, or
+                another sequence, or one for all of them.
+            ends: The end offset of each range, as the starts, or one for
+                all of them.
             max_gap: Not supported; must be None.
             on_error: ``"return"`` to return the error of a read in place of
                 its bytes; otherwise the error is raised.
@@ -4246,18 +4319,9 @@ class S3FileSystem(AbstractFileSystem):
             ValueError: If the numbers of paths, starts, and ends differ, or
                 if ``batch_size`` is neither positive, -1, nor None.
         """
-        if max_gap is not None:
-            raise NotImplementedError
-        if not isinstance(paths, list):
-            raise TypeError
-        if not isinstance(starts, list):
-            starts = [starts] * len(paths)
-        if not isinstance(ends, list):
-            ends = [ends] * len(paths)
-        if len(starts) != len(paths) or len(ends) != len(paths):
-            raise ValueError
+        items = self._range_items(paths, starts, ends, max_gap)
         limit = self._batch_limit(batch_size)
-        if not paths:
+        if not items:
             return []
 
         def cat_range(item: tuple[str, int | None, int | None]) -> bytes:
@@ -4275,8 +4339,8 @@ class S3FileSystem(AbstractFileSystem):
             list[bytes | Exception],
             self._run_batch(
                 cat_range,
-                list(zip(paths, starts, ends, strict=True)),
-                min(limit, len(paths)),
+                items,
+                min(limit, len(items)),
                 counts=None if on_error != "return" else lambda e: False,
             ).results,
         )
@@ -5363,21 +5427,6 @@ class S3FileSystem(AbstractFileSystem):
         """
         s3_path = path if isinstance(path, S3Path) else S3Path.parse(self._strip_protocol(path))
         return self._head_object(s3_path, refresh=True, lookup_kwargs=lookup_kwargs) is not None
-
-    @staticmethod
-    def _get_read_kwargs(kwargs: Mapping[str, Any]) -> dict[str, Any]:
-        """Select the keyword arguments of the reads of :meth:`cat`.
-
-        Those of the expansion of the paths, such as ``prefix``, are not
-        sent with GetObject.
-
-        Args:
-            kwargs: The keyword arguments to select from.
-
-        Returns:
-            The keyword arguments of ``cat_file()``.
-        """
-        return {k: v for k, v in kwargs.items() if k not in _EXPANSION_KWARGS}
 
     def _ls_from_cache(self, path: S3Path) -> list[S3Object] | S3Object | None:
         """Check the listing cache for a cached entry of the path.

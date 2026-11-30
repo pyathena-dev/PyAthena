@@ -369,27 +369,36 @@ call then ends in its thread. A copy invalidates the cached entries of its desti
 when it ends, also after that wait has stopped.
 
 `_cat()`, `_cat_ranges()`, `_pipe()`, `_put()`, `_get()`, `_copy()`, and `_mv()` run the
-coroutines of their objects as tasks, `batch_size` of them at a time as in fsspec.
-Cancelling one of them cancels those tasks and waits for them before the cancellation
-is raised, also when the shutdown of the event loop cancels them together with the
-coroutine.
+coroutines of their objects as tasks, at most `batch_size` at a time, with the failure
+policy of the batch operations of `S3FileSystem` (see {ref}`filesystem`): a failure,
+other than an error that `on_error` keeps, starts no further task, cancels the running
+ones, and is raised once they have ended. The coroutine of an object is created only
+when its task starts, and `_mv()` deletes nothing after a failed copy.
+Cancelling one of these coroutines cancels its tasks and waits for them before the
+cancellation is raised, also when the shutdown of the event loop cancels them together
+with the coroutine.
+`batch_size` has the meaning that it has for `S3FileSystem`: the `batch_size` of the
+method, else that of the filesystem, else `max_workers`; `-1` is `max_workers`, and `0`
+and other negative values raise `ValueError` before any request. fsspec's default batch
+sizes, such as `gather_batch_size` in its configuration, do not apply to these
+coroutines. The `batch_size` of `AioS3FileSystem` is that of its internal
+`S3FileSystem`; assigning it sets that one.
 As with `S3FileSystem`, each download of `_get()` gets `max(1, max_workers // n)` range
 reads, and each upload of `_put()`, write of `_pipe()`, and copy of `_copy()` and
 `_mv()` as many parts or part copies; a smaller `max_workers` given to the method is
-kept. `n` is the number of paired paths, or the batch size when it is smaller: the
-`batch_size` of the method, else that of the filesystem, else fsspec's default; `-1`
-counts every path. As in fsspec, an explicit `batch_size=None` of `_get()` takes
-fsspec's default instead of that of the filesystem. For `_put()`, `n` counts the local
-files only.
+kept. `n` is the number of paired paths, or the batch size when it is smaller. For
+`_put()`, `n` counts the local files only.
+As with `S3FileSystem.cat()`, `_cat()` of a single path whose expansion names only that
+path raises the error of its read whatever `on_error` is; a list of one path returns a
+dictionary that holds the error with `on_error="return"`.
 Pairs of `_get()`, `_put()`, `_copy()`, and `_pipe()` whose result would depend on the
 order of the transfers raise `ValueError` before anything is transferred, as with
 `S3FileSystem` (see {ref}`filesystem`), and `_get()` with `outfile` writes the objects
 into it one after another, in order, with `n` = 1.
 A recursive `_put()` sends no request for the local directories. `_rm()` sends
-`batch_size` DeleteObjects requests at a time, `max_workers` by default and with `-1`; its
-`max_workers` argument is a deprecated alias of `batch_size`. The `batch_size` argument
-of `AioS3FileSystem`, fsspec's batch size of these coroutines, does not apply to `_rm()`,
-which follows a `batch_size` in fsspec's configuration for the `s3` or `s3a` protocol.
+`batch_size` DeleteObjects requests at a time, as `S3FileSystem.rm()` does; its
+`max_workers` argument is a deprecated alias of `batch_size`. Like `S3FileSystem.rm()`,
+it sends every request, also after one fails, and raises once they have ended.
 
 ### Executor strategy
 

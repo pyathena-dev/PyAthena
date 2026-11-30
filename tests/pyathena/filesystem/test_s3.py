@@ -27,11 +27,12 @@ import warnings
 import weakref
 import zlib
 from base64 import b64encode
+from collections import UserDict
 from concurrent.futures import CancelledError, Future, ThreadPoolExecutor, wait
 from datetime import UTC, datetime
 from itertools import chain
 from pathlib import Path
-from types import SimpleNamespace
+from types import MappingProxyType, SimpleNamespace
 from unittest import mock
 from zlib import crc32
 
@@ -5270,6 +5271,24 @@ class TestS3FileSystem:
         with pytest.raises(PermissionError):
             self._batch(fs, "copy", 3, on_error="ignore", batch_size=1)
 
+    def test_copy_on_error_other_value_raises_missing_source(self):
+        # GH-1456 (B5): only on_error="ignore" skips a missing source; another
+        # value, such as "omit", raises it and starts no further copy, as in
+        # fsspec's AsyncFileSystem._copy() and AioS3FileSystem. It used to
+        # skip it, as in fsspec's AbstractFileSystem.copy().
+        fs = self._make_fs()
+        copied = []
+
+        def cp_file(path1, path2, **kwargs):
+            if path1 == "s3://bucket/src/0":
+                raise FileNotFoundError(path1)
+            copied.append(path1)
+
+        fs.cp_file = cp_file
+        with pytest.raises(FileNotFoundError):
+            self._batch(fs, "copy", 2, on_error="omit", batch_size=1)
+        assert copied == []
+
     def test_mv_deletes_nothing_after_a_failed_copy(self):
         # GH-1322 (O3): mv() deletes once every copy has succeeded, also
         # when another copy ends after the failure.
@@ -5771,6 +5790,42 @@ class TestS3FileSystem:
         else:
             with pytest.raises(PermissionError):
                 self._batch(fs, "cat_ranges", 2, on_error=on_error)
+
+    def test_cat_ranges_iterable_offsets(self):
+        # GH-1456 (B7): as in fsspec's AsyncFileSystem._cat_ranges() and
+        # AioS3FileSystem, the starts and the ends may be any iterable, such
+        # as tuples, with one offset per path. A tuple used to be taken as
+        # the offset of every range, whose reads failed.
+        fs = self._make_fs()
+        reads = []
+
+        def cat_file(path, start, end, **kwargs):
+            reads.append((path, start, end))
+            return b"x"
+
+        fs.cat_file = cat_file
+        assert fs.cat_ranges(["s3://bucket/a", "s3://bucket/b"], (0, 1), (2, 3), batch_size=1) == [
+            b"x",
+            b"x",
+        ]
+        assert reads == [("s3://bucket/a", 0, 2), ("s3://bucket/b", 1, 3)]
+
+    @pytest.mark.parametrize("kind", ["mapping-proxy", "user-dict", "items"])
+    def test_pipe_mapping(self, kind):
+        # GH-1456 (B7): as in fsspec's AsyncFileSystem._pipe() and
+        # AioS3FileSystem, pipe() writes the items of any object other than a
+        # string with an items() method. Only a dict used to be accepted.
+        fs = self._make_fs()
+        written = []
+        fs.pipe_file = lambda path, value, **kwargs: written.append((path, value))
+        values = {"s3://bucket/a": b"1", "s3://bucket/b": b"2"}
+        mappings = {
+            "mapping-proxy": lambda: MappingProxyType(values),
+            "user-dict": lambda: UserDict(values),
+            "items": lambda: SimpleNamespace(items=values.items),
+        }
+        fs.pipe(mappings[kind](), batch_size=1)
+        assert written == [("bucket/a", b"1"), ("bucket/b", b"2")]
 
     def test_copy_in_place_does_not_conflict(self):
         # GH-1322: a pair whose destination is its own source rewrites the
