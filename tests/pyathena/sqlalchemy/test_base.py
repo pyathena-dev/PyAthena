@@ -5,7 +5,7 @@ import runpy
 import textwrap
 import uuid
 import weakref
-from datetime import date, datetime
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
@@ -53,13 +53,16 @@ from pyathena.util import RetryConfig
 from tests import ENV
 from tests.pyathena.util import (
     DIALECT_EXECUTE_STATEMENTS,
+    STSResponder,
     answered_requests,
     binary_columns,
     decorated,
     executed_sql,
     placeholder_connection,
+    record_client_arguments,
     recording_engine,
     started_queries,
+    sts_credentials,
     throttle_metadata_api,
 )
 
@@ -2339,6 +2342,40 @@ class TestSQLAlchemyAthena:
         assert connection.result_reuse_enable is True
         assert connection.poll_interval == 0.5
         assert connection.result_reuse_minutes == 10
+
+    def test_url_options_reach_sts_and_clients(self, offline_aws_config, monkeypatch):
+        # The URL values are strings: an unconverted "false" would be taken as a
+        # CA bundle path, and "1800" would not reach STS as the duration.
+        sts = STSResponder([sts_credentials("ASIAROLE", datetime.now(UTC) + timedelta(hours=1))])
+        created = record_client_arguments(monkeypatch, "verify")
+        url = sqlalchemy.engine.URL.create(
+            "awsathena+rest",
+            username="access_key",
+            password="secret_key",
+            host="athena.us-east-1.amazonaws.com",
+            port=443,
+            database="default",
+            query={
+                "s3_staging_dir": "s3://bucket/path/",
+                "role_arn": "arn:aws:iam::123456789012:role/role",
+                "duration_seconds": "1800",
+                "verify": "false",
+            },
+        )
+        engine = create_engine(url, connect_args={"botocore_session": sts.botocore_session})
+        try:
+            with engine.connect():
+                pass
+        finally:
+            engine.dispose()
+
+        assert [(r["Action"], r["DurationSeconds"]) for r in sts.requests] == [
+            ("AssumeRole", "1800")
+        ]
+        assert {name: created.get(name) for name in ("sts", "athena")} == {
+            "sts": {"verify": False},
+            "athena": {"verify": False},
+        }
 
     def test_datetime_microseconds_through_casts(self, engine):
         engine, conn = engine
