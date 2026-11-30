@@ -1312,6 +1312,7 @@ Decimal partial updates require a declared `Numeric` precision, including SQL-ex
 Validation can raise `CompileError` during compilation, `StatementError` during binding, or `DBAPIError` from Athena; the exception class can differ when a compiled statement is reused.
 Only `step=None` and `step=1` are supported, and only the final component of a nested update path may be a slice.
 PyAthena rejects multiple partial assignments to the same array column, or a partial assignment combined with a whole-column assignment to that column.
+When one element or slice expression object is passed more than once to `ordered_values()`, SQLAlchemy 2.1 keeps only the last value for that expression, and the rules above apply to the assignments that remain; with SQLAlchemy 2.0, PyAthena raises `CompileError`.
 Use one whole-array expression when an update needs several changes to the same array.
 Partial updates can evaluate indices, boundaries, and replacement SQL expressions more than once; use deterministic expressions.
 
