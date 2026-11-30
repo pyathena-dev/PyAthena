@@ -711,8 +711,9 @@ class S3WriteSession:
         PutObject request of ``body``; None or empty bytes send no body of
         their own, as with :meth:`S3Core.put_object`, which writes an empty
         object unless the parameters of the PutObject request give ``Body``:
-        the prepared parameters of ``put_object``, if any, or else
-        ``request_kwargs``, and the ``request_kwargs`` of the core.
+        the prepared parameters of ``put_object``, which, if the session has
+        them, also as an empty mapping, replace ``request_kwargs``, and the
+        ``request_kwargs`` of the core.
         A write that started one is committed by completing it, once its
         part requests have settled: the first failure among them is raised
         without waiting for the others. A failed or interrupted commit leaves

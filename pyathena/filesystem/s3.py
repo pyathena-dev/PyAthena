@@ -5926,7 +5926,7 @@ class S3FileTarget:
         )
 
     def iter_append_copies(
-        self, core: S3Core, session: S3WriteSession
+        self, session: S3WriteSession
     ) -> Iterator[tuple[int, tuple[int, int] | None]]:
         """Plan the part copies of the appended object, which lead the multipart upload.
 
@@ -5935,8 +5935,8 @@ class S3FileTarget:
         ``append_data`` is rewritten from the buffer of the file instead.
 
         Args:
-            core: The core of the filesystem, which limits the parts.
-            session: The session of the write, which numbers the parts.
+            session: The session of the write, which plans and numbers the
+                parts.
 
         Yields:
             The part number and the source range of each copy, with an
@@ -5944,8 +5944,10 @@ class S3FileTarget:
             whole. Nothing if no object is appended.
         """
         size = self.appended.get("size", 0) if self.appended is not None else 0
-        whole_source = size <= core.MULTIPART_UPLOAD_MAX_PART_SIZE
-        for part_number, range_ in session.iter_copy_parts(size):
+        parts = list(session.iter_copy_parts(size))
+        # An object planned as one part is copied whole.
+        whole_source = len(parts) == 1
+        for part_number, range_ in parts:
             yield part_number, None if whole_source else range_
 
     def commit(
@@ -6718,9 +6720,7 @@ class S3File(AbstractBufferedFile):
                 if self.append_block:
                     # Copies the object looked up when opening, on which the
                     # part copies are conditional.
-                    for part_number, range_ in self._target.iter_append_copies(
-                        self.fs.core, session
-                    ):
+                    for part_number, range_ in self._target.iter_append_copies(session):
                         # The part copies count toward max_workers, as the
                         # parts do.
                         session.wait_ready()

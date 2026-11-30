@@ -12226,6 +12226,41 @@ class TestS3FileTarget:
                 max_workers=1,
             )
 
+    @pytest.mark.parametrize(("size", "whole"), [(4, True), (8, True), (9, False)])
+    def test_iter_append_copies(self, size, whole):
+        # GH-1455: an appended object up to the maximum part size is copied
+        # whole, without a range; a larger one is copied in ranges that
+        # cover it.
+        fs = S3FileSystem(
+            key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
+        )
+        fs.core.MULTIPART_UPLOAD_MIN_PART_SIZE = 4
+        fs.core.MULTIPART_UPLOAD_MAX_PART_SIZE = 8
+        target = S3FileTarget(
+            path="bucket/key",
+            bucket="bucket",
+            key="key",
+            version_id=None,
+            request_kwargs={},
+            appended=S3Object(
+                init={"ContentLength": size},
+                type=S3ObjectType.S3_OBJECT_TYPE_FILE,
+                bucket="bucket",
+                key="key",
+            ),
+        )
+        session = target.write_session(fs.core, mock.MagicMock(), block_size=4, max_workers=1)
+        copies = list(target.iter_append_copies(session))
+        if whole:
+            assert copies == [(1, None)]
+        else:
+            assert [number for number, _ in copies] == list(range(1, len(copies) + 1))
+            assert len(copies) > 1
+            ranges = [range_ for _, range_ in copies]
+            assert ranges[0][0] == 0
+            assert ranges[-1][1] == size
+            assert all(a[1] == b[0] for a, b in itertools.pairwise(ranges))
+
     def test_commit_withdraws_a_reservation_that_it_did_not_take(self):
         # GH-1455: a commit that fails before the session takes the reserved
         # commit, such as on a closed buffer, withdraws the reservation, so

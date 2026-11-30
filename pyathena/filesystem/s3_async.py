@@ -3236,9 +3236,7 @@ class AioS3StreamedFile(AbstractAsyncStreamedFile):
                 session.check()
                 self.fs._invalidate_upload_listings(path)
                 if self.append_block:
-                    for part_number, range_ in self._target.iter_append_copies(
-                        self.fs.core, session
-                    ):
+                    for part_number, range_ in self._target.iter_append_copies(session):
                         # The part copies count toward max_workers, as the
                         # parts do.
                         await self._wait_ready()

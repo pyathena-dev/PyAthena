@@ -1128,7 +1128,7 @@ with S3ThreadPool(max_workers=4) as executor:
         raise
 ```
 
-`start()` creates the multipart upload, which needs at least one part before `commit()`; without it, `commit(body)` writes `body` with PutObject, and `None` or empty bytes send no body of their own, as with `S3Core.put_object()`, so a `Body` among the parameters of that PutObject request is sent instead: the prepared parameters of `put_object`, if any, or else the `request_kwargs` of the session, and those of the core.
+`start()` creates the multipart upload, which needs at least one part before `commit()`; without it, `commit(body)` writes `body` with PutObject, and `None` or empty bytes send no body of their own, as with `S3Core.put_object()`, so a `Body` among the parameters of that PutObject request is sent instead: the prepared parameters of `put_object`, which replace the `request_kwargs` of the session when the session has them, also as an empty mapping, and the `request_kwargs` of the core.
 After `start()`, `commit()` completes the upload once its parts have been uploaded, and rejects a non-empty `body`.
 A successful commit returns its result again without another request.
 `ready()` returns a future, and `wait_ready()` blocks, until another part may be submitted.
