@@ -1745,7 +1745,7 @@ class TestAioS3FileSystem:
             # the pool refuses further calls.
             pool.submit(fn, *args, **kwargs).result(EVENT_TIMEOUT)
             assert file in fs.transaction.files
-            pool.submit = mock.MagicMock(side_effect=RuntimeError("shut down"))
+            pool.submit = mock.MagicMock(side_effect=RuntimeError("refused discard 1520"))
             raise KeyboardInterrupt
 
         pool.run = interrupted_run
@@ -1756,7 +1756,7 @@ class TestAioS3FileSystem:
             ):
                 asyncio.run(fs._write_in_transaction(write))
             assert file not in fs.transaction.files
-        assert "shut down" in caplog.text
+        assert "refused discard 1520" in caplog.text
         # Scheduled once, and not attempted otherwise.
         pool.submit.assert_called_once()
         file.commit.assert_not_called()
