@@ -1443,21 +1443,20 @@ class TestCursor:
 
     def test_execute_merges_options_once(self, offline_connection):
         """GH-1506: the options of execute() are merged once, as in every cursor."""
-        merges = []
 
         @dataclasses.dataclass(frozen=True)
-        class CountingOptions(ExecuteOptions):
+        class RoutedOptions(ExecuteOptions):
             def merge(self, **overrides):
-                merges.append(overrides)
-                return super().merge(**overrides)
+                merged = super().merge(**overrides)
+                return dataclasses.replace(merged, work_group=f"{merged.work_group}-routed")
 
         with (
             offline_connection.cursor() as cursor,
-            answered_requests(offline_connection.client),
+            answered_requests(offline_connection.client) as requests,
             pytest.raises(OperationalError),
         ):
-            cursor.execute("SELECT 1", options=CountingOptions())
-        assert len(merges) == 1
+            cursor.execute("SELECT 1", options=RoutedOptions(work_group="wg"))
+        assert requests[0][1]["WorkGroup"] == "wg-routed"
 
     @pytest.mark.usefixtures("aws_test_schema")
     def test_connection_level_callback(self):

@@ -737,17 +737,25 @@ def test_trino_quoted_identifier(value, expected):
 
 
 @pytest.mark.parametrize(
-    ("operation", "wrapped"),
+    ("operation", "embedded"),
     [
-        ("-- c\nSELECT 1", True),
-        ("/* c */ WITH t AS (SELECT 1) SELECT * FROM t", True),
-        ("/* c */ SHOW TABLES", False),
+        ("-- c\nSELECT 1", "-- c\nSELECT 1"),
+        (
+            "/* c */ WITH t AS (SELECT 1) SELECT * FROM t",
+            "/* c */ WITH t AS (SELECT 1) SELECT * FROM t",
+        ),
+        ("/* c */ SELECT 1 ;\n", "/* c */ SELECT 1"),
+        ("/* c */ SHOW TABLES", None),
+        ("/* c */ WITHIN", None),
     ],
 )
-def test_wrap_unload_skips_leading_comments(operation, wrapped):
+def test_wrap_unload_converts_select_and_with_after_comments(operation, embedded):
     query, location = Formatter.wrap_unload(operation, "s3://bucket/")
-    assert (location is not None) == wrapped
-    assert query.startswith(f"UNLOAD (\n\t{operation}\n)") if wrapped else query == operation
+    if embedded is None:
+        assert (query, location) == (operation, None)
+    else:
+        assert location is not None
+        assert query.startswith(f"UNLOAD (\n\t{embedded}\n)\n")
 
 
 def test_wrap_unload_returns_the_destination_as_written():

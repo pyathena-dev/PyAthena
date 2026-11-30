@@ -142,7 +142,7 @@ class Formatter(metaclass=ABCMeta):
             operation: SQL query to wrap, with its parameters already formatted.
                 Only SELECT and WITH statements are wrapped, also after leading
                 comments. The query is embedded as written, comments included,
-                apart from surrounding whitespace.
+                apart from surrounding whitespace and a final semicolon.
             s3_staging_dir: Base S3 directory for storing UNLOAD results, ending
                 with ``/``.
             format_: Output file format. Defaults to Parquet for optimal performance.
@@ -187,8 +187,10 @@ class Formatter(metaclass=ABCMeta):
             raise ProgrammingError("Query is none or empty.")
 
         query = operation.strip()
-        if not _strip_leading_comments(query).upper().startswith(("SELECT", "WITH")):
+        if not _UNLOAD_QUERY_PATTERN.match(_strip_leading_comments(query)):
             return operation, None
+        # A statement terminator would end the query inside the parentheses.
+        query = query.removesuffix(";").rstrip()
         now = datetime.now(UTC).strftime("%Y%m%d")
         location = f"{s3_staging_dir}unload/{now}/{uuid.uuid4()!s}/"
         operation = (
@@ -308,6 +310,9 @@ _CREATE_TABLE_PATTERN = re.compile(
     rf"^CREATE{_KEYWORD_SEPARATOR}TABLE\b", re.IGNORECASE | re.DOTALL
 )
 _AS_KEYWORD_PATTERN = re.compile(r"\bAS\b", re.IGNORECASE)
+
+# A query that wrap_unload() converts, after its leading comments.
+_UNLOAD_QUERY_PATTERN = re.compile(r"(?:SELECT|WITH)\b", re.IGNORECASE)
 
 # An odd run of backslashes before a quote or at the end of a string. The Hive
 # lexer reads a literal written by trino_string_literal() as one or more
