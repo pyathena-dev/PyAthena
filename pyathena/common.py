@@ -1350,8 +1350,9 @@ class BaseCursor(metaclass=ABCMeta):
 
         Both callbacks are invoked if set. Called by cursors whose execution
         model supports early access to the query ID (the synchronous and aio
-        cursors) once ``_execute()`` returns it: after the StartQueryExecution
-        API call, or with a reusable query ID found through ``cache_size``.
+        cursors) once ``_execute()`` or ``_execute_query()`` returns it: after
+        the StartQueryExecution API call, or with a reusable query ID found
+        through ``cache_size``.
         The synchronous cursors call it through ``_poll()``.
 
         Args:
