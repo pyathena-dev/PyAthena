@@ -181,16 +181,13 @@ class TestAthenaArrowResultSet:
     def test_csv_read_raises_filesystem_error_as_is(self):
         """An error creating the S3 filesystem of a CSV read is raised as it is.
 
-        No AWS calls; the Athena and S3 clients are mocked, and creating the
-        filesystem raises.
+        No AWS calls; the Athena and S3 clients are mocked, and pyarrow's
+        ``S3FileSystem`` raises.
         """
+        error = _FileSystemError()
         with (
-            patch.object(
-                AthenaArrowResultSetMetadataReader,
-                "_create_s3_file_system",
-                side_effect=_FileSystemError,
-            ),
-            pytest.raises(_FileSystemError),
+            patch("pyarrow.fs.S3FileSystem", side_effect=error),
+            pytest.raises(_FileSystemError) as raised,
         ):
             AthenaArrowResultSet(
                 connection=_csv_result_connection(),
@@ -203,16 +200,17 @@ class TestAthenaArrowResultSet:
                 arraysize=1,
                 retry_config=RetryConfig(),
             )
+        assert raised.value is error
 
     @pytest.mark.parametrize(
-        ("state", "output_location"),
+        ("state", "output_location", "rows"),
         [
-            (AthenaQueryExecution.STATE_FAILED, "s3://bucket/query.csv"),
-            (AthenaQueryExecution.STATE_SUCCEEDED, None),
+            (AthenaQueryExecution.STATE_FAILED, "s3://bucket/query.csv", []),
+            (AthenaQueryExecution.STATE_SUCCEEDED, None, [(1,)]),
         ],
         ids=["failed", "managed_results"],
     )
-    def test_result_without_file_creates_no_filesystem(self, state, output_location):
+    def test_result_without_file_creates_no_filesystem(self, state, output_location, rows):
         """A result without a result file creates no S3 filesystem, which could fail it.
 
         Neither a failed query nor managed query result storage, read from the
@@ -228,10 +226,8 @@ class TestAthenaArrowResultSet:
         connection = MagicMock()
         connection.client.get_query_results.return_value = response
         with patch.object(
-            AthenaArrowResultSetMetadataReader,
-            "_create_s3_file_system",
-            side_effect=_FileSystemError,
-        ):
+            AthenaArrowResultSetMetadataReader, "_create_s3_file_system"
+        ) as create_s3_file_system:
             result_set = AthenaArrowResultSet(
                 connection=connection,
                 converter=DefaultArrowTypeConverter(),
@@ -241,7 +237,9 @@ class TestAthenaArrowResultSet:
                 arraysize=1,
                 retry_config=RetryConfig(),
             )
+        create_s3_file_system.assert_not_called()
         assert result_set.state == state
+        assert result_set.fetchall() == rows
 
 
 class TestAthenaArrowResultSetMetadataReader:
@@ -300,11 +298,13 @@ class TestAthenaArrowResultSetMetadataReader:
             assert sts.signed_with == ["PROCESSKEY"]
             assert options["session_token"] == "session_token"
 
+    @pytest.mark.parametrize("timeout", ["connect_timeout", "request_timeout"])
     @pytest.mark.usefixtures("offline_aws_config")
-    def test_s3_filesystem_kwargs(self):
+    def test_s3_filesystem_kwargs(self, timeout):
         """The S3 filesystem takes the given keyword arguments, over the reader's timeouts.
 
-        No AWS calls; the filesystem is only created.
+        The options override one timeout; the other is the reader's. No AWS calls;
+        the filesystem is only created.
         """
         with placeholder_connection(region_name="us-west-2") as connection:
             fs = AthenaArrowResultSetMetadataReader(
@@ -318,8 +318,7 @@ class TestAthenaArrowResultSetMetadataReader:
                     "scheme": "http",
                     "proxy_options": "http://proxy:3128",
                     "tls_ca_file_path": "/etc/ssl/ca.pem",
-                    "connect_timeout": 7.0,
-                    "request_timeout": 8.0,
+                    timeout: 8.0,
                 },
             ).filesystem
 
@@ -347,8 +346,9 @@ class TestAthenaArrowResultSetMetadataReader:
                 "password": "",
             },
             "tls_ca_file_path": "/etc/ssl/ca.pem",
-            "connect_timeout": 7.0,
-            "request_timeout": 8.0,
+            "connect_timeout": 3.0,
+            "request_timeout": 4.0,
+            timeout: 8.0,
             "region": "us-west-2",
             "access_key": "access_key",
         }
@@ -368,9 +368,14 @@ class TestAthenaArrowResultSetMetadataReader:
     def test_unload_read_raises_filesystem_error_as_is(self):
         """An error creating the S3 filesystem of an UNLOAD read is raised as it is.
 
-        No AWS calls; the data manifest is mocked, and creating the filesystem raises.
+        No AWS calls; the data manifest is mocked, and pyarrow's ``S3FileSystem``
+        raises.
         """
-        with placeholder_connection() as connection:
+        error = _FileSystemError()
+        with (
+            placeholder_connection() as connection,
+            patch("pyarrow.fs.S3FileSystem", side_effect=error),
+        ):
             reader = AthenaArrowResultSetMetadataReader(
                 connection,
                 MagicMock(
@@ -386,7 +391,7 @@ class TestAthenaArrowResultSetMetadataReader:
                     "get_object",
                     return_value={"Body": io.BytesIO(b"s3://bucket/path/part-0.parquet")},
                 ),
-                patch.object(reader, "_create_s3_file_system", side_effect=_FileSystemError),
-                pytest.raises(_FileSystemError),
+                pytest.raises(_FileSystemError) as raised,
             ):
                 reader.read()
+        assert raised.value is error

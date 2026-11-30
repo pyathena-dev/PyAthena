@@ -100,7 +100,7 @@ class ArrowCursor(WithFetch):
             **kwargs: Additional connection parameters.
 
         Example:
-            >>> # Use higher timeouts for role assumption scenarios
+            >>> # Use higher timeouts for slow reads of the result files from S3
             >>> cursor = connection.cursor(
             ...     ArrowCursor,
             ...     connect_timeout=10,
