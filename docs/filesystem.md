@@ -185,6 +185,23 @@ transfers, `rm` sends every request, also after one fails, and raises once they 
 ended: the first exception that a request raised, in the order of the requests, or else
 an `OSError` that lists the objects that S3 did not delete.
 
+`mv` deletes the copied sources with DeleteObjects requests as `rm` sends them, and
+deletes a source only if it is still the object that was copied. A source without a
+`?versionId=` suffix is copied with `CopySourceIfMatch` on the ETag of its lookup, which
+can come from the cache. If that copy fails with 412, the source is looked up again
+without the cache and copied once more when its ETag has changed. The source is then
+deleted on the ETag that it was copied with. If another client replaces a source after
+its copy, S3 keeps the replacement, and once every request has ended, `mv` raises an
+`OSError` that lists it with `PreconditionFailed`. A source that another client deleted
+after its copy, including one whose current version is a delete marker, is no error. A
+`CopySourceIfMatch` given as a keyword argument is sent instead, and the source is
+deleted on that ETag. With a `CopySourceIfUnmodifiedSince` given as a keyword argument,
+no `CopySourceIfMatch` is added, and the source is deleted on the ETag of its lookup. A
+source with a `?versionId=` suffix, including `null`, is copied without a condition and
+deleted by its version ID, which S3 does not accept together with an ETag. In a bucket
+with versioning enabled, the deletion of a key adds a delete marker. Deleting on an ETag
+needs `s3:GetObject` on the source in addition to `s3:DeleteObject`.
+
 `get` and `get_file` download each object in waves of parallel range reads of the block
 size: at most `max_workers` ranges at a time, and no more than the request pool runs at
 once. The ranges of a wave are written in order before the next wave is read, so a
@@ -377,7 +394,9 @@ from that version, which needs `s3:GetObjectVersion` and, to copy the tags,
 `null` version, is copied on the condition of the ETag that HeadObject reported: each
 part copy is sent with `CopySourceIfMatch`, and a part copy that finds the source
 replaced fails the copy and aborts its multipart upload. A `CopySourceIfMatch` or
-`CopySourceIfUnmodifiedSince` given as a keyword argument is sent instead. The tags are
+`CopySourceIfUnmodifiedSince` given as a keyword argument is sent instead; a given
+`CopySourceIfMatch` is also sent to HeadObject as `IfMatch`, so a source with another
+ETag fails the copy with 412 before anything is written. The tags are
 read and the annotations listed before anything is written; each annotation is read from
 the source and copied after the upload completes, so the destination exists without them until the last one is
 written. Once the upload has completed, every annotation is attempted, at most
@@ -976,9 +995,15 @@ print(result.etag, result.version_id)
 DeleteObjects request accepts. `S3DeleteBatch.from_paths()` groups paths into batches
 of up to 1,000 objects per bucket. The objects that S3 could not delete are in the
 `errors` of the returned `S3DeleteResult`, not raised; as in S3, deleting a key that
-does not exist is not an error. With `quiet=False`, its `deleted_objects` holds the
-deleted objects with the delete marker fields of the response, and `deleted` their
-paths; a quiet batch, the default, returns neither.
+does not exist without an ETag is not an error. With `quiet=False`, its
+`deleted_objects` holds the deleted objects with the delete marker fields of the
+response, and `deleted` their paths; a quiet batch, the default, returns neither.
+The `etags` of a batch, or of `from_paths()` by path, delete an object only if it still
+has that ETag. S3 evaluates the ETag on the current version, and reports
+`PreconditionFailed` for an object with another ETag, `NoSuchKey` for a key that does
+not exist or whose current version is a delete marker, and `NotImplemented` for an
+object with both a version ID and an ETag. `S3DeleteResult.raise_for_errors()` with
+`missing_ok=True` leaves out the `NoSuchKey` errors.
 
 ```python
 from pyathena.filesystem.s3_object import S3DeleteBatch

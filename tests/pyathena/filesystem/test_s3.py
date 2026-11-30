@@ -102,6 +102,7 @@ from tests.pyathena.util import (
     s3_request_targets,
     s3_uri,
     serve_s3_keys,
+    serve_s3_objects,
     shutdown_bounded,
     sigint_when,
     store_s3_objects,
@@ -4706,6 +4707,129 @@ class TestS3FileSystem:
         assert [c["MetadataDirective"] for c in copies] == ["REPLACE"]
 
     @pytest.mark.parametrize(
+        ("after_copy", "error", "expected"),
+        [
+            (None, None, {"dst": '"old"'}),
+            # Another client replaces the source after its copy: it is kept.
+            (
+                lambda objects, key: objects.update({key: '"new"'}),
+                "PreconditionFailed",
+                {"src": '"new"', "dst": '"old"'},
+            ),
+            # Another client deletes the source after its copy: it is gone, as
+            # the move wanted.
+            (lambda objects, key: objects.pop(key), None, {"dst": '"old"'}),
+        ],
+        ids=["unchanged", "replaced", "deleted"],
+    )
+    def test_mv_deletes_only_the_copied_source(self, after_copy, error, expected):
+        # GH-1521: the source is copied on the ETag of its lookup and deleted
+        # only if it still has it. A replacement used to be deleted.
+        fs = self._make_fs()
+        objects, requests = serve_s3_objects(fs, {"src": '"old"'}, after_copy)
+        if error:
+            with pytest.raises(OSError, match=f"bucket/src \\({error}"):
+                fs.mv("s3://bucket/src", "s3://bucket/dst")
+        else:
+            fs.mv("s3://bucket/src", "s3://bucket/dst")
+        assert objects == expected
+        sent = {name: request for name, request in requests if name != "head_object"}
+        assert sent["copy_object"]["CopySourceIfMatch"] == '"old"'
+        assert sent["delete_objects"]["Delete"]["Objects"] == [{"Key": "src", "ETag": '"old"'}]
+
+    def test_mv_copies_again_after_a_stale_etag(self):
+        # GH-1521: a cached ETag that another client made stale fails the
+        # conditional copy; the source is looked up again and copied once
+        # more, and deleted on its current ETag.
+        fs = self._make_fs()
+        objects, requests = serve_s3_objects(fs, {"src": '"old"'})
+        fs.ls("s3://bucket/")
+        objects["src"] = '"new"'
+        requests.clear()
+
+        fs.mv("s3://bucket/src", "s3://bucket/dst")
+        assert objects == {"dst": '"new"'}
+        assert [
+            (name, request.get("CopySourceIfMatch") or request.get("Delete"))
+            for name, request in requests
+        ] == [
+            ("copy_object", '"old"'),
+            ("head_object", None),
+            ("copy_object", '"new"'),
+            (
+                "delete_objects",
+                {"Objects": [{"Key": "src", "ETag": '"new"'}], "Quiet": True},
+            ),
+        ]
+
+    def test_mv_caller_etag_over_a_stale_lookup(self):
+        # GH-1521: a CopySourceIfMatch of the caller is the ETag that the
+        # source is deleted on, not that of a stale cached lookup.
+        fs = self._make_fs()
+        objects, requests = serve_s3_objects(fs, {"src": '"old"'})
+        fs.ls("s3://bucket/")
+        objects["src"] = '"new"'
+
+        fs.mv("s3://bucket/src", "s3://bucket/dst", CopySourceIfMatch='"new"')
+        assert objects == {"dst": '"new"'}
+        # The condition of the caller is sent as given, in one copy.
+        copies = [r["CopySourceIfMatch"] for name, r in requests if name == "copy_object"]
+        assert copies == ['"new"']
+        deletes = [r["Delete"]["Objects"] for name, r in requests if name == "delete_objects"]
+        assert deletes == [[{"Key": "src", "ETag": '"new"'}]]
+
+    def test_mv_destination_condition_is_not_retried(self):
+        # GH-1521: a 412 of a condition on the destination, with the ETag of
+        # the source unchanged, fails the move without another copy.
+        fs = self._make_fs()
+        objects, requests = serve_s3_objects(fs, {"src": '"old"', "dst": '"other"'})
+        with pytest.raises(FileExistsError):
+            fs.mv("s3://bucket/src", "s3://bucket/dst", IfNoneMatch="*")
+        assert objects == {"src": '"old"', "dst": '"other"'}
+        assert [name for name, _ in requests].count("copy_object") == 1
+        assert "delete_objects" not in [name for name, _ in requests]
+
+    @pytest.mark.parametrize(
+        ("path1", "kwargs", "copy_condition", "delete"),
+        [
+            # A condition of the caller is the ETag of the source.
+            (
+                "s3://bucket/src",
+                {"CopySourceIfMatch": '"old"'},
+                {"CopySourceIfMatch": '"old"'},
+                {"Key": "src", "ETag": '"old"'},
+            ),
+            # CopySourceIfMatch would override CopySourceIfUnmodifiedSince, so
+            # none is added; the source is deleted on the ETag of its lookup.
+            (
+                "s3://bucket/src",
+                {"CopySourceIfUnmodifiedSince": datetime(2030, 1, 1, tzinfo=UTC)},
+                {"CopySourceIfUnmodifiedSince": datetime(2030, 1, 1, tzinfo=UTC)},
+                {"Key": "src", "ETag": '"old"'},
+            ),
+            # A version is deleted by its ID, which S3 does not combine with
+            # an ETag.
+            (
+                "s3://bucket/src?versionId=v1",
+                {},
+                {},
+                {"Key": "src", "VersionId": "v1"},
+            ),
+        ],
+        ids=["caller-if-match", "caller-if-unmodified-since", "version"],
+    )
+    def test_mv_source_conditions(self, path1, kwargs, copy_condition, delete):
+        # GH-1521.
+        fs = self._make_fs()
+        _, requests = serve_s3_objects(fs, {"src": '"old"'})
+        fs.mv(path1, "s3://bucket/dst", **kwargs)
+        sent = {name: request for name, request in requests if name != "head_object"}
+        assert {
+            k: v for k, v in sent["copy_object"].items() if k.startswith("CopySourceIf")
+        } == copy_condition
+        assert sent["delete_objects"]["Delete"]["Objects"] == [delete]
+
+    @pytest.mark.parametrize(
         ("keys", "path1", "path2", "expected"),
         [
             # The directory itself, which find() includes, is not copied.
@@ -5508,7 +5632,7 @@ class TestS3FileSystem:
         failed = threading.Event()
         succeeded = []
 
-        def copy_file(path1, path2, **kwargs):
+        def copy_file(path1, path2, match_source, **kwargs):
             both.wait()
             if path1 == "s3://bucket/src/0":
                 failed.set()
@@ -5518,7 +5642,7 @@ class TestS3FileSystem:
             with pytest.raises(CancelledError):
                 poll_until(lambda: raise_if_stopped("end") or False, "the batch did not stop")
             succeeded.append(path1)
-            return True
+            return S3Path.of(path1), None
 
         fs._copy_file = copy_file
         with pytest.raises(PermissionError):

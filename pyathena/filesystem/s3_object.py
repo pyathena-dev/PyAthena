@@ -1253,12 +1253,18 @@ class S3DeleteBatch:
 
     A batch is valid by construction: it has 1 to ``MAX_KEYS`` objects, each
     with a key in the bucket of the batch. A path with a version ID deletes
-    that version.
+    that version. An object with an ETag is deleted only if it still has
+    that ETag; otherwise S3 keeps it and reports ``PreconditionFailed`` for
+    it, and ``NoSuchKey`` if the key does not exist. S3 evaluates the ETag on
+    the current version only, and rejects an object with both a version ID
+    and an ETag (``NotImplemented``).
 
     Attributes:
         bucket: The bucket of the objects.
         objects: The paths of the objects to delete.
         quiet: Whether S3 omits the deleted objects from the response.
+        etags: The ETag that each object must have to be deleted, or None,
+            in the order of ``objects``; empty if no object has one.
     """
 
     # https://docs.aws.amazon.com/AmazonS3/latest/API/API_DeleteObjects.html
@@ -1267,27 +1273,40 @@ class S3DeleteBatch:
     bucket: str
     objects: tuple[S3Path, ...]
     quiet: bool = True
+    _: KW_ONLY
+    etags: tuple[str | None, ...] = ()
 
     def __post_init__(self) -> None:
         """Validate the objects of the batch.
 
         Raises:
             ValueError: If the batch has no objects or more than
-                ``MAX_KEYS``, or an object has no key or another bucket.
+                ``MAX_KEYS``, or an object has no key or another bucket, or
+                ``etags`` is neither empty nor as long as ``objects``.
         """
         if not 0 < len(self.objects) <= self.MAX_KEYS:
             raise ValueError(f"A batch has 1 to {self.MAX_KEYS} objects, not {len(self.objects)}.")
         for path in self.objects:
             if not path.key or path.bucket != self.bucket:
                 raise ValueError(f"Not an object of the bucket {self.bucket}: {path.uri}.")
+        if self.etags and len(self.etags) != len(self.objects):
+            raise ValueError(f"A batch of {len(self.objects)} objects has {len(self.etags)} ETags.")
 
     @classmethod
-    def from_paths(cls, paths: Iterable[S3Path], quiet: bool = True) -> list[S3DeleteBatch]:
+    def from_paths(
+        cls,
+        paths: Iterable[S3Path],
+        quiet: bool = True,
+        etags: Mapping[S3Path, str] | None = None,
+    ) -> list[S3DeleteBatch]:
         """Group the paths into batches by bucket, in the order of the paths.
 
         Args:
             paths: The paths of the objects to delete.
             quiet: Whether S3 omits the deleted objects from the responses.
+            etags: The ETag that the object of a path must have to be
+                deleted, by path; the other objects are deleted
+                unconditionally.
 
         Returns:
             The batches of up to ``MAX_KEYS`` objects of one bucket each.
@@ -1299,9 +1318,14 @@ class S3DeleteBatch:
         for path in paths:
             objects.setdefault(path.bucket, []).append(path)
         return [
-            cls(bucket=bucket, objects=tuple(paths_[i : i + cls.MAX_KEYS]), quiet=quiet)
+            cls(
+                bucket=bucket,
+                objects=tuple(chunk),
+                quiet=quiet,
+                etags=tuple(etags.get(p) for p in chunk) if etags else (),
+            )
             for bucket, paths_ in objects.items()
-            for i in range(0, len(paths_), cls.MAX_KEYS)
+            for chunk in (paths_[i : i + cls.MAX_KEYS] for i in range(0, len(paths_), cls.MAX_KEYS))
         ]
 
 
@@ -1433,12 +1457,16 @@ class S3DeleteResult:
         )
 
     @staticmethod
-    def raise_for_errors(results: Iterable[S3DeleteResult | BaseException]) -> None:
+    def raise_for_errors(
+        results: Iterable[S3DeleteResult | BaseException], *, missing_ok: bool = False
+    ) -> None:
         """Raise an error for the batches of a deletion that S3 could not delete.
 
         Args:
             results: The result of each batch, or the exception of a batch
                 that failed or did not run.
+            missing_ok: Whether a ``NoSuchKey`` error, which S3 reports for
+                an object with an ETag whose key does not exist, is left out.
 
         Raises:
             BaseException: The first exception of the batches, with a note
@@ -1451,7 +1479,9 @@ class S3DeleteResult:
             if isinstance(result, BaseException):
                 exceptions.append(result)
             else:
-                errors.extend(str(e) for e in result.errors)
+                errors.extend(
+                    str(e) for e in result.errors if not (missing_ok and e.code == "NoSuchKey")
+                )
         message = f"Failed to delete objects: {', '.join(sorted(errors))}" if errors else None
         if exceptions:
             if message:

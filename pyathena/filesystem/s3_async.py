@@ -16,7 +16,7 @@ import logging
 import os
 import threading
 import warnings
-from collections.abc import Awaitable, Callable, Iterable
+from collections.abc import Awaitable, Callable, Iterable, Mapping
 from concurrent.futures import CancelledError, Future
 from io import BytesIO, UnsupportedOperation
 from typing import IO, TYPE_CHECKING, Any, NoReturn, cast
@@ -653,7 +653,13 @@ class AioS3FileSystem(AsyncFileSystem):
         await self._delete_objects(paths, max_workers=max_workers, **kwargs)
 
     async def _delete_objects(
-        self, paths: list[str | S3Path], max_workers: int | None = None, **kwargs
+        self,
+        paths: list[str | S3Path],
+        etags: Mapping[S3Path, str] | None = None,
+        missing_ok: bool = False,
+        /,
+        max_workers: int | None = None,
+        **kwargs,
     ) -> None:
         """Delete objects with parallel DeleteObjects requests.
 
@@ -661,6 +667,10 @@ class AioS3FileSystem(AsyncFileSystem):
 
         Args:
             paths: Paths of the objects to delete. Bucket paths are skipped.
+            etags: The ETag that an object must still have to be deleted, by
+                path.
+            missing_ok: Whether a ``NoSuchKey`` error of an object with an
+                ETag, whose key no longer exists, is not raised.
             max_workers: Maximum number of parallel requests. Defaults to the
                 ``max_workers`` of the internal ``S3FileSystem``.
             **kwargs: Additional parameters passed to the DeleteObjects API.
@@ -670,7 +680,7 @@ class AioS3FileSystem(AsyncFileSystem):
             TypeError: If kwargs has ``Bucket`` or ``Delete``.
             OSError: If S3 could not delete some of the objects.
         """
-        batches, params = self._sync_fs._delete_batches(paths, **kwargs)
+        batches, params = self._sync_fs._delete_batches(paths, etags, **kwargs)
         if not batches:
             return
         # At most max_workers requests at once, as S3FileSystem.rm() sends,
@@ -682,7 +692,7 @@ class AioS3FileSystem(AsyncFileSystem):
             max_workers=max_workers,
             stop_on_failure=False,
         )
-        S3DeleteResult.raise_for_errors(mapped.results)
+        S3DeleteResult.raise_for_errors(mapped.results, missing_ok=missing_ok)
 
     async def _map_async(
         self,
@@ -877,8 +887,10 @@ class AioS3FileSystem(AsyncFileSystem):
         See :meth:`S3FileSystem.mv`. The copies run as in :meth:`_copy`, at
         most ``batch_size`` at once as tasks (see :meth:`_run_batch`), and the
         sources are deleted in the request pool once every copy has
-        succeeded. A failed copy starts no further one, cancels the running
-        ones, and is raised once they have ended; nothing is deleted. Each
+        succeeded, each one only if it is still the object that was copied,
+        as in :meth:`S3FileSystem.mv`. A failed copy starts no further one,
+        cancels the running ones, and is raised once they have ended; nothing
+        is deleted. Each
         multipart copy gets its share of ``max_workers``, as in
         :meth:`S3FileSystem.mv`.
 
@@ -901,7 +913,10 @@ class AioS3FileSystem(AsyncFileSystem):
                 neither positive, -1, nor None, before any request.
             FileNotFoundError: If a source does not exist, once the running
                 copies have ended; nothing is deleted.
-            OSError: If bucket versioning cannot be read.
+            OSError: If bucket versioning cannot be read, or, once every
+                deletion has ended, if S3 did not delete a source, such as
+                one that another object replaced after its copy
+                (``PreconditionFailed``), which is kept.
         """
         path1, path2 = self._sync_fs._stringify_paths(path1), self._sync_fs._stringify_paths(path2)
         if path1 == path2:
@@ -921,21 +936,28 @@ class AioS3FileSystem(AsyncFileSystem):
         concurrency = min(limit, len(pairs))
         copy_kwargs = self._sync_fs._batch_kwargs(concurrency, kwargs)
 
-        async def copy_pair(pair: tuple[str | S3Path, str | S3Path]) -> bool:
+        async def copy_pair(
+            pair: tuple[str | S3Path, str | S3Path],
+        ) -> tuple[S3Path, str | None] | None:
             """Copy a pair of the move.
 
             Args:
                 pair: The source and its destination.
 
             Returns:
-                Whether the source was copied, as ``_copy_file()`` returns it.
+                The copied source and its ETag, as ``_copy_file()`` returns
+                them.
             """
-            return await self._copy_file(*pair, **copy_kwargs)
+            return await self._copy_file(*pair, True, **copy_kwargs)
 
         # Every copy has ended, and succeeded, before anything is deleted.
         copied = (await self._run_batch(copy_pair, pairs, concurrency)).results
+        # Each source is deleted only if it still has the ETag of its copy.
+        sources, etags = self._sync_fs._moved_sources(copied)
         await self._delete_objects(
-            [p1 for (p1, _), c in zip(pairs, copied, strict=True) if c],
+            sources,
+            etags,
+            True,
             **self.core.operation_params("delete_objects", source_params),
         )
 
@@ -959,7 +981,9 @@ class AioS3FileSystem(AsyncFileSystem):
         Raises:
             ValueError: If the move has conflicting paths, or ``batch_size``
                 is neither positive, -1, nor None, before any request.
-            OSError: If bucket versioning cannot be read.
+            OSError: If bucket versioning cannot be read, or if S3 did not
+                delete a source, such as one that another object replaced
+                after its copy, which is kept.
         """
         sync(
             self.loop,
@@ -1535,7 +1559,9 @@ class AioS3FileSystem(AsyncFileSystem):
             **kwargs,
         )
 
-    async def _copy_file(self, path1: str | S3Path, path2: str | S3Path, **kwargs) -> bool:
+    async def _copy_file(
+        self, path1: str | S3Path, path2: str | S3Path, match_source: bool = False, /, **kwargs
+    ) -> tuple[S3Path, str | None] | None:
         """Copy an S3 object as :meth:`_cp_file` does.
 
         Runs :meth:`S3FileSystem._copy_file` in a thread of the filesystem,
@@ -1555,16 +1581,21 @@ class AioS3FileSystem(AsyncFileSystem):
         Args:
             path1: Source S3 path (s3://bucket/key), or an ``S3Path``.
             path2: Destination S3 path (s3://bucket/key), or an ``S3Path``.
+            match_source: Whether the copy is conditioned on the ETag of the
+                source, as :meth:`S3FileSystem._copy_file` describes.
             **kwargs: Additional S3 copy parameters, as for :meth:`_cp_file`.
 
         Returns:
-            False if ``path1`` is a directory, which is skipped; True if the
-            object was copied.
+            None if ``path1`` is a directory, which is skipped; otherwise the
+            source and its ETag, as :meth:`S3FileSystem._copy_file` returns
+            them.
 
         Raises:
             ValueError: As in :meth:`S3FileSystem.cp_file`.
         """
-        return await self._thread_pool.run(self._sync_fs._copy_file, path1, path2, **kwargs)
+        return await self._thread_pool.run(
+            self._sync_fs._copy_file, path1, path2, match_source, **kwargs
+        )
 
     async def _find(
         self,

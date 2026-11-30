@@ -852,21 +852,24 @@ class S3Core:
         """Delete the objects of a batch with one DeleteObjects request.
 
         Args:
-            batch: The objects to delete.
+            batch: The objects to delete, with their ETag conditions, if any.
             **params: Additional request parameters, sent as given.
 
         Returns:
             The result, with the objects that S3 could not delete in its
-            ``errors``.
+            ``errors``, such as an object whose ETag condition failed.
 
         Raises:
             FileNotFoundError: If the bucket does not exist.
         """
+        etags = batch.etags or (None,) * len(batch.objects)
         objects = []
-        for path in batch.objects:
+        for path, etag in zip(batch.objects, etags, strict=True):
             object_ = {"Key": path.key}
             if path.version_id:
                 object_.update({"VersionId": path.version_id})
+            if etag:
+                object_.update({"ETag": etag})
             objects.append(object_)
         response = self.call(
             self._client.delete_objects,
@@ -1188,11 +1191,13 @@ class S3Core:
         including for a ``null`` version, which a write can replace, each part
         is copied with ``CopySourceIfMatch`` on the ETag that HeadObject
         reported, so that a part copy that finds the source replaced fails
-        the copy. A
-        ``CopySourceIfMatch`` or ``CopySourceIfUnmodifiedSince`` of
-        ``params`` or ``request_kwargs`` is sent instead. The tags are read and the annotations
-        listed now; :meth:`copy_object_annotation` reads each annotation
-        after the upload completes. If the reported size fits in a single
+        the copy. A ``CopySourceIfMatch`` or ``CopySourceIfUnmodifiedSince``
+        of ``params`` or ``request_kwargs`` is sent instead; HeadObject
+        receives that ``CopySourceIfMatch`` as ``IfMatch``, so that the plan
+        reads the object that the parts copy, and fails with 412 for another
+        one. The tags are read and the annotations listed now;
+        :meth:`copy_object_annotation` reads each annotation after the upload
+        completes. If the reported size fits in a single
         CopyObject request, nothing else is read and the plan says so.
 
         No multipart request accepts the directives of CopyObject, so the
@@ -1259,7 +1264,9 @@ class S3Core:
 
         source_core = self._with_copy_source_params(params)
         _logger.debug(f"Head object to copy: {source.uri}")
-        head = source_core.head_object(source)
+        # The size and the metadata come from the object that the parts copy.
+        if_match = given.get("CopySourceIfMatch")
+        head = source_core.head_object(source, **({"IfMatch": if_match} if if_match else {}))
         if head.content_length is None:
             raise ValueError(f"HeadObject reported no size for {source.uri}.")
         if not source.version_id and head.version_id and head.version_id != "null":
