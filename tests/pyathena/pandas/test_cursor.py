@@ -775,7 +775,7 @@ class TestPandasCursor:
             + re.escape("'\nWITH (\n\tformat = 'PARQUET',\n\tcompression = 'SNAPPY'\n)"),
             request["QueryString"],
         )
-        assert request.get("ExecutionParameters") == (parameters if paramstyle else None)
+        assert request.get("ExecutionParameters") == (["1"] if paramstyle else None)
 
     def test_unload_rejects_staging_directory_with_single_quote(self, offline_connection):
         """GH-1506: Athena removes a single quote from the UNLOAD destination."""

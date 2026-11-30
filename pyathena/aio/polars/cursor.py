@@ -173,7 +173,9 @@ class AioPolarsCursor(WithAsyncFetch):
             Self reference for method chaining.
 
         Raises:
-            ProgrammingError: If the cursor is closed.
+            ProgrammingError: If the cursor is closed, if the unload option is
+                used without ``s3_staging_dir``, or if a query is converted to
+                UNLOAD while ``s3_staging_dir`` contains a single quote.
         """
         self._ensure_open()
         await self._async_reset_state()
