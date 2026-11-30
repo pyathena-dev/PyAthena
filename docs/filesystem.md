@@ -405,11 +405,15 @@ can be given to `open`, `pipe`, and `put` as keyword arguments or in
 `s3_additional_kwargs`, and to all of them through the `s3_additional_kwargs` argument
 of `S3FileSystem`. The parameters of a call take precedence over those of the
 filesystem. A file sends each of its requests only the parameters that the S3 operation
-accepts, so, for example, `ServerSideEncryption` for writes is not sent with reads. A
-`pipe` of data up to the block size outside a transaction sends a single PutObject
+accepts, so, for example, `ServerSideEncryption` for writes is not sent with reads, and
+a parameter that a request sets itself, such as the `Range` of a read, takes precedence.
+`ContentMD5`, `ContentLength` and the checksum values, such as `ChecksumCRC32`, describe
+the whole object: a single PutObject sends them, and a multipart write sends the
+checksum values only with the completion of a `FULL_OBJECT` upload, not with its parts.
+A `pipe` of data up to the block size outside a transaction sends a single PutObject
 request with the `s3_additional_kwargs` that PutObject accepts and its keyword arguments
-as given, except that `mode="create"` sends `IfNoneMatch="*"`. `put` sets `ContentType` from the file extension unless the call or the
-filesystem gives one.
+as given, except that `mode="create"` sends `IfNoneMatch="*"`. `put` sets `ContentType`
+from the file extension unless the call or the filesystem gives one.
 
 The parameters in the `s3_additional_kwargs` argument of `S3FileSystem` that authorize
 the access to the objects, `RequestPayer`, `ExpectedBucketOwner`, and the `SSECustomer*`
@@ -854,6 +858,16 @@ other arguments, such as the `Bucket` and `Key` of a path; a field given in both
 checksum configuration of a multipart upload, described below, the retained fields of
 `replace_object_metadata()`, which the parameters replace, and the `Key` of
 `generate_presigned_url()` for a bucket path.
+The `request_kwargs` of a core are added to each request whose operation accepts them,
+under the fields of the request and its keyword parameters; `with_request_kwargs()`
+returns a copy of the core with other `request_kwargs`, such as
+`core.with_request_kwargs({**core.request_kwargs, "RequestPayer": "requester"})`.
+`ContentMD5`, `ContentLength` and the checksum values of `request_kwargs`, such as
+`ChecksumCRC32`, describe the object that they are given for: `put_object()` sends them,
+`complete_multipart_upload()` sends the checksum values for a `FULL_OBJECT` upload, and
+other requests, such as the parts and the tagging requests, do not. `create_bucket()`,
+`put_object_acl()` and `put_bucket_acl()` take the ACL and the grants only from the
+call, not from `request_kwargs`.
 
 ```python
 import boto3
@@ -956,16 +970,16 @@ filesystem's `mkdir`/`makedirs` and `rmdir`, not to calls through the core.
 
 `create_bucket()` sends a `LocationConstraint` for the `region_name` argument, or for
 the client's region by default, except in `us-east-1`. The fields of a
-`CreateBucketConfiguration` passed as a parameter are kept, and the `LocationConstraint`
-is added to it only if it has none of `LocationConstraint`, `Location` and `Bucket`; an
-empty or `None` configuration is treated as not passed. To
-create a directory bucket, pass its `Location` and `Bucket` in
+`CreateBucketConfiguration` passed as a parameter, or else in the `request_kwargs` of
+the core, are kept, and the `LocationConstraint` is added to it only if it has none of
+`LocationConstraint`, `Location` and `Bucket`; an empty or `None` configuration is
+treated as not passed. To create a directory bucket, pass its `Location` and `Bucket` in
 `CreateBucketConfiguration`; no `LocationConstraint` is added.
 
 ### Multipart writer
 
 `S3MultipartWriter` provides synchronous multipart requests and part planning without fsspec.
-It plans and sends the parts of the write session of `S3File` and `AioS3StreamedFile`; applications can also construct it on an `S3Core`.
+It plans the parts of the write session of `S3File` and `AioS3StreamedFile`, which sends them through `S3Core`; applications can also construct it on an `S3Core`.
 The constructor validates the destination and block size without sending a request.
 The caller owns the buffer and executor, collects part results in number order, and waits for running requests before completing or aborting.
 Serialize initiation and finalization; part requests can run in parallel after initiation.
@@ -1001,7 +1015,7 @@ A source smaller than the minimum part size must be the final part; `S3File` rea
 Both planners accept `first_part_number` to include previously copied or uploaded parts in the 10,000-part limit.
 `upload_part_copy()` sends a planned range with an exclusive end; `None` sends no range of its own, as with the core primitive.
 
-The writer filters inherited and per-request parameters by operation; per-request parameters take precedence.
+The writer's `request_kwargs` are added to each request whose operation accepts them, under the fields that the request sets, such as its part number, and under its per-request parameters, which the writer filters by operation.
 It retains the upload identity after completion and after an abort failure, and clears it only after a successful abort.
 The caller can therefore retry a failed abort.
 The writer does not invalidate the filesystem cache; call `fs.invalidate_cache()` after a direct write.
@@ -1042,6 +1056,13 @@ the upload completes, with GetObjectAnnotation and PutObjectAnnotation. As with
 `get_object()`, the payload is closed after the read, and a failure to read it raises
 the botocore exception and is not retried. The filesystems' `cp_file()`, `copy()` and
 `mv()` run these plans.
+
+The plan reads the directives from the parameters of the copy and the `request_kwargs`
+of the core together, as CopyObject would receive them, and reads the source with their
+copy-source parameters (`ExpectedSourceBucketOwner`, `CopySourceSSECustomer*` and
+`RequestPayer`, under the names of the reads) only. Its `request_kwargs` are those of
+the core without the fields that a `COPY` directive takes from the source; send the
+requests of the plan through `core.with_request_kwargs(plan.request_kwargs)`.
 
 The multipart primitives take the `S3MultipartUpload` returned by creation,
 keeping its bucket, key, upload ID and checksum configuration together.

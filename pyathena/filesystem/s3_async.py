@@ -1543,11 +1543,10 @@ class AioS3FileSystem(AsyncFileSystem):
         plan = await self._thread_pool.run(
             self.core.plan_multipart_copy, source, destination, block_size, **kwargs
         )
+        # See S3FileSystem._copy_object_with_multipart_upload.
+        core = self.core.with_request_kwargs(plan.request_kwargs)
         if plan.fits_single_request:
-            # See S3FileSystem._copy_object_with_multipart_upload.
-            await self._thread_pool.run(
-                self.core.copy_object, plan.source, plan.destination, **kwargs
-            )
+            await self._thread_pool.run(core.copy_object, plan.source, plan.destination, **kwargs)
             return
 
         # The requests run in the request pool, not as tasks, which the
@@ -1555,7 +1554,7 @@ class AioS3FileSystem(AsyncFileSystem):
         # running. The completion and the abort, which wait for them, run in
         # the threads of the filesystem.
         session = _S3WriteSession(
-            self.core,
+            core,
             plan.destination,
             self._sync_fs._create_executor(max_workers=max_workers),
             block_size=block_size if block_size else self.core.MULTIPART_UPLOAD_MAX_PART_SIZE,
@@ -1627,7 +1626,7 @@ class AioS3FileSystem(AsyncFileSystem):
         # scope does not stop its annotation copies.
         with unstoppable_retries():
             await self._map_async(
-                lambda name: self.core.copy_object_annotation(
+                lambda name: core.copy_object_annotation(
                     name,
                     plan.source,
                     plan.destination,
@@ -2805,23 +2804,16 @@ class AioS3StreamedFile(AbstractAsyncStreamedFile):
         """
         raise TypeError("AioS3StreamedFile is asynchronous; use 'async with'.")
 
-    def _get_request_kwargs(self, method: str) -> dict[str, Any]:
-        """Select the parameters of the file that an S3 operation accepts.
+    def _request_core(self) -> S3Core:
+        """Return the core that sends the requests of the file with its parameters as they are now.
 
-        Args:
-            method: The name of the client method, such as ``upload_part``.
+        See :meth:`S3File._request_core`.
 
         Returns:
-            The parameters in ``s3_additional_kwargs`` that the operation
-            accepts, without ``VersionId`` when the file has a version, which
-            the requests of the file send.
+            The copy of the filesystem's core.
         """
-        params = self.fs.core.operation_params(method, self.s3_additional_kwargs)
-        if self.version_id:
-            # The path of the requests carries the version. A VersionId
-            # parameter stays among those of the file for a reopened file.
-            params.pop("VersionId", None)
-        return params
+        core = self.fs.core
+        return core.with_request_kwargs({**core.request_kwargs, **self.s3_additional_kwargs})
 
     async def read(self, length: int = -1) -> bytes:
         """Read bytes from the file.
@@ -3313,9 +3305,7 @@ class AioS3StreamedFile(AbstractAsyncStreamedFile):
         ranges = target.read_ranges(start, end, self.blocksize, self.max_workers)
         if not ranges:
             return b""
-        read = functools.partial(
-            target.read_range, self.fs._sync_fs, **self._get_request_kwargs("get_object")
-        )
+        read = functools.partial(target.read_range, self.fs._sync_fs, self._request_core())
         # Not kept by a variable of this frame, which the traceback of a
         # cancellation keeps (F5).
         return b"".join(cast(list[bytes], (await self._requests.map_async(read, ranges)).results))

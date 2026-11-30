@@ -107,6 +107,38 @@ class TestS3Core:
         core, _ = _make_core()
         assert core.operation_params(method, params) == expected
 
+    def test_with_request_kwargs(self):
+        # GH-1436: the copy sends with the same client, retry policy and
+        # multipart limits, with the given request_kwargs instead of the
+        # core's, which yield to the fields of the request as the core's do.
+        core, stubber = _make_core(request_kwargs={"RequestPayer": "requester"})
+        core.MULTIPART_UPLOAD_MAX_PART_SIZE = 8
+        given = {"ExpectedBucketOwner": "111122223333", "Range": "bytes=0-0"}
+        derived = core.with_request_kwargs(given)
+        given.clear()
+
+        assert derived.client is core.client
+        assert derived.retry_config is core.retry_config
+        assert derived.MULTIPART_UPLOAD_MAX_PART_SIZE == 8
+        assert derived.request_kwargs == {
+            "ExpectedBucketOwner": "111122223333",
+            "Range": "bytes=0-0",
+        }
+        assert core.request_kwargs == {"RequestPayer": "requester"}
+        stubber.add_response(
+            "get_object",
+            {"Body": StreamingBody(io.BytesIO(b"ab"), 2)},
+            {
+                "Bucket": "bucket",
+                "Key": "key",
+                "Range": "bytes=1-2",
+                "ExpectedBucketOwner": "111122223333",
+            },
+        )
+        with stubber:
+            assert derived.get_object(S3Path("bucket", "key"), (1, 3)) == b"ab"
+        stubber.assert_no_pending_responses()
+
     def test_request_kwargs_is_a_copy(self):
         core, _ = _make_core(request_kwargs={"RequestPayer": "requester"})
         # A copy, so a caller that changes it leaves the core's parameters.
@@ -1227,6 +1259,162 @@ class TestS3Core:
             )
         assert (completed.etag, completed.version_id) == ('"dst"', "v-dst")
 
+    def test_payload_request_kwargs(self):
+        # GH-1436: request_kwargs that describe a payload describe the whole
+        # object that they were given for, so they reach PutObject and the
+        # completion of a full-object upload, and not the parts or a tagging
+        # request, whose payloads differ; a parameter of a request is sent.
+        defaults = {
+            "ContentMD5": "whole==",
+            "ChecksumCRC32": "AAAAAA==",
+            "RequestPayer": "requester",
+        }
+        core, stubber = _make_core(request_kwargs=defaults)
+        stubber.add_response(
+            "put_object",
+            {},
+            {"Bucket": "bucket", "Key": "key", "Body": b"x", **defaults},
+        )
+        stubber.add_response(
+            "put_object",
+            {},
+            {"Bucket": "bucket", "Key": "key", "Body": b"y", "RequestPayer": "requester"},
+        )
+        stubber.add_response(
+            "upload_part",
+            {"ETag": '"e1"'},
+            {
+                "Bucket": "bucket",
+                "Key": "key",
+                "UploadId": "u",
+                "PartNumber": 1,
+                "Body": b"x",
+                "ContentMD5": "part==",
+                "RequestPayer": "requester",
+            },
+        )
+        stubber.add_response(
+            "put_object_tagging",
+            {},
+            {
+                "Bucket": "bucket",
+                "Key": "key",
+                "Tagging": {"TagSet": [{"Key": "t", "Value": "1"}]},
+                "RequestPayer": "requester",
+            },
+        )
+        part = {"ETag": '"e1"', "PartNumber": 1, "ChecksumCRC32": "AAAAAQ=="}
+        for checksum_type, checksum in [
+            ("FULL_OBJECT", {"ChecksumCRC32": "AAAAAA=="}),
+            ("COMPOSITE", {}),
+        ]:
+            stubber.add_response(
+                "complete_multipart_upload",
+                {},
+                {
+                    "Bucket": "bucket",
+                    "Key": "key",
+                    "UploadId": "u",
+                    "MultipartUpload": {"Parts": [part]},
+                    "ChecksumType": checksum_type,
+                    "RequestPayer": "requester",
+                    **checksum,
+                },
+            )
+        with stubber:
+            core.put_object(S3Path("bucket", "key"), b"x")
+            # call() itself adds none of them, also to a PutObject.
+            core.call(core.client.put_object, Bucket="bucket", Key="key", Body=b"y")
+            upload = S3MultipartUpload({"Bucket": "bucket", "Key": "key", "UploadId": "u"})
+            core.upload_part(upload, 1, b"x", ContentMD5="part==")
+            core.put_object_tagging(S3Path("bucket", "key"), {"t": "1"})
+            for checksum_type in ("FULL_OBJECT", "COMPOSITE"):
+                core.complete_multipart_upload(
+                    S3MultipartUpload(
+                        {
+                            "Bucket": "bucket",
+                            "Key": "key",
+                            "UploadId": "u",
+                            "ChecksumAlgorithm": "CRC32",
+                            "ChecksumType": checksum_type,
+                        }
+                    ),
+                    [S3MultipartUploadPart(1, part)],
+                )
+        stubber.assert_no_pending_responses()
+
+    def test_access_control_request_kwargs(self):
+        # GH-1436: a bucket and an ACL request take their access control from
+        # the call, without the ACL and the grants of request_kwargs, which
+        # S3 rejects with a canned ACL; the other request_kwargs are sent, and
+        # a CreateBucketConfiguration of request_kwargs gets the region.
+        core, stubber = _make_core(
+            region_name="eu-west-1",
+            request_kwargs={
+                "ACL": "bucket-owner-full-control",
+                "GrantRead": "id=abc",
+                "ExpectedBucketOwner": "111122223333",
+                "ObjectOwnership": "BucketOwnerEnforced",
+                "CreateBucketConfiguration": {"Tags": [{"Key": "t", "Value": "1"}]},
+            },
+        )
+        stubber.add_response(
+            "create_bucket",
+            {},
+            {
+                "Bucket": "bucket",
+                "ObjectOwnership": "BucketOwnerEnforced",
+                "CreateBucketConfiguration": {
+                    "Tags": [{"Key": "t", "Value": "1"}],
+                    "LocationConstraint": "eu-west-1",
+                },
+            },
+        )
+        stubber.add_response(
+            "put_object_acl",
+            {},
+            {
+                "Bucket": "bucket",
+                "Key": "key",
+                "ACL": "private",
+                "ExpectedBucketOwner": "111122223333",
+            },
+        )
+        stubber.add_response(
+            "put_bucket_acl",
+            {},
+            {"Bucket": "bucket", "ACL": "private", "ExpectedBucketOwner": "111122223333"},
+        )
+        with stubber:
+            core.create_bucket("bucket")
+            core.put_object_acl(S3Path("bucket", "key"), "private")
+            core.put_bucket_acl("bucket", "private")
+        stubber.assert_no_pending_responses()
+
+    @pytest.mark.parametrize("configuration", [None, {}])
+    def test_create_bucket_empty_configuration_request_kwargs(self, configuration):
+        # GH-1436: an empty or None configuration of request_kwargs is not
+        # sent, as with one passed to the call.
+        core, stubber = _make_core(request_kwargs={"CreateBucketConfiguration": configuration})
+        stubber.add_response("create_bucket", {}, {"Bucket": "bucket"})
+        with stubber:
+            core.create_bucket("bucket")
+        stubber.assert_no_pending_responses()
+
+    def test_plan_multipart_copy_fits_single_request_request_kwargs(self):
+        # GH-1436: the plan of a copy that fits in one CopyObject request also
+        # gives the defaults of its request.
+        core, stubber = _make_core(request_kwargs={"RequestPayer": "requester"})
+        stubber.add_response(
+            "head_object",
+            {"ContentLength": 1},
+            {"Bucket": "bucket", "Key": "src", "RequestPayer": "requester"},
+        )
+        with stubber:
+            plan = core.plan_multipart_copy(S3Path("bucket", "src"), S3Path("bucket", "dst"))
+        assert plan.fits_single_request
+        assert plan.request_kwargs == {"RequestPayer": "requester"}
+
     def test_abort_multipart_upload(self):
         core, stubber = _make_core()
         stubber.add_response(
@@ -1693,6 +1881,67 @@ class TestS3Core:
             )
         stubber.assert_no_pending_responses()
         assert plan.annotations == ()
+
+    @pytest.mark.parametrize(
+        ("request_kwargs", "create_params", "defaults", "reads"),
+        [
+            # Under the COPY directives, the metadata and the tags of the
+            # source replace those of the request_kwargs, which the plan's
+            # requests do not get; the destination's owner is not the
+            # source's.
+            (
+                {
+                    "ExpectedBucketOwner": "111111111111",
+                    "Tagging": "tier=hot",
+                    "CacheControl": "max-age=60",
+                },
+                {"ContentType": "text/plain", "Metadata": {}},
+                {"ExpectedBucketOwner": "111111111111"},
+                ["head_object", "get_object_tagging", "list_object_annotations"],
+            ),
+            # The directives of the request_kwargs apply, as with CopyObject.
+            (
+                {
+                    "MetadataDirective": "REPLACE",
+                    "TaggingDirective": "REPLACE",
+                    "AnnotationDirective": "EXCLUDE",
+                    "ContentType": "text/csv",
+                },
+                {},
+                {
+                    "MetadataDirective": "REPLACE",
+                    "TaggingDirective": "REPLACE",
+                    "AnnotationDirective": "EXCLUDE",
+                    "ContentType": "text/csv",
+                },
+                ["head_object"],
+            ),
+        ],
+        ids=["copy", "replace"],
+    )
+    def test_plan_multipart_copy_request_kwargs(
+        self, request_kwargs, create_params, defaults, reads
+    ):
+        # GH-1436: the plan resolves the request_kwargs with the parameters
+        # of the copy, as CopyObject would receive them.
+        core, stubber = _make_core(request_kwargs=request_kwargs)
+        source = {"Bucket": "bucket", "Key": "src"}
+        stubber.add_response(
+            "head_object",
+            {"ContentLength": MULTIPART_COPY_SIZE, "ContentType": "text/plain", "ETag": '"e"'},
+            source,
+        )
+        if "get_object_tagging" in reads:
+            stubber.add_response("get_object_tagging", {"TagSet": []}, source)
+        if "list_object_annotations" in reads:
+            stubber.add_response("list_object_annotations", {"Annotations": []}, source)
+        with stubber:
+            plan = core.plan_multipart_copy(
+                S3Path("bucket", "src"), S3Path("bucket", "dst"), MULTIPART_COPY_BLOCK_SIZE
+            )
+        stubber.assert_no_pending_responses()
+        assert plan.create_params == create_params
+        assert plan.request_kwargs == defaults
 
     def test_plan_multipart_copy_unknown_parameter(self):
         # A parameter that CopyObject does not accept is passed on to

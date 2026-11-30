@@ -6,6 +6,7 @@
 # SPDX-License-Identifier: MIT
 
 import asyncio
+import copy
 import dis
 import gc
 import io
@@ -22,7 +23,7 @@ from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, Mock, patch
 from urllib.parse import parse_qsl
 from zoneinfo import ZoneInfo
 
@@ -2124,11 +2125,92 @@ def s3_request_targets(requests):
     return sorted(targets, key=lambda target: (target[0], target[1] or "", target[2] or ""))
 
 
+def answer_s3_requests(fs, answer):
+    """Answer the S3 requests of a filesystem's core with a function.
+
+    The core sends each request itself, with the request_kwargs of the core
+    that sends it, to a client whose methods are named as botocore names
+    them, so that the function sees the request as S3 would.
+
+    Args:
+        fs: The ``S3FileSystem``, or an object with a ``core``.
+        answer: Called with the operation name, such as ``"put_object"``, and
+            the parameters of each request; returns the response or raises.
+    """
+
+    class AnsweringClient:
+        meta = fs.core.client.meta
+
+        def __getattr__(self, name):
+            def method(**request):
+                return answer(name, request)
+
+            method.__name__ = name
+            return method
+
+    # A mock that replaced the core's call(), if any.
+    vars(fs.core).pop("call", None)
+    fs.core._client = AnsweringClient()
+
+
+def record_core_requests(core):
+    """Record the requests that copies of a core with mocked methods send.
+
+    ``core.with_request_kwargs()`` returns a copy of the core, as the real
+    one does, whose mocked methods record their name and the copy's
+    ``request_kwargs``, then call the mock; a method that is not mocked runs
+    on the copy, so its requests through ``call`` are recorded when ``call``
+    is mocked. A method called on the core itself is not recorded, so a
+    request that should carry inherited parameters and is sent without them
+    is missing from the record.
+
+    Args:
+        core: The ``S3Core`` whose request methods are mocks.
+
+    Returns:
+        The list of the method name and the ``request_kwargs`` of each
+        request, in the order they are sent.
+    """
+    requests = []
+    lock = threading.Lock()
+
+    def recording(name, mocked, derived):
+        def send(*args, **kwargs):
+            with lock:
+                # A copy, which later changes to the mapping do not reach.
+                requests.append((name, copy.deepcopy(derived.request_kwargs)))
+            return mocked(*args, **kwargs)
+
+        send.mocked = mocked
+        return send
+
+    def deriving(base):
+        def with_request_kwargs(request_kwargs):
+            derived = type(base).with_request_kwargs(base, request_kwargs)
+            for name, attr in list(vars(derived).items()):
+                if name.startswith("_"):
+                    # Not a request method, such as a mocked client.
+                    continue
+                # A mock of the core, or one that a copy already records.
+                mocked = attr if isinstance(attr, Mock) else getattr(attr, "mocked", None)
+                if mocked is not None:
+                    setattr(derived, name, recording(name, mocked, derived))
+            derived.with_request_kwargs = deriving(derived)
+            return derived
+
+        return with_request_kwargs
+
+    core.with_request_kwargs = deriving(core)
+    return requests
+
+
 def serve_s3_keys(fs, keys):
     """Answer the S3 requests of a filesystem from a set of keys of "bucket".
 
-    The requests may come from several threads at once. Signing sends no
-    request, so the arguments of a presigned URL are recorded as one.
+    The requests may come from several threads at once. They are recorded
+    as the core sends them to the client, with the request_kwargs of the core
+    that sends them. Signing sends no request, so the arguments of a
+    presigned URL are recorded as one.
 
     Args:
         fs: The ``S3FileSystem``.
@@ -2141,10 +2223,6 @@ def serve_s3_keys(fs, keys):
     store = set(keys)
     requests = []
     lock = threading.Lock()
-
-    def call(method, **request):
-        with lock:
-            return answer(method if isinstance(method, str) else method.__name__, request)
 
     def answer(name, request):
         requests.append((name, request))
@@ -2180,9 +2258,13 @@ def serve_s3_keys(fs, keys):
             }
         if name == "copy_object" and request["CopySource"]["Key"] not in store:
             raise FileNotFoundError(request["CopySource"]["Key"])
-        if name in {"put_object", "copy_object"}:
+        if name in {"put_object", "copy_object", "complete_multipart_upload"}:
             store.add(key)
             return {"ETag": '"e"'}
+        if name == "create_multipart_upload":
+            return {"Bucket": request["Bucket"], "Key": key, "UploadId": "u"}
+        if name == "upload_part":
+            return {"ETag": f'"p{request["PartNumber"]}"'}
         if name == "delete_object":
             store.discard(key)
         if name == "delete_objects":
@@ -2205,7 +2287,11 @@ def serve_s3_keys(fs, keys):
             requests.append(("generate_presigned_url", {"args": args, **kwargs}))
         return "https://signed"
 
-    fs.core.call = call
+    def locked_answer(name, request):
+        with lock:
+            return answer(name, request)
+
+    answer_s3_requests(fs, locked_answer)
     fs.core.generate_presigned_url = generate_presigned_url
     return store, requests
 
@@ -2216,7 +2302,9 @@ def store_s3_objects(fs, objects=None):
     A PutObject stores its body; a multipart upload stores its parts in
     the order that its completion lists them. A write with ``IfNoneMatch``
     of a key that exists raises ``FileExistsError``. The requests may come
-    from several threads at once.
+    from several threads at once. They are answered as the core sends them
+    to the client, with the request_kwargs of the core that sends them (see
+    :func:`answer_s3_requests`).
 
     Args:
         fs: The ``S3FileSystem``.
@@ -2231,8 +2319,7 @@ def store_s3_objects(fs, objects=None):
     requests: list[str] = []
     lock = threading.Lock()
 
-    def call(method, **request):
-        name = method if isinstance(method, str) else method.__name__
+    def answer(name, request):
         key = request.get("Key")
         with lock:
             requests.append(name)
@@ -2267,5 +2354,5 @@ def store_s3_objects(fs, objects=None):
                 return {"KeyCount": 0}
             return {"ETag": '"e"'}
 
-    fs.core.call = call
+    answer_s3_requests(fs, answer)
     return objects, requests
