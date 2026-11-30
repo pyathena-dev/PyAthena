@@ -344,7 +344,8 @@ class AsyncPandasCursor(AsyncCursor):
         Raises:
             ProgrammingError: If the cursor is closed, if the unload option is
                 used without ``s3_staging_dir``, or if a query is converted to
-                UNLOAD while ``s3_staging_dir`` contains a single quote.
+                UNLOAD and its destination contains a single quote, as it does
+                when ``s3_staging_dir`` contains one.
         """
         self._ensure_open()
         options = ExecuteOptions.resolve(
