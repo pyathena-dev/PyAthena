@@ -798,9 +798,11 @@ class AioS3FileSystem(AsyncFileSystem):
                         # factory: taken before another task starts.
                         break
                 # The tasks that have ended are taken before the event loop
-                # runs the others again.
+                # runs the others again, so that a failure among them stops
+                # the others before their next step.
                 done = {t for t in running if t.done()}
-                if not done:
+                waited = not done
+                if waited:
                     try:
                         done = (await asyncio.wait(running, return_when=asyncio.FIRST_COMPLETED))[0]
                     except asyncio.CancelledError:
@@ -819,6 +821,16 @@ class AioS3FileSystem(AsyncFileSystem):
                     ):
                         raise error
                     outcomes[running.pop(task)] = task.result() if error is None else error
+                if not waited and (running or index < len(items)):
+                    # A round that took ended tasks without waiting yields
+                    # once, so that a cancellation of the batch requested
+                    # meanwhile, such as by a callback, is delivered before
+                    # another task starts.
+                    try:
+                        await asyncio.sleep(0)
+                    except asyncio.CancelledError:
+                        cancellations += 1
+                        raise
         except BaseException as failure:
             # The error keeps this frame in its traceback, so it drops what
             # holds the outcomes, such as the bodies of reads.
