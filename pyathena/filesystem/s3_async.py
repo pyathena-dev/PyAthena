@@ -635,7 +635,10 @@ class AioS3FileSystem(AsyncFileSystem):
 
     async def _rm(
         self,
-        path: str | os.PathLike[str] | list[str | os.PathLike[str]],
+        path: str
+        | os.PathLike[str]
+        | list[str | os.PathLike[str]]
+        | tuple[str | os.PathLike[str], ...],
         recursive: bool = False,
         batch_size: int | None = None,
         maxdepth: int | None = None,
@@ -649,7 +652,8 @@ class AioS3FileSystem(AsyncFileSystem):
         have not started and waits for the others.
 
         Args:
-            path: S3 path (s3://bucket/key) or list of paths to delete.
+            path: S3 path (s3://bucket/key), or list or tuple of paths to
+                delete.
             recursive: Whether to delete all objects below the paths.
             batch_size: Number of DeleteObjects requests to send at the same
                 time. None takes the ``batch_size`` of the internal
@@ -922,6 +926,9 @@ class AioS3FileSystem(AsyncFileSystem):
         sources, directories included, or the batch size when it is smaller
         (see :meth:`_transfer_kwargs`). With ``outfile``, the files are written to it one after
         another, in order, and ``n`` is 1.
+        A source that the check finds to name a directory, such as a listed
+        folder marker, or to be one creates its local directory without a
+        call of ``_get_file()``, as in :meth:`S3FileSystem.get`.
 
         Args:
             rpath: Source S3 path, glob pattern, or list of them.
@@ -947,18 +954,31 @@ class AioS3FileSystem(AsyncFileSystem):
 
         Raises:
             ValueError: If a destination named after a source lies outside
-                ``lpath``, or two downloads write the same local file.
+                ``lpath``, two downloads write the same local file, or a
+                download writes a file at a local path that another
+                destination lies below.
         """
         rpath = self._sync_fs._stringify_paths(rpath)
         # A source converted to a string, such as a path-like one, is paired
         # as its string, as in the other methods, so it returns what its
         # string returns.
         source_is_str = isinstance(rpath, str)
-        pairs = await self._thread_pool.run(
+        # The lookups of the check run at most as many at once as the
+        # downloads of a positive batch size, fsspec's default one included,
+        # and as the thread pool, which runs the downloads. The batch size is
+        # checked with the downloads.
+        batch_size = kwargs.get("batch_size", self.batch_size)
+        if batch_size is None:
+            batch_size = _get_batch_size(nofiles=False)
+        limit = self._sync_fs.max_workers
+        if isinstance(batch_size, int) and batch_size > 0:
+            limit = min(limit, batch_size)
+        pairs, directories = await self._thread_pool.run(
             self._sync_fs._checked_get_pairs,
             rpath,
             lpath,
             kwargs,
+            limit,
             recursive=recursive,
             maxdepth=maxdepth,
             **kwargs,
@@ -979,9 +999,29 @@ class AioS3FileSystem(AsyncFileSystem):
             for _, lp in pairs:
                 if not isfilelike(lp):
                     os.makedirs(os.path.dirname(cast(str, lp)), exist_ok=True)
-        return await _S3BatchTasks().run(
-            self._transfer_pairs(self._get_file, pairs, callback, **kwargs)
-        )
+
+        async def get_file(rp: str | S3Path, lp: Any, **file_kwargs: Any) -> Any:
+            """Download a pair, or create the directory that the check found.
+
+            Args:
+                rp: The S3 source.
+                lp: The local destination.
+                **file_kwargs: Passed to :meth:`_get_file`.
+
+            Returns:
+                The result of :meth:`_get_file`, or None for a directory, as
+                :meth:`_get_file` returns for it.
+            """
+            # A file-like or ignored destination may not be hashable.
+            if directories and not isfilelike(lp) and (rp, lp) in directories:
+                # In the thread pool and as a task of the batch, as
+                # _get_file() creates it, without looking it up again.
+                _S3BatchTasks.track()
+                await self._thread_pool.run(os.makedirs, lp, exist_ok=True)
+                return None
+            return await self._get_file(rp, lp, **file_kwargs)
+
+        return await _S3BatchTasks().run(self._transfer_pairs(get_file, pairs, callback, **kwargs))
 
     async def _put(
         self,
@@ -1029,8 +1069,11 @@ class AioS3FileSystem(AsyncFileSystem):
 
         Raises:
             ValueError: If two files have the same destination, or the
-                destination of a local file names a version, also when
-                ``rpath`` names one and the file is named below it.
+                destination of a local file is not an S3 path or names a
+                version, also when ``rpath`` names one and the file is named
+                below it, as in :meth:`S3FileSystem.put`. A destination
+                without a key, to which ``_put_file()`` writes nothing, is not
+                checked.
         """
         lpath, rpath = self._sync_fs._stringify_paths(lpath), self._sync_fs._stringify_paths(rpath)
         # As in _get(), a converted source returns what its string returns.
@@ -1612,6 +1655,15 @@ class AioS3FileSystem(AsyncFileSystem):
         Returns:
             The matching paths, or a dict of their info with ``detail=True``.
         """
+        stripped = self._strip_protocol(path)
+        if stripped.endswith("/"):
+            # As in S3FileSystem.glob(): the slashes that _strip_protocol()
+            # keeps end a pattern that matches directories.
+            detail = kwargs.pop("detail", False)
+            found = await super()._glob(
+                stripped.rstrip("/"), maxdepth=maxdepth, detail=True, **kwargs
+            )
+            return S3FileSystem._glob_directories(found, detail)
         return await super()._glob(stringify_path(path), maxdepth=maxdepth, **kwargs)
 
     def walk(self, path, maxdepth=None, topdown=True, on_error="omit", **kwargs):
@@ -1849,6 +1901,43 @@ class AioS3FileSystem(AsyncFileSystem):
             create=create,
             missing_exceptions=missing_exceptions,
         )
+
+    @classmethod
+    def _strip_protocol(cls, path):
+        """Remove the protocol and the trailing slashes from a path.
+
+        As :meth:`S3FileSystem._strip_protocol`, which keeps the slashes that
+        end a version ID.
+
+        Args:
+            path: The path, an ``os.PathLike``, or a list of them.
+
+        Returns:
+            The path without the protocol, or a list of them.
+        """
+        if isinstance(path, list):
+            return [cls._strip_protocol(p) for p in path]
+        # fsspec strips the slashes of a version ID too.
+        return super()._strip_protocol(path) + S3Path.version_separators(stringify_path(path))
+
+    @classmethod
+    def _parent(cls, path):
+        """Return the parent of a path, as :meth:`S3FileSystem._parent` does.
+
+        Args:
+            path: The path.
+
+        Returns:
+            The parent path, without the protocol.
+        """
+        stripped = cls._strip_protocol(path)
+        name, version_id = S3Path.split_version_id(stripped)
+        if version_id is None:
+            return super()._parent(path)
+        if "/" not in name:
+            return cls.root_marker
+        # As fsspec joins the parent to the root marker.
+        return cls.root_marker + name.rsplit("/", 1)[0].lstrip(cls.root_marker)
 
     def unstrip_protocol(self, name: str | os.PathLike[str]) -> str:
         """Add the protocol to a path, as fsspec's ``unstrip_protocol()`` does.

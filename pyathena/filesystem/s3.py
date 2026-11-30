@@ -20,7 +20,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from glob import has_magic
 from io import BufferedRandom, BufferedReader, BufferedWriter, BytesIO, FileIO
-from stat import S_ISREG
+from stat import S_ISDIR, S_ISREG
 from typing import TYPE_CHECKING, Any, BinaryIO, ClassVar, Protocol, cast
 from urllib.parse import unquote_plus
 
@@ -1040,7 +1040,7 @@ class S3FileSystem(AbstractFileSystem):
             raise ValueError(
                 "Cannot list the object versions unless the filesystem is version aware."
             )
-        path = self._strip_protocol(path).rstrip("/")
+        path = self._strip_protocol(path)
         if path in ["", "/"]:
             files = self._ls_buckets(refresh)
         else:
@@ -1761,7 +1761,7 @@ class S3FileSystem(AbstractFileSystem):
             if name.startswith(path + "/"):
                 (dirs if is_directory else files)[name[len(path) + 1 :]] = info
                 continue
-            pathname = name.rstrip("/")
+            pathname = S3Path.split_trailing_separators(name)[0]
             if is_directory and pathname != path:
                 dirs[pathname.rsplit("/", 1)[-1]] = info
             elif pathname == path:
@@ -1821,7 +1821,34 @@ class S3FileSystem(AbstractFileSystem):
         stem = stripped[: min(wildcards)].rpartition("/")[2] if wildcards else ""
         if stem and "prefix" not in kwargs:
             kwargs["prefix"] = stem
+        if stripped.endswith("/"):
+            # The slashes that _strip_protocol() keeps after what looks like a
+            # version ID query end a pattern, which matches directories, as
+            # fsspec matches a pattern that ends in a slash.
+            detail = kwargs.pop("detail", False)
+            found = super().glob(stripped.rstrip("/"), maxdepth=maxdepth, detail=True, **kwargs)
+            return self._glob_directories(found, detail)
         return super().glob(stringify_path(path), maxdepth=maxdepth, **kwargs)
+
+    @staticmethod
+    def _glob_directories(found: dict[str, Any], detail: bool) -> dict[str, Any] | list[str]:
+        """Return the directories among the paths that a glob found.
+
+        As fsspec's ``glob()`` returns them for a pattern that ends in a slash.
+
+        Args:
+            found: The paths that the glob found and their objects.
+            detail: Whether to return the objects too.
+
+        Returns:
+            The directories and their objects with ``detail``, or their paths.
+        """
+        directories = {
+            name: info
+            for name, info in found.items()
+            if info["type"] == S3ObjectType.S3_OBJECT_TYPE_DIRECTORY
+        }
+        return directories if detail else list(directories)
 
     def tree(
         self,
@@ -1888,6 +1915,51 @@ class S3FileSystem(AbstractFileSystem):
             missing_exceptions=missing_exceptions,
         )
 
+    @classmethod
+    def _strip_protocol(cls, path):
+        """Remove the protocol and the trailing slashes from a path, as fsspec does.
+
+        Unlike fsspec, the slashes that end a version ID are kept (see
+        :meth:`S3Path.split_trailing_separators`), so that
+        ``s3://bucket/key?versionId=v1/`` names the version ``v1/``, also
+        when fsspec reopens a file of that version by its path.
+
+        Args:
+            path: The path, an ``os.PathLike``, or a list of them.
+
+        Returns:
+            The path without the protocol, or a list of them.
+        """
+        if isinstance(path, list):
+            return [cls._strip_protocol(p) for p in path]
+        # fsspec strips the slashes of a version ID too.
+        return super()._strip_protocol(path) + S3Path.version_separators(stringify_path(path))
+
+    @classmethod
+    def _parent(cls, path):
+        """Return the parent of a path, as fsspec's ``_parent()`` does.
+
+        A path with a version ID is split at the last slash before its version
+        ID query, also when the version ID contains slashes:
+        ``bucket/a/key?versionId=x/y`` is in ``bucket/a``, and the version
+        ``bucket/a/dir/?versionId=v1`` of a folder marker in ``bucket/a/dir``,
+        as fsspec splits it.
+
+        Args:
+            path: The path.
+
+        Returns:
+            The parent path, without the protocol.
+        """
+        stripped = cls._strip_protocol(path)
+        name, version_id = S3Path.split_version_id(stripped)
+        if version_id is None:
+            return super()._parent(path)
+        if "/" not in name:
+            return cls.root_marker
+        # As fsspec joins the parent to the root marker.
+        return cls.root_marker + name.rsplit("/", 1)[0].lstrip(cls.root_marker)
+
     def unstrip_protocol(self, name: str | os.PathLike[str]) -> str:
         """Add the protocol to a path, as fsspec's ``unstrip_protocol()`` does.
 
@@ -1901,19 +1973,21 @@ class S3FileSystem(AbstractFileSystem):
 
     @staticmethod
     def _stringify_paths(path: Any) -> Any:
-        """Convert an ``os.PathLike`` path, or those of a list, to strings.
+        """Convert an ``os.PathLike`` path, or those of a list or tuple, to strings.
 
         The paths are converted with fsspec's ``stringify_path``, as
-        ``_strip_protocol()`` converts them, but their slashes are kept.
+        ``_strip_protocol()`` converts them, but their slashes are kept. A
+        tuple becomes a list, so that the methods pair and expand it as a
+        list.
 
         Args:
-            path: A path or a list of paths.
+            path: A path, or a list or tuple of paths.
 
         Returns:
             The converted path, or a new list of the converted paths.
             Strings are returned unchanged.
         """
-        if isinstance(path, list):
+        if isinstance(path, (list, tuple)):
             return [stringify_path(p) for p in path]
         return stringify_path(path)
 
@@ -2653,7 +2727,7 @@ class S3FileSystem(AbstractFileSystem):
                 filesystem instance.
             OSError: If the bucket is not empty.
         """
-        path = self._strip_protocol(path).rstrip("/")
+        path = self._strip_protocol(path)
         s3_path = S3Path.parse(path)
         if s3_path.key:
             if self.exists(path):
@@ -2921,7 +2995,10 @@ class S3FileSystem(AbstractFileSystem):
             )
             if not (
                 pairing.skips_directories
-                and (trailing_sep(name) or (not versioned and self.isdir(target)))
+                and (
+                    S3PathPairing.names_directory(name, target)
+                    or (not versioned and self.isdir(target))
+                )
             )
         ]
         isdir = LocalFileSystem().isdir if local else self.isdir
@@ -3067,14 +3144,17 @@ class S3FileSystem(AbstractFileSystem):
         ``copy()``. The destinations named after the sources are checked to
         lie under ``lpath``. With ``outfile``, the files are written to it
         one after another, in order. A sequence of local destinations, such
-        as a tuple, is paired as a list is: in order with a list of sources,
-        or with the expanded sources, which are sorted. Its paths are made
-        absolute, with ``~`` expanded, as one destination path is. A version
-        that the arguments of ``get_file()`` request (``version_id``, or a
-        ``VersionId`` parameter) names the version of every source, which
+        as a tuple, is paired as a list is: in order with a list or tuple of
+        sources, or with the expanded sources, which are sorted. Its paths
+        are made absolute, with ``~`` expanded, as one destination path is. A
+        version that the arguments of ``get_file()`` request (``version_id``,
+        or a ``VersionId`` parameter) names the version of every source, which
         ``get_file()`` downloads as an object, so only a source whose name
         ends in a slash, which names a local directory, is left out as a
-        directory.
+        directory. The destinations are checked before any download (see
+        :meth:`_check_local_destinations`), and a source that the check finds
+        to be a directory, such as a listed folder marker, creates its local
+        directory without a call of ``get_file()``.
 
         A failed download starts no further one, the running ones read and
         write no further block, and the error is raised once they have ended.
@@ -3084,7 +3164,8 @@ class S3FileSystem(AbstractFileSystem):
             lpath: Local destination path, or sequence of paths or file-like
                 objects, one for each source.
             recursive: Whether to copy the directories with their contents.
-            callback: Progress callback. It and its branches for the files
+            callback: Progress callback, advanced by one as each download
+                ends, also a failed one. It and its branches for the files
                 are used from the threads that download them, one at a time.
             maxdepth: Maximum depth of a recursive copy.
             batch_size: Number of downloads to run at the same time, as in
@@ -3095,13 +3176,14 @@ class S3FileSystem(AbstractFileSystem):
 
         Raises:
             ValueError: If a destination named after a source lies outside
-                ``lpath``, two downloads write the same local file, or
-                ``batch_size`` is neither positive, -1, nor None.
+                ``lpath``, two downloads write the same local file, a download
+                writes a file at a local path that another destination lies
+                below, or ``batch_size`` is neither positive, -1, nor None.
         """
         rpath = self._stringify_paths(rpath)
         limit = self._batch_limit(batch_size)
-        pairs = self._checked_get_pairs(
-            rpath, lpath, kwargs, recursive=recursive, maxdepth=maxdepth, **kwargs
+        pairs, directories = self._checked_get_pairs(
+            rpath, lpath, kwargs, limit, recursive=recursive, maxdepth=maxdepth, **kwargs
         )
         if not pairs:
             return
@@ -3119,9 +3201,16 @@ class S3FileSystem(AbstractFileSystem):
                     is named after the source as a string.
             """
             rp, lp = pair
-            with locked.branched(str(rp), lp) as child:
-                self.get_file(rp, lp, callback=child, **call_kwargs)
-            locked.relative_update(1)
+            try:
+                with locked.branched(str(rp), lp) as child:
+                    # A file-like or ignored destination may not be hashable.
+                    if directories and not isfilelike(lp) and (rp, lp) in directories:
+                        os.makedirs(lp, exist_ok=True)
+                    else:
+                        self.get_file(rp, lp, callback=child, **call_kwargs)
+            finally:
+                # As each download ends, also a failed one, as in _get().
+                locked.relative_update(1)
 
         locked.set_size(len(pairs))
         if outfile:
@@ -3137,7 +3226,9 @@ class S3FileSystem(AbstractFileSystem):
 
         In a sequence, file-like objects are kept, also when they are
         ``os.PathLike``, as ``get_file()`` writes into them. One
-        ``os.PathLike`` destination is a path, as in fsspec's ``_get()``.
+        ``os.PathLike`` destination is a path, as in fsspec's ``_get()``; a
+        list or tuple is a sequence, also when it is ``os.PathLike`` or looks
+        file-like, as the sources are (see :meth:`_stringify_paths`).
 
         Args:
             lpath: Local destination path, or sequence of paths or file-like
@@ -3147,6 +3238,12 @@ class S3FileSystem(AbstractFileSystem):
             The absolute path, ``lpath`` if it is file-like, or a list of
             the destinations.
         """
+        if isinstance(lpath, (list, tuple)):
+            # A sequence, also when it is path-like or file-like.
+            return [
+                make_path_posix(p) if isinstance(p, (str, os.PathLike)) and not isfilelike(p) else p
+                for p in lpath
+            ]
         if isinstance(lpath, (str, os.PathLike)):
             return make_path_posix(lpath)
         if isfilelike(lpath):
@@ -3161,16 +3258,19 @@ class S3FileSystem(AbstractFileSystem):
         rpath: Any,
         lpath: Any,
         file_kwargs: Mapping[str, Any],
+        limit: int,
+        /,
         *,
         recursive: bool = False,
         maxdepth: int | None = None,
         **kwargs: Any,
-    ) -> list[tuple[str | S3Path, Any]]:
+    ) -> tuple[list[tuple[str | S3Path, Any]], set[tuple[str | S3Path, Any]]]:
         """Expand, pair and check the paths of a ``get()``.
 
         The destinations named after the sources are checked to lie under the
         local destination. Without ``outfile``, the files are downloaded in
-        parallel, so no two of them may write the same local file (see
+        parallel, so no two of them may write the same local file, and no
+        file may be written where another destination needs a directory (see
         :meth:`_check_local_destinations`).
 
         Args:
@@ -3180,17 +3280,21 @@ class S3FileSystem(AbstractFileSystem):
             file_kwargs: The arguments of ``get_file()``, whose ``outfile``
                 and requested version (see :meth:`_is_directory_source`) the
                 pairing and the checks follow.
+            limit: The number of lookups of the check that may run at once.
             recursive: Whether to copy the directories with their contents.
             maxdepth: Maximum depth of a recursive copy.
             **kwargs: Passed to the expansion of the sources.
 
         Returns:
-            The S3 sources and their local destinations.
+            The S3 sources and their local destinations, and the pairs whose
+            source the check found to be a directory (see
+            :meth:`_check_local_destinations`).
 
         Raises:
             ValueError: If a destination named after a source lies outside
-                the local destination, or two downloads write the same local
-                file.
+                the local destination, two downloads write the same local
+                file, or a download writes a file at a local path that another
+                destination lies below.
         """
         pairing = S3PathPairing(
             rpath, self._local_root(lpath), recursive=recursive, maxdepth=maxdepth
@@ -3201,38 +3305,63 @@ class S3FileSystem(AbstractFileSystem):
         if isinstance(pairing.path2, str):
             check_contained(pairing.path2, [lp for _, lp in pairs])
         if pairs and file_kwargs.get("outfile") is None:
-            self._check_local_destinations(pairs, file_kwargs)
-        return pairs
+            return pairs, self._check_local_destinations(pairs, file_kwargs, limit)
+        return pairs, set()
 
     def _check_local_destinations(
         self,
         pairs: list[tuple[str | S3Path, Any]],
-        file_kwargs: Mapping[str, Any] | None = None,
-    ) -> None:
-        """Check that no two downloads of a batch write the same local file.
+        file_kwargs: Mapping[str, Any],
+        limit: int,
+    ) -> set[tuple[str | S3Path, Any]]:
+        """Check the local destinations of a batch of downloads, and find its directories.
 
         Destinations are compared by the file for existing paths, such as
         hard links to one file, and for the regular files that ``open()``
         returns in binary mode, also read-only; by the object for other
         file-like objects, such as subclasses of those or text files;
-        and by the resolved path otherwise. A source that ``get_file()``
-        creates as a local directory writes no file, so several of them may
-        share a local path; the sources are looked up only when their local
-        path is shared.
+        and by the resolved path otherwise, and local paths are also compared
+        by their resolved paths, such as an existing file and that path with
+        a trailing slash. A source that ``get_file()`` creates as a local
+        directory writes no file, so several of them may share a local path,
+        and other destinations may lie below it, while a file may not be
+        written at a local path that another destination lies below, such as
+        an object ``key`` with the key ``key/child``.
+
+        A listed key that ends in a slash, such as a folder marker, names a
+        local directory, also with a requested version, and is not looked
+        up. Only the slash, the separator of S3 keys, counts, also where
+        :meth:`S3PathPairing.names_directory` takes another local separator
+        for one, such as a backslash on Windows.
+        The other sources are looked up only when their local path is shared
+        or another destination lies below it, at most ``limit`` at once, and
+        the first one that is not a directory stops the lookups.
 
         Args:
             pairs: The S3 sources and their local paths or file-like objects.
             file_kwargs: The arguments of ``get_file()``, whose requested
                 version (see :meth:`_is_directory_source`) the check follows.
+            limit: The number of lookups that may run at once.
+
+        Returns:
+            The pairs with a local path whose source names or was found to be
+            a directory, whose local directory :meth:`get` creates instead of
+            ``get_file()``.
 
         Raises:
-            ValueError: If two downloads write the same file, or one creates
-                a directory where another writes a file.
+            ValueError: If two downloads write the same file, one creates
+                a directory where another writes a file, or one writes a
+                file at a local path that another destination lies below.
         """
+        # The listed keys that name a local directory.
+        markers = {rp for rp, _ in pairs if isinstance(rp, S3Path) and rp.name.endswith("/")}
         sources: dict[tuple[Any, ...], list[str | S3Path]] = {}
         # The keys of file-like objects, which get_file() writes into
         # whatever the source.
         streams: set[tuple[Any, ...]] = set()
+        # The sources of each resolved local path that is not an existing
+        # directory, to find the destinations that others lie below.
+        paths: dict[str, list[str | S3Path]] = {}
         for rpath, destination in pairs:
             key: tuple[Any, ...]
             if isfilelike(destination):
@@ -3252,21 +3381,55 @@ class S3FileSystem(AbstractFileSystem):
             else:
                 path = os.fspath(destination)
                 try:
-                    stat = os.stat(path)
+                    stat: os.stat_result | None = os.stat(path)
                 except OSError:
-                    key = ("path", os.path.normcase(os.path.realpath(path)))
-                else:
-                    if os.path.isdir(path):
-                        # Directories are created, not written.
-                        continue
-                    key = ("file", stat.st_dev, stat.st_ino)
+                    stat = None
+                if stat is not None and S_ISDIR(stat.st_mode):
+                    # Directories are created, not written.
+                    continue
+                resolved = os.path.normcase(os.path.realpath(path))
+                key = ("path", resolved) if stat is None else ("file", stat.st_dev, stat.st_ino)
+                paths.setdefault(resolved, []).append(rpath)
             sources.setdefault(key, []).append(rpath)
-        for key, rpaths in sources.items():
-            if len(rpaths) > 1 and (
-                key in streams
-                or not all(self._is_directory_source(rp, file_kwargs) for rp in rpaths)
-            ):
-                raise ValueError("Cannot get several paths to the same destination.")
+        shared = {key: rpaths for key, rpaths in sources.items() if len(rpaths) > 1}
+        if shared.keys() & streams:
+            raise ValueError("Cannot get several paths to the same destination.")
+        # The sources that must be directories, with the error that each one
+        # that is not raises: those of the local paths that other destinations
+        # lie below, walking up each path until a directory already walked,
+        # and those of a shared file or resolved local path.
+        errors: dict[str | S3Path, str] = {}
+        walked: set[str] = set()
+        for path in paths:
+            child, parent = path, os.path.dirname(path)
+            while parent != child and parent not in walked:
+                walked.add(parent)
+                for rp in paths.get(parent, ()):
+                    errors[rp] = "Cannot get paths below the destination of a file."
+                child, parent = parent, os.path.dirname(parent)
+        for rpaths in [*shared.values(), *(r for r in paths.values() if len(r) > 1)]:
+            for rp in rpaths:
+                errors[rp] = "Cannot get several paths to the same destination."
+        lookups = [rp for rp in errors if rp not in markers]
+
+        def look_up(rpath: str | S3Path) -> None:
+            """Look up a source that must be a directory.
+
+            Args:
+                rpath: The S3 source.
+
+            Raises:
+                ValueError: If the source is not a directory, which stops the
+                    other lookups.
+            """
+            if not self._is_directory_source(rpath, file_kwargs):
+                raise ValueError(errors[rpath])
+
+        if lookups:
+            # At once, as get_file() looked them up in the batch.
+            self._run_batch(look_up, lookups, min(limit, len(lookups)))
+        directories = markers.union(lookups)
+        return {(rp, lp) for rp, lp in pairs if not isfilelike(lp) and rp in directories}
 
     def _is_directory_source(
         self,
@@ -3995,7 +4158,9 @@ class S3FileSystem(AbstractFileSystem):
             rpath: S3 destination path, or list of paths when ``lpath`` is a
                 list.
             recursive: Whether to copy the directories with their contents.
-            callback: Progress callback. It and its branches for the files
+            callback: Progress callback, advanced by one as each upload
+                ends, also a failed one; the local directories, which upload
+                nothing, are not counted. It and its branches for the files
                 are used from the threads that upload them, one at a time.
             maxdepth: Maximum depth of a recursive copy.
             batch_size: Number of uploads to run at the same time, as in
@@ -4004,9 +4169,11 @@ class S3FileSystem(AbstractFileSystem):
 
         Raises:
             ValueError: If two files have the same destination, the
-                destination of a local file names a version, also when
-                ``rpath`` names one and the file is named below it, or
-                ``batch_size`` is neither positive, -1, nor None.
+                destination of a local file is not an S3 path or names a
+                version, also when ``rpath`` names one and the file is named
+                below it, or ``batch_size`` is neither positive, -1, nor
+                None. A destination without a key, to which ``put_file()``
+                writes nothing, is not checked.
         """
         lpath, rpath = self._stringify_paths(lpath), self._stringify_paths(rpath)
         limit = self._batch_limit(batch_size)
@@ -4028,13 +4195,17 @@ class S3FileSystem(AbstractFileSystem):
                 pair: The local source and its S3 destination.
             """
             lp, rp = pair
-            # Named after the destination as a string.
-            with locked.branched(lp, str(rp)) as child:
-                self.put_file(lp, rp, callback=child, **call_kwargs)
-            locked.relative_update(1)
+            try:
+                # Named after the destination as a string.
+                with locked.branched(lp, str(rp)) as child:
+                    self.put_file(lp, rp, callback=child, **call_kwargs)
+            finally:
+                # As each upload ends, also a failed one, as in _put().
+                locked.relative_update(1)
 
-        locked.set_size(len(pairs))
-        self._run_batch(put_pair, pairs, concurrency)
+        # As in _put(), only the files are transferred and counted.
+        locked.set_size(len(files))
+        self._run_batch(put_pair, files, concurrency)
 
     def _put_pairs(
         self, lpath, rpath, recursive=False, maxdepth=None, **kwargs
@@ -4050,7 +4221,9 @@ class S3FileSystem(AbstractFileSystem):
         named, e.g., ``x?versionId=v1`` is written to that key instead of
         naming a version. Any other destination, such as ``rpath`` itself,
         one of a list of destinations, or that of a local directory, is a
-        string without the protocol.
+        string without the protocol, unlike the sources of two lists of
+        :meth:`get`, which are passed to ``get_file()`` with the protocol they
+        are given with, if any.
 
         Args:
             lpath: Local source path, glob pattern, or list of them.
@@ -4067,8 +4240,11 @@ class S3FileSystem(AbstractFileSystem):
             local files among them, which ``put_file()`` uploads.
 
         Raises:
-            ValueError: If two files have the same destination, or ``rpath``
-                names a version and a local file is named below it.
+            ValueError: If two files have the same destination, the
+                destination of a file is not an S3 path or names a version,
+                or ``rpath`` names a version and a local file is named below
+                it. A destination without a key, to which ``put_file()``
+                writes nothing, is not checked.
         """
         if isinstance(lpath, list) and isinstance(rpath, list):
             pairs: list[tuple[str, str | S3Path]] = [
@@ -4115,7 +4291,14 @@ class S3FileSystem(AbstractFileSystem):
             pairs = list(zip(lpaths, rpaths, strict=True))
         # put_file() uploads nothing for a local directory.
         files = [pair for pair, is_dir in zip(pairs, directories, strict=True) if not is_dir]
-        if len({rp for _, rp in files}) != len(files):
+        # Checked as the S3 paths that put_file() parses them into, before
+        # anything is uploaded: one that is not an S3 path or names a version
+        # raises, as put_file() would. put_file() writes nothing to one
+        # without a key.
+        destinations = [d for d in (S3Path.of(rp) for _, rp in files) if d.key]
+        if any(d.version_id for d in destinations):
+            raise ValueError("Cannot write to the file with the version specified.")
+        if len(set(destinations)) != len(destinations):
             raise ValueError("Cannot put several paths to the same destination.")
         return pairs, files
 
@@ -4779,7 +4962,7 @@ class S3FileSystem(AbstractFileSystem):
             return
         raw = stringify_path(path)
         self._listing_cache.invalidate_path(
-            self._strip_protocol(raw), len(raw) - len(raw.rstrip("/"))
+            self._strip_protocol(raw), len(S3Path.split_trailing_separators(raw)[1])
         )
 
     def _invalidate(self, path: S3Path) -> None:
@@ -5104,8 +5287,8 @@ class S3FileTarget:
             # so that a reopened (e.g., unpickled) file reads the same version.
             path = f"{path}?versionId={version_id}"
         if version_id:
-            # A version is looked up by its bucket, key and version, also one
-            # that ends in a slash, which the lookup of a path string drops.
+            # A version is looked up by its bucket, key and version, without
+            # parsing the path again.
             target = s3_path.with_version_id(version_id)
         if "r" not in mode and not (
             fs.core.MULTIPART_UPLOAD_MIN_PART_SIZE

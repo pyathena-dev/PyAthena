@@ -1051,6 +1051,141 @@ class TestAioS3FileSystem:
         ] == sent
         assert callback.destinations == ["bucket/up/x?versionId=v1"]
 
+    @pytest.mark.parametrize("run", ["sync", "async"])
+    @pytest.mark.parametrize("glob", [False, True])
+    @pytest.mark.asyncio
+    async def test_put_strips_listed_destinations(self, tmp_path, run, glob):
+        # GH-1482: the destinations given in a list reach put_file() and the
+        # branches of the callback without their protocol, also for the files
+        # of a glob, unlike the sources of two lists of get().
+        fs = AioS3FileSystem(
+            key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
+        )
+        store, _ = serve_s3_keys(fs._sync_fs, set())
+        (tmp_path / "a").write_bytes(b"a")
+        (tmp_path / "b").write_bytes(b"b")
+        sources = f"{tmp_path}/*" if glob else [str(tmp_path / "a"), str(tmp_path / "b")]
+        destinations = ["s3://bucket/up/a", "s3::bucket/up/b"]
+        received = []
+        callback = BranchRecordingCallback()
+        if run == "sync":
+            put_file = fs._sync_fs.put_file
+
+            def recording_put_file(lpath, rpath, **kwargs):
+                received.append(rpath)
+                return put_file(lpath, rpath, **kwargs)
+
+            fs._sync_fs.put_file = recording_put_file
+            fs._sync_fs.put(sources, destinations, callback=callback)
+        else:
+            put_file = fs._put_file
+
+            async def recording_put_file(lpath, rpath, **kwargs):
+                received.append(rpath)
+                return await put_file(lpath, rpath, **kwargs)
+
+            fs._put_file = recording_put_file
+            await await_bounded(fs._put(sources, destinations, callback=callback))
+        assert store == {"up/a", "up/b"}
+        assert sorted(received) == ["bucket/up/a", "bucket/up/b"]
+        assert sorted(callback.destinations) == ["bucket/up/a", "bucket/up/b"]
+
+    @pytest.mark.parametrize("run", ["sync", "async"])
+    @pytest.mark.parametrize(
+        ("destination", "match", "uploaded"),
+        [
+            pytest.param("https://bad/key", "Invalid S3 path", set(), id="not-s3"),
+            pytest.param("bucket/x?versionId=v1", "version", set(), id="version"),
+            # put_file() writes nothing to a destination without a key, so two
+            # of them are no conflict.
+            pytest.param("bucket?versionId=v1", None, {"ok"}, id="no-key"),
+        ],
+    )
+    @pytest.mark.asyncio
+    async def test_put_checks_destinations_first(self, tmp_path, run, destination, match, uploaded):
+        # GH-1482: put() and _put() raise for a destination that put_file()
+        # would reject before anything is uploaded, one file at a time.
+        fs = AioS3FileSystem(
+            key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
+        )
+        store, _ = serve_s3_keys(fs._sync_fs, set())
+        sources = []
+        for name in ("a", "b", "c"):
+            (tmp_path / name).write_bytes(b"x")
+            sources.append(str(tmp_path / name))
+        args = (sources, ["bucket/ok", destination, "bucket/?versionId=v1"])
+
+        async def transfer():
+            if run == "sync":
+                fs._sync_fs.put(*args, batch_size=1)
+            else:
+                await await_bounded(fs._put(*args, batch_size=1))
+
+        if match is None:
+            await transfer()
+        else:
+            with pytest.raises(ValueError, match=match):
+                await transfer()
+        assert store == uploaded
+
+    @pytest.mark.parametrize("run", ["sync", "async"])
+    @pytest.mark.asyncio
+    async def test_put_counts_local_files(self, tmp_path, run):
+        # GH-1482: put() and _put() size and advance the callback by the
+        # local files, without the directories of a recursive copy.
+        fs = AioS3FileSystem(
+            key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
+        )
+        store, _ = serve_s3_keys(fs._sync_fs, set())
+        (tmp_path / "src" / "empty").mkdir(parents=True)
+        (tmp_path / "src" / "a").write_bytes(b"a")
+        callback = _RecordingCallback()
+        if run == "sync":
+            fs._sync_fs.put(
+                str(tmp_path / "src"), "s3://bucket/up/", recursive=True, callback=callback
+            )
+        else:
+            await await_bounded(
+                fs._put(str(tmp_path / "src"), "s3://bucket/up/", recursive=True, callback=callback)
+            )
+        assert store == {"up/src/a"}
+        assert callback.events == [("size", 1), ("update", 1)]
+
+    @pytest.mark.parametrize("run", ["sync", "async"])
+    @pytest.mark.parametrize("method", ["get", "put"])
+    @pytest.mark.asyncio
+    async def test_failed_transfer_advances_progress(self, tmp_path, run, method):
+        # GH-1482: get() and put() advance the callback as each transfer
+        # ends, also a failed one, as _get() and _put() do.
+        fs = AioS3FileSystem(
+            key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
+        )
+        serve_s3_keys(fs._sync_fs, {"a"})
+        (tmp_path / "dir").mkdir()
+        if method == "get":
+            # A directory cannot be written as a file; Windows raises
+            # PermissionError.
+            args, error = (
+                (["bucket/a"], [str(tmp_path / "dir")]),
+                (
+                    IsADirectoryError,
+                    PermissionError,
+                ),
+            )
+        else:
+            args, error = ([str(tmp_path / "missing")], ["bucket/x"]), FileNotFoundError
+        callback = _RecordingCallback()
+
+        async def transfer():
+            if run == "sync":
+                getattr(fs._sync_fs, method)(*args, callback=callback)
+            else:
+                await await_bounded(getattr(fs, f"_{method}")(*args, callback=callback))
+
+        with pytest.raises(error):
+            await transfer()
+        assert callback.events == [("size", 1), ("update", 1)]
+
     def test_put_in_transaction_names_destinations_after_local_files(self, tmp_path):
         # GH-1404: in a transaction, the file of a destination named after a
         # local file joins the transaction of this filesystem.
@@ -3341,6 +3476,82 @@ class TestAioS3FileSystem:
         assert not (tmp_path / "unused").exists()
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("keys", "rpath", "lpath", "kwargs"),
+        [
+            # An object and a key below it.
+            ({"k", "k/child"}, "s3://bucket/k", "out/", {"recursive": True}),
+            # Destinations that the caller names.
+            (
+                {"k", "k/child"},
+                ["s3://bucket/k", "s3://bucket/k/child"],
+                ["out/a", "out/a/b"],
+                {},
+            ),
+        ],
+    )
+    async def test_get_file_with_destinations_below_it(self, tmp_path, keys, rpath, lpath, kwargs):
+        # GH-1487: as in S3FileSystem.get(), a download that writes a file at
+        # a local path that another destination lies below raises before any
+        # transfer or local directory. It failed with IsADirectoryError after
+        # creating the directory of the key below the object.
+        fs = AioS3FileSystem(
+            key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
+        )
+        _, requests = serve_s3_keys(fs._sync_fs, keys)
+        local = (
+            [f"{tmp_path}/{p}" for p in lpath] if isinstance(lpath, list) else f"{tmp_path}/{lpath}"
+        )
+
+        with pytest.raises(ValueError, match="below the destination of a file"):
+            await await_bounded(fs._get(rpath, local, **kwargs))
+        assert not [name for name, _ in requests if name == "get_object"]
+        assert list(tmp_path.iterdir()) == []
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("rpath", "local"),
+        [
+            ("s3://bucket/dir", ["dir/", "dir/a", "dir/b"]),
+            ("s3://bucket/dir/", ["a", "b"]),
+        ],
+    )
+    async def test_get_folder_markers(self, tmp_path, rpath, local):
+        # GH-1487: as in S3FileSystem.get(), a folder marker creates the local
+        # directory of its directory, which it does not conflict with. It
+        # raised "Cannot get several paths to the same destination.", and
+        # for "dir/" IsADirectoryError.
+        fs = AioS3FileSystem(
+            key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
+        )
+        _, requests = serve_s3_keys(fs._sync_fs, {"dir/", "dir/a", "dir/b"})
+
+        await await_bounded(fs._get(rpath, f"{tmp_path}/out/", recursive=True))
+        out = tmp_path / "out"
+        assert (
+            sorted(
+                p.relative_to(out).as_posix() + ("/" if p.is_dir() else "") for p in out.rglob("*")
+            )
+            == local
+        )
+        assert not [r for name, r in requests if name == "get_object" and r["Key"].endswith("/")]
+
+    @pytest.mark.asyncio
+    async def test_get_looks_up_directories_once(self, tmp_path):
+        # GH-1487: as in S3FileSystem.get(), _get() reuses the lookups of the
+        # check for the directories instead of letting _get_file() look them
+        # up again.
+        fs = AioS3FileSystem(
+            key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
+        )
+        _, requests = serve_s3_keys(fs._sync_fs, {"t/d/f", "t/d/g"})
+
+        await await_bounded(fs._get("s3://bucket/t", f"{tmp_path}/out/", recursive=True))
+        lookups = [r["Key"] for name, r in requests if name == "head_object"]
+        assert sorted(k for k in lookups if k in {"t", "t/d"}) == ["t", "t/d"]
+        assert sorted(p.name for p in (tmp_path / "out" / "t" / "d").iterdir()) == ["f", "g"]
+
+    @pytest.mark.asyncio
     async def test_get_uncreatable_directory_fails_first(self, tmp_path):
         # GH-1425: as in fsspec's _get(), the parent directories of the local
         # paths are created before any download, so a directory that cannot
@@ -3397,6 +3608,37 @@ class TestAioS3FileSystem:
             "bucket/dir",
             "bucket/dir/a1",
         ]
+
+    def test_strip_protocol_keeps_version_slashes(self):
+        # GH-1469: as S3FileSystem, whose expansion and lookups the
+        # filesystem runs, so that both name the same paths.
+        path = "s3://bucket/a/key?versionId=v1/"
+        assert AioS3FileSystem._strip_protocol(path) == "bucket/a/key?versionId=v1/"
+        assert AioS3FileSystem._parent(path) == "bucket/a"
+
+        # The protocols and the root marker of a subclass are used, as fsspec
+        # uses them.
+        class Filesystem(AioS3FileSystem):
+            protocol = ("s3", "s3a", "other")
+            root_marker = "/"
+
+        assert Filesystem._strip_protocol("other://bucket/key?versionId=v1/") == (
+            "bucket/key?versionId=v1/"
+        )
+        assert Filesystem._parent("other://bucket/a/key") == "/bucket/a"
+        assert Filesystem._parent("other://bucket/a/key?versionId=x/y") == "/bucket/a"
+        assert Filesystem._parent("s3://bucket?versionId=v1/") == "/"
+
+    @pytest.mark.asyncio
+    async def test_glob_pattern_ending_in_a_slash_after_a_query(self):
+        # GH-1469: as with S3FileSystem.glob(), the pattern selects the
+        # directories that it matches.
+        fs = AioS3FileSystem(
+            key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
+        )
+        serve_s3_keys(fs._sync_fs, {"abversionId=v1/x", "acversionId=v1"})
+
+        assert await fs._glob("s3://bucket/a?versionId=v1/") == ["bucket/abversionId=v1"]
 
     @pytest.mark.asyncio
     async def test_get_passes_kwargs_to_expansion(self, tmp_path):
