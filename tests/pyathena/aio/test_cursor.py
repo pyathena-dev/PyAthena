@@ -1,4 +1,5 @@
 import asyncio
+import dataclasses
 import threading
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
@@ -226,6 +227,23 @@ class TestAioCursor:
             "GetQueryExecution",
         ]
         assert requests[0][1]["ExecutionParameters"] == ["'1'"]
+
+    async def test_execute_merges_options_once(self):
+        """GH-1506: the options of execute() are merged once, as in every cursor."""
+
+        @dataclasses.dataclass(frozen=True)
+        class RoutedOptions(ExecuteOptions):
+            def merge(self, **overrides):
+                merged = super().merge(**overrides)
+                return dataclasses.replace(merged, work_group=f"{merged.work_group}-routed")
+
+        cursor = placeholder_connection(AioConnection).cursor()
+        with (
+            answered_requests(cursor.connection.client) as requests,
+            pytest.raises(OperationalError),
+        ):
+            await cursor.execute("SELECT 1", options=RoutedOptions(work_group="wg"))
+        assert requests[0][1]["WorkGroup"] == "wg-routed"
 
     @pytest.mark.parametrize(
         "final_state",
