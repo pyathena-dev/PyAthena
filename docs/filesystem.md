@@ -909,7 +909,8 @@ print(result.etag, result.version_id)
 DeleteObjects request accepts. `S3DeleteBatch.from_paths()` groups paths into batches
 of up to 1,000 objects per bucket. The objects that S3 could not delete are in the
 `errors` of the returned `S3DeleteResult`, not raised; as in S3, deleting a key that
-does not exist is not an error.
+does not exist is not an error. Its `deleted_objects` holds the deleted objects with
+the delete marker fields of the response, and `deleted` their paths.
 
 ```python
 from pyathena.filesystem.s3_object import S3DeleteBatch

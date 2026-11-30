@@ -105,7 +105,9 @@ class TestS3Object:
             key=None,
             version_id=None,
         )
-        assert actual.to_api_repr() == {"StorageClass": "BUCKET"}
+        # GH-1529: the pseudo storage class of a bucket entry is no request
+        # parameter.
+        assert actual.to_api_repr() == {}
 
         actual = S3Object(
             init={
@@ -657,7 +659,12 @@ class TestS3MultipartUploadPart:
         response = {"CopyPartResult": result} if copy else result
         part = S3MultipartUploadPart(2, response)
         assert getattr(part, property_name) == "checksum"
-        assert part.to_api_repr() == {"ETag": '"part"', "PartNumber": 2, field: "checksum"}
+        # GH-1529: the entry carries the checksum of the upload's algorithm.
+        algorithm = field.removeprefix("Checksum")
+        assert part.to_api_repr(algorithm) == {"ETag": '"part"', "PartNumber": 2, field: "checksum"}
+        assert part.to_api_repr(None) == {"ETag": '"part"', "PartNumber": 2}
+        other = "SHA1" if algorithm != "SHA1" else "SHA256"
+        assert part.to_api_repr(other) == {"ETag": '"part"', "PartNumber": 2}
 
 
 class TestS3CompleteMultipartUpload:
@@ -877,7 +884,9 @@ def test_checksums(model, result_key):
             _output_members("ListMultipartUploads"),
             {"Prefix", "Delimiter", "MaxUploads", "EncodingType", "KeyMarker", "UploadIdMarker"},
         ),
-        (S3DeleteResult, _output_members("DeleteObjects"), set()),
+        # The paths of Deleted are the property deleted of the stored
+        # deleted_objects.
+        (S3DeleteResult, _output_members("DeleteObjects"), {"Deleted"}),
         # The checksums of the results of copies are in CopyObjectResult.
         (S3CopyObject, _output_members("CopyObject", "CopyObjectResult"), set()),
         (S3CompleteMultipartUpload, _output_members("CompleteMultipartUpload"), set()),
@@ -1057,19 +1066,21 @@ def test_models_set_every_field(model, args):
         assert vars(restored) == vars(actual)
 
 
-def test_delete_result_compares_as_before():
-    # GH-1527: the delete marker fields and RequestCharged take no part in
-    # the equality of results, so that a result built from the paths, as
-    # before they were kept, equals the result of the response.
+def test_delete_result_stores_deleted_objects():
+    # GH-1529: a result stores its deleted objects and derives their paths,
+    # so that the two views cannot disagree; the fields after the bucket are
+    # keyword-only, and RequestCharged takes no part in the equality.
     path = S3Path("b", "k")
     actual = S3DeleteResult.from_response(
         "b",
         {"Deleted": [{"Key": "k", "DeleteMarker": True}], "RequestCharged": "requester"},
     )
-    assert actual == S3DeleteResult("b", (path,))
-    assert actual.deleted_objects == (S3DeletedObject(path, True),)
-    # A replaced field is taken as given.
-    assert dataclasses.replace(actual, deleted=()).deleted == ()
+    assert actual.deleted == (path,)
+    assert actual == S3DeleteResult("b", deleted_objects=(S3DeletedObject(path, True),))
+    assert actual != S3DeleteResult("b", deleted_objects=(S3DeletedObject(path),))
+    assert dataclasses.replace(actual, deleted_objects=()).deleted == ()
+    with pytest.raises(TypeError):
+        S3DeleteResult("b", (path,))  # type: ignore[misc]
     # Nor does RequestCharged distinguish the listing pages, as keys too.
     charged = {"RequestCharged": "requester"}
     for page in (S3ListObjectsPage, S3ListObjectVersionsPage, S3ListMultipartUploadsPage):

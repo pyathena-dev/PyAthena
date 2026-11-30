@@ -1419,9 +1419,7 @@ class S3FileSystem(AbstractFileSystem):
             # Nothing caches the key prefix, and the cached listing of the
             # parent may predate it.
             self._listing_cache.evict_parent_listing(path)
-            return S3Object.directory(
-                path.bucket, path.key.rstrip("/") if path.key else None, version_id
-            )
+            return S3Object.directory(path.bucket, path.key.rstrip("/") if path.key else None)
         raise FileNotFoundError(str(path))
 
     def _find(

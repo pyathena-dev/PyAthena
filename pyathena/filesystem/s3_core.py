@@ -1013,9 +1013,6 @@ class S3Core:
             ValueError: If the upload has no bucket, key, or upload ID.
         """
         request = upload.request_identity()
-        part_fields = {"ETag", "PartNumber"}
-        if upload.checksum_algorithm is not None:
-            part_fields.add(f"Checksum{upload.checksum_algorithm}")
         if upload.checksum_type is not None:
             # S3 requires the type of the upload, which replaces an inherited
             # one.
@@ -1025,10 +1022,7 @@ class S3Core:
             # S3 verifies on the completion of a full-object upload.
             params = {**self._payload_defaults("complete_multipart_upload", params), **params}
         request["MultipartUpload"] = {
-            "Parts": [
-                {key: value for key, value in part.to_api_repr().items() if key in part_fields}
-                for part in parts
-            ]
+            "Parts": [part.to_api_repr(upload.checksum_algorithm) for part in parts]
         }
         _logger.debug(f"Complete multipart upload {upload.upload_id}.")
         response = self.call(self._client.complete_multipart_upload, **request, **params)
@@ -1357,8 +1351,12 @@ class S3Core:
             The annotation names, across all pages.
 
         Raises:
+            TypeError: If ``params`` has ``ContinuationToken``: the method
+                returns the names of all pages, from the first one.
             ValueError: If the path has no key.
         """
+        if "ContinuationToken" in params:
+            raise TypeError("The annotations are listed from the first page.")
         if not path.key:
             raise ValueError(f"The path has no key: {path.uri}.")
         request: dict[str, Any] = {"Bucket": path.bucket, "Key": path.key}

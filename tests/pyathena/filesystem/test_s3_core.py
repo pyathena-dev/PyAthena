@@ -1111,10 +1111,9 @@ class TestS3Core:
         # the deleted objects keep their delete marker fields.
         assert result == S3DeleteResult(
             "bucket",
-            deleted=(S3Path("bucket", "a"),),
+            deleted_objects=(S3DeletedObject(S3Path("bucket", "a"), True, "m1"),),
             errors=(S3DeleteError(S3Path("bucket", "b", "v1"), "AccessDenied", "Denied"),),
         )
-        assert result.deleted_objects == (S3DeletedObject(S3Path("bucket", "a"), True, "m1"),)
 
     def test_delete_objects_quiet(self):
         core, stubber = _make_core()
@@ -1453,21 +1452,18 @@ class TestS3Core:
     @pytest.mark.parametrize(
         ("method", "args", "missing"),
         [
-            ("upload_part", (1, b"data"), "Bucket"),
-            ("upload_part", (1, b"data"), "Key"),
+            # GH-1529: botocore does not check an empty UploadId, while it
+            # reports a missing bucket or key itself.
             ("upload_part", (1, b"data"), "UploadId"),
-            # The other operations check the same identity.
             ("upload_part_copy", (1, S3Path("source", "key")), "UploadId"),
-            ("complete_multipart_upload", ([],), "Key"),
-            ("abort_multipart_upload", (), "Bucket"),
+            ("complete_multipart_upload", ([],), "UploadId"),
+            ("abort_multipart_upload", (), "UploadId"),
         ],
         ids=[
-            "upload_part-Bucket",
-            "upload_part-Key",
             "upload_part-UploadId",
             "upload_part_copy-UploadId",
-            "complete_multipart_upload-Key",
-            "abort_multipart_upload-Bucket",
+            "complete_multipart_upload-UploadId",
+            "abort_multipart_upload-UploadId",
         ],
     )
     def test_multipart_upload_requires_identity(self, method, args, missing):
@@ -1512,7 +1508,7 @@ class TestS3Core:
             )
         stubber.assert_no_pending_responses()
         assert (part.part_number, part.etag) == (1, '"part"')
-        assert part.to_api_repr()["ChecksumSHA256"] == "sha"
+        assert part.to_api_repr("SHA256")["ChecksumSHA256"] == "sha"
 
     @pytest.mark.parametrize(
         ("size", "block_size", "ranges"),
@@ -1961,6 +1957,13 @@ class TestS3Core:
         assert plan.part_params == {}
         with pytest.raises(botocore.exceptions.ParamValidationError, match="ContentTyp"):
             core.client.create_multipart_upload(Bucket="bucket", Key="dst", **plan.create_params)
+
+    def test_list_object_annotations_from_a_token(self):
+        # GH-1529: the method returns the names of all pages, so a start token
+        # is refused, as the other iterators refuse theirs.
+        core, stubber = _make_core()
+        with stubber, pytest.raises(TypeError, match="first page"):
+            core.list_object_annotations(S3Path("bucket", "key"), ContinuationToken="t0")
 
     def test_list_object_annotations(self):
         core, stubber = _make_core()
