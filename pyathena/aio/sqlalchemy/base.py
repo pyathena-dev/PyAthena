@@ -12,8 +12,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections import deque
-from collections.abc import MutableMapping
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any
 
 from sqlalchemy import pool
 from sqlalchemy.engine import AdaptedConnection
@@ -396,12 +395,6 @@ class AthenaAioDialect(AthenaDialect):
     @override
     def dbapi(cls) -> ModuleType:  # type: ignore[override]
         return AthenaAioAdaptedDBAPI()  # type: ignore[return-value]
-
-    @override
-    def create_connect_args(self, url: URL) -> tuple[tuple[str], MutableMapping[str, Any]]:
-        opts = self._create_connect_args(url)
-        self._connect_options = opts
-        return cast(tuple[str], ()), opts
 
     @override
     def get_driver_connection(self, connection: Any) -> Any:

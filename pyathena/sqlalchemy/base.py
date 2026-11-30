@@ -379,37 +379,29 @@ class AthenaDialect(DefaultDialect):
             and "use_insertmanyvalues" not in self._explicit_engine_options
         ):
             self.use_insertmanyvalues = strtobool(use_insertmanyvalues)
-        # Store on the dialect so compilers can consult connection options
-        # (e.g. catalog_name for S3 Tables detection). Assigned here rather than
-        # in create_connect_args because subclass dialects call this method
-        # directly and mutate the returned dict afterwards; sharing the same
-        # object keeps _connect_options in sync with their updates.
-        self._connect_options = opts
+        # The DDL compiler reads the URL's options until the engine connects,
+        # and the first connection's from then on (see connect()). A copy, so
+        # that neither driver dialects, which call this method and then add to
+        # the returned dict, nor SQLAlchemy versions that update it with
+        # connect_args change it.
+        self._connect_options = dict(opts)
         return opts
+
+    @override
+    def connect(self, *cargs: Any, **cparams: Any) -> DBAPIConnection:
+        # SQLAlchemy passes the URL's options merged with connect_args and with
+        # the changes of do_connect event handlers. A connection that the
+        # dialect does not create, such as one that creator= returns, leaves
+        # the URL's.
+        connection = super().connect(*cargs, **cparams)
+        if not self._connected:
+            self._connect_options = cparams
+        return connection
 
     @staticmethod
     def _cursor_option(raw_connection: PoolProxiedConnection, name: str) -> Any:
         """Return a cursor option, letting ``cursor_kwargs`` override the connection default."""
         return raw_connection.cursor_kwargs.get(name, getattr(raw_connection, name))
-
-    def _connect_cursor_option(self, name: str, default: Any = None) -> Any:
-        """Return a cursor option that the connection options give.
-
-        This is the value before the engine connects. The ``cursor_kwargs`` of
-        the connection options override the option itself, as they do on a
-        connection.
-
-        Args:
-            name: The cursor option name.
-            default: The value when the connection options do not set the
-                option, or set it to ``None``.
-
-        Returns:
-            The value from ``cursor_kwargs``, else the option's, else ``default``.
-        """
-        cursor_kwargs = cast(Mapping[str, Any], self._connect_options.get("cursor_kwargs") or {})
-        value = self._connect_options.get(name)
-        return cursor_kwargs.get(name, default if value is None else value)
 
     @override
     def initialize(self, connection: Connection) -> None:
@@ -432,11 +424,11 @@ class AthenaDialect(DefaultDialect):
         """The S3 staging directory of the cursors that run the engine's statements.
 
         It is the first connection's once the engine has connected. Before
-        that, it comes from the connection options (the URL query and
-        ``connect_args``), else from the ``AWS_ATHENA_S3_STAGING_DIR``
-        environment variable, and an empty string disables it. A dialect
-        without connection options, such as one that no engine created or a
-        mock engine's, has none.
+        that, it comes from the ``s3_staging_dir`` option of the connection
+        URL, else from the ``AWS_ATHENA_S3_STAGING_DIR`` environment variable,
+        and an empty string disables it; ``connect_args`` apply from the first
+        connection. A dialect without connection options, such as one that no
+        engine created or a mock engine's, has none.
 
         Returns:
             The staging directory, or ``None`` when there is none.
@@ -447,39 +439,37 @@ class AthenaDialect(DefaultDialect):
         # environment variable alone does not give it a staging directory.
         if not self._connect_options:
             return None
-        return (
-            self._connect_cursor_option(
-                "s3_staging_dir", os.getenv(AthenaConnection._ENV_S3_STAGING_DIR)
-            )
-            or None
-        )
+        s3_staging_dir = self._connect_options.get("s3_staging_dir")
+        if s3_staging_dir is None:
+            s3_staging_dir = os.getenv(AthenaConnection._ENV_S3_STAGING_DIR)
+        return cast(str | None, s3_staging_dir) or None
 
     @property
     def default_catalog_name(self) -> str | None:
         """The catalog of the cursors that run the engine's statements.
 
         It is the first connection's once the engine has connected, and comes
-        from the connection options (the URL query and ``connect_args``) before
-        that.
+        from the ``catalog_name`` option of the connection URL before that;
+        ``connect_args`` apply from the first connection.
 
         Returns:
             The catalog name, or ``None`` when none is given, such as before
-            the engine connects without a ``catalog_name`` option, or when
+            the engine connects with a URL without ``catalog_name``, or when
             ``cursor_kwargs`` set it to ``None``.
         """
         if self._connected:
             return self._connection_catalog_name
-        return cast(str | None, self._connect_cursor_option("catalog_name"))
+        return cast(str | None, self._connect_options.get("catalog_name"))
 
     @property
     def _ddl_schema_name(self) -> str:
         """The schema in the location of a table that DDL leaves without one.
 
         It is ``default_schema_name`` once the engine has connected. Before
-        that, it comes from the connection options' ``schema_name``, which
-        ``cursor_kwargs`` override, or is Athena's ``default`` database.
+        that, it is the ``schema_name`` that the connection URL gives, or
+        Athena's ``default`` database.
         """
-        return self.default_schema_name or self._connect_cursor_option("schema_name") or "default"
+        return self.default_schema_name or self._connect_options.get("schema_name") or "default"
 
     @classmethod
     def _reflection_schema(cls, raw_connection: PoolProxiedConnection, schema: str | None) -> str:
