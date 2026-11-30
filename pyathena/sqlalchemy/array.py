@@ -23,6 +23,8 @@ from pyathena.util import override
 
 # SQLAlchemy 2.0.0's ARRAY comparator is not generic at runtime.
 if TYPE_CHECKING:
+    from sqlalchemy.sql.type_api import _ResultProcessorType
+
     _ArrayComparatorBase = sqltypes.ARRAY.Comparator[Any]
 else:
     _ArrayComparatorBase = sqltypes.ARRAY.Comparator
@@ -283,6 +285,7 @@ class _ArrayValueProcessor:
         self.type_ = type_
         self.dialect = dialect
         self._type_inspector = _ArrayTypeInspector(dialect)
+        self._result_processors: dict[TypeEngine[Any], _ResultProcessorType[Any] | None] = {}
 
     def bind(self, value: Any) -> Any:
         return self._bind(value, self.type_)
@@ -400,6 +403,21 @@ class _ArrayValueProcessor:
             raise exc.CompileError(f"No ARRAY element literal processor for {type_!r}.")
         return str(processor(value))
 
+    def _result_processor(self, type_: TypeEngine[Any]) -> _ResultProcessorType[Any] | None:
+        """Return the dialect's result processor of an element type, created once per type.
+
+        Args:
+            type_: The declared element type.
+
+        Returns:
+            The processor, or None if the type has none.
+        """
+        if type_ not in self._result_processors:
+            self._result_processors[type_] = type_.dialect_impl(self.dialect).result_processor(
+                self.dialect, None
+            )
+        return self._result_processors[type_]
+
     def _decode(self, value: Any, type_: TypeEngine[Any], as_tuple: bool = False) -> Any:
         variant = self._type_inspector.variant(type_)
         if variant is not None:
@@ -439,7 +457,7 @@ class _ArrayValueProcessor:
             return int(value)
         # Before SQLAlchemy 2.1, Float is a subclass of Numeric, so check it first.
         if isinstance(type_, types.Float):
-            processor = type_.dialect_impl(self.dialect).result_processor(self.dialect, None)
+            processor = self._result_processor(type_)
             value = float(value)
             return processor(value) if processor else value
         if isinstance(type_, types.Numeric):
@@ -452,7 +470,7 @@ class _ArrayValueProcessor:
             return value if isinstance(value, bytes) else bytes.fromhex(value)
         if isinstance(type_, types.String):
             value = str(value)
-            processor = type_.dialect_impl(self.dialect).result_processor(self.dialect, None)
+            processor = self._result_processor(type_)
             return processor(value) if processor else value
         return value
 
