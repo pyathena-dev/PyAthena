@@ -1264,7 +1264,9 @@ class AthenaStatementCompiler(SQLCompiler):
             prefix = SQLCompiler.visit_table(self, table, asfrom=True)
             suffix = sqltext.removeprefix(prefix)
             if sqltext.startswith(prefix) and self._ALIAS_KEYWORD_PATTERN.match(suffix):
-                return prefix, suffix
+                # The caller's text, not the rendering, which can be a
+                # quoted_name.
+                return sqltext[: len(prefix)], suffix
             return None
         suffix = self.get_render_as_alias_suffix(SQLCompiler.visit_alias(self, table, ashint=True))
         prefix = sqltext.removesuffix(suffix)

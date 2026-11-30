@@ -1075,9 +1075,31 @@ class TestAthenaStatementCompiler:
 
     def test_hint_that_only_passes_isinstance_is_not_read(self):
         # A mock that isinstance() takes for a str is not read as a hint.
+        hint = MagicMock(spec=str)
+        hint.upper.side_effect = AssertionError("the hint was read")
         alias = Table("events", MetaData(), Column("id", Integer)).alias("a")
-        statement = update(alias).values(id=1).with_hint(MagicMock(spec=str))
+        statement = update(alias).values(id=1).with_hint(hint)
         assert self._compile_sql(statement).startswith("UPDATE events AS a ")
+
+    def test_time_travel_hint_of_generated_alias_passes_text_of_its_own(self):
+        # A compiler hook after the Athena compiler in the MRO receives the
+        # table part of the text it was given, as a plain str, not the
+        # quoted_name that SQLCompiler renders for the table.
+        received = []
+
+        class RecordingHooks(SQLCompiler):
+            def format_from_hint_text(self, sqltext, table, hint, iscrud):
+                received.append(type(sqltext))
+                return super().format_from_hint_text(sqltext, table, hint, iscrud)
+
+        class HookedCompiler(self.dialect.statement_compiler, RecordingHooks):
+            pass
+
+        table_ = Table("events", MetaData(), Column("id", Integer))
+        other = Table("events", MetaData(), Column("id", Integer), schema="db")
+        statement = select(table_.c.id, other.c.id).with_hint(table_, "FOR VERSION AS OF 1")
+        HookedCompiler(self.dialect, statement)
+        assert received == [str]
 
     def test_time_travel_hint_of_dml_target_aliased_by_hook(self):
         # A compiler hook that renders a DML target table with an alias. The
