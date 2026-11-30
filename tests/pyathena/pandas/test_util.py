@@ -957,7 +957,7 @@ def test_to_sql_with_multiple_partitions(cursor):
     assert cursor.fetchall() == [(10,)]
 
 
-def _record_to_sql(df, name, schema, requests, **kwargs):
+def _record_to_sql(df, name, schema, requests, rows=None, **kwargs):
     """Run ``to_sql`` against an existing table, recording what it sends.
 
     Args:
@@ -967,6 +967,8 @@ def _record_to_sql(df, name, schema, requests, **kwargs):
         requests: A list that receives ``("query", query string)`` for each query,
             ``("s3", operation name)`` for each S3 request, and
             ``("upload", key prefix)`` for each Parquet upload.
+        rows: A list that receives ``(key prefix, values of the column col)``
+            for each Parquet upload, if given.
         **kwargs: Other arguments of ``to_sql``.
     """
     conn = placeholder_connection()
@@ -986,6 +988,8 @@ def _record_to_sql(df, name, schema, requests, **kwargs):
 
     def upload(df, bucket_name, prefix, *args):
         requests.append(("upload", prefix))
+        if rows is not None:
+            rows.append((prefix, df["col"].tolist()))
 
     try:
         with (
@@ -1079,23 +1083,26 @@ def test_to_sql_partition_column_named_like_index_level():
 
 def test_to_sql_partitions_keep_groups_that_compare_equal():
     # pandas groups -0.0 apart from 0.0, and NaN is not a null in an Arrow array.
-    values = pa.array([-0.0, 0.0, float("nan")])
+    # The rows are not in key order, and the index is reset before the upload.
+    values = pa.array([float("nan"), 0.0, -0.0])
     df = pd.DataFrame({"col": np.int64([1, 2, 3]), "p": pd.arrays.ArrowExtensionArray(values)})
-    requests = []
-    _record_to_sql(df, "existing", "default", requests, partitions=["p"], if_exists="append")
-    assert sorted(value for kind, value in requests if kind == "upload") == [
-        "data/p=-0.0/",
-        "data/p=0.0/",
-        "data/p=nan/",
+    requests, rows = [], []
+    _record_to_sql(
+        df, "existing", "default", requests, rows, partitions=["p"], if_exists="append", index=True
+    )
+    assert sorted(rows) == [
+        ("data/p=-0.0/", [3]),
+        ("data/p=0.0/", [2]),
+        ("data/p=nan/", [1]),
     ]
     assert sorted(
-        value.split("LOCATION ")[-1]
+        value.split("PARTITION ")[-1]
         for kind, value in requests
         if kind == "query" and value.startswith("ALTER")
     ) == [
-        "'s3://bucket/data/p=-0.0/'",
-        "'s3://bucket/data/p=0.0/'",
-        "'s3://bucket/data/p=nan/'",
+        "(`p` = '-0.0') LOCATION 's3://bucket/data/p=-0.0/'",
+        "(`p` = '0.0') LOCATION 's3://bucket/data/p=0.0/'",
+        "(`p` = 'nan') LOCATION 's3://bucket/data/p=nan/'",
     ]
 
 

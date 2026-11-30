@@ -322,7 +322,9 @@ def to_sql(
         quoted_keys = [hive_quoted_identifier(key) for key in partitions]
         for keys in df.groupby(by=[df[key] for key in partitions], observed=True).size().index:
             keys = keys if len(partitions) > 1 else (keys,)
-            texts = [f"{val}" for val in keys]
+            # A plain str, so the prefix and the partition value read the same
+            # text even if a key's __format__ returns a str subclass.
+            texts = [str.__str__(f"{val}") for val in keys]
             partition_prefix = "/".join(
                 f"{key}={text}" for key, text in zip(partitions, texts, strict=True)
             )
