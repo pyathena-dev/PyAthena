@@ -551,8 +551,9 @@ TBLPROPERTIES (
 ```
 
 All Iceberg partition transforms (`year`, `month`, `day`, `hour`, `bucket`, `truncate`) are supported, the same as
-for other Iceberg tables. CTAS (`CREATE TABLE ... AS SELECT`) is not modeled as a SQLAlchemy construct; issue it as
-raw SQL via `text()`. Managed Iceberg CTAS requires `is_external = false`:
+for other Iceberg tables. With SQLAlchemy 2.1, `Select.into()` builds a CTAS (`CREATE TABLE ... AS SELECT`) statement,
+but PyAthena renders no `WITH (...)` table properties for it. Issue a CTAS that needs table properties as raw SQL via
+`text()`. Managed Iceberg CTAS requires `is_external = false`:
 
 ```python
 conn.execute(text(
@@ -1258,6 +1259,8 @@ Literal SQL expressions need an explicit label, for example `literal_column("car
 This avoids dropping unnamed columns or exposing internal ordering columns when the result is wrapped.
 An outer `TypeDecorator` retains its result processor as well as native ARRAY ordering.
 Raw `text()` queries and direct DB API queries retain the cursor's existing conversion behavior described below; they do not receive this projection automatically.
+With SQLAlchemy 2.1, `CreateView` and `Select.into()` also apply this projection to a SELECT built from SQLAlchemy column expressions, so the view or table gets a `varchar` column for each typed ARRAY column of that SELECT, holding PyAthena's JSON transport text (`{"_pyathena_array":[...]}`) instead of the array.
+They store a textual SELECT, such as `text("SELECT items FROM events").columns(items=ARRAY(Integer))`, as written, which keeps a native ARRAY column; so does a `CREATE VIEW ... AS SELECT` or `CREATE TABLE ... AS SELECT` statement issued via `text()`.
 
 Compared with earlier releases, reflected ARRAY columns are no longer reported as `String`.
 ARRAY DDL now renders integer elements as `INT` and row elements as `STRUCT<...>`.
@@ -1323,6 +1326,8 @@ SQLAlchemy can rewrite negation into an element-wise comparison before dialect c
 For example, SQLAlchemy 2.0 turns `~(any_(flags) == True)` into an element-wise `!= True` comparison, and older 2.0 releases also rewrite non-boolean comparisons this way; SQLAlchemy 2.1 negates the whole match instead.
 To negate the whole match, always explicitly group the comparison first: `~(any_(flags) == True).self_group()`.
 Quantifiers over subqueries retain their usual SQL compilation.
+The lambda variable of `any_match` and `all_match` is named `_pyathena_element_<n>`, and PyAthena picks a name that does not occur, ignoring case, in the names and `text()` SQL it finds in the comparison and the statement.
+PyAthena does not find every name, such as the columns that `select(table)` expands to, a string ORDER BY label, a `filter()` lambda given as a bind parameter, or a schema name from `schema_translate_map`, so do not start names in the statement with `_pyathena_element`.
 
 `func.filter(array, lambda)` compiles to Athena's `filter()` function.
 A string, or a bind parameter of type `String` or without a type, as the second argument is the text of the lambda expression, which is inserted into the SQL unquoted when the statement runs, so pass only trusted text.

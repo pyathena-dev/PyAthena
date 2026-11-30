@@ -35,6 +35,7 @@ from sqlalchemy import (
     types,
     update,
 )
+from sqlalchemy import schema as sa_schema
 from sqlalchemy.engine.url import URL, make_url
 from sqlalchemy.ext.compiler import compiles
 from sqlalchemy.orm import aliased, declarative_base
@@ -82,6 +83,13 @@ DIFFICULT_PARAMETER_NAMES = [
     "1param",
     "1col:on",
 ]
+
+
+# SQLAlchemy 2.1 adds CreateView and Select.into().
+CreateView = getattr(sa_schema, "CreateView", None)
+requires_create_view = pytest.mark.skipif(
+    CreateView is None, reason="CreateView and Select.into() require SQLAlchemy 2.1"
+)
 
 
 class _VersionHint(str, Enum):
@@ -188,6 +196,16 @@ class TestAthenaTypeCompiler:
         dialect = AthenaDialect()
         assert dialect.type_compiler_instance.process(type_) == ddl
         assert str(cast(column("x"), type_).compile(dialect=dialect)) == f"CAST(x AS {cast_type})"
+
+
+class _ShiftedInteger(types.TypeDecorator):
+    """An integer whose bound value adds a column that only SQL text names."""
+
+    impl = Integer
+    cache_ok = True
+
+    def bind_expression(self, bindvalue):
+        return bindvalue + literal_column("_pyathena_element_0")
 
 
 class _DecoratedDateTime(types.TypeDecorator):
@@ -376,6 +394,13 @@ class TestAthenaStatementCompiler:
     def _compile_sql(self, expression):
         return str(expression.compile(dialect=self.dialect, compile_kwargs={"literal_binds": True}))
 
+    def _compile_stored_sql(self, expression):
+        # The DDL compiler compiles the SELECT of CreateView and Select.into(),
+        # and the expressions of other DDL, with this statement compiler, which
+        # has no statement of its own.
+        compiler = self.dialect.ddl_compiler(self.dialect, None).sql_compiler
+        return compiler.process(expression, literal_binds=True)
+
     @pytest.mark.parametrize(("aggregate", "function"), [(any_, "any_match"), (all_, "all_match")])
     @pytest.mark.parametrize(
         ("op", "sql_operator"),
@@ -412,12 +437,60 @@ class TestAthenaStatementCompiler:
             (literal_column("_pyathena_element_0 + 1"), "_pyathena_element_0 + 1"),
             (literal_column('"_pyathena_element_0" + 1'), '"_pyathena_element_0" + 1'),
             (text("_pyathena_element_0 + 1"), "_pyathena_element_0 + 1"),
+            (
+                Table("_pyathena_element_0", MetaData(), Column("id", Integer)).c.id,
+                "_pyathena_element_0.id",
+            ),
+            (
+                Table(
+                    "events", MetaData(), Column("id", Integer), schema="_pyathena_element_0"
+                ).c.id,
+                "_pyathena_element_0.events.id",
+            ),
         ],
     )
     def test_array_lambda_does_not_capture_column_names(self, scalar, expected):
         items = column("items", AthenaArray(Integer))
         sql = self._compile_sql(scalar == any_(items))
         assert f"_pyathena_element_1 -> {expected} = _pyathena_element_1" in sql
+
+    def test_array_lambda_does_not_capture_column_names_without_statement(self):
+        items = column("items", AthenaArray(Integer))
+        sql = self._compile_stored_sql(column("_pyathena_element_0", Integer) == any_(items))
+        assert "_pyathena_element_1 -> _pyathena_element_0 = _pyathena_element_1" in sql
+
+    @pytest.mark.parametrize("stored", [False, True])
+    def test_array_lambda_does_not_capture_names_outside_the_comparison(self, stored):
+        # The comparison names _pyathena_element_0 only through SQL that
+        # bind_expression() renders. It sits in a subquery and only the outer
+        # SELECT names that column, so the outermost statement must be scanned.
+        events = Table(
+            "events",
+            MetaData(),
+            Column("_pyathena_element_0", Integer),
+            Column("items", AthenaArray(Integer)),
+        )
+        statement = select(events.c["_pyathena_element_0"]).where(
+            select(events.c["items"])
+            .where(literal(1, _ShiftedInteger()) == any_(events.c["items"]))
+            .exists()
+        )
+        sql = self._compile_stored_sql(statement) if stored else self._compile_sql(statement)
+        assert "_pyathena_element_1 -> 1 + _pyathena_element_0 = _pyathena_element_1" in sql
+
+    @requires_create_view
+    @pytest.mark.parametrize("construct", ["view", "into"])
+    def test_stored_select_array_lambda_does_not_capture_column_names(self, construct):
+        events = Table("events", MetaData(), Column("items", AthenaArray(Integer)))
+        statement = select(events.c["items"]).where(
+            column("_pyathena_element_0", Integer) == any_(events.c["items"])
+        )
+        ddl = CreateView(statement, "v") if construct == "view" else statement.into("v")
+        sql = str(ddl.compile(dialect=self.dialect))
+        assert (
+            "any_match((events.items), "
+            "_pyathena_element_1 -> _pyathena_element_0 = _pyathena_element_1)"
+        ) in sql
 
     def test_array_index_does_not_repeat_expression(self):
         items = column("items", AthenaArray(Integer))

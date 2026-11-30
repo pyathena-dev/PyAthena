@@ -5,7 +5,7 @@ from __future__ import annotations
 import operator
 import re
 from collections.abc import Mapping
-from itertools import product
+from itertools import chain, product
 from typing import TYPE_CHECKING, Any, ClassVar, cast
 
 from sqlalchemy import exc, select, type_coerce, types, util
@@ -68,6 +68,7 @@ if TYPE_CHECKING:
         UniqueConstraint,
     )
     from sqlalchemy.sql.ddl import CreateTable
+    from sqlalchemy.sql.elements import BinaryExpression, ClauseElement
     from sqlalchemy.sql.functions import Function
     from sqlalchemy.sql.selectable import GenerativeSelect
     from sqlalchemy.sql.type_api import TypeEngine, _LiteralProcessorType
@@ -714,13 +715,44 @@ class AthenaStatementCompiler(SQLCompiler):
         """
         return _ArrayUpdateCompiler(self).process(expression, **kw)
 
-    def _array_lambda_name(self):
-        names = {
-            str(
-                element.text if isinstance(element, TextClause) else getattr(element, "name", "")
-            ).lower()
-            for element in visitors.iterate(self.statement)
-        }
+    def _array_lambda_name(self, comparison: BinaryExpression[Any]) -> str:
+        """Return a lambda variable name for an ARRAY quantified comparison.
+
+        The comparison becomes the body of the lambda, so the name avoids the
+        names in the comparison and in the statement: element names, textual
+        SQL, and the names and schemas of the tables of their elements. The
+        statement is the compiled one, or, when the compiler has none, the
+        outermost statement being compiled, such as the SELECT that
+        ``CreateView`` or ``Select.into()`` stores; without either, only the
+        comparison is scanned. Schemas are checked as declared: a compiled
+        statement is reused with other ``schema_translate_map`` values, so the
+        translated names are not known here.
+
+        Args:
+            comparison: The comparison with an ``any_()`` or ``all_()`` operand.
+
+        Returns:
+            A ``_pyathena_element_<n>`` name that none of these names contains
+            and that this compiler has not returned before.
+        """
+        scopes: list[ClauseElement] = [comparison]
+        if self.statement is not None:
+            scopes.append(self.statement)
+        elif self.stack:
+            scopes.append(self.stack[0]["selectable"])
+        names: set[str] = set()
+        for element in chain.from_iterable(visitors.iterate(scope) for scope in scopes):
+            if isinstance(element, TextClause):
+                names.add(element.text.lower())
+                continue
+            table = getattr(element, "table", None)
+            for name in (
+                getattr(element, "name", None),
+                getattr(table, "name", None),
+                getattr(table, "schema", None),
+            ):
+                if name is not None:
+                    names.add(str(name).lower())
         index = getattr(self, "_array_lambda_index", 0)
         # Textual SQL can embed a column name inside a larger expression.
         while any(f"_pyathena_element_{index}" in name for name in names):
@@ -754,7 +786,7 @@ class AthenaStatementCompiler(SQLCompiler):
             else None
         )
         if array_type is not None:
-            variable = self._array_lambda_name()
+            variable = self._array_lambda_name(binary)
             predicate = binary._clone()
             item_type = _ArrayTypeInspector.item_type(array_type)
             if aggregate_on_left:
