@@ -1014,22 +1014,24 @@ class TestAthenaStatementCompiler:
         )
 
     @pytest.mark.parametrize(
-        ("schema", "rendering"),
+        ("name", "schema", "rendering"),
         [
-            # SQLCompiler cannot render this table under schema_translate_map,
-            # because its schema name has square brackets.
-            ("tenant[1]", "{name}_archive"),
-            (None, "{name}_archive AS {name}"),
+            # SQLCompiler cannot render a table under schema_translate_map when
+            # its schema name has square brackets, or a table without a name.
+            ("events", "tenant[1]", "events_archive"),
+            ("events", "tenant[1]", '"events AS archive"'),
+            ("", None, "events"),
+            ("events", None, "events_archive AS events"),
         ],
-        ids=["unrenderable_schema", "aliased"],
+        ids=["unrenderable_schema", "unrenderable_schema_with_as", "empty_name", "aliased"],
     )
-    def test_time_travel_hint_of_table_renamed_by_hook(self, schema, rendering):
+    def test_time_travel_hint_of_table_renamed_by_hook(self, name, schema, rendering):
         # A compiler hook that renders the table under another name and formats
         # its hint, as SQLCompiler.visit_table() does. The hint keeps
         # SQLAlchemy's placement after the text.
         class RenamingHooks(SQLCompiler):
             def visit_table(self, table, asfrom=False, iscrud=False, fromhints=None, **kw):
-                text = rendering.format(name=table.name)
+                text = rendering
                 if fromhints and table in fromhints:
                     text = self.format_from_hint_text(text, table, fromhints[table], iscrud)
                 return text
@@ -1037,15 +1039,14 @@ class TestAthenaStatementCompiler:
         class HookedCompiler(self.dialect.statement_compiler, RenamingHooks):
             pass
 
-        table = Table("events", MetaData(), Column("id", Integer), schema=schema)
+        table = Table(name, MetaData(), Column("id", Integer), schema=schema)
         statement = (
             select(literal_column("1")).select_from(table).with_hint(table, "FOR VERSION AS OF 1")
         )
         compiler = HookedCompiler(
             self.dialect, statement, schema_translate_map={"other": "physical"}
         )
-        expected = rendering.format(name="events")
-        assert compiler.string.endswith(f"\nFROM {expected} FOR VERSION AS OF 1")
+        assert compiler.string.endswith(f"\nFROM {rendering} FOR VERSION AS OF 1")
 
     def test_time_travel_hint_of_dml_target_aliased_by_hook(self):
         # A compiler hook that renders a DML target table with an alias. The
