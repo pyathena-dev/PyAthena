@@ -1989,11 +1989,13 @@ class AioS3FileSystem(AsyncFileSystem):
         **kwargs,
     ) -> AioS3File:
         # The file takes the defaults of the internal filesystem for the
-        # arguments that are None.
+        # arguments that are None, and creates its own executor (see
+        # S3FileSystem._open()).
         return AioS3File(
             self._sync_fs,
             path,
             mode,
+            executor=None,
             block_size=block_size,
             cache_type=cache_type,
             autocommit=autocommit,
@@ -3298,9 +3300,10 @@ class AioS3StreamedFile(AbstractAsyncStreamedFile):
 
         As :meth:`S3File.__reduce__`: the reopened file reads the same object
         from the same position, with the same filesystem, block size,
-        ``max_workers``, and parameters. Unpickling it looks up the object,
-        which can send a request and block; in a coroutine, unpickle it in a
-        thread, such as with ``asyncio.to_thread()``.
+        ``max_workers``, and parameters, which take precedence over the
+        ``s3_additional_kwargs`` of the filesystem. Unpickling it looks up the
+        object, which can send a request and block; in a coroutine, unpickle it
+        in a thread, such as with ``asyncio.to_thread()``.
 
         Returns:
             The reopening function and its arguments.

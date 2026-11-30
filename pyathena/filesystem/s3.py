@@ -3562,7 +3562,8 @@ class S3FileSystem(AbstractFileSystem):
             Whether a version is requested.
         """
         file_kwargs = file_kwargs or {}
-        # The request parameters of the file, as open() merges them.
+        # The request parameters of the file, as S3FileTarget.resolve() merges
+        # them.
         params = {
             **self.s3_additional_kwargs,
             **(file_kwargs.get("s3_additional_kwargs") or {}),
@@ -5328,11 +5329,13 @@ class S3FileSystem(AbstractFileSystem):
         **kwargs,
     ) -> S3File:
         # The file takes the defaults of the filesystem for the arguments
-        # that are None.
+        # that are None. It creates its own executor, which it shuts down when
+        # it closes, so that an executor given to open() raises TypeError.
         return S3File(
             self,
             path,
             mode,
+            executor=None,
             block_size=block_size,
             cache_type=cache_type,
             autocommit=autocommit,
@@ -5731,8 +5734,9 @@ class S3File(AbstractBufferedFile):
                 ``max_workers`` parts, including the part copies of an append,
                 in flight, waiting for one of them to finish before it submits
                 another. If None, the ``max_workers`` of the filesystem.
-            executor: The executor for parallel operations. If None, one on
-                the request pool of the filesystem (``fs._create_executor()``).
+            executor: The executor for parallel operations, which the file
+                shuts down when it closes. If None, one on the request pool of
+                the filesystem (``fs._create_executor()``).
             block_size: The block size for reads and writes. If None, the
                 ``default_block_size`` of the filesystem. Must be between
                 ``S3Core.MULTIPART_UPLOAD_MIN_PART_SIZE`` and
