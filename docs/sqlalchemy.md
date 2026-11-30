@@ -390,8 +390,8 @@ Within a string literal, escape a backslash or a single quote with a backslash.
 Write `%` as `%%`, which is `%25%25` when url encoded.
 Dicts given as `serdeproperties` or `tblproperties` in `connect_args` are quoted like the table options.
 
-Table options given in `connect_args` apply once the engine has connected: DDL then uses the options that the dialect passed to the engine's first connection, including changes that a `do_connect` event handler makes to them.
-A statement compiled before the engine connects uses the options of the connection string, as does an engine whose first connection the dialect did not create, such as one that `creator=`, `pool=`, or a `do_connect` event handler returns.
+Table options given in `connect_args` apply once the engine has connected: DDL then uses the options that the dialect passed to the connection that initialized it, usually the engine's first connection, including changes that a `do_connect` event handler makes to them.
+A statement compiled before that uses the options of the connection string, as does an engine whose initializing connection the dialect did not create, such as one that `creator=`, `pool=`, or a `do_connect` event handler returns.
 
 With the `no_parameters` execution option, the cursor does not format the statement.
 Write `%` once in these strings; a `%` in a dict key or value, a comment, or a location reaches Athena doubled.
