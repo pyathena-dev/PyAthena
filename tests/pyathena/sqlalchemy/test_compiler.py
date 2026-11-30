@@ -462,20 +462,20 @@ class TestAthenaStatementCompiler:
     @pytest.mark.parametrize("stored", [False, True])
     def test_array_lambda_does_not_capture_names_outside_the_comparison(self, stored):
         # The comparison names _pyathena_element_0 only through SQL that
-        # bind_expression() renders, inside a subquery; only the outer SELECT
-        # names that column.
+        # bind_expression() renders. It sits in a subquery and only the outer
+        # SELECT names that column, so the outermost statement must be scanned.
         events = Table(
             "events",
             MetaData(),
             Column("_pyathena_element_0", Integer),
             Column("items", AthenaArray(Integer)),
         )
-        matching = (
-            select(events.c["items"])
-            .where(literal(1, _ShiftedInteger()) == any_(events.c["items"]))
-            .subquery()
+        matched = events.alias("matched")
+        statement = select(events.c["_pyathena_element_0"]).where(
+            select(matched.c["items"])
+            .where(literal(1, _ShiftedInteger()) == any_(matched.c["items"]))
+            .exists()
         )
-        statement = select(literal_column("_pyathena_element_0")).select_from(matching)
         sql = self._compile_stored_sql(statement) if stored else self._compile_sql(statement)
         assert "_pyathena_element_1 -> 1 + _pyathena_element_0 = _pyathena_element_1" in sql
 
