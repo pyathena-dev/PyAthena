@@ -394,6 +394,13 @@ class TestAthenaStatementCompiler:
     def _compile_sql(self, expression):
         return str(expression.compile(dialect=self.dialect, compile_kwargs={"literal_binds": True}))
 
+    def _compile_stored_sql(self, expression):
+        # The DDL compiler compiles the SELECT of CreateView and Select.into(),
+        # and the expressions of other DDL, with this statement compiler, which
+        # has no statement of its own.
+        compiler = self.dialect.ddl_compiler(self.dialect, None).sql_compiler
+        return compiler.process(expression, literal_binds=True)
+
     @pytest.mark.parametrize(("aggregate", "function"), [(any_, "any_match"), (all_, "all_match")])
     @pytest.mark.parametrize(
         ("op", "sql_operator"),
@@ -448,11 +455,8 @@ class TestAthenaStatementCompiler:
         assert f"_pyathena_element_1 -> {expected} = _pyathena_element_1" in sql
 
     def test_array_lambda_does_not_capture_column_names_without_statement(self):
-        # The DDL compiler compiles the SELECT of CreateView and Select.into()
-        # with this statement compiler, which has no statement of its own.
-        compiler = self.dialect.ddl_compiler(self.dialect, None).sql_compiler
         items = column("items", AthenaArray(Integer))
-        sql = compiler.process(column("_pyathena_element_0", Integer) == any_(items))
+        sql = self._compile_stored_sql(column("_pyathena_element_0", Integer) == any_(items))
         assert "_pyathena_element_1 -> _pyathena_element_0 = _pyathena_element_1" in sql
 
     @pytest.mark.parametrize("stored", [False, True])
@@ -468,12 +472,7 @@ class TestAthenaStatementCompiler:
         statement = select(events.c["_pyathena_element_0"]).where(
             literal(1, _ShiftedInteger()) == any_(events.c["items"])
         )
-        if stored:
-            # As for the SELECT of CreateView and Select.into().
-            compiler = self.dialect.ddl_compiler(self.dialect, None).sql_compiler
-            sql = compiler.process(statement, literal_binds=True)
-        else:
-            sql = self._compile_sql(statement)
+        sql = self._compile_stored_sql(statement) if stored else self._compile_sql(statement)
         assert "_pyathena_element_1 -> 1 + _pyathena_element_0 = _pyathena_element_1" in sql
 
     @requires_create_view

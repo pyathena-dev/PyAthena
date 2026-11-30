@@ -723,9 +723,10 @@ class AthenaStatementCompiler(SQLCompiler):
         SQL, and the names and schemas of the tables of their elements. The
         statement is the compiled one, or, when the compiler has none, the
         outermost SELECT being compiled, as for the SELECT that ``CreateView``
-        or ``Select.into()`` stores. Schemas are checked as declared: a
-        compiled statement is reused with any ``schema_translate_map``, so the
-        translated names are not known here.
+        or ``Select.into()`` stores; without either, only the comparison is
+        scanned. Schemas are checked as declared: a compiled statement is
+        reused with any ``schema_translate_map``, so the translated names are
+        not known here.
 
         Args:
             comparison: The comparison with an ``any_()`` or ``all_()`` operand.
