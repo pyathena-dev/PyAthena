@@ -1262,7 +1262,7 @@ class TestS3FileSystem:
             ),
             # The S3 Express session of an access point names the bucket.
             pytest.param(
-                lambda fs: fs.exists("s3://alias", refresh=True),
+                lambda fs: fs.exists("s3://bucket-other", refresh=True),
                 "head_bucket",
                 "bucket",
                 True,
