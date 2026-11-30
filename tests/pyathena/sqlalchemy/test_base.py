@@ -137,6 +137,25 @@ class TestAthenaDialect:
         assert opts[option] is expected
 
     @pytest.mark.parametrize("dialect_class", [AthenaRestDialect, AthenaAioDialect])
+    @pytest.mark.parametrize(
+        ("option", "value", "expected"),
+        [
+            ("duration_seconds", "1800", 1800),
+            ("poll_interval", "0.5", 0.5),
+            ("result_reuse_minutes", "10", 10),
+        ],
+        ids=["duration_seconds", "poll_interval", "result_reuse_minutes"],
+    )
+    def test_conn_str_numeric_options(self, dialect_class, option, value, expected):
+        url = make_url(
+            "awsathena+rest://athena.us-west-2.amazonaws.com:443/default"
+            f"?s3_staging_dir=s3://bucket/path/&{option}={value}"
+        )
+        _, opts = dialect_class().create_connect_args(url)
+        assert opts[option] == expected
+        assert type(opts[option]) is type(expected)
+
+    @pytest.mark.parametrize("dialect_class", [AthenaRestDialect, AthenaAioDialect])
     def test_conn_str_verify_certificate_path(self, dialect_class):
         url = make_url(
             "awsathena+rest://athena.us-west-2.amazonaws.com:443/default"
@@ -2078,48 +2097,25 @@ class TestSQLAlchemyAthena:
         ]
 
     @pytest.mark.parametrize(
-        "offline_engine", [{"verify": "false"}], indirect=True, ids=["engine0"]
+        "offline_engine",
+        [
+            {
+                "kill_on_interrupt": "false",
+                "result_reuse_enable": "true",
+                "poll_interval": "0.5",
+                "result_reuse_minutes": "10",
+            }
+        ],
+        indirect=True,
+        ids=["engine0"],
     )
-    def test_conn_str_verify(self, offline_engine):
-        engine, conn = offline_engine
-        kwargs = conn.connection._kwargs
-        assert not kwargs["verify"]
-
-    @pytest.mark.parametrize(
-        "offline_engine", [{"duration_seconds": "1800"}], indirect=True, ids=["engine0"]
-    )
-    def test_conn_str_duration_seconds(self, offline_engine):
-        engine, conn = offline_engine
-        kwargs = conn.connection._kwargs
-        assert kwargs["duration_seconds"] == 1800
-
-    @pytest.mark.parametrize(
-        "offline_engine", [{"poll_interval": "5"}], indirect=True, ids=["engine0"]
-    )
-    def test_conn_str_poll_interval(self, offline_engine):
-        engine, conn = offline_engine
-        assert conn.connection.poll_interval == 5
-
-    @pytest.mark.parametrize(
-        "offline_engine", [{"kill_on_interrupt": "false"}], indirect=True, ids=["engine0"]
-    )
-    def test_conn_str_kill_on_interrupt(self, offline_engine):
-        engine, conn = offline_engine
-        assert not conn.connection.kill_on_interrupt
-
-    @pytest.mark.parametrize(
-        "offline_engine", [{"result_reuse_enable": "true"}], indirect=True, ids=["engine0"]
-    )
-    def test_conn_str_result_reuse_enable(self, offline_engine):
-        engine, conn = offline_engine
-        assert conn.connection.result_reuse_enable is True
-
-    @pytest.mark.parametrize(
-        "offline_engine", [{"result_reuse_minutes": "10"}], indirect=True, ids=["engine0"]
-    )
-    def test_conn_str_result_reuse_minutes(self, offline_engine):
-        engine, conn = offline_engine
-        assert conn.connection.result_reuse_minutes == 10
+    def test_url_sets_connection_options(self, offline_engine):
+        _, conn = offline_engine
+        connection = conn.connection.driver_connection
+        assert connection.kill_on_interrupt is False
+        assert connection.result_reuse_enable is True
+        assert connection.poll_interval == 0.5
+        assert connection.result_reuse_minutes == 10
 
     def test_datetime_microseconds_through_casts(self, engine):
         engine, conn = engine
