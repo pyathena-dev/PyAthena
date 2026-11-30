@@ -551,8 +551,9 @@ TBLPROPERTIES (
 ```
 
 All Iceberg partition transforms (`year`, `month`, `day`, `hour`, `bucket`, `truncate`) are supported, the same as
-for other Iceberg tables. CTAS (`CREATE TABLE ... AS SELECT`) is not modeled as a SQLAlchemy construct; issue it as
-raw SQL via `text()`. Managed Iceberg CTAS requires `is_external = false`:
+for other Iceberg tables. With SQLAlchemy 2.1, `Select.into()` builds a CTAS (`CREATE TABLE ... AS SELECT`) statement,
+but PyAthena renders no `WITH (...)` table properties for it. Issue a CTAS that needs table properties as raw SQL via
+`text()`. Managed Iceberg CTAS requires `is_external = false`:
 
 ```python
 conn.execute(text(
@@ -1254,6 +1255,8 @@ Literal SQL expressions need an explicit label, for example `literal_column("car
 This avoids dropping unnamed columns or exposing internal ordering columns when the result is wrapped.
 An outer `TypeDecorator` retains its result processor as well as native ARRAY ordering.
 Raw `text()` queries and direct DB API queries retain the cursor's existing conversion behavior described below; they do not receive this projection automatically.
+With SQLAlchemy 2.1, `CreateView` and `Select.into()` also apply this projection to the SELECT they store, so the view or table gets a `varchar` column of JSON text for each typed ARRAY column.
+To keep a native ARRAY column, issue the `CREATE VIEW ... AS SELECT` or `CREATE TABLE ... AS SELECT` statement as raw SQL via `text()`.
 
 Compared with earlier releases, reflected ARRAY columns are no longer reported as `String`.
 ARRAY DDL now renders integer elements as `INT` and row elements as `STRUCT<...>`.

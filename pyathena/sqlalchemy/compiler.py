@@ -68,6 +68,7 @@ if TYPE_CHECKING:
         UniqueConstraint,
     )
     from sqlalchemy.sql.ddl import CreateTable
+    from sqlalchemy.sql.elements import BinaryExpression
     from sqlalchemy.sql.functions import Function
     from sqlalchemy.sql.selectable import GenerativeSelect
     from sqlalchemy.sql.type_api import TypeEngine, _LiteralProcessorType
@@ -714,16 +715,35 @@ class AthenaStatementCompiler(SQLCompiler):
         """
         return _ArrayUpdateCompiler(self).process(expression, **kw)
 
-    def _array_lambda_name(self):
-        names = {
-            str(
-                element.text if isinstance(element, TextClause) else getattr(element, "name", "")
-            ).lower()
-            for element in visitors.iterate(self.statement)
-        }
+    def _array_lambda_name(self, comparison: BinaryExpression[Any]) -> str:
+        """Return a lambda variable name for an ARRAY quantified comparison.
+
+        The comparison becomes the body of the lambda, so the name avoids the
+        names that the comparison renders: its columns, the tables, aliases, and
+        schemas that qualify them, and its textual SQL. The comparison is used
+        instead of the whole statement because a SELECT that ``CreateView`` or
+        ``Select.into()`` stores is compiled without one.
+
+        Args:
+            comparison: The comparison with an ``any_()`` or ``all_()`` operand.
+
+        Returns:
+            A ``_pyathena_element_<n>`` name that the comparison does not contain
+            and that this compiler has not returned before.
+        """
+        names: set[Any] = set()
+        for element in visitors.iterate(comparison):
+            if isinstance(element, TextClause):
+                names.add(element.text)
+                continue
+            names.add(getattr(element, "name", None))
+            table = getattr(element, "table", None)
+            names.add(getattr(table, "name", None))
+            names.add(getattr(table, "schema", None))
+        lowered = {str(name).lower() for name in names if name is not None}
         index = getattr(self, "_array_lambda_index", 0)
         # Textual SQL can embed a column name inside a larger expression.
-        while any(f"_pyathena_element_{index}" in name for name in names):
+        while any(f"_pyathena_element_{index}" in name for name in lowered):
             index += 1
         self._array_lambda_index = index + 1
         return f"_pyathena_element_{index}"
@@ -754,7 +774,7 @@ class AthenaStatementCompiler(SQLCompiler):
             else None
         )
         if array_type is not None:
-            variable = self._array_lambda_name()
+            variable = self._array_lambda_name(binary)
             predicate = binary._clone()
             item_type = _ArrayTypeInspector.item_type(array_type)
             if aggregate_on_left:
