@@ -12,6 +12,7 @@ from __future__ import annotations
 import bisect
 import contextlib
 import hashlib
+import re
 import time
 import weakref
 from collections.abc import Iterator, Mapping
@@ -25,6 +26,13 @@ if TYPE_CHECKING:
     from fsspec.dircache import DirCache
 
     from pyathena.filesystem.s3_object import S3Object
+
+# The bucket of an access point ARN, which includes the name of the access
+# point: arn:partition:service:region:account:accesspoint/name, with ":" or
+# "/" before the name, and the Outposts form ...:outpost/id/accesspoint/name.
+_ACCESS_POINT_ARN = re.compile(
+    r"arn:[^:/]+:[^:/]+:[^:/]*:[^:/]*:(?:outpost[:/][^:/]+[:/])?accesspoint[:/][^:/]+"
+)
 
 # What an observation tells of a file: its entry, that it is missing, or
 # nothing.
@@ -400,27 +408,43 @@ class _MissingVersion(_Observation):
 
 
 class _FoundDirectory(_Observation):
-    """A key prefix found to have keys, such as by the prefix probe of ``info()``."""
+    """A key prefix found to have keys, such as by the prefix probe of ``info()``.
 
-    __slots__ = ()
+    Attributes:
+        entry: The file directly below the directory that the probe listed,
+            if any, rather than only a common prefix, which in a directory
+            bucket can be that of an upload in progress.
+    """
 
-    def __init__(self, name: str, keyed: bool = False) -> None:
+    __slots__ = ("entry",)
+
+    def __init__(self, name: str, entry: S3Object | None = None) -> None:
         """Create the observation.
 
         Args:
             name: The name of the directory.
-            keyed: Whether a key below it was listed, rather than only a
-                common prefix, which in a directory bucket can be that of an
-                upload in progress.
+            entry: The file that the probe listed below it, if any.
         """
         super().__init__(name)
-        if keyed:
-            self.weak_directories = False
+        self.entry = entry
+
+    @override
+    def file(self, name: str) -> Any:
+        if self.entry is not None and name == self.entry["name"]:
+            return self.entry
+        return _UNKNOWN
+
+    @override
+    def listed_files(self, index: _ListingIndex) -> Iterator[str]:
+        if self.entry is not None and self.entry["name"] in index.files:
+            yield self.entry["name"]
 
     @override
     def found(self, prefix: str, delimiter: str) -> Iterator[tuple[str, bool]]:
         if self.name.startswith(prefix):
             yield self.name, False
+        if self.entry is not None and self.entry["name"].startswith(prefix):
+            yield self.entry["name"], True
 
 
 class _Listed(_Observation):
@@ -703,14 +727,9 @@ class S3ListingCache:
         while isinstance(key, tuple):
             key = key[0]
         name = cast(str, key)
-        if name.startswith("arn:"):
-            # The bucket of an access point ARN includes its name after
-            # "accesspoint/", as in arn:aws:s3:region:account:accesspoint/name
-            # and in the Outposts form ...:outpost/id/accesspoint/name.
-            segments = name.split("/")
-            for i, segment in enumerate(segments):
-                if segment.endswith("accesspoint"):
-                    return "/".join(segments[: i + 2])
+        arn = _ACCESS_POINT_ARN.match(name)
+        if arn:
+            return arn.group(0)
         return name.partition("/")[0]
 
     def _kept(self, since: tuple[object, object] | None, bucket: str) -> bool:
@@ -942,6 +961,8 @@ class S3ListingCache:
         dircache[(key, self.LOOKUPS_KEY)] = lookups
         if not self._kept(since, bucket) and lookups.get(lookup_id) is entry:
             lookups.pop(lookup_id, None)
+            if not lookups:
+                self._evict_lookups_with_parameters(key)
 
     def _current_lookups(
         self, dircache: DirCache, key: str | tuple[str, str, str]
@@ -996,31 +1017,33 @@ class S3ListingCache:
             observation = _MissingObject(path.name)
         self._evict_contradicted(observation)
 
-    def evict_listing_without_directory(self, path: S3Path, name: str, keyed: bool = False) -> None:
+    def evict_listing_without_directory(
+        self, path: S3Path, name: str, entry: S3Object | None = None
+    ) -> None:
         """Remove the listings above a path found to be a directory that do not show it.
 
         The listing that would hold the path is removed unless it lists the
         directory, and the listings of the directories above it unless they
         show it: one with the delimiter ``/`` lists the directory that leads
-        to it, and a recursive one lists a key below it. The entries below
-        the directory are kept, since the probe does not list them. In a
-        directory bucket, whose listings also show the key prefixes of
-        multipart uploads in progress, the directory found may have no key,
-        so the recursive listings are not compared, while a listing with the
-        delimiter ``/`` shows such a prefix too.
+        to it, and a recursive one lists a key below it, and the file that
+        the probe listed, if any, as it is. The entries below the directory
+        are kept, since the probe does not list them. In a directory bucket,
+        whose listings with the delimiter ``/`` also show the key prefixes
+        of multipart uploads in progress, a directory found only as a common
+        prefix does not require a key in a recursive listing.
 
         Args:
             path: The path that was found to be a key prefix.
             name: The name of the directory that the path was found to be.
-            keyed: Whether the probe listed a key below the directory, which
-                a directory bucket's recursive listings show too.
+            entry: The file that the probe listed directly below the
+                directory, if any.
         """
         key, files = self._parent_listing(path)
         if files is not None and not any(
             f.name == name and f.type == S3ObjectType.S3_OBJECT_TYPE_DIRECTORY for f in files
         ):
             self._evict(key)
-        self._evict_contradicted(_FoundDirectory(name, keyed))
+        self._evict_contradicted(_FoundDirectory(name, entry))
 
     def _parent_listing(self, path: S3Path) -> tuple[str | tuple[str, str], list[S3Object] | None]:
         """Get the key and the cached entries of the listing that would hold a path.
