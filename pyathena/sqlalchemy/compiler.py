@@ -1413,7 +1413,7 @@ class AthenaDDLCompiler(DDLCompiler):
         """Keep the assigned preparer for a statement in ``_TRINO_STATEMENTS``.
 
         Any other statement replaces a preparer that is not an
-        ``AthenaDDLIdentifierPreparer`` with one. ``Compiler.__init__`` assigns
+        ``AthenaDDLIdentifierPreparer`` with one. ``Compiled.__init__`` assigns
         the dialect's DML preparer and then, for a ``schema_translate_map``, a
         copy of the current preparer that renders schema placeholders, so
         translated schemas are quoted like the statement's other names.
