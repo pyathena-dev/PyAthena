@@ -140,8 +140,9 @@ class Formatter(metaclass=ABCMeta):
 
         Args:
             operation: SQL query to wrap, with its parameters already formatted.
-                Only SELECT and WITH statements are wrapped. The query is
-                embedded as written, apart from surrounding whitespace.
+                Only SELECT and WITH statements are wrapped, also after leading
+                comments. The query is embedded as written, comments included,
+                apart from surrounding whitespace.
             s3_staging_dir: Base S3 directory for storing UNLOAD results, ending
                 with ``/``.
             format_: Output file format. Defaults to Parquet for optimal performance.
@@ -178,14 +179,15 @@ class Formatter(metaclass=ABCMeta):
             ProgrammingError: If the query is None, empty, or only whitespace.
 
         Note:
-            Only SELECT and WITH statements are wrapped. Other statement types
-            are returned unchanged with location=None.
+            Only SELECT and WITH statements are wrapped, also after leading
+            comments. Other statement types are returned unchanged with
+            location=None.
         """
         if not operation or not operation.strip():
             raise ProgrammingError("Query is none or empty.")
 
         query = operation.strip()
-        if not query.upper().startswith(("SELECT", "WITH")):
+        if not _strip_leading_comments(query).upper().startswith(("SELECT", "WITH")):
             return operation, None
         now = datetime.now(UTC).strftime("%Y%m%d")
         location = f"{s3_staging_dir}unload/{now}/{uuid.uuid4()!s}/"

@@ -777,6 +777,23 @@ class TestPandasCursor:
         )
         assert request.get("ExecutionParameters") == (["1"] if paramstyle else None)
 
+    def test_unload_wraps_a_query_after_a_leading_comment(self, offline_connection):
+        """GH-1506: a comment before SELECT, also one the formatter adds, keeps UNLOAD."""
+
+        class TracingFormatter(DefaultParameterFormatter):
+            def format(self, operation, parameters=None):
+                return "/* trace */ " + super().format(operation, parameters)
+
+        with (
+            offline_connection.cursor(
+                PandasCursor, unload=True, formatter=TracingFormatter()
+            ) as cursor,
+            answered_requests(offline_connection.client) as requests,
+            pytest.raises(OperationalError),
+        ):
+            cursor.execute("SELECT %(a)s", {"a": 1})
+        assert requests[0][1]["QueryString"].startswith("UNLOAD (\n\t/* trace */ SELECT 1\n)\n")
+
     def test_unload_rejects_staging_directory_with_single_quote(self, offline_connection):
         """GH-1506: Athena removes a single quote from the UNLOAD destination."""
         with (

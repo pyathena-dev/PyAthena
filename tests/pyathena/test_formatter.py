@@ -736,6 +736,20 @@ def test_trino_quoted_identifier(value, expected):
     assert trino_quoted_identifier(value) == expected
 
 
+@pytest.mark.parametrize(
+    ("operation", "wrapped"),
+    [
+        ("-- c\nSELECT 1", True),
+        ("/* c */ WITH t AS (SELECT 1) SELECT * FROM t", True),
+        ("/* c */ SHOW TABLES", False),
+    ],
+)
+def test_wrap_unload_skips_leading_comments(operation, wrapped):
+    query, location = Formatter.wrap_unload(operation, "s3://bucket/")
+    assert (location is not None) == wrapped
+    assert query.startswith(f"UNLOAD (\n\t{operation}\n)") if wrapped else query == operation
+
+
 def test_wrap_unload_returns_the_destination_as_written():
     # The statement quotes the destination, and the reader gets it unquoted.
     operation, location = Formatter.wrap_unload(
