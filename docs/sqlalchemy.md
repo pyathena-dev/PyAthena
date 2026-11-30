@@ -2,8 +2,8 @@
 
 # SQLAlchemy
 
-Install SQLAlchemy with `pip install "SQLAlchemy>=2.0.23"` or `pip install PyAthena[sqlalchemy]`.
-Supported SQLAlchemy is 2.0.23 or higher.
+Install SQLAlchemy with `pip install "SQLAlchemy>=2.0.44"` or `pip install PyAthena[sqlalchemy]`.
+Supported SQLAlchemy is 2.0.44 or higher.
 
 For async support (`create_async_engine`), install with `pip install PyAthena[aiosqlalchemy]`.
 
