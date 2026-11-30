@@ -2345,7 +2345,7 @@ class TestSQLAlchemyAthena:
 
     def test_url_options_reach_sts_and_clients(self, offline_aws_config, monkeypatch):
         # The URL values are strings: an unconverted "false" would be taken as a
-        # CA bundle path, and "1800" would not reach STS as the duration.
+        # CA bundle path, and an unconverted "1800" would fail the connection.
         sts = STSResponder([sts_credentials("ASIAROLE", datetime.now(UTC) + timedelta(hours=1))])
         created = record_client_arguments(monkeypatch, "verify")
         url = sqlalchemy.engine.URL.create(
@@ -2373,8 +2373,8 @@ class TestSQLAlchemyAthena:
             ("AssumeRole", "1800")
         ]
         assert {name: created.get(name) for name in ("sts", "athena")} == {
-            "sts": {"verify": False},
-            "athena": {"verify": False},
+            "sts": [{"verify": False}],
+            "athena": [{"verify": False}],
         }
 
     def test_datetime_microseconds_through_casts(self, engine):
