@@ -6467,7 +6467,14 @@ class S3File(AbstractBufferedFile):
             # The final flush of the close uploads the rest of the data, and
             # commits the file if autocommit is set; fsspec sets forced
             # before it, so that a commit from it does not close again.
-            self.close()
+            try:
+                self.close()
+            except BaseException:
+                # As _commit() does after a failure: a failed request of the
+                # final flush, such as a part copy that finds the object
+                # changed, can show that the cached entry is stale.
+                self.fs._invalidate(S3Path(self.bucket, self.key))
+                raise
             # A close during a garbage collection is handed over, and waited
             # for here unless this cannot wait.
             self._raise_unless_closed_later()

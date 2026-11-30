@@ -3388,6 +3388,33 @@ class TestS3FileSystem:
         assert f.closed
         assert objects["key"] == b"x" * (size - 1) + b"y"
 
+    def test_commit_open_file_failed_flush_invalidates_cache(self):
+        # GH-1518: commit() of an open file closes it first, and a failure of
+        # its final flush, such as of the upload that an append prepares,
+        # ends the commit. Its path is invalidated, as after a failure of the
+        # commit request, since such a failure can show that the cached entry
+        # is stale.
+        fs, objects, requests = self._make_storing_fs()
+        objects["dir/key"] = b"a" * 6
+        call = fs.core.call
+
+        def fail_creation(method, **request):
+            if method.__name__ == "create_multipart_upload":
+                raise OSError("creation failed")
+            return call(method, **request)
+
+        fs.core.call = fail_creation
+        f = fs.open("s3://bucket/dir/key", "ab", block_size=4, autocommit=False)
+        # The lookup of the append is cached.
+        assert fs.exists("s3://bucket/dir/key")
+
+        with pytest.raises(OSError, match="creation failed"):
+            f.commit()
+
+        del requests[:]
+        assert fs.exists("s3://bucket/dir/key")
+        assert requests
+
     def test_failed_commit_inside_with(self):
         # GH-1518: a commit() inside the with block of a file that fails, such
         # as an exclusive write whose object was created since the file was
