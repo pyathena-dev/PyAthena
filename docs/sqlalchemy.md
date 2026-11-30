@@ -1255,7 +1255,7 @@ Literal SQL expressions need an explicit label, for example `literal_column("car
 This avoids dropping unnamed columns or exposing internal ordering columns when the result is wrapped.
 An outer `TypeDecorator` retains its result processor as well as native ARRAY ordering.
 Raw `text()` queries and direct DB API queries retain the cursor's existing conversion behavior described below; they do not receive this projection automatically.
-With SQLAlchemy 2.1, `CreateView` and `Select.into()` also apply this projection to the SELECT they store, so the view or table gets a `varchar` column of JSON text for each typed ARRAY column.
+With SQLAlchemy 2.1, `CreateView` and `Select.into()` also apply this projection to the SELECT they store, so the view or table gets a `varchar` column for each typed ARRAY column, holding PyAthena's JSON transport text (`{"_pyathena_array":[...]}`) instead of the array.
 To keep a native ARRAY column, issue the `CREATE VIEW ... AS SELECT` or `CREATE TABLE ... AS SELECT` statement as raw SQL via `text()`.
 
 Compared with earlier releases, reflected ARRAY columns are no longer reported as `String`.

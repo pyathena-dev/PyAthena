@@ -413,7 +413,6 @@ class TestAthenaStatementCompiler:
         assert self._compile_sql(~items.any(2)).startswith("NOT (any_match(")
         assert "2 > _pyathena_element_0" in self._compile_sql(any_(items) < 2)
 
-    @pytest.mark.parametrize("via_ddl_compiler", [False, True])
     @pytest.mark.parametrize(
         ("scalar", "expected"),
         [
@@ -433,17 +432,18 @@ class TestAthenaStatementCompiler:
             ),
         ],
     )
-    def test_array_lambda_does_not_capture_column_names(self, scalar, expected, via_ddl_compiler):
+    def test_array_lambda_does_not_capture_column_names(self, scalar, expected):
         items = column("items", AthenaArray(Integer))
-        comparison = scalar == any_(items)
-        if via_ddl_compiler:
-            # The statement compiler of a DDL compiler, which compiles the SELECT
-            # of CreateView and Select.into(), has no statement of its own.
-            compiler = self.dialect.ddl_compiler(self.dialect, None).sql_compiler
-            sql = compiler.process(comparison, literal_binds=True)
-        else:
-            sql = self._compile_sql(comparison)
+        sql = self._compile_sql(scalar == any_(items))
         assert f"_pyathena_element_1 -> {expected} = _pyathena_element_1" in sql
+
+    def test_array_lambda_does_not_capture_column_names_without_statement(self):
+        # The DDL compiler compiles the SELECT of CreateView and Select.into()
+        # with this statement compiler, which has no statement of its own.
+        compiler = self.dialect.ddl_compiler(self.dialect, None).sql_compiler
+        items = column("items", AthenaArray(Integer))
+        sql = compiler.process(column("_pyathena_element_0", Integer) == any_(items))
+        assert "_pyathena_element_1 -> _pyathena_element_0 = _pyathena_element_1" in sql
 
     @requires_create_view
     @pytest.mark.parametrize("construct", ["view", "into"])

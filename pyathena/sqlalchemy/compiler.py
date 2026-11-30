@@ -719,10 +719,12 @@ class AthenaStatementCompiler(SQLCompiler):
         """Return a lambda variable name for an ARRAY quantified comparison.
 
         The comparison becomes the body of the lambda, so the name avoids the
-        names that the comparison renders: its columns, the tables, aliases, and
-        schemas that qualify them, and its textual SQL. The comparison is used
+        names that the comparison renders: its columns, tables, and aliases, the
+        schemas of its tables, and its textual SQL. The comparison is used
         instead of the whole statement because a SELECT that ``CreateView`` or
-        ``Select.into()`` stores is compiled without one.
+        ``Select.into()`` stores is compiled without one. Schemas are checked
+        as declared: a compiled statement is reused with any
+        ``schema_translate_map``, so the translated names are not known here.
 
         Args:
             comparison: The comparison with an ``any_()`` or ``all_()`` operand.
@@ -731,19 +733,22 @@ class AthenaStatementCompiler(SQLCompiler):
             A ``_pyathena_element_<n>`` name that the comparison does not contain
             and that this compiler has not returned before.
         """
-        names: set[Any] = set()
+        names: set[str] = set()
         for element in visitors.iterate(comparison):
             if isinstance(element, TextClause):
-                names.add(element.text)
+                names.add(element.text.lower())
                 continue
-            names.add(getattr(element, "name", None))
             table = getattr(element, "table", None)
-            names.add(getattr(table, "name", None))
-            names.add(getattr(table, "schema", None))
-        lowered = {str(name).lower() for name in names if name is not None}
+            for name in (
+                getattr(element, "name", None),
+                getattr(table, "name", None),
+                getattr(table, "schema", None),
+            ):
+                if name is not None:
+                    names.add(str(name).lower())
         index = getattr(self, "_array_lambda_index", 0)
         # Textual SQL can embed a column name inside a larger expression.
-        while any(f"_pyathena_element_{index}" in name for name in lowered):
+        while any(f"_pyathena_element_{index}" in name for name in names):
             index += 1
         self._array_lambda_index = index + 1
         return f"_pyathena_element_{index}"
