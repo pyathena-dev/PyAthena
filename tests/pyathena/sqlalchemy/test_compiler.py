@@ -90,6 +90,7 @@ DIFFICULT_PARAMETER_NAMES = [
 
 # SQLAlchemy 2.1 adds CreateView and Select.into().
 CreateView = getattr(sa_schema, "CreateView", None)
+DropView = getattr(sa_schema, "DropView", None)
 requires_create_view = pytest.mark.skipif(
     CreateView is None, reason="CreateView and Select.into() require SQLAlchemy 2.1"
 )
@@ -1425,6 +1426,53 @@ class TestAthenaDDLCompiler:
         assert f"CREATE EXTERNAL TABLE {expected_table} (" in create
         assert f"LOCATION 's3://bucket/path/{expected_location}/events/'" in create
         assert drop.strip() == f"DROP TABLE {expected_table}"
+
+    @requires_create_view
+    @pytest.mark.parametrize(
+        ("name", "schema", "expected"),
+        [
+            ("select", None, '"select"'),
+            ("unnest", None, '"unnest"'),
+            ("date", None, "date"),
+            ("_events", None, "_events"),
+            ("1events", None, '"1events"'),
+            ('a"b', None, '"a""b"'),
+            ("events", "my-schema", '"my-schema".events'),
+        ],
+    )
+    def test_trino_ddl_quotes_names_for_trino(self, name, schema, expected):
+        # Athena parses CREATE VIEW, DROP VIEW, and CREATE TABLE AS with Trino,
+        # which rejects backticks.
+        source = Table("source", MetaData(), Column("id", Integer))
+        statement = select(source.c.id)
+        view = CreateView(statement, name, schema=schema)
+        dialect = AthenaDialect()
+        body = "SELECT source.id \nFROM source"
+        assert str(view.compile(dialect=dialect)) == f"CREATE VIEW {expected} AS {body}"
+        assert str(DropView(view.table).compile(dialect=dialect)).strip() == f"DROP VIEW {expected}"
+        ctas = statement.into(name, schema=schema)
+        assert str(ctas.compile(dialect=dialect)) == f"CREATE TABLE {expected} AS {body}"
+
+    @requires_create_view
+    def test_trino_ddl_applies_schema_translate_map(self):
+        engine, calls = recording_engine()
+        source = Table("source", MetaData(schema="src"), Column("id", Integer))
+        view = CreateView(select(source.c.id), "events", schema="dst")
+        ctas = select(source.c.id).into("copy", schema="dst")
+        translate_map = {"src": "my src", "dst": "my-dst"}
+        with engine.connect().execution_options(schema_translate_map=translate_map) as conn:
+            conn.execute(view)
+            conn.execute(DropView(view.table))
+            conn.execute(ctas)
+            conn.execute(DropTable(ctas.table))
+
+        create_view, drop_view, create_ctas, drop_ctas = (sql.strip() for _, sql, _ in calls)
+        body = 'SELECT "my src".source.id \nFROM "my src".source'
+        assert create_view == f'CREATE VIEW "my-dst".events AS {body}'
+        assert drop_view == 'DROP VIEW "my-dst".events'
+        assert create_ctas == f'CREATE TABLE "my-dst".copy AS {body}'
+        # Athena parses DROP TABLE with Hive, also for a table that CTAS created.
+        assert drop_ctas == "DROP TABLE `my-dst`.copy"
 
     @pytest.mark.parametrize(
         ("schema", "schema_translate_map", "cursor_kwargs", "expected_table", "expected_location"),
