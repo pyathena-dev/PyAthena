@@ -11,7 +11,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from sqlalchemy.sql import sqltypes
+from sqlalchemy.sql import operators, sqltypes
 from sqlalchemy.sql.type_api import TypeEngine
 
 from pyathena.util import override
@@ -47,6 +47,9 @@ class AthenaStruct(TypeEngine[dict[str, Any]]):
     """
 
     __visit_name__ = "struct"
+
+    if hasattr(operators, "OperatorClass"):  # SQLAlchemy 2.1 and later
+        operator_classes = operators.OperatorClass.BASE | operators.OperatorClass.COMPARISON
 
     def __init__(self, *fields: str | tuple[str, Any]) -> None:
         """Initialize the STRUCT type.
