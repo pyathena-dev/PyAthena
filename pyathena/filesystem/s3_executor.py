@@ -291,7 +291,11 @@ class _S3Batch(Generic[ItemT, T]):
             self._end()
 
     def wait(self) -> None:
-        """Wait until every call has ended or a failure has stopped the batch.
+        """Wait until every call has ended, or has been cancelled by a stop of the batch.
+
+        Once a failure or an error has stopped the batch, the batch is
+        drained (see :meth:`drain`), so that its error is raised only after
+        the calls that have started have ended.
 
         The states are also checked every second, since an interrupt of a
         cancellation can skip the callbacks that end the wait, and so are the
@@ -302,13 +306,39 @@ class _S3Batch(Generic[ItemT, T]):
             # results whenever the scopes stop.
             self._watch_scopes()
             wait([self._ended], timeout=1.0)
+        if self._stopped():
+            # GH-1613: a call records its failure before its thread clears the
+            # frames of the traceback of the error (_S3WorkItem.run). Raised
+            # before then, the error would get the frames of this thread, and
+            # clearing the suspended frame of map_async() closes it on Python
+            # 3.11 and 3.12.
+            self.drain()
 
     async def wait_async(self) -> None:
-        """Await until every call has ended or a failure has stopped the batch."""
+        """Await until every call has ended, or has been cancelled by a stop of the batch.
+
+        As :meth:`wait`.
+        """
         ended = S3Executor.waiter(self._ended)
         while not self._ended_or_settled():
             self._watch_scopes()
             await asyncio.wait([ended], timeout=1.0)
+        if self._stopped():
+            await self.drain_async()
+
+    def keep_as_context(self, error: BaseException) -> None:
+        """Keep the error that has stopped the batch as the context of an error raised instead.
+
+        The map calls it as soon as it handles the error, such as an
+        interrupt of its wait, so that the error read is the one that the map
+        would have raised, not one that the drain that follows records for
+        the calls that it cancels. An error that has a context keeps it.
+
+        Args:
+            error: The error that the map raises.
+        """
+        if self._raised is not None and error is not self._raised and error.__context__ is None:
+            error.__context__ = self._raised
 
     def _watch_scopes(self) -> None:
         """Abort the batch if an enclosing stop scope of the waiting thread has stopped.
@@ -367,25 +397,31 @@ class _S3Batch(Generic[ItemT, T]):
     def drain(self) -> None:
         """Stop the batch, cancel the calls that have not started, and wait for the others.
 
+        The futures stay with the batch until it is released, so that a
+        drain after one that an interrupt stopped waits for the calls again.
         The states are also checked every second, since an interrupt of a
         cancellation can skip the notification that ``wait()`` relies on.
         """
-        started = self._stop()
-        try:
-            while not all(future.done() for future in started):
-                wait(started, timeout=1.0)
-        finally:
-            started.clear()
+        self._stop()
+        while not all(future.done() for future in self.futures):
+            # Only the futures that have not ended: wait() counts a cancelled
+            # future as done once an executor marks it as notified, which none
+            # does for a call that the executor rejected.
+            wait([future for future in self.futures if not future.done()], timeout=1.0)
 
     async def drain_async(self) -> None:
-        """Stop the batch, cancel the calls that have not started, and await the others."""
-        started = self._stop()
+        """Stop the batch, cancel the calls that have not started, and await the others.
+
+        As :meth:`drain`.
+        """
+        self._stop()
+        waiters = [S3Executor.waiter(future) for future in self.futures if not future.done()]
         try:
-            waiters = [S3Executor.waiter(future) for future in started]
-            while not all(future.done() for future in started):
+            while not all(future.done() for future in self.futures):
                 await asyncio.wait(waiters, timeout=1.0)
         finally:
-            started.clear()
+            # Not kept by this frame, which the traceback of an interrupt keeps.
+            waiters.clear()
 
     def release(self, error: BaseException) -> None:
         """Drop the futures of a batch that raises, and their results, such as the bodies of reads.
@@ -421,24 +457,16 @@ class _S3Batch(Generic[ItemT, T]):
         self.futures.clear()
         self._raised = None
 
-    def _stop(self) -> list[Future[T]]:
+    def _stop(self) -> None:
         """Stop the batch and cancel the calls that have not started.
 
         The stop is set first, so that a further interrupt during the
         cancellation still stops the retries of the running calls; a thread
         that the cancellation frees finds the stop before it starts a call.
-        The futures are popped, so that no frame keeps them.
-
-        Returns:
-            The futures of the calls that have started.
         """
         self.stop.set()
-        started = []
-        while self.futures:
-            future = self.futures.pop()
-            if not future.cancel():
-                started.append(future)
-        return started
+        for future in self.futures:
+            future.cancel()
 
     def _ended_or_settled(self) -> bool:
         """Return whether the wait of the waiting thread can end.
@@ -827,8 +855,9 @@ class S3Executor(metaclass=ABCMeta):
         then ends normally. An interrupt of the waiting thread, such as
         ``KeyboardInterrupt``, or an error raised by iterating ``items`` does
         the same, and is raised once the running calls have ended, also after
-        a failure has stopped the batch. A further interrupt stops that wait;
-        the running calls then end in the executor.
+        a failure has stopped the batch, with that failure as its context
+        unless it has one. A further interrupt stops that wait; the running
+        calls then end in the executor.
 
         A thread of a scope's pool that maps on that scope runs the calls
         itself. A thread of a bare :class:`S3ThreadPool` that maps on that
@@ -859,6 +888,7 @@ class S3Executor(metaclass=ABCMeta):
             return batch.result()
         except BaseException as e:
             try:
+                batch.keep_as_context(e)
                 batch.drain()
             finally:
                 batch.release(e)
@@ -900,6 +930,7 @@ class S3Executor(metaclass=ABCMeta):
             return batch.result()
         except BaseException as e:
             try:
+                batch.keep_as_context(e)
                 await batch.drain_async()
             finally:
                 batch.release(e)
