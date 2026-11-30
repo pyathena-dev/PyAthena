@@ -50,6 +50,29 @@ class AioBaseCursor(BaseCursor):
         return await asyncio.to_thread(self._resolve_engine_profile, work_group)
 
     @override
+    async def _resolve_query_engine(  # type: ignore[override]
+        self, operation: str, options: ExecuteOptions
+    ) -> EngineProfile:
+        """Check a query locally, then return the engine that it runs on, without blocking.
+
+        Args:
+            operation: SQL query string, before formatting.
+            options: The resolved execution options.
+
+        Returns:
+            The engine profile.
+
+        Raises:
+            ProgrammingError: See ``_check_query()``.
+            NotSupportedError: If the cursor has the unload option and the engine
+                has no ``UNLOAD``.
+        """
+        self._check_query(operation, options)
+        engine = await self._async_resolve_engine_profile(options.work_group)
+        self._check_unload(engine)
+        return engine
+
+    @override
     async def _execute(  # type: ignore[override]
         self,
         operation: str,
@@ -57,15 +80,13 @@ class AioBaseCursor(BaseCursor):
         *,
         options: ExecuteOptions | None = None,
     ) -> str:
-        """Start a query execution, or find a previous one to reuse.
-
-        A query with execution parameters (``qmark``) always starts a new
-        execution.
+        """Format a query for its engine, then start it or find a previous execution to reuse.
 
         Args:
             operation: SQL query string.
             parameters: Query parameters.
-            options: The execution options.
+            options: The execution options, used as given, or None for the
+                defaults.
 
         Returns:
             The query execution ID.
@@ -73,22 +94,56 @@ class AioBaseCursor(BaseCursor):
         Raises:
             asyncio.CancelledError: If the task is cancelled while starting the
                 query; see ``_start_execution()``.
-            ProgrammingError: If the formatter rejects the query or its parameters, or
-                the result fetcher cannot serve the query.
+            ProgrammingError: If the query is empty, the result fetcher cannot
+                serve the query, the engine rejects a request option, or the
+                formatter rejects the query or its parameters. Other exceptions
+                of the formatter, such as ``KeyError`` for a missing parameter,
+                propagate.
+            NotSupportedError: If the engine does not support the unload option
+                or execution parameters.
             DatabaseError: If the ``StartQueryExecution`` request fails.
         """
-        options = ExecuteOptions.resolve(options)
-        # An empty query fails before the engine lookup's request. Other
-        # formatting errors come after it, because the parameters are formatted
-        # for the engine.
-        if not operation or not operation.strip():
-            raise ProgrammingError("Query is none or empty.")
-        self._check_result_fetcher(operation, options)
-        engine = await self._async_resolve_engine_profile(options.work_group)
+        if options is None:
+            options = ExecuteOptions()
+        engine = await self._resolve_query_engine(operation, options)
         query, execution_parameters = self._prepare_query(
             operation, parameters, options.paramstyle, engine
         )
-        self._check_unload(engine)
+        return await self._execute_query(
+            query, execution_parameters, options=options, engine=engine
+        )
+
+    @override
+    async def _execute_query(  # type: ignore[override]
+        self,
+        query: str,
+        execution_parameters: list[str] | None,
+        *,
+        options: ExecuteOptions,
+        engine: EngineProfile,
+    ) -> str:
+        """Start a formatted query, or find a previous execution to reuse.
+
+        A query with execution parameters (``qmark``) always starts a new
+        execution.
+
+        Args:
+            query: The formatted query, which is sent as is.
+            execution_parameters: The execution parameters (``qmark``), or None.
+            options: The resolved execution options.
+            engine: The engine that ``_resolve_query_engine()`` returned for the
+                query.
+
+        Returns:
+            The query execution ID.
+
+        Raises:
+            asyncio.CancelledError: If the task is cancelled while starting the
+                query; see ``_start_execution()``.
+            ProgrammingError: If the engine rejects a request option.
+            NotSupportedError: If the engine has no execution parameters.
+            DatabaseError: If the ``StartQueryExecution`` request fails.
+        """
         request = self._build_execute_request(query, execution_parameters, options, engine)
         query_id = None
         # Athena does not return the ExecutionParameters of earlier executions,

@@ -12,7 +12,6 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections import deque
-from collections.abc import MutableMapping
 from typing import TYPE_CHECKING, Any, cast
 
 from sqlalchemy import pool
@@ -237,7 +236,9 @@ class AthenaAioAdaptedConnection(AdaptedConnection):
     ``AthenaAioAdaptedCursor``.
     """
 
-    __slots__ = ("_connection", "dbapi")
+    # The dialect holds the connections that it creates weakly until it is
+    # initialized.
+    __slots__ = ("__weakref__", "_connection", "dbapi")
 
     def __init__(self, dbapi: AthenaAioAdaptedDBAPI, connection: AioConnection) -> None:
         """Initialize the adapted connection.
@@ -263,6 +264,11 @@ class AthenaAioAdaptedConnection(AdaptedConnection):
     def schema_name(self) -> str | None:
         """The schema name of the wrapped connection."""
         return self._connection.schema_name  # type: ignore[no-any-return]
+
+    @property
+    def s3_staging_dir(self) -> str | None:
+        """The S3 staging directory of the wrapped connection."""
+        return self._connection.s3_staging_dir  # type: ignore[no-any-return]
 
     @property
     def cursor_kwargs(self) -> dict[str, Any]:
@@ -374,6 +380,7 @@ class AthenaAioAdaptedDBAPI:
     through ``AioConnection``.
     """
 
+    # The dialect sets its own paramstyle and passes it to each execution.
     paramstyle = "pyformat"
     Binary = pyathena.Binary
     BINARY = pyathena.BINARY
@@ -436,12 +443,6 @@ class AthenaAioDialect(AthenaDialect):
     @override
     def dbapi(cls) -> ModuleType:  # type: ignore[override]
         return AthenaAioAdaptedDBAPI()  # type: ignore[return-value]
-
-    @override
-    def create_connect_args(self, url: URL) -> tuple[tuple[str], MutableMapping[str, Any]]:
-        opts = self._create_connect_args(url)
-        self._connect_options = opts
-        return cast(tuple[str], ()), opts
 
     @override
     def get_driver_connection(self, connection: Any) -> Any:

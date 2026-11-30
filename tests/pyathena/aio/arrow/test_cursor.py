@@ -62,7 +62,7 @@ class TestAioArrowCursor:
             **cursor_kwargs,
         )
         with (
-            patch.object(AioArrowCursor, "_execute", return_value="query_id"),
+            patch.object(AioArrowCursor, "_execute_query", return_value="query_id"),
             patch.object(AioArrowCursor, "_poll", return_value=query_execution),
             patch("pyathena.aio.arrow.cursor.AthenaArrowResultSet") as result_set_class,
         ):
@@ -71,8 +71,9 @@ class TestAioArrowCursor:
         expected = {**cursor_kwargs, **execute_kwargs}
         assert {key: kwargs[key] for key in expected} == expected
 
-    async def test_closed(self, aio_arrow_cursor):
+    async def test_closed(self, offline_connection):
         """GH-1207: a closed cursor rejects execute()."""
+        aio_arrow_cursor = offline_connection.cursor(AioArrowCursor)
         aio_arrow_cursor.close()
 
         with pytest.raises(ProgrammingError):

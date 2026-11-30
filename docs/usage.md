@@ -271,9 +271,9 @@ Calling the methods of one cursor or its result set from several threads, includ
 
 ## Query with parameters
 
-Supported [DB API paramstyle](https://www.python.org/dev/peps/pep-0249/#paramstyle) is only `PyFormat`.
+The default [DB API paramstyle](https://www.python.org/dev/peps/pep-0249/#paramstyle) is `pyformat`; `qmark` is described in [Use parameterized queries](#use-parameterized-queries).
 This section describes the literals of Athena engine version 3; Athena DuckDB formats some values differently ({ref}`duckdb-parameters`).
-`PyFormat` only supports [named placeholders](https://pyformat.info/#named_placeholders) with old `%` operator style and parameters specify dictionary format.
+`pyformat` only supports [named placeholders](https://pyformat.info/#named_placeholders) with old `%` operator style and parameters specify dictionary format.
 
 ```python
 from pyathena import connect
@@ -294,6 +294,15 @@ if `%` character is contained in your query, it must be escaped with `%%` like t
 SELECT col_string FROM one_row_complex
 WHERE col_string = %(param)s OR col_string LIKE 'a%%'
 ```
+
+A string parameter is quoted for the engine that Athena parses the statement with.
+In Hive DDL statements, such as `CREATE EXTERNAL TABLE`, `ALTER TABLE`, and `SHOW TABLES`, a backslash, a single quote, a carriage return, a newline, and a tab are escaped with a backslash.
+In other statements, which Trino parses, a single quote is doubled and a backslash is kept as is.
+A `CREATE TABLE` statement that contains the word `AS` may be either `CREATE TABLE AS SELECT` or Hive DDL, so its string parameters are quoted for Trino, and a value with an odd number of consecutive backslashes before a single quote or at its end raises `ProgrammingError`.
+When Athena parses such a statement as Hive DDL, the statement fails for a value with a single quote, and a backslash in a value starts an escape sequence.
+
+A `float` parameter with a plain `%(param)s` placeholder, also in a list, is rendered with Python's `repr()`, which reads back as the same value, such as `0.1`, `1e-20`, or `1e+22`.
+NaN and infinity are rendered as `nan()`, `infinity()`, and `-infinity()`, so use a plain `%(param)s` placeholder for a value that may not be finite.
 
 A `datetime` parameter is rendered as a `TIMESTAMP` literal that keeps its microseconds.
 A value without a sub-millisecond part is rendered with three fractional digits as a `timestamp(3)` literal, and any other value with six as a `timestamp(6)` literal.
@@ -338,6 +347,7 @@ print(cursor.fetchall())
 ```
 
 You can also specify the `paramstyle` using the execute method when executing a query.
+It takes precedence over `pyathena.paramstyle`.
 
 ```python
 from pyathena import connect
@@ -352,6 +362,8 @@ cursor.execute("""
                paramstyle="qmark")
 print(cursor.fetchall())
 ```
+
+The SQLAlchemy dialects run statements passed to a SQLAlchemy connection's `execute()` or `exec_driver_sql()` with `pyformat`, whatever `pyathena.paramstyle` is.
 
 You can find more information about the [considerations and limitations of parameterized queries](https://docs.aws.amazon.com/athena/latest/ug/querying-with-prepared-statements.html) in the official documentation.
 
@@ -888,9 +900,10 @@ The Glue request does not carry the connection's workgroup; turn the fallback of
 
 ## S3 client
 
-A connection builds one S3 client on first use and shares it with the result sets of its cursors, the `S3FileSystem` instances created with `connection=`, and the Spark cursors.
+A connection builds one S3 client on first use and shares it with the result sets of its cursors, the filesystems created with `pyathena.fs.s3_filesystem()`, and the Spark cursors.
 The result sets of `Cursor`, `DictCursor`, and their asynchronous versions do not use it, so these cursors build no S3 client.
-`ArrowCursor`, and `PolarsCursor` for Parquet (`unload=True`) and chunked results, read the query results through their libraries' own S3 clients and use the shared client for their other S3 requests.
+`ArrowCursor`, and `PolarsCursor` for Parquet (`unload=True`) and chunked CSV results, read the query results through their libraries' own S3 clients and use the shared client for their other S3 requests.
+`PolarsCursor` reads chunked Parquet results through the shared client instead when PyArrow is installed and `execute()` is given no read options.
 
 The S3 client is built from the connection's session, region, and client arguments, with the botocore `config` merged with `s3_config`.
 It does not use the connection's `endpoint_url` and `api_version`, which are Athena's, and neither do the S3 requests of `pyathena.pandas.util.to_sql()`.
@@ -913,6 +926,61 @@ Concurrent requests beyond that open more connections, which urllib3 closes afte
 
 `Connection.close()` closes the network connections of the connection's Athena client, and of its Glue and S3 clients if they were built.
 A client used after that opens new connections.
+
+### Checksums
+
+Two botocore options of the S3 client control the checksums of uploads and downloads: `request_checksum_calculation` and `response_checksum_validation`.
+Both default to `"when_supported"`.
+Set them in `s3_config` to change them for the S3 clients of the connection, including those that `pyathena.pandas.util.to_sql()` builds:
+
+```python
+from botocore.config import Config
+from pyathena import connect
+
+conn = connect(
+    s3_staging_dir="s3://YOUR_S3_BUCKET/path/to/",
+    region_name="us-west-2",
+    s3_config=Config(
+        request_checksum_calculation="when_required",
+        response_checksum_validation="when_required",
+    ),
+)
+```
+
+An `S3FileSystem` built from s3fs-style arguments takes them in `config_kwargs`, and one given `client` uses the configuration of that client:
+
+```python
+from pyathena.filesystem.s3 import S3FileSystem
+
+fs = S3FileSystem(
+    config_kwargs={
+        "request_checksum_calculation": "when_required",
+        "response_checksum_validation": "when_required",
+    },
+)
+```
+
+botocore also reads them from the `AWS_REQUEST_CHECKSUM_CALCULATION` and `AWS_RESPONSE_CHECKSUM_VALIDATION` environment variables and from the shared AWS config file.
+
+A PutObject or UploadPart request that sets `ChecksumAlgorithm`, such as `ChecksumAlgorithm="SHA256"`, or a checksum value, such as `ChecksumSHA256`, carries that checksum with either setting.
+For the other PutObject and UploadPart requests, also those that set `ContentMD5`, `request_checksum_calculation="when_supported"` makes the client compute a CRC32 checksum of the body and send it with the request.
+S3 checks the received data against it and stores it with an object written by PutObject.
+With `"when_required"`, the client computes checksums only for the operations that require one, such as DeleteObjects.
+Those PutObject and UploadPart requests then include the SHA-256 hash of their body in their signature, which S3 also checks against the received data.
+Over HTTPS, the client leaves the hash out of a request that sets `ContentMD5`, which S3 checks instead, unless its `s3` options set `payload_signing_enabled` to `True`.
+It also leaves the hash out if its `s3` options set `payload_signing_enabled` to `False` or if it sends unsigned requests, such as `S3FileSystem(anon=True)`.
+
+In the [benchmark run of 2026-11-15](https://github.com/pyathena-dev/PyAthena/blob/master/benchmarks/history/2026-11-15-1d9e5039-filesystem.md), on one `c8gn.2xlarge` host with 40 workers and 8 MiB parts, `S3FileSystem` wrote a 1 GiB object at 836 MiB/s with the defaults, at 1,002 MiB/s with `request_checksum_calculation="when_required"`, and at 1,216 MiB/s when its `s3` options also set `payload_signing_enabled` to `False`.
+It wrote a 6 GiB object at 1,119, 1,623, and 1,836 MiB/s with the same settings, taking 11.0, 10.8, and 7.1 seconds of CPU time.
+Its writes of a 256 MiB object and its reads and downloads ran within 5% of the defaults with either setting.
+
+With `response_checksum_validation="when_supported"`, the client requests the checksum of the object with every GetObject request.
+It validates the body it reads when the response carries a full-object checksum of an algorithm that botocore supports, and reads the body without validation otherwise, such as with the composite checksum of an object uploaded in parts.
+botocore supports CRC32, SHA-1, SHA-256, and SHA-512, and with `botocore[crt]` also CRC32C, CRC64NVME, XXHASH64, XXHASH3, and XXHASH128.
+S3 calculates a CRC64NVME checksum for an object uploaded without a checksum.
+S3 returns no checksum for a byte range, so the range reads of `S3FileSystem`, such as those of its files and of `get()`, are not validated with either setting.
+With `"when_required"`, the client validates only the responses to requests that set `ChecksumMode="ENABLED"`.
+Over HTTPS, TLS protects the data in transit with either setting.
 
 ## Environment variables
 

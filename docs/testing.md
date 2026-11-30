@@ -27,7 +27,7 @@ just lint
 ```
 
 Run `just lint` before tests, including when invoking pytest directly.
-For documentation checks, install the tools pinned in `.mise.toml` with [mise](https://mise.jdx.dev/):
+For documentation checks, use Python 3.11.5 or later, which the Furo theme's dependencies require, and install the tools pinned in `.mise.toml` with [mise](https://mise.jdx.dev/):
 
 ```bash
 mise install
@@ -105,9 +105,9 @@ SQLAlchemy tests of Amazon S3 Tables need a table bucket integrated with the AWS
 AWS_ATHENA_S3_TABLES_CATALOG=s3tablescatalog/your-table-bucket
 ```
 
-Each test process creates its own namespace in the table bucket, named like its schema, and deletes it with any remaining tables at the end; with pytest-xdist that is each worker, not the controller.
+Each test process that runs a test using AWS creates its own namespace in the table bucket, named like its schema, and deletes it with any remaining tables at the end; with pytest-xdist that is each such worker, not the controller.
 The test identity needs `s3tables:CreateNamespace`, `s3tables:DeleteNamespace`, `s3tables:ListTables`, and `s3tables:DeleteTable` on the table bucket.
-A session that stops early leaves its namespace behind; `scripts/sweep_databases.py` removes such namespaces once they are more than one day old.
+A process that is killed before its removals, or whose table or namespace deletion fails, can leave its namespace behind; `scripts/sweep_databases.py` removes such namespaces once they are more than one day old.
 It also removes the database and namespace of a session still running after one day, if they are in the account, region, and table bucket that the sweep covers.
 
 The S3 Tables tests live in `tests/pyathena/sqlalchemy/test_base.py` and `tests/pyathena/test_glue.py` and run under `just test pyathena`, not the SQLAlchemy compliance-suite commands.
@@ -116,9 +116,12 @@ If a change affects one of these features, configure and run its tests; a skip d
 
 ## Run tests
 
-The test session hooks upload fixture data to S3 and create and remove Athena/Glue databases and tables.
-Selecting a single test under `tests/pyathena/` still invokes the session setup, even when the test itself uses only mocks or pure Python logic.
-Do not assume that `-k` or a single test path makes this suite offline.
+The `aws_test_schema` session fixture uploads fixture data to S3, creates the Athena/Glue database, tables, and views, and removes them at the end of the session.
+It runs only when a selected test uses AWS.
+Such tests under `tests/pyathena/` carry the `aws` mark, which pytest adds from the fixtures that a test requests, so `-m aws` selects them and `-m "not aws"` leaves them out.
+The SQLAlchemy compliance suites under `tests/sqlalchemy/` all use AWS and carry no mark.
+A test that reaches AWS without a cursor, engine, or filesystem fixture requests `aws_test_schema` with `@pytest.mark.usefixtures`.
+A selection under `tests/pyathena/` without `aws` tests creates nothing, but nothing stops its tests from using the AWS credentials in the environment.
 
 Run the suites relevant to the change:
 
@@ -128,10 +131,10 @@ uv run --env-file .env just test sqla
 uv run --env-file .env just test sqla-async
 ```
 
-Despite the recipe's "unit tests" label, `just test pyathena` includes AWS integration tests.
-The recipes use eight pytest workers, so check your account's Athena concurrency quotas.
+`just test pyathena` includes the AWS integration tests; `just test offline`, described below, runs only the tests that need no AWS.
+The recipes that use AWS run eight pytest workers, so check your account's Athena concurrency quotas.
 They also rerun a failed test once when its failure message is an Athena internal error or `Invalid S3 request`, and report the first attempt's traceback.
-Failures in the session setup hooks are not rerun, and a direct `pytest` invocation does not rerun.
+A failure of the session setup fails each test that uses AWS and is not tried again; a direct `pytest` invocation does not rerun.
 Do not overlap test runs that share AWS resources or quota.
 For a focused run with a single worker, for example:
 
@@ -143,32 +146,32 @@ A targeted run helps during development but does not replace other coverage requ
 
 (testing-offline)=
 
-### Run self-contained tests offline
+### Run the tests that need no AWS
 
-The pandas and Polars result-set modules have self-contained tests that can run without AWS access when the session hooks are excluded.
-Reuse the `.env` file described in the AWS environment section if it is already configured.
-For an offline-only setup, create a gitignored `.env` file in the repository root with these placeholder values:
-
-```ini
-AWS_DEFAULT_REGION=us-east-1
-AWS_ATHENA_S3_STAGING_DIR=s3://pyathena-offline-placeholder/
-AWS_ATHENA_WORKGROUP=offline
-AWS_ATHENA_SPARK_WORKGROUP=offline
-AWS_EC2_METADATA_DISABLED=true
-```
-
-After `just lint`, load `.env` and run:
+`just test offline` runs the tests under `tests/pyathena/` that carry no `aws` mark, without AWS credentials or a `.env` file:
 
 ```bash
-uv run --env-file .env pytest --noconftest -p no:rerunfailures -q \
-  tests/pyathena/pandas/test_result_set.py \
-  tests/pyathena/polars/test_result_set.py
+just lint
+just test offline
 ```
 
-The four AWS configuration values are required by `tests/__init__.py`, which pytest still imports with `--noconftest`.
-The offline-only `.env` example disables EC2 metadata to prevent implicit credential lookup through that service.
-`--noconftest` excludes the AWS session hooks and fixtures; disabling the rerun plugin also avoids its local socket setup in restricted environments.
-Use this invocation only for self-contained modules; integration tests need their normal fixtures and a real AWS environment.
+The recipe first syncs the environment as `uv run` does.
+It then unsets every `AWS_*` and `FSSPEC_*` variable, including those of a loaded `.env` file, and `HTTP_PROXY`, `HTTPS_PROXY`, and `ALL_PROXY` in upper and lower case, sets `NO_PROXY` and `no_proxy` to `*`, keeps uv from loading a `.env` file, and sets:
+
+- placeholder values for the four settings that `tests/__init__.py` requires;
+- placeholder credentials that no AWS account accepts, empty AWS, boto, and fsspec configuration, and `AWS_EC2_METADATA_DISABLED=true`, so that no request made by accident is authorized;
+- `AWS_ENDPOINT_URL=https://offline.invalid`, a reserved name that does not resolve, with `AWS_MAX_ATTEMPTS=1` and `POLARS_CLOUD_MAX_RETRIES=0`, so that a request that boto3 or Polars makes by accident fails at once without reaching AWS.
+  The `S3FileSystem` that PyAthena creates for PyArrow does not read `AWS_ENDPOINT_URL`; its requests reach AWS and are rejected for the placeholder credentials.
+
+The recipe also runs without the rerun plugin, whose reruns cover only service-side errors of Athena and S3.
+A test that reaches AWS in `just test offline` gets a connection error or a rejected request; make it request `aws_test_schema`, as described above, which also gives it the `aws` mark.
+
+The offline target covers a change whose behavior these tests exercise without AWS, such as parameter formatting, SQL compilation, the conversion of result files, or filesystem logic checked with stubbed responses.
+When a change affects a request to AWS, or how PyAthena reads what AWS returns, also run the affected `aws` tests against your AWS environment, for example:
+
+```bash
+uv run --env-file .env pytest -n 1 -m aws tests/pyathena/test_cursor.py
+```
 
 ### S3 null-version moves
 
@@ -289,7 +292,8 @@ Retain dtype and schema checks, option contexts, and resource cleanup where appl
 ## GitHub Actions
 
 The Test workflow runs for pull requests that change files other than `docs/` and Markdown.
-It runs the offline checks (`just lint`) on each of them, including Drafts and external forks, and runs the AWS suites as follows:
+It runs the offline checks (`just lint`, and `just test offline` on the newest supported Python version) on each of them, including Drafts and external forks.
+The AWS suites start only after the offline checks pass, and run as follows:
 
 | Trigger | PyAthena suite | SQLAlchemy tests | Spark tests | Python versions |
 | --- | --- | --- | --- | --- |

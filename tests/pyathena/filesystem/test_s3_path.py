@@ -33,7 +33,15 @@ class TestS3Path:
             ("bucket/obj?versionID=v1", S3Path("bucket", "obj", "v1")),
             ("bucket/obj?versionid=v1", S3Path("bucket", "obj", "v1")),
             ("bucket/obj?version_id=v1", S3Path("bucket", "obj", "v1")),
-            ("bucket?versionId=v1", S3Path("bucket", None, "v1")),
+            # GH-1491: a version ID may end in a slash, and one that has only
+            # slashes names no version: the query is part of the key.
+            ("bucket/obj?versionId=v1/", S3Path("bucket", "obj", "v1/")),
+            ("bucket/obj?versionId=/v1", S3Path("bucket", "obj", "/v1")),
+            ("bucket/obj?versionId=/", S3Path("bucket", "obj?versionId=/")),
+            ("bucket/obj?version_id=//", S3Path("bucket", "obj?version_id=//")),
+            ("bucket/?versionId=/", S3Path("bucket", "?versionId=/")),
+            # GH-1491: the key "/" may have a version.
+            ("bucket//?versionId=v1", S3Path("bucket", "/", "v1")),
             # Only a trailing version ID query is a version; any other "?" is
             # part of the key.
             ("bucket/dir/what?.txt", S3Path("bucket", "dir/what?.txt")),
@@ -44,8 +52,6 @@ class TestS3Path:
             ("bucket/obj?versionId=", S3Path("bucket", "obj?versionId=")),
             ("bucket/obj?versionId=a?versionId=b", S3Path("bucket", "obj?versionId=a", "b")),
             ("bucket/?", S3Path("bucket", "?")),
-            # A version right after the bucket names a version of the bucket path.
-            ("bucket/?versionId=v1", S3Path("bucket", None, "v1")),
             # Keys may contain newlines, also at the end.
             ("bucket/a\nb", S3Path("bucket", "a\nb")),
             ("bucket/a\n", S3Path("bucket", "a\n")),
@@ -54,6 +60,38 @@ class TestS3Path:
     )
     def test_parse(self, path, expected):
         assert S3Path.parse(path) == expected
+
+    def test_of(self):
+        # GH-1403: a string is parsed, and an S3Path, such as a listed key
+        # that ends in what looks like a version ID query, is kept as it is.
+        listed = S3Path("bucket", "a/x?versionId=null")
+        assert S3Path.of(listed) is listed
+        assert S3Path.of("s3://bucket/a/x?versionId=null") == S3Path("bucket", "a/x", "null")
+
+    @pytest.mark.parametrize(
+        ("path", "suffix", "expected"),
+        [
+            (S3Path("bucket", "up"), "/x?versionId=v1", S3Path("bucket", "up/x?versionId=v1")),
+            (S3Path("bucket"), "/x?versionId=v1", S3Path("bucket", "x?versionId=v1")),
+            (S3Path("bucket", "up"), "", S3Path("bucket", "up")),
+        ],
+    )
+    def test_with_key_suffix(self, path, suffix, expected):
+        # GH-1404: the suffix is added to the key as it is, never parsed.
+        assert path.with_key_suffix(suffix) == expected
+
+    def test_with_key_suffix_of_version(self):
+        with pytest.raises(ValueError, match="versioned"):
+            S3Path("bucket", "up", "v1").with_key_suffix("/x")
+
+    def test_empty_key_is_the_bucket(self):
+        # GH-1401: an empty key names the bucket, which the path prints as.
+        assert S3Path("bucket", "") == S3Path("bucket")
+
+    def test_empty_version_id_is_no_version(self):
+        # GH-1509: an empty version ID names the key, which the path prints as.
+        assert S3Path("bucket", "k", "") == S3Path("bucket", "k")
+        assert S3Path("bucket", "k", "v1").with_version_id("") == S3Path("bucket", "k")
 
     @pytest.mark.parametrize(
         "path",
@@ -66,6 +104,13 @@ class TestS3Path:
             "s3://bucket?foo=bar",
             "s3a://bucket?",
             "s3a://bucket?foo=bar",
+            # GH-1491: a version ID query is read only after a key. A bucket
+            # path with one parsed as a version of the bucket.
+            "bucket?versionId=v1",
+            "s3://bucket?versionId=v1",
+            "s3://bucket/?versionId=v1",
+            "bucket/?versionId=v1/",
+            "bucket?versionId=/",
         ],
     )
     def test_parse_invalid(self, path):
@@ -78,6 +123,10 @@ class TestS3Path:
             (S3Path("bucket"), True),
             (S3Path("bucket", "/"), True),
             (S3Path("bucket", "//"), True),
+            # GH-1491: a version of the key "/" is an object, while a path
+            # without a key is the bucket.
+            (S3Path("bucket", "/", "v1"), False),
+            (S3Path("bucket", None, "v1"), True),
             (S3Path("bucket", "key"), False),
             (S3Path("bucket", "dir/"), False),
         ],
@@ -92,6 +141,9 @@ class TestS3Path:
             (S3Path("bucket--usw2-az1--x-s3"), True),
             (S3Path("bucket", "key--x-s3"), False),
             (S3Path("bucket--x-s3-other"), False),
+            # GH-1529: an access point of a directory bucket.
+            (S3Path("ap--usw2-az1--xa-s3", "key"), True),
+            (S3Path("bucket--xa-s3-other"), False),
         ],
     )
     def test_is_directory_bucket(self, path, expected):
@@ -134,15 +186,51 @@ class TestS3Path:
     @pytest.mark.parametrize(
         ("path", "expected"),
         [
+            ("bucket/dir//", ("bucket/dir", "//")),
+            ("bucket/key", ("bucket/key", "")),
+            # GH-1469: the slashes of a version ID are not split.
+            ("s3://bucket/key?versionId=v1/", ("s3://bucket/key?versionId=v1/", "")),
+            ("bucket/key?version_id=x/y//", ("bucket/key?version_id=x/y//", "")),
+            # Without the slash, the query names no version: it is a key.
+            ("bucket/key?versionId=/", ("bucket/key?versionId=", "/")),
+        ],
+    )
+    def test_split_trailing_separators(self, path, expected):
+        assert S3Path.split_trailing_separators(path) == expected
+
+    @pytest.mark.parametrize(
+        ("path", "expected"),
+        [
             ("bucket/key", False),
             ("bucket/key?versionId=v1", True),
             ("bucket/what?.txt", False),
+            # GH-1491: an ID of only slashes names no version.
+            ("bucket/key?versionId=/", False),
+            ("bucket/key?versionId=v1/", True),
             (Path("bucket/key"), False),
             (Path("bucket/key?version_id=v1"), True),
         ],
     )
     def test_has_version_id(self, path, expected):
         assert S3Path.has_version_id(path) is expected
+
+    @pytest.mark.parametrize(
+        ("path", "expected"),
+        [
+            ("bucket/key*", True),
+            ("bucket/key?", True),
+            ("bucket/key?versionId=?", True),
+            ("bucket/key", False),
+            ("bucket/key?versionId=v1", False),
+            # GH-1491: nor is a path that ends in a query that names no
+            # version, whose "?" is a character of the key.
+            ("bucket/key?versionId=", False),
+            ("bucket/key?versionId=/", False),
+            ("bucket/a*/key?version_id=", False),
+        ],
+    )
+    def test_is_glob(self, path, expected):
+        assert S3Path.is_glob(path) is expected
 
     def test_with_version_id(self):
         path = S3Path("bucket", "key", "v1")

@@ -11,11 +11,13 @@ from __future__ import annotations
 
 import os
 import re
+from collections.abc import Collection, Iterable
 from dataclasses import dataclass, replace
+from glob import has_magic
 from re import Pattern
 from typing import ClassVar
 
-from pyathena.util import override
+from pyathena.filesystem.util import override
 
 
 @dataclass(frozen=True)
@@ -25,16 +27,21 @@ class S3Path:
     Paths are parsed from strings such as ``s3://bucket/key``,
     ``s3a://bucket/key`` or ``bucket/key``, optionally followed by a version
     ID query (``?versionId=``, ``?versionID=``, ``?versionid=`` or
-    ``?version_id=``). Only a query at the end of the path is a version ID;
-    any other ``?`` is part of the key. The root path, which names no bucket,
-    is not an ``S3Path``.
+    ``?version_id=``). Only a query at the end of the path that follows a key
+    is a version ID; any other ``?`` is part of the key, as is a query whose
+    ID is empty or has only slashes (``key?versionId=/`` names the key
+    ``key?versionId=/``). A bucket path with a version ID query, such as
+    ``bucket?versionId=v1`` or ``bucket/?versionId=v1``, is not an S3 path,
+    while ``bucket//?versionId=v1`` names the version ``v1`` of the key
+    ``/``. The root path, which names no bucket, is not an ``S3Path``.
 
     Attributes:
         bucket: The name of the bucket.
-        key: The key, or None for a bucket path. A trailing slash is kept,
-            and a key of only slashes (``bucket//``) names the bucket (see
-            ``is_bucket``).
+        key: The key, or None for a bucket path. An empty key is stored as
+            None. A trailing slash is kept, and a key of only slashes
+            (``bucket//``) names the bucket (see ``is_bucket``).
         version_id: The version ID, or None for a path without a version.
+            An empty version ID is stored as None.
 
     Example:
         >>> path = S3Path.parse("s3://bucket/dir/key?versionId=v1")
@@ -48,12 +55,32 @@ class S3Path:
         's3://bucket/dir/key?versionId=v1'
     """
 
-    # Version IDs do not contain "?", so only the last query can be one.
+    # The names of the query that gives a version ID.
+    VERSION_QUERY_NAMES: ClassVar[tuple[str, ...]] = (
+        "versionId",
+        "versionID",
+        "versionid",
+        "version_id",
+    )
+    # The alternatives of the query name after "version".
+    _VERSION_QUERY_SUFFIXES: ClassVar[str] = "|".join(
+        n.removeprefix("version") for n in VERSION_QUERY_NAMES
+    )
+    # Version IDs do not contain "?", so only the last query can be one. A
+    # version ID has a character other than a slash; a query whose ID is
+    # empty or only slashes names no version and is part of the key. Group 1,
+    # the suffix of the query name after "version", is kept for callers of
+    # this public pattern.
     VERSION_QUERY: ClassVar[Pattern[str]] = re.compile(
-        r"\?version(Id|ID|id|_id)=(?P<version_id>[^?]+)\Z"
+        rf"\?version({_VERSION_QUERY_SUFFIXES})=(?P<version_id>/*[^?/][^?]*)\Z"
+    )
+    # The form of a version ID query at the end of a path, with any ID.
+    _VERSION_QUERY_FORM: ClassVar[Pattern[str]] = re.compile(
+        rf"\?version(?:{_VERSION_QUERY_SUFFIXES})=[^?]*\Z"
     )
     # Keys may contain any character, including newlines. A bare "/" is tried
-    # before a key so that "bucket/?versionId=..." names the bucket.
+    # before a key so that "bucket/?versionId=..." is the bucket path with a
+    # version, which parse() rejects.
     PATTERN: ClassVar[Pattern[str]] = re.compile(
         r"(^s3://|^s3a://|^)(?P<bucket>[a-zA-Z0-9.\-_]+)(/|/(?P<key>.+?))?"
         rf"(\Z|{VERSION_QUERY.pattern})",
@@ -63,6 +90,13 @@ class S3Path:
     bucket: str
     key: str | None = None
     version_id: str | None = None
+
+    def __post_init__(self) -> None:
+        """Store an empty key or version ID as None, as the path prints without them."""
+        if self.key == "":
+            object.__setattr__(self, "key", None)
+        if self.version_id == "":
+            object.__setattr__(self, "version_id", None)
 
     @classmethod
     def parse(cls, path: str) -> S3Path:
@@ -76,12 +110,33 @@ class S3Path:
             ``bucket/``), and keeps a trailing slash otherwise.
 
         Raises:
-            ValueError: If the string is not a valid S3 path.
+            ValueError: If the string is not a valid S3 path, such as a
+                bucket path with a version ID query.
         """
         match = cls.PATTERN.search(path)
-        if not match:
+        # A version ID query is read only after a key.
+        if not match or (match.group("version_id") and not match.group("key")):
             raise ValueError(f"Invalid S3 path format {path}.")
         return cls(match.group("bucket"), match.group("key"), match.group("version_id"))
+
+    @classmethod
+    def of(cls, path: str | S3Path) -> S3Path:
+        """Return a path string parsed, or an S3 path as it is.
+
+        An ``S3Path``, such as a key that a listing returns, is never parsed
+        again, so that a key that ends in what looks like a version ID query
+        keeps naming that key.
+
+        Args:
+            path: The S3 path string, as for :meth:`parse`, or an ``S3Path``.
+
+        Returns:
+            The path.
+
+        Raises:
+            ValueError: If the string is not a valid S3 path.
+        """
+        return path if isinstance(path, S3Path) else cls.parse(path)
 
     @classmethod
     def split_version_id(cls, path: str) -> tuple[str, str | None]:
@@ -118,18 +173,97 @@ class S3Path:
         """
         return cls.split_version_id(os.fspath(path))[1] is not None
 
+    @classmethod
+    def split_trailing_separators(cls, path: str) -> tuple[str, str]:
+        """Split the trailing slashes that end the name of a directory from a path string.
+
+        Slashes that follow a version ID query belong to the version ID, which
+        may end in slashes: ``bucket/key?versionId=v1/`` names the version
+        ``v1/`` of ``bucket/key``, and its slashes are not split. A query that
+        names no version without the slashes, such as ``?versionId=/``, is
+        part of the key, whose slashes are split. As with
+        :meth:`split_version_id`, any string is accepted.
+
+        Args:
+            path: The path string.
+
+        Returns:
+            Tuple of the string without the trailing slashes and the slashes,
+            or of the string itself and ``""`` if it ends in no slash or in
+            the slashes of a version ID.
+        """
+        name = path.rstrip("/")
+        if name != path and cls.has_version_id(name):
+            return path, ""
+        return name, path[len(name) :]
+
+    @classmethod
+    def version_separators(cls, path: str) -> str:
+        """Return the trailing slashes of a path string that end its version ID.
+
+        See :meth:`split_trailing_separators`.
+
+        Args:
+            path: The path string.
+
+        Returns:
+            The trailing slashes, or ``""`` if the path ends in no slash or
+            in the slashes of a directory.
+        """
+        if not path.endswith("/") or cls.split_trailing_separators(path)[1]:
+            return ""
+        return path[len(path.rstrip("/")) :]
+
+    @classmethod
+    def is_glob(cls, path: str) -> bool:
+        """Return whether a path string is a glob pattern.
+
+        A path that ends in the form of a version ID query is not one, also
+        when its ID is empty or has only slashes and the query is part of the
+        key: the ``?`` of ``key?versionId=`` names that character of the key,
+        not any character.
+
+        Args:
+            path: The path string.
+
+        Returns:
+            True if the path has glob characters and does not end in the form
+            of a version ID query.
+        """
+        return has_magic(path) and not cls._VERSION_QUERY_FORM.search(path)
+
+    @classmethod
+    def partition_by_version(cls, paths: Iterable[str]) -> tuple[list[str], list[str]]:
+        """Split path strings into those with a version ID query and the others.
+
+        Each list keeps the order of the paths. As with
+        :meth:`has_version_id`, any string is accepted.
+
+        Args:
+            paths: The path strings.
+
+        Returns:
+            Tuple of the paths with a version ID query and the other paths.
+        """
+        versions: list[str] = []
+        others: list[str] = []
+        for path in paths:
+            (versions if cls.has_version_id(path) else others).append(path)
+        return versions, others
+
     @property
     def is_bucket(self) -> bool:
-        """Whether the path names the bucket: it has no key, or a key of only slashes."""
-        return not self.key or not self.key.strip("/")
+        """Whether the path names the bucket.
+
+        It has no key, or a key of only slashes and no version: a version of
+        the key ``/`` (``bucket//?versionId=v1``) names an object.
+        """
+        return not self.key or (not self.key.strip("/") and not self.version_id)
 
     @property
     def is_directory_bucket(self) -> bool:
-        """Whether the bucket is a directory bucket (S3 Express One Zone).
-
-        The names of directory buckets end with ``--x-s3``.
-        """
-        return self.bucket.endswith("--x-s3")
+        """Whether the bucket is a directory bucket or an access point of one."""
+        return self.bucket.endswith(("--x-s3", "--xa-s3"))
 
     @property
     def name(self) -> str:
@@ -153,11 +287,79 @@ class S3Path:
         """
         return self.with_version_id(None) if self.version_id == "null" else self
 
+    def target_for(self, versioning_enabled_buckets: Collection[str]) -> S3Path:
+        """Return the move target of the path for a known bucket versioning state.
+
+        As :attr:`target`, except that a ``null`` version in a bucket whose
+        versioning is enabled stays distinct from its key.
+
+        Args:
+            versioning_enabled_buckets: The names of the buckets whose
+                versioning is enabled: a collection, not a single name, which
+                ``in`` would match as a substring.
+
+        Returns:
+            The path, keeping a ``null`` version only when its bucket has
+            versioning enabled.
+        """
+        return self if self.bucket in versioning_enabled_buckets else self.target
+
+    @property
+    def subtree_prefix(self) -> str:
+        """The key prefix that selects the keys under the path.
+
+        ``""`` for a path without a key, and otherwise the key without its
+        trailing slashes, followed by ``/``: ``a/`` for both ``a`` and
+        ``a//``, and ``/`` for the key ``/`` of ``bucket//``. S3 matches a
+        ``Prefix`` as a plain string, so a listing by the key also returns
+        sibling keys that merely start with the same characters (e.g.,
+        ``key.bak``), which this prefix excludes. For a listed directory,
+        whose key is taken as it is, see :meth:`S3Object.listing_prefix`.
+        """
+        return f"{self.key.rstrip('/')}/" if self.key else ""
+
+    def covers(self, key: str) -> bool:
+        """Return whether a key is the key of the path or a key under it.
+
+        Args:
+            key: The key.
+
+        Returns:
+            True for the key of the path and for the keys that start with
+            :attr:`subtree_prefix`; any key for a path without a key.
+        """
+        return key == self.key or key.startswith(self.subtree_prefix)
+
+    def with_key_suffix(self, suffix: str) -> S3Path:
+        """Return the path that a suffix names below this one, with the suffix as it is.
+
+        The suffix, such as ``/x?versionId=null`` taken from a listed key or
+        a local file name, is appended to the key without being parsed, so
+        that it names a key that ends in what looks like a version ID query.
+        A bucket path takes the suffix without its leading slash as its key,
+        and an empty suffix names this path.
+
+        Args:
+            suffix: The suffix of the key, such as ``/x``.
+
+        Returns:
+            The path.
+
+        Raises:
+            ValueError: If this path has a version, which names an object
+                and no paths below it.
+        """
+        if self.version_id:
+            raise ValueError(f"Cannot name a path below the versioned path {self}.")
+        key = f"{self.key}{suffix}" if self.key else suffix.removeprefix("/")
+        return S3Path(self.bucket, key)
+
     def with_version_id(self, version_id: str | None) -> S3Path:
         """Return the path with another version ID.
 
         Args:
-            version_id: The version ID, or None for the path without a version.
+            version_id: The version ID, or None or an empty string for the
+                path without a version.
 
         Returns:
             The path with the version ID.

@@ -163,7 +163,10 @@ class AioArrowCursor(WithAsyncFetch):
             Self reference for method chaining.
 
         Raises:
-            ProgrammingError: If the cursor is closed.
+            ProgrammingError: If the cursor is closed, if the unload option is
+                used without ``s3_staging_dir``, or if a query is converted to
+                UNLOAD and its destination contains a single quote, as it does
+                when ``s3_staging_dir`` contains one.
         """
         self._ensure_open()
         self._validate_execute_kwargs(kwargs, ("block_size", "connect_timeout", "request_timeout"))
@@ -181,11 +184,12 @@ class AioArrowCursor(WithAsyncFetch):
             result_set_type_hints=result_set_type_hints,
             result_fetcher=result_fetcher,
         )
-        operation, unload_location = self._prepare_unload(operation, options.s3_staging_dir)
-        self.query_id = await self._execute(
-            operation,
-            parameters=parameters,
-            options=options,
+        engine = await self._resolve_query_engine(operation, options)
+        query, execution_parameters, unload_location = self._prepare_unload(
+            operation, parameters, options, engine
+        )
+        self.query_id = await self._execute_query(
+            query, execution_parameters, options=options, engine=engine
         )
 
         # Call user callbacks immediately after start_query_execution

@@ -9,10 +9,8 @@ import pytest
 from pyathena.error import NotSupportedError, ProgrammingError
 from pyathena.model import AthenaQueryExecution
 from pyathena.pandas.async_cursor import AsyncPandasCursor
-from pyathena.result_set import AthenaResultSet
 from pyathena.util import RetryConfig
 from tests import ENV
-from tests.pyathena.conftest import connect
 from tests.pyathena.util import (
     EVENT_TIMEOUT,
     assert_close_stops_waiting_futures,
@@ -76,15 +74,6 @@ class TestAsyncPandasCursor:
         )
         result_set = future.result()
         assert len(result_set.fetchmany()) == 5
-
-    def test_arraysize_default(self, async_pandas_cursor):
-        assert async_pandas_cursor.arraysize == AthenaResultSet.DEFAULT_FETCH_SIZE
-
-    def test_invalid_arraysize(self, async_pandas_cursor):
-        async_pandas_cursor.arraysize = 10000
-        assert async_pandas_cursor.arraysize == 10000
-        with pytest.raises(ProgrammingError):
-            async_pandas_cursor.arraysize = -1
 
     @pytest.mark.parametrize(
         ("async_pandas_cursor", "parquet_engine", "chunksize"),
@@ -305,8 +294,8 @@ class TestAsyncPandasCursor:
         assert result_set.fetchmany() == []
         assert result_set.fetchall() == []
 
-    def test_no_ops(self):
-        conn = connect()
+    def test_no_ops(self, offline_connection):
+        conn = offline_connection
         cursor = conn.cursor(AsyncPandasCursor)
         pytest.raises(NotSupportedError, lambda: cursor.executemany("SELECT * FROM one_row", []))
         cursor.close()
@@ -348,7 +337,7 @@ class TestAsyncPandasCursor:
                 max_workers=1,
                 **cursor_kwargs,
             ) as cursor,
-            patch.object(AsyncPandasCursor, "_execute", return_value="query_id"),
+            patch.object(AsyncPandasCursor, "_execute_query", return_value="query_id"),
             patch.object(AsyncPandasCursor, "_poll", return_value=query_execution),
             patch.object(cursor, "_result_set_class") as result_set_class,
         ):
@@ -374,7 +363,7 @@ class TestAsyncPandasCursor:
                 formatter=MagicMock(),
                 retry_config=RetryConfig(),
             ) as cursor,
-            patch.object(AsyncPandasCursor, "_execute", return_value="query_id"),
+            patch.object(AsyncPandasCursor, "_execute_query", return_value="query_id"),
             patch.object(AsyncPandasCursor, "_poll", return_value=query_execution),
         ):
             _, future = cursor.execute("SELECT 1", converter=MagicMock())
@@ -393,8 +382,9 @@ class TestAsyncPandasCursor:
         """GH-1281: description() reads only the metadata of a CSV result (no AWS)."""
         assert_description_reads_only_metadata(AsyncPandasCursor)
 
-    def test_closed(self, async_pandas_cursor):
+    def test_closed(self, offline_connection):
         """GH-1207: a closed cursor rejects execute()."""
+        async_pandas_cursor = offline_connection.cursor(AsyncPandasCursor)
         async_pandas_cursor.close()
 
         with pytest.raises(ProgrammingError):

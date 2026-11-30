@@ -70,7 +70,7 @@ class TestAioPolarsCursor:
         )
         query_execution = MagicMock(state=AthenaQueryExecution.STATE_SUCCEEDED)
         with (
-            patch.object(AioPolarsCursor, "_execute", return_value="query_id"),
+            patch.object(AioPolarsCursor, "_execute_query", return_value="query_id"),
             patch.object(AioPolarsCursor, "_poll", return_value=query_execution),
             patch("pyathena.aio.polars.cursor.AthenaPolarsResultSet") as result_set_class,
         ):
@@ -80,8 +80,9 @@ class TestAioPolarsCursor:
         expected["max_workers"] = expected.pop("s3_max_workers")
         assert {key: kwargs[key] for key in expected} == expected
 
-    async def test_closed(self, aio_polars_cursor):
+    async def test_closed(self, offline_connection):
         """GH-1207: a closed cursor rejects execute()."""
+        aio_polars_cursor = offline_connection.cursor(AioPolarsCursor)
         aio_polars_cursor.close()
 
         with pytest.raises(ProgrammingError):

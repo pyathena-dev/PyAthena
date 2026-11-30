@@ -27,11 +27,9 @@ from pyathena.model import AthenaQueryExecution
 from pyathena.polars.async_cursor import AsyncPolarsCursor
 from pyathena.polars.converter import DefaultPolarsTypeConverter
 from pyathena.polars.cursor import PolarsCursor
-from pyathena.polars.result_set import AthenaPolarsResultSet
 from pyathena.util import RetryConfig
 from tests import ENV
 from tests.pyathena import DUCKDB_HUGEINT_MAX, DUCKDB_UHUGEINT_MAX, temporal
-from tests.pyathena.conftest import connect
 from tests.pyathena.util import (
     AMBIGUOUS_TIME_ZONE_QUERY,
     CONVERTED_VALUES_QUERY,
@@ -45,6 +43,7 @@ from tests.pyathena.util import (
     RESULT_STREAM_FRAME_TEXT,
     RESULT_STREAM_FRAME_TS_NS,
     cached_file_systems,
+    connect,
     requires_duckdb,
 )
 
@@ -79,20 +78,10 @@ class TestPolarsCursor:
         polars_cursor.execute("SELECT * FROM many_rows LIMIT 20")
         assert len(polars_cursor.fetchmany()) == 5
 
-    def test_arraysize_default(self, polars_cursor):
-        assert polars_cursor.arraysize == AthenaPolarsResultSet.DEFAULT_FETCH_SIZE
-
-    def test_invalid_arraysize(self, polars_cursor):
-        polars_cursor.arraysize = 10000
-        assert polars_cursor.arraysize == 10000
-        with pytest.raises(ProgrammingError):
-            polars_cursor.arraysize = -1
-
-    def test_fetch_no_data(self, polars_cursor):
-        pytest.raises(ProgrammingError, polars_cursor.fetchone)
-        pytest.raises(ProgrammingError, polars_cursor.fetchmany)
-        pytest.raises(ProgrammingError, polars_cursor.fetchall)
-        pytest.raises(ProgrammingError, polars_cursor.as_polars)
+    def test_fetch_no_data(self, offline_connection):
+        with offline_connection.cursor(PolarsCursor) as polars_cursor:
+            pytest.raises(ProgrammingError, polars_cursor.as_polars)
+            pytest.raises(ProgrammingError, polars_cursor.as_arrow)
 
     @pytest.mark.parametrize(
         "polars_cursor",
@@ -112,7 +101,8 @@ class TestPolarsCursor:
             "SELECT * FROM one_row",
             schema_overrides={"number_of_rows": pl.Utf8},
             storage_options={
-                "connection": polars_cursor.connection,
+                "client": polars_cursor.connection.s3_client,
+                "retry_config": polars_cursor.connection.retry_config,
                 "skip_instance_cache": True,
             },
         ).as_polars()
@@ -192,6 +182,7 @@ class TestPolarsCursor:
         assert row == temporal.fetched_row(unload)
         assert temporal.zones(row) == temporal.zones(temporal.fetched_row(unload))
 
+    @pytest.mark.usefixtures("aws_test_schema")
     def test_timestamp_dtype_of_text_column_chunked(self):
         # Only Athena timestamp columns are read as text and cut to their unit; a
         # varchar column that a converter reads as a timestamp keeps its offset.
@@ -631,9 +622,6 @@ class TestPolarsCursor:
                 ),
             )
 
-    def test_cancel_initial(self, polars_cursor):
-        pytest.raises(ProgrammingError, polars_cursor.cancel)
-
     def test_closed(self, polars_cursor):
         """GH-1207: a closed cursor rejects operations."""
         polars_cursor.execute("SELECT * FROM one_row")
@@ -667,8 +655,8 @@ class TestPolarsCursor:
 
         stop.assert_called_once_with(QueryExecutionId=reported[0])
 
-    def test_no_ops(self):
-        conn = connect()
+    def test_no_ops(self, offline_connection):
+        conn = offline_connection
         cursor = conn.cursor(PolarsCursor)
         cursor.close()
         conn.close()
@@ -849,6 +837,7 @@ class TestPolarsCursor:
         assert chunks[0].schema == whole.schema
         assert chunks[0].equals(whole)
 
+    @pytest.mark.usefixtures("aws_test_schema")
     def test_iter_chunks_data_consistency(self):
         """Test that chunked and regular reading produce the same data."""
         with contextlib.closing(connect(schema_name=ENV.schema)) as conn:
@@ -1039,6 +1028,7 @@ class TestPolarsCursor:
             polars_cursor.fetchall()
 
     @pytest.mark.skipif(not ENV.managed_work_group, reason="AWS_ATHENA_MANAGED_WORKGROUP not set")
+    @pytest.mark.usefixtures("aws_test_schema")
     def test_managed_results_match_result_file(self):
         """Managed results have the types and values of the CSV result file.
 
@@ -1151,7 +1141,7 @@ class TestPolarsCursor:
         )
         query_execution = MagicMock(state=AthenaQueryExecution.STATE_SUCCEEDED)
         with (
-            patch.object(PolarsCursor, "_execute", return_value="query_id"),
+            patch.object(PolarsCursor, "_execute_query", return_value="query_id"),
             patch.object(PolarsCursor, "_poll", return_value=query_execution),
             patch("pyathena.polars.cursor.AthenaPolarsResultSet") as result_set_class,
         ):

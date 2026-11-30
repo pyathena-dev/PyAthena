@@ -109,6 +109,8 @@ class S3ClientError:
         self._code: str = str(error_info.get("Code", ""))
         self._message: str = str(error_info.get("Message", error))
         self._condition: str = str(error_info.get("Condition", ""))
+        bucket_name = error_info.get("BucketName")
+        self._bucket_name: str | None = str(bucket_name) if bucket_name else None
         response_metadata = error.response.get("ResponseMetadata", {})
         status_code = response_metadata.get("HTTPStatusCode")
         self._http_status_code: int | None = int(status_code) if status_code is not None else None
@@ -136,6 +138,22 @@ class S3ClientError:
         return OSError(errno_, self._message)
 
     @classmethod
+    def of(cls, error: BaseException) -> S3ClientError | None:
+        """Return the S3ClientError of the response that an error was raised from.
+
+        Args:
+            error: An error, such as the ``OSError`` of a request.
+
+        Returns:
+            The :class:`S3ClientError` of the ``ClientError`` that the error
+            was raised from, or None if it was not raised from one.
+        """
+        cause = error.__cause__
+        if isinstance(cause, botocore.exceptions.ClientError):
+            return cls(cause)
+        return None
+
+    @classmethod
     def code_of(cls, error: BaseException) -> str | None:
         """Return the S3 error code of an error raised from a ``ClientError``.
 
@@ -146,15 +164,31 @@ class S3ClientError:
             The code of the ``ClientError`` that the error was raised from,
             or None if it was not raised from one.
         """
-        cause = error.__cause__
-        if isinstance(cause, botocore.exceptions.ClientError):
-            return cls(cause).code
-        return None
+        response = cls.of(error)
+        return response.code if response is not None else None
+
+    @classmethod
+    def is_no_such_upload(cls, error: BaseException) -> bool:
+        """Return whether an error is that of a multipart upload that no longer exists.
+
+        Args:
+            error: An error, such as that of ``S3Core.abort_multipart_upload``.
+
+        Returns:
+            True for the ``FileNotFoundError`` raised from a ``NoSuchUpload``
+            ``ClientError``.
+        """
+        return isinstance(error, FileNotFoundError) and cls.code_of(error) == "NoSuchUpload"
 
     @property
     def code(self) -> str:
         """The S3 error code that uniquely identifies the error condition."""
         return self._code
+
+    @property
+    def bucket_name(self) -> str | None:
+        """The bucket that the error names, such as the missing bucket of ``NoSuchBucket``."""
+        return self._bucket_name
 
     @property
     def message(self) -> str:

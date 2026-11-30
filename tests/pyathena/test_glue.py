@@ -13,7 +13,7 @@ from botocore.exceptions import ParamValidationError
 
 from pyathena.glue import GlueMetadataClient
 from tests import ENV
-from tests.pyathena.conftest import connect
+from tests.pyathena.util import connect
 
 
 class TestGlueMetadataClient:
@@ -45,6 +45,7 @@ class TestGlueMetadataClient:
         not ENV.s3tables_catalog,
         reason="AWS_ATHENA_S3_TABLES_CATALOG is not configured",
     )
+    @pytest.mark.usefixtures("aws_test_schema")
     def test_reads_s3_tables_catalog(self):
         # A table of its own, so a rerun of this test starts clean. Listing the
         # bucket's namespaces is left out: other sessions create and delete
@@ -75,19 +76,22 @@ class TestGlueMetadataClient:
             finally:
                 cursor.execute(f"DROP TABLE IF EXISTS {schema}.{table}")
 
-    def test_keeps_going_after_a_request_it_rejects(self, cursor):
+    def test_keeps_going_after_a_request_it_rejects(self, offline_connection):
         # botocore rejects the request before sending it; Glue stays in use.
-        glue = cursor.connection._glue
+        glue = offline_connection._glue
 
         with pytest.raises(ParamValidationError):
-            glue.get_table(cursor.connection.catalog_name, None, "one_row")
+            glue.get_table(offline_connection.catalog_name, None, "one_row")
 
         assert glue.reachable
 
+    @pytest.mark.usefixtures("isolated_aws_config")
     def test_client_leaves_out_athena_endpoint(self):
         with connect(
-            region_name=ENV.region_name,
-            endpoint_url=f"https://athena.{ENV.region_name}.amazonaws.com",
+            region_name="us-west-2",
+            aws_access_key_id="access_key",
+            aws_secret_access_key="secret_key",
+            endpoint_url="https://athena.us-west-2.amazonaws.com",
             # Athena's API version, which Glue does not have.
             api_version="2017-05-18",
         ) as conn:
@@ -120,7 +124,7 @@ class TestGlueMetadataClient:
             assert all(client is clients[0] for client in clients)
             assert clients[0].meta.service_model.service_name == "glue"
             assert clients[0].meta.service_model.api_version == "2017-03-31"
-            assert clients[0].meta.endpoint_url == f"https://glue.{ENV.region_name}.amazonaws.com"
+            assert clients[0].meta.endpoint_url == "https://glue.us-west-2.amazonaws.com"
 
     def test_table_metadata_leaves_out_columns_iceberg_no_longer_has(self):
         # Glue's columns after DROP COLUMN b and CHANGE COLUMN a a2, as measured

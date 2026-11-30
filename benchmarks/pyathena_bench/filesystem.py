@@ -21,10 +21,11 @@ from botocore.config import Config
 from pyathena import connect
 from pyathena.filesystem.s3 import S3FileSystem
 from pyathena.filesystem.s3_async import AioS3FileSystem
+from pyathena.fs import s3_filesystem
 from pyathena.util import parse_output_location
-from pyathena_bench.adapters import heartbeat
 from pyathena_bench.cases import Case
 from pyathena_bench.config import Settings
+from pyathena_bench.sampling import heartbeat
 
 try:
     import s3fs
@@ -190,12 +191,28 @@ def missing_api_reason(case: Case) -> str | None:
     return None
 
 
+def client_options(settings: Settings, case: Case) -> dict[str, Any]:
+    """Return the botocore Config options of the S3 clients of a case.
+
+    Args:
+        settings: Configuration with the named client options of the filesystem suite.
+        case: Case of the filesystem or objects suite.
+
+    Returns:
+        The case's connection pool size, with the options of its client in the
+        filesystem suite; the objects suite's clients take no other option.
+    """
+    options = settings.filesystem_clients[case.client] if case.suite == "filesystem" else {}
+    return {"max_pool_connections": case.pool_connections, **options}
+
+
 def filesystem(settings: Settings, case: Case, session_: Any, connection: Any) -> Any:
     """Create the filesystem of a case, with its S3 client.
 
     The PyAthena filesystems share the connection's S3 client, whose
-    connection pool has the case's size. s3fs creates its own client from the
-    session's credentials, with a connection pool of the same size, and takes
+    connection pool has the case's size and which takes the options of the
+    case's client (see :func:`client_options`). s3fs creates its own client
+    from the session's credentials, with the same pool size and options, and takes
     the case's ``max_workers`` as its ``max_concurrency``, the number of
     parallel range requests of ``get_file()`` and parts of ``put_file()``.
     Its client is connected here, as the PyAthena filesystems take the
@@ -229,7 +246,7 @@ def filesystem(settings: Settings, case: Case, session_: Any, connection: Any) -
             config_kwargs={
                 "connect_timeout": 10,
                 "read_timeout": 60,
-                "max_pool_connections": case.pool_connections,
+                **client_options(settings, case),
             },
             max_concurrency=case.max_workers,
             skip_instance_cache=True,
@@ -237,8 +254,8 @@ def filesystem(settings: Settings, case: Case, session_: Any, connection: Any) -
         fs.connect()
         return fs
     filesystem_class = AioS3FileSystem if case.api == "aio" else S3FileSystem
-    return filesystem_class(
-        connection=connection, max_workers=case.max_workers, skip_instance_cache=True
+    return s3_filesystem(
+        connection, filesystem_class, max_workers=case.max_workers, skip_instance_cache=True
     )
 
 
@@ -286,7 +303,7 @@ async def run_filesystem(
         region_name=settings.region,
         work_group=settings.workgroup,
         config=Config(connect_timeout=10, read_timeout=60),
-        s3_config=Config(max_pool_connections=case.pool_connections),
+        s3_config=Config(**client_options(settings, case)),
     )
     fs = filesystem(settings, case, session_, connection)
     local = temp_dir / "object"

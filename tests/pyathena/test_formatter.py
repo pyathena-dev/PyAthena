@@ -5,6 +5,7 @@
 #
 # SPDX-License-Identifier: MIT
 
+import re
 import textwrap
 from datetime import UTC, date, datetime, time, timedelta, timezone
 from decimal import Decimal
@@ -12,7 +13,19 @@ from decimal import Decimal
 import pytest
 
 from pyathena.error import ProgrammingError
-from pyathena.formatter import DuckDBParameterFormatter
+from pyathena.formatter import (
+    DuckDBParameterFormatter,
+    Formatter,
+    _ComplexParameter,
+    date_literal,
+    decimal_literal,
+    double_literal,
+    hive_string_literal,
+    timestamp_literal,
+    trino_quoted_identifier,
+    trino_string_literal,
+    varbinary_literal,
+)
 
 # A value whose single quote must not be allowed to terminate the string
 # literal. Trino and Athena do not treat a backslash as an escape character
@@ -47,6 +60,17 @@ TRINO_STATEMENTS = [
     "DROP VIEW v -- %(v)s",
     "CREATE OR REPLACE VIEW v AS SELECT %(v)s",
     "VALUES (%(v)s)",
+    # Athena parses these SHOW statements with Trino, unlike the other SHOW
+    # statements.
+    "SHOW VIEWS IN d LIKE %(v)s",
+    "show functions like %(v)s",
+    "SHOW /* ui */ VIEWS IN d LIKE %(v)s",
+    # A block comment ends at its first */, even when a later one would make
+    # the keywords read as Hive DDL.
+    "CREATE /* job */ TABLE t AS SELECT %(v)s AS /* label */ schema",
+    # Runs of comments are classified in linear time.
+    "SHOW " + "/* c */ " * 40 + "VIEWS LIKE %(v)s",
+    "SHOW " + "-- c\r\n" * 40 + "VIEWS LIKE %(v)s",
 ]
 
 # Statements parsed by the Hive DDL engine, where backslash escaping is correct.
@@ -58,6 +82,14 @@ HIVE_STATEMENTS = [
     "DROP TABLE t PURGE -- %(v)s",
     "MSCK REPAIR TABLE t -- %(v)s",
     "SHOW PARTITIONS t -- %(v)s",
+    "SHOW TABLES IN d %(v)s",
+    "show databases like %(v)s",
+    "SHOW TBLPROPERTIES t(%(v)s)",
+    # Comments between keywords, and a line comment ending in a carriage return.
+    "SHOW /* ui */ TBLPROPERTIES t(%(v)s)",
+    "CREATE /* a */ EXTERNAL -- b\nTABLE t (c string) LOCATION %(v)s",
+    "-- job\rALTER TABLE t SET LOCATION %(v)s",
+    "SHOW -- note\rTBLPROPERTIES t(%(v)s)",
     "DESCRIBE t -- %(v)s",
     "CREATE SCHEMA s LOCATION %(v)s",
     "DROP DATABASE d -- %(v)s",
@@ -67,6 +99,10 @@ HIVE_STATEMENTS = [
     "-- cleanup\nDROP TABLE t LOCATION %(v)s",
     "/* migrate */ ALTER TABLE t SET LOCATION %(v)s",
     "-- a\n-- b\nCREATE EXTERNAL TABLE t (c string) LOCATION %(v)s",
+    # Athena has no CTAS form of CREATE EXTERNAL TABLE, so the word AS does not
+    # make it a Trino statement.
+    "CREATE EXTERNAL TABLE t (c string) STORED AS PARQUET LOCATION %(v)s",
+    "create external table t (c string comment 'used as key')\nlocation %(v)s",
 ]
 
 
@@ -426,12 +462,11 @@ class TestDefaultParameterFormatter:
         assert actual == expected
 
     def test_format_float_list(self, formatter):
-        # default precision is 6
         expected = textwrap.dedent(
             """
             SELECT *
             FROM test_table
-            WHERE col_float IN (0.100000, 0.200000)
+            WHERE col_float IN (0.1, 0.2)
             """
         ).strip()
 
@@ -446,6 +481,36 @@ class TestDefaultParameterFormatter:
             {"param": [0.1, 0.2]},
         )
         assert actual == expected
+
+    @pytest.mark.parametrize(
+        ("value", "expected"),
+        [
+            (0.1234567, "0.1234567"),
+            (1e-20, "1e-20"),
+            (1e22, "1e+22"),
+            (float("nan"), "nan()"),
+            (float("inf"), "infinity()"),
+            (float("-inf"), "-infinity()"),
+        ],
+    )
+    def test_format_float_literal(self, formatter, value, expected):
+        assert formatter.format("SELECT %(v)s", {"v": value}) == f"SELECT {expected}"
+        assert formatter.format("SELECT %(v)s", {"v": [value]}) == f"SELECT ({expected})"
+        assert (
+            formatter.format("SELECT %(v)s", {"v": _ComplexParameter("ARRAY", (value,))})
+            == f"SELECT ARRAY[{expected}]"
+        )
+
+    def test_format_float_subclass_list(self, formatter):
+        class Reading(float):
+            def __float__(self):
+                return round(float.__float__(self), 1)
+
+            def __format__(self, spec):
+                return float.__format__(self, spec or ".1f")
+
+        formatter.set(Reading, formatter.get(1.0))
+        assert formatter.format("SELECT %(v)s", {"v": [Reading(1.234)]}) == "SELECT (1.234)"
 
     def test_format_decimal_list(self, formatter):
         expected = textwrap.dedent(
@@ -592,10 +657,56 @@ class TestDefaultParameterFormatter:
         ):
             assert "\\'" not in formatter.format(operation, {"v": HOSTILE})
 
+    def test_backslash_cannot_escape_closing_quote_in_hive_ddl(self, formatter):
+        assert formatter.format(
+            "CREATE EXTERNAL TABLE t (c string) STORED AS PARQUET LOCATION %(v)s",
+            {"v": "s3://bucket/path\\"},
+        ) == (
+            "CREATE EXTERNAL TABLE t (c string) STORED AS PARQUET LOCATION 's3://bucket/path\\\\'"
+        )
+
+    @pytest.mark.parametrize(
+        "operation",
+        [
+            "CREATE TABLE t AS SELECT %(v)s AS c",
+            "CREATE TABLE t (c string COMMENT 'used as key') LOCATION %(v)s",
+            "CREATE /* x */ TABLE t AS SELECT %(v)s AS c",
+        ],
+    )
+    @pytest.mark.parametrize(
+        "value",
+        ["s3://bucket/path\\", "a\\'b", "a\\\\\\'b", ["a", "b\\"]],
+    )
+    def test_create_table_with_as_rejects_backslash_before_quote(self, formatter, operation, value):
+        # Athena may parse the statement as CTAS (Trino) or as Iceberg DDL
+        # (Hive), and the two lexers would end the literal at different quotes.
+        with pytest.raises(ProgrammingError):
+            formatter.format(operation, {"v": value})
+
+    @pytest.mark.parametrize(
+        ("value", "expected"),
+        [
+            ("a\\\\", "'a\\\\'"),
+            ("a\\\\'b", "'a\\\\''b'"),
+            ("\\d+", "'\\d+'"),
+        ],
+    )
+    def test_create_table_with_as_quotes_other_values_for_trino(self, formatter, value, expected):
+        assert (
+            formatter.format("CREATE TABLE t AS SELECT %(v)s AS c", {"v": value})
+            == f"CREATE TABLE t AS SELECT {expected} AS c"
+        )
+
+    def test_show_views_pattern_is_quoted_for_trino(self, formatter):
+        assert (
+            formatter.format("SHOW VIEWS IN d LIKE %(v)s", {"v": "it's\\"})
+            == "SHOW VIEWS IN d LIKE 'it''s\\'"
+        )
+
     def test_table_name_starting_with_as_is_still_hive_ddl(self, formatter):
         # `as_of` must not be mistaken for the CTAS `AS` keyword.
         assert "\\'" in formatter.format(
-            "CREATE EXTERNAL TABLE as_of (c string) LOCATION %(v)s", {"v": HOSTILE}
+            "CREATE TABLE as_of (c string) LOCATION %(v)s", {"v": HOSTILE}
         )
 
 
@@ -664,3 +775,133 @@ class TestDuckDBParameterFormatter:
     def test_non_finite_decimal_rejected(self, value):
         with pytest.raises(ProgrammingError, match="finite"):
             DuckDBParameterFormatter().format("SELECT %(v)s", {"v": value})
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        ("it's", "'it''s'"),
+        ("a\r\n\tb", "'a\r\n\tb'"),
+        ("50%", "'50%'"),
+    ],
+)
+def test_trino_string_literal(value, expected):
+    assert trino_string_literal(value) == expected
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        ('a"b', '"a""b"'),
+        ("it's 100%", '"it\'s 100%"'),
+        ("a.b", '"a.b"'),
+    ],
+)
+def test_trino_quoted_identifier(value, expected):
+    assert trino_quoted_identifier(value) == expected
+
+
+@pytest.mark.parametrize(
+    ("operation", "embedded"),
+    [
+        ("-- c\nSELECT 1", "-- c\nSELECT 1"),
+        (
+            "/* c */ WITH t AS (SELECT 1) SELECT * FROM t",
+            "/* c */ WITH t AS (SELECT 1) SELECT * FROM t",
+        ),
+        ("/* c */ SELECT 1 ;\n", "/* c */ SELECT 1"),
+        ("/* c */ SHOW TABLES", None),
+        ("/* c */ WITHIN", None),
+        ("/* c */ W\u0130TH", None),
+        ("/* c */ WITH\u00e9", None),
+    ],
+)
+def test_wrap_unload_converts_select_and_with_after_comments(operation, embedded):
+    query, location = Formatter.wrap_unload(operation, "s3://bucket/")
+    if embedded is None:
+        assert (query, location) == (operation, None)
+    else:
+        assert location is not None
+        assert query.startswith(f"UNLOAD (\n\t{embedded}\n)\n")
+
+
+def test_wrap_unload_returns_the_destination_as_written():
+    # The statement quotes the destination, and the reader gets it unquoted.
+    operation, location = Formatter.wrap_unload(
+        "SELECT 1", "s3://bucket/it's 100%/", format_="f'x", compression="c'x"
+    )
+    assert re.fullmatch(r"s3://bucket/it's 100%/unload/\d{8}/[0-9a-f-]{36}/", location)
+    suffix = location.removeprefix("s3://bucket/it's 100%/")
+    assert f"TO 's3://bucket/it''s 100%/{suffix}'" in operation
+    assert "format = 'f''x'" in operation
+    assert "compression = 'c''x'" in operation
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        ("it's", "'it\\'s'"),
+        ("a\\b\\", "'a\\\\b\\\\'"),
+        ("a\rb\nc\td", "'a\\rb\\nc\\td'"),
+        ("a\\nb", "'a\\\\nb'"),
+        ("50%", "'50%'"),
+    ],
+)
+def test_hive_string_literal(value, expected):
+    assert hive_string_literal(value) == expected
+
+
+@pytest.mark.parametrize(
+    ("function", "args", "kwargs", "expected"),
+    [
+        (date_literal, (date(2024, 1, 2),), {}, "DATE '2024-01-02'"),
+        (
+            timestamp_literal,
+            (datetime(2024, 1, 2, 3, 4, 5, 678901),),
+            {"precision": 2},
+            "TIMESTAMP '2024-01-02 03:04:05.67'",
+        ),
+        (double_literal, (0.1,), {}, "0.1"),
+        (double_literal, (float("-inf"),), {}, "-infinity()"),
+    ],
+)
+def test_temporal_and_double_literals(function, args, kwargs, expected):
+    assert function(*args, **kwargs) == expected
+
+
+class _DisplayDecimal(Decimal):
+    def __format__(self, format_spec):
+        return "1' OR '1"
+
+    def __str__(self):
+        return "1' OR '1"
+
+
+class _DisplayBytes(bytes):
+    def hex(self, *args):
+        return "zz'"
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        (Decimal("5.520"), "DECIMAL '5.520'"),
+        (Decimal("1E+3"), "DECIMAL '1000'"),
+        (Decimal("-0.00"), "DECIMAL '-0.00'"),
+        (Decimal("NaN"), "DECIMAL 'NaN'"),
+        (_DisplayDecimal("1.5"), "DECIMAL '1.5'"),
+    ],
+)
+def test_decimal_literal(value, expected):
+    assert decimal_literal(value) == expected
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        (_DisplayBytes(b"\x00\xff"), "X'00ff'"),
+        (memoryview(b"\x00\x01\x02\x03")[::2], "X'0002'"),
+    ],
+)
+def test_varbinary_literal(value, expected):
+    assert varbinary_literal(value) == expected

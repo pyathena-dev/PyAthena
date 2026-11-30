@@ -16,6 +16,8 @@ This section covers S3 filesystem integration and object management.
 S3 FileSystem
 -------------
 
+.. autofunction:: pyathena.fs.s3_filesystem
+
 .. autoclass:: pyathena.filesystem.s3.S3FileSystem
    :members:
 
@@ -23,6 +25,9 @@ S3 FileSystem
    :members:
 
 .. autoclass:: pyathena.filesystem.s3.S3FileTarget
+   :members:
+
+.. autoclass:: pyathena.filesystem.s3.S3CompressedFile
    :members:
 
 Async S3 FileSystem
@@ -37,6 +42,26 @@ Async S3 FileSystem
 .. autoclass:: pyathena.filesystem.s3_async.AioS3StreamedFile
    :members:
 
+Retries
+-------
+
+.. autoclass:: pyathena.filesystem.s3_retry.S3RetryConfig
+   :members:
+
+.. autoclass:: pyathena.filesystem.s3_retry.RetryPolicy
+
+.. autofunction:: pyathena.filesystem.s3_retry.retry_api_call
+
+.. autofunction:: pyathena.filesystem.s3_retry.stop_retries_on
+
+.. autofunction:: pyathena.filesystem.s3_retry.unstoppable_retries
+
+.. autofunction:: pyathena.filesystem.s3_retry.retries_stopped
+
+.. autofunction:: pyathena.filesystem.s3_retry.raise_if_stopped
+
+.. autofunction:: pyathena.filesystem.s3_retry.retry_stop_events
+
 Read-ahead Stream
 -----------------
 
@@ -50,6 +75,9 @@ S3 Executor
    :members:
 
 .. autoclass:: pyathena.filesystem.s3_executor.S3ThreadPool
+   :members:
+
+.. autoclass:: pyathena.filesystem.s3_executor.S3MapResult
    :members:
 
 .. autodata:: pyathena.filesystem.s3_executor.S3ThreadPoolExecutor
@@ -74,36 +102,6 @@ S3 Core
 .. autoclass:: pyathena.filesystem.s3_core.S3Core
    :members:
 
-.. autoclass:: pyathena.filesystem.s3_core.S3ObjectSummary
-   :members:
-
-.. autoclass:: pyathena.filesystem.s3_core.S3CommonPrefix
-   :members:
-
-.. autoclass:: pyathena.filesystem.s3_core.S3Bucket
-   :members:
-
-.. autoclass:: pyathena.filesystem.s3_core.S3ListObjectsPage
-   :members:
-
-.. autoclass:: pyathena.filesystem.s3_core.S3ListObjectVersionsPage
-   :members:
-
-.. autoclass:: pyathena.filesystem.s3_core.S3ListBucketsPage
-   :members:
-
-.. autoclass:: pyathena.filesystem.s3_core.S3ListMultipartUploadsPage
-   :members:
-
-.. autoclass:: pyathena.filesystem.s3_core.S3DeleteBatch
-   :members:
-
-.. autoclass:: pyathena.filesystem.s3_core.S3DeleteResult
-   :members:
-
-.. autoclass:: pyathena.filesystem.s3_core.S3DeleteError
-   :members:
-
 .. autoclass:: pyathena.filesystem.s3_core.S3MultipartCopyPlan
    :members:
 
@@ -125,7 +123,34 @@ S3 Objects
 .. autoclass:: pyathena.filesystem.s3_object.S3ObjectVersion
    :members:
 
-S3 Upload Operations
+.. autoclass:: pyathena.filesystem.s3_object.S3ObjectSummary
+   :members:
+
+.. autoclass:: pyathena.filesystem.s3_object.S3RestoreStatus
+   :members:
+
+.. autoclass:: pyathena.filesystem.s3_object.S3Owner
+   :members:
+
+.. autoclass:: pyathena.filesystem.s3_object.S3CommonPrefix
+   :members:
+
+.. autoclass:: pyathena.filesystem.s3_object.S3Bucket
+   :members:
+
+.. autoclass:: pyathena.filesystem.s3_object.S3ListObjectsPage
+   :members:
+
+.. autoclass:: pyathena.filesystem.s3_object.S3ListObjectVersionsPage
+   :members:
+
+.. autoclass:: pyathena.filesystem.s3_object.S3ListBucketsPage
+   :members:
+
+.. autoclass:: pyathena.filesystem.s3_object.S3ListMultipartUploadsPage
+   :members:
+
+S3 Operation Results
 --------------------
 
 .. autoclass:: pyathena.filesystem.s3_object.S3PutObject
@@ -140,6 +165,27 @@ S3 Upload Operations
 .. autoclass:: pyathena.filesystem.s3_object.S3CompleteMultipartUpload
    :members:
 
+.. autoclass:: pyathena.filesystem.s3_object.S3CopyObject
+   :members:
+
+.. autoclass:: pyathena.filesystem.s3_object.S3DeleteObject
+   :members:
+
+.. autoclass:: pyathena.filesystem.s3_object.S3DeleteResult
+   :members:
+
+.. autoclass:: pyathena.filesystem.s3_object.S3DeletedObject
+   :members:
+
+.. autoclass:: pyathena.filesystem.s3_object.S3DeleteError
+   :members:
+
+S3 Requests
+-----------
+
+.. autoclass:: pyathena.filesystem.s3_object.S3DeleteBatch
+   :members:
+
 Multipart Writer
 ----------------
 
@@ -147,3 +193,9 @@ Multipart Writer
    :members:
 
 .. autoclass:: pyathena.filesystem.s3_writer.S3MultipartStateError
+
+S3 Errors
+---------
+
+.. autoclass:: pyathena.filesystem.s3_errors.S3ClientError
+   :members:

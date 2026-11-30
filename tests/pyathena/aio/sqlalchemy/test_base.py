@@ -10,9 +10,12 @@ import pytest
 import sqlalchemy
 from botocore.stub import Stubber
 from sqlalchemy import select, text, types
+from sqlalchemy.ext.asyncio import create_async_engine
+from sqlalchemy.sql.ddl import CreateTable
 from sqlalchemy.sql.schema import Column, MetaData, Table
 from sqlalchemy.util.concurrency import greenlet_spawn
 
+import pyathena
 from pyathena.aio.connection import AioConnection
 from pyathena.aio.pandas.cursor import AioPandasCursor
 from pyathena.aio.sqlalchemy.base import (
@@ -23,7 +26,14 @@ from pyathena.aio.sqlalchemy.base import (
 from pyathena.error import DatabaseError
 from pyathena.sqlalchemy.types import AthenaArray
 from tests import ENV
-from tests.pyathena.util import binary_columns, requires_duckdb, throttle_metadata_api
+from tests.pyathena.util import (
+    DIALECT_EXECUTE_STATEMENTS,
+    answered_requests,
+    binary_columns,
+    requires_duckdb,
+    started_queries,
+    throttle_metadata_api,
+)
 
 
 class TestAthenaAioAdaptedCursor:
@@ -139,6 +149,92 @@ class TestAthenaAioDialect:
         assert text_ == "SELECT 1 AS x"
         assert len(threads) == 1
         assert threads[0] != threading.get_ident()
+
+    @pytest.mark.parametrize(
+        ("statement", "parameters", "options", "expected"), DIALECT_EXECUTE_STATEMENTS
+    )
+    @pytest.mark.usefixtures("version_3_work_groups")
+    async def test_global_qmark_runs_statements_in_pyformat(
+        self, monkeypatch, statement, parameters, options, expected
+    ):
+        # GH-1485: the async dialects compiled pyformat while their cursors took
+        # the qmark path, so a statement with bound values failed botocore's
+        # validation of ExecutionParameters and a % literal reached Athena doubled.
+        monkeypatch.setattr(pyathena, "paramstyle", "qmark")
+        engine = create_async_engine(
+            "awsathena+aiorest://access_key:secret_key@athena.us-west-2.amazonaws.com/"
+            "default?s3_staging_dir=s3%3A%2F%2Fbucket%2Fpath%2F"
+        )
+        try:
+            async with engine.connect() as conn:
+                raw_connection = await conn.get_raw_connection()
+                with (
+                    answered_requests(
+                        raw_connection.dbapi_connection.driver_connection.client
+                    ) as requests,
+                    pytest.raises(sqlalchemy.exc.OperationalError),
+                ):
+                    await conn.execute(statement, parameters, execution_options=options)
+        finally:
+            await engine.dispose()
+        assert started_queries(requests) == [(expected, None)]
+
+    @pytest.mark.usefixtures("version_3_work_groups")
+    async def test_create_table_takes_staging_dir_from_connection(self, monkeypatch):
+        # GH-1499: the async adapter exposes the staging directory that the
+        # connection read from the environment when it was created.
+        monkeypatch.setenv("AWS_ATHENA_S3_STAGING_DIR", "s3://env-a/")
+        engine = create_async_engine(
+            "awsathena+aiorest://access_key:secret_key@athena.us-west-2.amazonaws.com/default"
+        )
+        table = Table("events", MetaData(), Column("id", types.Integer))
+        try:
+            monkeypatch.setenv("AWS_ATHENA_S3_STAGING_DIR", "s3://env-b/")
+            async with engine.connect():
+                pass
+            monkeypatch.setenv("AWS_ATHENA_S3_STAGING_DIR", "s3://env-c/")
+            ddl = str(CreateTable(table).compile(dialect=engine.dialect))
+        finally:
+            await engine.dispose()
+        assert "LOCATION 's3://env-b/default/events/'" in ddl
+
+    @pytest.mark.parametrize("driver", ["aiorest", "aiopandas", "aioarrow", "aiopolars", "aios3fs"])
+    @pytest.mark.usefixtures("version_3_work_groups")
+    async def test_create_table_takes_connect_args_from_first_connection(self, monkeypatch, driver):
+        # GH-1542: DDL takes connect_args from the arguments of the engine's first
+        # connection, and a statement compiled before it from the URL, on every
+        # SQLAlchemy version.
+        monkeypatch.delenv("AWS_ATHENA_S3_STAGING_DIR", raising=False)
+        engine = create_async_engine(
+            f"awsathena+{driver}://access_key:secret_key@athena.us-west-2.amazonaws.com/shared"
+            "?s3_staging_dir=s3%3A%2F%2Furl-bucket%2F",
+            connect_args={"location": "s3://args-location/", "file_format": "PARQUET"},
+        )
+        table = Table("events", MetaData(), Column("id", types.Integer))
+        try:
+            before = str(CreateTable(table).compile(dialect=engine.dialect))
+            async with engine.connect():
+                pass
+            after = str(CreateTable(table).compile(dialect=engine.dialect))
+        finally:
+            await engine.dispose()
+        assert "LOCATION 's3://url-bucket/shared/events/'" in before
+        assert "STORED AS" not in before
+        assert "STORED AS PARQUET\nLOCATION 's3://args-location/shared/events/'" in after
+
+    @pytest.mark.usefixtures("version_3_work_groups")
+    async def test_default_schema_name_is_cursor_database(self):
+        # The async adapter exposes the cursor options that decide the default schema.
+        engine = create_async_engine(
+            "awsathena+aiorest://access_key:secret_key@athena.us-west-2.amazonaws.com/"
+            "shared?s3_staging_dir=s3%3A%2F%2Fbucket%2Fpath%2F",
+            connect_args={"cursor_kwargs": {"schema_name": "tenant"}},
+        )
+        try:
+            async with engine.connect() as conn:
+                assert conn.dialect.default_schema_name == "tenant"
+        finally:
+            await engine.dispose()
 
 
 class TestAsyncSQLAlchemyAthena:

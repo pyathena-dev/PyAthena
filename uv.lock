@@ -2,21 +2,67 @@ version = 1
 revision = 5
 requires-python = ">=3.11"
 resolution-markers = [
-    "python_full_version >= '3.15' and sys_platform == 'win32'",
-    "python_full_version >= '3.15' and sys_platform == 'emscripten'",
-    "python_full_version >= '3.15' and sys_platform != 'emscripten' and sys_platform != 'win32'",
-    "python_full_version == '3.14.*' and sys_platform == 'win32'",
-    "python_full_version == '3.14.*' and sys_platform == 'emscripten'",
-    "python_full_version == '3.14.*' and sys_platform != 'emscripten' and sys_platform != 'win32'",
-    "python_full_version >= '3.12' and python_full_version < '3.14' and sys_platform == 'win32'",
-    "python_full_version >= '3.12' and python_full_version < '3.14' and sys_platform == 'emscripten'",
-    "python_full_version >= '3.12' and python_full_version < '3.14' and sys_platform != 'emscripten' and sys_platform != 'win32'",
-    "python_full_version < '3.12' and sys_platform == 'win32'",
-    "python_full_version < '3.12' and sys_platform == 'emscripten'",
-    "python_full_version < '3.12' and sys_platform != 'emscripten' and sys_platform != 'win32'",
+    "python_full_version >= '3.14' and sys_platform == 'win32' and extra != 'group-19-pyathena-benchmarks-filesystem' and extra != 'group-19-pyathena-benchmarks-polars1' and extra != 'group-19-pyathena-benchmarks-polars2' and extra == 'group-19-pyathena-benchmarks-s3fs' and extra != 'group-8-pyathena-dev'",
+    "python_full_version >= '3.14' and sys_platform == 'emscripten' and extra != 'group-19-pyathena-benchmarks-filesystem' and extra != 'group-19-pyathena-benchmarks-polars1' and extra != 'group-19-pyathena-benchmarks-polars2' and extra == 'group-19-pyathena-benchmarks-s3fs' and extra != 'group-8-pyathena-dev'",
+    "python_full_version >= '3.14' and sys_platform != 'emscripten' and sys_platform != 'win32' and extra != 'group-19-pyathena-benchmarks-filesystem' and extra != 'group-19-pyathena-benchmarks-polars1' and extra != 'group-19-pyathena-benchmarks-polars2' and extra == 'group-19-pyathena-benchmarks-s3fs' and extra != 'group-8-pyathena-dev'",
+    "python_full_version >= '3.14' and sys_platform == 'win32' and extra != 'group-19-pyathena-benchmarks-filesystem' and extra != 'group-19-pyathena-benchmarks-polars1' and extra == 'group-19-pyathena-benchmarks-polars2' and extra != 'group-19-pyathena-benchmarks-s3fs' and extra != 'group-8-pyathena-dev'",
+    "python_full_version >= '3.14' and sys_platform == 'emscripten' and extra != 'group-19-pyathena-benchmarks-filesystem' and extra != 'group-19-pyathena-benchmarks-polars1' and extra == 'group-19-pyathena-benchmarks-polars2' and extra != 'group-19-pyathena-benchmarks-s3fs' and extra != 'group-8-pyathena-dev'",
+    "python_full_version >= '3.14' and sys_platform != 'emscripten' and sys_platform != 'win32' and extra != 'group-19-pyathena-benchmarks-filesystem' and extra != 'group-19-pyathena-benchmarks-polars1' and extra == 'group-19-pyathena-benchmarks-polars2' and extra != 'group-19-pyathena-benchmarks-s3fs' and extra != 'group-8-pyathena-dev'",
+    "python_full_version >= '3.14' and sys_platform == 'win32' and extra != 'group-19-pyathena-benchmarks-filesystem' and extra == 'group-19-pyathena-benchmarks-polars1' and extra != 'group-19-pyathena-benchmarks-polars2' and extra != 'group-19-pyathena-benchmarks-s3fs' and extra != 'group-8-pyathena-dev'",
+    "python_full_version >= '3.14' and sys_platform == 'emscripten' and extra != 'group-19-pyathena-benchmarks-filesystem' and extra == 'group-19-pyathena-benchmarks-polars1' and extra != 'group-19-pyathena-benchmarks-polars2' and extra != 'group-19-pyathena-benchmarks-s3fs' and extra != 'group-8-pyathena-dev'",
+    "python_full_version >= '3.14' and sys_platform != 'emscripten' and sys_platform != 'win32' and extra != 'group-19-pyathena-benchmarks-filesystem' and extra == 'group-19-pyathena-benchmarks-polars1' and extra != 'group-19-pyathena-benchmarks-polars2' and extra != 'group-19-pyathena-benchmarks-s3fs' and extra != 'group-8-pyathena-dev'",
+    "python_full_version >= '3.14' and sys_platform == 'win32' and extra == 'group-19-pyathena-benchmarks-filesystem' and extra != 'group-19-pyathena-benchmarks-polars1' and extra != 'group-19-pyathena-benchmarks-polars2' and extra != 'group-19-pyathena-benchmarks-s3fs' and extra != 'group-8-pyathena-dev'",
+    "python_full_version >= '3.14' and sys_platform == 'emscripten' and extra == 'group-19-pyathena-benchmarks-filesystem' and extra != 'group-19-pyathena-benchmarks-polars1' and extra != 'group-19-pyathena-benchmarks-polars2' and extra != 'group-19-pyathena-benchmarks-s3fs' and extra != 'group-8-pyathena-dev'",
+    "python_full_version >= '3.14' and sys_platform != 'emscripten' and sys_platform != 'win32' and extra == 'group-19-pyathena-benchmarks-filesystem' and extra != 'group-19-pyathena-benchmarks-polars1' and extra != 'group-19-pyathena-benchmarks-polars2' and extra != 'group-19-pyathena-benchmarks-s3fs' and extra != 'group-8-pyathena-dev'",
+    "python_full_version >= '3.14' and sys_platform == 'win32' and extra != 'group-19-pyathena-benchmarks-filesystem' and extra != 'group-19-pyathena-benchmarks-polars1' and extra != 'group-19-pyathena-benchmarks-polars2' and extra != 'group-19-pyathena-benchmarks-s3fs' and extra == 'group-8-pyathena-dev'",
+    "python_full_version >= '3.14' and sys_platform == 'emscripten' and extra != 'group-19-pyathena-benchmarks-filesystem' and extra != 'group-19-pyathena-benchmarks-polars1' and extra != 'group-19-pyathena-benchmarks-polars2' and extra != 'group-19-pyathena-benchmarks-s3fs' and extra == 'group-8-pyathena-dev'",
+    "python_full_version >= '3.14' and sys_platform != 'emscripten' and sys_platform != 'win32' and extra != 'group-19-pyathena-benchmarks-filesystem' and extra != 'group-19-pyathena-benchmarks-polars1' and extra != 'group-19-pyathena-benchmarks-polars2' and extra != 'group-19-pyathena-benchmarks-s3fs' and extra == 'group-8-pyathena-dev'",
+    "python_full_version >= '3.14' and sys_platform == 'win32' and extra != 'group-19-pyathena-benchmarks-filesystem' and extra != 'group-19-pyathena-benchmarks-polars1' and extra != 'group-19-pyathena-benchmarks-polars2' and extra != 'group-19-pyathena-benchmarks-s3fs' and extra != 'group-8-pyathena-dev'",
+    "python_full_version >= '3.14' and sys_platform == 'emscripten' and extra != 'group-19-pyathena-benchmarks-filesystem' and extra != 'group-19-pyathena-benchmarks-polars1' and extra != 'group-19-pyathena-benchmarks-polars2' and extra != 'group-19-pyathena-benchmarks-s3fs' and extra != 'group-8-pyathena-dev'",
+    "python_full_version >= '3.14' and sys_platform != 'emscripten' and sys_platform != 'win32' and extra != 'group-19-pyathena-benchmarks-filesystem' and extra != 'group-19-pyathena-benchmarks-polars1' and extra != 'group-19-pyathena-benchmarks-polars2' and extra != 'group-19-pyathena-benchmarks-s3fs' and extra != 'group-8-pyathena-dev'",
+    "python_full_version >= '3.12' and python_full_version < '3.14' and sys_platform == 'win32' and extra != 'group-19-pyathena-benchmarks-filesystem' and extra != 'group-19-pyathena-benchmarks-polars1' and extra != 'group-19-pyathena-benchmarks-polars2' and extra == 'group-19-pyathena-benchmarks-s3fs' and extra != 'group-8-pyathena-dev'",
+    "python_full_version >= '3.12' and python_full_version < '3.14' and sys_platform == 'emscripten' and extra != 'group-19-pyathena-benchmarks-filesystem' and extra != 'group-19-pyathena-benchmarks-polars1' and extra != 'group-19-pyathena-benchmarks-polars2' and extra == 'group-19-pyathena-benchmarks-s3fs' and extra != 'group-8-pyathena-dev'",
+    "python_full_version >= '3.12' and python_full_version < '3.14' and sys_platform != 'emscripten' and sys_platform != 'win32' and extra != 'group-19-pyathena-benchmarks-filesystem' and extra != 'group-19-pyathena-benchmarks-polars1' and extra != 'group-19-pyathena-benchmarks-polars2' and extra == 'group-19-pyathena-benchmarks-s3fs' and extra != 'group-8-pyathena-dev'",
+    "python_full_version >= '3.12' and python_full_version < '3.14' and sys_platform == 'win32' and extra != 'group-19-pyathena-benchmarks-filesystem' and extra != 'group-19-pyathena-benchmarks-polars1' and extra == 'group-19-pyathena-benchmarks-polars2' and extra != 'group-19-pyathena-benchmarks-s3fs' and extra != 'group-8-pyathena-dev'",
+    "python_full_version >= '3.12' and python_full_version < '3.14' and sys_platform == 'emscripten' and extra != 'group-19-pyathena-benchmarks-filesystem' and extra != 'group-19-pyathena-benchmarks-polars1' and extra == 'group-19-pyathena-benchmarks-polars2' and extra != 'group-19-pyathena-benchmarks-s3fs' and extra != 'group-8-pyathena-dev'",
+    "python_full_version >= '3.12' and python_full_version < '3.14' and sys_platform != 'emscripten' and sys_platform != 'win32' and extra != 'group-19-pyathena-benchmarks-filesystem' and extra != 'group-19-pyathena-benchmarks-polars1' and extra == 'group-19-pyathena-benchmarks-polars2' and extra != 'group-19-pyathena-benchmarks-s3fs' and extra != 'group-8-pyathena-dev'",
+    "python_full_version >= '3.12' and python_full_version < '3.14' and sys_platform == 'win32' and extra != 'group-19-pyathena-benchmarks-filesystem' and extra == 'group-19-pyathena-benchmarks-polars1' and extra != 'group-19-pyathena-benchmarks-polars2' and extra != 'group-19-pyathena-benchmarks-s3fs' and extra != 'group-8-pyathena-dev'",
+    "python_full_version >= '3.12' and python_full_version < '3.14' and sys_platform == 'emscripten' and extra != 'group-19-pyathena-benchmarks-filesystem' and extra == 'group-19-pyathena-benchmarks-polars1' and extra != 'group-19-pyathena-benchmarks-polars2' and extra != 'group-19-pyathena-benchmarks-s3fs' and extra != 'group-8-pyathena-dev'",
+    "python_full_version >= '3.12' and python_full_version < '3.14' and sys_platform != 'emscripten' and sys_platform != 'win32' and extra != 'group-19-pyathena-benchmarks-filesystem' and extra == 'group-19-pyathena-benchmarks-polars1' and extra != 'group-19-pyathena-benchmarks-polars2' and extra != 'group-19-pyathena-benchmarks-s3fs' and extra != 'group-8-pyathena-dev'",
+    "python_full_version >= '3.12' and python_full_version < '3.14' and sys_platform == 'win32' and extra == 'group-19-pyathena-benchmarks-filesystem' and extra != 'group-19-pyathena-benchmarks-polars1' and extra != 'group-19-pyathena-benchmarks-polars2' and extra != 'group-19-pyathena-benchmarks-s3fs' and extra != 'group-8-pyathena-dev'",
+    "python_full_version >= '3.12' and python_full_version < '3.14' and sys_platform == 'emscripten' and extra == 'group-19-pyathena-benchmarks-filesystem' and extra != 'group-19-pyathena-benchmarks-polars1' and extra != 'group-19-pyathena-benchmarks-polars2' and extra != 'group-19-pyathena-benchmarks-s3fs' and extra != 'group-8-pyathena-dev'",
+    "python_full_version >= '3.12' and python_full_version < '3.14' and sys_platform != 'emscripten' and sys_platform != 'win32' and extra == 'group-19-pyathena-benchmarks-filesystem' and extra != 'group-19-pyathena-benchmarks-polars1' and extra != 'group-19-pyathena-benchmarks-polars2' and extra != 'group-19-pyathena-benchmarks-s3fs' and extra != 'group-8-pyathena-dev'",
+    "python_full_version >= '3.12' and python_full_version < '3.14' and sys_platform == 'win32' and extra != 'group-19-pyathena-benchmarks-filesystem' and extra != 'group-19-pyathena-benchmarks-polars1' and extra != 'group-19-pyathena-benchmarks-polars2' and extra != 'group-19-pyathena-benchmarks-s3fs' and extra == 'group-8-pyathena-dev'",
+    "python_full_version >= '3.12' and python_full_version < '3.14' and sys_platform == 'emscripten' and extra != 'group-19-pyathena-benchmarks-filesystem' and extra != 'group-19-pyathena-benchmarks-polars1' and extra != 'group-19-pyathena-benchmarks-polars2' and extra != 'group-19-pyathena-benchmarks-s3fs' and extra == 'group-8-pyathena-dev'",
+    "python_full_version >= '3.12' and python_full_version < '3.14' and sys_platform != 'emscripten' and sys_platform != 'win32' and extra != 'group-19-pyathena-benchmarks-filesystem' and extra != 'group-19-pyathena-benchmarks-polars1' and extra != 'group-19-pyathena-benchmarks-polars2' and extra != 'group-19-pyathena-benchmarks-s3fs' and extra == 'group-8-pyathena-dev'",
+    "python_full_version >= '3.12' and python_full_version < '3.14' and sys_platform == 'win32' and extra != 'group-19-pyathena-benchmarks-filesystem' and extra != 'group-19-pyathena-benchmarks-polars1' and extra != 'group-19-pyathena-benchmarks-polars2' and extra != 'group-19-pyathena-benchmarks-s3fs' and extra != 'group-8-pyathena-dev'",
+    "python_full_version >= '3.12' and python_full_version < '3.14' and sys_platform == 'emscripten' and extra != 'group-19-pyathena-benchmarks-filesystem' and extra != 'group-19-pyathena-benchmarks-polars1' and extra != 'group-19-pyathena-benchmarks-polars2' and extra != 'group-19-pyathena-benchmarks-s3fs' and extra != 'group-8-pyathena-dev'",
+    "python_full_version >= '3.12' and python_full_version < '3.14' and sys_platform != 'emscripten' and sys_platform != 'win32' and extra != 'group-19-pyathena-benchmarks-filesystem' and extra != 'group-19-pyathena-benchmarks-polars1' and extra != 'group-19-pyathena-benchmarks-polars2' and extra != 'group-19-pyathena-benchmarks-s3fs' and extra != 'group-8-pyathena-dev'",
+    "python_full_version >= '3.11.5' and python_full_version < '3.12' and sys_platform == 'win32' and extra != 'group-19-pyathena-benchmarks-filesystem' and extra != 'group-19-pyathena-benchmarks-polars1' and extra != 'group-19-pyathena-benchmarks-polars2' and extra != 'group-19-pyathena-benchmarks-s3fs' and extra == 'group-8-pyathena-dev'",
+    "python_full_version >= '3.11.5' and python_full_version < '3.12' and sys_platform == 'emscripten' and extra != 'group-19-pyathena-benchmarks-filesystem' and extra != 'group-19-pyathena-benchmarks-polars1' and extra != 'group-19-pyathena-benchmarks-polars2' and extra != 'group-19-pyathena-benchmarks-s3fs' and extra == 'group-8-pyathena-dev'",
+    "python_full_version >= '3.11.5' and python_full_version < '3.12' and sys_platform != 'emscripten' and sys_platform != 'win32' and extra != 'group-19-pyathena-benchmarks-filesystem' and extra != 'group-19-pyathena-benchmarks-polars1' and extra != 'group-19-pyathena-benchmarks-polars2' and extra != 'group-19-pyathena-benchmarks-s3fs' and extra == 'group-8-pyathena-dev'",
+    "python_full_version < '3.12' and sys_platform == 'win32' and extra != 'group-19-pyathena-benchmarks-filesystem' and extra != 'group-19-pyathena-benchmarks-polars1' and extra != 'group-19-pyathena-benchmarks-polars2' and extra == 'group-19-pyathena-benchmarks-s3fs' and extra != 'group-8-pyathena-dev'",
+    "python_full_version < '3.12' and sys_platform == 'emscripten' and extra != 'group-19-pyathena-benchmarks-filesystem' and extra != 'group-19-pyathena-benchmarks-polars1' and extra != 'group-19-pyathena-benchmarks-polars2' and extra == 'group-19-pyathena-benchmarks-s3fs' and extra != 'group-8-pyathena-dev'",
+    "python_full_version < '3.12' and sys_platform != 'emscripten' and sys_platform != 'win32' and extra != 'group-19-pyathena-benchmarks-filesystem' and extra != 'group-19-pyathena-benchmarks-polars1' and extra != 'group-19-pyathena-benchmarks-polars2' and extra == 'group-19-pyathena-benchmarks-s3fs' and extra != 'group-8-pyathena-dev'",
+    "python_full_version < '3.12' and sys_platform == 'win32' and extra != 'group-19-pyathena-benchmarks-filesystem' and extra != 'group-19-pyathena-benchmarks-polars1' and extra == 'group-19-pyathena-benchmarks-polars2' and extra != 'group-19-pyathena-benchmarks-s3fs' and extra != 'group-8-pyathena-dev'",
+    "python_full_version < '3.12' and sys_platform == 'emscripten' and extra != 'group-19-pyathena-benchmarks-filesystem' and extra != 'group-19-pyathena-benchmarks-polars1' and extra == 'group-19-pyathena-benchmarks-polars2' and extra != 'group-19-pyathena-benchmarks-s3fs' and extra != 'group-8-pyathena-dev'",
+    "python_full_version < '3.12' and sys_platform != 'emscripten' and sys_platform != 'win32' and extra != 'group-19-pyathena-benchmarks-filesystem' and extra != 'group-19-pyathena-benchmarks-polars1' and extra == 'group-19-pyathena-benchmarks-polars2' and extra != 'group-19-pyathena-benchmarks-s3fs' and extra != 'group-8-pyathena-dev'",
+    "python_full_version < '3.12' and sys_platform == 'win32' and extra != 'group-19-pyathena-benchmarks-filesystem' and extra == 'group-19-pyathena-benchmarks-polars1' and extra != 'group-19-pyathena-benchmarks-polars2' and extra != 'group-19-pyathena-benchmarks-s3fs' and extra != 'group-8-pyathena-dev'",
+    "python_full_version < '3.12' and sys_platform == 'emscripten' and extra != 'group-19-pyathena-benchmarks-filesystem' and extra == 'group-19-pyathena-benchmarks-polars1' and extra != 'group-19-pyathena-benchmarks-polars2' and extra != 'group-19-pyathena-benchmarks-s3fs' and extra != 'group-8-pyathena-dev'",
+    "python_full_version < '3.12' and sys_platform != 'emscripten' and sys_platform != 'win32' and extra != 'group-19-pyathena-benchmarks-filesystem' and extra == 'group-19-pyathena-benchmarks-polars1' and extra != 'group-19-pyathena-benchmarks-polars2' and extra != 'group-19-pyathena-benchmarks-s3fs' and extra != 'group-8-pyathena-dev'",
+    "python_full_version < '3.12' and sys_platform == 'win32' and extra == 'group-19-pyathena-benchmarks-filesystem' and extra != 'group-19-pyathena-benchmarks-polars1' and extra != 'group-19-pyathena-benchmarks-polars2' and extra != 'group-19-pyathena-benchmarks-s3fs' and extra != 'group-8-pyathena-dev'",
+    "python_full_version < '3.12' and sys_platform == 'emscripten' and extra == 'group-19-pyathena-benchmarks-filesystem' and extra != 'group-19-pyathena-benchmarks-polars1' and extra != 'group-19-pyathena-benchmarks-polars2' and extra != 'group-19-pyathena-benchmarks-s3fs' and extra != 'group-8-pyathena-dev'",
+    "python_full_version < '3.12' and sys_platform != 'emscripten' and sys_platform != 'win32' and extra == 'group-19-pyathena-benchmarks-filesystem' and extra != 'group-19-pyathena-benchmarks-polars1' and extra != 'group-19-pyathena-benchmarks-polars2' and extra != 'group-19-pyathena-benchmarks-s3fs' and extra != 'group-8-pyathena-dev'",
+    "python_full_version < '3.11.5' and sys_platform == 'win32' and extra != 'group-19-pyathena-benchmarks-filesystem' and extra != 'group-19-pyathena-benchmarks-polars1' and extra != 'group-19-pyathena-benchmarks-polars2' and extra != 'group-19-pyathena-benchmarks-s3fs' and extra == 'group-8-pyathena-dev'",
+    "python_full_version < '3.11.5' and sys_platform == 'emscripten' and extra != 'group-19-pyathena-benchmarks-filesystem' and extra != 'group-19-pyathena-benchmarks-polars1' and extra != 'group-19-pyathena-benchmarks-polars2' and extra != 'group-19-pyathena-benchmarks-s3fs' and extra == 'group-8-pyathena-dev'",
+    "python_full_version < '3.11.5' and sys_platform != 'emscripten' and sys_platform != 'win32' and extra != 'group-19-pyathena-benchmarks-filesystem' and extra != 'group-19-pyathena-benchmarks-polars1' and extra != 'group-19-pyathena-benchmarks-polars2' and extra != 'group-19-pyathena-benchmarks-s3fs' and extra == 'group-8-pyathena-dev'",
+    "python_full_version < '3.12' and sys_platform == 'win32' and extra != 'group-19-pyathena-benchmarks-filesystem' and extra != 'group-19-pyathena-benchmarks-polars1' and extra != 'group-19-pyathena-benchmarks-polars2' and extra != 'group-19-pyathena-benchmarks-s3fs' and extra != 'group-8-pyathena-dev'",
+    "python_full_version < '3.12' and sys_platform == 'emscripten' and extra != 'group-19-pyathena-benchmarks-filesystem' and extra != 'group-19-pyathena-benchmarks-polars1' and extra != 'group-19-pyathena-benchmarks-polars2' and extra != 'group-19-pyathena-benchmarks-s3fs' and extra != 'group-8-pyathena-dev'",
+    "python_full_version < '3.12' and sys_platform != 'emscripten' and sys_platform != 'win32' and extra != 'group-19-pyathena-benchmarks-filesystem' and extra != 'group-19-pyathena-benchmarks-polars1' and extra != 'group-19-pyathena-benchmarks-polars2' and extra != 'group-19-pyathena-benchmarks-s3fs' and extra != 'group-8-pyathena-dev'",
 ]
 conflicts = [[
     { package = "pyathena", group = "dev" },
+    { package = "pyathena-benchmarks", group = "filesystem" },
     { package = "pyathena-benchmarks", group = "polars1" },
     { package = "pyathena-benchmarks", group = "polars2" },
     { package = "pyathena-benchmarks", group = "s3fs" },
@@ -33,7 +79,7 @@ name = "accessible-pygments"
 version = "0.0.5"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "pygments" },
+    { name = "pygments", marker = "python_full_version >= '3.11.5'" },
 ]
 sdist = { url = "https://files.pythonhosted.org/packages/bc/c1/bbac6a50d02774f91572938964c582fff4270eee73ab822a4aeea4d8b11b/accessible_pygments-0.0.5.tar.gz", hash = "sha256:40918d3e6a2b619ad424cb91e556bd3bd8865443d9f22f1dcdf79e33c8046872", size = 1377899, upload-time = "2024-05-10T11:23:10.216Z" }
 wheels = [
@@ -301,8 +347,8 @@ name = "beautifulsoup4"
 version = "4.13.5"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "soupsieve" },
-    { name = "typing-extensions" },
+    { name = "soupsieve", marker = "python_full_version >= '3.11.5'" },
+    { name = "typing-extensions", marker = "python_full_version >= '3.11.5'" },
 ]
 sdist = { url = "https://files.pythonhosted.org/packages/85/2e/3e5079847e653b1f6dc647aa24549d68c6addb4c595cc0d902d1b19308ad/beautifulsoup4-4.13.5.tar.gz", hash = "sha256:5e70131382930e7c3de33450a2f54a63d5e4b19386eab43a5b34d594268f3695", size = 622954, upload-time = "2025-08-24T14:06:13.168Z" }
 wheels = [
@@ -676,11 +722,11 @@ name = "furo"
 version = "2025.9.25"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "accessible-pygments" },
-    { name = "beautifulsoup4" },
-    { name = "pygments" },
-    { name = "sphinx" },
-    { name = "sphinx-basic-ng" },
+    { name = "accessible-pygments", marker = "python_full_version >= '3.11.5'" },
+    { name = "beautifulsoup4", marker = "python_full_version >= '3.11.5'" },
+    { name = "pygments", marker = "python_full_version >= '3.11.5'" },
+    { name = "sphinx", marker = "python_full_version >= '3.11.5'" },
+    { name = "sphinx-basic-ng", marker = "python_full_version >= '3.11.5'" },
 ]
 sdist = { url = "https://files.pythonhosted.org/packages/4e/29/ff3b83a1ffce74676043ab3e7540d398e0b1ce7660917a00d7c4958b93da/furo-2025.9.25.tar.gz", hash = "sha256:3eac05582768fdbbc2bdfa1cdbcdd5d33cfc8b4bd2051729ff4e026a1d7e0a98", size = 1662007, upload-time = "2025-09-25T21:37:19.221Z" }
 wheels = [
@@ -1229,9 +1275,27 @@ name = "numpy"
 version = "2.4.6"
 source = { registry = "https://pypi.org/simple" }
 resolution-markers = [
-    "python_full_version < '3.12' and sys_platform == 'win32'",
-    "python_full_version < '3.12' and sys_platform == 'emscripten'",
-    "python_full_version < '3.12' and sys_platform != 'emscripten' and sys_platform != 'win32'",
+    "python_full_version >= '3.11.5' and python_full_version < '3.12' and sys_platform == 'win32' and extra != 'group-19-pyathena-benchmarks-filesystem' and extra != 'group-19-pyathena-benchmarks-polars1' and extra != 'group-19-pyathena-benchmarks-polars2' and extra != 'group-19-pyathena-benchmarks-s3fs' and extra == 'group-8-pyathena-dev'",
+    "python_full_version >= '3.11.5' and python_full_version < '3.12' and sys_platform == 'emscripten' and extra != 'group-19-pyathena-benchmarks-filesystem' and extra != 'group-19-pyathena-benchmarks-polars1' and extra != 'group-19-pyathena-benchmarks-polars2' and extra != 'group-19-pyathena-benchmarks-s3fs' and extra == 'group-8-pyathena-dev'",
+    "python_full_version >= '3.11.5' and python_full_version < '3.12' and sys_platform != 'emscripten' and sys_platform != 'win32' and extra != 'group-19-pyathena-benchmarks-filesystem' and extra != 'group-19-pyathena-benchmarks-polars1' and extra != 'group-19-pyathena-benchmarks-polars2' and extra != 'group-19-pyathena-benchmarks-s3fs' and extra == 'group-8-pyathena-dev'",
+    "python_full_version < '3.12' and sys_platform == 'win32' and extra != 'group-19-pyathena-benchmarks-filesystem' and extra != 'group-19-pyathena-benchmarks-polars1' and extra != 'group-19-pyathena-benchmarks-polars2' and extra == 'group-19-pyathena-benchmarks-s3fs' and extra != 'group-8-pyathena-dev'",
+    "python_full_version < '3.12' and sys_platform == 'emscripten' and extra != 'group-19-pyathena-benchmarks-filesystem' and extra != 'group-19-pyathena-benchmarks-polars1' and extra != 'group-19-pyathena-benchmarks-polars2' and extra == 'group-19-pyathena-benchmarks-s3fs' and extra != 'group-8-pyathena-dev'",
+    "python_full_version < '3.12' and sys_platform != 'emscripten' and sys_platform != 'win32' and extra != 'group-19-pyathena-benchmarks-filesystem' and extra != 'group-19-pyathena-benchmarks-polars1' and extra != 'group-19-pyathena-benchmarks-polars2' and extra == 'group-19-pyathena-benchmarks-s3fs' and extra != 'group-8-pyathena-dev'",
+    "python_full_version < '3.12' and sys_platform == 'win32' and extra != 'group-19-pyathena-benchmarks-filesystem' and extra != 'group-19-pyathena-benchmarks-polars1' and extra == 'group-19-pyathena-benchmarks-polars2' and extra != 'group-19-pyathena-benchmarks-s3fs' and extra != 'group-8-pyathena-dev'",
+    "python_full_version < '3.12' and sys_platform == 'emscripten' and extra != 'group-19-pyathena-benchmarks-filesystem' and extra != 'group-19-pyathena-benchmarks-polars1' and extra == 'group-19-pyathena-benchmarks-polars2' and extra != 'group-19-pyathena-benchmarks-s3fs' and extra != 'group-8-pyathena-dev'",
+    "python_full_version < '3.12' and sys_platform != 'emscripten' and sys_platform != 'win32' and extra != 'group-19-pyathena-benchmarks-filesystem' and extra != 'group-19-pyathena-benchmarks-polars1' and extra == 'group-19-pyathena-benchmarks-polars2' and extra != 'group-19-pyathena-benchmarks-s3fs' and extra != 'group-8-pyathena-dev'",
+    "python_full_version < '3.12' and sys_platform == 'win32' and extra != 'group-19-pyathena-benchmarks-filesystem' and extra == 'group-19-pyathena-benchmarks-polars1' and extra != 'group-19-pyathena-benchmarks-polars2' and extra != 'group-19-pyathena-benchmarks-s3fs' and extra != 'group-8-pyathena-dev'",
+    "python_full_version < '3.12' and sys_platform == 'emscripten' and extra != 'group-19-pyathena-benchmarks-filesystem' and extra == 'group-19-pyathena-benchmarks-polars1' and extra != 'group-19-pyathena-benchmarks-polars2' and extra != 'group-19-pyathena-benchmarks-s3fs' and extra != 'group-8-pyathena-dev'",
+    "python_full_version < '3.12' and sys_platform != 'emscripten' and sys_platform != 'win32' and extra != 'group-19-pyathena-benchmarks-filesystem' and extra == 'group-19-pyathena-benchmarks-polars1' and extra != 'group-19-pyathena-benchmarks-polars2' and extra != 'group-19-pyathena-benchmarks-s3fs' and extra != 'group-8-pyathena-dev'",
+    "python_full_version < '3.12' and sys_platform == 'win32' and extra == 'group-19-pyathena-benchmarks-filesystem' and extra != 'group-19-pyathena-benchmarks-polars1' and extra != 'group-19-pyathena-benchmarks-polars2' and extra != 'group-19-pyathena-benchmarks-s3fs' and extra != 'group-8-pyathena-dev'",
+    "python_full_version < '3.12' and sys_platform == 'emscripten' and extra == 'group-19-pyathena-benchmarks-filesystem' and extra != 'group-19-pyathena-benchmarks-polars1' and extra != 'group-19-pyathena-benchmarks-polars2' and extra != 'group-19-pyathena-benchmarks-s3fs' and extra != 'group-8-pyathena-dev'",
+    "python_full_version < '3.12' and sys_platform != 'emscripten' and sys_platform != 'win32' and extra == 'group-19-pyathena-benchmarks-filesystem' and extra != 'group-19-pyathena-benchmarks-polars1' and extra != 'group-19-pyathena-benchmarks-polars2' and extra != 'group-19-pyathena-benchmarks-s3fs' and extra != 'group-8-pyathena-dev'",
+    "python_full_version < '3.11.5' and sys_platform == 'win32' and extra != 'group-19-pyathena-benchmarks-filesystem' and extra != 'group-19-pyathena-benchmarks-polars1' and extra != 'group-19-pyathena-benchmarks-polars2' and extra != 'group-19-pyathena-benchmarks-s3fs' and extra == 'group-8-pyathena-dev'",
+    "python_full_version < '3.11.5' and sys_platform == 'emscripten' and extra != 'group-19-pyathena-benchmarks-filesystem' and extra != 'group-19-pyathena-benchmarks-polars1' and extra != 'group-19-pyathena-benchmarks-polars2' and extra != 'group-19-pyathena-benchmarks-s3fs' and extra == 'group-8-pyathena-dev'",
+    "python_full_version < '3.11.5' and sys_platform != 'emscripten' and sys_platform != 'win32' and extra != 'group-19-pyathena-benchmarks-filesystem' and extra != 'group-19-pyathena-benchmarks-polars1' and extra != 'group-19-pyathena-benchmarks-polars2' and extra != 'group-19-pyathena-benchmarks-s3fs' and extra == 'group-8-pyathena-dev'",
+    "python_full_version < '3.12' and sys_platform == 'win32' and extra != 'group-19-pyathena-benchmarks-filesystem' and extra != 'group-19-pyathena-benchmarks-polars1' and extra != 'group-19-pyathena-benchmarks-polars2' and extra != 'group-19-pyathena-benchmarks-s3fs' and extra != 'group-8-pyathena-dev'",
+    "python_full_version < '3.12' and sys_platform == 'emscripten' and extra != 'group-19-pyathena-benchmarks-filesystem' and extra != 'group-19-pyathena-benchmarks-polars1' and extra != 'group-19-pyathena-benchmarks-polars2' and extra != 'group-19-pyathena-benchmarks-s3fs' and extra != 'group-8-pyathena-dev'",
+    "python_full_version < '3.12' and sys_platform != 'emscripten' and sys_platform != 'win32' and extra != 'group-19-pyathena-benchmarks-filesystem' and extra != 'group-19-pyathena-benchmarks-polars1' and extra != 'group-19-pyathena-benchmarks-polars2' and extra != 'group-19-pyathena-benchmarks-s3fs' and extra != 'group-8-pyathena-dev'",
 ]
 sdist = { url = "https://files.pythonhosted.org/packages/d0/ad/fed0499ce6a338d2a03ebae59cd15093910c8875328855781952abf6c2fe/numpy-2.4.6.tar.gz", hash = "sha256:f3a3570c4a2a16746ac2c31a7c7c7b0c186b95ce902e33db6f28094ed7387dda", size = 20735807, upload-time = "2026-05-18T23:37:14.07Z" }
 wheels = [
@@ -1313,12 +1377,9 @@ name = "numpy"
 version = "2.5.3"
 source = { registry = "https://pypi.org/simple" }
 resolution-markers = [
-    "python_full_version >= '3.15' and sys_platform == 'win32'",
-    "python_full_version >= '3.15' and sys_platform == 'emscripten'",
-    "python_full_version >= '3.15' and sys_platform != 'emscripten' and sys_platform != 'win32'",
-    "python_full_version == '3.14.*' and sys_platform == 'win32'",
-    "python_full_version == '3.14.*' and sys_platform == 'emscripten'",
-    "python_full_version == '3.14.*' and sys_platform != 'emscripten' and sys_platform != 'win32'",
+    "python_full_version >= '3.14' and sys_platform == 'win32'",
+    "python_full_version >= '3.14' and sys_platform == 'emscripten'",
+    "python_full_version >= '3.14' and sys_platform != 'emscripten' and sys_platform != 'win32'",
     "python_full_version >= '3.12' and python_full_version < '3.14' and sys_platform == 'win32'",
     "python_full_version >= '3.12' and python_full_version < '3.14' and sys_platform == 'emscripten'",
     "python_full_version >= '3.12' and python_full_version < '3.14' and sys_platform != 'emscripten' and sys_platform != 'win32'",
@@ -1486,21 +1547,27 @@ name = "polars"
 version = "1.44.2"
 source = { registry = "https://pypi.org/simple" }
 resolution-markers = [
-    "python_full_version >= '3.15' and sys_platform == 'win32'",
-    "python_full_version >= '3.15' and sys_platform == 'emscripten'",
-    "python_full_version >= '3.15' and sys_platform != 'emscripten' and sys_platform != 'win32'",
-    "python_full_version == '3.14.*' and sys_platform == 'win32'",
-    "python_full_version == '3.14.*' and sys_platform == 'emscripten'",
-    "python_full_version == '3.14.*' and sys_platform != 'emscripten' and sys_platform != 'win32'",
-    "python_full_version >= '3.12' and python_full_version < '3.14' and sys_platform == 'win32'",
-    "python_full_version >= '3.12' and python_full_version < '3.14' and sys_platform == 'emscripten'",
-    "python_full_version >= '3.12' and python_full_version < '3.14' and sys_platform != 'emscripten' and sys_platform != 'win32'",
-    "python_full_version < '3.12' and sys_platform == 'win32'",
-    "python_full_version < '3.12' and sys_platform == 'emscripten'",
-    "python_full_version < '3.12' and sys_platform != 'emscripten' and sys_platform != 'win32'",
+    "python_full_version >= '3.14' and sys_platform == 'win32' and extra != 'group-19-pyathena-benchmarks-filesystem' and extra == 'group-19-pyathena-benchmarks-polars1' and extra != 'group-19-pyathena-benchmarks-polars2' and extra != 'group-19-pyathena-benchmarks-s3fs' and extra != 'group-8-pyathena-dev'",
+    "python_full_version >= '3.14' and sys_platform == 'emscripten' and extra != 'group-19-pyathena-benchmarks-filesystem' and extra == 'group-19-pyathena-benchmarks-polars1' and extra != 'group-19-pyathena-benchmarks-polars2' and extra != 'group-19-pyathena-benchmarks-s3fs' and extra != 'group-8-pyathena-dev'",
+    "python_full_version >= '3.14' and sys_platform != 'emscripten' and sys_platform != 'win32' and extra != 'group-19-pyathena-benchmarks-filesystem' and extra == 'group-19-pyathena-benchmarks-polars1' and extra != 'group-19-pyathena-benchmarks-polars2' and extra != 'group-19-pyathena-benchmarks-s3fs' and extra != 'group-8-pyathena-dev'",
+    "python_full_version >= '3.12' and python_full_version < '3.14' and sys_platform == 'win32' and extra != 'group-19-pyathena-benchmarks-filesystem' and extra == 'group-19-pyathena-benchmarks-polars1' and extra != 'group-19-pyathena-benchmarks-polars2' and extra != 'group-19-pyathena-benchmarks-s3fs' and extra != 'group-8-pyathena-dev'",
+    "python_full_version >= '3.12' and python_full_version < '3.14' and sys_platform == 'emscripten' and extra != 'group-19-pyathena-benchmarks-filesystem' and extra == 'group-19-pyathena-benchmarks-polars1' and extra != 'group-19-pyathena-benchmarks-polars2' and extra != 'group-19-pyathena-benchmarks-s3fs' and extra != 'group-8-pyathena-dev'",
+    "python_full_version >= '3.12' and python_full_version < '3.14' and sys_platform != 'emscripten' and sys_platform != 'win32' and extra != 'group-19-pyathena-benchmarks-filesystem' and extra == 'group-19-pyathena-benchmarks-polars1' and extra != 'group-19-pyathena-benchmarks-polars2' and extra != 'group-19-pyathena-benchmarks-s3fs' and extra != 'group-8-pyathena-dev'",
+    "python_full_version >= '3.12' and python_full_version < '3.14' and sys_platform == 'win32' and extra != 'group-19-pyathena-benchmarks-filesystem' and extra != 'group-19-pyathena-benchmarks-polars1' and extra != 'group-19-pyathena-benchmarks-polars2' and extra != 'group-19-pyathena-benchmarks-s3fs' and extra == 'group-8-pyathena-dev'",
+    "python_full_version >= '3.12' and python_full_version < '3.14' and sys_platform == 'emscripten' and extra != 'group-19-pyathena-benchmarks-filesystem' and extra != 'group-19-pyathena-benchmarks-polars1' and extra != 'group-19-pyathena-benchmarks-polars2' and extra != 'group-19-pyathena-benchmarks-s3fs' and extra == 'group-8-pyathena-dev'",
+    "python_full_version >= '3.12' and python_full_version < '3.14' and sys_platform != 'emscripten' and sys_platform != 'win32' and extra != 'group-19-pyathena-benchmarks-filesystem' and extra != 'group-19-pyathena-benchmarks-polars1' and extra != 'group-19-pyathena-benchmarks-polars2' and extra != 'group-19-pyathena-benchmarks-s3fs' and extra == 'group-8-pyathena-dev'",
+    "python_full_version >= '3.11.5' and python_full_version < '3.12' and sys_platform == 'win32' and extra != 'group-19-pyathena-benchmarks-filesystem' and extra != 'group-19-pyathena-benchmarks-polars1' and extra != 'group-19-pyathena-benchmarks-polars2' and extra != 'group-19-pyathena-benchmarks-s3fs' and extra == 'group-8-pyathena-dev'",
+    "python_full_version >= '3.11.5' and python_full_version < '3.12' and sys_platform == 'emscripten' and extra != 'group-19-pyathena-benchmarks-filesystem' and extra != 'group-19-pyathena-benchmarks-polars1' and extra != 'group-19-pyathena-benchmarks-polars2' and extra != 'group-19-pyathena-benchmarks-s3fs' and extra == 'group-8-pyathena-dev'",
+    "python_full_version >= '3.11.5' and python_full_version < '3.12' and sys_platform != 'emscripten' and sys_platform != 'win32' and extra != 'group-19-pyathena-benchmarks-filesystem' and extra != 'group-19-pyathena-benchmarks-polars1' and extra != 'group-19-pyathena-benchmarks-polars2' and extra != 'group-19-pyathena-benchmarks-s3fs' and extra == 'group-8-pyathena-dev'",
+    "python_full_version < '3.12' and sys_platform == 'win32' and extra != 'group-19-pyathena-benchmarks-filesystem' and extra == 'group-19-pyathena-benchmarks-polars1' and extra != 'group-19-pyathena-benchmarks-polars2' and extra != 'group-19-pyathena-benchmarks-s3fs' and extra != 'group-8-pyathena-dev'",
+    "python_full_version < '3.12' and sys_platform == 'emscripten' and extra != 'group-19-pyathena-benchmarks-filesystem' and extra == 'group-19-pyathena-benchmarks-polars1' and extra != 'group-19-pyathena-benchmarks-polars2' and extra != 'group-19-pyathena-benchmarks-s3fs' and extra != 'group-8-pyathena-dev'",
+    "python_full_version < '3.12' and sys_platform != 'emscripten' and sys_platform != 'win32' and extra != 'group-19-pyathena-benchmarks-filesystem' and extra == 'group-19-pyathena-benchmarks-polars1' and extra != 'group-19-pyathena-benchmarks-polars2' and extra != 'group-19-pyathena-benchmarks-s3fs' and extra != 'group-8-pyathena-dev'",
+    "python_full_version < '3.11.5' and sys_platform == 'win32' and extra != 'group-19-pyathena-benchmarks-filesystem' and extra != 'group-19-pyathena-benchmarks-polars1' and extra != 'group-19-pyathena-benchmarks-polars2' and extra != 'group-19-pyathena-benchmarks-s3fs' and extra == 'group-8-pyathena-dev'",
+    "python_full_version < '3.11.5' and sys_platform == 'emscripten' and extra != 'group-19-pyathena-benchmarks-filesystem' and extra != 'group-19-pyathena-benchmarks-polars1' and extra != 'group-19-pyathena-benchmarks-polars2' and extra != 'group-19-pyathena-benchmarks-s3fs' and extra == 'group-8-pyathena-dev'",
+    "python_full_version < '3.11.5' and sys_platform != 'emscripten' and sys_platform != 'win32' and extra != 'group-19-pyathena-benchmarks-filesystem' and extra != 'group-19-pyathena-benchmarks-polars1' and extra != 'group-19-pyathena-benchmarks-polars2' and extra != 'group-19-pyathena-benchmarks-s3fs' and extra == 'group-8-pyathena-dev'",
 ]
 dependencies = [
-    { name = "polars-runtime-32", version = "1.44.2", source = { registry = "https://pypi.org/simple" }, marker = "(python_full_version < '3.14' and extra == 'group-8-pyathena-dev') or extra == 'group-19-pyathena-benchmarks-polars1' or (extra == 'group-19-pyathena-benchmarks-polars2' and extra == 'group-19-pyathena-benchmarks-s3fs') or (extra == 'group-19-pyathena-benchmarks-polars2' and extra == 'group-8-pyathena-dev') or (extra == 'group-19-pyathena-benchmarks-s3fs' and extra == 'group-8-pyathena-dev')" },
+    { name = "polars-runtime-32", version = "1.44.2", source = { registry = "https://pypi.org/simple" }, marker = "(python_full_version < '3.14' and extra == 'group-8-pyathena-dev') or extra == 'group-19-pyathena-benchmarks-polars1' or (extra == 'group-19-pyathena-benchmarks-filesystem' and extra == 'group-19-pyathena-benchmarks-polars2') or (extra == 'group-19-pyathena-benchmarks-filesystem' and extra == 'group-19-pyathena-benchmarks-s3fs') or (extra == 'group-19-pyathena-benchmarks-filesystem' and extra == 'group-8-pyathena-dev') or (extra == 'group-19-pyathena-benchmarks-polars2' and extra == 'group-19-pyathena-benchmarks-s3fs') or (extra == 'group-19-pyathena-benchmarks-polars2' and extra == 'group-8-pyathena-dev') or (extra == 'group-19-pyathena-benchmarks-s3fs' and extra == 'group-8-pyathena-dev')" },
 ]
 sdist = { url = "https://files.pythonhosted.org/packages/a4/15/e8541eefc22fbc7ca89bcb5112298a153729f73cfbc0cf6a668e509f975c/polars-1.44.2.tar.gz", hash = "sha256:86c8e26b6c2de8c8d344bb910b74dfc47b118ac3fe0f19b44909467990a0b281", size = 766272, upload-time = "2026-09-09T07:42:08.859Z" }
 wheels = [
@@ -1512,12 +1579,9 @@ name = "polars"
 version = "2.0.0"
 source = { registry = "https://pypi.org/simple" }
 resolution-markers = [
-    "python_full_version >= '3.15' and sys_platform == 'win32'",
-    "python_full_version >= '3.15' and sys_platform == 'emscripten'",
-    "python_full_version >= '3.15' and sys_platform != 'emscripten' and sys_platform != 'win32'",
-    "python_full_version == '3.14.*' and sys_platform == 'win32'",
-    "python_full_version == '3.14.*' and sys_platform == 'emscripten'",
-    "python_full_version == '3.14.*' and sys_platform != 'emscripten' and sys_platform != 'win32'",
+    "python_full_version >= '3.14' and sys_platform == 'win32'",
+    "python_full_version >= '3.14' and sys_platform == 'emscripten'",
+    "python_full_version >= '3.14' and sys_platform != 'emscripten' and sys_platform != 'win32'",
     "python_full_version >= '3.12' and python_full_version < '3.14' and sys_platform == 'win32'",
     "python_full_version >= '3.12' and python_full_version < '3.14' and sys_platform == 'emscripten'",
     "python_full_version >= '3.12' and python_full_version < '3.14' and sys_platform != 'emscripten' and sys_platform != 'win32'",
@@ -1526,7 +1590,7 @@ resolution-markers = [
     "python_full_version < '3.12' and sys_platform != 'emscripten' and sys_platform != 'win32'",
 ]
 dependencies = [
-    { name = "polars-runtime-32", version = "2.0.0", source = { registry = "https://pypi.org/simple" }, marker = "(python_full_version >= '3.14' and extra == 'group-8-pyathena-dev') or extra == 'group-19-pyathena-benchmarks-polars2' or extra == 'group-19-pyathena-benchmarks-s3fs' or (extra != 'group-19-pyathena-benchmarks-polars1' and extra != 'group-8-pyathena-dev') or (extra == 'group-19-pyathena-benchmarks-polars1' and extra == 'group-8-pyathena-dev')" },
+    { name = "polars-runtime-32", version = "2.0.0", source = { registry = "https://pypi.org/simple" }, marker = "(python_full_version >= '3.14' and extra == 'group-8-pyathena-dev') or extra == 'group-19-pyathena-benchmarks-filesystem' or extra == 'group-19-pyathena-benchmarks-polars2' or extra == 'group-19-pyathena-benchmarks-s3fs' or (extra != 'group-19-pyathena-benchmarks-polars1' and extra != 'group-8-pyathena-dev') or (extra == 'group-19-pyathena-benchmarks-polars1' and extra == 'group-8-pyathena-dev')" },
 ]
 sdist = { url = "https://files.pythonhosted.org/packages/8e/e9/001f371ec6a1bb54893f599ceebd56e6144fed4091f09f09fec0021a9276/polars-2.0.0.tar.gz", hash = "sha256:62da109e27a19a9d36657ee25dc035c9d3f87e7bd610526fe467dc37ea7dc115", size = 778215, upload-time = "2026-10-06T11:51:29.679Z" }
 wheels = [
@@ -1538,18 +1602,24 @@ name = "polars-runtime-32"
 version = "1.44.2"
 source = { registry = "https://pypi.org/simple" }
 resolution-markers = [
-    "python_full_version >= '3.15' and sys_platform == 'win32'",
-    "python_full_version >= '3.15' and sys_platform == 'emscripten'",
-    "python_full_version >= '3.15' and sys_platform != 'emscripten' and sys_platform != 'win32'",
-    "python_full_version == '3.14.*' and sys_platform == 'win32'",
-    "python_full_version == '3.14.*' and sys_platform == 'emscripten'",
-    "python_full_version == '3.14.*' and sys_platform != 'emscripten' and sys_platform != 'win32'",
-    "python_full_version >= '3.12' and python_full_version < '3.14' and sys_platform == 'win32'",
-    "python_full_version >= '3.12' and python_full_version < '3.14' and sys_platform == 'emscripten'",
-    "python_full_version >= '3.12' and python_full_version < '3.14' and sys_platform != 'emscripten' and sys_platform != 'win32'",
-    "python_full_version < '3.12' and sys_platform == 'win32'",
-    "python_full_version < '3.12' and sys_platform == 'emscripten'",
-    "python_full_version < '3.12' and sys_platform != 'emscripten' and sys_platform != 'win32'",
+    "python_full_version >= '3.14' and sys_platform == 'win32' and extra != 'group-19-pyathena-benchmarks-filesystem' and extra == 'group-19-pyathena-benchmarks-polars1' and extra != 'group-19-pyathena-benchmarks-polars2' and extra != 'group-19-pyathena-benchmarks-s3fs' and extra != 'group-8-pyathena-dev'",
+    "python_full_version >= '3.14' and sys_platform == 'emscripten' and extra != 'group-19-pyathena-benchmarks-filesystem' and extra == 'group-19-pyathena-benchmarks-polars1' and extra != 'group-19-pyathena-benchmarks-polars2' and extra != 'group-19-pyathena-benchmarks-s3fs' and extra != 'group-8-pyathena-dev'",
+    "python_full_version >= '3.14' and sys_platform != 'emscripten' and sys_platform != 'win32' and extra != 'group-19-pyathena-benchmarks-filesystem' and extra == 'group-19-pyathena-benchmarks-polars1' and extra != 'group-19-pyathena-benchmarks-polars2' and extra != 'group-19-pyathena-benchmarks-s3fs' and extra != 'group-8-pyathena-dev'",
+    "python_full_version >= '3.12' and python_full_version < '3.14' and sys_platform == 'win32' and extra != 'group-19-pyathena-benchmarks-filesystem' and extra == 'group-19-pyathena-benchmarks-polars1' and extra != 'group-19-pyathena-benchmarks-polars2' and extra != 'group-19-pyathena-benchmarks-s3fs' and extra != 'group-8-pyathena-dev'",
+    "python_full_version >= '3.12' and python_full_version < '3.14' and sys_platform == 'emscripten' and extra != 'group-19-pyathena-benchmarks-filesystem' and extra == 'group-19-pyathena-benchmarks-polars1' and extra != 'group-19-pyathena-benchmarks-polars2' and extra != 'group-19-pyathena-benchmarks-s3fs' and extra != 'group-8-pyathena-dev'",
+    "python_full_version >= '3.12' and python_full_version < '3.14' and sys_platform != 'emscripten' and sys_platform != 'win32' and extra != 'group-19-pyathena-benchmarks-filesystem' and extra == 'group-19-pyathena-benchmarks-polars1' and extra != 'group-19-pyathena-benchmarks-polars2' and extra != 'group-19-pyathena-benchmarks-s3fs' and extra != 'group-8-pyathena-dev'",
+    "python_full_version >= '3.12' and python_full_version < '3.14' and sys_platform == 'win32' and extra != 'group-19-pyathena-benchmarks-filesystem' and extra != 'group-19-pyathena-benchmarks-polars1' and extra != 'group-19-pyathena-benchmarks-polars2' and extra != 'group-19-pyathena-benchmarks-s3fs' and extra == 'group-8-pyathena-dev'",
+    "python_full_version >= '3.12' and python_full_version < '3.14' and sys_platform == 'emscripten' and extra != 'group-19-pyathena-benchmarks-filesystem' and extra != 'group-19-pyathena-benchmarks-polars1' and extra != 'group-19-pyathena-benchmarks-polars2' and extra != 'group-19-pyathena-benchmarks-s3fs' and extra == 'group-8-pyathena-dev'",
+    "python_full_version >= '3.12' and python_full_version < '3.14' and sys_platform != 'emscripten' and sys_platform != 'win32' and extra != 'group-19-pyathena-benchmarks-filesystem' and extra != 'group-19-pyathena-benchmarks-polars1' and extra != 'group-19-pyathena-benchmarks-polars2' and extra != 'group-19-pyathena-benchmarks-s3fs' and extra == 'group-8-pyathena-dev'",
+    "python_full_version >= '3.11.5' and python_full_version < '3.12' and sys_platform == 'win32' and extra != 'group-19-pyathena-benchmarks-filesystem' and extra != 'group-19-pyathena-benchmarks-polars1' and extra != 'group-19-pyathena-benchmarks-polars2' and extra != 'group-19-pyathena-benchmarks-s3fs' and extra == 'group-8-pyathena-dev'",
+    "python_full_version >= '3.11.5' and python_full_version < '3.12' and sys_platform == 'emscripten' and extra != 'group-19-pyathena-benchmarks-filesystem' and extra != 'group-19-pyathena-benchmarks-polars1' and extra != 'group-19-pyathena-benchmarks-polars2' and extra != 'group-19-pyathena-benchmarks-s3fs' and extra == 'group-8-pyathena-dev'",
+    "python_full_version >= '3.11.5' and python_full_version < '3.12' and sys_platform != 'emscripten' and sys_platform != 'win32' and extra != 'group-19-pyathena-benchmarks-filesystem' and extra != 'group-19-pyathena-benchmarks-polars1' and extra != 'group-19-pyathena-benchmarks-polars2' and extra != 'group-19-pyathena-benchmarks-s3fs' and extra == 'group-8-pyathena-dev'",
+    "python_full_version < '3.12' and sys_platform == 'win32' and extra != 'group-19-pyathena-benchmarks-filesystem' and extra == 'group-19-pyathena-benchmarks-polars1' and extra != 'group-19-pyathena-benchmarks-polars2' and extra != 'group-19-pyathena-benchmarks-s3fs' and extra != 'group-8-pyathena-dev'",
+    "python_full_version < '3.12' and sys_platform == 'emscripten' and extra != 'group-19-pyathena-benchmarks-filesystem' and extra == 'group-19-pyathena-benchmarks-polars1' and extra != 'group-19-pyathena-benchmarks-polars2' and extra != 'group-19-pyathena-benchmarks-s3fs' and extra != 'group-8-pyathena-dev'",
+    "python_full_version < '3.12' and sys_platform != 'emscripten' and sys_platform != 'win32' and extra != 'group-19-pyathena-benchmarks-filesystem' and extra == 'group-19-pyathena-benchmarks-polars1' and extra != 'group-19-pyathena-benchmarks-polars2' and extra != 'group-19-pyathena-benchmarks-s3fs' and extra != 'group-8-pyathena-dev'",
+    "python_full_version < '3.11.5' and sys_platform == 'win32' and extra != 'group-19-pyathena-benchmarks-filesystem' and extra != 'group-19-pyathena-benchmarks-polars1' and extra != 'group-19-pyathena-benchmarks-polars2' and extra != 'group-19-pyathena-benchmarks-s3fs' and extra == 'group-8-pyathena-dev'",
+    "python_full_version < '3.11.5' and sys_platform == 'emscripten' and extra != 'group-19-pyathena-benchmarks-filesystem' and extra != 'group-19-pyathena-benchmarks-polars1' and extra != 'group-19-pyathena-benchmarks-polars2' and extra != 'group-19-pyathena-benchmarks-s3fs' and extra == 'group-8-pyathena-dev'",
+    "python_full_version < '3.11.5' and sys_platform != 'emscripten' and sys_platform != 'win32' and extra != 'group-19-pyathena-benchmarks-filesystem' and extra != 'group-19-pyathena-benchmarks-polars1' and extra != 'group-19-pyathena-benchmarks-polars2' and extra != 'group-19-pyathena-benchmarks-s3fs' and extra == 'group-8-pyathena-dev'",
 ]
 sdist = { url = "https://files.pythonhosted.org/packages/d4/a1/a7eace6587b56f22cf2a21ab4d5e695db372dc23fd96accb68b1ec12660b/polars_runtime_32-1.44.2.tar.gz", hash = "sha256:b84842f7d621aaca7a52e165e19a24f89db45f8aa13744941430218419a14a67", size = 3172205, upload-time = "2026-09-09T07:42:10.851Z" }
 wheels = [
@@ -1568,12 +1638,9 @@ name = "polars-runtime-32"
 version = "2.0.0"
 source = { registry = "https://pypi.org/simple" }
 resolution-markers = [
-    "python_full_version >= '3.15' and sys_platform == 'win32'",
-    "python_full_version >= '3.15' and sys_platform == 'emscripten'",
-    "python_full_version >= '3.15' and sys_platform != 'emscripten' and sys_platform != 'win32'",
-    "python_full_version == '3.14.*' and sys_platform == 'win32'",
-    "python_full_version == '3.14.*' and sys_platform == 'emscripten'",
-    "python_full_version == '3.14.*' and sys_platform != 'emscripten' and sys_platform != 'win32'",
+    "python_full_version >= '3.14' and sys_platform == 'win32'",
+    "python_full_version >= '3.14' and sys_platform == 'emscripten'",
+    "python_full_version >= '3.14' and sys_platform != 'emscripten' and sys_platform != 'win32'",
     "python_full_version >= '3.12' and python_full_version < '3.14' and sys_platform == 'win32'",
     "python_full_version >= '3.12' and python_full_version < '3.14' and sys_platform == 'emscripten'",
     "python_full_version >= '3.12' and python_full_version < '3.14' and sys_platform != 'emscripten' and sys_platform != 'win32'",
@@ -1828,8 +1895,8 @@ pandas = [
     { name = "pandas" },
 ]
 polars = [
-    { name = "polars", version = "1.44.2", source = { registry = "https://pypi.org/simple" }, marker = "(python_full_version < '3.14' and extra == 'group-8-pyathena-dev') or extra == 'group-19-pyathena-benchmarks-polars1' or (extra == 'group-19-pyathena-benchmarks-polars2' and extra == 'group-19-pyathena-benchmarks-s3fs') or (extra == 'group-19-pyathena-benchmarks-polars2' and extra == 'group-8-pyathena-dev') or (extra == 'group-19-pyathena-benchmarks-s3fs' and extra == 'group-8-pyathena-dev')" },
-    { name = "polars", version = "2.0.0", source = { registry = "https://pypi.org/simple" }, marker = "(python_full_version >= '3.14' and extra == 'group-8-pyathena-dev') or extra == 'group-19-pyathena-benchmarks-polars2' or extra == 'group-19-pyathena-benchmarks-s3fs' or (extra != 'group-19-pyathena-benchmarks-polars1' and extra != 'group-8-pyathena-dev') or (extra == 'group-19-pyathena-benchmarks-polars1' and extra == 'group-8-pyathena-dev')" },
+    { name = "polars", version = "1.44.2", source = { registry = "https://pypi.org/simple" }, marker = "(python_full_version < '3.14' and extra == 'group-8-pyathena-dev') or extra == 'group-19-pyathena-benchmarks-polars1' or (extra == 'group-19-pyathena-benchmarks-filesystem' and extra == 'group-19-pyathena-benchmarks-polars2') or (extra == 'group-19-pyathena-benchmarks-filesystem' and extra == 'group-19-pyathena-benchmarks-s3fs') or (extra == 'group-19-pyathena-benchmarks-filesystem' and extra == 'group-8-pyathena-dev') or (extra == 'group-19-pyathena-benchmarks-polars2' and extra == 'group-19-pyathena-benchmarks-s3fs') or (extra == 'group-19-pyathena-benchmarks-polars2' and extra == 'group-8-pyathena-dev') or (extra == 'group-19-pyathena-benchmarks-s3fs' and extra == 'group-8-pyathena-dev')" },
+    { name = "polars", version = "2.0.0", source = { registry = "https://pypi.org/simple" }, marker = "(python_full_version >= '3.14' and extra == 'group-8-pyathena-dev') or extra == 'group-19-pyathena-benchmarks-filesystem' or extra == 'group-19-pyathena-benchmarks-polars2' or extra == 'group-19-pyathena-benchmarks-s3fs' or (extra != 'group-19-pyathena-benchmarks-polars1' and extra != 'group-8-pyathena-dev') or (extra == 'group-19-pyathena-benchmarks-polars1' and extra == 'group-8-pyathena-dev')" },
 ]
 sqlalchemy = [
     { name = "sqlalchemy" },
@@ -1838,13 +1905,13 @@ sqlalchemy = [
 [package.dev-dependencies]
 dev = [
     { name = "cfn-lint" },
-    { name = "furo" },
+    { name = "furo", marker = "python_full_version >= '3.11.5'" },
     { name = "jinja2" },
     { name = "mypy" },
     { name = "myst-parser" },
     { name = "pandas" },
-    { name = "polars", version = "1.44.2", source = { registry = "https://pypi.org/simple" }, marker = "(python_full_version < '3.14' and extra == 'group-8-pyathena-dev') or (extra == 'group-19-pyathena-benchmarks-polars1' and extra == 'group-19-pyathena-benchmarks-polars2') or (extra == 'group-19-pyathena-benchmarks-polars1' and extra == 'group-19-pyathena-benchmarks-s3fs') or (extra == 'group-19-pyathena-benchmarks-polars1' and extra == 'group-8-pyathena-dev') or (extra == 'group-19-pyathena-benchmarks-polars2' and extra == 'group-19-pyathena-benchmarks-s3fs') or (extra == 'group-19-pyathena-benchmarks-polars2' and extra == 'group-8-pyathena-dev') or (extra == 'group-19-pyathena-benchmarks-s3fs' and extra == 'group-8-pyathena-dev')" },
-    { name = "polars", version = "2.0.0", source = { registry = "https://pypi.org/simple" }, marker = "(python_full_version >= '3.14' and extra == 'group-8-pyathena-dev') or (extra == 'group-19-pyathena-benchmarks-polars1' and extra == 'group-19-pyathena-benchmarks-polars2') or (extra == 'group-19-pyathena-benchmarks-polars1' and extra == 'group-19-pyathena-benchmarks-s3fs') or (extra == 'group-19-pyathena-benchmarks-polars1' and extra == 'group-8-pyathena-dev') or (extra == 'group-19-pyathena-benchmarks-polars2' and extra == 'group-19-pyathena-benchmarks-s3fs') or (extra == 'group-19-pyathena-benchmarks-polars2' and extra == 'group-8-pyathena-dev') or (extra == 'group-19-pyathena-benchmarks-s3fs' and extra == 'group-8-pyathena-dev')" },
+    { name = "polars", version = "1.44.2", source = { registry = "https://pypi.org/simple" }, marker = "(python_full_version < '3.14' and extra == 'group-8-pyathena-dev') or (extra == 'group-19-pyathena-benchmarks-filesystem' and extra == 'group-19-pyathena-benchmarks-polars1') or (extra == 'group-19-pyathena-benchmarks-filesystem' and extra == 'group-19-pyathena-benchmarks-polars2') or (extra == 'group-19-pyathena-benchmarks-filesystem' and extra == 'group-19-pyathena-benchmarks-s3fs') or (extra == 'group-19-pyathena-benchmarks-filesystem' and extra == 'group-8-pyathena-dev') or (extra == 'group-19-pyathena-benchmarks-polars1' and extra == 'group-19-pyathena-benchmarks-polars2') or (extra == 'group-19-pyathena-benchmarks-polars1' and extra == 'group-19-pyathena-benchmarks-s3fs') or (extra == 'group-19-pyathena-benchmarks-polars1' and extra == 'group-8-pyathena-dev') or (extra == 'group-19-pyathena-benchmarks-polars2' and extra == 'group-19-pyathena-benchmarks-s3fs') or (extra == 'group-19-pyathena-benchmarks-polars2' and extra == 'group-8-pyathena-dev') or (extra == 'group-19-pyathena-benchmarks-s3fs' and extra == 'group-8-pyathena-dev')" },
+    { name = "polars", version = "2.0.0", source = { registry = "https://pypi.org/simple" }, marker = "(python_full_version >= '3.14' and extra == 'group-8-pyathena-dev') or (extra == 'group-19-pyathena-benchmarks-filesystem' and extra == 'group-19-pyathena-benchmarks-polars1') or (extra == 'group-19-pyathena-benchmarks-filesystem' and extra == 'group-19-pyathena-benchmarks-polars2') or (extra == 'group-19-pyathena-benchmarks-filesystem' and extra == 'group-19-pyathena-benchmarks-s3fs') or (extra == 'group-19-pyathena-benchmarks-filesystem' and extra == 'group-8-pyathena-dev') or (extra == 'group-19-pyathena-benchmarks-polars1' and extra == 'group-19-pyathena-benchmarks-polars2') or (extra == 'group-19-pyathena-benchmarks-polars1' and extra == 'group-19-pyathena-benchmarks-s3fs') or (extra == 'group-19-pyathena-benchmarks-polars1' and extra == 'group-8-pyathena-dev') or (extra == 'group-19-pyathena-benchmarks-polars2' and extra == 'group-19-pyathena-benchmarks-s3fs') or (extra == 'group-19-pyathena-benchmarks-polars2' and extra == 'group-8-pyathena-dev') or (extra == 'group-19-pyathena-benchmarks-s3fs' and extra == 'group-8-pyathena-dev')" },
     { name = "pyarrow" },
     { name = "pytest" },
     { name = "pytest-asyncio" },
@@ -1856,7 +1923,7 @@ dev = [
     { name = "sphinx-design" },
     { name = "sphinx-multiversion" },
     { name = "sphinxext-opengraph" },
-    { name = "sqlalchemy", extra = ["asyncio"], marker = "extra == 'group-8-pyathena-dev' or (extra == 'group-19-pyathena-benchmarks-polars1' and extra == 'group-19-pyathena-benchmarks-polars2') or (extra == 'group-19-pyathena-benchmarks-polars1' and extra == 'group-19-pyathena-benchmarks-s3fs') or (extra == 'group-19-pyathena-benchmarks-polars2' and extra == 'group-19-pyathena-benchmarks-s3fs')" },
+    { name = "sqlalchemy", extra = ["asyncio"], marker = "extra == 'group-8-pyathena-dev' or (extra == 'group-19-pyathena-benchmarks-filesystem' and extra == 'group-19-pyathena-benchmarks-polars1') or (extra == 'group-19-pyathena-benchmarks-filesystem' and extra == 'group-19-pyathena-benchmarks-polars2') or (extra == 'group-19-pyathena-benchmarks-filesystem' and extra == 'group-19-pyathena-benchmarks-s3fs') or (extra == 'group-19-pyathena-benchmarks-polars1' and extra == 'group-19-pyathena-benchmarks-polars2') or (extra == 'group-19-pyathena-benchmarks-polars1' and extra == 'group-19-pyathena-benchmarks-s3fs') or (extra == 'group-19-pyathena-benchmarks-polars2' and extra == 'group-19-pyathena-benchmarks-s3fs')" },
 ]
 
 [package.metadata]
@@ -1867,8 +1934,8 @@ requires-dist = [
     { name = "pandas", marker = "extra == 'pandas'", specifier = ">=3.0.0" },
     { name = "polars", marker = "extra == 'polars'", specifier = ">=1.39.0" },
     { name = "pyarrow", marker = "extra == 'arrow'", specifier = ">=22.0.0" },
-    { name = "sqlalchemy", marker = "extra == 'sqlalchemy'", specifier = ">=2.0.0" },
-    { name = "sqlalchemy", extras = ["asyncio"], marker = "extra == 'aiosqlalchemy'", specifier = ">=2.0.0" },
+    { name = "sqlalchemy", marker = "extra == 'sqlalchemy'", specifier = ">=2.0.52" },
+    { name = "sqlalchemy", extras = ["asyncio"], marker = "extra == 'aiosqlalchemy'", specifier = ">=2.0.52" },
     { name = "tenacity", specifier = ">=8.0.1" },
     { name = "tzdata", specifier = ">=2024.2" },
 ]
@@ -1877,7 +1944,7 @@ provides-extras = ["aiosqlalchemy", "arrow", "pandas", "polars", "sqlalchemy"]
 [package.metadata.requires-dev]
 dev = [
     { name = "cfn-lint", specifier = ">=1" },
-    { name = "furo" },
+    { name = "furo", marker = "python_full_version >= '3.11.5'" },
     { name = "jinja2", specifier = ">=3.1.0" },
     { name = "mypy", specifier = ">=0.900" },
     { name = "myst-parser" },
@@ -1896,7 +1963,7 @@ dev = [
     { name = "sphinx-design" },
     { name = "sphinx-multiversion" },
     { name = "sphinxext-opengraph" },
-    { name = "sqlalchemy", extras = ["asyncio"], specifier = ">=2.0.0" },
+    { name = "sqlalchemy", extras = ["asyncio"], specifier = ">=2.0.52" },
 ]
 
 [[package]]
@@ -1906,13 +1973,18 @@ source = { virtual = "benchmarks" }
 default-groups = ["polars1", "test"]
 dependencies = [
     { name = "awswrangler" },
-    { name = "polars", version = "1.44.2", source = { registry = "https://pypi.org/simple" }, marker = "(python_full_version < '3.14' and extra == 'group-8-pyathena-dev') or extra == 'group-19-pyathena-benchmarks-polars1' or (extra == 'group-19-pyathena-benchmarks-polars2' and extra == 'group-19-pyathena-benchmarks-s3fs') or (extra == 'group-19-pyathena-benchmarks-polars2' and extra == 'group-8-pyathena-dev') or (extra == 'group-19-pyathena-benchmarks-s3fs' and extra == 'group-8-pyathena-dev')" },
-    { name = "polars", version = "2.0.0", source = { registry = "https://pypi.org/simple" }, marker = "(python_full_version >= '3.14' and extra == 'group-8-pyathena-dev') or extra == 'group-19-pyathena-benchmarks-polars2' or extra == 'group-19-pyathena-benchmarks-s3fs' or (extra != 'group-19-pyathena-benchmarks-polars1' and extra != 'group-8-pyathena-dev') or (extra == 'group-19-pyathena-benchmarks-polars1' and extra == 'group-8-pyathena-dev')" },
+    { name = "polars", version = "1.44.2", source = { registry = "https://pypi.org/simple" }, marker = "(python_full_version < '3.14' and extra == 'group-8-pyathena-dev') or extra == 'group-19-pyathena-benchmarks-polars1' or (extra == 'group-19-pyathena-benchmarks-filesystem' and extra == 'group-19-pyathena-benchmarks-polars2') or (extra == 'group-19-pyathena-benchmarks-filesystem' and extra == 'group-19-pyathena-benchmarks-s3fs') or (extra == 'group-19-pyathena-benchmarks-filesystem' and extra == 'group-8-pyathena-dev') or (extra == 'group-19-pyathena-benchmarks-polars2' and extra == 'group-19-pyathena-benchmarks-s3fs') or (extra == 'group-19-pyathena-benchmarks-polars2' and extra == 'group-8-pyathena-dev') or (extra == 'group-19-pyathena-benchmarks-s3fs' and extra == 'group-8-pyathena-dev')" },
+    { name = "polars", version = "2.0.0", source = { registry = "https://pypi.org/simple" }, marker = "(python_full_version >= '3.14' and extra == 'group-8-pyathena-dev') or extra == 'group-19-pyathena-benchmarks-filesystem' or extra == 'group-19-pyathena-benchmarks-polars2' or extra == 'group-19-pyathena-benchmarks-s3fs' or (extra != 'group-19-pyathena-benchmarks-polars1' and extra != 'group-8-pyathena-dev') or (extra == 'group-19-pyathena-benchmarks-polars1' and extra == 'group-8-pyathena-dev')" },
     { name = "psutil" },
     { name = "pyathena", extra = ["arrow", "pandas", "polars", "sqlalchemy"] },
 ]
 
 [package.dev-dependencies]
+filesystem = [
+    { name = "psutil" },
+    { name = "pyathena" },
+    { name = "s3fs" },
+]
 polars1 = [
     { name = "polars", version = "1.44.2", source = { registry = "https://pypi.org/simple" } },
 ]
@@ -1939,6 +2011,11 @@ requires-dist = [
 ]
 
 [package.metadata.requires-dev]
+filesystem = [
+    { name = "psutil", specifier = ">=7,<8" },
+    { name = "pyathena", editable = "." },
+    { name = "s3fs", specifier = ">=2026.9.0" },
+]
 polars1 = [{ name = "polars", specifier = ">=1.39.0,<2" }]
 polars2 = [{ name = "polars", specifier = ">=2,<3" }]
 s3fs = [{ name = "s3fs", specifier = ">=2026.9.0" }]
@@ -1993,7 +2070,7 @@ name = "pytest-cov"
 version = "6.0.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "coverage", extra = ["toml"], marker = "extra == 'group-8-pyathena-dev' or (extra == 'group-19-pyathena-benchmarks-polars1' and extra == 'group-19-pyathena-benchmarks-polars2') or (extra == 'group-19-pyathena-benchmarks-polars1' and extra == 'group-19-pyathena-benchmarks-s3fs') or (extra == 'group-19-pyathena-benchmarks-polars2' and extra == 'group-19-pyathena-benchmarks-s3fs')" },
+    { name = "coverage", extra = ["toml"], marker = "extra == 'group-8-pyathena-dev' or (extra == 'group-19-pyathena-benchmarks-filesystem' and extra == 'group-19-pyathena-benchmarks-polars1') or (extra == 'group-19-pyathena-benchmarks-filesystem' and extra == 'group-19-pyathena-benchmarks-polars2') or (extra == 'group-19-pyathena-benchmarks-filesystem' and extra == 'group-19-pyathena-benchmarks-s3fs') or (extra == 'group-19-pyathena-benchmarks-polars1' and extra == 'group-19-pyathena-benchmarks-polars2') or (extra == 'group-19-pyathena-benchmarks-polars1' and extra == 'group-19-pyathena-benchmarks-s3fs') or (extra == 'group-19-pyathena-benchmarks-polars2' and extra == 'group-19-pyathena-benchmarks-s3fs')" },
     { name = "pytest" },
 ]
 sdist = { url = "https://files.pythonhosted.org/packages/be/45/9b538de8cef30e17c7b45ef42f538a94889ed6a16f2387a6c89e73220651/pytest-cov-6.0.0.tar.gz", hash = "sha256:fde0b595ca248bb8e2d76f020b465f3b107c9632e6a1d1705f17834c89dcadc0", size = 66945, upload-time = "2024-10-29T20:13:35.363Z" }
@@ -2315,11 +2392,11 @@ wheels = [
 
 [[package]]
 name = "soupsieve"
-version = "2.9"
+version = "4.0"
 source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/80/f1/93422647dd7e461f23d254e6b2bfa687a85b53aeb4903fcdbb74474d4584/soupsieve-2.9.tar.gz", hash = "sha256:acee8417325c5653e1377dc31eccad59eb82cbc65942afe6174c53b3aaad63fc", size = 122122, upload-time = "2026-07-19T01:35:18.425Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/7d/5e/19b7c5d20bc2f226c44f33a9d9aab9740efed7555b96e656231fd564e514/soupsieve-4.0.tar.gz", hash = "sha256:ccd6470b256394ac44b08b86fd94b30a17d335a5335c8a3d15565f7b03d3c8cf", size = 151929, upload-time = "2026-11-03T14:28:55.388Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/7b/d6/3185ab5ad1280319b31986898f3206dd7227cd75e293d4dba2a5e6bf27a0/soupsieve-2.9-py3-none-any.whl", hash = "sha256:a2b2c76d67df2382d245409fd71e321a571717e58463efa32ace87dcadac2c12", size = 37387, upload-time = "2026-07-19T01:35:17.106Z" },
+    { url = "https://files.pythonhosted.org/packages/4f/18/d24df2f733ee0655c58717d51add4118a70e64692d0e47d403b9aac4cf98/soupsieve-4.0-py3-none-any.whl", hash = "sha256:5e7494bfce90e06676cfb4c5c2cf22243e98e5cf24646bb1ecdda46d318550a0", size = 50158, upload-time = "2026-11-03T14:28:53.988Z" },
 ]
 
 [[package]]
@@ -2355,7 +2432,7 @@ name = "sphinx-basic-ng"
 version = "1.0.0b2"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "sphinx" },
+    { name = "sphinx", marker = "python_full_version >= '3.11.5'" },
 ]
 sdist = { url = "https://files.pythonhosted.org/packages/98/0b/a866924ded68efec7a1759587a4e478aec7559d8165fac8b2ad1c0e774d6/sphinx_basic_ng-1.0.0b2.tar.gz", hash = "sha256:9ec55a47c90c8c002b5960c57492ec3021f5193cb26cebc2dc4ea226848651c9", size = 20736, upload-time = "2023-07-08T18:40:54.166Z" }
 wheels = [
@@ -2455,51 +2532,50 @@ wheels = [
 
 [[package]]
 name = "sqlalchemy"
-version = "2.0.46"
+version = "2.0.58"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "greenlet", marker = "platform_machine == 'AMD64' or platform_machine == 'WIN32' or platform_machine == 'aarch64' or platform_machine == 'amd64' or platform_machine == 'ppc64le' or platform_machine == 'win32' or platform_machine == 'x86_64'" },
     { name = "typing-extensions" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/06/aa/9ce0f3e7a9829ead5c8ce549392f33a12c4555a6c0609bb27d882e9c7ddf/sqlalchemy-2.0.46.tar.gz", hash = "sha256:cf36851ee7219c170bb0793dbc3da3e80c582e04a5437bc601bfe8c85c9216d7", size = 9865393, upload-time = "2026-01-21T18:03:45.119Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/74/9a/8d798711d1e56fa5f51152c228c2e0a8f03c95f3d59c969dd720ed492b83/sqlalchemy-2.0.58.tar.gz", hash = "sha256:2acdcec9836b7c1514a9ad426e7731669a1186d96481a2e82c50bf2aebb49061", size = 10031998, upload-time = "2026-11-16T20:40:44.535Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/69/ac/b42ad16800d0885105b59380ad69aad0cce5a65276e269ce2729a2343b6a/sqlalchemy-2.0.46-cp311-cp311-macosx_11_0_arm64.whl", hash = "sha256:261c4b1f101b4a411154f1da2b76497d73abbfc42740029205d4d01fa1052684", size = 2154851, upload-time = "2026-01-21T18:27:30.54Z" },
-    { url = "https://files.pythonhosted.org/packages/a0/60/d8710068cb79f64d002ebed62a7263c00c8fd95f4ebd4b5be8f7ca93f2bc/sqlalchemy-2.0.46-cp311-cp311-manylinux2014_aarch64.manylinux_2_17_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:181903fe8c1b9082995325f1b2e84ac078b1189e2819380c2303a5f90e114a62", size = 3311241, upload-time = "2026-01-21T18:32:33.45Z" },
-    { url = "https://files.pythonhosted.org/packages/2b/0f/20c71487c7219ab3aa7421c7c62d93824c97c1460f2e8bb72404b0192d13/sqlalchemy-2.0.46-cp311-cp311-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:590be24e20e2424a4c3c1b0835e9405fa3d0af5823a1a9fc02e5dff56471515f", size = 3310741, upload-time = "2026-01-21T18:44:57.887Z" },
-    { url = "https://files.pythonhosted.org/packages/65/80/d26d00b3b249ae000eee4db206fcfc564bf6ca5030e4747adf451f4b5108/sqlalchemy-2.0.46-cp311-cp311-musllinux_1_2_aarch64.whl", hash = "sha256:7568fe771f974abadce52669ef3a03150ff03186d8eb82613bc8adc435a03f01", size = 3263116, upload-time = "2026-01-21T18:32:35.044Z" },
-    { url = "https://files.pythonhosted.org/packages/da/ee/74dda7506640923821340541e8e45bd3edd8df78664f1f2e0aae8077192b/sqlalchemy-2.0.46-cp311-cp311-musllinux_1_2_x86_64.whl", hash = "sha256:ebf7e1e78af38047e08836d33502c7a278915698b7c2145d045f780201679999", size = 3285327, upload-time = "2026-01-21T18:44:59.254Z" },
-    { url = "https://files.pythonhosted.org/packages/9f/25/6dcf8abafff1389a21c7185364de145107b7394ecdcb05233815b236330d/sqlalchemy-2.0.46-cp311-cp311-win32.whl", hash = "sha256:9d80ea2ac519c364a7286e8d765d6cd08648f5b21ca855a8017d9871f075542d", size = 2114564, upload-time = "2026-01-21T18:33:15.85Z" },
-    { url = "https://files.pythonhosted.org/packages/93/5f/e081490f8523adc0088f777e4ebad3cac21e498ec8a3d4067074e21447a1/sqlalchemy-2.0.46-cp311-cp311-win_amd64.whl", hash = "sha256:585af6afe518732d9ccd3aea33af2edaae4a7aa881af5d8f6f4fe3a368699597", size = 2139233, upload-time = "2026-01-21T18:33:17.528Z" },
-    { url = "https://files.pythonhosted.org/packages/b6/35/d16bfa235c8b7caba3730bba43e20b1e376d2224f407c178fbf59559f23e/sqlalchemy-2.0.46-cp312-cp312-macosx_11_0_arm64.whl", hash = "sha256:3a9a72b0da8387f15d5810f1facca8f879de9b85af8c645138cba61ea147968c", size = 2153405, upload-time = "2026-01-21T19:05:54.143Z" },
-    { url = "https://files.pythonhosted.org/packages/06/6c/3192e24486749862f495ddc6584ed730c0c994a67550ec395d872a2ad650/sqlalchemy-2.0.46-cp312-cp312-manylinux2014_aarch64.manylinux_2_17_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:2347c3f0efc4de367ba00218e0ae5c4ba2306e47216ef80d6e31761ac97cb0b9", size = 3334702, upload-time = "2026-01-21T18:46:45.384Z" },
-    { url = "https://files.pythonhosted.org/packages/ea/a2/b9f33c8d68a3747d972a0bb758c6b63691f8fb8a49014bc3379ba15d4274/sqlalchemy-2.0.46-cp312-cp312-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:9094c8b3197db12aa6f05c51c05daaad0a92b8c9af5388569847b03b1007fb1b", size = 3347664, upload-time = "2026-01-21T18:40:09.979Z" },
-    { url = "https://files.pythonhosted.org/packages/aa/d2/3e59e2a91eaec9db7e8dc6b37b91489b5caeb054f670f32c95bcba98940f/sqlalchemy-2.0.46-cp312-cp312-musllinux_1_2_aarch64.whl", hash = "sha256:37fee2164cf21417478b6a906adc1a91d69ae9aba8f9533e67ce882f4bb1de53", size = 3277372, upload-time = "2026-01-21T18:46:47.168Z" },
-    { url = "https://files.pythonhosted.org/packages/dd/dd/67bc2e368b524e2192c3927b423798deda72c003e73a1e94c21e74b20a85/sqlalchemy-2.0.46-cp312-cp312-musllinux_1_2_x86_64.whl", hash = "sha256:b1e14b2f6965a685c7128bd315e27387205429c2e339eeec55cb75ca4ab0ea2e", size = 3312425, upload-time = "2026-01-21T18:40:11.548Z" },
-    { url = "https://files.pythonhosted.org/packages/43/82/0ecd68e172bfe62247e96cb47867c2d68752566811a4e8c9d8f6e7c38a65/sqlalchemy-2.0.46-cp312-cp312-win32.whl", hash = "sha256:412f26bb4ba942d52016edc8d12fb15d91d3cd46b0047ba46e424213ad407bcb", size = 2113155, upload-time = "2026-01-21T18:42:49.748Z" },
-    { url = "https://files.pythonhosted.org/packages/bc/2a/2821a45742073fc0331dc132552b30de68ba9563230853437cac54b2b53e/sqlalchemy-2.0.46-cp312-cp312-win_amd64.whl", hash = "sha256:ea3cd46b6713a10216323cda3333514944e510aa691c945334713fca6b5279ff", size = 2140078, upload-time = "2026-01-21T18:42:51.197Z" },
-    { url = "https://files.pythonhosted.org/packages/b3/4b/fa7838fe20bb752810feed60e45625a9a8b0102c0c09971e2d1d95362992/sqlalchemy-2.0.46-cp313-cp313-macosx_11_0_arm64.whl", hash = "sha256:93a12da97cca70cea10d4b4fc602589c4511f96c1f8f6c11817620c021d21d00", size = 2150268, upload-time = "2026-01-21T19:05:56.621Z" },
-    { url = "https://files.pythonhosted.org/packages/46/c1/b34dccd712e8ea846edf396e00973dda82d598cb93762e55e43e6835eba9/sqlalchemy-2.0.46-cp313-cp313-manylinux2014_aarch64.manylinux_2_17_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:af865c18752d416798dae13f83f38927c52f085c52e2f32b8ab0fef46fdd02c2", size = 3276511, upload-time = "2026-01-21T18:46:49.022Z" },
-    { url = "https://files.pythonhosted.org/packages/96/48/a04d9c94753e5d5d096c628c82a98c4793b9c08ca0e7155c3eb7d7db9f24/sqlalchemy-2.0.46-cp313-cp313-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:8d679b5f318423eacb61f933a9a0f75535bfca7056daeadbf6bd5bcee6183aee", size = 3292881, upload-time = "2026-01-21T18:40:13.089Z" },
-    { url = "https://files.pythonhosted.org/packages/be/f4/06eda6e91476f90a7d8058f74311cb65a2fb68d988171aced81707189131/sqlalchemy-2.0.46-cp313-cp313-musllinux_1_2_aarch64.whl", hash = "sha256:64901e08c33462acc9ec3bad27fc7a5c2b6491665f2aa57564e57a4f5d7c52ad", size = 3224559, upload-time = "2026-01-21T18:46:50.974Z" },
-    { url = "https://files.pythonhosted.org/packages/ab/a2/d2af04095412ca6345ac22b33b89fe8d6f32a481e613ffcb2377d931d8d0/sqlalchemy-2.0.46-cp313-cp313-musllinux_1_2_x86_64.whl", hash = "sha256:e8ac45e8f4eaac0f9f8043ea0e224158855c6a4329fd4ee37c45c61e3beb518e", size = 3262728, upload-time = "2026-01-21T18:40:14.883Z" },
-    { url = "https://files.pythonhosted.org/packages/31/48/1980c7caa5978a3b8225b4d230e69a2a6538a3562b8b31cea679b6933c83/sqlalchemy-2.0.46-cp313-cp313-win32.whl", hash = "sha256:8d3b44b3d0ab2f1319d71d9863d76eeb46766f8cf9e921ac293511804d39813f", size = 2111295, upload-time = "2026-01-21T18:42:52.366Z" },
-    { url = "https://files.pythonhosted.org/packages/2d/54/f8d65bbde3d877617c4720f3c9f60e99bb7266df0d5d78b6e25e7c149f35/sqlalchemy-2.0.46-cp313-cp313-win_amd64.whl", hash = "sha256:77f8071d8fbcbb2dd11b7fd40dedd04e8ebe2eb80497916efedba844298065ef", size = 2137076, upload-time = "2026-01-21T18:42:53.924Z" },
-    { url = "https://files.pythonhosted.org/packages/56/ba/9be4f97c7eb2b9d5544f2624adfc2853e796ed51d2bb8aec90bc94b7137e/sqlalchemy-2.0.46-cp313-cp313t-manylinux2014_aarch64.manylinux_2_17_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:a1e8cc6cc01da346dc92d9509a63033b9b1bda4fed7a7a7807ed385c7dccdc10", size = 3556533, upload-time = "2026-01-21T18:33:06.636Z" },
-    { url = "https://files.pythonhosted.org/packages/20/a6/b1fc6634564dbb4415b7ed6419cdfeaadefd2c39cdab1e3aa07a5f2474c2/sqlalchemy-2.0.46-cp313-cp313t-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:96c7cca1a4babaaf3bfff3e4e606e38578856917e52f0384635a95b226c87764", size = 3523208, upload-time = "2026-01-21T18:45:08.436Z" },
-    { url = "https://files.pythonhosted.org/packages/a1/d8/41e0bdfc0f930ff236f86fccd12962d8fa03713f17ed57332d38af6a3782/sqlalchemy-2.0.46-cp313-cp313t-musllinux_1_2_aarch64.whl", hash = "sha256:b2a9f9aee38039cf4755891a1e50e1effcc42ea6ba053743f452c372c3152b1b", size = 3464292, upload-time = "2026-01-21T18:33:08.208Z" },
-    { url = "https://files.pythonhosted.org/packages/f0/8b/9dcbec62d95bea85f5ecad9b8d65b78cc30fb0ffceeb3597961f3712549b/sqlalchemy-2.0.46-cp313-cp313t-musllinux_1_2_x86_64.whl", hash = "sha256:db23b1bf8cfe1f7fda19018e7207b20cdb5168f83c437ff7e95d19e39289c447", size = 3473497, upload-time = "2026-01-21T18:45:10.552Z" },
-    { url = "https://files.pythonhosted.org/packages/e9/f8/5ecdfc73383ec496de038ed1614de9e740a82db9ad67e6e4514ebc0708a3/sqlalchemy-2.0.46-cp314-cp314-macosx_11_0_arm64.whl", hash = "sha256:56bdd261bfd0895452006d5316cbf35739c53b9bb71a170a331fa0ea560b2ada", size = 2152079, upload-time = "2026-01-21T19:05:58.477Z" },
-    { url = "https://files.pythonhosted.org/packages/e5/bf/eba3036be7663ce4d9c050bc3d63794dc29fbe01691f2bf5ccb64e048d20/sqlalchemy-2.0.46-cp314-cp314-manylinux2014_aarch64.manylinux_2_17_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:33e462154edb9493f6c3ad2125931e273bbd0be8ae53f3ecd1c161ea9a1dd366", size = 3272216, upload-time = "2026-01-21T18:46:52.634Z" },
-    { url = "https://files.pythonhosted.org/packages/05/45/1256fb597bb83b58a01ddb600c59fe6fdf0e5afe333f0456ed75c0f8d7bd/sqlalchemy-2.0.46-cp314-cp314-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:9bcdce05f056622a632f1d44bb47dbdb677f58cad393612280406ce37530eb6d", size = 3277208, upload-time = "2026-01-21T18:40:16.38Z" },
-    { url = "https://files.pythonhosted.org/packages/d9/a0/2053b39e4e63b5d7ceb3372cface0859a067c1ddbd575ea7e9985716f771/sqlalchemy-2.0.46-cp314-cp314-musllinux_1_2_aarch64.whl", hash = "sha256:8e84b09a9b0f19accedcbeff5c2caf36e0dd537341a33aad8d680336152dc34e", size = 3221994, upload-time = "2026-01-21T18:46:54.622Z" },
-    { url = "https://files.pythonhosted.org/packages/1e/87/97713497d9502553c68f105a1cb62786ba1ee91dea3852ae4067ed956a50/sqlalchemy-2.0.46-cp314-cp314-musllinux_1_2_x86_64.whl", hash = "sha256:4f52f7291a92381e9b4de9050b0a65ce5d6a763333406861e33906b8aa4906bf", size = 3243990, upload-time = "2026-01-21T18:40:18.253Z" },
-    { url = "https://files.pythonhosted.org/packages/a8/87/5d1b23548f420ff823c236f8bea36b1a997250fd2f892e44a3838ca424f4/sqlalchemy-2.0.46-cp314-cp314-win32.whl", hash = "sha256:70ed2830b169a9960193f4d4322d22be5c0925357d82cbf485b3369893350908", size = 2114215, upload-time = "2026-01-21T18:42:55.232Z" },
-    { url = "https://files.pythonhosted.org/packages/3a/20/555f39cbcf0c10cf452988b6a93c2a12495035f68b3dbd1a408531049d31/sqlalchemy-2.0.46-cp314-cp314-win_amd64.whl", hash = "sha256:3c32e993bc57be6d177f7d5d31edb93f30726d798ad86ff9066d75d9bf2e0b6b", size = 2139867, upload-time = "2026-01-21T18:42:56.474Z" },
-    { url = "https://files.pythonhosted.org/packages/3e/f0/f96c8057c982d9d8a7a68f45d69c674bc6f78cad401099692fe16521640a/sqlalchemy-2.0.46-cp314-cp314t-manylinux2014_aarch64.manylinux_2_17_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:4dafb537740eef640c4d6a7c254611dca2df87eaf6d14d6a5fca9d1f4c3fc0fa", size = 3561202, upload-time = "2026-01-21T18:33:10.337Z" },
-    { url = "https://files.pythonhosted.org/packages/d7/53/3b37dda0a5b137f21ef608d8dfc77b08477bab0fe2ac9d3e0a66eaeab6fc/sqlalchemy-2.0.46-cp314-cp314t-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:42a1643dc5427b69aca967dae540a90b0fbf57eaf248f13a90ea5930e0966863", size = 3526296, upload-time = "2026-01-21T18:45:12.657Z" },
-    { url = "https://files.pythonhosted.org/packages/33/75/f28622ba6dde79cd545055ea7bd4062dc934e0621f7b3be2891f8563f8de/sqlalchemy-2.0.46-cp314-cp314t-musllinux_1_2_aarch64.whl", hash = "sha256:ff33c6e6ad006bbc0f34f5faf941cfc62c45841c64c0a058ac38c799f15b5ede", size = 3470008, upload-time = "2026-01-21T18:33:11.725Z" },
-    { url = "https://files.pythonhosted.org/packages/a9/42/4afecbbc38d5e99b18acef446453c76eec6fbd03db0a457a12a056836e22/sqlalchemy-2.0.46-cp314-cp314t-musllinux_1_2_x86_64.whl", hash = "sha256:82ec52100ec1e6ec671563bbd02d7c7c8d0b9e71a0723c72f22ecf52d1755330", size = 3476137, upload-time = "2026-01-21T18:45:15.001Z" },
-    { url = "https://files.pythonhosted.org/packages/fc/a1/9c4efa03300926601c19c18582531b45aededfb961ab3c3585f1e24f120b/sqlalchemy-2.0.46-py3-none-any.whl", hash = "sha256:f9c11766e7e7c0a2767dda5acb006a118640c9fc0a4104214b96269bfb78399e", size = 1937882, upload-time = "2026-01-21T18:22:10.456Z" },
+    { url = "https://files.pythonhosted.org/packages/6d/58/c32d1f92729e9eac59029d0fc6cb98f5f359bc30682e9df3b358ec766b83/sqlalchemy-2.0.58-cp311-cp311-macosx_11_0_arm64.whl", hash = "sha256:213bb891991c71286c7149df147c8dfbce2e228e1b2f5177bf2b67435a33db13", size = 2199394, upload-time = "2026-11-16T20:58:55.958Z" },
+    { url = "https://files.pythonhosted.org/packages/12/ec/735003c6d2cfcae34892c1faf0ebe5b159b18c15063148db4458387f3032/sqlalchemy-2.0.58-cp311-cp311-manylinux2014_aarch64.manylinux_2_17_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:ec4785da1b73083bd36046af672bca430a739d13bbd359e5b0a0c42e76df9896", size = 3442427, upload-time = "2026-11-16T21:03:33.668Z" },
+    { url = "https://files.pythonhosted.org/packages/3f/97/0e8ab2e98f4d9a2e3e65cc08dedd10470b2e149629f3736fbcfc5818e0d0/sqlalchemy-2.0.58-cp311-cp311-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:3be707b48a7aa68f987ed82b219dff32de67677402a0c05356a631ec0ed86e4d", size = 3440588, upload-time = "2026-11-16T20:57:25.025Z" },
+    { url = "https://files.pythonhosted.org/packages/67/0d/81032d86dbfd50a3621a2b3be32aa3eb414e0d492ac941514974f697d2c1/sqlalchemy-2.0.58-cp311-cp311-musllinux_1_2_aarch64.whl", hash = "sha256:cdf2c956130bc3570dd2312d81d93259976716d8e9fa002dd4952be05180c328", size = 3394221, upload-time = "2026-11-16T21:03:35.456Z" },
+    { url = "https://files.pythonhosted.org/packages/55/bf/162e30005a60af95d55cabab9aabee71c076da122a6c9bbaba062e7132ad/sqlalchemy-2.0.58-cp311-cp311-musllinux_1_2_x86_64.whl", hash = "sha256:9d73d70d1ad20f54064c6f0473d365c850b5abe51bce4846656799b9a7759064", size = 3417618, upload-time = "2026-11-16T20:57:26.739Z" },
+    { url = "https://files.pythonhosted.org/packages/fa/8e/0ba7a4e2bfd52c00ac1ac92fcbb47cba20558a6399dfc910ad6fbea02f51/sqlalchemy-2.0.58-cp311-cp311-win32.whl", hash = "sha256:7c1f254be594c32a3ccf45f5ff630191faf79fd1e847c3a37ce4588e7f1329d9", size = 2154185, upload-time = "2026-11-16T21:07:07.55Z" },
+    { url = "https://files.pythonhosted.org/packages/39/ad/25ac6d3d63816937d733e8f4f6c214275ee4afbf3ed2ead746fee7a7ff7a/sqlalchemy-2.0.58-cp311-cp311-win_amd64.whl", hash = "sha256:372e4cbf8b189ade90f8d88440f1c1f934fb99d20416dc562a35d7e628756467", size = 2180944, upload-time = "2026-11-16T21:07:09.248Z" },
+    { url = "https://files.pythonhosted.org/packages/4a/5e/34422c5ae9d572c8a61b77ac13a64d8963c4acad72653c3551a18e2f5904/sqlalchemy-2.0.58-cp312-cp312-macosx_11_0_arm64.whl", hash = "sha256:852b9ead092376348d3f2e7600b8f4d388fef7d4d1c37b15d56456393c657f00", size = 2199184, upload-time = "2026-11-16T20:58:57.582Z" },
+    { url = "https://files.pythonhosted.org/packages/68/6e/7b37ebcf7ba994f5d1c3d4bb963d4105a02de3831b9279ee34576b19b6ab/sqlalchemy-2.0.58-cp312-cp312-manylinux2014_aarch64.manylinux_2_17_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:653c936876b581098c65b60a627706ce9566cbdf46d30ca0e3f839e88990a933", size = 3463395, upload-time = "2026-11-16T21:03:37.258Z" },
+    { url = "https://files.pythonhosted.org/packages/cd/b8/85f6ee0ee2c9075f20ea2d9c698ab5bc734336ae89105026e153d07d12e3/sqlalchemy-2.0.58-cp312-cp312-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:301f32a68df64c66226ade47a520e360595177ee77986fcc4e62abfe6e002b97", size = 3480085, upload-time = "2026-11-16T20:57:28.403Z" },
+    { url = "https://files.pythonhosted.org/packages/a2/cc/c03a9c6a36447fe0f4aa98be82caf3db2b4707d995bed801c6b76267d364/sqlalchemy-2.0.58-cp312-cp312-musllinux_1_2_aarch64.whl", hash = "sha256:4e2a03aeee8eee6bb9b375628f64cac6ac13251fa985e2d062178fa8e9373705", size = 3414855, upload-time = "2026-11-16T21:03:39.593Z" },
+    { url = "https://files.pythonhosted.org/packages/14/e7/0063a07b5820c850fe77e944f5d6a0fc9d3689ddd44009f14f03c9e6e126/sqlalchemy-2.0.58-cp312-cp312-musllinux_1_2_x86_64.whl", hash = "sha256:c85243a35a10c977732ce164d96ff85558a79dd2f9547c9659dd438c3a42ad45", size = 3446091, upload-time = "2026-11-16T20:57:30.08Z" },
+    { url = "https://files.pythonhosted.org/packages/aa/03/b3819d8a0e4935e5e630e53e03c35b80117d7f5a9041b302660eecccaea6/sqlalchemy-2.0.58-cp312-cp312-win32.whl", hash = "sha256:50d3b6cdfa8c32ebe308be885467d983bb3d4b7b01785049a94b179852ee4981", size = 2152509, upload-time = "2026-11-16T21:07:10.686Z" },
+    { url = "https://files.pythonhosted.org/packages/b5/cf/95becaaa2690a8c5a92238337590948323da9af5644d903422266b473db4/sqlalchemy-2.0.58-cp312-cp312-win_amd64.whl", hash = "sha256:1b1c331969dd007459569baa1030550875dc106da2a2b60dd159406e9f59f366", size = 2181885, upload-time = "2026-11-16T21:07:12.413Z" },
+    { url = "https://files.pythonhosted.org/packages/79/d0/d232d4d3797d6903330e19768b1b38ccec5a770cc2395a51d76ad1b779a6/sqlalchemy-2.0.58-cp313-cp313-macosx_11_0_arm64.whl", hash = "sha256:4a57e2c3251c9888957138dadda6d51e54b150d549e97410b0b4df49accefe07", size = 2195829, upload-time = "2026-11-16T20:57:43.473Z" },
+    { url = "https://files.pythonhosted.org/packages/c2/9e/e5e403afe39fb434f21467b82e9a5fdfbb7b18a43aa09347e3c027fd73b6/sqlalchemy-2.0.58-cp313-cp313-manylinux2014_aarch64.manylinux_2_17_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:950220a3e9ff4645e27b98a329c2513a2232803e16c11d751efe152925c62511", size = 3413448, upload-time = "2026-11-16T20:55:32.643Z" },
+    { url = "https://files.pythonhosted.org/packages/5c/5b/cb84f21b67aebf16b3f6d2d9921f23f032906ed2435db6bd3a4207551605/sqlalchemy-2.0.58-cp313-cp313-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:3590f4448b85c79c71d133de3f5dcc412cbad1c43c31576b0db123ff26e3e611", size = 3431756, upload-time = "2026-11-16T21:13:42.545Z" },
+    { url = "https://files.pythonhosted.org/packages/33/38/0b815e7777c18df5e68f8000732625ccf7c5a7fd536fa36cdead4afdd9ed/sqlalchemy-2.0.58-cp313-cp313-musllinux_1_2_aarch64.whl", hash = "sha256:5db9d449fc2053a9993ea5a8aa9632f89bceb28fe7bcdd6e99ccbc0bf234d655", size = 3362880, upload-time = "2026-11-16T20:55:34.609Z" },
+    { url = "https://files.pythonhosted.org/packages/86/bf/30e408ebd15ec67c9f0429783c2b8f673794c2d31d24bc6b1de8eaba25b5/sqlalchemy-2.0.58-cp313-cp313-musllinux_1_2_x86_64.whl", hash = "sha256:0f403c8f2e6c9739c70e122c18d4f4ea244f6477d7a76dc57f83ecb599c4b0e6", size = 3398060, upload-time = "2026-11-16T21:13:44.472Z" },
+    { url = "https://files.pythonhosted.org/packages/f0/8b/7119194ab277d4d783401e0fc4c8950679922db57b88d37acae3b3073084/sqlalchemy-2.0.58-cp313-cp313-win32.whl", hash = "sha256:e7e161ddb7be8cb941991d5c9057bd70715cd71e0bc25ea68daf08361f85eb6b", size = 2150659, upload-time = "2026-11-16T20:57:58.38Z" },
+    { url = "https://files.pythonhosted.org/packages/21/41/729351f0b66e9d6d43380d504cfaa3a807704a62b62f6c3b2b327d211046/sqlalchemy-2.0.58-cp313-cp313-win_amd64.whl", hash = "sha256:d789a5f5a8a1e062f9deb59c7736e32c2d6c9532a358919083a234cdf720cbf3", size = 2178361, upload-time = "2026-11-16T20:58:00.11Z" },
+    { url = "https://files.pythonhosted.org/packages/cf/e2/d62aeaf8ab3fb9d232c3fb7e92a785e44590786b7d28e8a9244f78f7f7c8/sqlalchemy-2.0.58-cp314-cp314-macosx_11_0_arm64.whl", hash = "sha256:4c8be3acd308171a252399801bba6c4fbabe6c596d9adbd4ea8d698bb9248325", size = 2197405, upload-time = "2026-11-16T20:57:45.047Z" },
+    { url = "https://files.pythonhosted.org/packages/c2/fd/1d85b9f9cff8a564e4e9b6ed515900a9a7bad0b67560d66e18a2a3c85f89/sqlalchemy-2.0.58-cp314-cp314-manylinux2014_aarch64.manylinux_2_17_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:fde99c943328a004227abb5c72c45d072d6c4d877f2a4e560a6f743bfcb6f215", size = 3409360, upload-time = "2026-11-16T20:55:36.217Z" },
+    { url = "https://files.pythonhosted.org/packages/22/a6/d2cb9911cfae073381235c7cf31d7bcac5d6e919a768fcd3932ba12fdca2/sqlalchemy-2.0.58-cp314-cp314-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:b08475f3bcbf5f6c10654874601c8a8ef5b50e2c8c944d8cbf6a4d81618c2ba1", size = 3417154, upload-time = "2026-11-16T21:13:46.448Z" },
+    { url = "https://files.pythonhosted.org/packages/1a/67/c93cdce7c0fb7d6f0b78c5321ce36514ded95a5b329a30a498b9d34da950/sqlalchemy-2.0.58-cp314-cp314-musllinux_1_2_aarch64.whl", hash = "sha256:824259061cabbc0e1a3c413667411a7f8b256e921a19bf8557cd26b427fd95b7", size = 3357286, upload-time = "2026-11-16T20:55:37.811Z" },
+    { url = "https://files.pythonhosted.org/packages/22/f7/03dcdb19543e40cc4b33caa7af663085ee8a82ce78be673132cc32fcccff/sqlalchemy-2.0.58-cp314-cp314-musllinux_1_2_x86_64.whl", hash = "sha256:affe34a87f54ea099f6be8739c1b1b61b47f01abd2e04b72abcce946e1be5540", size = 3387980, upload-time = "2026-11-16T21:13:48.293Z" },
+    { url = "https://files.pythonhosted.org/packages/c0/60/175e494bf82dd0d82af37fb63297b41545c0026acb6e1ad18fec7d151de0/sqlalchemy-2.0.58-cp314-cp314-win32.whl", hash = "sha256:2fbe18e6597f4853d49928f3e6faef549283863249bc53bf63b3fedb0165f3c9", size = 2153873, upload-time = "2026-11-16T20:58:01.611Z" },
+    { url = "https://files.pythonhosted.org/packages/10/22/2ba5feac1f52ff0697ab6ca4d4ce850f322f2a41809e79cd5231b3c03eaa/sqlalchemy-2.0.58-cp314-cp314-win_amd64.whl", hash = "sha256:004b0953665695f00e9c7f4f5c4a42e778477979ef5571a9321bfdd020dbce1a", size = 2181155, upload-time = "2026-11-16T20:58:03.102Z" },
+    { url = "https://files.pythonhosted.org/packages/8b/98/b1b8bd5862fead65baec875040a416c4f2f17f3b9832e1b2e1c4d7e7a829/sqlalchemy-2.0.58-cp314-cp314t-macosx_11_0_arm64.whl", hash = "sha256:a3ce7d6725cbc6e08bcb0930ec8f8f633a23f2cbbe116742606896cfb28e6660", size = 2220432, upload-time = "2026-11-16T21:04:35.004Z" },
+    { url = "https://files.pythonhosted.org/packages/23/88/88c3b788c525b53aadc83d3a91d22ee48f29a190b4bc8e6108b6c696143c/sqlalchemy-2.0.58-cp314-cp314t-manylinux2014_aarch64.manylinux_2_17_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:da339dd11c63f7cd4c008eb559dfe5b62d649d552f9e682492da0566758dfcf1", size = 3673138, upload-time = "2026-11-16T21:04:16.794Z" },
+    { url = "https://files.pythonhosted.org/packages/44/68/747a84a0d7989a3972a88a483f7b0f27b781843bcfc480dac56cecefca76/sqlalchemy-2.0.58-cp314-cp314t-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:580ab42500e9aee41e59ea0ab345876a2ba5d51998646d647b8de19882c7fb3f", size = 3636128, upload-time = "2026-11-16T20:56:21.215Z" },
+    { url = "https://files.pythonhosted.org/packages/4e/87/70ed21d2e8f80213247d5ccf25092e7a9fef0f17c0a26de4a44f64f8f334/sqlalchemy-2.0.58-cp314-cp314t-musllinux_1_2_aarch64.whl", hash = "sha256:fa33ecb306f0c7e03e318e373f75dc8960627dc1e05238fae4a702d14524bee5", size = 3576029, upload-time = "2026-11-16T21:04:18.575Z" },
+    { url = "https://files.pythonhosted.org/packages/d1/33/694e022f776af76fc353918581351bb80c2280966004352f908fc2a6f773/sqlalchemy-2.0.58-cp314-cp314t-musllinux_1_2_x86_64.whl", hash = "sha256:a54cec4e1ca0cf64e57bc7ef07a23a578114bd9d4db65bc7b15c5e80904e5b32", size = 3588380, upload-time = "2026-11-16T20:56:22.836Z" },
+    { url = "https://files.pythonhosted.org/packages/cf/07/a521b2d5f8b9f02ed761ca7fa092d9f4132c2da90a07690e9fe032d68104/sqlalchemy-2.0.58-cp314-cp314t-win32.whl", hash = "sha256:8f35a02df719004e833d5ae98b30fd383932c45266bd3b41f7a629ba42d0ad4f", size = 2186782, upload-time = "2026-11-16T20:57:51.74Z" },
+    { url = "https://files.pythonhosted.org/packages/38/6d/05d4df782be86de6586644eebe22bdbe976b556b92995474057a6d54eb48/sqlalchemy-2.0.58-cp314-cp314t-win_amd64.whl", hash = "sha256:a2b57ca913808beb9c0217819e0189950f019ad5c704e250c850adc9bfc6edb1", size = 2224171, upload-time = "2026-11-16T20:57:53.541Z" },
+    { url = "https://files.pythonhosted.org/packages/61/4a/32a002e26025be40cbbd979e77bcc27b6e3de37b26277eade76e82cc1e8b/sqlalchemy-2.0.58-py3-none-any.whl", hash = "sha256:cc1b78ba0ed1f32156d1582f94ca4aca74633e4dcdde3eb1562dd4742493f594", size = 1969678, upload-time = "2026-11-16T20:56:55.932Z" },
 ]
 
 [package.optional-dependencies]

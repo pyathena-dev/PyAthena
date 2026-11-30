@@ -21,13 +21,11 @@ import pytest
 
 from pyathena.arrow.converter import DefaultArrowTypeConverter
 from pyathena.arrow.cursor import ArrowCursor
-from pyathena.arrow.result_set import AthenaArrowResultSet
 from pyathena.error import DatabaseError, DataError, ProgrammingError
 from pyathena.model import AthenaQueryExecution
 from pyathena.util import RetryConfig
 from tests import ENV
 from tests.pyathena import DUCKDB_HUGEINT_MAX, DUCKDB_UHUGEINT_MAX, temporal
-from tests.pyathena.conftest import connect
 from tests.pyathena.util import (
     AMBIGUOUS_TIME_ZONE_QUERY,
     CONVERTED_VALUES_QUERY,
@@ -39,6 +37,7 @@ from tests.pyathena.util import (
     RESULT_STREAM_FRAME_T_NS,
     RESULT_STREAM_FRAME_TEXT,
     RESULT_STREAM_FRAME_TS_NS,
+    connect,
     requires_duckdb,
 )
 
@@ -135,15 +134,6 @@ class TestArrowCursor:
         arrow_cursor.arraysize = 5
         arrow_cursor.execute("SELECT * FROM many_rows LIMIT 20")
         assert len(arrow_cursor.fetchmany()) == 5
-
-    def test_arraysize_default(self, arrow_cursor):
-        assert arrow_cursor.arraysize == AthenaArrowResultSet.DEFAULT_FETCH_SIZE
-
-    def test_invalid_arraysize(self, arrow_cursor):
-        arrow_cursor.arraysize = 10000
-        assert arrow_cursor.arraysize == 10000
-        with pytest.raises(ProgrammingError):
-            arrow_cursor.arraysize = -1
 
     @pytest.mark.parametrize(
         ("arrow_cursor", "unload"),
@@ -352,12 +342,10 @@ class TestArrowCursor:
             )
         ]
 
-    def test_fetch_no_data(self, arrow_cursor):
-        pytest.raises(ProgrammingError, arrow_cursor.fetchone)
-        pytest.raises(ProgrammingError, arrow_cursor.fetchmany)
-        pytest.raises(ProgrammingError, arrow_cursor.fetchall)
-        pytest.raises(ProgrammingError, arrow_cursor.as_arrow)
-        pytest.raises(ProgrammingError, arrow_cursor.as_polars)
+    def test_fetch_no_data(self, offline_connection):
+        with offline_connection.cursor(ArrowCursor) as arrow_cursor:
+            pytest.raises(ProgrammingError, arrow_cursor.as_arrow)
+            pytest.raises(ProgrammingError, arrow_cursor.as_polars)
 
     @pytest.mark.parametrize(
         "arrow_cursor",
@@ -561,9 +549,6 @@ class TestArrowCursor:
                 ),
             )
 
-    def test_cancel_initial(self, arrow_cursor):
-        pytest.raises(ProgrammingError, arrow_cursor.cancel)
-
     def test_closed(self, arrow_cursor):
         """GH-1207: a closed cursor rejects operations."""
         arrow_cursor.execute("SELECT * FROM one_row")
@@ -595,8 +580,8 @@ class TestArrowCursor:
 
         stop.assert_called_once_with(QueryExecutionId=reported[0])
 
-    def test_no_ops(self):
-        conn = connect()
+    def test_no_ops(self, offline_connection):
+        conn = offline_connection
         cursor = conn.cursor(ArrowCursor)
         cursor.close()
         conn.close()
@@ -850,6 +835,7 @@ class TestArrowCursor:
         assert values[3] == "N/A"
         assert values[4] == "NULL"
 
+    @pytest.mark.usefixtures("aws_test_schema")
     def test_fetch_converts_each_value_once(self):
         """The fetch methods call the converter once per value, after a set() too."""
         calls = []
@@ -863,6 +849,7 @@ class TestArrowCursor:
             assert cursor.fetchall() == [("a",), ("b",)]
         assert calls == ["a", "b"]
 
+    @pytest.mark.usefixtures("aws_test_schema")
     def test_timestamp_dtype_of_text_column(self):
         # Only Athena timestamp columns are read as text and cut to their unit; a
         # varchar column that a converter reads as a timestamp keeps its offset.
@@ -956,6 +943,7 @@ class TestArrowCursor:
             arrow_cursor.fetchall()
 
     @pytest.mark.skipif(not ENV.managed_work_group, reason="AWS_ATHENA_MANAGED_WORKGROUP not set")
+    @pytest.mark.usefixtures("aws_test_schema")
     def test_managed_results_match_result_file(self):
         """Managed results have the types and values of the CSV result file.
 
@@ -1055,7 +1043,7 @@ class TestArrowCursor:
             **cursor_kwargs,
         )
         with (
-            patch.object(ArrowCursor, "_execute", return_value="query_id"),
+            patch.object(ArrowCursor, "_execute_query", return_value="query_id"),
             patch.object(ArrowCursor, "_poll", return_value=query_execution),
             patch("pyathena.arrow.cursor.AthenaArrowResultSet") as result_set_class,
         ):

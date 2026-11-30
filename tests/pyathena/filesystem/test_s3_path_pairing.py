@@ -7,6 +7,7 @@
 
 import pytest
 
+from pyathena.filesystem.s3_path import S3Path
 from pyathena.filesystem.s3_path_pairing import S3PathPairing
 
 
@@ -57,6 +58,10 @@ class TestS3PathPairing:
             ("s3://bucket/a*", "s3://bucket/b", False),
             (["s3://bucket/a"], "s3://bucket/b", False),
             ("s3://bucket/a", ["s3://bucket/b"], False),
+            # GH-1469: nor is the slash that ends a version ID a separator,
+            # unless the query names no version without it.
+            ("s3://bucket/a?versionId=v1/", "s3://bucket/b", True),
+            ("s3://bucket/a?versionId=/", "s3://bucket/b", False),
         ],
     )
     def test_looks_up_destination(self, path1, path2, expected):
@@ -125,6 +130,143 @@ class TestS3PathPairing:
     def test_copy_pairs(self, path1, path2, sources, destination_is_dir, expected):
         assert S3PathPairing(path1, path2).copy_pairs(sources, destination_is_dir) == expected
 
+    def test_copy_pairs_names_path_sources_by_key(self):
+        # GH-1403: an S3Path source, such as a listed key, is named after its
+        # bucket and key as they are, while a source string with a version ID
+        # is named after its key.
+        listed = S3Path("bucket", "d/x?versionId=null")
+        pairing = S3PathPairing("s3://bucket/d", "out", recursive=True)
+        assert pairing.copy_pairs(["bucket/d", listed], False) == [
+            ("bucket/d", "out"),
+            (listed, "out/x?versionId=null"),
+        ]
+
+    @pytest.mark.parametrize(
+        ("path1", "path2", "sources", "destination_is_dir", "expected"),
+        [
+            # The destination root parsed, with the suffix of the listed key.
+            (
+                "s3://bucket/d",
+                "s3://bucket/out",
+                ["bucket/d", S3Path("bucket", "d/x?versionId=null")],
+                False,
+                [
+                    ("bucket/d", "s3://bucket/out"),
+                    (
+                        S3Path("bucket", "d/x?versionId=null"),
+                        S3Path("bucket", "out/x?versionId=null"),
+                    ),
+                ],
+            ),
+            # A bucket root, given with a trailing slash.
+            (
+                "s3://bucket/d/*",
+                "s3://other/",
+                [S3Path("bucket", "d/x?versionId=null")],
+                None,
+                [(S3Path("bucket", "d/x?versionId=null"), S3Path("other", "x?versionId=null"))],
+            ),
+            # A list of sources, copied into the destination by name.
+            (
+                ["s3://bucket/d"],
+                "s3://bucket/out",
+                ["bucket/d", S3Path("bucket", "d/x?versionId=null")],
+                None,
+                [
+                    ("bucket/d", "s3://bucket/out/d"),
+                    (
+                        S3Path("bucket", "d/x?versionId=null"),
+                        S3Path("bucket", "out/x?versionId=null"),
+                    ),
+                ],
+            ),
+            # GH-1491: a string source copied into a directory whose name ends
+            # in a query that names no version; the destination string was
+            # parsed as the version "/k" of "key".
+            (
+                "s3://bucket/k",
+                "s3://bucket/key?versionId=/",
+                ["bucket/k"],
+                True,
+                [("bucket/k", S3Path("bucket", "key?versionId=/k"))],
+            ),
+            # GH-1491: also at the bucket root, where the joined string is no
+            # S3 path, since its query follows the bucket.
+            (
+                "s3://bucket/k",
+                "s3://bucket/?versionId=/",
+                ["bucket/k"],
+                True,
+                [("bucket/k", S3Path("bucket", "?versionId=/k"))],
+            ),
+            # GH-1491: a version of a key that ends in a query, named after
+            # that key, which was parsed as the version v1 of "out/a".
+            (
+                "s3://bucket/a?versionId=v1?versionId=v2",
+                "s3://bucket/out/",
+                ["bucket/a?versionId=v1?versionId=v2"],
+                None,
+                [("bucket/a?versionId=v1?versionId=v2", S3Path("bucket", "out/a?versionId=v1"))],
+            ),
+        ],
+    )
+    def test_s3_copy_pairs(self, path1, path2, sources, destination_is_dir, expected):
+        # GH-1403: the destination of an S3Path source is an S3Path, never a
+        # string that parsing would read as a version.
+        pairing = S3PathPairing(path1, path2, recursive=True)
+        assert pairing.s3_copy_pairs(sources, destination_is_dir) == expected
+
+    @pytest.mark.parametrize(
+        ("path1", "sources", "recursive", "expected"),
+        [
+            # Left out after the destinations are named after the bucket, so
+            # its only object is copied below the destination.
+            (
+                "s3://bucket",
+                ["bucket", S3Path("bucket", "a")],
+                True,
+                [(S3Path("bucket", "a"), S3Path("bucket", "dst/a"))],
+            ),
+            # A list of sources without recursion keeps the bucket, which
+            # cp_file() rejects.
+            (["s3://bucket"], ["bucket"], False, [("bucket", "s3://bucket/dst/bucket")]),
+        ],
+    )
+    def test_s3_copy_pairs_bucket(self, path1, sources, recursive, expected):
+        # GH-1510: a recursive copy leaves out the bucket that its sources
+        # expand to, which has no object to copy.
+        pairing = S3PathPairing(path1, "s3://bucket/dst", recursive=recursive)
+        assert pairing.s3_copy_pairs(sources, False) == expected
+
+    def test_s3_copy_pairs_bucket_with_version(self):
+        # GH-1491: a bucket path with a version is no source; it was paired,
+        # and cp_file() rejected it.
+        pairing = S3PathPairing(
+            ["s3://bucket?versionId=v1", "s3://bucket/a"], "s3://bucket/dst", recursive=True
+        )
+        with pytest.raises(ValueError, match="Invalid S3 path format"):
+            pairing.s3_copy_pairs(["bucket/a", "bucket?versionId=v1"], False)
+
+    def test_s3_copy_pairs_bucket_destination_with_version(self):
+        # GH-1491: a destination named below a bucket path with a version is
+        # rejected, as the bucket path is. The source was named below it as
+        # the key "?versionId=v1/key?versionId=".
+        pairing = S3PathPairing(["s3://bucket/key?versionId="], "s3://bucket/?versionId=v1")
+        with pytest.raises(ValueError, match="Invalid S3 path format"):
+            pairing.s3_copy_pairs(["bucket/key?versionId="])
+
+    def test_s3_copy_pairs_contents_into_versioned_destination(self):
+        # GH-1491: the contents of a directory copied to path2 itself, without
+        # a suffix, are paired as copy_pairs() names them; cp_file() checks
+        # the destination when it copies.
+        pairing = S3PathPairing("s3://src/k/", "s3://dst/out?versionId=v1/", recursive=True)
+        assert pairing.s3_copy_pairs(["src/k"]) == [("src/k", "s3://dst/out?versionId=v1")]
+
+    def test_s3_copy_pairs_versioned_destination(self):
+        pairing = S3PathPairing("s3://bucket/d", "s3://bucket/out?versionId=v1", recursive=True)
+        with pytest.raises(ValueError, match="versioned"):
+            pairing.s3_copy_pairs([S3Path("bucket", "d/x")], False)
+
     def test_copy_pairs_needs_destination_lookup(self):
         with pytest.raises(ValueError, match="destination_is_dir"):
             S3PathPairing("s3://bucket/a", "s3://bucket/b").copy_pairs(["bucket/a"])
@@ -169,7 +311,7 @@ class TestS3PathPairing:
         pairing = _pairing(pairs)
 
         with pytest.raises(ValueError, match="another path"):
-            pairing.move_pairs(pairs)
+            pairing.move_pairs(pairs, missing=set())
         assert pairing.move_pairs(pairs, versioning_enabled_buckets={"bucket"}) == pairs
 
     @pytest.mark.parametrize("method", ["conflict_candidates", "move_pairs"])
@@ -189,30 +331,59 @@ class TestS3PathPairing:
                 [("s3://bucket/b", "s3://bucket/z"), ("s3://bucket/z", "s3://bucket/n")],
                 "another path that is moved",
             ),
+            # GH-1509: a path with an empty version ID names its key.
+            (
+                [
+                    (S3Path("bucket", "a"), S3Path("bucket", "k", "")),
+                    (S3Path("bucket", "b"), S3Path("bucket", "k")),
+                ],
+                "same destination",
+            ),
         ],
     )
     def test_move_pairs_conflicts(self, pairs, match):
         with pytest.raises(ValueError, match=match):
-            _pairing(pairs).move_pairs(pairs)
+            _pairing(pairs).move_pairs(pairs, missing=set())
 
     def test_move_pairs_directory_without_object(self):
-        # A source with another source below it may be a directory; one
-        # without an object at its key is not copied, so its destination
-        # does not conflict.
+        # A source without a version may be a directory, with or without
+        # another source below it; one without an object at its key is not
+        # copied, so its destination does not conflict.
         pairs = [
             ("s3://bucket/d", "s3://bucket/e"),
             ("s3://bucket/d/x", "s3://bucket/e"),
             ("s3://bucket/e/y", "s3://bucket/out"),
         ]
 
-        assert _pairing(pairs).conflict_candidates(pairs) == ["bucket/d"]
+        assert _pairing(pairs).conflict_candidates(pairs) == ["bucket/d", "bucket/d/x"]
         with pytest.raises(ValueError, match="missing"):
             _pairing(pairs).move_pairs(pairs)
         with pytest.raises(ValueError, match="same destination"):
             _pairing(pairs).move_pairs(pairs, missing=set())
         assert _pairing(pairs).move_pairs(pairs, missing={"bucket/d"}) == pairs
+        assert _pairing(pairs).move_pairs(pairs, missing={"bucket/d/x"}) == pairs
         # The missing sources can be given in any form that names them.
         assert _pairing(pairs).move_pairs(pairs, missing={"s3://bucket/d"}) == pairs
+
+    def test_move_pairs_keeps_listed_keys_apart_from_versions(self):
+        # GH-1403: the S3Path of a key that ends in a null version query is
+        # compared as that key, not as the null version, which is the key
+        # without the query.
+        pairs = [
+            (S3Path("bucket", "a/x"), S3Path("bucket", "b/x")),
+            (S3Path("bucket", "a/x?versionId=null"), S3Path("bucket", "b/x?versionId=null")),
+        ]
+        assert _pairing(pairs).move_pairs(pairs) == pairs
+
+    def test_move_pairs_path_conflict_candidates(self):
+        # GH-1403: the candidates of S3Path sources are S3Path objects, and
+        # missing ones may be given as such; a key that ends in what looks
+        # like a version ID query is no version.
+        directory = S3Path("bucket", "d?versionId=v1")
+        listed = S3Path("bucket", "d?versionId=v1/x")
+        pairs = [(directory, S3Path("bucket", "e")), (listed, S3Path("bucket", "e"))]
+        assert _pairing(pairs).conflict_candidates(pairs) == [directory, listed]
+        assert _pairing(pairs).move_pairs(pairs, missing={directory}) == pairs
 
     def test_move_pairs_missing_is_a_collection(self):
         pairs = [("s3://bucket/d", "s3://bucket/e"), ("s3://bucket/d/x", "s3://bucket/e")]
@@ -229,16 +400,17 @@ class TestS3PathPairing:
         assert _pairing(pairs).conflict_candidates(pairs) == ["bucket/d", "bucket/d"]
 
     def test_move_pairs_version_names_an_object(self):
-        # A version is never taken for a directory.
+        # A version is never taken for a directory, even with another source
+        # below its key, so it is not looked up.
         pairs = [
             ("s3://bucket/d?versionId=null", "s3://bucket/out"),
             ("s3://bucket/d/x", "s3://bucket/x"),
             ("s3://bucket/a", "s3://bucket/out"),
         ]
 
-        assert _pairing(pairs).conflict_candidates(pairs) == []
+        assert _pairing(pairs).conflict_candidates(pairs) == ["bucket/a"]
         with pytest.raises(ValueError, match="same destination"):
-            _pairing(pairs).move_pairs(pairs)
+            _pairing(pairs).move_pairs(pairs, missing=set())
 
     def test_move_pairs_version_of_missing_directory_key(self):
         # The "null" version of a key without a current object still names an
@@ -250,7 +422,7 @@ class TestS3PathPairing:
             ("src/d/x", "dst/x"),
         ]
 
-        assert _pairing(pairs).conflict_candidates(pairs) == ["src/d"]
+        assert _pairing(pairs).conflict_candidates(pairs) == ["src/d", "src/a"]
         with pytest.raises(ValueError, match="same destination"):
             _pairing(pairs).move_pairs(pairs, missing={"src/d"})
 

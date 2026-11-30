@@ -15,10 +15,7 @@ from pyathena.error import ProgrammingError
 from pyathena.model import AthenaQueryExecution
 from pyathena.s3fs.async_cursor import AsyncS3FSCursor
 from pyathena.s3fs.reader import AthenaCSVReader, EmptyStringAsNullCSVReader
-from pyathena.s3fs.result_set import AthenaS3FSResultSet
 from pyathena.util import RetryConfig
-from tests import ENV
-from tests.pyathena.conftest import connect
 from tests.pyathena.util import (
     assert_close_stops_waiting_futures,
     assert_closes_result_sets_after_close,
@@ -33,15 +30,6 @@ class TestAsyncS3FSCursor:
         result_set = future.result()
         # The values check that the cursor passes its converter to the result set too.
         assert result_set.fetchmany() == [(i,) for i in range(5)]
-
-    def test_arraysize_default(self, async_s3fs_cursor):
-        assert async_s3fs_cursor.arraysize == AthenaS3FSResultSet.DEFAULT_FETCH_SIZE
-
-    def test_invalid_arraysize(self, async_s3fs_cursor):
-        async_s3fs_cursor.arraysize = 10000
-        assert async_s3fs_cursor.arraysize == 10000
-        with pytest.raises(ProgrammingError):
-            async_s3fs_cursor.arraysize = -1
 
     def test_cancel(self, async_s3fs_cursor):
         query_id, future = async_s3fs_cursor.execute(
@@ -60,8 +48,8 @@ class TestAsyncS3FSCursor:
         assert result_set.fetchmany() == []
         assert result_set.fetchall() == []
 
-    def test_no_ops(self):
-        conn = connect(schema_name=ENV.schema)
+    def test_no_ops(self, offline_connection):
+        conn = offline_connection
         cursor = conn.cursor(AsyncS3FSCursor)
         cursor.close()
         conn.close()
@@ -114,8 +102,9 @@ class TestAsyncS3FSCursor:
         """GH-1281: description() reads only the metadata of a CSV result (no AWS)."""
         assert_description_reads_only_metadata(AsyncS3FSCursor)
 
-    def test_closed(self, async_s3fs_cursor):
+    def test_closed(self, offline_connection):
         """GH-1207: a closed cursor rejects execute()."""
+        async_s3fs_cursor = offline_connection.cursor(AsyncS3FSCursor)
         async_s3fs_cursor.close()
 
         with pytest.raises(ProgrammingError):

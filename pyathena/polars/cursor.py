@@ -215,7 +215,10 @@ class PolarsCursor(WithFetch):
             Self reference for method chaining.
 
         Raises:
-            ProgrammingError: If the cursor is closed.
+            ProgrammingError: If the cursor is closed, if the unload option is
+                used without ``s3_staging_dir``, or if a query is converted to
+                UNLOAD and its destination contains a single quote, as it does
+                when ``s3_staging_dir`` contains one.
 
         Example:
             >>> cursor.execute("SELECT * FROM sales WHERE year = 2023")
@@ -236,11 +239,12 @@ class PolarsCursor(WithFetch):
             result_set_type_hints=result_set_type_hints,
             result_fetcher=result_fetcher,
         )
-        operation, unload_location = self._prepare_unload(operation, options.s3_staging_dir)
-        self.query_id = self._execute(
-            operation,
-            parameters=parameters,
-            options=options,
+        engine = self._resolve_query_engine(operation, options)
+        query, execution_parameters, unload_location = self._prepare_unload(
+            operation, parameters, options, engine
+        )
+        self.query_id = self._execute_query(
+            query, execution_parameters, options=options, engine=engine
         )
 
         query_execution = cast(AthenaQueryExecution, self._poll(self.query_id, options))

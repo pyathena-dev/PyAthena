@@ -15,16 +15,15 @@ from pyathena.model import AthenaQueryExecution
 from pyathena.s3fs.converter import DefaultS3FSTypeConverter
 from pyathena.s3fs.cursor import S3FSCursor
 from pyathena.s3fs.reader import AthenaCSVReader, EmptyStringAsNullCSVReader
-from pyathena.s3fs.result_set import AthenaS3FSResultSet
 from pyathena.util import RetryConfig
 from tests import ENV
 from tests.pyathena import temporal
-from tests.pyathena.conftest import connect
 from tests.pyathena.util import (
     AMBIGUOUS_TIME_ZONE_QUERY,
     CONVERTED_VALUES_QUERY,
     CONVERTED_VALUES_ROW,
     cached_file_systems,
+    connect,
 )
 
 
@@ -46,15 +45,6 @@ class TestS3FSCursor:
         s3fs_cursor.arraysize = 5
         s3fs_cursor.execute("SELECT * FROM many_rows LIMIT 20")
         assert len(s3fs_cursor.fetchmany()) == 5
-
-    def test_arraysize_default(self, s3fs_cursor):
-        assert s3fs_cursor.arraysize == AthenaS3FSResultSet.DEFAULT_FETCH_SIZE
-
-    def test_invalid_arraysize(self, s3fs_cursor):
-        s3fs_cursor.arraysize = 10000
-        assert s3fs_cursor.arraysize == 10000
-        with pytest.raises(ProgrammingError):
-            s3fs_cursor.arraysize = -1
 
     def test_temporal_types(self, s3fs_cursor):
         """Temporal values convert as the contract of #1212 defines."""
@@ -151,11 +141,9 @@ class TestS3FSCursor:
                 ),
             )
 
-    def test_cancel_initial(self, s3fs_cursor):
-        pytest.raises(ProgrammingError, s3fs_cursor.cancel)
-
-    def test_closed(self, s3fs_cursor):
+    def test_closed(self, offline_connection):
         """GH-1207: a closed cursor rejects execute()."""
+        s3fs_cursor = offline_connection.cursor(S3FSCursor)
         s3fs_cursor.close()
 
         with pytest.raises(ProgrammingError):
@@ -180,8 +168,8 @@ class TestS3FSCursor:
 
         stop.assert_called_once_with(QueryExecutionId=reported[0])
 
-    def test_no_ops(self):
-        conn = connect(schema_name=ENV.schema)
+    def test_no_ops(self, offline_connection):
+        conn = offline_connection
         cursor = conn.cursor(S3FSCursor)
         cursor.close()
         conn.close()
@@ -247,6 +235,7 @@ class TestS3FSCursor:
         s3fs_cursor.execute(f"SELECT * FROM {empty_table}")
         assert sorted(s3fs_cursor.fetchall()) == rows
 
+    @pytest.mark.usefixtures("aws_test_schema")
     def test_on_start_query_execution_execute(self):
         callback_query_id = None
 

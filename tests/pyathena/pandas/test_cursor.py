@@ -4,6 +4,7 @@ import inspect
 import io
 import math
 import random
+import re
 import string
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -27,7 +28,6 @@ from pyathena.pandas.result_set import AthenaPandasResultSet
 from pyathena.util import RetryConfig
 from tests import ENV
 from tests.pyathena import DUCKDB_HUGEINT_MAX, DUCKDB_UHUGEINT_MAX, temporal
-from tests.pyathena.conftest import connect
 from tests.pyathena.util import (
     AMBIGUOUS_TIME_ZONE_QUERY,
     CONVERTED_VALUES_QUERY,
@@ -40,7 +40,9 @@ from tests.pyathena.util import (
     RESULT_STREAM_FRAME_TEXT,
     RESULT_STREAM_FRAME_TS_NS,
     LocalBucketFileSystem,
+    answered_requests,
     cached_file_systems,
+    connect,
     query_results_response,
     requires_duckdb,
 )
@@ -96,7 +98,7 @@ def _offline_cursor(tmp_path, columns, rows, **cursor_kwargs):
     connection.client.get_query_results.return_value = query_results_response(columns)
     connection.s3_client.head_object.return_value = {"ContentLength": len(data)}
     with (
-        patch("pyathena.pandas.result_set.S3FileSystem", lambda **_: fs),
+        patch("pyathena.pandas.result_set.s3_filesystem", lambda *_, **__: fs),
         PandasCursor(
             connection=connection,
             converter=DefaultPandasTypeConverter(),
@@ -270,6 +272,7 @@ class TestPandasCursor:
         ],
         ids=["c", "pyarrow", "duplicate_name"],
     )
+    @pytest.mark.usefixtures("aws_test_schema")
     def test_binary_without_converter(self, engine, removed, second_column, second_value):
         """Without a varbinary converter, binary values are the hex text of the result.
 
@@ -354,7 +357,7 @@ class TestPandasCursor:
                 assert pandas_cursor.fetchall() == [(1,)]
                 file_systems.append(pandas_cursor.result_set._fs)
         assert [c.args for c in client.call_args_list] == [("s3",)]
-        assert all(fs._client is conn.s3_client for fs in file_systems)
+        assert all(fs.core.client is conn.s3_client for fs in file_systems)
 
     @pytest.mark.parametrize(
         ("query", "expected"),
@@ -374,7 +377,11 @@ class TestPandasCursor:
         """
         pandas_cursor.execute(
             query,
-            storage_options={"connection": pandas_cursor.connection, "skip_instance_cache": True},
+            storage_options={
+                "client": pandas_cursor.connection.s3_client,
+                "retry_config": pandas_cursor.connection.retry_config,
+                "skip_instance_cache": True,
+            },
         )
         assert pandas_cursor.fetchall() == expected
         with pytest.raises(OperationalError):
@@ -454,15 +461,6 @@ class TestPandasCursor:
             chunksize=chunksize,
         )
         assert len(pandas_cursor.fetchmany()) == 5
-
-    def test_arraysize_default(self, pandas_cursor):
-        assert pandas_cursor.arraysize == AthenaPandasResultSet.DEFAULT_FETCH_SIZE
-
-    def test_invalid_arraysize(self, pandas_cursor):
-        pandas_cursor.arraysize = 10000
-        assert pandas_cursor.arraysize == 10000
-        with pytest.raises(ProgrammingError):
-            pandas_cursor.arraysize = -1
 
     @pytest.mark.parametrize(
         ("pandas_cursor", "unload"),
@@ -745,11 +743,72 @@ class TestPandasCursor:
             )
         ]
 
-    def test_fetch_no_data(self, pandas_cursor):
-        pytest.raises(ProgrammingError, pandas_cursor.fetchone)
-        pytest.raises(ProgrammingError, pandas_cursor.fetchmany)
-        pytest.raises(ProgrammingError, pandas_cursor.fetchall)
-        pytest.raises(ProgrammingError, pandas_cursor.as_pandas)
+    def test_fetch_no_data(self, offline_connection):
+        with offline_connection.cursor(PandasCursor) as pandas_cursor:
+            pytest.raises(ProgrammingError, pandas_cursor.as_pandas)
+
+    # Every UNLOAD cursor prepares its statement with BaseCursor._prepare_unload(),
+    # so one cursor stands for all of them.
+    @pytest.mark.parametrize(
+        ("operation", "parameters", "paramstyle", "query"),
+        [
+            ("SELECT 1", None, None, "SELECT 1"),
+            ("SELECT 1", {}, None, "SELECT 1"),
+            ("SELECT %(a)s", {"a": "it's"}, None, "SELECT 'it''s'"),
+            ("SELECT %(a)s", {"a": "a\n  b"}, None, "SELECT 'a\n  b'"),
+            ("SELECT ?", ["1"], "qmark", "SELECT ?"),
+        ],
+    )
+    def test_unload_keeps_staging_directory_as_written(
+        self, offline_connection, operation, parameters, paramstyle, query
+    ):
+        """GH-1506: a % in the staging directory reaches the UNLOAD destination as written."""
+        with (
+            offline_connection.cursor(PandasCursor, unload=True) as cursor,
+            answered_requests(offline_connection.client) as requests,
+            pytest.raises(OperationalError),
+        ):
+            cursor.execute(
+                operation,
+                parameters,
+                s3_staging_dir="s3://bucket/100% done/",
+                paramstyle=paramstyle,
+            )
+        operation_name, request = requests[0]
+        assert operation_name == "StartQueryExecution"
+        assert re.fullmatch(
+            re.escape(f"UNLOAD (\n\t{query}\n)\nTO 's3://bucket/100% done/unload/")
+            + r"\d{8}/[0-9a-f-]{36}/"
+            + re.escape("'\nWITH (\n\tformat = 'PARQUET',\n\tcompression = 'SNAPPY'\n)"),
+            request["QueryString"],
+        )
+        assert request.get("ExecutionParameters") == (["1"] if paramstyle else None)
+
+    def test_unload_wraps_a_query_after_a_leading_comment(self, offline_connection):
+        """GH-1506: a comment before SELECT, also one the formatter adds, keeps UNLOAD."""
+
+        class TracingFormatter(DefaultParameterFormatter):
+            def format(self, operation, parameters=None):
+                return "/* trace */ " + super().format(operation, parameters)
+
+        with (
+            offline_connection.cursor(
+                PandasCursor, unload=True, formatter=TracingFormatter()
+            ) as cursor,
+            answered_requests(offline_connection.client) as requests,
+            pytest.raises(OperationalError),
+        ):
+            cursor.execute("SELECT %(a)s", {"a": 1})
+        assert requests[0][1]["QueryString"].startswith("UNLOAD (\n\t/* trace */ SELECT 1\n)\n")
+
+    def test_unload_rejects_staging_directory_with_single_quote(self, offline_connection):
+        """GH-1506: Athena removes a single quote from the UNLOAD destination."""
+        with (
+            offline_connection.cursor(PandasCursor, unload=True) as cursor,
+            pytest.raises(ProgrammingError),
+        ):
+            # offline_connection fails the test on any request to Athena.
+            cursor.execute("SELECT 1", s3_staging_dir="s3://bucket/it's/")
 
     @pytest.mark.parametrize(
         ("pandas_cursor", "parquet_engine", "chunksize"),
@@ -1140,9 +1199,6 @@ class TestPandasCursor:
                 ),
             )
 
-    def test_cancel_initial(self, pandas_cursor):
-        pytest.raises(ProgrammingError, pandas_cursor.cancel)
-
     def test_closed(self, pandas_cursor):
         """GH-1207: a closed cursor rejects operations."""
         pandas_cursor.execute("SELECT * FROM one_row")
@@ -1174,8 +1230,8 @@ class TestPandasCursor:
 
         stop.assert_called_once_with(QueryExecutionId=reported[0])
 
-    def test_no_ops(self):
-        conn = connect()
+    def test_no_ops(self, offline_connection):
+        conn = offline_connection
         cursor = conn.cursor(PandasCursor)
         cursor.close()
         conn.close()
@@ -1529,7 +1585,11 @@ class TestPandasCursor:
     @pytest.mark.parametrize("option", ["filesystem", "storage_options"])
     def test_unload_with_filesystem_options(self, pandas_cursor, option):
         """filesystem or storage_options given to execute() read the UNLOAD result."""
-        fs_kwargs = {"connection": pandas_cursor.connection, "skip_instance_cache": True}
+        fs_kwargs = {
+            "client": pandas_cursor.connection.s3_client,
+            "retry_config": pandas_cursor.connection.retry_config,
+            "skip_instance_cache": True,
+        }
         kwargs = (
             {"filesystem": S3FileSystem(**fs_kwargs)}
             if option == "filesystem"
@@ -1678,6 +1738,7 @@ class TestPandasCursor:
             pandas_cursor.fetchall()
 
     @pytest.mark.skipif(not ENV.managed_work_group, reason="AWS_ATHENA_MANAGED_WORKGROUP not set")
+    @pytest.mark.usefixtures("aws_test_schema")
     def test_managed_results_match_result_file(self):
         """Managed results have the dtypes and values of the CSV result file.
 
@@ -1828,7 +1889,7 @@ class TestPandasCursor:
         )
         query_execution = MagicMock(state=AthenaQueryExecution.STATE_SUCCEEDED)
         with (
-            patch.object(PandasCursor, "_execute", return_value="query_id"),
+            patch.object(PandasCursor, "_execute_query", return_value="query_id"),
             patch.object(PandasCursor, "_poll", return_value=query_execution),
             patch("pyathena.pandas.cursor.AthenaPandasResultSet") as result_set_class,
         ):

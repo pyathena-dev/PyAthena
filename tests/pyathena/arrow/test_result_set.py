@@ -5,9 +5,7 @@
 #
 # SPDX-License-Identifier: MIT
 import io
-import os
 import sys
-from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from unittest.mock import MagicMock, patch
 
@@ -23,6 +21,7 @@ from pyathena.error import OperationalError, ProgrammingError
 from pyathena.model import AthenaQueryExecution
 from pyathena.util import RetryConfig
 from tests.pyathena.util import (
+    STSResponder,
     answered_result_stream,
     placeholder_connection,
     result_stream_data,
@@ -171,22 +170,20 @@ class TestAthenaArrowResultSetMetadataReader:
             ({"profile_name": "process"}, "PROCESSKEY"),
             (
                 {"profile_name": "process", "role_arn": "arn:aws:iam::123456789012:role/r"},
-                "ROLEKEY",
+                "ASIAROLE",
             ),
         ],
         ids=["default", "static", "credential_process", "role_arn"],
     )
+    @pytest.mark.usefixtures("offline_aws_config")
     def test_create_s3_file_system_uses_session_credentials(
         self, monkeypatch, tmp_path, connection_kwargs, expected_access_key
     ):
         """The pyarrow filesystem reads with the credentials of the connection's session.
 
-        No AWS calls; the profiles come from temporary config files, and the role
-        assumption is mocked.
+        No AWS calls; the profiles come from temporary config files, and the
+        role's STS request is answered locally.
         """
-        for key in list(os.environ):
-            if key.startswith("AWS_"):
-                monkeypatch.delenv(key)
         process = tmp_path / "credential_process.py"
         process.write_text(
             'print(\'{"Version": 1, "AccessKeyId": "PROCESSKEY", "SecretAccessKey": "secret"}\')\n'
@@ -198,18 +195,13 @@ class TestAthenaArrowResultSetMetadataReader:
             f'[profile process]\ncredential_process = "{sys.executable}" "{process}"\n'
         )
         monkeypatch.setenv("AWS_CONFIG_FILE", str(config))
-        monkeypatch.setenv("AWS_SHARED_CREDENTIALS_FILE", str(tmp_path / "credentials"))
-        role_credentials = {
-            "AccessKeyId": "ROLEKEY",
-            "SecretAccessKey": "secret",
-            "SessionToken": "token",
-            "Expiration": datetime.now(UTC) + timedelta(hours=1),
-        }
-        with patch.object(Connection, "_assume_role", return_value=role_credentials):
-            connection = Connection(
-                region_name="us-east-1", s3_staging_dir="s3://bucket/path/", **connection_kwargs
-            )
-        with connection:
+        sts = None
+        if "role_arn" in connection_kwargs:
+            sts = STSResponder()
+            connection_kwargs = {**connection_kwargs, "botocore_session": sts.botocore_session}
+        with Connection(
+            region_name="us-east-1", s3_staging_dir="s3://bucket/path/", **connection_kwargs
+        ) as connection:
             fs = AthenaArrowResultSetMetadataReader(
                 connection, MagicMock(), RetryConfig()
             ).filesystem
@@ -217,7 +209,13 @@ class TestAthenaArrowResultSetMetadataReader:
         # pyarrow exposes the filesystem options only through its pickle support.
         options = fs.__reduce__()[1][0]
         assert options["access_key"] == expected_access_key
+        assert options["secret_key"] == ("secret" if sts is None else "secret_key")
         assert options["role_arn"] == ""
+        if sts is not None:
+            # The profile's credentials sign the AssumeRole request, and the
+            # role's session token reaches the filesystem.
+            assert sts.signed_with == ["PROCESSKEY"]
+            assert options["session_token"] == "session_token"
 
 
 def _opaque_hugeint(*values):
