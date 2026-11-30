@@ -696,18 +696,36 @@ class TestCursor:
         assert dict(requests)["StartQueryExecution"]["QueryExecutionContext"] == context
         assert cursor.catalog == context.get("Catalog")
 
+    @pytest.mark.parametrize(
+        ("operation", "call", "response"),
+        [
+            (
+                "GetTableMetadata",
+                lambda cursor: cursor.get_table_metadata("t", schema_name="this_schema"),
+                {"TableMetadata": {"Name": "t"}},
+            ),
+            (
+                "ListTableMetadata",
+                lambda cursor: cursor.list_table_metadata(schema_name="this_schema"),
+                {"TableMetadataList": []},
+            ),
+            ("ListDatabases", lambda cursor: cursor.list_databases(None), {"DatabaseList": []}),
+        ],
+        ids=["get_table_metadata", "list_table_metadata", "list_databases"],
+    )
     @pytest.mark.parametrize("catalog_name", [None, ""])
-    def test_metadata_requests_name_default_catalog_without_catalog_name(self, catalog_name):
-        # GH-1604: no catalog_name means AwsDataCatalog, which GetTableMetadata
-        # requires by name.
+    def test_metadata_requests_name_default_catalog_without_catalog_name(
+        self, catalog_name, operation, call, response
+    ):
+        # GH-1604: no catalog_name means AwsDataCatalog, which the metadata
+        # requests require by name.
         connection = placeholder_connection(catalog_name=catalog_name)
-        responses = {"GetTableMetadata": {"TableMetadata": {"Name": "t"}}}
         try:
-            with answered_requests(connection.client, responses) as requests:
-                connection.cursor().get_table_metadata("t", schema_name="this_schema")
+            with answered_requests(connection.client, {operation: response}) as requests:
+                call(connection.cursor())
         finally:
             connection.close()
-        assert dict(requests)["GetTableMetadata"]["CatalogName"] == "awsdatacatalog"
+        assert dict(requests)[operation]["CatalogName"] == "awsdatacatalog"
 
     def test_null_param(self, cursor):
         cursor.execute("SELECT %(param)s FROM one_row", {"param": None})
@@ -2087,6 +2105,25 @@ class TestCursor:
 
             assert calls == ["get_table_metadata"]
             assert glue.reachable
+
+    @pytest.mark.parametrize(
+        "offline_connection",
+        [{"retry_config": RetryConfig(attempt=1), "catalog_name": None}],
+        indirect=True,
+    )
+    def test_throttled_metadata_tries_glue_without_catalog_name(
+        self, offline_connection, monkeypatch
+    ):
+        # GH-1604: without a catalog_name, the lookup reads AwsDataCatalog, which
+        # Glue can answer.
+        with offline_connection.cursor() as cursor:
+            throttle_metadata_api(cursor.connection.client, monkeypatch)
+            glue = self._unreachable_glue(cursor.connection, monkeypatch)
+
+            with pytest.raises(OperationalError):
+                cursor.get_table_metadata("one_row")
+
+            assert not glue.reachable
 
 
 class TestDictCursor:

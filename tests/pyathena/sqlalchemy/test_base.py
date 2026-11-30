@@ -1146,11 +1146,13 @@ class TestAthenaDialect:
             # information_schema filters by Lake Formation in the Glue Data
             # Catalog, so it is not asked there.
             ("MetadataException", "AwsDataCatalog", [], OperationalError, 0),
+            # Without a catalog, the lookup reads AwsDataCatalog (GH-1604).
+            ("MetadataException", None, [], OperationalError, 0),
             # information_schema has no comment or options, so a throttled
             # lookup of an existing table could only fail after the query.
             ("ThrottlingException", "federated_catalog", [], OperationalError, 0),
         ],
-        ids=["federated-absent", "federated-present", "glue", "throttled"],
+        ids=["federated-absent", "federated-present", "glue", "glue-unset", "throttled"],
     )
     def test_table_level_reflection_of_failed_lookup(
         self, method, code, catalog_name, rows, expected, expected_queries
@@ -1293,13 +1295,15 @@ class TestAthenaDialect:
             ("AwsDataCatalog", 1, ["events table", "events table"]),
             # Other catalogs may be case-sensitive, so each spelling is looked up.
             ("other_catalog", 2, ["Events table", "events table"]),
+            # Without a catalog, the lookups read AwsDataCatalog (GH-1604).
+            (None, 1, ["events table", "events table"]),
         ],
-        ids=["glue", "case_sensitive"],
+        ids=["glue", "case_sensitive", "unset"],
     )
     def test_table_metadata_cache_follows_catalog_case_sensitivity(
         self, catalog_name, requests_, comments
     ):
-        case_sensitive = catalog_name != "AwsDataCatalog"
+        case_sensitive = catalog_name == "other_catalog"
         requests = []
 
         def get_table_metadata(table_name, **kwargs):
