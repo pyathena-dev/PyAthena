@@ -126,7 +126,7 @@ threads of their own. With several transfers at once, each object sends at most
 `max(1, max_workers // n)` range reads, parts, or part copies at once, `n` being the
 smaller of `batch_size` and the number of objects, so that a batch keeps about
 `max_workers` requests in the request pool and as many parts in memory; a smaller
-`max_workers` given to the method is kept. A single object keeps the filesystem's
+positive `max_workers` given to the method is kept. A single object keeps the filesystem's
 `max_workers`. `cat`, `cat_ranges`, and a small `pipe` send their single request from the
 transfer's thread, so a `batch_size` larger than `max_workers` sends that many requests
 at once.
@@ -232,8 +232,8 @@ write raises its error at the next write, when the file is closed, or when the
 transaction commits, and the multipart upload is aborted.
 `max_workers` is an argument of `S3FileSystem`, `AioS3FileSystem`, `open`, and the
 transfer methods, such as `get`, `put`, `pipe`, `cp`, and `mv`. `open`, `get_file`,
-`put_file`, and `pipe_file` raise `ValueError` for a `max_workers` that is not positive,
-whatever the size of the data, before transferring anything; `get`, `put`, and `pipe`
+`put_file`, and `pipe_file` raise `ValueError` for a `max_workers` that is not positive
+when they transfer a file, whatever its size, before transferring anything; `get`, `put`, and `pipe`
 take 0 for the default, as `None`.
 
 The requests that the files and operations of a filesystem run in parallel (range
@@ -353,8 +353,8 @@ use parts large enough to stay within the limit.
 
 `cp` copies an object larger than 5 GiB with a multipart upload instead of a single
 CopyObject request, with the same result as CopyObject. Its `block_size` (5 GiB by
-default) is the size of the copied parts, and its `max_workers` the number of part
-copies at once; 0 or `None` selects the default. `cp` and `mv` raise `ValueError` for a
+default) is the target size of the copied parts (see `part_ranges()` below), and its
+`max_workers` the number of part copies at once; 0 or `None` selects the default. `cp` and `mv` raise `ValueError` for a
 `block_size` outside 5 MiB to 5 GiB or a negative `max_workers` before copying anything,
 whatever the size of the source. If HeadObject reports a size
 of at most 5 GiB when the copy starts, for example because the size that `cp` found

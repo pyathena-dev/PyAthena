@@ -2957,8 +2957,9 @@ class S3FileSystem(AbstractFileSystem):
                 which is checked before anything is copied. A source without
                 an object at its key, such as a directory, writes no
                 destination and does not conflict. Also if ``batch_size`` is
-                neither positive, -1, nor None, or, before anything is copied,
-                as in :meth:`cp_file`.
+                neither positive, -1, nor None, or if ``block_size`` or
+                ``max_workers`` is invalid (see :meth:`cp_file`), which is
+                raised before anything is copied.
             FileNotFoundError: If a source does not exist, once the running
                 copies have ended; nothing is deleted.
             OSError: If bucket versioning cannot be read.
@@ -3214,8 +3215,9 @@ class S3FileSystem(AbstractFileSystem):
             ValueError: If two sources have the same destination, or a
                 destination is another source, except for a source without an
                 object at its key, such as a directory, which is not copied.
-                Also if ``batch_size`` is neither positive, -1, nor None, or,
-                before anything is copied, as in :meth:`cp_file`.
+                Also if ``batch_size`` is neither positive, -1, nor None, or
+                if ``block_size`` or ``max_workers`` is invalid (see
+                :meth:`cp_file`), which is raised before anything is copied.
             OSError: If bucket versioning cannot be read for the checks.
         """
         path1, path2 = self._stringify_paths(path1), self._stringify_paths(path2)
@@ -4142,7 +4144,7 @@ class S3FileSystem(AbstractFileSystem):
         path = self._strip_protocol(path)
         compression = get_compression(path, kwargs.pop("compression", None))
         block_size = self._write_block_size(kwargs.pop("block_size", None))
-        max_workers = kwargs.pop("max_workers", None)
+        max_workers = kwargs.get("max_workers")
         if max_workers is not None and max_workers <= 0:
             # As open() checks it, also when no file is opened.
             raise ValueError("max_workers must be greater than 0")
@@ -4157,11 +4159,7 @@ class S3FileSystem(AbstractFileSystem):
             # Through the opener, or through open() for large data, which it
             # uploads as a parallel multipart upload.
             file = (open_file or self._open_path)(
-                path,
-                "xb" if mode == "create" else "wb",
-                block_size=block_size,
-                max_workers=max_workers,
-                **kwargs,
+                path, "xb" if mode == "create" else "wb", block_size=block_size, **kwargs
             )
             file._write_and_close(value)
             return
@@ -4170,6 +4168,7 @@ class S3FileSystem(AbstractFileSystem):
             raise ValueError("Cannot write to the file with the version specified.")
         if not s3_path.key:
             raise ValueError("Cannot write to a bucket.")
+        kwargs.pop("max_workers", None)
         # The s3_additional_kwargs of the filesystem and of the call are the
         # request_kwargs of the core that sends the request, as for a file,
         # so that PutObject receives those that it accepts under its own

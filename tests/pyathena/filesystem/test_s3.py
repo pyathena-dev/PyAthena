@@ -7229,6 +7229,11 @@ class TestS3FileSystem:
                 id="block_size-below_min",
             ),
             pytest.param(
+                {"block_size": S3Core.MULTIPART_UPLOAD_MAX_PART_SIZE + 1},
+                "Block size must be between",
+                id="block_size-above_max",
+            ),
+            pytest.param(
                 {"max_workers": -1}, "max_workers must not be negative", id="max_workers-negative"
             ),
         ],
