@@ -10,6 +10,7 @@ import dis
 import gc
 import io
 import os
+import re
 import signal
 import sys
 import threading
@@ -23,9 +24,13 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock, patch
+from urllib.parse import parse_qsl
 from zoneinfo import ZoneInfo
 
+import boto3.session
+import botocore.session
 import pytest
+from botocore.awsrequest import AWSResponse
 from botocore.config import Config
 from botocore.exceptions import ClientError
 from botocore.response import StreamingBody
@@ -1024,6 +1029,94 @@ def create_async_test_engine(driver: str = "aiorest", **options: Any) -> AsyncEn
         TypeError: If an option is not in ``ENGINE_OPTIONS``.
     """
     return create_async_engine(_engine_url(driver, options))
+
+
+def sts_credentials(access_key_id: str, expiration: datetime) -> tuple[str, datetime]:
+    """Describe the credentials of an STS response.
+
+    Args:
+        access_key_id: The access key ID.
+        expiration: The expiration time.
+
+    Returns:
+        The access key ID and the expiration time.
+    """
+    return access_key_id, expiration
+
+
+class STSResponder:
+    """Answer the STS requests of a botocore session with the given credentials, in order."""
+
+    def __init__(self, credentials: list[tuple[str, datetime]]) -> None:
+        """Register the responder on a new botocore session.
+
+        Args:
+            credentials: The access key ID and expiration of each response.
+        """
+        self._credentials = iter(credentials)
+        #: The parameters of each request, by name.
+        self.requests: list[dict[str, str]] = []
+        #: The access key ID that signed each request.
+        self.signed_with: list[str] = []
+        self.botocore_session = botocore.session.Session()
+        self.botocore_session.register("before-send.sts", self._send)
+
+    def _send(self, request: Any, **_: Any) -> AWSResponse:
+        """Record the request and answer it with the next credentials.
+
+        Args:
+            request: The prepared STS request.
+            **_: The other event arguments.
+
+        Returns:
+            The STS response.
+        """
+        body = request.body.decode() if isinstance(request.body, bytes) else request.body
+        params = dict(parse_qsl(body))
+        self.requests.append(params)
+        authorization = request.headers["Authorization"].decode()
+        self.signed_with.append(re.search(r"Credential=([^/]+)/", authorization).group(1))
+        access_key_id, expiration = next(self._credentials)
+        action = params["Action"]
+        xml = (
+            f'<{action}Response xmlns="https://sts.amazonaws.com/doc/2011-06-15/">'
+            f"<{action}Result><Credentials>"
+            f"<AccessKeyId>{access_key_id}</AccessKeyId>"
+            "<SecretAccessKey>secret_key</SecretAccessKey>"
+            "<SessionToken>session_token</SessionToken>"
+            f"<Expiration>{expiration.strftime('%Y-%m-%dT%H:%M:%SZ')}</Expiration>"
+            f"</Credentials></{action}Result></{action}Response>"
+        )
+        return AWSResponse(request.url, 200, {}, RawBody(xml.encode()))
+
+
+def record_client_arguments(
+    monkeypatch: pytest.MonkeyPatch, *names: str
+) -> dict[str, dict[str, Any]]:
+    """Record arguments of the clients that boto3 sessions create.
+
+    ``boto3.session.Session.client()`` keeps working; only the named keyword
+    arguments of each call are recorded.
+
+    Args:
+        monkeypatch: The pytest monkeypatch fixture.
+        *names: The keyword arguments to record, such as ``verify``.
+
+    Returns:
+        The recorded arguments, by service name, filled in as clients are
+        created. An argument that a call leaves out is not recorded.
+    """
+    recorded: dict[str, dict[str, Any]] = {}
+    client = boto3.session.Session.client
+
+    def recording_client(
+        self: boto3.session.Session, service_name: str, *args: Any, **kwargs: Any
+    ) -> Any:
+        recorded[service_name] = {name: kwargs[name] for name in names if name in kwargs}
+        return client(self, service_name, *args, **kwargs)
+
+    monkeypatch.setattr(boto3.session.Session, "client", recording_client)
+    return recorded
 
 
 def placeholder_connection(connection_class=Connection, **kwargs):
