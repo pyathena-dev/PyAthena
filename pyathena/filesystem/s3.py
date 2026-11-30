@@ -1406,7 +1406,11 @@ class S3FileSystem(AbstractFileSystem):
             FileNotFoundError: If the path does not exist.
         """
         version_id = path.version_id
-        lookup_kwargs = self._lookup_params(lookup_kwargs or {})
+        # A bucket is looked up with HeadBucket, which sends only
+        # ExpectedBucketOwner.
+        lookup_kwargs = self._lookup_params(
+            lookup_kwargs or {}, "head_object" if path.key else "head_bucket"
+        )
         name = path.name
         # Cached entries describe the current version of a path as looked up
         # without lookup parameters, so an explicit version or lookup
@@ -2377,7 +2381,7 @@ class S3FileSystem(AbstractFileSystem):
             # The root always exists.
             return True
         s3_path = S3Path.parse(path)
-        lookup_kwargs = self._lookup_params(kwargs)
+        lookup_kwargs = self._lookup_params(kwargs, "head_object" if s3_path.key else "head_bucket")
         # The cached listings are made with the filesystem's own parameters.
         use_listings = not refresh and not lookup_kwargs
         if s3_path.key:

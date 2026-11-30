@@ -3589,6 +3589,26 @@ class TestS3FileSystem:
         assert fs.ls(f"s3://{bucket}") == listed
         assert requests == []
 
+    def test_prefix_found_keeps_listings_of_directory_bucket(self):
+        # GH-1525: in a directory bucket, a key prefix that the probe of
+        # info() finds can be that of a multipart upload in progress, so the
+        # listings above it are kept.
+        fs = self._make_fs()
+        bucket = "bucket--usw2-az1--x-s3"
+        uploads = []
+        requests = self._record_requests(
+            fs, exists=False, responses=self._store_responses({"top": (1, '"t"')}, uploads)
+        )
+        assert fs.ls(f"s3://{bucket}") == [f"{bucket}/top"]
+        uploads.append("dir/sub/part")
+
+        assert fs.info(f"s3://{bucket}/dir", refresh=True).type == (
+            S3ObjectType.S3_OBJECT_TYPE_DIRECTORY
+        )
+        requests.clear()
+        assert fs.ls(f"s3://{bucket}") == [f"{bucket}/top"]
+        assert requests == []
+
     @pytest.mark.parametrize("with_parameters", [False, True], ids=["plain", "parameters"])
     @pytest.mark.parametrize("key", ["dir/new", "dir/a"], ids=["created", "changed"])
     def test_lookup_evicts_contradicted_listings(self, with_parameters, key):
@@ -3691,12 +3711,28 @@ class TestS3FileSystem:
             {"Bucket": "bucket", "ExpectedBucketOwner": "111122223333"},
         )
 
+    def test_bucket_lookup_with_object_parameters_uses_bucket_listing(self):
+        # GH-1525: the parameters that HeadBucket does not send do not keep a
+        # bucket lookup from the cached bucket listing.
+        fs = self._make_fs()
+        requests = self._record_requests(
+            fs, responses={"list_buckets": lambda request: {"Buckets": [{"Name": "bucket"}]}}
+        )
+        fs.ls("")
+        requests.clear()
+
+        assert fs.info("s3://bucket", RequestPayer="requester")["name"] == "bucket"
+        assert fs.exists("s3://bucket", SSECustomerAlgorithm="AES256", SSECustomerKey="k" * 32)
+        assert requests == []
+
     @pytest.mark.parametrize(
         ("change", "cached"),
         [
             ("delete", False),
             ("write", False),
             ("invalidate", False),
+            # A listing stored meanwhile that does not list the object.
+            ("listed_missing", False),
             # An eviction of another bucket.
             ("other_bucket", True),
         ],
@@ -3722,6 +3758,10 @@ class TestS3FileSystem:
                 fs.pipe_file(path, b"aaaa")
             elif change == "invalidate":
                 fs.invalidate_cache(path)
+            elif change == "listed_missing":
+                del objects["dir/a"]
+                objects["dir/b"] = (1, '"b"')
+                assert fs.ls("s3://bucket/dir", refresh=True) == ["bucket/dir/b"]
             else:
                 fs.invalidate_cache("s3://other/dir/a")
             return response
@@ -3750,6 +3790,30 @@ class TestS3FileSystem:
         requests.clear()
         fs.ls("s3://bucket/dir")
         assert [name for name, _ in requests] == ["list_objects_v2"]
+
+    def test_result_answered_before_an_eviction_changes_nothing(self):
+        # GH-1525: a listing whose request was answered before a write does
+        # not evict the lookup that a later request made of the written
+        # object.
+        fs = self._make_fs()
+        objects = {"dir/a": (1, '"a"')}
+        responses = self._store_responses(objects)
+        list_objects_v2 = responses["list_objects_v2"]
+        requests = self._record_requests(fs, responses=responses)
+
+        def answered_then_written(request):
+            responses["list_objects_v2"] = list_objects_v2
+            response = list_objects_v2(request)
+            fs.pipe_file("s3://bucket/dir/a", b"aaaa")
+            objects["dir/a"] = (4, '"a2"')
+            assert fs.info("s3://bucket/dir/a").size == 4
+            return response
+
+        responses["list_objects_v2"] = answered_then_written
+        fs.ls("s3://bucket/dir")
+        requests.clear()
+        assert fs.info("s3://bucket/dir/a").size == 4
+        assert requests == []
 
     def test_rmdir_deletes_bucket(self):
         fs = self._make_fs()
