@@ -57,6 +57,7 @@ from tests.pyathena.util import (
     connect,
     interrupt_start_waits,
     placeholder_connection,
+    query_results_response,
     started_queries,
     succeeded_query_execution,
     succeeded_query_execution_data,
@@ -396,6 +397,14 @@ class TestCursor:
                 cursor._find_previous_query_id(query, None, cache_size=100)
                 == "query_id_awsdatacatalog"
             )
+        # A named catalog matches only itself, in any case.
+        with patch.object(
+            Cursor, "_list_query_executions", return_value=(None, [execution("finance")])
+        ):
+            cursor._catalog_name = "sales"
+            assert cursor._find_previous_query_id(query, None, cache_size=100) is None
+            cursor._catalog_name = "Finance"
+            assert cursor._find_previous_query_id(query, None, cache_size=100) == "query_id_finance"
         # GH-1604: a context without a catalog is AwsDataCatalog, as in Athena.
         with patch.object(Cursor, "_list_query_executions", return_value=(None, [execution(None)])):
             cursor._catalog_name = "AwsDataCatalog"
@@ -660,22 +669,45 @@ class TestCursor:
         [
             ("awsdatacatalog", {"Database": "this_schema"}),
             ("AwsDataCatalog", {"Database": "this_schema"}),
-            ("other_catalog", {"Database": "this_schema", "Catalog": "other_catalog"}),
+            ("Sales", {"Database": "this_schema", "Catalog": "Sales"}),
         ],
     )
     def test_execution_context_names_catalog_other_than_default(self, catalog_name, context):
         # GH-1604: with AwsDataCatalog named in the context, Athena stores a run
-        # of spaces in a Hive DDL string literal as one space.
-        connection = placeholder_connection(catalog_name=catalog_name, schema_name="this_schema")
+        # of spaces in a Hive DDL string literal as one space. The cursor's
+        # catalog_name decides, and its catalog property reports the context.
+        execution = succeeded_query_execution_data("query-id", "SELECT 1", datetime.now(UTC))
+        execution.update(
+            QueryExecutionContext=context,
+            ResultConfiguration={"OutputLocation": "s3://bucket/path/query-id.csv"},
+        )
+        responses = {
+            "StartQueryExecution": {"QueryExecutionId": "query-id"},
+            "GetQueryExecution": {"QueryExecution": execution},
+            "GetQueryResults": query_results_response([("_col0", "integer")]),
+        }
+        connection = placeholder_connection(schema_name="this_schema")
         try:
-            with (
-                answered_requests(connection.client) as requests,
-                pytest.raises(OperationalError),
-            ):
-                connection.cursor().execute("SELECT 1")
+            with answered_requests(connection.client, responses) as requests:
+                cursor = connection.cursor(catalog_name=catalog_name)
+                cursor.execute("SELECT 1")
         finally:
             connection.close()
         assert dict(requests)["StartQueryExecution"]["QueryExecutionContext"] == context
+        assert cursor.catalog == context.get("Catalog")
+
+    @pytest.mark.parametrize("catalog_name", [None, ""])
+    def test_metadata_requests_name_default_catalog_without_catalog_name(self, catalog_name):
+        # GH-1604: no catalog_name means AwsDataCatalog, which GetTableMetadata
+        # requires by name.
+        connection = placeholder_connection(catalog_name=catalog_name)
+        responses = {"GetTableMetadata": {"TableMetadata": {"Name": "t"}}}
+        try:
+            with answered_requests(connection.client, responses) as requests:
+                connection.cursor().get_table_metadata("t", schema_name="this_schema")
+        finally:
+            connection.close()
+        assert dict(requests)["GetTableMetadata"]["CatalogName"] == "awsdatacatalog"
 
     def test_null_param(self, cursor):
         cursor.execute("SELECT %(param)s FROM one_row", {"param": None})

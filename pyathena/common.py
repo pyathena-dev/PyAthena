@@ -442,7 +442,7 @@ class BaseCursor(metaclass=ABCMeta):
         max_results: int | None = None,
     ) -> dict[str, Any]:
         request: dict[str, Any] = {
-            "CatalogName": catalog_name if catalog_name else self._catalog_name,
+            "CatalogName": catalog_name or self._catalog_name or _DEFAULT_CATALOG,
             "DatabaseName": schema_name if schema_name else self._schema_name,
             "MaxResults": max_results if max_results else self.LIST_TABLE_METADATA_MAX_RESULTS,
         }
@@ -464,7 +464,7 @@ class BaseCursor(metaclass=ABCMeta):
             The catalog name if the fallback is on, the catalog is Glue-backed and
             Glue is still reachable; otherwise None.
         """
-        catalog = catalog_name if catalog_name else self._catalog_name
+        catalog = catalog_name or self._catalog_name or _DEFAULT_CATALOG
         connection = self._connection
         if connection.glue_metadata_fallback and connection._glue.usable_for(catalog):
             return catalog
@@ -560,7 +560,7 @@ class BaseCursor(metaclass=ABCMeta):
         max_results: int | None = None,
     ):
         request: dict[str, Any] = {
-            "CatalogName": catalog_name if catalog_name else self._catalog_name,
+            "CatalogName": catalog_name or self._catalog_name or _DEFAULT_CATALOG,
             "MaxResults": max_results if max_results else self.LIST_DATABASES_MAX_RESULTS,
         }
         if next_token:
@@ -668,7 +668,7 @@ class BaseCursor(metaclass=ABCMeta):
         schema_name: str | None = None,
     ) -> dict[str, Any]:
         request: dict[str, Any] = {
-            "CatalogName": catalog_name if catalog_name else self._catalog_name,
+            "CatalogName": catalog_name or self._catalog_name or _DEFAULT_CATALOG,
             "DatabaseName": schema_name if schema_name else self._schema_name,
             "TableName": table_name,
         }
