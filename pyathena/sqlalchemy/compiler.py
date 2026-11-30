@@ -1278,41 +1278,54 @@ class AthenaStatementCompiler(SQLCompiler):
         element = table
         while isinstance(element, FromClauseAlias):
             element = element.element
-        if isinstance(element, TableClause) and self._TIME_TRAVEL_HINT_PATTERN.match(hint.upper()):
-            if element is table:
-                # Text that continues the table as visit_table() renders it
-                # with AS and a name, such as the alias that it generates, is
-                # split after the table. Other text, such as a name that a
-                # subclass hook rendered differently, keeps the default
-                # placement. A DML target and text without AS keep it without
-                # rendering the table again.
-                if iscrud or self._ALIAS_KEYWORD_PATTERN.search(sqltext) is None:
-                    return super().format_from_hint_text(sqltext, table, hint, iscrud)
-                try:
-                    prefix = SQLCompiler.visit_table(self, table, asfrom=True)
-                except Exception:
-                    # A table that only a subclass hook can render.
-                    return super().format_from_hint_text(sqltext, table, hint, iscrud)
-                suffix = sqltext.removeprefix(prefix)
-                split = (
-                    sqltext.startswith(prefix)
-                    and self._ALIAS_KEYWORD_PATTERN.match(suffix) is not None
-                )
-            else:
-                # SQLCompiler's own alias name, as visit_alias() rendered it,
-                # without what a subclass hook may append.
-                try:
-                    suffix = self.get_render_as_alias_suffix(
-                        SQLCompiler.visit_alias(self, table, ashint=True)
-                    )
-                except Exception:
-                    # An alias that only a subclass hook can render.
-                    return super().format_from_hint_text(sqltext, table, hint, iscrud)
-                prefix = sqltext.removesuffix(suffix)
-                split = sqltext.endswith(suffix)
-            if split:
+        if (
+            isinstance(element, TableClause)
+            # A DML target table has no generated alias, and its text may end
+            # with what a subclass hook appended.
+            and not (element is table and iscrud)
+            and self._TIME_TRAVEL_HINT_PATTERN.match(hint.upper())
+        ):
+            try:
+                parts = self._split_alias(sqltext, table, element is table)
+            except Exception:
+                # A table or an alias that only a subclass hook can render.
+                parts = None
+            if parts is not None:
+                prefix, suffix = parts
                 return super().format_from_hint_text(prefix, table, hint, iscrud) + suffix
         return super().format_from_hint_text(sqltext, table, hint, iscrud)
+
+    def _split_alias(self, sqltext, table, is_table):
+        """Split the rendered text of a FROM element before its alias.
+
+        For an alias, the suffix is SQLCompiler's own alias name, as
+        ``visit_alias()`` rendered it, without what a subclass hook may append.
+        For a table, the text must continue the table as ``visit_table()``
+        renders it with AS and a name, such as the alias that it generates;
+        other text, such as a name that a subclass hook rendered differently,
+        does not split, and text without AS does not render the table again.
+
+        Args:
+            sqltext: The rendered FROM element.
+            table: The table or alias that the hint applies to.
+            is_table: Whether ``table`` is a table rather than an alias.
+
+        Returns:
+            The text before the alias and the alias suffix, or ``None`` when the
+            text does not split.
+        """
+        if is_table:
+            if self._ALIAS_KEYWORD_PATTERN.search(sqltext) is None:
+                return None
+            prefix = SQLCompiler.visit_table(self, table, asfrom=True)
+            suffix = sqltext.removeprefix(prefix)
+            if sqltext.startswith(prefix) and self._ALIAS_KEYWORD_PATTERN.match(suffix):
+                return prefix, suffix
+            return None
+        suffix = self.get_render_as_alias_suffix(SQLCompiler.visit_alias(self, table, ashint=True))
+        if sqltext.endswith(suffix):
+            return sqltext.removesuffix(suffix), suffix
+        return None
 
 
 class AthenaDDLCompiler(DDLCompiler):
