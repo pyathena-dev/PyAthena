@@ -3113,23 +3113,24 @@ class TestAioS3FileSystem:
         not hasattr(asyncio, "eager_task_factory"), reason="eager tasks need Python 3.12"
     )
     @pytest.mark.parametrize(
-        ("failing", "expected"),
+        ("failing", "started", "read"),
         [
             # The first call fails as it is created: no other call starts.
-            ("bucket/a", ["bucket/a"]),
+            ("bucket/a", ["bucket/a"], ["bucket/a"]),
             # The second fails as it is created, while the first waits to
             # read: the first is stopped before it reads.
-            ("bucket/b", ["bucket/b"]),
+            ("bucket/b", ["bucket/a", "bucket/b"], ["bucket/b"]),
         ],
     )
-    async def test_batch_failure_with_eager_tasks(self, failing, expected):
+    async def test_batch_failure_with_eager_tasks(self, failing, started, read):
         # GH-1456: with an eager task factory, a call that fails as its task
         # is created starts no further call, and the running ones take no
         # further step.
         fs = AioS3FileSystem(client=mock_client(), skip_instance_cache=True)
-        reads = []
+        calls, reads = [], []
 
         async def cat_file(path, start=None, end=None, **kwargs):
+            calls.append(path)
             if path != failing:
                 await asyncio.sleep(0)
             reads.append(path)
@@ -3143,10 +3144,46 @@ class TestAioS3FileSystem:
         loop.set_task_factory(asyncio.eager_task_factory)
         try:
             with pytest.raises(PermissionError):
-                await fs._cat_ranges(["bucket/a", "bucket/b"], 0, 1, on_error="raise", batch_size=2)
+                await await_bounded(
+                    fs._cat_ranges(["bucket/a", "bucket/b"], 0, 1, on_error="raise", batch_size=2)
+                )
         finally:
             loop.set_task_factory(factory)
-        assert reads == expected
+        assert calls == started
+        assert reads == read
+
+    @pytest.mark.asyncio
+    @pytest.mark.skipif(
+        not hasattr(asyncio, "eager_task_factory"), reason="eager tasks need Python 3.12"
+    )
+    async def test_batch_failure_during_yield_with_eager_tasks(self):
+        # GH-1456: with an eager task factory, a call that fails while the
+        # batch yields after another has ended as it was created stops the
+        # batch before the next call starts.
+        fs = AioS3FileSystem(client=mock_client(), skip_instance_cache=True)
+        calls = []
+
+        async def cat_file(path, start=None, end=None, **kwargs):
+            calls.append(path)
+            if path == "bucket/a":
+                await asyncio.sleep(0)
+                raise PermissionError(path)
+            return b"x"
+
+        fs._cat_file = cat_file
+        loop = asyncio.get_running_loop()
+        factory = loop.get_task_factory()
+        loop.set_task_factory(asyncio.eager_task_factory)
+        try:
+            with pytest.raises(PermissionError):
+                await await_bounded(
+                    fs._cat_ranges(
+                        ["bucket/a", "bucket/b", "bucket/c"], 0, 1, on_error="raise", batch_size=2
+                    )
+                )
+        finally:
+            loop.set_task_factory(factory)
+        assert calls == ["bucket/a", "bucket/b"]
 
     @pytest.mark.asyncio
     @pytest.mark.skipif(
@@ -3155,28 +3192,39 @@ class TestAioS3FileSystem:
     async def test_batch_cancelled_by_callback_with_eager_tasks(self, tmp_path):
         # GH-1456: with an eager task factory, a cancellation of the batch that
         # a callback requests as a transfer ends is delivered before another
-        # transfer starts.
+        # transfer starts, and counts as the first cancellation of the batch:
+        # it waits for a running transfer, and a second cancellation stops
+        # that wait.
         fs = AioS3FileSystem(client=mock_client(), skip_instance_cache=True)
         batches, uploads = [], []
+        stopping, release = asyncio.Event(), asyncio.Event()
 
         async def put_file(lpath, rpath, **kwargs):
             uploads.append(rpath)
+            if rpath.endswith("/a"):
+                try:
+                    await asyncio.sleep(EVENT_TIMEOUT)
+                except asyncio.CancelledError:
+                    stopping.set()
+                    await release.wait()
+                    raise
 
         class Cancelling(Callback):
             def relative_update(self, inc=1):
-                batches[0].cancel()
+                if not stopping.is_set():
+                    batches[0].cancel()
 
         async def batch():
             batches.append(asyncio.current_task())
             await fs._put(
-                [str(tmp_path / "a"), str(tmp_path / "b")],
-                ["s3://bucket/a", "s3://bucket/b"],
+                [str(tmp_path / name) for name in ("a", "b", "c")],
+                [f"s3://bucket/{name}" for name in ("a", "b", "c")],
                 callback=Cancelling(),
-                batch_size=1,
+                batch_size=2,
             )
 
         fs._put_file = put_file
-        for name in ("a", "b"):
+        for name in ("a", "b", "c"):
             (tmp_path / name).write_bytes(b"x")
         loop = asyncio.get_running_loop()
         factory = loop.get_task_factory()
@@ -3185,11 +3233,14 @@ class TestAioS3FileSystem:
         loop.set_task_factory(asyncio.eager_task_factory)
         try:
             task = loop.create_task(batch())
+            await await_bounded(stopping.wait())
+            assert task.cancel()
             with pytest.raises(asyncio.CancelledError):
                 await await_bounded(task)
         finally:
+            release.set()
             loop.set_task_factory(factory)
-        assert uploads == ["bucket/a"]
+        assert uploads == ["bucket/a", "bucket/b"]
 
     @pytest.mark.asyncio
     async def test_transfer_arguments_reach_the_calls(self, tmp_path):

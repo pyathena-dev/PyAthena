@@ -739,7 +739,8 @@ class AioS3FileSystem(AsyncFileSystem):
         with ``asyncio.run()`` cancels every task, so that their own waits
         are not stopped, and is raised once they have ended. A cancellation
         during the wait after a failure is raised in its place once the
-        tasks have ended. A second cancellation of the batch stops the wait.
+        tasks have ended. A second cancellation that reaches the batch stops
+        the wait; asyncio delivers cancellations requested together as one.
         The outcomes are dropped when the batch fails, so that the error does
         not keep them, such as the bodies of reads.
 
@@ -786,28 +787,16 @@ class AioS3FileSystem(AsyncFileSystem):
         error: BaseException | None = None
         # The cancellations of the batch itself.
         cancellations = 0
+        # Whether the batch has yielded since it last took tasks that had
+        # ended without a wait.
+        yielded = True
         index = 0
         try:
-            while running or index < len(items):
-                while index < len(items) and len(running) < concurrency:
-                    task = asyncio.ensure_future(fn(items[index]))
-                    running[task] = index
-                    index += 1
-                    if task.done():
-                        # Ended as it was created, as with an eager task
-                        # factory: taken before another task starts.
-                        break
-                # The tasks that have ended are taken before the event loop
-                # runs the others again, so that a failure among them stops
-                # the others before their next step.
+            while True:
+                # The tasks that have ended are taken before another task
+                # starts or the event loop runs the others again, so that a
+                # failure among them stops the others first.
                 done = {t for t in running if t.done()}
-                waited = not done
-                if waited:
-                    try:
-                        done = (await asyncio.wait(running, return_when=asyncio.FIRST_COMPLETED))[0]
-                    except asyncio.CancelledError:
-                        cancellations += 1
-                        raise
                 for task in sorted(done, key=running.__getitem__):
                     if task.cancelled():
                         # Raises the cancellation of the task, with its message.
@@ -821,16 +810,37 @@ class AioS3FileSystem(AsyncFileSystem):
                     ):
                         raise error
                     outcomes[running.pop(task)] = task.result() if error is None else error
-                if not waited and (running or index < len(items)):
-                    # A round that took ended tasks without waiting yields
-                    # once, so that a cancellation of the batch requested
-                    # meanwhile, such as by a callback, is delivered before
-                    # another task starts.
+                if not running and index >= len(items):
+                    break
+                if not yielded:
+                    # The tasks just taken had ended without a wait, as with
+                    # an eager task factory. The batch yields once before
+                    # another task starts, so that a cancellation of the batch
+                    # requested meanwhile, such as by a callback, is
+                    # delivered, and takes the tasks that end meanwhile.
                     try:
                         await asyncio.sleep(0)
                     except asyncio.CancelledError:
                         cancellations += 1
                         raise
+                    yielded = True
+                    continue
+                while index < len(items) and len(running) < concurrency:
+                    task = asyncio.ensure_future(fn(items[index]))
+                    running[task] = index
+                    index += 1
+                    if task.done():
+                        # Ended as it was created, as with an eager task
+                        # factory: taken before another task starts.
+                        break
+                if any(t.done() for t in running):
+                    yielded = False
+                    continue
+                try:
+                    await asyncio.wait(running, return_when=asyncio.FIRST_COMPLETED)
+                except asyncio.CancelledError:
+                    cancellations += 1
+                    raise
         except BaseException as failure:
             # The error keeps this frame in its traceback, so it drops what
             # holds the outcomes, such as the bodies of reads.
