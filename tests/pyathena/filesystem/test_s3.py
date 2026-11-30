@@ -3487,6 +3487,31 @@ class TestS3FileSystem:
                 ("complete_multipart_upload", None),
             ]
 
+    def test_pipe_file_buffered_block_size(self):
+        # GH-1592: the block size of the call is that of the file that
+        # uploads larger data, not the default of the filesystem. Data larger
+        # than the block size but not than the default is uploaded in parts.
+        fs = S3FileSystem(
+            key="dummy",
+            secret="dummy",
+            region_name="us-east-1",
+            default_block_size=2 * S3Core.MULTIPART_UPLOAD_MIN_PART_SIZE,
+            skip_instance_cache=True,
+        )
+        _, requests = serve_s3_keys(fs, set())
+
+        fs.pipe_file(
+            "s3://bucket/key",
+            b"x" * (S3Core.MULTIPART_UPLOAD_MIN_PART_SIZE + 1),
+            block_size=S3Core.MULTIPART_UPLOAD_MIN_PART_SIZE,
+        )
+
+        assert [n for n, _ in requests] == [
+            "create_multipart_upload",
+            "upload_part",
+            "complete_multipart_upload",
+        ]
+
     def test_put_file_open_parameters(self, tmp_path):
         # GH-969: the open() parameters of put_file() go to open(), and the
         # other parameters, also in s3_additional_kwargs, to S3.
@@ -5787,10 +5812,12 @@ class TestS3FileSystem:
         # A non-contiguous memoryview within the block size, 4 items of 2
         # bytes here, is uploaded with PutObject.
         fs = self._make_fs()
+        # A block size of 8 bytes is valid for this core.
+        fs.core.MULTIPART_UPLOAD_MIN_PART_SIZE = 8
         fs.core.put_object = mock.MagicMock()
         value = memoryview(b"ab" * 8).cast("H")[::2]
 
-        fs.pipe_file("s3://bucket/key", value)
+        fs.pipe_file("s3://bucket/key", value, block_size=8)
 
         fs.core.put_object.assert_called_once_with(S3Path("bucket", "key"), b"ab" * 4)
 

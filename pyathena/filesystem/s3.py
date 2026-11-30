@@ -4502,7 +4502,8 @@ class S3FileSystem(AbstractFileSystem):
                 the filesystem if none is given, is not valid for a write
                 with ``open()`` (see ``S3Core.check_block_size``), or if the
                 file takes more than ``S3Core.MULTIPART_UPLOAD_MAX_PARTS``
-                blocks. Raised before any request.
+                blocks. Raised before any request, with the size of the file
+                when the upload starts.
 
         Note:
             Directories are not supported for upload. If lpath is a directory,
