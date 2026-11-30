@@ -124,12 +124,12 @@ fs.get("s3://YOUR_S3_BUCKET/path/to/", "local/dir/", recursive=True, batch_size=
 and with `-1`, it is the filesystem's `max_workers`. The transfers of a batch run in
 threads of their own. With several transfers at once, each object sends at most
 `max(1, max_workers // n)` range reads, parts, or part copies at once, `n` being the
-smaller of `batch_size` and the number of objects, so that a batch keeps about
-`max_workers` requests in the request pool and as many parts in memory; a smaller
-`max_workers` given to the method is kept. A single object keeps the filesystem's
-`max_workers`. `cat`, `cat_ranges`, and a small `pipe` send their single request from the
-transfer's thread, so a `batch_size` larger than `max_workers` sends that many requests
-at once.
+smaller of `batch_size` and the number of paired paths (for `put`, of the local files),
+so that a batch keeps about `max_workers` requests in the request pool and as many parts
+in memory; a smaller positive `max_workers` given to the method is kept. A single paired
+path keeps the filesystem's `max_workers` by default. `cat`, `cat_ranges`, and a small `pipe` send their
+single request from the transfer's thread, so a `batch_size` larger than `max_workers`
+sends that many requests at once.
 As with fsspec's `AsyncFileSystem`, the mapping of `pipe` may be any object other than a
 string with an `items()` method, such as a `dict` or a `types.MappingProxyType`, and the
 starts and ends of `cat_ranges` may be lists, tuples, or other sequences with one offset
@@ -230,8 +230,11 @@ raises its error instead of uploading the rest of the data, and aborts the multi
 upload after the parts being uploaded or copied finish. A part that fails after the last
 write raises its error at the next write, when the file is closed, or when the
 transaction commits, and the multipart upload is aborted.
-`max_workers` is an argument of `S3FileSystem`, `AioS3FileSystem`, `open`, `put`, and
-`pipe`.
+`max_workers` is an argument of `S3FileSystem`, `AioS3FileSystem`, `open`, and the
+transfer methods, such as `get`, `put`, `pipe`, `cp`, and `mv`. `open`, `get_file`,
+`put_file`, and `pipe_file` raise `ValueError` for a `max_workers` that is not positive
+when they transfer a file, whatever its size, before transferring anything; `get`,
+`put`, and `pipe` take 0 for the default, as `None`.
 
 The requests that the files and operations of a filesystem run in parallel (range
 reads, parts, part copies, the ACLs of a recursive `chmod`, the DeleteObjects batches of
@@ -349,7 +352,12 @@ limit raises `ValueError` and aborts its multipart upload. Multipart copies with
 use parts large enough to stay within the limit.
 
 `cp` copies an object larger than 5 GiB with a multipart upload instead of a single
-CopyObject request, with the same result as CopyObject. If HeadObject reports a size
+CopyObject request, with the same result as CopyObject. Its `block_size` (5 GiB by
+default) is the target size of the copied parts (see `part_ranges()` below), and its
+`max_workers` the number of part copies at once; 0 or `None` selects the default. Once
+they have paired a source with a destination, including a directory that they skip,
+`cp` and `mv` raise `ValueError` for a `block_size` outside 5 MiB to 5 GiB or a negative
+`max_workers` before copying anything, whatever the size of the source. If HeadObject reports a size
 of at most 5 GiB when the copy starts, for example because the size that `cp` found
 came from a cached listing, the object is copied with CopyObject instead. If CopyObject
 rejects a source with `InvalidRequest` because it has grown past 5 GiB since its size

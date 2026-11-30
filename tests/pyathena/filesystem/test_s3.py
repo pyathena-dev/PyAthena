@@ -7322,6 +7322,76 @@ class TestS3FileSystem:
             write(mode="create", **kwargs)
         assert requests == []
 
+    @pytest.mark.parametrize("max_workers", [0, -1])
+    def test_pipe_file_invalid_max_workers(self, max_workers):
+        # GH-1619: max_workers is checked before any request, including the
+        # lookup of mode="create", as open() checks it, also for data that
+        # one PutObject writes, which used to ignore it.
+        fs = self._make_fs()
+        requests = self._record_requests(fs, exists=False)
+
+        with pytest.raises(ValueError, match="max_workers must be greater than 0"):
+            fs.pipe_file("s3://bucket/key", b"abc", mode="create", max_workers=max_workers)
+        assert requests == []
+
+    def test_pipe_max_workers_zero(self):
+        # GH-1619: pipe() of a single path takes a max_workers of 0 for the
+        # default, as with a mapping and AioS3FileSystem. It used to reach
+        # pipe_file(), which rejects it.
+        fs = self._make_fs()
+        requests = self._record_requests(fs)
+
+        fs.pipe("s3://bucket/key", b"x" * (fs.default_block_size + 1), max_workers=0)
+
+        assert [n for n, _ in requests] == [
+            "create_multipart_upload",
+            "upload_part",
+            "complete_multipart_upload",
+        ]
+
+    @pytest.mark.parametrize(
+        ("kwargs", "match"),
+        [
+            pytest.param(
+                {"block_size": -1}, "Block size must be between", id="block_size-negative"
+            ),
+            pytest.param(
+                {"block_size": S3Core.MULTIPART_UPLOAD_MIN_PART_SIZE - 1},
+                "Block size must be between",
+                id="block_size-below_min",
+            ),
+            pytest.param(
+                {"block_size": S3Core.MULTIPART_UPLOAD_MAX_PART_SIZE + 1},
+                "Block size must be between",
+                id="block_size-above_max",
+            ),
+            pytest.param(
+                {"max_workers": -1}, "max_workers must not be negative", id="max_workers-negative"
+            ),
+        ],
+    )
+    def test_cp_file_invalid_multipart_options(self, kwargs, match):
+        # GH-1619: the options of a multipart copy are checked before any
+        # request, also for a source that one CopyObject copies, which used
+        # to ignore them.
+        fs = self._make_fs()
+        requests = self._record_requests(fs)
+
+        with pytest.raises(ValueError, match=match):
+            fs.cp_file("s3://bucket/src", "s3://bucket/dst", **kwargs)
+        assert requests == []
+
+    @pytest.mark.parametrize("kwargs", [{"block_size": 0}, {"max_workers": 0}])
+    def test_cp_file_falsy_multipart_options(self, kwargs):
+        # GH-1619: 0 selects the default of a multipart copy option, as None
+        # does, also for a source that one CopyObject copies.
+        fs = self._make_fs()
+        requests = self._record_requests(fs)
+
+        fs.cp_file("s3://bucket/src", "s3://bucket/dst", **kwargs)
+
+        assert [n for n, _ in requests] == ["head_object", "copy_object"]
+
     def test_open_max_workers(self):
         # GH-1158: a file opened without max_workers takes the default of the
         # filesystem, which a write compares with its parts in flight.

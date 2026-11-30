@@ -2956,7 +2956,9 @@ class S3FileSystem(AbstractFileSystem):
                 which is checked before anything is copied. A source without
                 an object at its key, such as a directory, writes no
                 destination and does not conflict. Also if ``batch_size`` is
-                neither positive, -1, nor None.
+                neither positive, -1, nor None, or if ``block_size`` or
+                ``max_workers`` is invalid (see :meth:`cp_file`) and a source
+                is paired, which is raised before anything is copied.
             FileNotFoundError: If a source does not exist, once the running
                 copies have ended; nothing is deleted.
             OSError: If bucket versioning cannot be read.
@@ -3212,7 +3214,10 @@ class S3FileSystem(AbstractFileSystem):
             ValueError: If two sources have the same destination, or a
                 destination is another source, except for a source without an
                 object at its key, such as a directory, which is not copied.
-                Also if ``batch_size`` is neither positive, -1, nor None.
+                Also if ``batch_size`` is neither positive, -1, nor None, or
+                if ``block_size`` or ``max_workers`` is invalid (see
+                :meth:`cp_file`) and a source is paired, which is raised
+                before anything is copied.
             OSError: If bucket versioning cannot be read for the checks.
         """
         path1, path2 = self._stringify_paths(path1), self._stringify_paths(path2)
@@ -3626,7 +3631,8 @@ class S3FileSystem(AbstractFileSystem):
             on_error: Unused parameter for fsspec compatibility.
             **kwargs: Additional S3 copy parameters (e.g., metadata, storage
                 class). The ``block_size`` and ``max_workers`` parameters
-                control a multipart copy and are not sent to S3. The lookup
+                control a multipart copy and are not sent to S3; 0 or None
+                selects their defaults. The lookup
                 of the source receives ``RequestPayer``, and the source's
                 expected bucket owner and SSE-C parameters under the names of
                 the requests that read it (see
@@ -3634,7 +3640,10 @@ class S3FileSystem(AbstractFileSystem):
 
         Raises:
             ValueError: If trying to copy to a versioned file or copy buckets,
-                or if a directive of a multipart copy has an invalid value.
+                if a directive of a multipart copy has an invalid value, or,
+                before any request and whatever the size of the source, if
+                ``block_size`` is outside the part size limits (see
+                ``S3Core.check_block_size``) or ``max_workers`` is negative.
 
         Note:
             Uses multipart copy for objects larger than the maximum part size
@@ -3664,7 +3673,7 @@ class S3FileSystem(AbstractFileSystem):
             object was copied.
 
         Raises:
-            ValueError: If trying to copy to a versioned file or copy buckets.
+            ValueError: As in :meth:`cp_file`.
         """
         # Parameters of the multipart copy, not of the S3 requests.
         block_size = kwargs.pop("block_size", None)
@@ -3675,6 +3684,12 @@ class S3FileSystem(AbstractFileSystem):
             raise ValueError("Cannot copy to a versioned file.")
         if not source.key or not destination.key:
             raise ValueError("Cannot copy buckets.")
+        # Checked whatever the size of the source; falsy values select the
+        # defaults.
+        if block_size:
+            self.core.check_block_size(block_size)
+        if max_workers is not None and max_workers < 0:
+            raise ValueError("max_workers must not be negative")
 
         # A stopped copy sends nothing, also not the lookup of its source.
         raise_if_stopped(f"copy {source.uri} to {destination.uri}")
@@ -3951,7 +3966,9 @@ class S3FileSystem(AbstractFileSystem):
                 mapping.
             batch_size: Number of writes to run at the same time, as in
                 ``copy()``.
-            **kwargs: Additional parameters passed to ``pipe_file()``.
+            **kwargs: Additional parameters passed to ``pipe_file()``. A
+                ``max_workers`` of 0 or None selects the default, for a single
+                path as for a mapping.
 
         Raises:
             ValueError: If ``path`` is neither a path nor a mapping, two paths
@@ -3960,14 +3977,14 @@ class S3FileSystem(AbstractFileSystem):
         """
         limit = self._batch_limit(batch_size)
         items, mapping = self._pipe_items(path, value)
+        concurrency = min(limit, len(items))
+        call_kwargs = self._batch_kwargs(concurrency, kwargs)
         if not mapping:
             # A single path, which is written without a batch.
-            self.pipe_file(self._strip_protocol(items[0][0]), value, **kwargs)
+            self.pipe_file(self._strip_protocol(items[0][0]), value, **call_kwargs)
             return
         if not items:
             return
-        concurrency = min(limit, len(items))
-        call_kwargs = self._batch_kwargs(concurrency, kwargs)
 
         def pipe_item(item: tuple[str, Any]) -> None:
             """Write a value.
@@ -4049,7 +4066,8 @@ class S3FileSystem(AbstractFileSystem):
                 version, if the compression is not supported, if the block
                 size, or the ``default_block_size`` of the filesystem if none
                 is given, is not valid for a write with ``open()`` (see
-                ``S3Core.check_block_size``), or if the data takes more than
+                ``S3Core.check_block_size``), if ``max_workers`` is given and
+                not positive, or if the data takes more than
                 ``S3Core.MULTIPART_UPLOAD_MAX_PARTS`` blocks. Raised before
                 any request.
         """
@@ -4112,6 +4130,10 @@ class S3FileSystem(AbstractFileSystem):
         path = self._strip_protocol(path)
         compression = get_compression(path, kwargs.pop("compression", None))
         block_size = self._write_block_size(kwargs.pop("block_size", None))
+        max_workers = kwargs.get("max_workers")
+        if max_workers is not None and max_workers <= 0:
+            # As open() checks it, also when no file is opened.
+            raise ValueError("max_workers must be greater than 0")
         if compression is not None:
             # Compressed up front, so that every path uploads the compressed
             # bytes, and open() returns the file instead of a wrapper.

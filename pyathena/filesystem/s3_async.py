@@ -1527,7 +1527,7 @@ class AioS3FileSystem(AsyncFileSystem):
                 :meth:`S3FileSystem.cp_file`.
 
         Raises:
-            ValueError: If trying to copy to a versioned file or copy buckets.
+            ValueError: As in :meth:`S3FileSystem.cp_file`.
         """
         await self._copy_file(
             path1 if isinstance(path1, S3Path) else stringify_path(path1),
@@ -1562,7 +1562,7 @@ class AioS3FileSystem(AsyncFileSystem):
             object was copied.
 
         Raises:
-            ValueError: If trying to copy to a versioned file or copy buckets.
+            ValueError: As in :meth:`S3FileSystem.cp_file`.
         """
         return await self._thread_pool.run(self._sync_fs._copy_file, path1, path2, **kwargs)
 
