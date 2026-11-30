@@ -9,20 +9,395 @@
 
 from __future__ import annotations
 
+import bisect
 import contextlib
 import hashlib
 import time
 import weakref
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from typing import TYPE_CHECKING, Any, ClassVar, cast
 
 from pyathena.filesystem.s3_object import S3ObjectType
 from pyathena.filesystem.s3_path import S3Path
+from pyathena.filesystem.util import override
 
 if TYPE_CHECKING:
     from fsspec.dircache import DirCache
 
     from pyathena.filesystem.s3_object import S3Object
+
+# What an observation tells of a file: its entry, that it is missing, or
+# nothing.
+_MISSING: Any = object()
+_UNKNOWN: Any = object()
+
+
+class _ListingIndex:
+    """The entries of a listing by name, and their names in order.
+
+    Attributes:
+        files: The file entries by name; the first one of a name.
+        directories: The names of the directory entries.
+    """
+
+    __slots__ = ("_directory_names", "_file_names", "directories", "files")
+
+    def __init__(self, entries: list[S3Object]) -> None:
+        """Index the entries of a listing.
+
+        Args:
+            entries: The listed directories and files, in any order, such as
+                the unsorted listing of a directory bucket.
+        """
+        self.files: dict[str, S3Object] = {}
+        self.directories: set[str] = set()
+        for entry in entries:
+            name = entry["name"]
+            if entry.get("type") == S3ObjectType.S3_OBJECT_TYPE_DIRECTORY:
+                self.directories.add(name)
+            else:
+                self.files.setdefault(name, entry)
+        self._file_names = sorted(self.files)
+        self._directory_names = sorted(self.directories)
+
+    def file_names_below(self, prefix: str) -> Iterator[str]:
+        """Iterate the names of the files that start with a prefix.
+
+        Args:
+            prefix: The prefix, such as the name of a directory and ``/``.
+
+        Yields:
+            The names, in order.
+        """
+        yield from self._below(self._file_names, prefix)
+
+    def directory_names_below(self, prefix: str) -> Iterator[str]:
+        """Iterate the names of the directories that start with a prefix.
+
+        Args:
+            prefix: The prefix, such as the name of a directory and ``/``.
+
+        Yields:
+            The names, in order.
+        """
+        yield from self._below(self._directory_names, prefix)
+
+    def has_file_below(self, prefix: str) -> bool:
+        """Tell whether the name of a file starts with a prefix.
+
+        Args:
+            prefix: The prefix, such as the name of a directory and ``/``.
+
+        Returns:
+            True if a listed file is named with the prefix.
+        """
+        return next(self.file_names_below(prefix), None) is not None
+
+    @staticmethod
+    def _below(names: list[str], prefix: str) -> Iterator[str]:
+        """Iterate the names of a sorted list that start with a prefix.
+
+        Args:
+            names: The sorted names.
+            prefix: The prefix.
+
+        Yields:
+            The names that start with the prefix, in order.
+        """
+        for name in names[bisect.bisect_left(names, prefix) :]:
+            if not name.startswith(prefix):
+                return
+            yield name
+
+
+class _Listing(list["S3Object"]):
+    """A cached listing, which indexes its entries when it is first compared.
+
+    The cache never changes a stored listing (see :class:`S3ListingCache`),
+    so the index stays valid as long as the listing.
+    """
+
+    __slots__ = ("_index",)
+
+    def __init__(self, entries: list[S3Object]) -> None:
+        """Create the listing of entries.
+
+        Args:
+            entries: The listed directories and files.
+        """
+        super().__init__(entries)
+        self._index: _ListingIndex | None = None
+
+    @staticmethod
+    def index_of(entries: list[S3Object]) -> _ListingIndex:
+        """Return the index of a listing, built once for a cached listing.
+
+        Args:
+            entries: The listing, which can be a plain list, such as one
+                assigned to the ``dircache`` directly; that one is indexed on
+                each call.
+
+        Returns:
+            The index of the entries.
+        """
+        if not isinstance(entries, _Listing):
+            return _ListingIndex(entries)
+        if entries._index is None:
+            entries._index = _ListingIndex(entries)
+        return entries._index
+
+
+class _Observation:
+    """What a fresh result shows of the keys, compared with the cached entries.
+
+    A file is described by its entry, as missing, or not at all
+    (``_UNKNOWN``), and a directory, a name that keys start with followed by
+    ``/``, as having keys (True), as having none (False), or not at all
+    (None). Names are compared as strings, cut at slashes without parsing
+    them, as listings name the entries.
+
+    Attributes:
+        name: The name of the file or the directory that the result
+            describes.
+        weak_directories: Whether the bucket is a directory bucket, whose
+            listings also show the key prefixes of the multipart uploads in
+            progress: a directory that its listings show may have no key, so
+            the directories that its listings show, or do not show, are not
+            compared.
+    """
+
+    __slots__ = ("name", "weak_directories")
+
+    def __init__(self, name: str) -> None:
+        """Create the observation of a name.
+
+        Args:
+            name: The name of the file or the directory, as listed.
+        """
+        self.name = name
+        self.weak_directories = S3Path(name.partition("/")[0]).is_directory_bucket
+
+    def file(self, name: str) -> Any:
+        """Tell what the result shows of a file.
+
+        Args:
+            name: The name of the file.
+
+        Returns:
+            Its entry, ``_MISSING``, or ``_UNKNOWN``.
+        """
+        return _UNKNOWN
+
+    def directory(self, name: str) -> bool | None:
+        """Tell what the result shows of a directory.
+
+        Args:
+            name: The name of the directory.
+
+        Returns:
+            True if it has keys, False if it has none, None if unknown.
+        """
+        return None
+
+    def listed_files(self, index: _ListingIndex) -> Iterator[str]:
+        """Iterate the files of a cached listing that the result may describe.
+
+        Args:
+            index: The index of the cached listing.
+
+        Yields:
+            The names of its files to compare.
+        """
+        return iter(())
+
+    def listed_directories(self, index: _ListingIndex) -> Iterator[str]:
+        """Iterate the directories of a cached listing that the result may show to have no keys.
+
+        Args:
+            index: The index of the cached listing.
+
+        Yields:
+            The names of its directories to compare.
+        """
+        return iter(())
+
+    def found(self, prefix: str) -> Iterator[tuple[str, bool]]:
+        """Iterate what the result shows to exist below a prefix.
+
+        Args:
+            prefix: The name of a directory and ``/``.
+
+        Yields:
+            The name and whether it is a file (True) or a directory (False).
+        """
+        return iter(())
+
+
+class _FoundObject(_Observation):
+    """An object found with HeadObject, as it currently is."""
+
+    __slots__ = ("entry",)
+
+    def __init__(self, name: str, entry: S3Object) -> None:
+        """Create the observation.
+
+        Args:
+            name: The name of the object.
+            entry: Its entry.
+        """
+        super().__init__(name)
+        self.entry = entry
+
+    @override
+    def file(self, name: str) -> Any:
+        return self.entry if name == self.name else _UNKNOWN
+
+    @override
+    def listed_files(self, index: _ListingIndex) -> Iterator[str]:
+        if self.name in index.files:
+            yield self.name
+
+    @override
+    def found(self, prefix: str) -> Iterator[tuple[str, bool]]:
+        if self.name.startswith(prefix):
+            yield self.name, True
+
+
+class _MissingObject(_Observation):
+    """An object found missing: it says nothing of the keys below its name and ``/``."""
+
+    __slots__ = ()
+
+    @override
+    def file(self, name: str) -> Any:
+        return _MISSING if name == self.name else _UNKNOWN
+
+    @override
+    def listed_files(self, index: _ListingIndex) -> Iterator[str]:
+        if self.name in index.files:
+            yield self.name
+
+
+class _FoundDirectory(_Observation):
+    """A key prefix found to have keys, such as by the prefix probe of ``info()``."""
+
+    __slots__ = ()
+
+    @override
+    def directory(self, name: str) -> bool | None:
+        return True if name == self.name else None
+
+    @override
+    def found(self, prefix: str) -> Iterator[tuple[str, bool]]:
+        if self.name.startswith(prefix):
+            yield self.name, False
+
+
+class _Listed(_Observation):
+    """A complete listing of a directory.
+
+    A listing with the delimiter ``/`` shows the files directly in the
+    directory and the directories below it that have keys, so that a
+    directory it does not show has none, while what lies in one that it
+    shows is unknown. A recursive listing shows every file below the
+    directory. A listing that shows nothing shows that the directory has no
+    keys.
+    """
+
+    __slots__ = ("_index", "delimiter", "entries", "prefix")
+
+    def __init__(self, name: str, delimiter: str, entries: _Listing) -> None:
+        """Create the observation.
+
+        Args:
+            name: The name of the directory or the bucket, as listed.
+            delimiter: The delimiter of the listing; ``""`` for a recursive
+                one.
+            entries: The listed directories and files.
+        """
+        super().__init__(name)
+        self.delimiter = delimiter
+        self.entries = entries
+        self.prefix = name + "/"
+        self._index: _ListingIndex | None = None
+
+    @property
+    def index(self) -> _ListingIndex:
+        """The index of the listing, built when it is first needed."""
+        if self._index is None:
+            self._index = _Listing.index_of(self.entries)
+        return self._index
+
+    def _child(self, name: str) -> str | None:
+        """Return the directory directly below the listed one that holds a name deeper in it.
+
+        Args:
+            name: A name below the listed directory.
+
+        Returns:
+            The name of the directory, or None if the name is directly in
+            the listed directory or the listing is recursive.
+        """
+        rest = name[len(self.prefix) :]
+        if self.delimiter and "/" in rest:
+            return self.prefix + rest.partition("/")[0]
+        return None
+
+    @override
+    def file(self, name: str) -> Any:
+        if not name.startswith(self.prefix):
+            return _UNKNOWN
+        child = self._child(name)
+        if child is None:
+            return self.index.files.get(name, _MISSING)
+        return _UNKNOWN if child in self.index.directories else _MISSING
+
+    @override
+    def directory(self, name: str) -> bool | None:
+        if name == self.name or self.name.startswith(name + "/"):
+            # The listed directory, and those above it, which hold its keys.
+            if self.entries:
+                return True
+            return False if name == self.name else None
+        if not name.startswith(self.prefix):
+            return None
+        if not self.delimiter:
+            return self.index.has_file_below(name + "/")
+        child = self._child(name)
+        if child is None:
+            return name in self.index.directories
+        return None if child in self.index.directories else False
+
+    @override
+    def listed_files(self, index: _ListingIndex) -> Iterator[str]:
+        return index.file_names_below(self.prefix)
+
+    @override
+    def listed_directories(self, index: _ListingIndex) -> Iterator[str]:
+        if self.name in index.directories:
+            yield self.name
+        yield from index.directory_names_below(self.prefix)
+
+    @override
+    def found(self, prefix: str) -> Iterator[tuple[str, bool]]:
+        if not self.entries:
+            return
+        if prefix.startswith(self.prefix):
+            names = prefix
+        elif self.prefix.startswith(prefix):
+            # A listing above the listed directory shows it, or a directory
+            # above it, unless the listed directory has only the prefixes of
+            # uploads of a directory bucket.
+            if not self.weak_directories or self.index.files:
+                yield self.name, False
+            names = self.prefix
+        else:
+            return
+        for name in self.index.file_names_below(names):
+            yield name, True
+        if not self.weak_directories:
+            for name in self.index.directory_names_below(names):
+                yield name, False
 
 
 class _Lookups(dict[tuple[tuple[str, Any], ...], tuple[float, "S3Object"]]):
@@ -56,12 +431,20 @@ class S3ListingCache:
     The ``use_listings_cache`` and ``listings_expiry_time`` of the
     ``DirCache`` apply. With ``max_paths``, an entry stays usable while it is
     among the ``max_paths`` + 1 entries that were stored or read last. A
-    lookup of a path that has no entry, or a scan of the entries of a
-    bucket, does not count. Reading an entry that has left them counts, as
+    lookup of a path that has no entry, or a scan or comparison of the
+    entries, does not count. Reading an entry that has left them counts, as
     in fsspec, since the ``DirCache`` keeps it until it is read; that read
     finds nothing and can push out another entry. The cache returns the
     stored entries without copying them, so callers must not change them,
     and copy those that they return.
+
+    A fresh result removes the cached entries that describe a key or a
+    directory differently from it, as far as both describe it: the lookups
+    of the same path with other lookup parameters, the lookups and the
+    listings of the paths below a listed directory, and the listings of the
+    directories above. A file is compared by its ``etag``, ``size`` and
+    ``version_id``, each where both entries have it. The lookups of explicit
+    versions describe no current object and are compared with none.
 
     The cache also keeps, outside the ``DirCache``, a weak reference to the
     current dictionary of lookups with parameters of each lookup key, and
@@ -69,8 +452,9 @@ class S3ListingCache:
     invalidation through this cache drops the reference, so a lookup that
     starts after it returns does not return a result with parameters cached
     before it, even if a lookup that was running stores the dictionary
-    again. The cache adds no lock. A lookup whose request was answered
-    before a write can still cache its own answer after the invalidation.
+    again. It also counts the removals of each bucket (see
+    :meth:`generation`), so that a result whose request started before a
+    removal of its bucket is not cached. The cache adds no lock.
 
     Attributes:
         dircache: The ``DirCache`` that stores the entries, which the
@@ -85,7 +469,7 @@ class S3ListingCache:
     # string, can equal.
     VERSION_KEY: ClassVar[str] = "versionId"
 
-    __slots__ = ("_lookups", "dircache")
+    __slots__ = ("_cleared", "_generations", "_lookups", "dircache")
 
     def __init__(self, dircache: DirCache) -> None:
         """Create a cache that stores its entries in a ``DirCache``.
@@ -104,6 +488,65 @@ class S3ListingCache:
         self._lookups: weakref.WeakValueDictionary[str | tuple[str, str, str], _Lookups] = (
             weakref.WeakValueDictionary()
         )
+        # The number of removals of each bucket, by bucket name ("" for the
+        # bucket listing), and of clear() calls (see generation()).
+        self._generations: dict[str, int] = {}
+        self._cleared = 0
+
+    def generation(self, bucket: str) -> tuple[int, int]:
+        """Return the generation of the cached entries of a bucket, taken before a request.
+
+        Any removal of a cached entry of the bucket, of an entry found
+        missing or contradicted by a fresh result, or of an invalidation,
+        changes it, also when nothing was cached. A result stored with the
+        generation taken before its request (``since``) is not kept if the
+        generation has changed by the time it is stored, since a write or
+        another result may have followed the answer to its request; the next
+        call sends the request again.
+
+        Args:
+            bucket: The name of the bucket, or ``""`` for the bucket listing.
+
+        Returns:
+            An opaque value to pass as ``since``.
+        """
+        return self._cleared, self._generations.get(bucket, 0)
+
+    def _bump(self, bucket: str) -> None:
+        """Change the generation of a bucket (see :meth:`generation`).
+
+        Args:
+            bucket: The name of the bucket, or ``""`` for the bucket listing.
+        """
+        # Two concurrent increments may count once, which still changes it.
+        self._generations[bucket] = self._generations.get(bucket, 0) + 1
+
+    @staticmethod
+    def _bucket_of(key: Any) -> str:
+        """Return the bucket of a cache key.
+
+        Args:
+            key: A ``dircache`` key or a lookup key (see :meth:`_in_bucket`).
+
+        Returns:
+            The bucket, or ``""`` for the bucket listing.
+        """
+        while isinstance(key, tuple):
+            key = key[0]
+        return cast(str, key).partition("/")[0]
+
+    def _kept(self, since: tuple[int, int] | None, bucket: str) -> bool:
+        """Tell whether a result can be stored, or stays stored.
+
+        Args:
+            since: The generation taken before the request, or None for a
+                result that is stored regardless.
+            bucket: The bucket of the result.
+
+        Returns:
+            True if no removal of the bucket has happened since.
+        """
+        return since is None or self.generation(bucket) == since
 
     @staticmethod
     def _stored(dircache: DirCache) -> dict[Any, Any]:
@@ -231,7 +674,13 @@ class S3ListingCache:
             return None
         return file
 
-    def put_lookup(self, path: S3Path, lookup_kwargs: Mapping[str, Any], file: S3Object) -> None:
+    def put_lookup(
+        self,
+        path: S3Path,
+        lookup_kwargs: Mapping[str, Any],
+        file: S3Object,
+        since: tuple[int, int] | None = None,
+    ) -> None:
         """Cache the HeadObject or HeadBucket result of a lookup.
 
         The ``"null"`` version is not cached: writes invalidate only the path
@@ -242,19 +691,59 @@ class S3ListingCache:
         with ever new parameters, such as a rotated customer-provided key,
         does not keep them.
 
+        The object of a key path without a version, as it currently is,
+        removes the cached entries that it contradicts (see the class
+        docstring): the lookups of the path with other parameters, and the
+        listings of the directories above it that do not list it with its
+        values or do not list the directories that lead to it. Its result is
+        cached only for the parameters it was made with.
+
         Args:
             path: The path of the bucket or the object as it was looked up,
                 with its version, if any.
             lookup_kwargs: The lookup parameters that the request was made
                 with.
             file: The object to cache.
+            since: The generation of the bucket taken before the request
+                (see :meth:`generation`); the result is not cached if it has
+                changed. None caches it regardless.
         """
         if path.version_id == "null":
             return
+        bucket = path.bucket
+        kept = self._kept(since, bucket)
+        evicted = (
+            self._evict_contradicted(_FoundObject(path.name, file))
+            if path.key and not path.version_id
+            else False
+        )
+        if kept:
+            self._store_lookup(path, lookup_kwargs, file, since)
+        if evicted:
+            self._bump(bucket)
+
+    def _store_lookup(
+        self,
+        path: S3Path,
+        lookup_kwargs: Mapping[str, Any],
+        file: S3Object,
+        since: tuple[int, int] | None,
+    ) -> None:
+        """Store the result of a lookup, and remove it again if its bucket has changed meanwhile.
+
+        Args:
+            path: The path as it was looked up, with its version, if any.
+            lookup_kwargs: The lookup parameters of the request.
+            file: The object to cache.
+            since: The generation of the bucket taken before the request, or
+                None.
+        """
         dircache = self.dircache
         key = self._lookup_key(path)
         if not lookup_kwargs:
             dircache[key] = file
+            if not self._kept(since, path.bucket) and self._stored(dircache).get(key) is file:
+                self._evict(key, bump=False)
             return
         lookups = self._current_lookups(dircache, key)
         if lookups is None:
@@ -273,9 +762,13 @@ class S3ListingCache:
             for lookup_id, cached in list(lookups.items()):
                 if now - cached[0] > expiry_time and lookups.get(lookup_id) is cached:
                     lookups.pop(lookup_id, None)
-        lookups[self._lookup_id(lookup_kwargs)] = (now, file)
+        lookup_id = self._lookup_id(lookup_kwargs)
+        entry = (now, file)
+        lookups[lookup_id] = entry
         # Set again so that the expiry time of the entry is renewed.
         dircache[(key, self.LOOKUPS_KEY)] = lookups
+        if not self._kept(since, path.bucket) and lookups.get(lookup_id) is entry:
+            lookups.pop(lookup_id, None)
 
     def _current_lookups(
         self, dircache: DirCache, key: str | tuple[str, str, str]
@@ -302,10 +795,14 @@ class S3ListingCache:
 
         The lookups of the path are removed, with and without lookup
         parameters, and for a bucket every entry cached below it, as
-        :meth:`evict_bucket` removes them. Unless the path has a version,
-        the cached listing that would hold it, the listing of its parent
-        directory or the bucket listing, is removed too if it still lists
-        the path. A bucket listing that does not list a missing bucket is
+        :meth:`evict_bucket` removes them. A missing object also removes the
+        cached listings of the directories above it that list it as a file,
+        but not a listing that lists a directory of the same name, since its
+        absence says nothing about the keys below its name and ``/``. A
+        missing explicit version removes, instead of listings, the cached
+        lookups of the object that name that version as its current one,
+        such as those of a version-aware filesystem. A bucket listing that
+        lists a missing bucket is removed, and one that does not list it is
         kept, since it lists only the buckets that the caller owns.
 
         Args:
@@ -317,23 +814,55 @@ class S3ListingCache:
         else:
             self._evict_entries_of(path.bucket)
         if path.version_id:
+            if path.key:
+                self._evict_current_lookups_of(path)
+            return
+        if path.key:
+            self._evict_contradicted(_MissingObject(path.name))
             return
         key, files = self._parent_listing(path)
         if files and any(f.name == path.name for f in files):
             self._evict(key)
 
+    def _evict_current_lookups_of(self, path: S3Path) -> None:
+        """Remove the cached lookups of an object that name a version as its current one.
+
+        Args:
+            path: The path of the object with the version.
+        """
+        name, version_id = path.name, path.version_id
+        stored = self._stored(self.dircache)
+        file = stored.get(name)
+        if isinstance(file, dict) and file.get("version_id") == version_id:
+            self._evict(name)
+        lookups = stored.get((name, self.LOOKUPS_KEY))
+        if lookups is not None and any(
+            f.get("version_id") == version_id for _, f in list(lookups.values())
+        ):
+            self._evict_lookups_with_parameters(name)
+
     def evict_listing_without_directory(self, path: S3Path, name: str) -> None:
-        """Remove the listing that would hold a path found to be a directory, unless it lists it.
+        """Remove the listings above a path found to be a directory that do not show it.
+
+        The listing that would hold the path is removed unless it lists the
+        directory, and the listings of the directories above it unless they
+        show it: one with the delimiter ``/`` lists the directory that leads
+        to it, and a recursive one lists a key below it. The entries below
+        the directory are kept, since the probe does not list them.
 
         Args:
             path: The path that was found to be a key prefix.
             name: The name of the directory that the path was found to be.
         """
         key, files = self._parent_listing(path)
+        evicted = False
         if files is not None and not any(
             f.name == name and f.type == S3ObjectType.S3_OBJECT_TYPE_DIRECTORY for f in files
         ):
-            self._evict(key)
+            self._evict(key, bump=False)
+            evicted = True
+        if self._evict_contradicted(_FoundDirectory(name)) or evicted:
+            self._bump(path.bucket)
 
     def _parent_listing(self, path: S3Path) -> tuple[str | tuple[str, str], list[S3Object] | None]:
         """Get the key and the cached entries of the listing that would hold a path.
@@ -342,11 +871,150 @@ class S3ListingCache:
             path: The path of the bucket or the object.
 
         Returns:
-            The key (see :meth:`_parent_listing_key`) and the cached listing,
-            or None if it is not cached.
+            The key (see :meth:`_parent_listing_key`) and the stored listing,
+            expired or not, or None if it is not stored.
         """
         key = self._parent_listing_key(path)
-        return key, cast("list[S3Object] | None", self._get(self.dircache, key))
+        return key, cast("list[S3Object] | None", self._stored(self.dircache).get(key))
+
+    def _evict_contradicted(self, observation: _Observation) -> bool:
+        """Remove the cached entries that a fresh result contradicts.
+
+        The listings of the directories above the name of the result are
+        compared, and either the lookups of the name, or, for a listing,
+        the lookups and the listings below the listed directory and its
+        listing with the other delimiter. The entries are read without
+        passing their keys through the ``max_paths`` set (see
+        :meth:`_stored`). The generation is not changed (see
+        :meth:`generation`), so that the caller can store its own result
+        first.
+
+        Args:
+            observation: What the fresh result shows.
+
+        Returns:
+            True if an entry was removed.
+        """
+        stored = self._stored(self.dircache)
+        name = observation.name
+        keys: list[Any] = []
+        above = name
+        while "/" in above:
+            above = above.rpartition("/")[0]
+            keys.extend(((above, "/"), (above, "")))
+        if isinstance(observation, _Listed):
+            prefix = observation.prefix
+            other = (name, "" if observation.delimiter else "/")
+            for key in list(stored):
+                if isinstance(key, str):
+                    below = key.startswith(prefix)
+                elif key[1] in ("/", "", self.LOOKUPS_KEY) and isinstance(key[0], str):
+                    below = key[0].startswith(prefix) or key == other
+                else:
+                    # The lookups of explicit versions.
+                    below = False
+                if below:
+                    keys.append(key)
+        else:
+            keys.extend((name, (name, self.LOOKUPS_KEY)))
+        evicted = False
+        for key in keys:
+            value = stored.get(key)
+            if value is not None and self._contradicts(observation, key, value):
+                if isinstance(key, tuple) and key[1] == self.LOOKUPS_KEY:
+                    self._evict_lookups_with_parameters(key[0])
+                else:
+                    self._evict(key, bump=False)
+                evicted = True
+        return evicted
+
+    def _contradicts(self, observation: _Observation, key: Any, value: Any) -> bool:
+        """Tell whether a fresh result contradicts a cached entry.
+
+        Args:
+            observation: What the fresh result shows.
+            key: The ``dircache`` key of the entry: a listing, a lookup, or
+                the lookups with parameters of a path.
+            value: The stored entry.
+
+        Returns:
+            True if the entry describes a key or a directory otherwise.
+        """
+        if isinstance(key, str):
+            return value.get("type") == S3ObjectType.S3_OBJECT_TYPE_FILE and (
+                self._contradicts_file(observation, key, value)
+            )
+        if key[1] == self.LOOKUPS_KEY:
+            return any(
+                self._contradicts_file(observation, key[0], file)
+                for _, file in list(value.values())
+            )
+        return self._contradicts_listing(observation, key[0], key[1], value)
+
+    @staticmethod
+    def _contradicts_file(observation: _Observation, name: str, cached: S3Object) -> bool:
+        """Tell whether a fresh result describes a cached file otherwise.
+
+        Args:
+            observation: What the fresh result shows.
+            name: The name of the file.
+            cached: The cached entry of the file.
+
+        Returns:
+            True if the result shows the file missing, or with another
+            ``etag``, ``size`` or ``version_id``, each where both entries
+            have it.
+        """
+        shown = observation.file(name)
+        if shown is _UNKNOWN:
+            return False
+        if shown is _MISSING:
+            return True
+        for field in ("etag", "version_id"):
+            fresh, old = shown.get(field), cached.get(field)
+            if fresh is not None and old is not None and fresh != old:
+                return True
+        return bool(shown.get("size") != cached.get("size"))
+
+    def _contradicts_listing(
+        self, observation: _Observation, name: str, delimiter: str, entries: list[S3Object]
+    ) -> bool:
+        """Tell whether a fresh result contradicts a cached listing.
+
+        Args:
+            observation: What the fresh result shows.
+            name: The name of the listed directory.
+            delimiter: The delimiter of the listing.
+            entries: The cached listing.
+
+        Returns:
+            True if the listing shows a file or a directory that the result
+            shows otherwise, or misses one that the result shows below the
+            listed directory.
+        """
+        index = _Listing.index_of(entries)
+        for file_name in observation.listed_files(index):
+            if self._contradicts_file(observation, file_name, index.files[file_name]):
+                return True
+        if not observation.weak_directories:
+            for directory in observation.listed_directories(index):
+                if observation.directory(directory) is False:
+                    return True
+        prefix = name + "/"
+        for found, is_file in observation.found(prefix):
+            rest = found[len(prefix) :]
+            if delimiter and "/" in rest:
+                if prefix + rest.partition("/")[0] not in index.directories:
+                    return True
+            elif is_file:
+                if found not in index.files:
+                    return True
+            elif delimiter:
+                if found not in index.directories:
+                    return True
+            elif not observation.weak_directories and not index.has_file_below(found + "/"):
+                return True
+        return False
 
     def get_buckets(self) -> list[S3Object] | None:
         """Get the cached bucket listing.
@@ -356,13 +1024,20 @@ class S3ListingCache:
         """
         return cast("list[S3Object] | None", self._get(self.dircache, ""))
 
-    def put_buckets(self, buckets: list[S3Object]) -> None:
+    def put_buckets(self, buckets: list[S3Object], since: tuple[int, int] | None = None) -> None:
         """Cache the bucket listing.
 
         Args:
             buckets: The buckets that ListBuckets listed.
+            since: The generation of ``""`` taken before the request (see
+                :meth:`generation`); the listing is not cached if it has
+                changed. None caches it regardless.
         """
+        if not self._kept(since, ""):
+            return
         self.dircache[""] = buckets
+        if not self._kept(since, "") and self._stored(self.dircache).get("") is buckets:
+            self._evict("", bump=False)
 
     def evict_buckets(self) -> None:
         """Remove the cached bucket listing."""
@@ -389,6 +1064,7 @@ class S3ListingCache:
         Args:
             bucket: The name of the bucket.
         """
+        self._bump(bucket)
         for key in list(self._stored(self.dircache)):
             if self._in_bucket(key, bucket):
                 self._evict(key)
@@ -435,11 +1111,21 @@ class S3ListingCache:
         """
         return cast("list[S3Object] | None", self._get(self.dircache, (name, delimiter)))
 
-    def put_listing(self, name: str, delimiter: str, files: list[S3Object]) -> None:
+    def put_listing(
+        self,
+        name: str,
+        delimiter: str,
+        files: list[S3Object],
+        since: tuple[int, int] | None = None,
+    ) -> None:
         """Cache the listing of a directory.
 
         An empty listing is not cached, and removes the cached one, so that a
-        cached listing shows that the directory exists.
+        cached listing shows that the directory exists. The listing, empty or
+        not, removes the cached entries that it contradicts (see the class
+        docstring): the lookups and the listings below the directory, its
+        listing with the other delimiter, and the listings of the
+        directories above it.
 
         Args:
             name: The name of the bucket or the directory, as a listing names
@@ -447,11 +1133,26 @@ class S3ListingCache:
             delimiter: The delimiter of the listing; ``""`` for a recursive
                 one.
             files: The complete listing of the directory.
+            since: The generation of the bucket taken before the request
+                (see :meth:`generation`); the listing is not cached if it has
+                changed. None caches it regardless.
         """
-        if files:
-            self.dircache[(name, delimiter)] = files
-        else:
-            self.evict_listing(name, delimiter)
+        bucket = self._bucket_of(name)
+        kept = self._kept(since, bucket)
+        listing = _Listing(files)
+        evicted = self._evict_contradicted(_Listed(name, delimiter, listing))
+        key = (name, delimiter)
+        stored = self._stored(self.dircache)
+        if not files:
+            if key in stored:
+                self._evict(key, bump=False)
+                evicted = True
+        elif kept:
+            self.dircache[key] = listing
+            if not self._kept(since, bucket) and stored.get(key) is listing:
+                self._evict(key, bump=False)
+        if evicted:
+            self._bump(bucket)
 
     def evict_listing(self, name: str, delimiter: str) -> None:
         """Remove the cached listing of a directory.
@@ -502,6 +1203,7 @@ class S3ListingCache:
 
     def clear(self) -> None:
         """Remove every cached entry."""
+        self._cleared += 1
         self._lookups.clear()
         self.dircache.clear()
 
@@ -592,11 +1294,22 @@ class S3ListingCache:
         Args:
             key: The lookup key (see :meth:`_lookup_key`).
         """
-        self._lookups.pop(key, None)
         self._evict(key)
-        self._evict((key, self.LOOKUPS_KEY))
+        self._evict_lookups_with_parameters(key)
 
-    def _evict(self, key: str | tuple[Any, ...]) -> None:
+    def _evict_lookups_with_parameters(self, key: str | tuple[str, str, str]) -> None:
+        """Remove the cached lookups with parameters under a lookup key.
+
+        The dictionary stops being current (see :meth:`_evict_lookup`). The
+        generation is not changed (see :meth:`generation`).
+
+        Args:
+            key: The lookup key (see :meth:`_lookup_key`).
+        """
+        self._lookups.pop(key, None)
+        self._evict((key, self.LOOKUPS_KEY), bump=False)
+
+    def _evict(self, key: str | tuple[Any, ...], bump: bool = True) -> None:
         """Remove a ``dircache`` entry if it exists.
 
         ``DirCache.pop()`` reads and then deletes the entry, so it raises
@@ -607,6 +1320,10 @@ class S3ListingCache:
 
         Args:
             key: The key of the entry.
+            bump: Whether to change the generation of its bucket (see
+                :meth:`generation`), also when the entry does not exist.
         """
         with contextlib.suppress(KeyError):
             del self.dircache[key]
+        if bump:
+            self._bump(self._bucket_of(key))

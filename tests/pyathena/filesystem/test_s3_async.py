@@ -4775,18 +4775,14 @@ class TestAioS3FileSystem:
             bucket="bucket",
             key="dir/a",
         )
-        cache = sync_fs._listing_cache
-        cache.put_listing("bucket/dir", "/", [file, S3Object.directory("bucket", "dir/sub")])
-        cache.put_listing("bucket/dir", "", [file])
-        cache.put_listing(
-            "bucket/dir/sub",
-            "/",
-            [
-                S3Object(
-                    init={}, type=S3ObjectType.S3_OBJECT_TYPE_FILE, bucket="bucket", key="dir/sub/b"
-                )
-            ],
+        sub_file = S3Object(
+            init={}, type=S3ObjectType.S3_OBJECT_TYPE_FILE, bucket="bucket", key="dir/sub/b"
         )
+        cache = sync_fs._listing_cache
+        # Listings that agree with each other (GH-1525).
+        cache.put_listing("bucket/dir", "/", [file, S3Object.directory("bucket", "dir/sub")])
+        cache.put_listing("bucket/dir", "", [file, sub_file])
+        cache.put_listing("bucket/dir/sub", "/", [sub_file])
         expected = copy.deepcopy(file)
 
         async def entries():

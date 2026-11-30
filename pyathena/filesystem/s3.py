@@ -907,6 +907,7 @@ class S3FileSystem(AbstractFileSystem):
         path = S3Path(bucket)
         file = None if refresh else self._listing_cache.get_lookup(path, lookup_kwargs)
         if file is None:
+            since = self._listing_cache.generation(bucket)
             try:
                 # Signing for a directory bucket or access point can create an
                 # S3 Express session, which names the bucket that is missing.
@@ -920,7 +921,7 @@ class S3FileSystem(AbstractFileSystem):
                     self._listing_cache.evict_missing(path)
                 return None
             file = S3Object.from_bucket(bucket_entry)
-            self._listing_cache.put_lookup(path, lookup_kwargs, file)
+            self._listing_cache.put_lookup(path, lookup_kwargs, file, since)
         return file
 
     def _head_object(
@@ -954,6 +955,7 @@ class S3FileSystem(AbstractFileSystem):
         lookup_kwargs = lookup_kwargs or {}
         file = None if refresh else self._listing_cache.get_lookup(path, lookup_kwargs)
         if file is None:
+            since = self._listing_cache.generation(path.bucket)
             try:
                 # Signing for a directory bucket can create an S3 Express
                 # session, which reports a missing bucket.
@@ -969,7 +971,7 @@ class S3FileSystem(AbstractFileSystem):
             file = S3Object.from_metadata(metadata)
             # Cached under the path as looked up, apart from the lookups of
             # the key and of its other versions.
-            self._listing_cache.put_lookup(path, lookup_kwargs, file)
+            self._listing_cache.put_lookup(path, lookup_kwargs, file, since)
         return file
 
     def _ls_buckets(self, refresh: bool = False) -> list[S3Object]:
@@ -985,10 +987,11 @@ class S3FileSystem(AbstractFileSystem):
         """
         buckets = None if refresh else self._listing_cache.get_buckets()
         if buckets is None:
+            since = self._listing_cache.generation("")
             buckets = [
                 S3Object.from_bucket(b) for page in self.core.list_buckets() for b in page.buckets
             ]
-            self._listing_cache.put_buckets(buckets)
+            self._listing_cache.put_buckets(buckets, since)
         return buckets
 
     def _ls_dirs(
@@ -1065,6 +1068,7 @@ class S3FileSystem(AbstractFileSystem):
             return cached
 
         files: list[S3Object] = []
+        since = self._listing_cache.generation(bucket)
         with self._evicting_stale(S3Path(bucket)):
             for page in self.core.list_objects(
                 bucket,
@@ -1076,7 +1080,7 @@ class S3FileSystem(AbstractFileSystem):
                 )
                 files.extend(S3Object.from_summary(o) for o in page.objects)
         if use_cache:
-            self._listing_cache.put_listing(name, delimiter, files)
+            self._listing_cache.put_listing(name, delimiter, files, since)
         return files
 
     def ls(
@@ -1270,10 +1274,12 @@ class S3FileSystem(AbstractFileSystem):
         Otherwise, a key path is looked up with HeadObject and, if no object
         exists, with a ListObjectsV2 request (``Delimiter="/"``,
         ``MaxKeys=1``) that checks whether it is a key prefix; a bucket path
-        is looked up with HeadBucket. If these requests find a listed object
-        missing, the cached listing of the parent is removed, and if they
-        find a key prefix, a cached listing of the parent that is left is
-        removed unless it lists the directory. With
+        is looked up with HeadBucket. A result removes the cached entries
+        that it contradicts (see :class:`S3ListingCache`): an object found
+        missing removes the cached listings that list it as a file, an
+        object found removes those that do not list it as it is, and a key
+        prefix found removes the cached listings above it that do not show
+        it. With
         ``version_aware``, a cached file entry without a version ID is looked
         up again. With an explicit
         version, the cached entries of the path are skipped, the
