@@ -5420,13 +5420,17 @@ class TestS3FileSystem:
         return plan
 
     @pytest.mark.parametrize("max_workers", [1, 3])
-    @pytest.mark.parametrize(("failing", "raised"), [(("a2",), "a2"), (("a3", "a1"), "a1")])
-    def test_multipart_copy_attempts_every_annotation(self, max_workers, failing, raised):
+    @pytest.mark.parametrize(
+        ("failing", "raised", "logged"), [(("a2",), "a2", []), (("a3", "a1"), "a1", ["a3"])]
+    )
+    def test_multipart_copy_attempts_every_annotation(
+        self, caplog, max_workers, failing, raised, logged
+    ):
         # GH-1520: once the upload has completed, every annotation is
         # attempted, also after another has failed, and the first failure in
-        # the order of the annotations is raised once all have ended; the
-        # destination is kept. The annotations after a failure used to be
-        # skipped.
+        # the order of the annotations is raised once all have ended, with
+        # the others logged by name; the destination is kept. The
+        # annotations after a failure used to be skipped.
         fs = self._make_fs()
         plan = self._committing_copy(fs, ("a1", "a2", "a3"))
         attempted = []
@@ -5437,11 +5441,18 @@ class TestS3FileSystem:
                 raise PermissionError(name)
 
         fs.core.copy_object_annotation = copy_object_annotation
-        with pytest.raises(PermissionError, match=raised):
+        with (
+            caplog.at_level(logging.ERROR, logger="pyathena.filesystem.s3"),
+            pytest.raises(PermissionError, match=raised),
+        ):
             fs._copy_object_with_multipart_upload(
                 plan.source, plan.destination, max_workers=max_workers
             )
         assert sorted(attempted) == ["a1", "a2", "a3"]
+        assert [r.getMessage() for r in caplog.records if r.levelno == logging.ERROR] == [
+            f"Failed to copy annotation {name} of s3://bucket/src to s3://bucket/dst."
+            for name in logged
+        ]
         fs.core.abort_multipart_upload.assert_not_called()
 
     @pytest.mark.parametrize("interrupt", [False, True])
@@ -5484,6 +5495,23 @@ class TestS3FileSystem:
         assert [r.getMessage() for r in caplog.records if r.levelno == logging.ERROR] == [
             "Failed to copy annotation a1 of s3://bucket/src to s3://bucket/dst."
         ]
+
+    def test_multipart_copy_without_annotations_raises_stop(self):
+        # GH-1520: a multipart copy that an enclosing stop scope stops once
+        # its upload has been sent to completion raises the stop once the
+        # upload has completed, also without annotations, as one with
+        # annotations does once they have been copied.
+        fs = self._make_fs()
+        stop = threading.Event()
+
+        def complete(*args, **kwargs):
+            stop.set()
+            return SimpleNamespace(version_id="v1", etag='"e"')
+
+        plan = self._committing_copy(fs, complete=complete)
+        with stop_retries_on(stop), pytest.raises(CancelledError, match="which is committed"):
+            fs._copy_object_with_multipart_upload(plan.source, plan.destination)
+        fs.core.abort_multipart_upload.assert_not_called()
 
     def test_copy_object_stopped_sends_no_request(self):
         # GH-1520: a copy with a single CopyObject request in a stopped scope

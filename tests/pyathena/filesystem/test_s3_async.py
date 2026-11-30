@@ -1606,6 +1606,43 @@ class TestAioS3FileSystem:
         assert [name for name, _ in requests if name == "copy_object"] == []
 
     @pytest.mark.asyncio
+    async def test_copy_cancelled_while_its_requests_are_queued(self):
+        # GH-1520: a cancelled copy whose creation waits for a thread of the
+        # request pool, which other work holds, ends within the second in
+        # which the stop is checked, without waiting for that thread, and
+        # sends nothing.
+        fs = AioS3FileSystem(client=mock_client(), max_workers=1, skip_instance_cache=True)
+        sync_fs = fs._sync_fs
+        self._large_source(sync_fs)
+        sync_fs.core.call = mock.MagicMock(
+            return_value={"ContentLength": 2 * S3Core.MULTIPART_UPLOAD_MAX_PART_SIZE}
+        )
+        sync_fs.core.create_multipart_upload = mock.MagicMock()
+        sync_fs.core.abort_multipart_upload = mock.MagicMock()
+        release = threading.Event()
+        held = sync_fs._request_pool.submit(release.wait, EVENT_TIMEOUT)
+        task = asyncio.ensure_future(
+            fs._copy_file(
+                "bucket/src",
+                "bucket/dst",
+                MetadataDirective="REPLACE",
+                TaggingDirective="REPLACE",
+                AnnotationDirective="EXCLUDE",
+            )
+        )
+        try:
+            # The creation is queued behind the held thread.
+            await asyncio.sleep(0.3)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await await_bounded(task, timeout=3)
+            assert not held.done()
+        finally:
+            release.set()
+        sync_fs.core.create_multipart_upload.assert_not_called()
+        sync_fs.core.abort_multipart_upload.assert_not_called()
+
+    @pytest.mark.asyncio
     async def test_copy_invalidates_destination_after_second_cancellation(self):
         # GH-1520: after a second cancellation, which ends the wait, the copy
         # ends in its thread, which then invalidates the cached entries of

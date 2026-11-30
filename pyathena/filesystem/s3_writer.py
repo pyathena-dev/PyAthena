@@ -564,9 +564,17 @@ class _S3WriteSession:
         """Block until another part may be submitted; see :meth:`ready`.
 
         The requests are checked again every second, in case the done callback
-        of one was stopped before it resolved the wait.
+        of one was stopped before it resolved the wait, and so are the
+        enclosing stop scopes, so that a stopped write does not wait for a
+        queued request to start only to refuse it.
+
+        Raises:
+            concurrent.futures.CancelledError: If an enclosing stop scope has
+                been stopped (see
+                :func:`~pyathena.filesystem.s3_retry.raise_if_stopped`).
         """
         while True:
+            raise_if_stopped(f"wait for the requests of the multipart upload to {self._path.uri}")
             waiter = self.ready()
             try:
                 waiter.result(_RECHECK_INTERVAL)
@@ -1052,6 +1060,9 @@ class _S3WriteSession:
         with self._lock:
             self._consume_finished()
             while self._requests and self._failure_summary is None:
+                # Also every second, so that a stopped write does not wait
+                # for a queued request to start only to refuse it.
+                raise_if_stopped(f"complete the multipart upload to {self._path.uri}")
                 self._changed.wait(_RECHECK_INTERVAL)
                 self._consume_finished()
             self._refuse_unless(_S3WriteState.COMPLETING, operation="commit")

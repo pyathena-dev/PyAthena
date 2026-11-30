@@ -3823,7 +3823,7 @@ class S3FileSystem(AbstractFileSystem):
         max_workers: int,
         **kwargs,
     ) -> None:
-        """Copy the annotations of a committed multipart copy onto its destination.
+        """Copy the annotations of a committed multipart copy, then raise a stop of its scope.
 
         The destination is committed, so every annotation is attempted, at
         most ``max_workers`` at once in the request pool, each with its
@@ -3831,8 +3831,10 @@ class S3FileSystem(AbstractFileSystem):
         scope, such as that of a batch operation or of the cancellation of an
         ``AioS3FileSystem`` coroutine, has been stopped. Once all of them
         have ended, the first failure in the order of the annotations is
-        raised, or, if an enclosing stop scope has been stopped, the stop,
-        with the failures logged by name. An interrupt, such as
+        raised, with the other failures logged by name, or, if an enclosing
+        stop scope has been stopped, the stop, with the failures logged by
+        name; the stop is raised also when there is no annotation to copy.
+        An interrupt, such as
         ``KeyboardInterrupt``, stops them as :meth:`S3Executor.map()
         <pyathena.filesystem.s3_executor.S3Executor.map>` does and is raised,
         with the failures logged by name.
@@ -3850,9 +3852,8 @@ class S3FileSystem(AbstractFileSystem):
             concurrent.futures.CancelledError: If an enclosing stop scope has
                 been stopped.
         """
-        if not plan.annotations:
-            return
         failures: dict[str, BaseException] = {}
+        error: BaseException | None = None
 
         def copy_annotation(name: str) -> None:
             """Copy an annotation, and record its failure.
@@ -3884,22 +3885,33 @@ class S3FileSystem(AbstractFileSystem):
                     )
 
         try:
-            with unstoppable_retries():
-                self._map(
-                    copy_annotation,
-                    plan.annotations,
-                    max_workers=max_workers,
-                    stop_on_failure=False,
-                )
-        except BaseException:
-            log_failures()
-            raise
-        if retries_stopped():
-            log_failures()
-            raise_if_stopped(f"finish the copy to {plan.destination.uri}")
-        for name in plan.annotations:
-            if (error := failures.get(name)) is not None:
+            if plan.annotations:
+                try:
+                    with unstoppable_retries():
+                        self._map(
+                            copy_annotation,
+                            plan.annotations,
+                            max_workers=max_workers,
+                            stop_on_failure=False,
+                        )
+                except BaseException:
+                    log_failures()
+                    raise
+            if retries_stopped():
+                # Also without annotations, so that a committed copy reports
+                # the stop whatever annotations its source has.
+                log_failures()
+                raise_if_stopped(f"finish the copy to {plan.destination.uri}, which is committed")
+            first = next((name for name in plan.annotations if name in failures), None)
+            if first is not None:
+                error = failures.pop(first)
+                # The others are not raised.
+                log_failures()
                 raise error
+        finally:
+            # Not kept by this frame, which the traceback of the error keeps.
+            failures.clear()
+            error = None
 
     def pipe(self, path, value=None, batch_size=None, **kwargs) -> None:
         """Write bytes into one or more paths.
