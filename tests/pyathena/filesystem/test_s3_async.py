@@ -4183,7 +4183,7 @@ class TestAioS3FileSystem:
         serve_s3_keys(fs._sync_fs, {f"src/{i}" for i in range(count)})
         windows = []
 
-        async def copy_file(path1, path2, *args, **copy_kwargs):
+        async def copy_file(path1, path2, match_source=False, **copy_kwargs):
             windows.append(copy_kwargs.get("max_workers"))
 
         def pipe_file(path, value, **pipe_kwargs):
@@ -4952,14 +4952,10 @@ class TestAioS3FileSystem:
         ("after_copy", "error", "expected"),
         [
             # Another client replaces the source after its copy: it is kept.
-            (
-                lambda objects, key: objects.update({key: '"new"'}),
-                "PreconditionFailed",
-                {"src": '"new"', "dst": '"old"'},
-            ),
+            ("replace", "PreconditionFailed", {"src": '"new"', "dst": '"old"'}),
             # Another client deletes the source after its copy: it is gone, as
             # the move wanted.
-            (lambda objects, key: objects.pop(key), None, {"dst": '"old"'}),
+            ("delete", None, {"dst": '"old"'}),
         ],
         ids=["replaced", "deleted"],
     )

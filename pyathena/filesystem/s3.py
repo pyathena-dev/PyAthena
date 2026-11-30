@@ -2645,8 +2645,7 @@ class S3FileSystem(AbstractFileSystem):
     def _delete_objects(
         self,
         paths: list[str | S3Path],
-        etags: Mapping[S3Path, str] | None = None,
-        missing_ok: bool = False,
+        etags: Mapping[S3Path, str | None] | None = None,
         /,
         max_workers: int | None = None,
         **kwargs,
@@ -2657,8 +2656,6 @@ class S3FileSystem(AbstractFileSystem):
             paths: Paths of the objects to delete. Bucket paths are skipped.
             etags: The ETag that an object must still have to be deleted, by
                 path (see :class:`S3DeleteBatch`).
-            missing_ok: Whether a ``NoSuchKey`` error of an object with an
-                ETag, whose key no longer exists, is not raised.
             max_workers: Maximum number of parallel requests. Defaults to
                 ``self.max_workers``.
             **kwargs: Additional parameters passed to the DeleteObjects API.
@@ -2680,11 +2677,11 @@ class S3FileSystem(AbstractFileSystem):
             max_workers=max_workers,
             stop_on_failure=False,
         )
-        S3DeleteResult.raise_for_errors(mapped.results, missing_ok=missing_ok)
+        S3DeleteResult.raise_for_errors(mapped.results)
 
     @staticmethod
     def _delete_batches(
-        paths: list[str | S3Path], etags: Mapping[S3Path, str] | None = None, /, **kwargs
+        paths: list[str | S3Path], etags: Mapping[S3Path, str | None] | None = None, /, **kwargs
     ) -> tuple[list[S3DeleteBatch], dict[str, Any]]:
         """Group the objects that ``rm`` deletes into DeleteObjects batches.
 
@@ -3012,35 +3009,16 @@ class S3FileSystem(AbstractFileSystem):
                 The copied source and its ETag, as ``_copy_file()`` returns
                 them.
             """
+            # True: match_source, as the deletion of the source requires.
             return self._copy_file(*pair, True, **call_kwargs)
 
         # Every copy has ended, and succeeded, before anything is deleted.
         copied = self._run_batch(copy_pair, pairs, concurrency).results
         # Each source is deleted only if it still has the ETag of its copy.
-        sources, etags = self._moved_sources(copied)
+        moved = dict(c for c in copied if isinstance(c, tuple))
         self._delete_objects(
-            sources,
-            etags,
-            True,
-            **self.core.operation_params("delete_objects", source_params),
+            list(moved), moved, **self.core.operation_params("delete_objects", source_params)
         )
-
-    @staticmethod
-    def _moved_sources(
-        copied: Iterable[tuple[S3Path, str | None] | BaseException | None],
-    ) -> tuple[list[str | S3Path], dict[S3Path, str]]:
-        """Return the sources of a move to delete, and their ETag conditions.
-
-        Args:
-            copied: The results of ``_copy_file()`` for the pairs of the move,
-                as the batch returns them; a skipped directory is None.
-
-        Returns:
-            The copied sources, and the ETag that each one without a version
-            ID must still have to be deleted.
-        """
-        moved = [c for c in copied if isinstance(c, tuple)]
-        return [s for s, _ in moved], {s: e for s, e in moved if e}
 
     def _move_pairs(
         self,
@@ -3712,13 +3690,16 @@ class S3FileSystem(AbstractFileSystem):
         With ``match_source``, as :meth:`mv` copies, a source without a
         version ID is copied with ``CopySourceIfMatch`` on the ETag of its
         lookup, which may be cached, so that the copy reads that object or
-        fails. If the copy fails with 412, the source is looked up again
-        without the cache, and copied once more if its ETag has changed. A
+        fails. If that condition fails with 412, the source is looked up
+        again without the cache and copied once more on its new ETag; a
+        second such 412 is raised, and the cached entry of the source is
+        invalidated. A
         ``CopySourceIfMatch`` of the caller is sent instead and is the ETag
         of the source; with a ``CopySourceIfUnmodifiedSince`` of the
         caller, which a successful ``CopySourceIfMatch`` would override, no
-        condition is added, and the ETag of the lookup is that of the
-        source.
+        condition is added, and the ETag of a lookup without the cache is
+        that of the source. A 412 of a condition on the destination, such as
+        ``IfNoneMatch``, is raised without another lookup.
 
         Args:
             path1: Source S3 path (s3://bucket/key), or an ``S3Path``.
@@ -3736,9 +3717,6 @@ class S3FileSystem(AbstractFileSystem):
         Raises:
             ValueError: As in :meth:`cp_file`.
         """
-        # Parameters of the multipart copy, not of the S3 requests.
-        block_size = kwargs.pop("block_size", None)
-        max_workers = kwargs.pop("max_workers", None)
         source = S3Path.of(path1)
         destination = S3Path.of(path2)
         if destination.version_id:
@@ -3754,77 +3732,63 @@ class S3FileSystem(AbstractFileSystem):
 
         # A stopped copy sends nothing, also not the lookup of its source.
         raise_if_stopped(f"copy {source.uri} to {destination.uri}")
+        matched = match_source and not source.version_id
+        given = {**self.core.request_kwargs, **kwargs}
         # The object that is copied, looked up with the parameters that
-        # authorize the access to it, such as its customer-provided key.
+        # authorize the access to it, such as its customer-provided key. A
+        # move that copies on the caller's CopySourceIfUnmodifiedSince
+        # deletes the source on the ETag of this lookup, which is then not
+        # taken from the cache.
         source_kwargs = self.core.copy_source_params(kwargs)
-        info1 = self._info_entry(source, **source_kwargs)
+        info1 = self._info_entry(
+            source,
+            refresh=bool(
+                matched
+                and "CopySourceIfUnmodifiedSince" in given
+                and not given.get("CopySourceIfMatch")
+            ),
+            **source_kwargs,
+        )
         if info1.get("type") == S3ObjectType.S3_OBJECT_TYPE_DIRECTORY:
             # Recursive copy() passes the directories too; S3 has no object
             # to copy for them.
             return None
         etag: str | None = None
         generated = False
-        if match_source and not source.version_id:
-            given = {**self.core.request_kwargs, **kwargs}
-            if given.get("CopySourceIfMatch"):
-                etag = given["CopySourceIfMatch"]
-            else:
-                etag = info1.get("etag")
-                if etag and "CopySourceIfUnmodifiedSince" not in given:
-                    kwargs["CopySourceIfMatch"] = etag
-                    generated = True
+        if matched:
+            condition = self.core.copy_source_condition(kwargs, info1.get("etag"))
+            kwargs.update(condition)
+            generated = bool(condition)
+            etag = given.get("CopySourceIfMatch") or info1.get("etag")
         try:
-            # A source found missing is evicted, as a lookup evicts it, and
-            # one that fails the condition of its cached ETag is invalidated.
-            with self._evicting_stale(
-                source, if_match_from_lookup=generated, other_bucket=destination.bucket
-            ):
-                try:
-                    self._copy_object(
-                        source,
-                        destination,
-                        info1.get("size", 0),
-                        source_kwargs,
-                        max_workers,
-                        block_size,
-                        **kwargs,
-                    )
-                except OSError as e:
-                    response = S3ClientError.of(e)
-                    if not generated or response is None or response.http_status_code != 412:
-                        raise
-                    # A stopped copy does not look the source up again.
-                    raise_if_stopped(f"look up {source.uri} again")
-                    info1 = self._info_entry(source, refresh=True, **source_kwargs)
-                    if info1.get("etag") in (None, etag):
-                        # The condition that failed is not that of the lookup.
-                        raise
-                    etag = kwargs["CopySourceIfMatch"] = info1.get("etag")
-                    self._copy_object(
-                        source,
-                        destination,
-                        info1.get("size", 0),
-                        source_kwargs,
-                        max_workers,
-                        block_size,
-                        **kwargs,
-                    )
+            # A source found missing is evicted, as a lookup evicts it.
+            with self._evicting_stale(source, other_bucket=destination.bucket):
+                retry = generated
+                while True:
+                    try:
+                        self._copy_object(source, destination, info1.get("size", 0), **kwargs)
+                        break
+                    except OSError as e:
+                        if not generated or not S3ClientError.is_copy_source_precondition_failed(e):
+                            raise
+                        if not retry:
+                            # The entry looked up again is stale too.
+                            self._listing_cache.invalidate(source)
+                            raise
+                        retry = False
+                        # A stopped copy does not look the source up again.
+                        raise_if_stopped(f"look up {source.uri} again")
+                        info1 = self._info_entry(source, refresh=True, **source_kwargs)
+                        # Copied once more, on the ETag of the object that
+                        # replaced the one looked up.
+                        etag = kwargs["CopySourceIfMatch"] = info1.get("etag")
         finally:
             # A multipart copy that fails to copy an annotation has already
             # written the destination.
             self._invalidate(destination)
         return source, etag
 
-    def _copy_object(
-        self,
-        source: S3Path,
-        destination: S3Path,
-        size: int,
-        source_kwargs: Mapping[str, Any],
-        max_workers: int | None,
-        block_size: int | None,
-        **kwargs,
-    ) -> None:
+    def _copy_object(self, source: S3Path, destination: S3Path, size: int, **kwargs) -> None:
         """Copy an object of a known size with CopyObject or a multipart copy.
 
         A source larger than a single CopyObject request copies, or found to
@@ -3835,20 +3799,18 @@ class S3FileSystem(AbstractFileSystem):
             source: Source S3 path, with the version ID to copy, if any.
             destination: Destination S3 path.
             size: The size of the source as its lookup reported it.
-            source_kwargs: The lookup parameters of the source (see
-                :meth:`S3Core.copy_source_params`).
-            max_workers: Maximum number of parallel requests of a multipart
-                copy.
-            block_size: Size in bytes of the ranges of a multipart copy.
-            **kwargs: The CopyObject parameters of the copy.
+            **kwargs: The copy parameters, as for :meth:`cp_file`.
         """
+        # Parameters of the multipart copy, not of the S3 requests.
+        block_size = kwargs.pop("block_size", None)
+        max_workers = kwargs.pop("max_workers", None)
         if size <= self.core.MULTIPART_UPLOAD_MAX_PART_SIZE:
             raise_if_stopped(f"copy {source.uri} to {destination.uri}")
             try:
                 self.core.copy_object(source, destination, **kwargs)
                 return
             except OSError as e:
-                if not self._copy_source_outgrown(e, source, source_kwargs):
+                if not self._copy_source_outgrown(e, source, self.core.copy_source_params(kwargs)):
                     raise
         self._copy_object_with_multipart_upload(
             source,

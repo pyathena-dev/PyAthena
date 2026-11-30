@@ -655,8 +655,7 @@ class AioS3FileSystem(AsyncFileSystem):
     async def _delete_objects(
         self,
         paths: list[str | S3Path],
-        etags: Mapping[S3Path, str] | None = None,
-        missing_ok: bool = False,
+        etags: Mapping[S3Path, str | None] | None = None,
         /,
         max_workers: int | None = None,
         **kwargs,
@@ -669,8 +668,6 @@ class AioS3FileSystem(AsyncFileSystem):
             paths: Paths of the objects to delete. Bucket paths are skipped.
             etags: The ETag that an object must still have to be deleted, by
                 path.
-            missing_ok: Whether a ``NoSuchKey`` error of an object with an
-                ETag, whose key no longer exists, is not raised.
             max_workers: Maximum number of parallel requests. Defaults to the
                 ``max_workers`` of the internal ``S3FileSystem``.
             **kwargs: Additional parameters passed to the DeleteObjects API.
@@ -692,7 +689,7 @@ class AioS3FileSystem(AsyncFileSystem):
             max_workers=max_workers,
             stop_on_failure=False,
         )
-        S3DeleteResult.raise_for_errors(mapped.results, missing_ok=missing_ok)
+        S3DeleteResult.raise_for_errors(mapped.results)
 
     async def _map_async(
         self,
@@ -890,9 +887,8 @@ class AioS3FileSystem(AsyncFileSystem):
         succeeded, each one only if it is still the object that was copied,
         as in :meth:`S3FileSystem.mv`. A failed copy starts no further one,
         cancels the running ones, and is raised once they have ended; nothing
-        is deleted. Each
-        multipart copy gets its share of ``max_workers``, as in
-        :meth:`S3FileSystem.mv`.
+        is deleted. Each multipart copy gets its share of ``max_workers``, as
+        in :meth:`S3FileSystem.mv`.
 
         Args:
             path1: Source S3 path, glob pattern, or list of paths.
@@ -948,17 +944,15 @@ class AioS3FileSystem(AsyncFileSystem):
                 The copied source and its ETag, as ``_copy_file()`` returns
                 them.
             """
+            # True: match_source, as the deletion of the source requires.
             return await self._copy_file(*pair, True, **copy_kwargs)
 
         # Every copy has ended, and succeeded, before anything is deleted.
         copied = (await self._run_batch(copy_pair, pairs, concurrency)).results
         # Each source is deleted only if it still has the ETag of its copy.
-        sources, etags = self._sync_fs._moved_sources(copied)
+        moved = dict(c for c in copied if isinstance(c, tuple))
         await self._delete_objects(
-            sources,
-            etags,
-            True,
-            **self.core.operation_params("delete_objects", source_params),
+            list(moved), moved, **self.core.operation_params("delete_objects", source_params)
         )
 
     def mv(self, path1, path2, recursive=False, maxdepth=None, batch_size=None, **kwargs) -> None:

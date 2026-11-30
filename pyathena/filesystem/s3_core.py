@@ -1330,12 +1330,8 @@ class S3Core:
             raise_if_stopped(f"list the annotations of {source.uri}")
             annotations = tuple(source_core.list_object_annotations(source))
         part_params = self.operation_params("upload_part_copy", params)
-        if (
-            source.version_id in (None, "null")
-            and head.etag
-            and given.keys().isdisjoint({"CopySourceIfMatch", "CopySourceIfUnmodifiedSince"})
-        ):
-            part_params["CopySourceIfMatch"] = head.etag
+        if source.version_id in (None, "null"):
+            part_params.update(self.copy_source_condition(params, head.etag))
         return S3MultipartCopyPlan(
             source=source,
             destination=destination,
@@ -1684,6 +1680,29 @@ class S3Core:
             parameters (``SSECustomer*``), where given.
         """
         return {k: v for k, v in params.items() if k in _AUTHORIZATION_PARAMS}
+
+    def copy_source_condition(self, params: Mapping[str, Any], etag: str | None) -> dict[str, Any]:
+        """Return the condition that binds a copy to the source with an ETag.
+
+        The condition is ``CopySourceIfMatch`` on the ETag. It is left out
+        when there is no ETag, and when ``params`` or the ``request_kwargs``
+        of the core have a ``CopySourceIfMatch``, which is sent instead, or
+        a ``CopySourceIfUnmodifiedSince``, which S3 ignores when
+        ``CopySourceIfMatch`` holds.
+
+        Args:
+            params: The CopyObject parameters of the copy.
+            etag: The ETag of the source, if known.
+
+        Returns:
+            ``{"CopySourceIfMatch": etag}``, or an empty dict.
+        """
+        given = {**self._request_kwargs, **params}
+        if not etag or not given.keys().isdisjoint(
+            {"CopySourceIfMatch", "CopySourceIfUnmodifiedSince"}
+        ):
+            return {}
+        return {"CopySourceIfMatch": etag}
 
     @staticmethod
     def copy_source_params(params: Mapping[str, Any]) -> dict[str, Any]:

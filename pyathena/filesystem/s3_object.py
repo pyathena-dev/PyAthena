@@ -1255,16 +1255,17 @@ class S3DeleteBatch:
     with a key in the bucket of the batch. A path with a version ID deletes
     that version. An object with an ETag is deleted only if it still has
     that ETag; otherwise S3 keeps it and reports ``PreconditionFailed`` for
-    it, and ``NoSuchKey`` if the key does not exist. S3 evaluates the ETag on
-    the current version only, and rejects an object with both a version ID
-    and an ETag (``NotImplemented``).
+    it, and ``NoSuchKey`` if the key does not exist or its current version
+    is a delete marker. S3 evaluates the ETag on the current version only,
+    and rejects an object with both a version ID and an ETag
+    (``NotImplemented``).
 
     Attributes:
         bucket: The bucket of the objects.
         objects: The paths of the objects to delete.
         quiet: Whether S3 omits the deleted objects from the response.
         etags: The ETag that each object must have to be deleted, or None,
-            in the order of ``objects``; empty if no object has one.
+            in the order of ``objects``; or empty.
     """
 
     # https://docs.aws.amazon.com/AmazonS3/latest/API/API_DeleteObjects.html
@@ -1297,7 +1298,7 @@ class S3DeleteBatch:
         cls,
         paths: Iterable[S3Path],
         quiet: bool = True,
-        etags: Mapping[S3Path, str] | None = None,
+        etags: Mapping[S3Path, str | None] | None = None,
     ) -> list[S3DeleteBatch]:
         """Group the paths into batches by bucket, in the order of the paths.
 
@@ -1305,7 +1306,7 @@ class S3DeleteBatch:
             paths: The paths of the objects to delete.
             quiet: Whether S3 omits the deleted objects from the responses.
             etags: The ETag that the object of a path must have to be
-                deleted, by path; the other objects are deleted
+                deleted, by path; the objects without one are deleted
                 unconditionally.
 
         Returns:
@@ -1457,16 +1458,16 @@ class S3DeleteResult:
         )
 
     @staticmethod
-    def raise_for_errors(
-        results: Iterable[S3DeleteResult | BaseException], *, missing_ok: bool = False
-    ) -> None:
+    def raise_for_errors(results: Iterable[S3DeleteResult | BaseException]) -> None:
         """Raise an error for the batches of a deletion that S3 could not delete.
+
+        A ``NoSuchKey`` error, which S3 reports for an object with an ETag
+        whose key no longer exists, is left out: as for a deletion without
+        an ETag, the object is gone.
 
         Args:
             results: The result of each batch, or the exception of a batch
                 that failed or did not run.
-            missing_ok: Whether a ``NoSuchKey`` error, which S3 reports for
-                an object with an ETag whose key does not exist, is left out.
 
         Raises:
             BaseException: The first exception of the batches, with a note
@@ -1479,9 +1480,7 @@ class S3DeleteResult:
             if isinstance(result, BaseException):
                 exceptions.append(result)
             else:
-                errors.extend(
-                    str(e) for e in result.errors if not (missing_ok and e.code == "NoSuchKey")
-                )
+                errors.extend(str(e) for e in result.errors if e.code != "NoSuchKey")
         message = f"Failed to delete objects: {', '.join(sorted(errors))}" if errors else None
         if exceptions:
             if message:

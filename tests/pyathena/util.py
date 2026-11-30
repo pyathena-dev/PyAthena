@@ -2374,17 +2374,15 @@ def serve_s3_objects(fs, objects, after_copy=None):
     Args:
         fs: The ``S3FileSystem``.
         objects: The ETag of each key of "bucket".
-        after_copy: Called with the objects and the source key after each
-            copy, to change the source as another client would.
+        after_copy: What another client does to the source after each copy:
+            ``"replace"`` it with an object whose ETag is ``'"new"'``, or
+            ``"delete"`` it.
 
     Returns:
         The objects, which the requests change, and the list of the
         operation name and the parameters of each request.
     """
     requests = []
-
-    def precondition_failed(condition):
-        return s3_client_error("PreconditionFailed", 412, condition)
 
     def answer(name, request):
         requests.append((name, request))
@@ -2393,7 +2391,7 @@ def serve_s3_objects(fs, objects, after_copy=None):
             if key not in objects:
                 raise FileNotFoundError(key)
             if request.get("IfMatch", objects[key]) != objects[key]:
-                raise precondition_failed("If-Match")
+                raise s3_client_error("PreconditionFailed", 412, "If-Match")
             return {"ContentLength": 2, "ETag": objects[key]}
         if name == "list_objects_v2":
             prefix = request.get("Prefix", "")
@@ -2409,12 +2407,14 @@ def serve_s3_objects(fs, objects, after_copy=None):
             if source not in objects:
                 raise FileNotFoundError(source)
             if request.get("CopySourceIfMatch", objects[source]) != objects[source]:
-                raise precondition_failed("x-amz-copy-source-If-Match")
+                raise s3_client_error("PreconditionFailed", 412, "x-amz-copy-source-If-Match")
             if request.get("IfNoneMatch") == "*" and key in objects:
-                raise precondition_failed("If-None-Match")
+                raise s3_client_error("PreconditionFailed", 412, "If-None-Match")
             objects[key] = objects[source]
-            if after_copy:
-                after_copy(objects, source)
+            if after_copy == "replace":
+                objects[source] = '"new"'
+            elif after_copy == "delete":
+                del objects[source]
             return {"CopyObjectResult": {"ETag": objects[key]}}
         if name == "delete_objects":
             errors = []

@@ -180,6 +180,30 @@ class S3ClientError:
         """
         return isinstance(error, FileNotFoundError) and cls.code_of(error) == "NoSuchUpload"
 
+    @classmethod
+    def is_copy_source_precondition_failed(cls, error: BaseException) -> bool:
+        """Tell whether an error is the 412 of a condition on the source of a copy.
+
+        CopyObject and UploadPartCopy name the failed condition on the
+        source, such as ``x-amz-copy-source-If-Match``. The 412 of the
+        HeadObject that reads the source of a multipart copy has no body and
+        names none. A 412 of a condition on the destination, such as
+        ``If-None-Match``, names that condition.
+
+        Args:
+            error: The exception, possibly raised from a botocore
+                ``ClientError``.
+
+        Returns:
+            True for such a 412.
+        """
+        response = cls.of(error)
+        return (
+            response is not None
+            and response.http_status_code == 412
+            and (not response._condition or response._condition.startswith("x-amz-copy-source-"))
+        )
+
     @property
     def code(self) -> str:
         """The S3 error code that uniquely identifies the error condition."""

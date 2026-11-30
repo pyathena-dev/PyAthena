@@ -196,7 +196,9 @@ its copy, S3 keeps the replacement, and once every request has ended, `mv` raise
 after its copy, including one whose current version is a delete marker, is no error. A
 `CopySourceIfMatch` given as a keyword argument is sent instead, and the source is
 deleted on that ETag. With a `CopySourceIfUnmodifiedSince` given as a keyword argument,
-no `CopySourceIfMatch` is added, and the source is deleted on the ETag of its lookup. A
+no `CopySourceIfMatch` is added, and the source is looked up without the cache and
+deleted on the ETag of that lookup. A 412 of a condition on the destination, such as
+`IfNoneMatch="*"`, fails the move without another copy. A
 source with a `?versionId=` suffix, including `null`, is copied without a condition and
 deleted by its version ID, which S3 does not accept together with an ETag. In a bucket
 with versioning enabled, the deletion of a key adds a delete marker. Deleting on an ETag
@@ -1002,8 +1004,8 @@ The `etags` of a batch, or of `from_paths()` by path, delete an object only if i
 has that ETag. S3 evaluates the ETag on the current version, and reports
 `PreconditionFailed` for an object with another ETag, `NoSuchKey` for a key that does
 not exist or whose current version is a delete marker, and `NotImplemented` for an
-object with both a version ID and an ETag. `S3DeleteResult.raise_for_errors()` with
-`missing_ok=True` leaves out the `NoSuchKey` errors.
+object with both a version ID and an ETag. `S3DeleteResult.raise_for_errors()` leaves
+out the `NoSuchKey` errors.
 
 ```python
 from pyathena.filesystem.s3_object import S3DeleteBatch
