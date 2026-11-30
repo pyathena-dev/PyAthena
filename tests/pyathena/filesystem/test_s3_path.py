@@ -170,16 +170,25 @@ class TestS3Path:
     def test_unstrip_protocol(self, name, expected):
         assert S3Path.unstrip_protocol(name) == expected
 
+    @pytest.mark.parametrize("key", [None, ""])
+    def test_version_without_key(self, key):
+        # GH-1491: a version names an object, which a bucket path does not;
+        # S3Path("bucket", None, "v1") named the bucket.
+        with pytest.raises(ValueError, match="needs a key"):
+            S3Path("bucket", key, "v1")
+        with pytest.raises(ValueError, match="needs a key"):
+            S3Path("bucket", key).with_version_id("v1")
+        # A version of the key "/" names an object.
+        assert S3Path("bucket", "/", "v1").version_id == "v1"
+
     @pytest.mark.parametrize(
         ("path", "expected"),
         [
             (S3Path("bucket"), True),
             (S3Path("bucket", "/"), True),
             (S3Path("bucket", "//"), True),
-            # GH-1491: a version of the key "/" is an object, while a path
-            # without a key is the bucket.
+            # GH-1491: a version of the key "/" is an object.
             (S3Path("bucket", "/", "v1"), False),
-            (S3Path("bucket", None, "v1"), True),
             (S3Path("bucket", "key"), False),
             (S3Path("bucket", "dir/"), False),
         ],

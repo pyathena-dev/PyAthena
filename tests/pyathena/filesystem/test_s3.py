@@ -2726,6 +2726,18 @@ class TestS3FileSystem:
         assert fs.info(path, version_id=version_id)["name"] == name
         assert s3_request_targets(requests) == [sent]
 
+    @pytest.mark.parametrize("path", ["s3://bucket", S3Path("bucket"), "s3://bucket//"])
+    def test_info_version_of_bucket(self, path):
+        # GH-1491: a bucket has no versions, so a version ID given with a
+        # bucket path raises; info() returned the bucket and ignored it.
+        fs = S3FileSystem(
+            key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
+        )
+        _, requests = serve_s3_keys(fs, {"key"})
+        with pytest.raises(ValueError, match="needs a key"):
+            fs.info(path, version_id="v1")
+        assert requests == []
+
     @pytest.mark.parametrize(
         ("call", "sent"),
         [

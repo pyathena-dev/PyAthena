@@ -33,7 +33,8 @@ class S3Path:
     ``key?versionId=/``). A bucket path with a version ID query, such as
     ``bucket?versionId=v1`` or ``bucket/?versionId=v1``, is not an S3 path,
     while ``bucket//?versionId=v1`` names the version ``v1`` of the key
-    ``/``. The root path, which names no bucket, is not an ``S3Path``.
+    ``/``. The root path, which names no bucket, is not an ``S3Path``, and
+    neither is a version without a key.
 
     Attributes:
         bucket: The name of the bucket.
@@ -98,11 +99,19 @@ class S3Path:
     version_id: str | None = None
 
     def __post_init__(self) -> None:
-        """Store an empty key or version ID as None, as the path prints without them."""
+        """Store an empty key or version ID as None, as the path prints without them.
+
+        Raises:
+            ValueError: If the path has a version ID but no key.
+        """
         if self.key == "":
             object.__setattr__(self, "key", None)
         if self.version_id == "":
             object.__setattr__(self, "version_id", None)
+        if self.version_id and not self.key:
+            raise ValueError(
+                f"Invalid S3 path: the version {self.version_id} needs a key in {self.bucket}."
+            )
 
     @classmethod
     def parse(cls, path: str, protocols: str | Iterable[str] = PROTOCOLS) -> S3Path:
