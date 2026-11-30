@@ -5472,6 +5472,7 @@ class TestS3FileSystem:
             raise error
 
         fs.core.copy_object_annotation = copy_object_annotation
+        gc_enabled = gc.isenabled()
         gc.disable()
         try:
             with pytest.raises(PermissionError, match="a1") as raised:
@@ -5480,7 +5481,8 @@ class TestS3FileSystem:
             # Once the thread of the call has let it go too.
             poll_until(lambda: refs["a2"]() is None, "a failure that is not raised is kept")
         finally:
-            gc.enable()
+            if gc_enabled:
+                gc.enable()
 
     @pytest.mark.parametrize("interrupt", [False, True])
     def test_multipart_copy_failed_annotation_logged_on_stop(self, caplog, interrupt):
@@ -5614,6 +5616,8 @@ class TestS3FileSystem:
         with stop_retries_on(stop), pytest.raises(CancelledError):
             fs.cp_file("s3://bucket/src", "s3://bucket/dst")
         fs._info_entry.assert_called_once()
+        # Nor is any other request sent.
+        fs.core.call.assert_not_called()
 
     def test_multipart_copy_without_annotations_raises_stop(self):
         # GH-1520: a multipart copy that an enclosing stop scope stops once

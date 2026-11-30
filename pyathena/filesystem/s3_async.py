@@ -560,12 +560,12 @@ class AioS3FileSystem(AsyncFileSystem):
         otherwise commit it, and discards it: a write whose last part was
         running when it was cancelled has nothing left that its stop would
         skip. A write that the cancellation stops discards its file before
-        it ends, which the cancellation waits for; the file of a write that
-        ended before is discarded in a thread of the filesystem without
-        being waited for; if the filesystem refuses to run that discard, such
-        as when it is shut down, the refusal is logged and the file, which is
-        out of the transaction, is not discarded. See
-        :class:`_S3TransactionWrite`.
+        it ends, which a first cancellation waits for; a repeated one ends
+        that wait. The file of a write that ended before is discarded in a
+        thread of the filesystem without being waited for; if scheduling
+        that discard fails, such as when the filesystem is shut down, the
+        failure is logged and no other discard is attempted, with the file
+        out of the transaction. See :class:`_S3TransactionWrite`.
 
         Args:
             write: The write, which opens its file with the callable that it
