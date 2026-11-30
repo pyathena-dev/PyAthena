@@ -67,7 +67,7 @@ if TYPE_CHECKING:
         Table,
         UniqueConstraint,
     )
-    from sqlalchemy.sql.ddl import CreateTable
+    from sqlalchemy.sql.ddl import CreateTable, ExecutableDDLElement
     from sqlalchemy.sql.elements import BinaryExpression, ClauseElement
     from sqlalchemy.sql.functions import Function
     from sqlalchemy.sql.selectable import GenerativeSelect
@@ -1304,8 +1304,10 @@ class AthenaDDLCompiler(DDLCompiler):
     - Partitioning (both Hive-style and Iceberg transforms)
     - Bucketing/clustering for optimized queries
 
-    The compiler uses backtick quoting for DDL identifiers (different from
-    DML which uses double quotes) and handles Athena's reserved words.
+    Athena parses most DDL with Hive, so the compiler quotes identifiers with
+    backticks and the DDL reserved words. ``CREATE VIEW``, ``DROP VIEW``, and
+    ``CREATE TABLE AS``, which Athena parses with Trino, use the double quotes
+    and reserved words of DML instead.
 
     Example:
         A table created with this compiler might generate::
@@ -1326,6 +1328,14 @@ class AthenaDDLCompiler(DDLCompiler):
         https://docs.aws.amazon.com/athena/latest/ug/create-table.html
     """
 
+    # The visit names of the DDL statements that Athena parses with Trino.
+    _TRINO_STATEMENTS: ClassVar[frozenset[str]] = frozenset(
+        {"create_view", "drop_view", "create_table_as"}
+    )
+
+    _parsed_by_trino: bool
+    _preparer: IdentifierPreparer
+
     # The column option that gives the argument of each Iceberg partition
     # transform that takes one.
     _PARTITION_TRANSFORM_ARGUMENTS: ClassVar[Mapping[str, str]] = {
@@ -1342,29 +1352,32 @@ class AthenaDDLCompiler(DDLCompiler):
 
     @preparer.setter
     def preparer(self, value: IdentifierPreparer) -> None:
-        """Keep a DDL preparer and replace any other preparer with one.
+        """Keep the preparer that quotes identifiers for the statement's parser.
 
         ``Compiler.__init__`` assigns the dialect's DML preparer and then, for a
         ``schema_translate_map``, a copy of the current preparer that renders
-        schema placeholders. Keeping that copy translates the schema while
-        quoting with backticks and the DDL reserved words.
+        schema placeholders. A statement that Athena parses with Trino keeps
+        them, so its names and translated schemas use double quotes. Any other
+        statement keeps a DDL preparer and replaces any other preparer with
+        one, so its names and translated schemas use backticks and the DDL
+        reserved words.
 
         Args:
             value: The preparer to use.
         """
-        if not isinstance(value, AthenaDDLIdentifierPreparer):
+        if not self._parsed_by_trino and not isinstance(value, AthenaDDLIdentifierPreparer):
             value = AthenaDDLIdentifierPreparer(self.dialect)
         self._preparer = value
 
     def __init__(
         self,
         dialect: AthenaDialect,
-        statement: CreateTable,
+        statement: ExecutableDDLElement,
         schema_translate_map: dict[str | None, str | None] | None = None,
         render_schema_translate: bool = False,
         compile_kwargs: dict[str, Any] | None = None,
     ):
-        """Initialize the DDL compiler with an ``AthenaDDLIdentifierPreparer``.
+        """Initialize the DDL compiler with the preparer for the statement's parser.
 
         Args:
             dialect: The Athena dialect.
@@ -1376,6 +1389,10 @@ class AthenaDDLCompiler(DDLCompiler):
             compile_kwargs: Compiler keyword arguments. ``None`` is replaced with
                 an empty mapping.
         """
+        # Compiled.__init__ assigns the preparer before it stores the statement.
+        self._parsed_by_trino = (
+            statement is not None and statement.__visit_name__ in self._TRINO_STATEMENTS
+        )
         super().__init__(
             dialect=dialect,
             statement=statement,

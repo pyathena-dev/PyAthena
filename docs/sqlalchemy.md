@@ -137,7 +137,7 @@ Adaptive SDK retries regulate the request rate of one client; they do not coordi
 For highly concurrent reflection or `checkfirst` DDL, bound the concurrency of metadata requests and consider `botocore.config.Config(retries={"mode": "adaptive"})` on the connection.
 
 Use SQLAlchemy's identifier quoting for reserved words or names beginning with an underscore.
-The dialect uses backticks for table DDL and double quotes for DML.
+The dialect uses backticks for the DDL that Athena parses with Hive, such as `CREATE TABLE` and `DROP TABLE`, and double quotes for DML and for `CREATE VIEW`, `DROP VIEW`, and `CREATE TABLE AS`, which Athena parses with Trino.
 Quoted names still follow Athena's naming rules: Athena lowercases identifiers, and table names containing spaces or embedded quotes are not supported.
 The dialect declares a maximum identifier length of 255 characters to SQLAlchemy.
 For table names longer than 128 characters, reflection uses Athena's `ListTableMetadata` API because [`GetTableMetadata`](https://docs.aws.amazon.com/athena/latest/APIReference/API_GetTableMetadata.html) rejects those names.
