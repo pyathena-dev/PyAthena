@@ -639,6 +639,13 @@ class TestS3MultipartUploadPart:
         assert actual.bucket_key_enabled is False
         assert actual.request_charged is None
 
+    def test_to_api_repr_requires_algorithm(self):
+        # GH-1529: the algorithm is required, so that a call without it fails
+        # instead of leaving out the checksum.
+        part = S3MultipartUploadPart(2, {"ETag": '"part"', "ChecksumSHA256": "checksum"})
+        with pytest.raises(TypeError):
+            part.to_api_repr()  # type: ignore[call-arg]
+
     @pytest.mark.parametrize(
         ("field", "property_name"),
         [
@@ -664,8 +671,6 @@ class TestS3MultipartUploadPart:
         algorithm = field.removeprefix("Checksum")
         assert part.to_api_repr(algorithm) == {"ETag": '"part"', "PartNumber": 2, field: "checksum"}
         assert part.to_api_repr(None) == {"ETag": '"part"', "PartNumber": 2}
-        with pytest.raises(TypeError):
-            part.to_api_repr()  # type: ignore[call-arg]
         other = "SHA1" if algorithm != "SHA1" else "SHA256"
         assert part.to_api_repr(other) == {"ETag": '"part"', "PartNumber": 2}
 
