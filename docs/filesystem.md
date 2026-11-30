@@ -712,6 +712,12 @@ version, named as `ls(versions=True)` names it, without listing the keys under t
 path. They look the version up as `info()` does: if HeadObject reports it missing,
 `ls()` raises `FileNotFoundError` and `find()` returns nothing, and other errors, such
 as the `400 Bad Request` of a version ID that the bucket rejects, are raised.
+`info()` of a version other than `null` that the path or `version_id` names gives the
+entry the same name, such as `bucket/key?versionId=v1`, and `du(total=False)` names its
+size the same way; an entry looked up without a version, or with the `null` version,
+is named after its key. The `version_id` of an entry looked up with HeadObject is the
+requested version, or the version that HeadObject reports, also without
+`version_aware`, which alone pins reads to it; a listed entry has none.
 
 ```python
 fs = s3_filesystem(

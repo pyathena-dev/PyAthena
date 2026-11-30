@@ -412,21 +412,65 @@ class TestS3FileSystem:
 
     @pytest.mark.parametrize("version_aware", [False, True])
     def test_info_version_aware_heads_listed_file(self, version_aware):
-        # Only in version-aware mode is the version that HeadObject reports
-        # pinned, and is a listed file looked up, since the listed entry has
-        # no version to pin.
+        # Only in version-aware mode is a listed file looked up, since the
+        # listed entry has no version to pin. GH-1529: the entry of a lookup
+        # records the version that HeadObject reports in either mode.
         fs = self._make_fs()
         fs.version_aware = version_aware
         fs._listing_cache.put_listing("bucket/d", "/", [self._file_object("d/direct")])
         fs.core.call.return_value = {"ContentLength": 4, "VersionId": "v1"}
-        expected = "v1" if version_aware else None
 
-        assert fs.info("s3://bucket/d/direct").version_id == expected
-        assert fs.info("s3://bucket/other").version_id == expected
+        assert fs.info("s3://bucket/d/direct").version_id == ("v1" if version_aware else None)
+        assert fs.info("s3://bucket/other").version_id == "v1"
         looked_up = ["d/direct", "other"] if version_aware else ["other"]
         assert fs.core.call.call_args_list == [
             mock.call(fs.core.client.head_object, Bucket="bucket", Key=key) for key in looked_up
         ]
+
+    @pytest.mark.parametrize(
+        ("path", "version_id", "name", "recorded"),
+        [
+            ("s3://bucket/d/key?versionId=v1", None, "bucket/d/key?versionId=v1", "v1"),
+            ("s3://bucket/d/key", "v1", "bucket/d/key?versionId=v1", "v1"),
+            ("s3://bucket/d/key?versionId=null", None, "bucket/d/key", "null"),
+            ("s3://bucket/d/key", None, "bucket/d/key", "v1"),
+        ],
+        ids=["path-version", "version_id", "null-version", "current"],
+    )
+    def test_info_names_an_explicit_version(self, path, version_id, name, recorded):
+        # GH-1529: info() names an explicitly requested version other than
+        # "null" as ls() and find() do, from the request; the entry of any
+        # other lookup keeps the name of its key, though HeadObject reports a
+        # version, and a lookup of the key afterwards is not named after it.
+        # The requested version is recorded, or else the reported one.
+        fs = self._make_fs()
+        fs.core.call.return_value = {"ContentLength": 4, "VersionId": "v1"}
+
+        actual = fs.info(path, version_id=version_id)
+        assert (actual["name"], actual["version_id"]) == (name, recorded)
+        if name != "bucket/d/key":
+            assert fs.info("s3://bucket/d/key")["name"] == "bucket/d/key"
+
+    def test_read_without_version_aware_is_not_pinned(self):
+        # GH-1529: the entry records the version that HeadObject reports also
+        # without version_aware, and the reads of a filesystem that is not
+        # version-aware are still not pinned to it.
+        fs = S3FileSystem(
+            key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
+        )
+        sent = []
+
+        def call(method, **request):
+            sent.append((method.__name__, request.get("VersionId")))
+            if method.__name__ == "head_object":
+                return {"ContentLength": 2, "ETag": '"e"', "VersionId": "v1"}
+            return {"Body": io.BytesIO(b"aa"), "ContentLength": 2, "ETag": '"e"'}
+
+        fs.core.call = mock.MagicMock(side_effect=call)
+        assert fs.info("s3://bucket/key")["version_id"] == "v1"
+        with fs.open("s3://bucket/key", "rb") as f:
+            assert f.read() == b"aa"
+        assert [v for name, v in sent if name == "get_object"] == [None]
 
     def test_exists_version_ignores_cached_parent_listing(self):
         # The listing describes the current versions, so a version missing
@@ -2393,9 +2437,9 @@ class TestS3FileSystem:
             ),
             pytest.param(
                 # A path with a version still names the version, and its size
-                # is named by its key, as info() names it.
+                # is named as info() names it, with the version (GH-1529).
                 lambda fs: fs.du("s3://bucket/a/x?versionId=v1", total=False),
-                {"bucket/a/x": 2},
+                {"bucket/a/x?versionId=v1": 2},
                 [("head_object", "a/x", "v1")],
                 id="du-version",
             ),
@@ -2599,28 +2643,31 @@ class TestS3FileSystem:
         assert sorted(callback.sources) == ["bucket/a", "bucket/a/x", "bucket/a/x?versionId=null"]
 
     @pytest.mark.parametrize(
-        ("path", "version_id", "sent"),
+        ("path", "version_id", "sent", "name"),
         [
             (
                 S3Path("bucket", "a/x?versionId=null"),
                 None,
                 ("head_object", "a/x?versionId=null", None),
+                "bucket/a/x?versionId=null",
             ),
+            # GH-1529: an explicit version names the entry, after the key.
             (
                 S3Path("bucket", "a/x?versionId=null"),
                 "v2",
                 ("head_object", "a/x?versionId=null", "v2"),
+                "bucket/a/x?versionId=null?versionId=v2",
             ),
         ],
     )
-    def test_info_looks_up_path_as_it_is(self, path, version_id, sent):
+    def test_info_looks_up_path_as_it_is(self, path, version_id, sent, name):
         # GH-1403: info() looks an S3Path up by its bucket, key and version,
         # as given or from version_id, never by parsing its name.
         fs = S3FileSystem(
             key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
         )
         _, requests = serve_s3_keys(fs, self.NULL_KEYS)
-        assert fs.info(path, version_id=version_id)["name"] == "bucket/a/x?versionId=null"
+        assert fs.info(path, version_id=version_id)["name"] == name
         assert s3_request_targets(requests) == [sent]
 
     @pytest.mark.parametrize(
