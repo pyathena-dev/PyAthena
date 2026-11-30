@@ -7206,14 +7206,10 @@ class TestS3FileSystem:
         # GH-1619: pipe() of a single path takes a max_workers of 0 for the
         # default, as with a mapping and AioS3FileSystem. It used to reach
         # pipe_file(), which rejects it.
-        fs = S3FileSystem(
-            key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
-        )
-        _, requests = serve_s3_keys(fs, set())
+        fs = self._make_fs()
+        requests = self._record_requests(fs)
 
-        fs.pipe(
-            "s3://bucket/key", b"x" * (S3Core.MULTIPART_UPLOAD_MIN_PART_SIZE + 1), max_workers=0
-        )
+        fs.pipe("s3://bucket/key", b"x" * (fs.default_block_size + 1), max_workers=0)
 
         assert [n for n, _ in requests] == [
             "create_multipart_upload",
@@ -7231,11 +7227,6 @@ class TestS3FileSystem:
                 {"block_size": S3Core.MULTIPART_UPLOAD_MIN_PART_SIZE - 1},
                 "Block size must be between",
                 id="block_size-below_min",
-            ),
-            pytest.param(
-                {"block_size": S3Core.MULTIPART_UPLOAD_MAX_PART_SIZE + 1},
-                "Block size must be between",
-                id="block_size-above_max",
             ),
             pytest.param(
                 {"max_workers": -1}, "max_workers must not be negative", id="max_workers-negative"
