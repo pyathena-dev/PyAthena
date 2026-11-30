@@ -881,9 +881,7 @@ class S3FileSystem(AbstractFileSystem):
             **{k: v for k, v in client_kwargs.items() if k in self._CLIENT_PASSING_ARGS},
         )
 
-    def _lookup_params(
-        self, params: Mapping[str, Any], method: str = "head_object"
-    ) -> dict[str, Any]:
+    def _lookup_params(self, params: Mapping[str, Any], path: S3Path) -> dict[str, Any]:
         """Select the lookup parameters by which a lookup is sent and cached.
 
         A request carries the authorization parameters of the call over
@@ -895,14 +893,16 @@ class S3FileSystem(AbstractFileSystem):
         Args:
             params: The parameters of the call; those that are not
                 authorization parameters are ignored.
-            method: The client method of the lookup, ``head_object`` or
-                ``head_bucket``, which sends only ``ExpectedBucketOwner``.
+            path: The path that is looked up: a key path with HeadObject,
+                and a bucket path with HeadBucket, which sends only
+                ``ExpectedBucketOwner``.
 
         Returns:
             An empty dictionary if the merged parameters are the
             filesystem's own, and otherwise all of them.
         """
         core = self.core
+        method = "head_object" if path.key else "head_bucket"
         own = core.operation_params(method, core.authorization_params(core.request_kwargs))
         merged = {**own, **core.operation_params(method, core.authorization_params(params))}
         return {} if merged == own else merged
@@ -929,8 +929,8 @@ class S3FileSystem(AbstractFileSystem):
         Returns:
             The bucket object, or None if the bucket does not exist.
         """
-        lookup_kwargs = self._lookup_params(lookup_kwargs or {}, "head_bucket")
         path = S3Path(bucket)
+        lookup_kwargs = self._lookup_params(lookup_kwargs or {}, path)
         file = None if refresh else self._listing_cache.get_lookup(path, lookup_kwargs)
         if file is None:
             since = self._listing_cache.generation(bucket)
@@ -978,7 +978,7 @@ class S3FileSystem(AbstractFileSystem):
         Returns:
             The object, or None if it does not exist.
         """
-        lookup_kwargs = self._lookup_params(lookup_kwargs or {})
+        lookup_kwargs = self._lookup_params(lookup_kwargs or {}, path)
         file = None if refresh else self._listing_cache.get_lookup(path, lookup_kwargs)
         if file is None:
             since = self._listing_cache.generation(path.bucket)
@@ -1406,11 +1406,7 @@ class S3FileSystem(AbstractFileSystem):
             FileNotFoundError: If the path does not exist.
         """
         version_id = path.version_id
-        # A bucket is looked up with HeadBucket, which sends only
-        # ExpectedBucketOwner.
-        lookup_kwargs = self._lookup_params(
-            lookup_kwargs or {}, "head_object" if path.key else "head_bucket"
-        )
+        lookup_kwargs = self._lookup_params(lookup_kwargs or {}, path)
         name = path.name
         # Cached entries describe the current version of a path as looked up
         # without lookup parameters, so an explicit version or lookup
@@ -2381,7 +2377,7 @@ class S3FileSystem(AbstractFileSystem):
             # The root always exists.
             return True
         s3_path = S3Path.parse(path)
-        lookup_kwargs = self._lookup_params(kwargs, "head_object" if s3_path.key else "head_bucket")
+        lookup_kwargs = self._lookup_params(kwargs, s3_path)
         # The cached listings are made with the filesystem's own parameters.
         use_listings = not refresh and not lookup_kwargs
         if s3_path.key:

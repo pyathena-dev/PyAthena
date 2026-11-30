@@ -235,7 +235,8 @@ class TestS3FileSystem:
         # defaults to a listing of one directory, an empty bucket listing, or
         # a directory entry of the path. The entries are stored as they are,
         # not compared with each other as fresh results are (GH-1525): the
-        # lookups first, and then the listings under the keys of the cache.
+        # lookups first, and then the listings under the keys of the cache,
+        # since the default values do not agree with each other.
         cache = fs._listing_cache
         for kind, *args in entries:
             if kind in ("lookup", "lookups"):
@@ -247,7 +248,7 @@ class TestS3FileSystem:
                 )
         for kind, *args in entries:
             if kind == "buckets":
-                fs.dircache[""] = [] if value is None else value
+                cache.put_buckets([] if value is None else value)
             elif kind == "listing":
                 fs.dircache[tuple(args)] = (
                     [S3Object.directory("bucket", "dir")] if value is None else value
@@ -1741,18 +1742,7 @@ class TestS3FileSystem:
         )
         # A listing of the same object, whose ETag the next open would use
         # if the failed read removed only the lookup.
-        fs._listing_cache.put_listing(
-            "bucket",
-            "/",
-            [
-                S3Object(
-                    init={"Key": "key", "Size": 2, "ETag": '"old"'},
-                    type=S3ObjectType.S3_OBJECT_TYPE_FILE,
-                    bucket="bucket",
-                    key="key",
-                )
-            ],
-        )
+        fs._listing_cache.put_listing("bucket", "/", [self._looked_up_file("key", '"old"')])
 
         def get_object(request):
             if request["IfMatch"] != '"new"':
@@ -9120,18 +9110,7 @@ class TestS3FileSystem:
         fs.core.call.return_value = {"ContentLength": 2, "ETag": '"e"', "ContentType": "text/plain"}
         # A listing of the same object, which has no content type (GH-1525:
         # a lookup that contradicts a listing removes it).
-        fs._listing_cache.put_listing(
-            "bucket",
-            "/",
-            [
-                S3Object(
-                    init={"Key": "key", "Size": 2, "ETag": '"e"'},
-                    type=S3ObjectType.S3_OBJECT_TYPE_FILE,
-                    bucket="bucket",
-                    key="key",
-                )
-            ],
-        )
+        fs._listing_cache.put_listing("bucket", "/", [self._looked_up_file("key")])
         path = "s3://bucket/key"
         other_key = {**self.LOOKUP_KWARGS, "SSECustomerKey": "j" * 32}
 
