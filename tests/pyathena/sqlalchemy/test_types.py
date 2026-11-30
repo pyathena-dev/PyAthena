@@ -3,7 +3,7 @@ from decimal import Decimal
 
 import numpy as np
 import pytest
-from sqlalchemy import cast, column, literal, select, types
+from sqlalchemy import cast, column, exc, literal, select, types
 
 from pyathena.sqlalchemy.rest import AthenaRestDialect
 from pyathena.sqlalchemy.types import AthenaArray
@@ -134,21 +134,15 @@ class TestAthenaNumeric:
 
 
 @pytest.mark.parametrize("type_", [types.Numeric(10, 2), types.Float()])
-def test_other_literal_values_render_as_sqlalchemy(type_):
-    # A value that is neither a Decimal nor a real number takes SQLAlchemy's own
-    # literal processor, which checks that the value is a number in 2.0.52 and
-    # later.
-    dialect = AthenaRestDialect()
-    value = "1 OR 1=1"
-
-    def outcome(processor):
-        try:
-            return processor(value)
-        except Exception as e:
-            return type(e)
-
-    adapted = type_.dialect_impl(dialect).literal_processor(dialect)
-    assert outcome(adapted) == outcome(type_.literal_processor(dialect))
+@pytest.mark.parametrize(
+    ("literal_execute", "compile_kwargs"),
+    [(False, {"literal_binds": True}), (True, {"render_postcompile": True})],
+)
+def test_non_numeric_literal_raises(type_, literal_execute, compile_kwargs):
+    # SQLAlchemy's own literal processor checks that the value is a number.
+    expression = literal("1 OR 1=1", type_, literal_execute=literal_execute)
+    with pytest.raises(exc.CompileError):
+        _literal_sql(expression, compile_kwargs)
 
 
 class TestAthenaFloat:

@@ -959,8 +959,8 @@ class S3ObjectVersion(_S3Response):
     def path(self) -> S3Path:
         """The path of the version, with its version ID, including ``null``.
 
-        The key is that of the listing, which is URL-encoded when the listing
-        was requested with ``EncodingType="url"``.
+        The key is that of the listing, which :class:`S3Core` decodes when
+        the listing was requested with ``EncodingType="url"``.
         """
         return S3Path(self.bucket, self.key, self.version_id)
 

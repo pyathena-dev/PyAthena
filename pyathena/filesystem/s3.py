@@ -23,7 +23,6 @@ from glob import has_magic
 from io import BufferedIOBase, BufferedRandom, BufferedReader, BufferedWriter, BytesIO, FileIO
 from stat import S_ISDIR, S_ISREG
 from typing import TYPE_CHECKING, Any, BinaryIO, ClassVar, cast
-from urllib.parse import unquote_plus
 
 from boto3 import Session
 from botocore import UNSIGNED
@@ -38,7 +37,7 @@ from fsspec.spec import AbstractBufferedFile
 from fsspec.utils import check_contained, isfilelike, other_paths, stringify_path, tokenize
 
 from pyathena.filesystem.s3_cache import S3ListingCache
-from pyathena.filesystem.s3_core import S3Core
+from pyathena.filesystem.s3_core import S3Core, S3MultipartCopyPlan
 from pyathena.filesystem.s3_errors import S3ClientError
 from pyathena.filesystem.s3_executor import (
     ItemT,
@@ -49,6 +48,7 @@ from pyathena.filesystem.s3_executor import (
     _S3PoolScope,
 )
 from pyathena.filesystem.s3_object import (
+    S3CompleteMultipartUpload,
     S3DeleteBatch,
     S3DeleteResult,
     S3Metadata,
@@ -891,7 +891,8 @@ class S3FileSystem(AbstractFileSystem):
 
         The result is cached apart for each set of lookup parameters (see
         :meth:`S3ListingCache.get_lookup`). A missing bucket evicts its
-        entries and the cached bucket listing that still lists it.
+        entries, every entry cached below it, and the cached bucket listing
+        that still lists it.
 
         Args:
             bucket: The bucket name.
@@ -907,11 +908,16 @@ class S3FileSystem(AbstractFileSystem):
         file = None if refresh else self._listing_cache.get_lookup(path, lookup_kwargs)
         if file is None:
             try:
-                bucket_entry = self.core.head_bucket(
-                    bucket, **self.core.operation_params("head_bucket", lookup_kwargs)
-                )
-            except FileNotFoundError:
-                self._listing_cache.evict_missing(path)
+                # Signing for a directory bucket or access point can create an
+                # S3 Express session, which names the bucket that is missing.
+                with self._evicting_stale(path):
+                    bucket_entry = self.core.head_bucket(
+                        bucket, **self.core.operation_params("head_bucket", lookup_kwargs)
+                    )
+            except FileNotFoundError as e:
+                if S3ClientError.code_of(e) is None:
+                    # An error that S3 returned has been evicted above.
+                    self._listing_cache.evict_missing(path)
                 return None
             file = S3Object.from_bucket(bucket_entry)
             self._listing_cache.put_lookup(path, lookup_kwargs, file)
@@ -945,11 +951,16 @@ class S3FileSystem(AbstractFileSystem):
         file = None if refresh else self._listing_cache.get_lookup(path, lookup_kwargs)
         if file is None:
             try:
-                metadata = self.core.head_object(
-                    path, **self.core.operation_params("head_object", lookup_kwargs)
-                )
-            except FileNotFoundError:
-                self._listing_cache.evict_missing(path)
+                # Signing for a directory bucket can create an S3 Express
+                # session, which reports a missing bucket.
+                with self._evicting_stale(path):
+                    metadata = self.core.head_object(
+                        path, **self.core.operation_params("head_object", lookup_kwargs)
+                    )
+            except FileNotFoundError as e:
+                if S3ClientError.code_of(e) is None:
+                    # An error that S3 returned has been evicted above.
+                    self._listing_cache.evict_missing(path)
                 return None
             if self.version_aware and not version_id:
                 # Pin the version of the object so that subsequent reads see
@@ -1021,10 +1032,10 @@ class S3FileSystem(AbstractFileSystem):
         """List the objects and common prefixes under the key prefix of a directory.
 
         A complete, non-empty listing of the directory is cached with the
-        name of the directory and the delimiter, and an empty one, or a
-        listing that raises FileNotFoundError because the bucket does not
-        exist, evicts it. ``invalidate_cache`` drops it when the
-        path or a path under it is invalidated.
+        name of the directory and the delimiter, and an empty one evicts it.
+        A listing that finds the bucket missing evicts every entry cached
+        of the bucket (see :meth:`_evicting_stale`). ``invalidate_cache``
+        drops it when the path or a path under it is invalidated.
 
         A common prefix is named after its prefix without the final
         delimiter, so the common prefix ``dir//`` of a key with an empty
@@ -1054,7 +1065,7 @@ class S3FileSystem(AbstractFileSystem):
             return cached
 
         files: list[S3Object] = []
-        try:
+        with self._evicting_stale(S3Path(bucket)):
             for page in self.core.list_objects(
                 bucket,
                 prefix=directory.listing_prefix() + prefix,
@@ -1064,10 +1075,6 @@ class S3FileSystem(AbstractFileSystem):
                     S3Object.directory(bucket, c.prefix[:-1]) for c in page.common_prefixes
                 )
                 files.extend(S3Object.from_summary(o) for o in page.objects)
-        except FileNotFoundError:
-            # The bucket does not exist, so the cached listing is stale.
-            self._listing_cache.evict_listing(name, delimiter)
-            raise
         if use_cache:
             self._listing_cache.put_listing(name, delimiter, files)
         return files
@@ -1196,14 +1203,15 @@ class S3FileSystem(AbstractFileSystem):
         files = self._ls_prefix_versions(S3Object.directory(s3_path.bucket, s3_path.key))
         if not files and s3_path.key:
             # The path may point at an object rather than a key prefix.
-            files = [
-                S3Object.from_version(v)
-                for page in self.core.list_object_versions(
-                    s3_path.bucket, prefix=s3_path.key, delimiter="/"
-                )
-                for v in page.versions
-                if v.key == s3_path.key
-            ]
+            with self._evicting_stale(S3Path(s3_path.bucket)):
+                files = [
+                    S3Object.from_version(v)
+                    for page in self.core.list_object_versions(
+                        s3_path.bucket, prefix=s3_path.key, delimiter="/"
+                    )
+                    for v in page.versions
+                    if v.key == s3_path.key
+                ]
         return files
 
     def _ls_prefix_versions(self, directory: S3Object) -> list[S3Object]:
@@ -1218,11 +1226,14 @@ class S3FileSystem(AbstractFileSystem):
         """
         bucket = directory.bucket
         files: list[S3Object] = []
-        for page in self.core.list_object_versions(
-            bucket, prefix=directory.listing_prefix(), delimiter="/"
-        ):
-            files.extend(S3Object.directory(bucket, c.prefix[:-1]) for c in page.common_prefixes)
-            files.extend(S3Object.from_version(v) for v in page.versions)
+        with self._evicting_stale(S3Path(bucket)):
+            for page in self.core.list_object_versions(
+                bucket, prefix=directory.listing_prefix(), delimiter="/"
+            ):
+                files.extend(
+                    S3Object.directory(bucket, c.prefix[:-1]) for c in page.common_prefixes
+                )
+                files.extend(S3Object.from_version(v) for v in page.versions)
         return files
 
     def _ls_directory(
@@ -1266,9 +1277,11 @@ class S3FileSystem(AbstractFileSystem):
         exists, with a ListObjectsV2 request (``Delimiter="/"``,
         ``MaxKeys=1``) that checks whether it is a key prefix; a bucket path
         is looked up with HeadBucket. If these requests find a listed object
-        missing, or find a key prefix, the cached listing of the parent is
-        removed. With ``version_aware``, a cached file
-        entry without a version ID is looked up again. With an explicit
+        missing, the cached listing of the parent is removed, and if they
+        find a key prefix, a cached listing of the parent that is left is
+        removed unless it lists the directory. With
+        ``version_aware``, a cached file entry without a version ID is looked
+        up again. With an explicit
         version, the cached entries of the path are skipped, the
         HeadObject result is cached under the name and the version ID, apart
         from the key and other versions, except for the ``null`` version, which an
@@ -1408,18 +1421,20 @@ class S3FileSystem(AbstractFileSystem):
                 return bucket_info
             raise FileNotFoundError(str(path))
 
-        page = self.core.list_objects_page(
-            path.bucket,
-            prefix=path.subtree_prefix,
-            delimiter="/",
-            max_keys=1,
-            **self.core.operation_params("list_objects_v2", lookup_kwargs),
-        )
+        with self._evicting_stale(S3Path(path.bucket)):
+            page = self.core.list_objects_page(
+                path.bucket,
+                prefix=path.subtree_prefix,
+                delimiter="/",
+                max_keys=1,
+                **self.core.operation_params("list_objects_v2", lookup_kwargs),
+            )
         if (page.key_count or 0) > 0 or page.objects or page.common_prefixes:
+            directory = S3Object.directory(path.bucket, path.key.rstrip("/") if path.key else None)
             # Nothing caches the key prefix, and the cached listing of the
             # parent may predate it.
-            self._listing_cache.evict_parent_listing(path)
-            return S3Object.directory(path.bucket, path.key.rstrip("/") if path.key else None)
+            self._listing_cache.evict_listing_without_directory(path, directory.name)
+            return directory
         raise FileNotFoundError(str(path))
 
     def _find(
@@ -2372,7 +2387,10 @@ class S3FileSystem(AbstractFileSystem):
                 raise TypeError(f"rm_file() got multiple values for keyword argument '{name}'")
         _logger.debug(f"Delete object: {s3_path.uri}")
         try:
-            self.core.delete_object(s3_path, **self.core.operation_params("delete_object", kwargs))
+            with self._evicting_stale(s3_path):
+                self.core.delete_object(
+                    s3_path, **self.core.operation_params("delete_object", kwargs)
+                )
         finally:
             # Also after a failure, which may have deleted the object.
             self.invalidate_cache(path)
@@ -2384,6 +2402,13 @@ class S3FileSystem(AbstractFileSystem):
         in parallel requests of up to ``S3DeleteBatch.MAX_KEYS`` keys each,
         one set of requests per bucket. A path with a version ID deletes that
         version without expansion.
+
+        Unlike the other batch operations, ``rm`` sends every DeleteObjects
+        request, also after another has failed, and raises once all of them
+        have ended: the first exception that a request raised, in the order
+        of the requests, with a note that lists the objects that S3 reported
+        as not deleted, or else an ``OSError`` that lists them. An interrupt
+        cancels the requests that have not started.
 
         Args:
             path: S3 path (s3://bucket/key) or list of paths to delete.
@@ -2692,7 +2717,8 @@ class S3FileSystem(AbstractFileSystem):
             The result of the request.
         """
         try:
-            return self.core.delete_objects(batch, **kwargs)
+            with self._evicting_stale(S3Path(batch.bucket)):
+                return self.core.delete_objects(batch, **kwargs)
         finally:
             for path in batch.objects:
                 self._invalidate(path)
@@ -2735,7 +2761,12 @@ class S3FileSystem(AbstractFileSystem):
         if not path:
             raise ValueError("Cannot create the root directory.")
         s3_path = S3Path.parse(path)
-        if self.exists(s3_path.bucket):
+        # Looked up with HeadBucket when the answer decides whether the
+        # bucket is created or FileExistsError is raised, since the cache may
+        # predate a bucket that another client has created or deleted. A key
+        # prefix that cannot create the bucket uses the cache. A bucket that
+        # HeadBucket denies access to (403) exists, as for exists().
+        if self.exists(s3_path.bucket, refresh=not s3_path.key or self.allow_bucket_creation):
             if not s3_path.key:
                 # Requested to create a bucket, but the bucket already exists.
                 raise FileExistsError(s3_path.bucket)
@@ -2868,9 +2899,10 @@ class S3FileSystem(AbstractFileSystem):
             kwargs = {"IfNoneMatch": "*", **kwargs}
 
         try:
-            return self.core.call(
-                self.core.client.put_object, Bucket=s3_path.bucket, Key=s3_path.key, **kwargs
-            )
+            with self._evicting_stale(s3_path):
+                return self.core.call(
+                    self.core.client.put_object, Bucket=s3_path.bucket, Key=s3_path.key, **kwargs
+                )
         except FileExistsError as e:
             if truncate:
                 raise
@@ -3168,9 +3200,10 @@ class S3FileSystem(AbstractFileSystem):
                 list.
             recursive: Whether to copy the directories with their contents.
             maxdepth: Maximum depth of a recursive copy.
-            on_error: ``"raise"`` or ``"ignore"`` for a missing source; by
-                default ``"ignore"`` with ``recursive`` and ``"raise"``
-                otherwise.
+            on_error: ``"ignore"`` to skip a missing source; any other value
+                raises its ``FileNotFoundError``, as in fsspec's
+                ``AsyncFileSystem._copy()``. By default ``"ignore"`` with
+                ``recursive`` and ``"raise"`` otherwise.
             batch_size: Number of copies to run at the same time. By default
                 the ``batch_size`` of the filesystem; None or -1 there is
                 ``max_workers``. With ``n`` copies at once, the smaller of
@@ -3213,7 +3246,7 @@ class S3FileSystem(AbstractFileSystem):
             copy_pair,
             pairs,
             concurrency,
-            counts=None if on_error == "raise" else lambda e: not isinstance(e, FileNotFoundError),
+            counts=None if on_error != "ignore" else lambda e: not isinstance(e, FileNotFoundError),
         )
 
     def get(
@@ -3646,6 +3679,8 @@ class S3FileSystem(AbstractFileSystem):
         if not source.key or not destination.key:
             raise ValueError("Cannot copy buckets.")
 
+        # A stopped copy sends nothing, also not the lookup of its source.
+        raise_if_stopped(f"copy {source.uri} to {destination.uri}")
         # The object that is copied, looked up with the parameters that
         # authorize the access to it, such as its customer-provided key.
         source_kwargs = self.core.copy_source_params(kwargs)
@@ -3657,7 +3692,7 @@ class S3FileSystem(AbstractFileSystem):
         size1 = info1.get("size", 0)
         try:
             # A source found missing is evicted, as a lookup evicts it.
-            with self._evicting_stale(source):
+            with self._evicting_stale(source, other_bucket=destination.bucket):
                 if size1 <= self.core.MULTIPART_UPLOAD_MAX_PART_SIZE:
                     raise_if_stopped(f"copy {source.uri} to {destination.uri}")
                     try:
@@ -3700,6 +3735,8 @@ class S3FileSystem(AbstractFileSystem):
         """
         if S3ClientError.code_of(error) != "InvalidRequest":
             return False
+        # A stopped copy does not look the source up again.
+        raise_if_stopped(f"look up {source.uri} again")
         try:
             info = self._info_entry(source, refresh=True, **lookup_kwargs)
         except Exception:
@@ -3721,18 +3758,20 @@ class S3FileSystem(AbstractFileSystem):
         parts are copied in parallel with UploadPartCopy, ``max_workers`` at
         a time, each one sent once an earlier one has finished, and the
         annotations are copied onto the destination after the upload
-        completes. A failed part or completion aborts the upload, and so does
-        an interrupt, after the creation of the upload and the running part
-        copies, which then make no further attempt, have finished. A further
-        interrupt while the creation is waited for does not stop that wait,
-        and is raised once the upload is aborted; one while the part copies
-        are waited for or the upload is aborted stops the cleanup, and the
-        upload ID is logged. A failed annotation copy is
-        raised and leaves the destination in place. The annotations are
-        copied, retries included, also once an enclosing stop scope, such as
-        that of a batch operation, has been stopped, since the destination is
-        committed; until then, a stop sends no further part or completion
-        and the upload is aborted. If HeadObject reports a
+        completes (see :meth:`_copy_annotations`). Once the upload has been
+        created, the listings above it are invalidated, which show it in a
+        directory bucket. A failed part or completion aborts the upload, and
+        so does an interrupt, after the creation of the upload and the running
+        part copies, which then make no further attempt, have finished. A
+        further interrupt while the creation is waited for does not stop that
+        wait, and is raised once the upload is aborted; one while the part
+        copies are waited for or the upload is aborted stops the cleanup
+        without waiting for the part copies that still run, and the upload ID
+        is logged. A stop of an enclosing stop scope, such as that of a batch
+        operation, sends no further part or completion, and the upload is
+        aborted; a completion that has been sent keeps its retries, the
+        annotations of the destination that it commits are attempted, and
+        the stop is then raised. If HeadObject reports a
         size that fits in a single CopyObject request, the reported version is
         copied with CopyObject instead.
 
@@ -3750,6 +3789,8 @@ class S3FileSystem(AbstractFileSystem):
                 size.
         """
         max_workers = max_workers if max_workers else self.max_workers
+        # Its lookups are not sent by a stopped copy either.
+        raise_if_stopped(f"copy {source.uri} to {destination.uri}")
         plan = self.core.plan_multipart_copy(source, destination, block_size, **kwargs)
         # The requests of the plan are sent with its defaults, which already
         # applied the directives, instead of those of the core.
@@ -3761,9 +3802,12 @@ class S3FileSystem(AbstractFileSystem):
             raise_if_stopped(f"copy {plan.source.uri} to {plan.destination.uri}")
             core.copy_object(plan.source, plan.destination, **kwargs)
             return
-        with self._create_executor(max_workers=max_workers) as executor:
-            # The requests run on the executor, so that an interrupt lets the
-            # running ones finish and the upload be aborted.
+        # The requests run on the executor, so that an interrupt lets the
+        # running ones finish and the upload be aborted. It is shut down
+        # without another wait, since the completion or the abort has waited
+        # for its requests, unless a further interrupt stopped that wait.
+        executor = self._create_executor(max_workers=max_workers)
+        try:
             session = _S3WriteSession(
                 core,
                 plan.destination,
@@ -3779,6 +3823,10 @@ class S3FileSystem(AbstractFileSystem):
             )
             try:
                 session.start()
+                session.wait_ready()
+                # Raises the failure of the creation.
+                session.check()
+                self._invalidate_upload_listings(plan.destination)
                 for part_number, range_ in enumerate(plan.ranges, 1):
                     session.wait_ready()
                     session.submit_copy(part_number, plan.source, range_)
@@ -3802,10 +3850,56 @@ class S3FileSystem(AbstractFileSystem):
                         f"to s3://{upload.bucket}/{upload.key}."
                     )
                 raise
-        # The destination is committed, so its annotations are copied to the
-        # end also when an enclosing batch has stopped.
-        with unstoppable_retries():
-            for name in plan.annotations:
+        finally:
+            executor.shutdown(wait=False)
+        self._copy_annotations(core, plan, completed, max_workers, **kwargs)
+
+    def _copy_annotations(
+        self,
+        core: S3Core,
+        plan: S3MultipartCopyPlan,
+        completed: S3CompleteMultipartUpload,
+        max_workers: int,
+        **kwargs,
+    ) -> None:
+        """Copy the annotations of a committed multipart copy, then raise a stop of its scope.
+
+        The destination is committed, so every annotation is attempted, at
+        most ``max_workers`` at once in the request pool, each with its
+        retries, also after another has failed and once an enclosing stop
+        scope, such as that of a batch operation or of the cancellation of an
+        ``AioS3FileSystem`` coroutine, has been stopped. Once all of them
+        have ended, the first failure in the order of the annotations is
+        raised, with the other failures logged by name, or, if an enclosing
+        stop scope has been stopped, the stop, with the failures logged by
+        name; the stop is raised also when there is no annotation to copy.
+        An interrupt, such as
+        ``KeyboardInterrupt``, stops them as :meth:`S3Executor.map()
+        <pyathena.filesystem.s3_executor.S3Executor.map>` does and is raised,
+        with the failures logged by name.
+
+        Args:
+            core: The core that sends the requests of the copy, with the
+                defaults of its plan.
+            plan: The plan of the copy.
+            completed: The result of the completion of the upload.
+            max_workers: Maximum number of parallel requests.
+            **kwargs: The CopyObject parameters of the copy.
+
+        Raises:
+            BaseException: The first failure of an annotation copy.
+            concurrent.futures.CancelledError: If an enclosing stop scope has
+                been stopped.
+        """
+        failures: dict[str, BaseException] = {}
+
+        def copy_annotation(name: str) -> None:
+            """Copy an annotation, and record its failure.
+
+            Args:
+                name: The name of the annotation.
+            """
+            try:
                 core.copy_object_annotation(
                     name,
                     plan.source,
@@ -3814,35 +3908,79 @@ class S3FileSystem(AbstractFileSystem):
                     completed.etag,
                     **kwargs,
                 )
+            except BaseException as e:
+                failures[name] = e
+                raise
+
+        failure: BaseException | None = None
+        try:
+            if plan.annotations:
+                with unstoppable_retries():
+                    mapped = self._map(
+                        copy_annotation,
+                        plan.annotations,
+                        max_workers=max_workers,
+                        stop_on_failure=False,
+                    )
+                # Also those that did not run, such as those that a shut
+                # down pool refused.
+                for name, result in zip(plan.annotations, mapped.results, strict=True):
+                    if isinstance(result, BaseException):
+                        failures.setdefault(name, result)
+                # Not kept by this frame, which the traceback of the error
+                # keeps.
+                del mapped, result
+            # Also without annotations, so that a committed copy reports the
+            # stop whatever annotations its source has.
+            raise_if_stopped(f"finish the copy to {plan.destination.uri}, which is committed")
+            first = next((name for name in plan.annotations if name in failures), None)
+            if first is not None:
+                raise failures.pop(first)
+        except BaseException:
+            # Whatever is raised, the failures that are not are logged, in the
+            # order of the annotations.
+            for name in plan.annotations:
+                if (failure := failures.get(name)) is not None:
+                    _logger.error(
+                        f"Failed to copy annotation {name} of {plan.source.uri} "
+                        f"to {plan.destination.uri}.",
+                        exc_info=failure,
+                    )
+            raise
+        finally:
+            # Not kept by this frame, which the traceback of the error keeps.
+            failures.clear()
+            failure = None
 
     def pipe(self, path, value=None, batch_size=None, **kwargs) -> None:
         """Write bytes into one or more paths.
 
-        As fsspec's ``pipe()``, except that the values of a dict are written
-        in parallel with ``pipe_file()``, as ``copy()`` copies its files.
+        As fsspec's ``pipe()``, except that the values of a mapping are
+        written in parallel with ``pipe_file()``, as ``copy()`` copies its
+        files. As in fsspec's ``AsyncFileSystem._pipe()``, the mapping may be
+        any object other than a string with an ``items()`` method, such as a
+        ``dict`` or a ``types.MappingProxyType``.
 
         Args:
-            path: S3 path to write ``value`` to, or a dict of the values to
-                write by path.
-            value: The bytes to write to a single path; ignored with a dict.
+            path: S3 path to write ``value`` to, or a mapping of the values
+                to write by path.
+            value: The bytes to write to a single path; ignored with a
+                mapping.
             batch_size: Number of writes to run at the same time, as in
                 ``copy()``.
             **kwargs: Additional parameters passed to ``pipe_file()``.
 
         Raises:
-            ValueError: If ``path`` is neither a string nor a dict, two paths
-                of a dict name the same object, or ``batch_size`` is neither
-                positive, -1, nor None.
+            ValueError: If ``path`` is neither a path nor a mapping, two paths
+                of a mapping name the same object, or ``batch_size`` is
+                neither positive, -1, nor None.
         """
-        if not isinstance(path, dict):
-            path = stringify_path(path)
         limit = self._batch_limit(batch_size)
-        if isinstance(path, str):
-            self.pipe_file(self._strip_protocol(path), value, **kwargs)
+        items, mapping = self._pipe_items(path, value)
+        if not mapping:
+            # A single path, which is written without a batch.
+            self.pipe_file(self._strip_protocol(items[0][0]), value, **kwargs)
             return
-        if not isinstance(path, dict):
-            raise ValueError("path must be str or dict")
-        items = self._pipe_items(path)
         if not items:
             return
         concurrency = min(limit, len(items))
@@ -3858,22 +3996,34 @@ class S3FileSystem(AbstractFileSystem):
 
         self._run_batch(pipe_item, items, concurrency)
 
-    def _pipe_items(self, values: Mapping[Any, Any]) -> list[tuple[str, Any]]:
-        """Return the paths and values of a ``pipe()`` of a dict, which are written in parallel.
+    def _pipe_items(self, path: Any, value: Any = None) -> tuple[list[tuple[str, Any]], bool]:
+        """Return the paths and values that ``pipe()`` writes.
 
         Args:
-            values: The values to write by path.
+            path: The ``path`` argument of ``pipe()``: a mapping of the
+                values by path, which is any object other than a string with
+                an ``items()`` method, or a single path, a string or an
+                ``os.PathLike`` object.
+            value: The value of a single path.
 
         Returns:
-            The paths without the protocol, and their values.
+            The paths and their values, those of a mapping without the
+            protocol and a single path as a string as it is given; and
+            whether ``path`` is a mapping.
 
         Raises:
-            ValueError: If two paths name the same object.
+            ValueError: If ``path`` is neither a path nor a mapping, or two
+                paths of a mapping name the same object.
         """
-        items = [(self._strip_protocol(k), v) for k, v in values.items()]
+        if isinstance(path, str) or not callable(getattr(path, "items", None)):
+            path = stringify_path(path)
+            if not isinstance(path, str):
+                raise ValueError("path must be a str or a mapping")
+            return [(path, value)], False
+        items = [(self._strip_protocol(k), v) for k, v in path.items()]
         if len({k for k, _ in items}) != len(items):
             raise ValueError("Cannot pipe several values to the same destination.")
-        return items
+        return items, True
 
     def pipe_file(
         self,
@@ -4022,7 +4172,8 @@ class S3FileSystem(AbstractFileSystem):
 
         raise_if_stopped(f"put {s3_path.uri}")
         try:
-            core.put_object(s3_path, value, **kwargs)
+            with self._evicting_stale(s3_path):
+                core.put_object(s3_path, value, **kwargs)
         finally:
             # Also after a failure, which may have written the object, and
             # after a 412, which shows that an object exists.
@@ -4057,11 +4208,9 @@ class S3FileSystem(AbstractFileSystem):
             ValueError: If ``batch_size`` is neither positive, -1, nor None.
         """
         limit = self._batch_limit(batch_size)
-        targets = self._first_targets(self._expand_paths(path, recursive=recursive, **kwargs))
-        kwargs = self._get_read_kwargs(kwargs)
-        paths = list(targets)
-        if not (len(paths) > 1 or isinstance(path, list) or paths[0] != self._strip_protocol(path)):
-            return self.cat_file(targets[paths[0]], **kwargs)
+        targets, kwargs, by_name = self._cat_targets(path, recursive=recursive, **kwargs)
+        if not by_name:
+            return self.cat_file(next(iter(targets.values())), **kwargs)
         results: list[Any] | None = None
         contents: dict[str, Any] | None = None
         result = None
@@ -4069,11 +4218,11 @@ class S3FileSystem(AbstractFileSystem):
             results = self._run_batch(
                 functools.partial(self.cat_file, **kwargs),
                 list(targets.values()),
-                min(limit, len(paths)),
+                min(limit, len(targets)),
                 counts=None if on_error == "raise" else lambda e: False,
             ).results
             contents = {}
-            for p, result in zip(paths, results, strict=True):
+            for p, result in zip(targets, results, strict=True):
                 if on_error != "omit" or not isinstance(result, Exception):
                     contents[p] = result
             return contents
@@ -4083,9 +4232,10 @@ class S3FileSystem(AbstractFileSystem):
             contents = results = result = None
             raise
 
-    @staticmethod
-    def _first_targets(expanded: list[tuple[str, str | S3Path]]) -> dict[str, str | S3Path]:
-        """Return the first path that each name of an expansion names.
+    def _cat_targets(
+        self, path: Any, recursive: bool = False, **kwargs: Any
+    ) -> tuple[dict[str, str | S3Path], dict[str, Any], bool]:
+        """Expand the paths of a ``cat()`` and select the arguments of its reads.
 
         An explicit version and a listed key that ends in the same query
         share a name. The contents are returned by name, so a name is read
@@ -4093,16 +4243,65 @@ class S3FileSystem(AbstractFileSystem):
         caller passed.
 
         Args:
-            expanded: The names and the paths that they name, as
-                :meth:`_expand_paths` returns them.
+            path: S3 path, glob pattern, or list of them.
+            recursive: Whether to include the files below the directories.
+            **kwargs: The keyword arguments of ``cat()``, which are passed to
+                the expansion (see :meth:`_expand_paths`).
 
         Returns:
-            The paths by name, in the order of the names.
+            The first path that each name of the expansion names, by name in
+            the order of the names; the keyword arguments of the reads, which
+            leave out those of the expansion, such as ``prefix``, since they
+            are not sent with GetObject; and whether the contents are
+            returned by name, as they are unless ``path`` is a single path
+            that names only itself.
         """
         targets: dict[str, str | S3Path] = {}
-        for name, target in expanded:
+        for name, target in self._expand_paths(path, recursive=recursive, **kwargs):
             targets.setdefault(name, target)
-        return targets
+        by_name = (
+            len(targets) > 1
+            or isinstance(path, list)
+            or next(iter(targets)) != self._strip_protocol(path)
+        )
+        read_kwargs = {k: v for k, v in kwargs.items() if k not in _EXPANSION_KWARGS}
+        return targets, read_kwargs, by_name
+
+    @staticmethod
+    def _range_items(
+        paths: Any, starts: Any, ends: Any, max_gap: Any = None
+    ) -> list[tuple[Any, Any, Any]]:
+        """Return the path, start and end of each range that ``cat_ranges()`` reads.
+
+        As in fsspec's ``AsyncFileSystem._cat_ranges()``, a start or an end
+        that is not iterable is the same for every path; a sequence, such as
+        a list or a tuple, gives one for each path.
+
+        Args:
+            paths: The ``paths`` argument of ``cat_ranges()``.
+            starts: The ``starts`` argument of ``cat_ranges()``.
+            ends: The ``ends`` argument of ``cat_ranges()``.
+            max_gap: The ``max_gap`` argument of ``cat_ranges()``.
+
+        Returns:
+            The ranges, in the order of the paths.
+
+        Raises:
+            NotImplementedError: If ``max_gap`` is given.
+            TypeError: If ``paths`` is not a list.
+            ValueError: If the numbers of paths, starts, and ends differ.
+        """
+        if max_gap is not None:
+            raise NotImplementedError
+        if not isinstance(paths, list):
+            raise TypeError
+        if not isinstance(starts, Iterable):
+            starts = [starts] * len(paths)
+        if not isinstance(ends, Iterable):
+            ends = [ends] * len(paths)
+        if len(starts) != len(paths) or len(ends) != len(paths):
+            raise ValueError
+        return list(zip(paths, starts, ends, strict=True))
 
     def cat_ranges(
         self, paths, starts, ends, max_gap=None, on_error="return", batch_size=None, **kwargs
@@ -4110,14 +4309,18 @@ class S3FileSystem(AbstractFileSystem):
         """Read byte ranges of one or more paths.
 
         As fsspec's ``cat_ranges()``, except that the ranges are read in
-        parallel with ``cat_file()``, as ``copy()`` copies its files. Unless
-        ``on_error`` is ``"return"``, an error starts no further read and is
-        raised once the running reads have ended.
+        parallel with ``cat_file()``, as ``copy()`` copies its files, and
+        that, as in fsspec's ``AsyncFileSystem._cat_ranges()``, the starts or
+        the ends may be any sequence, such as a tuple. Unless ``on_error`` is
+        ``"return"``, an error starts no further read and is raised once the
+        running reads have ended.
 
         Args:
             paths: The S3 paths, one per range.
-            starts: The start offset of each range, or one for all of them.
-            ends: The end offset of each range, or one for all of them.
+            starts: The start offset of each range, as a list, a tuple, or
+                another sequence, or one for all of them.
+            ends: The end offset of each range, as the starts, or one for
+                all of them.
             max_gap: Not supported; must be None.
             on_error: ``"return"`` to return the error of a read in place of
                 its bytes; otherwise the error is raised.
@@ -4134,18 +4337,9 @@ class S3FileSystem(AbstractFileSystem):
             ValueError: If the numbers of paths, starts, and ends differ, or
                 if ``batch_size`` is neither positive, -1, nor None.
         """
-        if max_gap is not None:
-            raise NotImplementedError
-        if not isinstance(paths, list):
-            raise TypeError
-        if not isinstance(starts, list):
-            starts = [starts] * len(paths)
-        if not isinstance(ends, list):
-            ends = [ends] * len(paths)
-        if len(starts) != len(paths) or len(ends) != len(paths):
-            raise ValueError
+        items = self._range_items(paths, starts, ends, max_gap)
         limit = self._batch_limit(batch_size)
-        if not paths:
+        if not items:
             return []
 
         def cat_range(item: tuple[str, int | None, int | None]) -> bytes:
@@ -4163,8 +4357,8 @@ class S3FileSystem(AbstractFileSystem):
             list[bytes | Exception],
             self._run_batch(
                 cat_range,
-                list(zip(paths, starts, ends, strict=True)),
-                min(limit, len(paths)),
+                items,
+                min(limit, len(items)),
                 counts=None if on_error != "return" else lambda e: False,
             ).results,
         )
@@ -4729,7 +4923,9 @@ class S3FileSystem(AbstractFileSystem):
         """
         s3_path = S3Path.of(path if isinstance(path, S3Path) else stringify_path(path))
         client_method = kwargs.pop("client_method", "get_object")
-        return self.core.generate_presigned_url(s3_path, client_method, expiration, **kwargs)
+        # Signing for a directory bucket can create an S3 Express session.
+        with self._evicting_stale(s3_path):
+            return self.core.generate_presigned_url(s3_path, client_method, expiration, **kwargs)
 
     def metadata(self, path: str | os.PathLike[str] | S3Path, **kwargs) -> S3Metadata:
         """Return the metadata of the path.
@@ -4832,7 +5028,8 @@ class S3FileSystem(AbstractFileSystem):
             else:
                 metadata[k] = v
         try:
-            self.core.replace_object_metadata(s3_path, head, metadata, **copy_kwargs)
+            with self._evicting_stale(s3_path):
+                self.core.replace_object_metadata(s3_path, head, metadata, **copy_kwargs)
         finally:
             # Also after a failure, which may have rewritten the object.
             self._invalidate(s3_path)
@@ -4920,7 +5117,8 @@ class S3FileSystem(AbstractFileSystem):
         if s3_path.key:
             self._chmod_object(s3_path, False, acl, **kwargs)
         else:
-            self.core.put_bucket_acl(s3_path.bucket, acl, **kwargs)
+            with self._evicting_stale(s3_path):
+                self.core.put_bucket_acl(s3_path.bucket, acl, **kwargs)
 
     def _chmod_object(self, path: str | S3Path, missing_ok: bool, acl: str, **kwargs) -> None:
         """Apply a canned ACL to an object for :meth:`chmod`.
@@ -4976,12 +5174,13 @@ class S3FileSystem(AbstractFileSystem):
             # without one.
             directory, separator, _ = prefix.rpartition("/")
             prefix = directory + separator if separator else None
-        return [
-            upload
-            for page in self.core.list_multipart_uploads(s3_path.bucket, prefix=prefix)
-            for upload in page.uploads
-            if upload.key is not None and s3_path.covers(upload.key)
-        ]
+        with self._evicting_stale(S3Path(s3_path.bucket)):
+            return [
+                upload
+                for page in self.core.list_multipart_uploads(s3_path.bucket, prefix=prefix)
+                for upload in page.uploads
+                if upload.key is not None and s3_path.covers(upload.key)
+            ]
 
     def object_version_info(
         self, path: str | os.PathLike[str], delete_markers: bool = False, **kwargs
@@ -5013,26 +5212,28 @@ class S3FileSystem(AbstractFileSystem):
         # Explicit markers start the listing, which the pages then advance.
         key_marker = kwargs.pop("KeyMarker", None)
         version_id_marker = kwargs.pop("VersionIdMarker", None)
-        for page in self.core.list_object_versions(
-            s3_path.bucket,
-            prefix=s3_path.key or "",
-            key_marker=key_marker,
-            version_id_marker=version_id_marker,
-            **kwargs,
+        with self._evicting_stale(S3Path(s3_path.bucket)):
+            for page in self.core.list_object_versions(
+                s3_path.bucket,
+                prefix=s3_path.key or "",
+                key_marker=key_marker,
+                version_id_marker=version_id_marker,
+                **kwargs,
+            ):
+                versions.extend(page.versions)
+                # Delete markers are kept until the key is chosen, so that the
+                # choice is the same with and without them.
+                versions.extend(page.delete_markers)
+        # The core decodes the keys of an explicit EncodingType="url".
+        if (
+            s3_path.key
+            and not s3_path.key.endswith("/")
+            and any(v.key == s3_path.key for v in versions)
         ):
-            versions.extend(page.versions)
-            # Delete markers are kept until the key is chosen, so that the
-            # choice is the same with and without them.
-            versions.extend(page.delete_markers)
-        # botocore decodes the keys only when it sets EncodingType itself, so
-        # the keys of an explicit EncodingType="url" are decoded for matching.
-        url_encoded = kwargs.get("EncodingType") == "url"
-        keys = [unquote_plus(v.key) if url_encoded else v.key for v in versions]
-        if s3_path.key and not s3_path.key.endswith("/") and s3_path.key in keys:
-            selected = [v for v, k in zip(versions, keys, strict=True) if k == s3_path.key]
+            selected = [v for v in versions if v.key == s3_path.key]
         else:
             prefix = s3_path.subtree_prefix
-            selected = [v for v, k in zip(versions, keys, strict=True) if k.startswith(prefix)]
+            selected = [v for v in versions if v.key.startswith(prefix)]
         return [v for v in selected if delete_markers or not v.is_delete_marker]
 
     def clear_multipart_uploads(self, path: str | os.PathLike[str]) -> None:
@@ -5076,7 +5277,8 @@ class S3FileSystem(AbstractFileSystem):
                 for key in {upload.key for upload in uploads}:
                     self._invalidate_upload_listings(S3Path(cast(str, uploads[0].bucket), key))
         if mapped.failure is not None:
-            raise mapped.failure
+            with self._evicting_stale(S3Path(cast(str, uploads[0].bucket))):
+                raise mapped.failure
 
     def _invalidate_upload_listings(self, path: S3Path) -> None:
         """Invalidate the cached listings that the creation or abort of a multipart upload changes.
@@ -5125,7 +5327,9 @@ class S3FileSystem(AbstractFileSystem):
         """Remove the cached entries of the path and its parent paths.
 
         The cached bucket listing is removed only by the root path (``""``,
-        ``"/"`` or ``"s3://"``), not by the paths of buckets or keys.
+        ``"/"`` or ``"s3://"``), not by the paths of buckets or keys, and the
+        cached lookup of a bucket only by the bucket path, not by the paths of
+        its keys.
         A version-qualified path invalidates the lookup of the version, and
         also the object path without the version, because deleting or
         copying a version can change the current version of the object. It
@@ -5162,33 +5366,47 @@ class S3FileSystem(AbstractFileSystem):
 
     @contextlib.contextmanager
     def _evicting_stale(
-        self, path: S3Path, if_match_from_lookup: bool = False
+        self, path: S3Path, if_match_from_lookup: bool = False, other_bucket: str | None = None
     ) -> Generator[None, None, None]:
         """Evict the cached entries of a path that the requests in the block show to be stale.
 
-        Only an error that S3 returned is considered, and is raised again. A
-        ``FileNotFoundError``, such as one translated from ``NoSuchKey`` or a
-        HeadObject 404, evicts the entries of the path as
+        Only an error that S3 returned is considered, and is raised again.
+        ``NoSuchBucket`` evicts the bucket that the error names, or else the
+        bucket of the path and the other bucket, if any, and every entry
+        cached below them, as :meth:`S3ListingCache.evict_missing` does for
+        a bucket. Another ``FileNotFoundError``, such as one translated from
+        ``NoSuchKey`` or a HeadObject 404, evicts the entries of the path as
         :meth:`S3ListingCache.evict_missing` does; ``NoSuchUpload``, of a
         multipart upload that no longer exists, says nothing about the path.
 
         Args:
-            path: The path of the object that the requests address, with its
-                version, if any.
+            path: The path of the bucket or the object that the requests
+                address, with its version, if any.
             if_match_from_lookup: Whether the requests are conditioned with
                 ``IfMatch`` on the ETag of the entry looked up for them,
                 possibly in the cache. A ``PreconditionFailed`` error then
                 shows that another object replaced that one, and invalidates
                 the path as a write does, so that the next lookup finds it.
+            other_bucket: The other bucket that the requests address, such as
+                the bucket of the destination of a copy, either of which can
+                be the missing one.
         """
         try:
             yield
         except OSError as e:
-            code = S3ClientError.code_of(e)
-            if code is None:
+            response = S3ClientError.of(e)
+            if response is None:
                 raise
+            code = response.code
             if if_match_from_lookup and code == "PreconditionFailed":
                 self._listing_cache.invalidate(path)
+            elif code == "NoSuchBucket":
+                if response.bucket_name:
+                    buckets = {response.bucket_name}
+                else:
+                    buckets = {b for b in (path.bucket, other_bucket) if b}
+                for bucket in buckets:
+                    self._listing_cache.evict_missing(S3Path(bucket))
             elif isinstance(e, FileNotFoundError) and code != "NoSuchUpload":
                 self._listing_cache.evict_missing(path)
             raise
@@ -5231,21 +5449,6 @@ class S3FileSystem(AbstractFileSystem):
         """
         s3_path = path if isinstance(path, S3Path) else S3Path.parse(self._strip_protocol(path))
         return self._head_object(s3_path, refresh=True, lookup_kwargs=lookup_kwargs) is not None
-
-    @staticmethod
-    def _get_read_kwargs(kwargs: Mapping[str, Any]) -> dict[str, Any]:
-        """Select the keyword arguments of the reads of :meth:`cat`.
-
-        Those of the expansion of the paths, such as ``prefix``, are not
-        sent with GetObject.
-
-        Args:
-            kwargs: The keyword arguments to select from.
-
-        Returns:
-            The keyword arguments of ``cat_file()``.
-        """
-        return {k: v for k, v in kwargs.items() if k not in _EXPANSION_KWARGS}
 
     def _ls_from_cache(self, path: S3Path) -> list[S3Object] | S3Object | None:
         """Check the listing cache for a cached entry of the path.
@@ -6285,7 +6488,8 @@ class S3File(AbstractBufferedFile):
         self._check_process()
         if self._session is not None and not self.closed:
             try:
-                self._session.check()
+                with self.fs._evicting_stale(S3Path(self.bucket, self.key)):
+                    self._session.check()
             except BaseException:
                 self._close_without_commit()
                 raise
@@ -6384,22 +6588,24 @@ class S3File(AbstractBufferedFile):
             return
 
         session = cast(_S3WriteSession, self._session)
+        path = S3Path(self.bucket, self.key)
         try:
-            session.start()
-            session.wait_ready()
-            # Raises the failure of the creation.
-            session.check()
-            self.fs._invalidate_upload_listings(S3Path(self.bucket, self.key))
-            if self.append_block:
-                # The size of the object looked up when opening, which the
-                # part copies are conditional on.
-                size = self._append_size
-                whole_source = size <= self.fs.core.MULTIPART_UPLOAD_MAX_PART_SIZE
-                source = S3Path(self.bucket, self.key)
-                for part_number, range_ in session.iter_copy_parts(size):
-                    # The part copies count toward max_workers, as the parts do.
-                    session.wait_ready()
-                    session.submit_copy(part_number, source, None if whole_source else range_)
+            with self.fs._evicting_stale(path):
+                session.start()
+                session.wait_ready()
+                # Raises the failure of the creation.
+                session.check()
+                self.fs._invalidate_upload_listings(path)
+                if self.append_block:
+                    # The size of the object looked up when opening, which the
+                    # part copies are conditional on.
+                    size = self._append_size
+                    whole_source = size <= self.fs.core.MULTIPART_UPLOAD_MAX_PART_SIZE
+                    for part_number, range_ in session.iter_copy_parts(size):
+                        # The part copies count toward max_workers, as the
+                        # parts do.
+                        session.wait_ready()
+                        session.submit_copy(part_number, path, None if whole_source else range_)
         except BaseException:
             # A creation that has started may still create an upload, which
             # the abort waits for.
@@ -6451,10 +6657,12 @@ class S3File(AbstractBufferedFile):
         buffer = cast(BytesIO, self.buffer)
         buffer.seek(0)
         try:
-            for part_number, data in session.iter_parts(buffer):
-                # Otherwise the parts waiting for a worker pile up in memory.
-                session.wait_ready()
-                session.submit_part(part_number, data)
+            # A failed part is raised by a later wait or submission.
+            with self.fs._evicting_stale(S3Path(self.bucket, self.key)):
+                for part_number, data in session.iter_parts(buffer):
+                    # Otherwise the parts waiting for a worker pile up in memory.
+                    session.wait_ready()
+                    session.submit_part(part_number, data)
         except BaseException:
             self._close_without_commit()
             raise
@@ -6528,15 +6736,16 @@ class S3File(AbstractBufferedFile):
         """
         session = cast(_S3WriteSession, self._session)
         try:
-            if not session.multipart:
-                body = None
-                if self.buffer is not None and self.tell():
-                    self.buffer.seek(0)
-                    body = self.buffer.read()
-                # None writes an empty object.
-                session.put(body)
-            else:
-                session.complete()
+            with self.fs._evicting_stale(S3Path(self.bucket, self.key)):
+                if not session.multipart:
+                    body = None
+                    if self.buffer is not None and self.tell():
+                        self.buffer.seek(0)
+                        body = self.buffer.read()
+                    # None writes an empty object.
+                    session.put(body)
+                else:
+                    session.complete()
         except BaseException:
             # Closed without the buffer, which a failed write cannot commit
             # again; for a multipart upload, it holds only the data of the
@@ -6598,7 +6807,8 @@ class S3File(AbstractBufferedFile):
         session = cast(_S3WriteSession, self._session)
         discarded = session.state is _S3WriteState.ABORTED
         try:
-            session.abort()
+            with self.fs._evicting_stale(S3Path(self.bucket, self.key)):
+                session.abort()
         finally:
             # Unless the write was already discarded, or is committed
             # instead, as the abort then sends nothing.
