@@ -1214,7 +1214,7 @@ def assert_closes_result_sets_after_close(cursor_class):
         return result_sets[-1]
 
     with (
-        patch.object(cursor, "_execute", return_value="query_id"),
+        patch.object(cursor, "_execute_query", return_value="query_id"),
         patch.object(cursor, "_collect_result_set", side_effect=collect),
     ):
         try:
@@ -1261,7 +1261,7 @@ def assert_close_stops_waiting_futures(cursor_class):
         return SimpleNamespace(state=AthenaQueryExecution.STATE_RUNNING)
 
     with (
-        patch.object(cursor, "_execute", return_value="query_id"),
+        patch.object(cursor, "_execute_query", return_value="query_id"),
         patch.object(cursor, "_get_query_execution", side_effect=running) as status,
         patch.object(cursor, "_cancel") as cancel,
     ):
@@ -1288,7 +1288,7 @@ def assert_close_stops_waiting_futures(cursor_class):
             return SimpleNamespace(state=AthenaQueryExecution.STATE_SUCCEEDED)
 
         with (
-            patch.object(cursor, "_execute", return_value="query_id"),
+            patch.object(cursor, "_execute_query", return_value="query_id"),
             patch.object(cursor, "_get_query_execution", side_effect=finished),
         ):
             future = submit(cursor)

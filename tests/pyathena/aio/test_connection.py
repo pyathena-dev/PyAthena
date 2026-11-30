@@ -88,7 +88,7 @@ async def test_cursor_execute_unknown_keyword(offline_connection, cursor_class):
 async def test_cursor_execute_supported_keywords(offline_connection, cursor_class, kwargs):
     async with _open_cursor(offline_connection, cursor_class) as cursor:
         with (
-            patch.object(cursor, "_execute", side_effect=RuntimeError("query started")),
+            patch.object(cursor, "_execute_query", side_effect=RuntimeError("query started")),
             pytest.raises(RuntimeError, match="query started"),
         ):
             await cursor.execute("SELECT 1", **kwargs)
