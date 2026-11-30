@@ -94,7 +94,8 @@ jobs:
   # suites, on the lowest and the highest SQLAlchemy release that the extras
   # allow; the offline job above runs them on the locked version. The AWS suites
   # do not wait for this job, so a new SQLAlchemy release that breaks it does
-  # not stop the AWS suites of unrelated pull requests.
+  # not stop the AWS suites of unrelated pull requests. The Release workflow
+  # requires it, as it requires every job of this workflow.
   offline-sqla:
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -207,7 +208,8 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           REQUESTED_VERSIONS: ${{ inputs.python-versions }}
           # Every supported version, oldest first; keep in sync with the
-          # pyproject.toml classifiers and the offline job's version.
+          # pyproject.toml classifiers, the offline job's version, and the
+          # offline-sqla job's matrix and its setup-python condition.
           PYTHON_VERSIONS: '["3.11", "3.12", "3.13", "3.14", "3.15"]'
         run: |
           case "$EVENT_NAME" in
