@@ -303,7 +303,7 @@ use the connection's boto3 client and its botocore configuration.
 Give it to the cursor, in `cursor_kwargs`, or to `execute()`, where it replaces the cursor's value.
 Its keys take precedence over `connect_timeout` and `request_timeout`.
 The region, access key, secret key, and session token come from the connection; `region`, `access_key`, `secret_key`, or `session_token` in `s3_filesystem_kwargs` raises `TypeError`.
-PyArrow reports other invalid arguments, such as `role_arn` with the connection's keys, when the filesystem is created, after the query has run and before the result set reads the results.
+PyArrow raises other invalid arguments, such as `role_arn` with the connection's keys, when the result set creates the filesystem after the query has run.
 
 The filesystem does not use the connection's `verify`, `use_ssl`, `s3_config`, or S3 endpoint settings.
 These keyword arguments of `S3FileSystem` set the same things:

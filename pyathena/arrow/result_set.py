@@ -144,13 +144,18 @@ class AthenaArrowResultSetMetadataReader(AthenaUnloadResultSetMetadataReader):
         if self._request_timeout is not None:
             kwargs["request_timeout"] = self._request_timeout
         kwargs.update(self._s3_filesystem_kwargs)
+        access_key = secret_key = session_token = None
         credentials = self._connection.session.get_credentials()
-        frozen_credentials = credentials.get_frozen_credentials() if credentials else None
+        if credentials:
+            frozen_credentials = credentials.get_frozen_credentials()
+            access_key = frozen_credentials.access_key
+            secret_key = frozen_credentials.secret_key
+            session_token = frozen_credentials.token
         return fs.S3FileSystem(
             region=self._connection.region_name,
-            access_key=frozen_credentials.access_key if frozen_credentials else None,
-            secret_key=frozen_credentials.secret_key if frozen_credentials else None,
-            session_token=frozen_credentials.token if frozen_credentials else None,
+            access_key=access_key,
+            secret_key=secret_key,
+            session_token=session_token,
             **kwargs,
         )
 
@@ -281,11 +286,8 @@ class AthenaArrowResultSet(AthenaResultSet):
             s3_filesystem_kwargs=s3_filesystem_kwargs,
         )
         self._metadata_reader = reader
-        succeeded = self.state == AthenaQueryExecution.STATE_SUCCEEDED
-        # Only a succeeded query reads result files, so an error creating the
-        # filesystem does not replace the state of a failed one.
-        self._fs: Any = reader.filesystem if succeeded else None
         self._load_metadata()
+        succeeded = self.state == AthenaQueryExecution.STATE_SUCCEEDED
         # The UNLOAD output location that the reader found, given or derived.
         self._unload_location = reader.unload_location
         if succeeded and self.output_location:
@@ -362,7 +364,7 @@ class AthenaArrowResultSet(AthenaResultSet):
             processed_rows = list(zip(*columns, strict=False))
         self._rows.extend(processed_rows)
 
-    def _open_csv(self, location: str) -> Any:
+    def _open_csv(self, filesystem: Any, location: str) -> Any:
         """Open the CSV result file for ``pyarrow.csv.read_csv()``.
 
         The file is read in parts with several parts read ahead in parallel
@@ -370,6 +372,7 @@ class AthenaArrowResultSet(AthenaResultSet):
         :class:`~pyathena.filesystem.reader.ReadAheadStream`.
 
         Args:
+            filesystem: The pyarrow S3 filesystem of the result files.
             location: The bucket and key of the file.
 
         Returns:
@@ -377,7 +380,7 @@ class AthenaArrowResultSet(AthenaResultSet):
         """
         import pyarrow as pa
 
-        file = self._fs.open_input_file(location)
+        file = filesystem.open_input_file(location)
         try:
             stream = ReadAheadStream(
                 lambda offset, size: file.read_at(size, offset), file.size(), on_close=file.close
@@ -482,8 +485,17 @@ class AthenaArrowResultSet(AthenaResultSet):
         else:
             return pa.Table.from_pydict({})
 
+        # Created here, outside the try, only to read a result file, so that an error
+        # creating it is raised as it is and a result without a file creates none.
+        filesystem = (
+            cast(AthenaArrowResultSetMetadataReader, self._metadata_reader).filesystem
+            if data is None
+            else None
+        )
         try:
-            with self._open_csv(location) if data is None else pa.BufferReader(data) as source:
+            with (
+                self._open_csv(filesystem, location) if data is None else pa.BufferReader(data)
+            ) as source:
                 table = csv.read_csv(
                     source,
                     read_options=read_opts,

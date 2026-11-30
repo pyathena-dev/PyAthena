@@ -1,3 +1,4 @@
+import copy
 import random
 import string
 import time
@@ -298,6 +299,7 @@ class TestAsyncArrowCursor:
             "request_timeout": 2.0,
             "s3_filesystem_kwargs": {"scheme": "http"},
         }
+        expected = copy.deepcopy({**cursor_kwargs, **execute_kwargs})
         query_execution = MagicMock(state=AthenaQueryExecution.STATE_SUCCEEDED)
         with (
             AsyncArrowCursor(
@@ -311,10 +313,11 @@ class TestAsyncArrowCursor:
             patch.object(AsyncArrowCursor, "_poll", return_value=query_execution),
             patch.object(cursor, "_result_set_class") as result_set_class,
         ):
+            # The cursor keeps a copy of the caller's options.
+            cursor_kwargs["s3_filesystem_kwargs"]["scheme"] = "https"
             _, future = cursor.execute("SELECT 1", **execute_kwargs)
             future.result()
         kwargs = result_set_class.call_args.kwargs
-        expected = {**cursor_kwargs, **execute_kwargs}
         assert {key: kwargs[key] for key in expected} == expected
 
     def test_close_closes_result_sets_after_close(self):

@@ -20,6 +20,33 @@ from pyathena.util import RetryConfig
 from tests.pyathena.util import STSResponder, placeholder_connection
 
 
+def _csv_result_connection():
+    """Return a mocked connection whose query has a 4-byte CSV result file of one column.
+
+    Returns:
+        The connection.
+    """
+    connection = MagicMock()
+    connection.client.get_query_results.return_value = {
+        "ResultSet": {
+            "ResultSetMetadata": {
+                "ColumnInfo": [
+                    {
+                        "Name": "a",
+                        "Type": "integer",
+                        "Precision": 10,
+                        "Scale": 0,
+                        "Nullable": "UNKNOWN",
+                    }
+                ]
+            },
+            "Rows": [],
+        }
+    }
+    connection.s3_client.head_object.return_value = {"ContentLength": 4}
+    return connection
+
+
 class TestAthenaArrowResultSet:
     def test_fetch_after_close(self):
         """GH-1207: the fetches and table methods of a closed result set raise.
@@ -60,24 +87,7 @@ class TestAthenaArrowResultSet:
 
         No AWS calls; the Athena and S3 clients and pyarrow's S3 filesystem are mocked.
         """
-        connection = MagicMock()
-        connection.client.get_query_results.return_value = {
-            "ResultSet": {
-                "ResultSetMetadata": {
-                    "ColumnInfo": [
-                        {
-                            "Name": "a",
-                            "Type": "integer",
-                            "Precision": 10,
-                            "Scale": 0,
-                            "Nullable": "UNKNOWN",
-                        }
-                    ]
-                },
-                "Rows": [],
-            }
-        }
-        connection.s3_client.head_object.return_value = {"ContentLength": 4}
+        connection = _csv_result_connection()
         with patch("pyarrow.fs.S3FileSystem") as file_system:
             file = file_system.return_value.open_input_file.return_value
             file.size.side_effect = OSError("HEAD failed")
@@ -152,19 +162,46 @@ class TestAthenaArrowResultSet:
         assert result_set.fetchall() == []
         assert result_set.fetchone() is None
 
-    @pytest.mark.usefixtures("offline_aws_config")
     def test_s3_filesystem_kwargs_reach_the_filesystem(self):
-        """The result set's S3 filesystem takes its keyword arguments, and pyarrow's error.
+        """The result set's S3 filesystem takes the given keyword arguments.
 
-        No AWS calls; the filesystem is created before the result set reads anything.
+        No AWS calls; the Athena and S3 clients and pyarrow's S3 filesystem are mocked.
         """
-        with placeholder_connection() as connection, pytest.raises(TypeError):
+        with patch("pyarrow.fs.S3FileSystem") as file_system:
+            file = file_system.return_value.open_input_file.return_value
+            file.size.side_effect = OSError("HEAD failed")
+            with pytest.raises(OperationalError):
+                AthenaArrowResultSet(
+                    connection=_csv_result_connection(),
+                    converter=DefaultArrowTypeConverter(),
+                    query_execution=MagicMock(
+                        state=AthenaQueryExecution.STATE_SUCCEEDED,
+                        output_location="s3://bucket/query.csv",
+                        substatement_type="SELECT",
+                    ),
+                    arraysize=1,
+                    retry_config=RetryConfig(),
+                    s3_filesystem_kwargs={"endpoint_override": "s3.internal:443"},
+                )
+        assert file_system.call_args.kwargs["endpoint_override"] == "s3.internal:443"
+
+    def test_csv_read_raises_filesystem_error_as_is(self):
+        """An error creating the S3 filesystem of a CSV read is raised as pyarrow raised it.
+
+        No AWS calls; the Athena and S3 clients are mocked, and the filesystem is not
+        created.
+        """
+        connection = _csv_result_connection()
+        connection.region_name = "us-east-1"
+        connection.session.get_credentials.return_value = None
+        with pytest.raises(TypeError):
             AthenaArrowResultSet(
                 connection=connection,
                 converter=DefaultArrowTypeConverter(),
                 query_execution=MagicMock(
                     state=AthenaQueryExecution.STATE_SUCCEEDED,
                     output_location="s3://bucket/query.csv",
+                    substatement_type="SELECT",
                 ),
                 arraysize=1,
                 retry_config=RetryConfig(),

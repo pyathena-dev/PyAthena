@@ -5,6 +5,7 @@
 #
 # SPDX-License-Identifier: MIT
 
+import copy
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -65,6 +66,7 @@ class TestAioArrowCursor:
             "request_timeout": 2.0,
             "s3_filesystem_kwargs": {"scheme": "http"},
         }
+        expected = copy.deepcopy({**cursor_kwargs, **execute_kwargs})
         query_execution = MagicMock(state=AthenaQueryExecution.STATE_SUCCEEDED)
         cursor = AioArrowCursor(
             connection=MagicMock(),
@@ -78,9 +80,10 @@ class TestAioArrowCursor:
             patch.object(AioArrowCursor, "_poll", return_value=query_execution),
             patch("pyathena.aio.arrow.cursor.AthenaArrowResultSet") as result_set_class,
         ):
+            # The cursor keeps a copy of the caller's options.
+            cursor_kwargs["s3_filesystem_kwargs"]["scheme"] = "https"
             await cursor.execute("SELECT 1", **execute_kwargs)
         kwargs = result_set_class.call_args.kwargs
-        expected = {**cursor_kwargs, **execute_kwargs}
         assert {key: kwargs[key] for key in expected} == expected
 
     async def test_closed(self, offline_connection):

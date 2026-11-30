@@ -104,9 +104,7 @@ class AioArrowCursor(WithAsyncFetch):
         self._unload = unload
         self._connect_timeout = connect_timeout
         self._request_timeout = request_timeout
-        self._s3_filesystem_kwargs = (
-            dict(s3_filesystem_kwargs) if s3_filesystem_kwargs is not None else None
-        )
+        self._s3_filesystem_kwargs = dict(s3_filesystem_kwargs or {})
         self._result_set: AthenaArrowResultSet | None = None
 
     @staticmethod
