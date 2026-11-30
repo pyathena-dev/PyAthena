@@ -30,7 +30,7 @@ from sqlalchemy.sql.compiler import (
 import pyathena
 from pyathena.connection import Connection as AthenaConnection
 from pyathena.cursor import Cursor
-from pyathena.formatter import trino_string_literal
+from pyathena.formatter import trino_quoted_identifier, trino_string_literal
 from pyathena.sqlalchemy.compiler import (
     AthenaDDLCompiler,
     AthenaStatementCompiler,
@@ -857,7 +857,10 @@ class AthenaDialect(DefaultDialect):
     ):
         raw_connection = self._raw_connection(connection)
         schema = self._reflection_schema(raw_connection, schema)
-        query = f"""SHOW CREATE VIEW "{schema}"."{view_name}";"""
+        query = (
+            f"SHOW CREATE VIEW {trino_quoted_identifier(schema)}."
+            f"{trino_quoted_identifier(view_name)};"
+        )
         with self._internal_cursor(raw_connection) as cursor:
             try:
                 cursor.execute(query)

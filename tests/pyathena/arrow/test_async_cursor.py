@@ -318,7 +318,7 @@ class TestAsyncArrowCursor:
                 retry_config=RetryConfig(),
                 **cursor_kwargs,
             ) as cursor,
-            patch.object(AsyncArrowCursor, "_execute", return_value="query_id"),
+            patch.object(AsyncArrowCursor, "_execute_query", return_value="query_id"),
             patch.object(AsyncArrowCursor, "_poll", side_effect=poll),
             patch.object(cursor, "_result_set_class") as result_set_class,
         ):

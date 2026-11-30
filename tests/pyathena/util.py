@@ -555,7 +555,7 @@ def interrupt_each_opcode(target, case, limit=2000):
             return n - 1
 
 
-def s3_client_error(code, status, condition=None):
+def s3_client_error(code, status, condition=None, bucket_name=None):
     """Return the error that ``S3Core.call`` raises for an S3 error response.
 
     Args:
@@ -563,6 +563,8 @@ def s3_client_error(code, status, condition=None):
         status: The HTTP status code of the response.
         condition: The ``Condition`` of the error, such as ``If-None-Match``
             for a write that must not replace an object, if any.
+        bucket_name: The ``BucketName`` of the error, such as the missing
+            bucket of ``NoSuchBucket``, if any.
 
     Returns:
         The translated ``OSError``, raised from the botocore ``ClientError``,
@@ -571,6 +573,8 @@ def s3_client_error(code, status, condition=None):
     error_info = {"Code": code, "Message": "The message of the error."}
     if condition:
         error_info["Condition"] = condition
+    if bucket_name:
+        error_info["BucketName"] = bucket_name
     error = ClientError(
         {"Error": error_info, "ResponseMetadata": {"HTTPStatusCode": status}}, "operation"
     )
@@ -1214,7 +1218,7 @@ def assert_closes_result_sets_after_close(cursor_class):
         return result_sets[-1]
 
     with (
-        patch.object(cursor, "_execute", return_value="query_id"),
+        patch.object(cursor, "_execute_query", return_value="query_id"),
         patch.object(cursor, "_collect_result_set", side_effect=collect),
     ):
         try:
@@ -1261,7 +1265,7 @@ def assert_close_stops_waiting_futures(cursor_class):
         return SimpleNamespace(state=AthenaQueryExecution.STATE_RUNNING)
 
     with (
-        patch.object(cursor, "_execute", return_value="query_id"),
+        patch.object(cursor, "_execute_query", return_value="query_id"),
         patch.object(cursor, "_get_query_execution", side_effect=running) as status,
         patch.object(cursor, "_cancel") as cancel,
     ):
@@ -1288,7 +1292,7 @@ def assert_close_stops_waiting_futures(cursor_class):
             return SimpleNamespace(state=AthenaQueryExecution.STATE_SUCCEEDED)
 
         with (
-            patch.object(cursor, "_execute", return_value="query_id"),
+            patch.object(cursor, "_execute_query", return_value="query_id"),
             patch.object(cursor, "_get_query_execution", side_effect=finished),
         ):
             future = submit(cursor)
@@ -1947,8 +1951,8 @@ def stub_multipart_copy(
         fail_part: Fail the second part copy with an error that is not
             retried; the upload is then aborted.
         fail_abort: Deny that abort, with fail_part.
-        fail_annotation: Fail the write of the first annotation; no
-            other annotation is copied then.
+        fail_annotation: Fail the write of the first annotation; the other
+            annotation is still copied.
     """
     source = {
         "Bucket": "bucket",
@@ -2065,11 +2069,11 @@ def stub_multipart_copy(
             "VersionId": "v-dst",
             "ObjectIfMatch": '"dst"',
         }
-        if fail_annotation:
+        if fail_annotation and name == "a1":
             stubber.add_client_error(
                 "put_object_annotation", "AccessDenied", 403, expected_params=put
             )
-            return
+            continue
         stubber.add_response("put_object_annotation", {}, put)
 
 

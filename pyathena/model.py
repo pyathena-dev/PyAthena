@@ -9,6 +9,7 @@ from re import Pattern
 from typing import Any
 
 from pyathena.error import DataError
+from pyathena.formatter import hive_string_literal
 
 _logger = logging.getLogger(__name__)
 
@@ -856,19 +857,28 @@ class AthenaTableMetadata:
 
     @property
     def row_format(self) -> str | None:
-        """The ``SERDE '<lib>'`` clause built from ``serde_serialization_lib``, or ``None``."""
+        """The ``SERDE '<lib>'`` clause built from ``serde_serialization_lib``, or ``None``.
+
+        The class name is written by ``pyathena.formatter.hive_string_literal()``.
+        """
         serde = self.serde_serialization_lib
         if serde:
-            return f"SERDE '{serde}'"
+            return f"SERDE {hive_string_literal(serde)}"
         return None
 
     @property
     def file_format(self) -> str | None:
-        """The ``INPUTFORMAT '...' OUTPUTFORMAT '...'`` clause, or ``None`` unless both are set."""
+        """The ``INPUTFORMAT '...' OUTPUTFORMAT '...'`` clause, or ``None`` unless both are set.
+
+        The class names are written by ``pyathena.formatter.hive_string_literal()``.
+        """
         input = self.input_format
         output = self.output_format
         if input and output:
-            return f"INPUTFORMAT '{input}' OUTPUTFORMAT '{output}'"
+            return (
+                f"INPUTFORMAT {hive_string_literal(input)} "
+                f"OUTPUTFORMAT {hive_string_literal(output)}"
+            )
         return None
 
     @property

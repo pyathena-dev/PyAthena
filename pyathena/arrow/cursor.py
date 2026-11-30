@@ -189,7 +189,10 @@ class ArrowCursor(WithFetch):
             Self reference for method chaining.
 
         Raises:
-            ProgrammingError: If the cursor is closed.
+            ProgrammingError: If the cursor is closed, if the unload option is
+                used without ``s3_staging_dir``, or if a query is converted to
+                UNLOAD and its destination contains a single quote, as it does
+                when ``s3_staging_dir`` contains one.
 
         Example:
             >>> cursor.execute("SELECT * FROM sales WHERE year = 2023")
@@ -212,12 +215,10 @@ class ArrowCursor(WithFetch):
             on_start_query_execution=on_start_query_execution,
             result_set_type_hints=result_set_type_hints,
         )
-        operation, unload_location = self._prepare_unload(operation, options.s3_staging_dir)
-        self.query_id = self._execute(
-            operation,
-            parameters=parameters,
-            options=options,
+        query, execution_parameters, unload_location = self._prepare_unload(
+            operation, parameters, options
         )
+        self.query_id = self._execute_query(query, execution_parameters, options=options)
 
         query_execution = cast(AthenaQueryExecution, self._poll(self.query_id, options))
         if query_execution.state == AthenaQueryExecution.STATE_SUCCEEDED:

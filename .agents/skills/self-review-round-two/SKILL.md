@@ -34,6 +34,6 @@ Do not add retries or weaken a test to hide an unexplained failure.
 For documentation-only changes, walk through the commands and decision paths; do not launch AWS tests just to complete a checklist.
 
 Correct false claims in the PR description and affected prose, and validate any implementation repairs.
-Record claims checked, supporting evidence, corrections, and reasoned deferrals as round two.
+Record claims checked, supporting evidence, corrections, and the deferrals that the user decided as round two.
 For small wording changes, this can be a short claim-and-link check, but it remains a distinct recorded pass.
 Proceed to [independent-review](../independent-review/SKILL.md) only after both self-review rounds are complete.

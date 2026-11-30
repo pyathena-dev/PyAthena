@@ -113,8 +113,8 @@ fs.cp("s3://YOUR_S3_BUCKET/src", "s3://YOUR_S3_BUCKET/dst")
 fs.rm("s3://YOUR_S3_BUCKET/path/to/", recursive=True)
 ```
 
-`cat`, `cat_ranges`, `get`, `put`, `pipe` with a dict of values, `cp`, and `mv` transfer
-their objects in parallel, `batch_size` objects at a time:
+`cat`, `cat_ranges`, `get`, `put`, `pipe` with a mapping of values, `cp`, and `mv`
+transfer their objects in parallel, `batch_size` objects at a time:
 
 ```python
 fs.get("s3://YOUR_S3_BUCKET/path/to/", "local/dir/", recursive=True, batch_size=16)
@@ -130,17 +130,26 @@ smaller of `batch_size` and the number of objects, so that a batch keeps about
 `max_workers`. `cat`, `cat_ranges`, and a small `pipe` send their single request from the
 transfer's thread, so a `batch_size` larger than `max_workers` sends that many requests
 at once.
+As with fsspec's `AsyncFileSystem`, the mapping of `pipe` may be any object other than a
+string with an `items()` method, such as a `dict` or a `types.MappingProxyType`, and the
+starts and ends of `cat_ranges` may be lists, tuples, or other sequences with one offset
+per path, or one offset for all of them.
+`cat` of a single path whose expansion names only that path returns its bytes and raises
+the error of its read whatever `on_error` is; otherwise, such as for a list of one path,
+it returns a dict.
 
 When a transfer fails, no further transfer starts, the retries of the running ones stop,
 and the error is raised once they have ended. A running multipart upload or copy sends
 no further part and is aborted instead of being completed, and a running download reads
 and writes no further block. A request already sent, such as the PutObject of a small
-object, runs to its end; a multipart copy that has been completed still copies its
-annotations. The transfers that ended before the failure stay done, and their number is
+object, runs to its end, and a CompleteMultipartUpload request that has been sent keeps
+its retries; a multipart copy that has been completed still attempts every annotation. The transfers that ended before the failure stay done, and their number is
 not bounded by `batch_size`. `mv` deletes the sources only once every copy has
-succeeded. `on_error` of `cat`, `cat_ranges`, and `cp` keeps its fsspec meaning; with
-`on_error="omit"` or `"return"` of `cat`, `"return"` of `cat_ranges`, or `"ignore"` of
-`cp` for a missing source, those errors do not stop the batch.
+succeeded. `on_error` of `cat` and `cat_ranges` keeps its fsspec meaning; `cp` skips a
+missing source with `on_error="ignore"` and raises it with any other value, as fsspec's
+`AsyncFileSystem` and s3fs do. With `on_error="omit"` or `"return"` of `cat`, `"return"`
+of `cat_ranges`, or `"ignore"` of `cp` for a missing source, those errors do not stop
+the batch.
 
 Pairs whose result would depend on the order of the transfers raise `ValueError` before
 anything is transferred: two sources of `get`, `put`, `cp`, or `pipe` with the same
@@ -171,7 +180,10 @@ its destinations to `put_file` without the protocol, while `get` passes the sour
 two lists to `get_file` with the protocol they are given with, if any.
 
 `rm` deletes up to 1,000 objects per DeleteObjects request, `batch_size` requests at a
-time. Its `max_workers` argument is a deprecated alias of `batch_size`.
+time. Its `max_workers` argument is a deprecated alias of `batch_size`. Unlike the
+transfers, `rm` sends every request, also after one fails, and raises once they have
+ended: the first exception that a request raised, in the order of the requests, or else
+an `OSError` that lists the objects that S3 did not delete.
 
 `get` and `get_file` download each object in waves of parallel range reads of the block
 size: at most `max_workers` ranges at a time, and no more than the request pool runs at
@@ -357,18 +369,24 @@ replaced fails the copy and aborts its multipart upload. A `CopySourceIfMatch` o
 `CopySourceIfUnmodifiedSince` given as a keyword argument is sent instead. The tags are
 read and the annotations listed before anything is written; each annotation is read from
 the source and copied after the upload completes, so the destination exists without them until the last one is
-written. If an annotation fails to copy, the error is raised and the destination is
-kept. A failed part copy aborts the multipart upload. So does an interrupt, or the
+written. Once the upload has completed, every annotation is attempted, at most
+`max_workers` at once, also after another has failed, and the first failure in the order of the annotations is raised once all of them have
+ended; the destination is kept. A stop of an enclosing batch, or the cancellation of an
+`AioS3FileSystem` copy, that reaches a copy whose upload has completed is raised once its
+annotations, if any, have ended, with their failures logged by name; an interrupt, such as Ctrl+C, stops the annotation
+copies that have not started and is raised with the failures logged. A failed part
+copy aborts the multipart upload. So does a stop of an enclosing batch, or the
 cancellation of an `AioS3FileSystem` copy, including one by the shutdown of the event
-loop at the end of `asyncio.run()`, unless the upload has already completed. A
-CreateMultipartUpload request and the part copies in flight finish first, without a
-further attempt. The CompleteMultipartUpload request of an `AioS3FileSystem` copy
-also finishes first, with its retries; the requests of an `AioS3FileSystem` copy that
-have not started are cancelled. A further interrupt
-while the CreateMultipartUpload request is waited for does not stop that wait, and it is
-raised once the upload is aborted. One while the part
-copies are waited for or the upload is aborted stops the cleanup, and the upload ID is
-logged.
+loop at the end of `asyncio.run()`, unless the CompleteMultipartUpload request has been
+sent, and so does an interrupt of the thread that runs the copy, such as Ctrl+C, also
+during that request or its retries, unless S3 has already completed the upload, which
+then stays committed without its annotations. A CreateMultipartUpload request and the part copies
+in flight finish first, without a further attempt, and the requests that have not been
+sent are not sent. A CompleteMultipartUpload request that has been sent when a stop or
+a cancellation arrives finishes first, with its retries, as the commit of a file does. A further interrupt while the CreateMultipartUpload request
+is waited for does not stop that wait, and it is raised once the upload is aborted. One
+while the part copies are waited for or the upload is aborted stops the cleanup without
+waiting for the part copies that still run, and the upload ID is logged.
 
 Every method of the filesystems also accepts paths as `os.PathLike` objects, such as
 `pathlib.PurePosixPath("YOUR_S3_BUCKET/dir/key")`, and uses them as their strings.
@@ -555,7 +573,9 @@ operations raise natural errors instead of botocore's `ClientError`:
 | Others | `OSError` with the matching `errno` |
 
 `S3ClientError.code_of()` returns the S3 error code of a translated error, or `None` for
-an error that is not translated from an S3 error response:
+an error that is not translated from an S3 error response. `S3ClientError.of()` returns
+the `S3ClientError` of that response, or `None`; its `bucket_name` is the bucket that the
+response names, such as the missing bucket of `NoSuchBucket`:
 
 ```python
 from pyathena.filesystem.s3_errors import S3ClientError
@@ -704,6 +724,14 @@ version, named as `ls(versions=True)` names it, without listing the keys under t
 path. They look the version up as `info()` does: if HeadObject reports it missing,
 `ls()` raises `FileNotFoundError` and `find()` returns nothing, and other errors, such
 as the `400 Bad Request` of a version ID that the bucket rejects, are raised.
+`info()` of a version other than `null` that the path or `version_id` names gives the
+entry the name `bucket/key?versionId=<id>`, as `ls(versions=True)` names a version, and
+`du("s3://YOUR_S3_BUCKET/key?versionId=<id>", total=False)` names its size the same
+way; an entry looked up without a version, or with the `null` version, is named after
+its key. The `version_id` of an entry looked up with HeadObject is the version that
+HeadObject reports, or else the requested one, also without `version_aware`, which
+alone pins reads to it. An entry listed with
+ListObjectsV2, such as one that `info()` answers from a cached listing, has none.
 
 ```python
 fs = s3_filesystem(
@@ -815,6 +843,12 @@ fs.rmdir("s3://YOUR_NEW_BUCKET")  # The bucket must be empty.
 
 Creating a key prefix under an existing bucket requires no operation (S3 has no real
 directories below the bucket level) and is always a no-op.
+`mkdir` of a bucket, and `mkdir` of a key prefix on a filesystem with
+`allow_bucket_creation=True`, check whether the bucket exists with a HeadBucket request,
+not with the listing cache; `mkdir` of a key prefix otherwise checks it as `exists` does,
+from the cache if it holds the bucket. A bucket that HeadBucket denies access to (403)
+exists, as for `exists`, so `mkdir` of it raises `FileExistsError` and `mkdir` of a key
+prefix under it does nothing.
 
 ## Typed S3 operations
 
@@ -844,7 +878,8 @@ metadata replacement requests with. It can also be built on a boto3 S3 client. E
 operation sends one request (one per page for the iterators and
 `list_object_annotations()`); `plan_multipart_copy()` and `copy_object_annotation()`,
 described below, send several, and `generate_presigned_url()` signs a URL locally
-without a request. The requests are sent with the retry policy (see "Retries" above). An
+without a request of its own (signing can refresh the credentials, such as the S3 Express
+session of a directory bucket). The requests are sent with the retry policy (see "Retries" above). An
 operation raises `FileNotFoundError` for a missing bucket or multipart upload, or for a
 missing object or version that it reads, and caches nothing. `copy_object()` and
 `upload_part_copy()` with a source version that is a delete marker raise `OSError` with
@@ -852,6 +887,8 @@ missing object or version that it reads, and caches nothing. `copy_object()` and
 missing file.
 Requests sent through `fs.core` do not invalidate the filesystem's cache: call
 `fs.invalidate_cache()` after a change, or make it through the filesystem.
+`fs.invalidate_cache(path)` of a key keeps the cached lookup of its bucket; call
+`fs.exists(bucket, refresh=True)` to check a bucket again.
 The keyword parameters of an operation are sent with the fields that it sets from its
 other arguments, such as the `Bucket` and `Key` of a path; a field given in both raises
 `TypeError`, except for the `CreateBucketConfiguration` of `create_bucket()`, the
@@ -959,7 +996,8 @@ core.replace_object_metadata(path, head, {**head, "attr1": "value1"})
 ```
 
 `generate_presigned_url()` signs a URL locally, for `get_object` unless another client
-method is given, and sends no request. The `request_kwargs` of the core, such as
+method is given, and sends no request of its own; signing can refresh the credentials,
+such as the S3 Express session of a directory bucket. The `request_kwargs` of the core, such as
 `RequestPayer`, are not included in the signed parameters; pass them as parameters
 of `generate_presigned_url()` to sign them.
 

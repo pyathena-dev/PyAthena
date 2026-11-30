@@ -1,3 +1,4 @@
+import functools
 import json as _json
 import logging
 from datetime import date
@@ -31,6 +32,7 @@ from sqlalchemy import testing as sa_testing
 from sqlalchemy.orm import Session, registry
 from sqlalchemy.sql.elements import quoted_name
 from sqlalchemy.testing import eq_, fixtures
+from sqlalchemy.testing import suite as sa_suite
 from sqlalchemy.testing.schema import Column, Table
 from sqlalchemy.testing.suite import *  # noqa: F403
 from sqlalchemy.testing.suite import BinaryTest as _BinaryTest
@@ -39,7 +41,6 @@ from sqlalchemy.testing.suite import ComponentReflectionTest as _ComponentReflec
 from sqlalchemy.testing.suite import ComponentReflectionTestExtra as _ComponentReflectionTestExtra
 from sqlalchemy.testing.suite import CompoundSelectTest as _CompoundSelectTest
 from sqlalchemy.testing.suite import CTETest as _CTETest
-from sqlalchemy.testing.suite import DeprecatedCompoundSelectTest as _DeprecatedCompoundSelectTest
 from sqlalchemy.testing.suite import DifficultParametersTest as _DifficultParametersTest
 from sqlalchemy.testing.suite import ExistsTest as _ExistsTest
 from sqlalchemy.testing.suite import ExpandingBoundInTest as _ExpandingBoundInTest
@@ -53,6 +54,7 @@ from sqlalchemy.testing.suite import QuotedNameArgumentTest as _QuotedNameArgume
 from sqlalchemy.testing.suite import RowFetchTest as _RowFetchTest
 from sqlalchemy.testing.suite import SameNamedSchemaTableTest as _SameNamedSchemaTableTest
 from sqlalchemy.testing.suite import SimpleUpdateDeleteTest as _SimpleUpdateDeleteTest
+from sqlalchemy.testing.suite import TrueDivTest as _TrueDivTest
 from sqlalchemy.testing.suite import WindowFunctionTest as _WindowFunctionTest
 
 from pyathena.error import OperationalError
@@ -456,7 +458,12 @@ class ArrayExpressionTest(fixtures.TestBase):
         eq_(
             tuple(
                 connection.execute(
-                    select(comparison, all_(flags) == True, ~comparison, ~comparison.self_group())  # noqa: E712
+                    select(
+                        comparison,
+                        all_(flags) == True,  # noqa: E712
+                        any_(flags) != True,  # noqa: E712
+                        ~comparison.self_group(),
+                    )
                 ).one()
             ),
             (True, False, True, False),
@@ -1269,8 +1276,13 @@ class CompoundSelectTest(_InsertFixtureRowsOnce, _CompoundSelectTest):
     pass
 
 
-class DeprecatedCompoundSelectTest(_InsertFixtureRowsOnce, _DeprecatedCompoundSelectTest):
-    pass
+if hasattr(sa_suite, "DeprecatedCompoundSelectTest"):
+    # SQLAlchemy 2.1 removed this test class.
+
+    class DeprecatedCompoundSelectTest(
+        _InsertFixtureRowsOnce, sa_suite.DeprecatedCompoundSelectTest
+    ):
+        pass
 
 
 class ExistsTest(_InsertFixtureRowsOnce, _ExistsTest):
@@ -1299,3 +1311,22 @@ class SameNamedSchemaTableTest(_InsertFixtureRowsOnce, _SameNamedSchemaTableTest
 
 class WindowFunctionTest(_InsertFixtureRowsOnce, _WindowFunctionTest):
     pass
+
+
+class TrueDivTest(_TrueDivTest):
+    if hasattr(_TrueDivTest, "test_truediv_divisor"):  # SQLAlchemy 2.0.55 and later
+
+        @functools.wraps(_TrueDivTest.test_truediv_divisor)
+        def test_truediv_divisor(self, **kwargs):
+            # SQLAlchemy's combinations also pass exclusion arguments. Athena
+            # reads the literal text "5.02797279921331664759" as DOUBLE and
+            # rejects an integer literal outside BIGINT, such as 38 digits.
+            if (kwargs["left"], kwargs["right"]) in {
+                ("5.02797279921331664759", "0.71828182845904523537"),
+                (
+                    "30000000000000000000000000000000000000",
+                    "10000000000000000000000000000000000000",
+                ),
+            }:
+                pytest.skip("Athena cannot read this literal_column() text as DECIMAL.")
+            super().test_truediv_divisor(**kwargs)

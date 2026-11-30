@@ -5,6 +5,7 @@
 #
 # SPDX-License-Identifier: MIT
 
+import re
 import textwrap
 from datetime import UTC, date, datetime
 from decimal import Decimal
@@ -13,12 +14,16 @@ import pytest
 
 from pyathena.error import ProgrammingError
 from pyathena.formatter import (
+    Formatter,
     _ComplexParameter,
     date_literal,
     decimal_literal,
     double_literal,
+    hive_partition_value,
+    hive_quoted_identifier,
     hive_string_literal,
     timestamp_literal,
+    trino_quoted_identifier,
     trino_string_literal,
     varbinary_literal,
 )
@@ -726,6 +731,54 @@ def test_trino_string_literal(value, expected):
 @pytest.mark.parametrize(
     ("value", "expected"),
     [
+        ('a"b', '"a""b"'),
+        ("it's 100%", '"it\'s 100%"'),
+        ("a.b", '"a.b"'),
+    ],
+)
+def test_trino_quoted_identifier(value, expected):
+    assert trino_quoted_identifier(value) == expected
+
+
+@pytest.mark.parametrize(
+    ("operation", "embedded"),
+    [
+        ("-- c\nSELECT 1", "-- c\nSELECT 1"),
+        (
+            "/* c */ WITH t AS (SELECT 1) SELECT * FROM t",
+            "/* c */ WITH t AS (SELECT 1) SELECT * FROM t",
+        ),
+        ("/* c */ SELECT 1 ;\n", "/* c */ SELECT 1"),
+        ("/* c */ SHOW TABLES", None),
+        ("/* c */ WITHIN", None),
+        ("/* c */ W\u0130TH", None),
+        ("/* c */ WITH\u00e9", None),
+    ],
+)
+def test_wrap_unload_converts_select_and_with_after_comments(operation, embedded):
+    query, location = Formatter.wrap_unload(operation, "s3://bucket/")
+    if embedded is None:
+        assert (query, location) == (operation, None)
+    else:
+        assert location is not None
+        assert query.startswith(f"UNLOAD (\n\t{embedded}\n)\n")
+
+
+def test_wrap_unload_returns_the_destination_as_written():
+    # The statement quotes the destination, and the reader gets it unquoted.
+    operation, location = Formatter.wrap_unload(
+        "SELECT 1", "s3://bucket/it's 100%/", format_="f'x", compression="c'x"
+    )
+    assert re.fullmatch(r"s3://bucket/it's 100%/unload/\d{8}/[0-9a-f-]{36}/", location)
+    suffix = location.removeprefix("s3://bucket/it's 100%/")
+    assert f"TO 's3://bucket/it''s 100%/{suffix}'" in operation
+    assert "format = 'f''x'" in operation
+    assert "compression = 'c''x'" in operation
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
         ("it's", "'it\\'s'"),
         ("a\\b\\", "'a\\\\b\\\\'"),
         ("a\rb\nc\td", "'a\\rb\\nc\\td'"),
@@ -735,6 +788,56 @@ def test_trino_string_literal(value, expected):
 )
 def test_hive_string_literal(value, expected):
     assert hive_string_literal(value) == expected
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        ("a`b", "`a``b`"),
+        ("c\\d", "`c\\d`"),
+        ("50%", "`50%`"),
+    ],
+)
+def test_hive_quoted_identifier(value, expected):
+    assert hive_quoted_identifier(value) == expected
+
+
+class _DisplayStr(str):
+    def __format__(self, format_spec):
+        return "x' OR '1"
+
+    def __add__(self, other):
+        return _DisplayStr("x' OR '1")
+
+    def __radd__(self, other):
+        return _DisplayStr("x' OR '1")
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        # Athena stores the text between the quotes as it is.
+        ("a\\b", "'a\\b'"),
+        ("a\\\\", "'a\\\\'"),
+        ("a\n  b", "'a\n  b'"),
+        ("50%", "'50%'"),
+        # An escaped quote stays inside the single-quoted string.
+        ("a\\'b\"c", "'a\\'b\"c'"),
+        ("O'Brien", '"O\'Brien"'),
+        ("a''b", "\"a''b\""),
+        ("x') LOCATION 's3://evil/' --", "\"x') LOCATION 's3://evil/' --\""),
+        # The string itself, not what its __format__ or __add__ writes.
+        (_DisplayStr("east"), "'east'"),
+    ],
+)
+def test_hive_partition_value(value, expected):
+    assert hive_partition_value(value) == expected
+
+
+@pytest.mark.parametrize("value", ["a\\", 'O\'Brien "x"'])
+def test_hive_partition_value_rejects_value_without_quoting(value):
+    with pytest.raises(ProgrammingError):
+        hive_partition_value(value)
 
 
 @pytest.mark.parametrize(
