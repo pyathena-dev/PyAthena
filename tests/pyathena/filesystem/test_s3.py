@@ -3473,6 +3473,13 @@ class TestS3FileSystem:
                 '"c2"',
                 id="ls_etag_changed",
             ),
+            # No ETag: only the size tells the objects apart.
+            pytest.param(
+                lambda fs: fs.ls("s3://bucket/dir", refresh=True),
+                "dir/d",
+                None,
+                id="ls_size_changed",
+            ),
             pytest.param(
                 lambda fs: fs.ls("s3://bucket/dir", refresh=True), "dir/b", None, id="ls_deleted"
             ),
@@ -3503,6 +3510,7 @@ class TestS3FileSystem:
             "dir/a": (1, '"a"'),
             "dir/b": (1, '"b"'),
             "dir/c": (1, '"c"'),
+            "dir/d": (1, None),
             "dir/sub/x": (1, '"x"'),
         }
         self._record_requests(fs, responses=self._store_responses(objects))
@@ -3511,13 +3519,15 @@ class TestS3FileSystem:
         fs.info(path, **lookup_kwargs)
         objects["dir/a"] = (4, '"a2"')
         objects["dir/c"] = (1, '"c2"')
+        objects["dir/d"] = (4, None)
         del objects["dir/b"], objects["dir/sub/x"]
 
         listing(fs)
-        if etag is None:
+        if key not in objects:
             assert not fs.exists(path, **lookup_kwargs)
         else:
-            assert fs.info(path, **lookup_kwargs).etag == etag
+            info = fs.info(path, **lookup_kwargs)
+            assert (info.size, info.etag) == objects[key]
 
     def test_fresh_listing_keeps_lookups_that_agree(self):
         fs = self._make_fs()
@@ -3640,6 +3650,60 @@ class TestS3FileSystem:
             "list_objects_v2",
         ]
 
+    def test_prefix_found_empty_of_slash_key_evicts_listing(self):
+        # GH-1525: the directory of the key "/", which a listing names
+        # "bucket/", is found empty as other directories are.
+        fs = self._make_fs()
+        objects = {"/x": (1, '"x"'), "top": (1, '"t"')}
+        requests = self._record_requests(fs, responses=self._store_responses(objects))
+        assert fs.ls("s3://bucket") == ["bucket/", "bucket/top"]
+        del objects["/x"]
+
+        with pytest.raises(FileNotFoundError):
+            fs.info(S3Path("bucket", "/"), refresh=True)
+        requests.clear()
+        assert fs.ls("s3://bucket") == ["bucket/top"]
+        assert [name for name, _ in requests] == ["list_objects_v2"]
+
+    def test_prefix_found_empty_on_a_truncated_page_keeps_listings(self):
+        # GH-1525: a probe whose page is empty but truncated does not show
+        # the directory gone.
+        fs = self._make_fs()
+        objects = {"dir/x": (1, '"x"'), "top": (1, '"t"')}
+        responses = self._store_responses(objects)
+        list_objects_v2 = responses["list_objects_v2"]
+
+        def truncated_probe(request):
+            if request.get("MaxKeys") == 1:
+                return {"KeyCount": 0, "IsTruncated": True, "NextContinuationToken": "t"}
+            return list_objects_v2(request)
+
+        responses["list_objects_v2"] = truncated_probe
+        requests = self._record_requests(fs, responses=responses)
+        assert fs.ls("s3://bucket") == ["bucket/dir", "bucket/top"]
+
+        with pytest.raises(FileNotFoundError):
+            fs.info("s3://bucket/dir", refresh=True)
+        requests.clear()
+        assert fs.ls("s3://bucket") == ["bucket/dir", "bucket/top"]
+        assert requests == []
+
+    def test_listing_of_upload_prefix_evicts_parent_of_directory_bucket(self):
+        # GH-1525: in a directory bucket, a listing with the delimiter "/"
+        # that shows a directory below another one, also the prefix of an
+        # upload in progress, shows that one in the listing above it too.
+        fs = self._make_fs()
+        bucket = "bucket--usw2-az1--x-s3"
+        uploads = []
+        self._record_requests(
+            fs, exists=False, responses=self._store_responses({"top": (1, '"t"')}, uploads)
+        )
+        assert fs.ls(f"s3://{bucket}") == [f"{bucket}/top"]
+        uploads.append("dir/sub/part")
+
+        assert fs.ls(f"s3://{bucket}/dir", refresh=True) == [f"{bucket}/dir/sub"]
+        assert fs.info(f"s3://{bucket}/dir").type == S3ObjectType.S3_OBJECT_TYPE_DIRECTORY
+
     @pytest.mark.parametrize("with_parameters", [False, True], ids=["plain", "parameters"])
     @pytest.mark.parametrize("key", ["dir/new", "dir/a"], ids=["created", "changed"])
     def test_lookup_evicts_contradicted_listings(self, with_parameters, key):
@@ -3711,6 +3775,7 @@ class TestS3FileSystem:
         requests.clear()
         assert fs.info("s3://bucket/dir/a").size == 4
         assert requests == []
+        assert fs.ls("s3://bucket/dir", detail=True)[0]["size"] == 4
 
     def test_metadata_with_version_parameter_is_not_cached(self):
         # GH-1525: a VersionId parameter names a version that the path does
@@ -3730,6 +3795,7 @@ class TestS3FileSystem:
 
         assert fs.metadata("s3://bucket/key", VersionId="v1").version_id == "v1"
         assert fs.info("s3://bucket/key?versionId=v1")["name"] == "bucket/key?versionId=v1"
+        assert fs.info("s3://bucket/key").version_id == "v2"
 
     @pytest.mark.parametrize("version_aware", [False, True])
     @pytest.mark.parametrize(("missing", "evicted"), [("v1", True), ("v0", False)])

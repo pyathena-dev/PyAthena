@@ -1470,7 +1470,7 @@ class S3FileSystem(AbstractFileSystem):
             # parent may predate it.
             self._listing_cache.evict_listing_without_directory(path, directory.name)
             return directory
-        if directory.key:
+        if not page.is_truncated:
             # The probe lists the prefix of the directory, which has no keys.
             self._listing_cache.put_listing(directory.name, "/", [], since)
         raise FileNotFoundError(str(path))
