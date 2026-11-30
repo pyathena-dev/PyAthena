@@ -1710,6 +1710,47 @@ class S3Core:
             if params.get(read) is not None
         }
 
+    def _decode_listing(
+        self,
+        response: dict[str, Any],
+        params: Mapping[str, Any],
+        *entries: tuple[str, str],
+        markers: Sequence[str] = (),
+    ) -> dict[str, Any]:
+        """Decode the fields of a listing that S3 encoded for an explicit ``EncodingType="url"``.
+
+        botocore decodes the listings of objects and versions only when it
+        sets ``EncodingType`` itself, and never those of uploads. With an
+        explicit one, given to the call or in ``request_kwargs``, a response
+        that echoes ``EncodingType="url"`` has its keys, prefixes and key
+        markers encoded; they are decoded in place with ``unquote_plus``, as
+        botocore decodes them, so that the page holds the keys themselves
+        and a next key marker is sent as the key it names. A response that
+        does not echo the encoding, such as that of a store that ignores it,
+        is left as it is.
+
+        Args:
+            response: The parsed response of the listing, which this call owns.
+            params: The request parameters of the call.
+            *entries: The ``(list, field)`` pairs to decode, such as
+                ``("Contents", "Key")``.
+            markers: The top-level fields to decode, such as ``NextKeyMarker``.
+
+        Returns:
+            The response.
+        """
+        explicit = {**self._request_kwargs, **params}.get("EncodingType") == "url"
+        if not explicit or response.get("EncodingType") != "url":
+            return response
+        for name in markers:
+            if response.get(name):
+                response[name] = unquote_plus(response[name])
+        for name, member in entries:
+            for entry in response.get(name, []):
+                if member in entry:
+                    entry[member] = unquote_plus(entry[member])
+        return response
+
     def list_objects_page(
         self,
         bucket: str,
@@ -1731,7 +1772,8 @@ class S3Core:
             **params: Additional request parameters, sent as given.
 
         Returns:
-            The page.
+            The page. With an explicit ``EncodingType="url"``, the keys and
+            common prefixes that S3 encoded are decoded.
         """
         request: dict[str, Any] = {"Bucket": bucket, "Prefix": prefix}
         if delimiter is not None:
@@ -1741,6 +1783,9 @@ class S3Core:
         if max_keys is not None:
             request.update({"MaxKeys": max_keys})
         response = self.call(self._client.list_objects_v2, **request, **params)
+        response = self._decode_listing(
+            response, params, ("Contents", "Key"), ("CommonPrefixes", "Prefix")
+        )
         return S3ListObjectsPage.from_response(bucket, response)
 
     def list_objects(
@@ -1808,7 +1853,8 @@ class S3Core:
             **params: Additional request parameters, sent as given.
 
         Returns:
-            The page.
+            The page. With an explicit ``EncodingType="url"``, the keys,
+            common prefixes and next key marker that S3 encoded are decoded.
         """
         request: dict[str, Any] = {"Bucket": bucket, "Prefix": prefix}
         if delimiter is not None:
@@ -1818,6 +1864,14 @@ class S3Core:
         if version_id_marker is not None:
             request.update({"VersionIdMarker": version_id_marker})
         response = self.call(self._client.list_object_versions, **request, **params)
+        response = self._decode_listing(
+            response,
+            params,
+            ("Versions", "Key"),
+            ("DeleteMarkers", "Key"),
+            ("CommonPrefixes", "Prefix"),
+            markers=("NextKeyMarker",),
+        )
         return S3ListObjectVersionsPage.from_response(bucket, response)
 
     def list_object_versions(
@@ -1844,8 +1898,9 @@ class S3Core:
         Yields:
             The pages, until one is not truncated or has no key marker. With
             ``EncodingType="url"``, in ``params`` or in the core's
-            ``request_kwargs``, S3 encodes the next key marker as it encodes
-            the keys, and it is decoded before it is sent again.
+            ``request_kwargs``, the pages hold the keys and next key marker
+            decoded (see :meth:`list_object_versions_page`), and the marker
+            is sent as the key it names.
 
         Raises:
             TypeError: If ``params`` has ``KeyMarker`` or ``VersionIdMarker``,
@@ -1867,10 +1922,6 @@ class S3Core:
             if not page.is_truncated or not page.next_key_marker:
                 return
             key_marker = page.next_key_marker
-            if {**self._request_kwargs, **params}.get("EncodingType") == "url":
-                # botocore decodes the keys of a listing only when it sets
-                # EncodingType itself; the request takes the key itself.
-                key_marker = unquote_plus(key_marker)
             version_id_marker = page.next_version_id_marker or ""
 
     def list_multipart_uploads_page(
@@ -1893,7 +1944,10 @@ class S3Core:
             **params: Additional request parameters, sent as given.
 
         Returns:
-            The page.
+            The page. With an explicit ``EncodingType="url"``, the keys and
+            common prefixes that S3 encoded are decoded, and the next key
+            marker of a general purpose bucket; a directory bucket's, which
+            S3 obfuscates, is kept as given.
 
         Raises:
             FileNotFoundError: If the bucket does not exist.
@@ -1906,6 +1960,15 @@ class S3Core:
         if upload_id_marker is not None:
             request.update({"UploadIdMarker": upload_id_marker})
         response = self.call(self._client.list_multipart_uploads, **request, **params)
+        response = self._decode_listing(
+            response,
+            params,
+            ("Uploads", "Key"),
+            ("CommonPrefixes", "Prefix"),
+            # A directory bucket obfuscates its key marker, which is sent as
+            # given; a general purpose bucket encodes the key.
+            markers=() if S3Path(bucket).is_directory_bucket else ("NextKeyMarker",),
+        )
         return S3ListMultipartUploadsPage.from_response(bucket, response)
 
     def list_multipart_uploads(

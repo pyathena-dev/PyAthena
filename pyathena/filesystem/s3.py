@@ -23,7 +23,6 @@ from glob import has_magic
 from io import BufferedIOBase, BufferedRandom, BufferedReader, BufferedWriter, BytesIO, FileIO
 from stat import S_ISDIR, S_ISREG
 from typing import TYPE_CHECKING, Any, BinaryIO, ClassVar, cast
-from urllib.parse import unquote_plus
 
 from boto3 import Session
 from botocore import UNSIGNED
@@ -5002,15 +5001,16 @@ class S3FileSystem(AbstractFileSystem):
             # Delete markers are kept until the key is chosen, so that the
             # choice is the same with and without them.
             versions.extend(page.delete_markers)
-        # botocore decodes the keys only when it sets EncodingType itself, so
-        # the keys of an explicit EncodingType="url" are decoded for matching.
-        url_encoded = kwargs.get("EncodingType") == "url"
-        keys = [unquote_plus(v.key) if url_encoded else v.key for v in versions]
-        if s3_path.key and not s3_path.key.endswith("/") and s3_path.key in keys:
-            selected = [v for v, k in zip(versions, keys, strict=True) if k == s3_path.key]
+        # The core decodes the keys of an explicit EncodingType="url".
+        if (
+            s3_path.key
+            and not s3_path.key.endswith("/")
+            and any(v.key == s3_path.key for v in versions)
+        ):
+            selected = [v for v in versions if v.key == s3_path.key]
         else:
             prefix = s3_path.subtree_prefix
-            selected = [v for v, k in zip(versions, keys, strict=True) if k.startswith(prefix)]
+            selected = [v for v in versions if v.key.startswith(prefix)]
         return [v for v in selected if delete_markers or not v.is_delete_marker]
 
     def clear_multipart_uploads(self, path: str | os.PathLike[str]) -> None:

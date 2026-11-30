@@ -887,7 +887,12 @@ for page in core.list_objects("YOUR_S3_BUCKET", prefix="path/to/", delimiter="/"
 `list_object_versions()`, `list_multipart_uploads()` and `list_buckets()` return pages in
 the same way. The core sends the prefix of `list_multipart_uploads()` as given, and S3
 matches it as a plain string prefix, so it also lists the uploads to sibling keys that
-start with it, which `fs.list_multipart_uploads()` excludes.
+start with it, which `fs.list_multipart_uploads()` excludes. With an explicit
+`EncodingType="url"`, given to the call or in the core's `request_kwargs`, the listings
+decode the keys, prefixes and next key markers that S3 encodes when the response echoes
+the encoding, as botocore does for the listings of objects and versions when it sets the
+encoding itself, so the pages hold the keys themselves. The next key marker of a
+directory bucket's upload listing, which S3 obfuscates, is kept as given.
 
 `get_object()` reads an object, a version of it, or a byte range and returns the bytes.
 A range has an exclusive end; `None` as the end reads to the end of the object, and a
