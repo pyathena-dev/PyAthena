@@ -908,11 +908,16 @@ class S3FileSystem(AbstractFileSystem):
         file = None if refresh else self._listing_cache.get_lookup(path, lookup_kwargs)
         if file is None:
             try:
-                bucket_entry = self.core.head_bucket(
-                    bucket, **self.core.operation_params("head_bucket", lookup_kwargs)
-                )
-            except FileNotFoundError:
-                self._listing_cache.evict_missing(path)
+                # Signing for a directory bucket or access point can create an
+                # S3 Express session, which names the bucket that is missing.
+                with self._evicting_stale(path):
+                    bucket_entry = self.core.head_bucket(
+                        bucket, **self.core.operation_params("head_bucket", lookup_kwargs)
+                    )
+            except FileNotFoundError as e:
+                if S3ClientError.code_of(e) is None:
+                    # An error that S3 returned has been evicted above.
+                    self._listing_cache.evict_missing(path)
                 return None
             file = S3Object.from_bucket(bucket_entry)
             self._listing_cache.put_lookup(path, lookup_kwargs, file)

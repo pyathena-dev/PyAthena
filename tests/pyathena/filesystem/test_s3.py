@@ -1260,6 +1260,14 @@ class TestS3FileSystem:
                 True,
                 id="head_bucket",
             ),
+            # The S3 Express session of an access point names the bucket.
+            pytest.param(
+                lambda fs: fs.exists("s3://alias", refresh=True),
+                "head_bucket",
+                "bucket",
+                True,
+                id="head_bucket_named",
+            ),
             pytest.param(
                 lambda fs: fs.ls("s3://bucket", refresh=True),
                 "list_objects_v2",
@@ -1439,7 +1447,7 @@ class TestS3FileSystem:
         fs.default_cache_type = "none"
 
         def missing(request):
-            if operation == "head_bucket":
+            if operation == "head_bucket" and bucket_name is None:
                 raise s3_client_error("404", 404)
             raise s3_client_error("NoSuchBucket", 404, bucket_name=bucket_name)
 

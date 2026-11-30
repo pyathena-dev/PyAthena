@@ -556,8 +556,8 @@ operations raise natural errors instead of botocore's `ClientError`:
 
 `S3ClientError.code_of()` returns the S3 error code of a translated error, or `None` for
 an error that is not translated from an S3 error response. `S3ClientError.of()` returns
-the error response itself, or `None`; its `bucket_name` is the bucket that the response
-names, such as the missing bucket of `NoSuchBucket`:
+the `S3ClientError` of that response, or `None`; its `bucket_name` is the bucket that the
+response names, such as the missing bucket of `NoSuchBucket`:
 
 ```python
 from pyathena.filesystem.s3_errors import S3ClientError

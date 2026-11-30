@@ -139,14 +139,14 @@ class S3ClientError:
 
     @classmethod
     def of(cls, error: BaseException) -> S3ClientError | None:
-        """Return the S3 error response that an error was raised from.
+        """Return the S3ClientError of the response that an error was raised from.
 
         Args:
             error: An error, such as the ``OSError`` of a request.
 
         Returns:
-            The response of the ``ClientError`` that the error was raised
-            from, or None if it was not raised from one.
+            The :class:`S3ClientError` of the ``ClientError`` that the error
+            was raised from, or None if it was not raised from one.
         """
         cause = error.__cause__
         if isinstance(cause, botocore.exceptions.ClientError):
