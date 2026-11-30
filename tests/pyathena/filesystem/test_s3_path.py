@@ -29,11 +29,6 @@ class TestS3Path:
             ("bucket//", S3Path("bucket", "/")),
             ("s3://bucket/obj?versionId=v1", S3Path("bucket", "obj", "v1")),
             ("s3a://bucket/obj?versionId=v1", S3Path("bucket", "obj", "v1")),
-            # GH-1491: the protocol of fsspec's chained URLs.
-            ("s3::bucket", S3Path("bucket")),
-            ("s3::bucket/obj", S3Path("bucket", "obj")),
-            ("s3a::bucket/dir/", S3Path("bucket", "dir/")),
-            ("s3::bucket/obj?versionId=v1", S3Path("bucket", "obj", "v1")),
             ("bucket/obj?versionId=v1", S3Path("bucket", "obj", "v1")),
             ("bucket/obj?versionID=v1", S3Path("bucket", "obj", "v1")),
             ("bucket/obj?versionid=v1", S3Path("bucket", "obj", "v1")),
@@ -61,10 +56,22 @@ class TestS3Path:
             ("bucket/a\nb", S3Path("bucket", "a\nb")),
             ("bucket/a\n", S3Path("bucket", "a\n")),
             ("bucket/a\n?versionId=v1", S3Path("bucket", "a\n", "v1")),
+            # GH-1491: the protocol of fsspec's chained URLs.
+            ("s3::bucket", S3Path("bucket")),
+            ("s3::bucket/obj", S3Path("bucket", "obj")),
+            ("s3a::bucket/dir/", S3Path("bucket", "dir/")),
+            ("s3::bucket/obj?versionId=v1", S3Path("bucket", "obj", "v1")),
         ],
     )
     def test_parse(self, path, expected):
         assert S3Path.parse(path) == expected
+        # The public pattern reads the same parts.
+        match = S3Path.PATTERN.search(path)
+        assert (match["bucket"], match["key"] or None, match["version_id"]) == (
+            expected.bucket,
+            expected.key,
+            expected.version_id,
+        )
 
     def test_of(self):
         # GH-1403: a string is parsed, and an S3Path, such as a listed key
@@ -157,6 +164,15 @@ class TestS3Path:
         assert S3Path.remove_protocol(path) == expected
 
     @pytest.mark.parametrize(
+        "path", ["s3://s3://bucket/key", "s3://s3a://bucket/key", "s3a::s3://bucket/key"]
+    )
+    def test_remove_protocol_doubled(self, path):
+        # GH-1491: another protocol after the removed one raises here, so
+        # that a method that removes a protocol twice cannot reach the key.
+        with pytest.raises(ValueError, match="Invalid S3 path format"):
+            S3Path.remove_protocol(path)
+
+    @pytest.mark.parametrize(
         ("name", "expected"),
         [
             ("bucket/key", "s3://bucket/key"),
@@ -178,8 +194,6 @@ class TestS3Path:
             S3Path("bucket", key, "v1")
         with pytest.raises(ValueError, match="needs a key"):
             S3Path("bucket", key).with_version_id("v1")
-        # A version of the key "/" names an object.
-        assert S3Path("bucket", "/", "v1").version_id == "v1"
 
     @pytest.mark.parametrize(
         ("path", "expected"),

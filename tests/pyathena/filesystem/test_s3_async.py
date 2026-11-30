@@ -906,18 +906,48 @@ class TestAioS3FileSystem:
         assert outcomes[0][0] is not None or outcomes[0][1]
         assert outcomes[1] == outcomes[0]
 
-    @pytest.mark.parametrize(
-        ("call", "transaction"),
-        # tree() names its root by the path as given.
-        [c for c in PATH_CALLS if c.id != "tree"],
-    )
+    @pytest.mark.parametrize(("call", "transaction"), PATH_CALLS)
     def test_chained_protocol_paths(self, monkeypatch, tmp_path, call, transaction):
         # GH-1491: as in S3FileSystem, a path with the "s3::" protocol names
         # what the "s3://" path names.
         outcomes = self._path_call_outcomes(
             monkeypatch, tmp_path, call, transaction, (s3_uri, chained_s3_uri)
         )
+        result = outcomes[1][0]
+        if isinstance(result, str) and result.startswith("s3::"):
+            # tree() names its root by the path as given.
+            outcomes[1] = (f"s3://{result.removeprefix('s3::')}", *outcomes[1][1:])
         assert outcomes[1] == outcomes[0]
+
+    @pytest.mark.parametrize(
+        "call",
+        [
+            pytest.param(lambda fs, dst: fs.copy("s3://bucket/key", dst), id="copy"),
+            pytest.param(lambda fs, dst: fs.mv("s3://bucket/key", dst), id="mv"),
+            pytest.param(lambda fs, dst: fs.cp_file("s3://bucket/key", dst), id="cp_file"),
+            pytest.param(lambda fs, dst: fs.pipe_file(dst, b"x"), id="pipe_file"),
+        ],
+    )
+    @pytest.mark.parametrize("dst", ["s3://s3a://bucket/new", "s3::s3://bucket/new"])
+    def test_doubled_protocol_destination(self, call, dst):
+        # GH-1491: as in S3FileSystem, a destination that starts with two
+        # protocols writes nothing, also after a valid source.
+        fs = AioS3FileSystem(
+            key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
+        )
+        store, _ = serve_s3_keys(fs._sync_fs, {"key"})
+        with pytest.raises(ValueError, match="Invalid S3 path format"):
+            call(fs, dst)
+        assert sorted(store) == ["key"]
+
+    def test_mapper_of_chained_root(self):
+        # GH-1491: as in S3FileSystem, a store rooted at "s3::" reads the keys
+        # that one rooted at "s3://" reads.
+        fs = AioS3FileSystem(
+            key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
+        )
+        serve_s3_keys(fs._sync_fs, {"key"})
+        assert fs.get_mapper("s3::")["bucket/key"] == fs.get_mapper("s3://")["bucket/key"]
 
     @pytest.mark.parametrize(
         ("call", "transaction"),
@@ -4441,6 +4471,8 @@ class TestAioS3FileSystem:
         assert Filesystem._parent("other://bucket/a/key") == "/bucket/a"
         assert Filesystem._parent("other://bucket/a/key?versionId=x/y") == "/bucket/a"
         assert Filesystem._parent("s3://bucket?versionId=v1/") == "/"
+        # GH-1491: the parent is joined to the root marker once.
+        assert Filesystem._parent("/bucket/a/key") == "/bucket/a"
 
     @pytest.mark.asyncio
     async def test_glob_pattern_ending_in_a_slash_after_a_query(self):

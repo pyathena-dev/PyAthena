@@ -3691,17 +3691,56 @@ class TestS3FileSystem:
         assert outcomes[0][0] is not None or outcomes[0][1]
         assert outcomes[1] == outcomes[0]
 
-    @pytest.mark.parametrize(
-        "call",
-        # tree() names its root by the path as given.
-        [c for c in PATH_CALLS if c.id != "tree"],
-    )
+    @pytest.mark.parametrize("call", PATH_CALLS)
     def test_chained_protocol_paths(self, monkeypatch, tmp_path, call):
         # GH-1491: a path with the "s3::" protocol of fsspec's chained URLs
         # names what the "s3://" path names, in every method. The methods
         # that parsed the path as given raised ValueError for it.
         outcomes = self._path_call_outcomes(monkeypatch, tmp_path, call, (s3_uri, chained_s3_uri))
+        result = outcomes[1][0]
+        if isinstance(result, str) and result.startswith("s3::"):
+            # tree() names its root by the path as given.
+            outcomes[1] = (f"s3://{result.removeprefix('s3::')}", *outcomes[1][1:])
         assert outcomes[1] == outcomes[0]
+
+    @pytest.mark.parametrize(
+        "call",
+        [
+            pytest.param(lambda fs, dst: fs.copy("s3://bucket/key", dst), id="copy"),
+            pytest.param(lambda fs, dst: fs.mv("s3://bucket/key", dst), id="mv"),
+            pytest.param(lambda fs, dst: fs.cp_file("s3://bucket/key", dst), id="cp_file"),
+            pytest.param(lambda fs, dst: fs.pipe_file(dst, b"x"), id="pipe_file"),
+        ],
+    )
+    @pytest.mark.parametrize("dst", ["s3://s3a://bucket/new", "s3::s3://bucket/new"])
+    def test_doubled_protocol_destination(self, call, dst):
+        # GH-1491: a destination that starts with two protocols writes
+        # nothing, also after a valid source; the methods that removed one
+        # protocol before parsing the other wrote "bucket/new".
+        fs = S3FileSystem(
+            key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
+        )
+        store, _ = serve_s3_keys(fs, {"key"})
+        with pytest.raises(ValueError, match="Invalid S3 path format"):
+            call(fs, dst)
+        assert sorted(store) == ["key"]
+
+    def test_mapper_of_chained_root(self):
+        # GH-1491: fsspec joins the root of a store with its keys, so the
+        # root "s3::" named the keys "/bucket/key", which raised ValueError.
+        fs = S3FileSystem(
+            key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
+        )
+        store, _ = serve_s3_keys(fs, {"key"})
+        assert fs.get_mapper("s3::")["bucket/key"] == fs.get_mapper("s3://")["bucket/key"]
+
+    def test_parent_of_subclass_root_marker(self):
+        # GH-1491: as fsspec, the parent is joined to the root marker once.
+        class Filesystem(S3FileSystem):
+            root_marker = "/"
+
+        assert Filesystem._parent("/bucket/a/key") == "/bucket/a"
+        assert Filesystem._parent(Filesystem._parent("/bucket/a/key")) == "/bucket"
 
     @pytest.mark.parametrize("call", [c for c in PATH_CALLS if c.id != "unstrip_protocol"])
     def test_doubled_protocol_paths(self, monkeypatch, tmp_path, call):
@@ -8329,7 +8368,9 @@ class TestS3FileSystem:
     @pytest.mark.parametrize(
         ("path", "kwargs", "lookup", "expected"),
         [
-            ("s3://bucket/key", {"version_id": "v1"}, ("s3://bucket/key", "v1"), "v1"),
+            # GH-1491: a version given by version_id is looked up as parsed,
+            # as one in the path.
+            ("s3://bucket/key", {"version_id": "v1"}, (S3Path("bucket", "key"), "v1"), "v1"),
             # The version in the path takes precedence, as in info().
             (
                 "s3://bucket/key?versionId=v2",
@@ -8339,7 +8380,7 @@ class TestS3FileSystem:
             ),
             # GH-1425: also the VersionId parameter selects the version that
             # sizes a negative offset. The current object was looked up.
-            ("s3://bucket/key", {"VersionId": "v1"}, ("s3://bucket/key", "v1"), "v1"),
+            ("s3://bucket/key", {"VersionId": "v1"}, (S3Path("bucket", "key"), "v1"), "v1"),
             # GH-1425: an empty VersionId is sent as given instead of reading
             # the current object.
             ("s3://bucket/key", {"VersionId": ""}, ("s3://bucket/key", None), ""),
@@ -8388,6 +8429,23 @@ class TestS3FileSystem:
         assert [(name, r.get("VersionId"), r.get("Range")) for name, r in requests] == [
             ("head_object", "v1/", None),
             ("get_object", "v1/", "bytes=2-2"),
+        ]
+
+    @pytest.mark.parametrize(
+        ("path", "key"), [("s3://bucket//", "/"), ("s3://bucket/dir/", "dir/")]
+    )
+    def test_cat_file_range_version_argument_ending_in_slash(self, path, key):
+        # GH-1491: a version given by version_id sizes a negative offset of
+        # the key as written, as a version in the path does. The name, which
+        # drops the slash, named the bucket for "bucket//", whose version
+        # raised ValueError.
+        fs = self._make_fs()
+        requests = self._record_requests(fs)
+
+        assert fs.cat_file(path, start=-2, end=-1, version_id="v1") == b"aa"
+        assert [(name, r["Key"], r.get("VersionId")) for name, r in requests] == [
+            ("head_object", key, "v1"),
+            ("get_object", key, "v1"),
         ]
 
     def _make_object_fs(self, data):

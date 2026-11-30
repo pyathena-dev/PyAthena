@@ -776,12 +776,14 @@ command and required test permissions.
 
 ### Protocols
 
-A path may start with `s3://` or `s3a://`, with `s3::` or `s3a::` as fsspec chains a
-protocol, or with no protocol: `s3::YOUR_S3_BUCKET/key` names what
-`s3://YOUR_S3_BUCKET/key` names. One protocol is removed, so a path that starts with two,
-such as `s3://s3://YOUR_S3_BUCKET/key`, raises `ValueError` in the methods that read
-it, except that `isfile()` returns `False` for it. `copy()` and `mv()` look their
-sources up before they read the destinations. `unstrip_protocol()` writes
+A path passed to a method of the filesystem may start with `s3://` or `s3a://`, with
+`s3::` or `s3a::` as fsspec chains a protocol, or with no protocol:
+`s3::YOUR_S3_BUCKET/key` names what `s3://YOUR_S3_BUCKET/key` names. fsspec's own
+functions, such as `fsspec.open_files()` and `fsspec.get_mapper()`, read `::` as the
+separator of a chained URL, so pass them `s3://` paths. One protocol is removed, so a
+method that reads a path that starts with two, such as `s3://s3://YOUR_S3_BUCKET/key`,
+raises `ValueError`, except that `isfile()` returns `False` and `cat_ranges()` returns
+the error for that range, as for any invalid path. `unstrip_protocol()` writes
 `s3::YOUR_S3_BUCKET/key` as `s3://YOUR_S3_BUCKET/key`, and does not check the path.
 
 ### Keys that look like version paths

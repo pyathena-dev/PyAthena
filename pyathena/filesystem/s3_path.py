@@ -13,7 +13,7 @@ import os
 import re
 from collections.abc import Collection, Iterable
 from dataclasses import dataclass, replace
-from functools import cache
+from functools import lru_cache
 from glob import has_magic
 from re import Pattern
 from typing import ClassVar
@@ -238,7 +238,7 @@ class S3Path:
         return f"{protos[0]}://{name}"
 
     @staticmethod
-    @cache
+    @lru_cache(maxsize=16)
     def _protocol_prefixes(protocols: str | tuple[str, ...]) -> tuple[str, ...]:
         """Return the prefixes that start a path with one of the protocols.
 
