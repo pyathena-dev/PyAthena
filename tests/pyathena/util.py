@@ -1010,7 +1010,8 @@ def _engine_url(connection_string: str, driver: str, options: dict[str, Any]) ->
         connection_string: ``SQLALCHEMY_CONNECTION_STRING`` or
             ``ASYNC_SQLALCHEMY_CONNECTION_STRING``.
         driver: The driver, such as ``rest`` or ``aiopandas``.
-        options: Connection options from ``ENGINE_OPTIONS``.
+        options: Connection options from ``ENGINE_OPTIONS``, with plain values
+            that the URL query encodes, such as ``"col_1,col_2"``.
 
     Returns:
         The URL of ``ENV.schema``, with the options added to its query.

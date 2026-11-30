@@ -8,7 +8,6 @@ from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock
-from urllib.parse import quote_plus
 
 import numpy as np
 import pandas as pd
@@ -1973,7 +1972,7 @@ class TestSQLAlchemyAthena:
         [
             {
                 "row_format": "SERDE 'org.apache.hive.hcatalog.data.JsonSerDe'",
-                "serdeproperties": quote_plus("'ignore.malformed.json'='1'"),
+                "serdeproperties": "'ignore.malformed.json'='1'",
             }
         ],
         indirect=["engine"],
@@ -2036,7 +2035,7 @@ class TestSQLAlchemyAthena:
                 "file_format": "parquet",
                 "compression": "snappy",
                 "bucket_count": 5,
-                "partition": "col_int%2Ccol_string",
+                "partition": "col_int,col_string",
                 # INSERT is not supported for bucketed tables
             }
         ],
@@ -2227,7 +2226,7 @@ class TestSQLAlchemyAthena:
                 "compression": "SNAPPY",
                 "bucket_count": 5,
                 "partition": "test_create_table_conn_str.col_3",
-                "cluster": "col_1%2Ctest_create_table_conn_str.col_2",
+                "cluster": "col_1,test_create_table_conn_str.col_2",
             }
         ],
         indirect=["engine"],

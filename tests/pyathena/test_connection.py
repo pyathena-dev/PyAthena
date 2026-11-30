@@ -419,17 +419,21 @@ class TestConnection:
         with pytest.raises(ProgrammingError):
             placeholder_connection().cursor(cursor_class, arraysize=0)
 
-    @pytest.mark.parametrize("cursor_class", PAGED_CURSORS + UNCAPPED_CURSORS)
-    def test_cursor_arraysize_assignment(self, cursor_class):
+    @pytest.mark.parametrize("cursor_class", PAGED_CURSORS)
+    def test_cursor_arraysize_assignment_paged(self, cursor_class):
         cursor = placeholder_connection().cursor(cursor_class)
         with pytest.raises(ProgrammingError):
             cursor.arraysize = 0
-        if cursor_class in PAGED_CURSORS:
-            with pytest.raises(ProgrammingError):
-                cursor.arraysize = 1001
-        else:
+        with pytest.raises(ProgrammingError):
             cursor.arraysize = 1001
-            assert cursor.arraysize == 1001
+
+    @pytest.mark.parametrize("cursor_class", UNCAPPED_CURSORS)
+    def test_cursor_arraysize_assignment_uncapped(self, cursor_class):
+        cursor = placeholder_connection().cursor(cursor_class)
+        with pytest.raises(ProgrammingError):
+            cursor.arraysize = 0
+        cursor.arraysize = 1001
+        assert cursor.arraysize == 1001
 
     def test_s3_client_built_once_across_threads(self):
         conn = placeholder_connection()
