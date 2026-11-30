@@ -767,31 +767,11 @@ class AioS3FileSystem(AsyncFileSystem):
             if not task.cancelled():
                 task.exception()
 
-        async def end(tasks: list[asyncio.Task[T]]) -> None:
-            """Cancel the tasks that have not ended, and wait for them.
-
-            Args:
-                tasks: The tasks whose outcomes have not been taken. Their
-                    errors are retrieved when they end, also after a
-                    repeated cancellation has stopped the wait.
-            """
-            for task in tasks:
-                task.add_done_callback(retrieve)
-                if not task.done() and not task.cancelling():
-                    task.cancel()
-            cancelled: asyncio.CancelledError | None = None
-            while pending := [task for task in tasks if not task.done()]:
-                try:
-                    await asyncio.wait(pending)
-                except asyncio.CancelledError as e:
-                    if current is None or current.cancelling() > baseline + 1:
-                        raise
-                    cancelled = e
-            if cancelled is not None:
-                raise cancelled
-
         outcomes: list[Any] = [None] * len(items)
         running: dict[asyncio.Task[T], int] = {}
+        done: set[asyncio.Task[T]] = set()
+        task: asyncio.Task[T] | None = None
+        error: BaseException | None = None
         index = 0
         try:
             while running or index < len(items):
@@ -812,9 +792,35 @@ class AioS3FileSystem(AsyncFileSystem):
                     ):
                         raise error
                     outcomes[running.pop(task)] = task.result() if error is None else error
-        except BaseException:
+        except BaseException as failure:
+            # The error keeps this frame in its traceback, so it drops what
+            # holds the outcomes, such as the bodies of reads.
+            tasks = list(running)
             outcomes.clear()
-            await end(list(running))
+            running.clear()
+            done = set()
+            task = error = None
+            # The tasks that have not ended are cancelled, unless they are
+            # already being cancelled, and waited for.
+            for pending_task in tasks:
+                pending_task.add_done_callback(retrieve)
+                if not pending_task.done() and not pending_task.cancelling():
+                    pending_task.cancel()
+            cancelled: asyncio.CancelledError | None = None
+            try:
+                while pending := [t for t in tasks if not t.done()]:
+                    try:
+                        await asyncio.wait(pending)
+                    except asyncio.CancelledError as e:
+                        if current is None or current.cancelling() > baseline + 1:
+                            raise
+                        cancelled = e
+            finally:
+                tasks.clear()
+                pending = []
+            if cancelled is not None:
+                # In place of the failure, which it keeps as its cause.
+                raise cancelled from failure
             raise
         return S3MapResult(outcomes, None)
 
@@ -1210,16 +1216,15 @@ class AioS3FileSystem(AsyncFileSystem):
         kwargs = self._sync_fs._batch_kwargs(concurrency, kwargs)
         callback.set_size(len(pairs))
 
-        def wrap(path1: Any, path2: Any) -> Callable[..., Awaitable[Any]]:
-            """Return the transfer of a pair as the callback's ``branch_coro()`` wraps it.
+        def wrap(path1: Any, path2: Any) -> Callable[[], Awaitable[Any]]:
+            """Wrap the transfer of a pair with the callback's ``branch_coro()``.
 
             Args:
                 path1: The source.
                 path2: The destination.
 
             Returns:
-                The wrapped transfer, which takes the names of the branch and
-                the arguments of the transfer.
+                A function that returns the coroutine of the wrapped transfer.
             """
 
             async def transfer_pair(label1: Any, label2: Any, **transfer_kwargs: Any) -> Any:
@@ -1236,32 +1241,29 @@ class AioS3FileSystem(AsyncFileSystem):
                 """
                 return await transfer(path1, path2, **transfer_kwargs)
 
-            return cast(Callable[..., Awaitable[Any]], callback.branch_coro(transfer_pair))
+            branched = callback.branch_coro(transfer_pair)
 
-        # Every wrapper is created before any transfer runs, but its
-        # coroutine only when its task starts.
-        wrapped = [wrap(p1, p2) for p1, p2 in pairs]
+            async def run() -> Any:
+                """Run the wrapped transfer, and advance the progress when it ends.
 
-        async def run(index: int) -> Any:
-            """Run the wrapped transfer of a pair.
+                Returns:
+                    The result of the transfer.
+                """
+                try:
+                    return await branched(
+                        str(path1) if isinstance(path1, S3Path) else path1,
+                        str(path2) if isinstance(path2, S3Path) else path2,
+                        **kwargs,
+                    )
+                finally:
+                    callback.relative_update(1)
 
-            Args:
-                index: The index of the pair.
+            return run
 
-            Returns:
-                The result of the transfer.
-            """
-            path1, path2 = pairs[index]
-            try:
-                return await wrapped[index](
-                    str(path1) if isinstance(path1, S3Path) else path1,
-                    str(path2) if isinstance(path2, S3Path) else path2,
-                    **kwargs,
-                )
-            finally:
-                callback.relative_update(1)
-
-        return (await self._run_batch(run, list(range(len(pairs))), concurrency)).outcomes
+        # Every transfer is wrapped before any runs, but its coroutine is
+        # created only when its task starts.
+        runs = [wrap(p1, p2) for p1, p2 in pairs]
+        return (await self._run_batch(lambda run: run(), runs, concurrency)).outcomes
 
     async def _pipe(self, path, value=None, batch_size=None, **kwargs) -> list[Any]:
         """Write bytes into one or more paths.

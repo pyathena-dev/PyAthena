@@ -4164,9 +4164,8 @@ class S3FileSystem(AbstractFileSystem):
         """
         limit = self._batch_limit(batch_size)
         targets, kwargs, by_name = self._cat_targets(path, recursive=recursive, **kwargs)
-        paths = list(targets)
         if not by_name:
-            return self.cat_file(targets[paths[0]], **kwargs)
+            return self.cat_file(next(iter(targets.values())), **kwargs)
         results: list[Any] | None = None
         contents: dict[str, Any] | None = None
         result = None
@@ -4174,11 +4173,11 @@ class S3FileSystem(AbstractFileSystem):
             results = self._run_batch(
                 functools.partial(self.cat_file, **kwargs),
                 list(targets.values()),
-                min(limit, len(paths)),
+                min(limit, len(targets)),
                 counts=None if on_error == "raise" else lambda e: False,
             ).results
             contents = {}
-            for p, result in zip(paths, results, strict=True):
+            for p, result in zip(targets, results, strict=True):
                 if on_error != "omit" or not isinstance(result, Exception):
                     contents[p] = result
             return contents
@@ -4215,8 +4214,11 @@ class S3FileSystem(AbstractFileSystem):
         targets: dict[str, str | S3Path] = {}
         for name, target in self._expand_paths(path, recursive=recursive, **kwargs):
             targets.setdefault(name, target)
-        names = list(targets)
-        by_name = len(names) > 1 or isinstance(path, list) or names[0] != self._strip_protocol(path)
+        by_name = (
+            len(targets) > 1
+            or isinstance(path, list)
+            or next(iter(targets)) != self._strip_protocol(path)
+        )
         read_kwargs = {k: v for k, v in kwargs.items() if k not in _EXPANSION_KWARGS}
         return targets, read_kwargs, by_name
 
