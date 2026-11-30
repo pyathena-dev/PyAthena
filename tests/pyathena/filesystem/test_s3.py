@@ -5593,12 +5593,12 @@ class TestS3FileSystem:
 
     def test_cp_file_stopped_when_source_outgrown(self):
         # GH-1520: a copy whose scope stops while CopyObject fails because
-        # the source has grown raises the stop and does not look the source
-        # up again.
+        # the source has grown raises the stop, and CopyObject is its last
+        # request: the source is not looked up again.
         fs = self._make_fs()
         cached = self._file_object("src")
         cached.size = 1
-        fs._info_entry = mock.MagicMock(return_value=cached)
+        fs._listing_cache.put_lookup(S3Path("bucket", "src"), {}, cached)
         error = botocore.exceptions.ClientError(
             {
                 "Error": {"Code": "InvalidRequest", "Message": "InvalidRequest"},
@@ -5608,16 +5608,14 @@ class TestS3FileSystem:
         )
         stop = threading.Event()
 
-        def copy_object(*args, **kwargs):
+        def copy_object(request):
             stop.set()
             raise S3ClientError(error).os_error from error
 
-        fs.core.copy_object = mock.MagicMock(side_effect=copy_object)
+        requests = self._record_requests(fs, responses={"copy_object": copy_object})
         with stop_retries_on(stop), pytest.raises(CancelledError):
             fs.cp_file("s3://bucket/src", "s3://bucket/dst")
-        fs._info_entry.assert_called_once()
-        # Nor is any other request sent.
-        fs.core.call.assert_not_called()
+        assert [name for name, _ in requests] == ["copy_object"]
 
     def test_multipart_copy_without_annotations_raises_stop(self):
         # GH-1520: a multipart copy that an enclosing stop scope stops once

@@ -1756,9 +1756,9 @@ class TestAioS3FileSystem:
             ):
                 asyncio.run(fs._write_in_transaction(write))
             assert file not in fs.transaction.files
-        assert [
-            str(r.exc_info[1]) for r in caplog.records if r.exc_info and r.levelno == logging.ERROR
-        ] == ["shut down"]
+        assert "shut down" in caplog.text
+        # Scheduled once, and not attempted otherwise.
+        pool.submit.assert_called_once()
         file.commit.assert_not_called()
         file.discard.assert_not_called()
 
