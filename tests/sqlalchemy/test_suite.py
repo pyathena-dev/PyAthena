@@ -1281,10 +1281,10 @@ if hasattr(sa_suite, "NameDenormalizeTest"):  # SQLAlchemy 2.1 and later
     class NameDenormalizeTest(_InsertFixtureRowsOnce, sa_suite.NameDenormalizeTest):
         @functools.wraps(sa_suite.NameDenormalizeTest.test_cols_driver_cols)
         def test_cols_driver_cols(self, **kwargs):
-            # SQLAlchemy's variations also pass exclusion arguments. A core
-            # select maps the columns by position; the other statements read
-            # the names from the result, which Athena returns in lowercase,
-            # including quoted names.
+            # SQLAlchemy's variations also pass exclusion arguments. Athena
+            # returns the column names of a core select as its column list
+            # writes them, but the names of `SELECT *` in lowercase, including
+            # quoted names, which the driver SQL and textual statements read.
             if not kwargs["stmt_type"].core_select:
                 pytest.skip("Athena returns column names in lowercase.")
             super().test_cols_driver_cols(**kwargs)

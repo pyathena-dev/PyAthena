@@ -84,23 +84,26 @@ _test-offline:
     @just _offline uv run --no-sync --no-env-file pytest -n auto -p no:rerunfailures -m "not aws" tests/pyathena/
 
 # The SQLAlchemy tests that need no AWS, and the collection of the compliance
-# suites (which imports them without connecting), on another SQLAlchemy:
+# suites (which imports them without contacting AWS), on another SQLAlchemy:
 # "min" and "latest" are the lowest and the highest release that the extras
 # allow, resolved by uv; any other value is a version. The packages are
 # resolved and cached before _offline removes the proxy settings, and the runs
 # inside it use that cache only (--offline).
+[positional-arguments]
 _test-offline-sqla version="min":
     #!/usr/bin/env bash
     set -euo pipefail
+    # The runs inside _offline read the packages from uv's cache.
+    unset UV_NO_CACHE
     resolve() {
       uv pip compile pyproject.toml --extra sqlalchemy --extra aiosqlalchemy \
         --resolution "$1" --no-deps --no-header --no-annotate --quiet \
         | sed -n 's/^sqlalchemy==//p'
     }
-    case "{{version}}" in
+    case "$1" in
       min) version=$(resolve lowest-direct) ;;
       latest) version=$(resolve highest) ;;
-      *) version="{{version}}" ;;
+      *) version="$1" ;;
     esac
     with="sqlalchemy[asyncio]==$version"
     echo "SQLAlchemy $version"
