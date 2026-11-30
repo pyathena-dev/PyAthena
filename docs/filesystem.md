@@ -368,7 +368,9 @@ slash, such as a folder marker, is therefore not a file for these methods. Openi
 `dir/` for reading reads the object `dir` or raises `FileNotFoundError`. Opening it for
 writing, `pipe`, `pipe_file`, and `put_file` write the object `dir`. A path with a
 `?versionId=` suffix keeps the slash and refers to the object. `find`, and `ls` of the directory, list the object as a file
-entry. `cat_file` uses the key as written. Without a `?versionId=` suffix, it reads
+entry. `cp_file`, and `copy` and `mv` with lists of both sources and destinations, copy
+the object at the key as written, such as a folder marker `dir/`. `cat_file` uses the
+key as written. Without a `?versionId=` suffix, it reads
 such an object without a range, with a non-empty range of non-negative offsets, or with
 a negative `start` and no `end`, and raises `FileNotFoundError` for other ranges.
 
@@ -618,7 +620,7 @@ key of the object; parameters given in `copy_kwargs` take precedence over them, 
 encryption parameter replaces all of the kept encryption settings. HeadObject does not
 return the KMS encryption context, so pass it in `copy_kwargs` together with the other
 encryption parameters. An `Expires` value that botocore cannot parse as a date, which
-`S3Metadata.expires_string` holds, is not kept. A path with a `?versionId=` suffix raises `ValueError`, since the metadata of an
+`S3Metadata.expires_string` holds, is not kept. A path with a version ID raises `ValueError`, since the metadata of an
 existing version cannot be changed.
 
 ## Multipart upload management
@@ -656,7 +658,20 @@ names a local directory: when one string source is expanded without recursion or
 `get_file()` when it pairs it with a local path.
 Only a
 `?versionId=` (or `?versionID=`, `?versionid=`, `?version_id=`) query at the end of a
-path is a version; any other `?` is part of the key. A version ID may end in
+path, after a key, is a version; any other `?` is part of the key. A query whose ID is
+empty or has only slashes, such as `?versionId=` or `?versionId=/`, names no version:
+it is part of the key. As a path with a version, a path that ends in such a query is
+not a glob pattern for `rm()`, `copy()`, `mv()`, `cat()`, `get()` and `expand_path()`,
+also where `*`, `?` or `[` occur before the query: `rm("s3://YOUR_S3_BUCKET/key?versionId=")`
+deletes only the key `key?versionId=`.
+A bucket path with a version, such as `s3://YOUR_S3_BUCKET?versionId=v1` or
+`s3://YOUR_S3_BUCKET/?versionId=v1`, is not an S3 path: as for any invalid path, the
+methods that read it as a path raise `ValueError`, except that `isfile()` returns `False`
+and `cat_ranges()` handles the error as its `on_error` says, while `glob()` reads it as a
+pattern. `invalidate_cache()` invalidates
+`s3://YOUR_S3_BUCKET/?versionId=v1` as the listed name of the key `?versionId=v1` at the
+root of the bucket. In contrast,
+`s3://YOUR_S3_BUCKET//?versionId=v1` is version `v1` of the key `/`. A version ID may end in
 slashes, which a path string keeps after it: `s3://YOUR_S3_BUCKET/key?versionId=v1/`
 is version `v1/` of `key`, also when a file of that version is reopened (e.g., when it is
 unpickled). In a `glob()` pattern, where `?` matches any character, a trailing
@@ -740,8 +755,10 @@ buckets and keys, and `rm()`, `chmod()`, `cat()`, `du()`, `copy()`, `mv()` and `
 act on the keys that they list in the same way. `put()` writes a local file to the key
 named after the file, also when its name ends in such a query. The names that these
 methods return are strings, so the name of such a key, passed back to a method as a
-path string, names the version. The same holds for the compositions that pass path
-strings, such as `fsspec.open()`, `fsspec.open_files()` and `get_mapper()` (`FSMap`).
+path string, names the version, or raises `ValueError` for a key at the root of the
+bucket, such as `?versionId=v1`, whose name is a bucket path with a version. The same
+holds for the compositions that pass path strings, such as `fsspec.open()`,
+`fsspec.open_files()` and `get_mapper()` (`FSMap`).
 `FSMap` removes a trailing slash from its keys, so a version ID that ends in a slash
 cannot be named through `get_mapper()`.
 
@@ -752,11 +769,11 @@ the version.
 
 ### Bucket paths with a trailing double slash
 
-`s3://YOUR_S3_BUCKET//` names the key `/` for `cat_file()`, `rm_file()` and a
-non-recursive `chmod()`, and the bucket for `info()` and the listings, such as `ls()`
-and `find()`, which remove trailing slashes. A recursive `chmod()` of it changes the ACLs
-of the objects that `find()` lists, including the key `/`, and not the ACL of the
-bucket. A write to it, such as `pipe_file()`, raises `ValueError`.
+`s3://YOUR_S3_BUCKET//` names the key `/` for `cat_file()`, `rm_file()`, the source of
+`cp_file()` and a non-recursive `chmod()`, and the bucket for `info()` and the listings,
+such as `ls()` and `find()`, which remove trailing slashes. A recursive `chmod()` of it
+changes the ACLs of the objects that `find()` lists, including the key `/`, and not the
+ACL of the bucket. A write to it, such as `pipe_file()`, raises `ValueError`.
 
 ## Bucket lifecycle
 
@@ -1037,8 +1054,11 @@ A source may also be an `S3Path`, as the filesystems pass the keys that their li
 return. It names its bucket and key as they are, also a key that ends in what looks
 like a version ID query, such as `a/x?versionId=null`, and its destination is named
 after that key. `s3_copy_pairs()` pairs the sources as `copy_pairs()` does, leaves out
-the bucket that the sources of a recursive copy expand to, and returns the S3
-destination of an `S3Path` source as an `S3Path`. `conflict_candidates()` returns
+the bucket that the sources of a recursive copy expand to, and, when `path2` is a string,
+returns the S3 destination of an `S3Path` source as an `S3Path`, as well as that of a
+string source whose destination string would name another path, such as `k` copied into
+the directory `b?versionId=/`, whose destination is the key `b?versionId=/k`.
+`conflict_candidates()` returns
 the candidates of `S3Path` sources as `S3Path` objects, and `missing` accepts them.
 
 A pairing is a frozen dataclass of `path1`, `path2`, `recursive` and `maxdepth`, and
