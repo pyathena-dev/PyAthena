@@ -3649,6 +3649,22 @@ class TestS3FileSystem:
             "list_objects_v2",
         ]
 
+    def test_prefix_found_with_another_key_evicts_recursive_listing(self):
+        # GH-1525: a key that the probe of info() lists below the directory
+        # must be in a recursive listing above, even if that one lists other
+        # keys below the directory.
+        fs = self._make_fs()
+        objects = {"d/old": (1, '"o"'), "top": (1, '"t"')}
+        self._record_requests(fs, responses=self._store_responses(objects))
+        assert fs.find("s3://bucket") == ["bucket/d/old", "bucket/top"]
+        del objects["d/old"]
+        objects["d/new"] = (1, '"n"')
+
+        assert fs.info("s3://bucket/d", refresh=True).type == (
+            S3ObjectType.S3_OBJECT_TYPE_DIRECTORY
+        )
+        assert fs.find("s3://bucket") == ["bucket/d/new", "bucket/top"]
+
     def test_prefix_found_empty_of_slash_key_evicts_listing(self):
         # GH-1525: the directory of the key "/", which a listing names
         # "bucket/", is found empty as other directories are.
@@ -3667,7 +3683,7 @@ class TestS3FileSystem:
     @pytest.mark.parametrize(
         "page",
         [
-            {"KeyCount": 0, "IsTruncated": True, "NextContinuationToken": "t"},
+            {"KeyCount": 0, "IsTruncated": True},
             {"KeyCount": 0, "NextContinuationToken": "t"},
         ],
         ids=["truncated", "continuation_token"],
@@ -4083,18 +4099,27 @@ class TestS3FileSystem:
         assert fs.ls("") == ["bucket"]
         assert [name for name, _ in requests] == ["list_buckets"]
 
-    def test_access_point_arn_lookup_answered_before_an_invalidation_is_not_cached(self):
-        # GH-1525: the bucket of an access point ARN, which contains a slash,
-        # is the one that an invalidation of its path invalidates.
+    @pytest.mark.parametrize(
+        ("arn", "key"),
+        [
+            ("arn:aws:s3:us-east-1:111122223333:accesspoint/myap", "dir/k"),
+            ("arn:aws:s3:us-east-1:111122223333:accesspoint:myap", "logs/accesspoint/k"),
+            ("arn:aws:s3-outposts:us-east-1:111122223333:outpost/op-1/accesspoint/myap", "k"),
+        ],
+        ids=["slash", "colon", "outposts"],
+    )
+    def test_access_point_arn_lookup_answered_before_an_invalidation_is_not_cached(self, arn, key):
+        # GH-1525: the bucket of an access point ARN, which contains the name
+        # of the access point, is the one that an invalidation of its path
+        # invalidates.
         fs = self._make_fs()
-        arn = "arn:aws:s3:us-east-1:111122223333:accesspoint/myap"
-        path = S3Path(arn, "dir/k")
+        path = S3Path(arn, key)
         answers = []
 
         def head_object(request):
             if not answers:
                 answers.append(request)
-                fs.invalidate_cache(f"s3://{arn}/dir/k")
+                fs.invalidate_cache(f"s3://{arn}/{key}")
             return {"ContentLength": 2, "ETag": '"e"'}
 
         requests = self._record_requests(fs, responses={"head_object": head_object})
@@ -4102,6 +4127,9 @@ class TestS3FileSystem:
         requests.clear()
         fs.info(path)
         assert [name for name, _ in requests] == ["head_object"]
+        requests.clear()
+        fs.info(path)
+        assert requests == []
         fs._listing_cache.evict_bucket(arn)
         requests.clear()
         fs.info(path)

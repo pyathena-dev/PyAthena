@@ -1469,7 +1469,9 @@ class S3FileSystem(AbstractFileSystem):
             # Nothing caches the key prefix, and the cached listing of the
             # parent may predate it.
             self._listing_cache.evict_listing_without_directory(
-                path, directory.name, keyed=bool(page.objects)
+                path,
+                directory.name,
+                S3Object.from_summary(page.objects[0]) if page.objects else None,
             )
             return directory
         if not (page.is_truncated or page.next_continuation_token):
