@@ -514,9 +514,9 @@ def decimal_literal(value: Decimal) -> str:
         ``DECIMAL '<value>'`` with the value in fixed-point notation and its own
         scale, such as ``DECIMAL '5.520'`` for ``Decimal('5.520')`` or
         ``DECIMAL '1000'`` for ``Decimal('1E+3')``. NaN and infinity are
-        written the same way, such as ``DECIMAL 'NaN'``, and Athena rejects
-        them. The value is read directly, so ``__format__`` and ``__str__`` of
-        a subclass do not apply.
+        written the same way, such as ``DECIMAL 'NaN'``. Athena rejects these,
+        and a literal with more than 38 digits. The value is read directly, so
+        ``__format__`` and ``__str__`` of a subclass do not apply.
     """
     return f"DECIMAL '{Decimal.__format__(value, 'f')}'"
 

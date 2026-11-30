@@ -101,10 +101,10 @@ class AthenaFloat(types.Float):  # type: ignore[type-arg]
         A float, including a subclass such as ``numpy.float64``, renders as the
         ``repr()`` of its value, which reads back as the same double. NaN and
         infinity, also of another real number or a ``Decimal``, render as
-        ``nan()``, ``infinity()``, and ``-infinity()``, and another finite real
-        number, such as ``numpy.float32``, with ``str()``. Other values, such as
-        an ``int`` or a finite ``Decimal``, render with the literal processor of
-        SQLAlchemy's ``Float``.
+        ``nan()``, ``infinity()``, and ``-infinity()``. Another real number,
+        such as an ``int``, ``numpy.int64``, or ``numpy.float32``, renders with
+        ``str()``. Other values, such as a finite ``Decimal``, render with the
+        literal processor of SQLAlchemy's ``Float``.
 
         Args:
             dialect: The dialect rendering the value.
@@ -119,16 +119,18 @@ class AthenaFloat(types.Float):  # type: ignore[type-arg]
                 return double_literal(value)
             if isinstance(value, Decimal):
                 if value.is_nan():
-                    # float() rejects a signaling NaN.
                     return double_literal(math.nan)
                 if value.is_infinite():
-                    return double_literal(float(value))
-            elif isinstance(value, numbers.Real) and not isinstance(value, numbers.Integral):
-                try:
-                    number = float(value)
-                except OverflowError:
-                    return str(value)
-                return str(value) if math.isfinite(number) else double_literal(number)
+                    return double_literal(-math.inf if value.is_signed() else math.inf)
+            elif isinstance(value, numbers.Real):
+                if not isinstance(value, numbers.Integral):
+                    try:
+                        number = float(value)
+                    except OverflowError:
+                        return str(value)
+                    if not math.isfinite(number):
+                        return double_literal(number)
+                return str(value)
             return fallback(value)
 
         return process

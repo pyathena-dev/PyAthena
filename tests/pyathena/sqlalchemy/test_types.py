@@ -55,6 +55,20 @@ def _literal_sql(expression, compile_kwargs=None):
     )
 
 
+class _DisplayBytes(bytes):
+    def hex(self, *args):
+        return "zz'"
+
+
+class TestAthenaBinary:
+    @pytest.mark.parametrize("type_", [types.LargeBinary(), types.VARBINARY()])
+    def test_literal(self, type_):
+        # The bytes are read directly, not through hex() of a subclass.
+        assert _literal_sql(literal(_DisplayBytes(b"\x00\xff"), type_)) == (
+            "SELECT X'00ff' AS anon_1"
+        )
+
+
 class TestAthenaNumeric:
     @pytest.mark.parametrize(
         ("value", "expected"),
@@ -115,11 +129,12 @@ class TestAthenaNumeric:
 
 
 @pytest.mark.parametrize("type_", [types.Numeric(10, 2), types.Float()])
-@pytest.mark.parametrize("value", [5, "1 OR 1=1"])
-def test_other_literal_values_render_as_sqlalchemy(type_, value):
-    # Values that are neither a Decimal nor a real number take SQLAlchemy's own
-    # literal processor, which checks that the value is a number from 2.1.
+def test_other_literal_values_render_as_sqlalchemy(type_):
+    # A value that is neither a Decimal nor a real number takes SQLAlchemy's own
+    # literal processor, which checks that the value is a number in 2.0.52 and
+    # later.
     dialect = AthenaRestDialect()
+    value = "1 OR 1=1"
 
     def outcome(processor):
         try:
@@ -144,10 +159,12 @@ class TestAthenaFloat:
             (np.float64(0.1), "0.1"),
             (np.float32("nan"), "nan()"),
             (Decimal("Infinity"), "infinity()"),
+            (Decimal("-Infinity"), "-infinity()"),
             (Decimal("1.50"), "1.50"),
             (Decimal("1E+400"), "1E+400"),
             (Decimal("sNaN"), "nan()"),
             (1, "1"),
+            (np.int64(7), "7"),
             pytest.param(10**400, str(10**400), id="large-int"),
         ],
     )

@@ -842,8 +842,8 @@ A value of a floating-point type rendered inline, as with `literal_binds`, `lite
 ## Fixed-point types
 
 The dialect adapts `Numeric`, `NUMERIC`, and `DECIMAL` to `AthenaNumeric`.
-A `Decimal` of a fixed-point type rendered inline, as with `literal_binds`, `literal_execute`, or in an ARRAY literal, is written as a bound `Decimal` is, with `decimal_literal()`: a DECIMAL literal with the value's own scale and no exponent, such as `DECIMAL '5.520'` for `Decimal("5.520")` and `DECIMAL '1000'` for `Decimal("1E+3")`.
-A `Decimal` NaN or infinity is written as `DECIMAL 'NaN'` or `DECIMAL 'Infinity'`, which Athena rejects.
+A `Decimal` of a fixed-point type rendered inline, as with `literal_binds`, `literal_execute`, or in an ARRAY literal, is written with `decimal_literal()`, as the DB API formatter writes a bound `Decimal`: a DECIMAL literal with the value's own scale and no exponent, such as `DECIMAL '5.520'` for `Decimal("5.520")` and `DECIMAL '1000'` for `Decimal("1E+3")`.
+Athena rejects a DECIMAL literal with more than 38 digits, such as the one for `Decimal("1E-39")`, and a NaN or infinity, written as `DECIMAL 'NaN'` or `DECIMAL 'Infinity'`.
 A `float` is written as for a floating-point type, and other values, such as an `int`, as SQLAlchemy's `Numeric` writes them.
 
 A subclass of `Numeric` other than a floating-point type is adapted to `AthenaNumeric` too, so its own processors, such as `literal_processor()` and `result_processor()`, are not used.
