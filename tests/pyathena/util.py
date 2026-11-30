@@ -1078,11 +1078,11 @@ class STSResponder:
         params = dict(parse_qsl(body))
         self.requests.append(params)
         self.signed_with.append(signing_access_key(request))
+        action = params["Action"]
         credentials = next(self._credentials, None)
         if credentials is None:
-            raise AssertionError(f"unexpected STS request: {params['Action']}")
+            raise AssertionError(f"unexpected STS request: {action}")
         access_key_id, expiration = credentials
-        action = params["Action"]
         xml = (
             f'<{action}Response xmlns="https://sts.amazonaws.com/doc/2011-06-15/">'
             f"<{action}Result><Credentials>"
