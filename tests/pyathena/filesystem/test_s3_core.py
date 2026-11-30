@@ -1040,6 +1040,20 @@ class TestS3Core:
             expected
         )
 
+    def test_list_objects_page_leaves_botocore_decoding(self):
+        # GH-1529: without an explicit EncodingType, botocore sets it, decodes
+        # the response itself, and the page keeps what botocore returned:
+        # the key "d/a%2Fb", sent as "d/a%252Fb", is not decoded twice.
+        core, stubber = _make_core()
+        stubber.add_response(
+            "list_objects_v2",
+            {"Contents": [{"Key": "d/a%252Fb"}], "KeyCount": 1, "EncodingType": "url"},
+            {"Bucket": "bucket", "Prefix": "d/"},
+        )
+        with stubber:
+            page = core.list_objects_page("bucket", prefix="d/")
+        assert [o.key for o in page.objects] == ["d/a%2Fb"]
+
     @pytest.mark.parametrize(
         ("bucket", "next_key_marker"),
         [
@@ -1064,16 +1078,23 @@ class TestS3Core:
                 "NextKeyMarker": "a%20b%2B%25",
                 "EncodingType": "url",
             },
-            {"Bucket": bucket, "EncodingType": "url"},
+            {"Bucket": bucket, "Delimiter": "/", "EncodingType": "url"},
         )
         stubber.add_response(
             "list_multipart_uploads",
             {"IsTruncated": False},
-            {"Bucket": bucket, "EncodingType": "url", "KeyMarker": next_key_marker},
+            {
+                "Bucket": bucket,
+                "Delimiter": "/",
+                "EncodingType": "url",
+                "KeyMarker": next_key_marker,
+            },
         )
         with stubber:
-            pages = list(core.list_multipart_uploads(bucket, EncodingType="url"))
+            pages = list(core.list_multipart_uploads(bucket, Delimiter="/", EncodingType="url"))
         stubber.assert_no_pending_responses()
+        # The page holds the marker that the next request sends.
+        assert pages[0].next_key_marker == next_key_marker
         assert [u.key for u in pages[0].uploads] == ["a b+%"]
         assert [c.prefix for c in pages[0].common_prefixes] == ["s t/"]
 
@@ -1100,7 +1121,7 @@ class TestS3Core:
                 "NextVersionIdMarker": "v1",
                 "EncodingType": "url",
             },
-            {"Bucket": "bucket", "Prefix": "", "EncodingType": "url"},
+            {"Bucket": "bucket", "Prefix": "", "Delimiter": "/", "EncodingType": "url"},
         )
         stubber.add_response(
             "list_object_versions",
@@ -1108,14 +1129,17 @@ class TestS3Core:
             {
                 "Bucket": "bucket",
                 "Prefix": "",
+                "Delimiter": "/",
                 "EncodingType": "url",
                 "KeyMarker": "a b+%",
                 "VersionIdMarker": "v1",
             },
         )
         with stubber:
-            pages = list(core.list_object_versions("bucket", **params))
+            pages = list(core.list_object_versions("bucket", delimiter="/", **params))
         stubber.assert_no_pending_responses()
+        # The page holds the marker that the next request sends.
+        assert pages[0].next_key_marker == "a b+%"
         # GH-1529: the keys of the versions and delete markers are decoded too.
         assert [v.key for v in pages[0].versions] == ["a b+%"]
         assert [m.key for m in pages[0].delete_markers] == ["c+d"]
