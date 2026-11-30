@@ -322,15 +322,16 @@ class S3ListingCache:
         if files and any(f.name == path.name for f in files):
             self._evict(key)
 
-    def evict_listing_without_directory(self, path: S3Path) -> None:
-        """Remove the cached listing that would hold a directory found to exist, unless it lists it.
+    def evict_listing_without_directory(self, path: S3Path, name: str) -> None:
+        """Remove the listing that would hold a path found to be a directory, unless it lists it.
 
         Args:
-            path: The path of the directory.
+            path: The path that was found to be a key prefix.
+            name: The name of the directory that the path was found to be.
         """
         key, files = self._parent_listing(path)
         if files is not None and not any(
-            f.name == path.name and f.type == S3ObjectType.S3_OBJECT_TYPE_DIRECTORY for f in files
+            f.name == name and f.type == S3ObjectType.S3_OBJECT_TYPE_DIRECTORY for f in files
         ):
             self._evict(key)
 

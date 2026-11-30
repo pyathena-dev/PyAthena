@@ -782,8 +782,10 @@ class S3FileSystem(AbstractFileSystem):
                     metadata = self.core.head_object(
                         path, **self.core.operation_params("head_object", lookup_kwargs)
                     )
-            except FileNotFoundError:
-                self._listing_cache.evict_missing(path)
+            except FileNotFoundError as e:
+                if S3ClientError.code_of(e) is None:
+                    # An error that S3 returned has been evicted above.
+                    self._listing_cache.evict_missing(path)
                 return None
             if self.version_aware and not version_id:
                 # Pin the version of the object so that subsequent reads see
@@ -1253,12 +1255,13 @@ class S3FileSystem(AbstractFileSystem):
                 **self.core.operation_params("list_objects_v2", lookup_kwargs),
             )
         if (page.key_count or 0) > 0 or page.objects or page.common_prefixes:
-            # Nothing caches the key prefix, and the cached listing of the
-            # parent may predate it.
-            self._listing_cache.evict_listing_without_directory(path)
-            return S3Object.directory(
+            directory = S3Object.directory(
                 path.bucket, path.key.rstrip("/") if path.key else None, version_id
             )
+            # Nothing caches the key prefix, and the cached listing of the
+            # parent may predate it.
+            self._listing_cache.evict_listing_without_directory(path, directory.name)
+            return directory
         raise FileNotFoundError(str(path))
 
     def _find(

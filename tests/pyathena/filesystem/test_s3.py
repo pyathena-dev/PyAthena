@@ -1314,8 +1314,9 @@ class TestS3FileSystem:
                 request_bucket(fs)
             # The error of S3 is raised as it is, except by info() of a
             # version, which raises its own for a missing version.
-            if operation != "head_object":
-                assert S3ClientError.code_of(e.value) == "NoSuchBucket"
+            assert S3ClientError.code_of(e.value) == (
+                None if operation == "head_object" else "NoSuchBucket"
+            )
         assert operation in [name for name, _ in requests]
         assert self._cached(fs, bucket_entries + files + other_entries) == [
             files[1],
@@ -3041,6 +3042,14 @@ class TestS3FileSystem:
                 False,
                 id="other",
             ),
+            # The listing names the directory with the slash of the path,
+            # unlike the directory that info() returns.
+            pytest.param(
+                S3Path("bucket", "dir/sub/"),
+                S3Object.directory("bucket", "dir/sub/"),
+                False,
+                id="trailing_slash",
+            ),
         ],
     )
     def test_prefix_found_keeps_parent_listing_of_it(self, path, listed, kept):
@@ -3050,15 +3059,17 @@ class TestS3FileSystem:
         # the prefix is listed, after the lookup of the object has evicted
         # the listings that list its name.
         fs = self._make_fs()
+        # The listing that holds the path, named as listings name it.
+        parent = path.name.rpartition("/")[0]
 
         def list_objects_v2(request):
-            fs._listing_cache.put_listing("bucket/dir", "/", [listed])
+            fs._listing_cache.put_listing(parent, "/", [listed])
             return {"KeyCount": 1, "CommonPrefixes": [{"Prefix": "dir/sub/"}]}
 
         self._record_requests(fs, exists=False, responses={"list_objects_v2": list_objects_v2})
 
         assert fs.info(path, refresh=True)["name"] == "bucket/dir/sub"
-        assert (fs._listing_cache.get_listing("bucket/dir", "/") is not None) is kept
+        assert (fs._listing_cache.get_listing(parent, "/") is not None) is kept
 
     def test_rmdir_deletes_bucket(self):
         fs = self._make_fs()
