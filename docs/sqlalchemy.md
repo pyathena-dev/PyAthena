@@ -605,21 +605,22 @@ the table without a schema an alias such as `events_1`. When the SELECT uses tha
     SELECT snapshot.id FROM table_name FOR VERSION AS OF 949530903748831860 AS snapshot
 ```
 
-When the alias itself is passed to `select()`, `select_from()`, `join()` or `join_from()`, some parameter methods
-silently drop its hint, and the query reads the current snapshot of the table instead of the requested version: on
-SQLAlchemy 2.0, `Select.params()` and `Select.unique_params()`, even when `with_hint()` is called after them; on
+When the alias itself, not only its columns, is given to the statement, for example with `select(snapshot)`,
+`select_from(snapshot)` or `join(snapshot, ...)`, parameter methods can drop its hint without an error, and the query
+then reads the current snapshot of the table instead of the requested version: on SQLAlchemy 2.0,
+`Select.params()` and `Select.unique_params()`, also when `with_hint(snapshot, ...)` is called after them; on
 SQLAlchemy 2.1, `Select.unique_params()`. Pass the parameters to `execute()` instead.
 
 ```python
-    from sqlalchemy import bindparam, select
+from sqlalchemy import bindparam, select
 
-    snapshot = table.alias("snapshot")
-    query = (
-        select(snapshot)
-        .where(snapshot.c.id == bindparam("id"))
-        .with_hint(snapshot, "FOR VERSION AS OF 949530903748831860")
-    )
-    connection.execute(query, {"id": 1})
+snapshot = table.alias("snapshot")
+query = (
+    select(snapshot)
+    .where(snapshot.c.id == bindparam("id"))
+    .with_hint(snapshot, "FOR VERSION AS OF 949530903748831860")
+)
+connection.execute(query, {"id": 1})
 ```
 
 (sqlalchemy-query-execution-callback)=
