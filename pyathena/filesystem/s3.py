@@ -2566,10 +2566,12 @@ class S3FileSystem(AbstractFileSystem):
         if not path:
             raise ValueError("Cannot create the root directory.")
         s3_path = S3Path.parse(path)
-        # Looked up with HeadBucket, since the cache may predate a bucket
-        # that another client has created or deleted. A bucket that HeadBucket
-        # denies access to (403) exists, as for exists().
-        if self.exists(s3_path.bucket, refresh=True):
+        # Looked up with HeadBucket when the answer decides whether the
+        # bucket is created or FileExistsError is raised, since the cache may
+        # predate a bucket that another client has created or deleted. A key
+        # prefix that cannot create the bucket uses the cache. A bucket that
+        # HeadBucket denies access to (403) exists, as for exists().
+        if self.exists(s3_path.bucket, refresh=not s3_path.key or self.allow_bucket_creation):
             if not s3_path.key:
                 # Requested to create a bucket, but the bucket already exists.
                 raise FileExistsError(s3_path.bucket)

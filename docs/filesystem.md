@@ -782,9 +782,11 @@ fs.rmdir("s3://YOUR_NEW_BUCKET")  # The bucket must be empty.
 
 Creating a key prefix under an existing bucket requires no operation (S3 has no real
 directories below the bucket level) and is always a no-op.
-`mkdir` checks whether the bucket exists with a HeadBucket request, not with the listing
-cache. A bucket that HeadBucket denies access to (403) exists, as for `exists`, so
-`mkdir` of it raises `FileExistsError` and `mkdir` of a key prefix under it does nothing.
+`mkdir` of a bucket, and `mkdir` of a key prefix on a filesystem with
+`allow_bucket_creation=True`, check whether the bucket exists with a HeadBucket request,
+not with the listing cache; `mkdir` of a key prefix otherwise answers from the cache. A
+bucket that HeadBucket denies access to (403) exists, as for `exists`, so `mkdir` of it
+raises `FileExistsError` and `mkdir` of a key prefix under it does nothing.
 
 ## Typed S3 operations
 
@@ -822,6 +824,8 @@ missing object or version that it reads, and caches nothing. `copy_object()` and
 missing file.
 Requests sent through `fs.core` do not invalidate the filesystem's cache: call
 `fs.invalidate_cache()` after a change, or make it through the filesystem.
+`fs.invalidate_cache(path)` of a key keeps the cached lookup of its bucket, as writes do;
+call `fs.exists(bucket, refresh=True)` to check a bucket again.
 The keyword parameters of an operation are sent with the fields that it sets from its
 other arguments, such as the `Bucket` and `Key` of a path; a field given in both raises
 `TypeError`, except for the `CreateBucketConfiguration` of `create_bucket()`, the

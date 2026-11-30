@@ -2795,6 +2795,16 @@ class TestS3FileSystem:
             fs.core.client.create_bucket,
         ]
 
+    def test_mkdir_key_prefix_without_bucket_creation_uses_cache(self):
+        # GH-1492: a key prefix of a filesystem that cannot create the bucket
+        # is answered from the cache, as fsspec and pyarrow call makedirs()
+        # before each write or for each partition directory.
+        fs = self._make_fs()
+        self._cache(fs, ("lookup", S3Path("bucket")))
+
+        fs.mkdir("s3://bucket/prefix")
+        fs.core.call.assert_not_called()
+
     @pytest.mark.parametrize(
         ("path", "error"), [("s3://bucket", FileExistsError), ("s3://bucket/prefix", None)]
     )
