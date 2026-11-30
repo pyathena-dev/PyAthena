@@ -122,7 +122,7 @@ The Spark flavor also replaces spaces, tabs, newlines, and the characters `,;{}(
 The partition keys keep their names.
 `to_sql` writes the schema, table, and column names in backticks, with each backtick in a name doubled.
 Each partition value is the text of the partition's group key in pandas as an f-string writes it, which is also the part of the S3 prefix, such as `dt=2020-01-01`.
-With a connection's default `catalog_name`, Athena registers a run of spaces in a partition value and its location as one space, so the files uploaded under the prefix with the spaces are not read.
+With a `catalog_name` other than `awsdatacatalog`, which PyAthena names in each query's execution context, Athena may register a run of spaces in a partition value and its location as one space, so the files uploaded under the prefix with the spaces are not read.
 With `repair_table=True`, the default, a partition value with an odd number of consecutive backslashes at its end, or with both a single quote and a double quote that no odd number of consecutive backslashes precedes, cannot be written in `ALTER TABLE ... ADD PARTITION`: `to_sql` raises `ProgrammingError` before it sends any request.
 Conversion to Parquet and upload to S3 use [ThreadPoolExecutor](https://docs.python.org/3/library/concurrent.futures.html#threadpoolexecutor) by default.
 It is also possible to use [ProcessPoolExecutor](https://docs.python.org/3/library/concurrent.futures.html#processpoolexecutor).

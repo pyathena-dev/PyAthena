@@ -850,7 +850,9 @@ def throttle_metadata_api(
     return calls
 
 
-def succeeded_query_execution_data(query_id, query, completion_date_time, schema="this_schema"):
+def succeeded_query_execution_data(
+    query_id, query, completion_date_time, schema="this_schema", catalog=None
+):
     """Build a succeeded DML query execution as ``BatchGetQueryExecution`` returns it.
 
     Args:
@@ -858,15 +860,19 @@ def succeeded_query_execution_data(query_id, query, completion_date_time, schema
         query: The query string.
         completion_date_time: The completion time.
         schema: The database the query ran against.
+        catalog: The catalog named in the execution context, or None for none.
 
     Returns:
         The ``QueryExecution`` dictionary.
     """
+    context = {"Database": schema}
+    if catalog is not None:
+        context["Catalog"] = catalog
     return {
         "QueryExecutionId": query_id,
         "Query": query,
         "StatementType": AthenaQueryExecution.STATEMENT_TYPE_DML,
-        "QueryExecutionContext": {"Database": schema},
+        "QueryExecutionContext": context,
         "Status": {
             "State": AthenaQueryExecution.STATE_SUCCEEDED,
             "CompletionDateTime": completion_date_time,
@@ -874,7 +880,9 @@ def succeeded_query_execution_data(query_id, query, completion_date_time, schema
     }
 
 
-def succeeded_query_execution(query_id, query, completion_date_time, schema="this_schema"):
+def succeeded_query_execution(
+    query_id, query, completion_date_time, schema="this_schema", catalog=None
+):
     """Build a succeeded DML query execution, as the result cache search lists it.
 
     Args:
@@ -882,6 +890,7 @@ def succeeded_query_execution(query_id, query, completion_date_time, schema="thi
         query: The query string.
         completion_date_time: The completion time.
         schema: The database the query ran against.
+        catalog: The catalog named in the execution context, or None for none.
 
     Returns:
         The query execution.
@@ -889,7 +898,7 @@ def succeeded_query_execution(query_id, query, completion_date_time, schema="thi
     return AthenaQueryExecution(
         {
             "QueryExecution": succeeded_query_execution_data(
-                query_id, query, completion_date_time, schema
+                query_id, query, completion_date_time, schema, catalog
             )
         }
     )
