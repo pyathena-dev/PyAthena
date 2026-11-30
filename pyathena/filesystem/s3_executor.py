@@ -295,13 +295,9 @@ class _S3Batch(Generic[ItemT, T]):
 
         Once a failure or an error has stopped the batch, the batch is
         drained (see :meth:`drain`), so that its error is raised only after
-        the calls that have started have ended. A call records its failure
-        before its thread leaves the call, and that thread then clears the
-        frames of the traceback of the error (see :meth:`_S3WorkItem.run`);
-        an error raised before then would add the frames of the waiting
-        thread to that traceback, and on Python 3.11 and 3.12, clearing the
-        frame of a suspended coroutine, such as that of
-        :meth:`S3Executor.map_async`, closes it.
+        the calls that have started have ended. An interrupt of that drain
+        is raised with the error as its context, as if the error had been
+        raised before it.
 
         The states are also checked every second, since an interrupt of a
         cancellation can skip the callbacks that end the wait, and so are the
@@ -313,7 +309,16 @@ class _S3Batch(Generic[ItemT, T]):
             self._watch_scopes()
             wait([self._ended], timeout=1.0)
         if self._stopped():
-            self.drain()
+            # GH-1613: a call records its failure before its thread clears the
+            # frames of the traceback of the error (_S3WorkItem.run). Raised
+            # before then, the error would get the frames of this thread, and
+            # clearing the suspended frame of map_async() closes it on Python
+            # 3.11 and 3.12.
+            try:
+                self.drain()
+            except BaseException as e:
+                e.__context__ = self._raised
+                raise
 
     async def wait_async(self) -> None:
         """Await until every call has ended, or has been cancelled by a stop of the batch.
@@ -325,7 +330,11 @@ class _S3Batch(Generic[ItemT, T]):
             self._watch_scopes()
             await asyncio.wait([ended], timeout=1.0)
         if self._stopped():
-            await self.drain_async()
+            try:
+                await self.drain_async()
+            except BaseException as e:
+                e.__context__ = self._raised
+                raise
 
     def _watch_scopes(self) -> None:
         """Abort the batch if an enclosing stop scope of the waiting thread has stopped.
@@ -384,25 +393,28 @@ class _S3Batch(Generic[ItemT, T]):
     def drain(self) -> None:
         """Stop the batch, cancel the calls that have not started, and wait for the others.
 
+        The futures stay with the batch until it is released, so that a
+        drain after one that an interrupt stopped waits for the calls again.
         The states are also checked every second, since an interrupt of a
         cancellation can skip the notification that ``wait()`` relies on.
         """
-        started = self._stop()
-        try:
-            while not all(future.done() for future in started):
-                wait(started, timeout=1.0)
-        finally:
-            started.clear()
+        self._stop()
+        while not all(future.done() for future in self.futures):
+            wait(self.futures, timeout=1.0)
 
     async def drain_async(self) -> None:
-        """Stop the batch, cancel the calls that have not started, and await the others."""
-        started = self._stop()
+        """Stop the batch, cancel the calls that have not started, and await the others.
+
+        As :meth:`drain`.
+        """
+        self._stop()
+        waiters = [S3Executor.waiter(future) for future in self.futures]
         try:
-            waiters = [S3Executor.waiter(future) for future in started]
-            while not all(future.done() for future in started):
+            while not all(future.done() for future in self.futures):
                 await asyncio.wait(waiters, timeout=1.0)
         finally:
-            started.clear()
+            # Not kept by this frame, which the traceback of an interrupt keeps.
+            waiters.clear()
 
     def release(self, error: BaseException) -> None:
         """Drop the futures of a batch that raises, and their results, such as the bodies of reads.
@@ -438,24 +450,16 @@ class _S3Batch(Generic[ItemT, T]):
         self.futures.clear()
         self._raised = None
 
-    def _stop(self) -> list[Future[T]]:
+    def _stop(self) -> None:
         """Stop the batch and cancel the calls that have not started.
 
         The stop is set first, so that a further interrupt during the
         cancellation still stops the retries of the running calls; a thread
         that the cancellation frees finds the stop before it starts a call.
-        The futures are popped, so that no frame keeps them.
-
-        Returns:
-            The futures of the calls that have started.
         """
         self.stop.set()
-        started = []
-        while self.futures:
-            future = self.futures.pop()
-            if not future.cancel():
-                started.append(future)
-        return started
+        for future in self.futures:
+            future.cancel()
 
     def _ended_or_settled(self) -> bool:
         """Return whether the wait of the waiting thread can end.
