@@ -454,18 +454,23 @@ async with await fs.open_async("s3://my-bucket/data/file.bin", "rb") as f:
 - Once closing or the final flush has begun the commit, the commit completes even if
   the task that closes or flushes the file is cancelled, and leaving an `async with`
   block with an exception afterward does not abort it. A commit that fails aborts the
-  upload; leaving the block with an exception after a cancelled final flush, while that
-  abort runs, waits for it. An interrupt while the commit is being queued, such as a
+  upload; leaving the block with an exception afterward does not abort it again, also
+  if that abort failed. An interrupt while the commit is being queued, such as a
   repeated Ctrl+C under `asyncio.run()`, closes the file without committing it and
   aborts its multipart upload, if any. A further interrupt during that cleanup can leave
   the multipart upload incomplete; the close still does not wait forever.
 - Closing a file, or leaving its `async with` block, waits for its range reads, commit,
   and abort, also if the task is cancelled, and raises the cancellation after they end.
-  A close while another task closes the file waits for that close, also if the task is
-  cancelled, and raises its error, if any, unless the task was cancelled. Leaving the
-  `async with` block of a file opened for writing with an exception meanwhile does not
-  wait for that close: it aborts the upload unless its commit has begun, as without the
-  other close, and returns at once if the file is already closed.
+- Closing the file, its final `flush(force=True)`, and leaving its `async with` block
+  with an exception run once. One that starts while another task runs one of them
+  waits for it, also if the task is cancelled, and raises the cancellation afterward.
+  A close that waits raises the error of the one that it waited for, if any, unless
+  the task was cancelled, and returns with the file closed, also after a final flush.
+  Leaving the block with an exception meanwhile aborts the upload unless its commit
+  has begun, and raises its own exception.
+- A close or a final flush while a write in another task uploads a part waits for that
+  write, and a flush meanwhile does nothing. Writing to a file from several tasks at
+  once is not supported.
 - An unpickled file is an `AioS3StreamedFile` with the same `max_workers`. Unpickling it
   looks up the object, which can send a request and block; in a coroutine, unpickle it
   in a thread, such as with `asyncio.to_thread()`.
