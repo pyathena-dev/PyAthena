@@ -6,7 +6,6 @@ so existing ``pyathena.sqlalchemy.types`` imports remain supported.
 
 from __future__ import annotations
 
-import contextlib
 import math
 import numbers
 from decimal import Decimal
@@ -50,10 +49,7 @@ class AthenaBinary(types.LargeBinary):
 
     @override
     def literal_processor(self, dialect: Dialect) -> _LiteralProcessorType[bytes]:
-        def process(value: bytes) -> str:
-            return varbinary_literal(value)
-
-        return process
+        return varbinary_literal
 
 
 class AthenaNumeric(types.Numeric):  # type: ignore[type-arg]
@@ -119,14 +115,17 @@ class AthenaFloat(types.Float):  # type: ignore[type-arg]
                 return double_literal(value)
             if isinstance(value, Decimal):
                 if value.is_nan():
-                    return "nan()"
+                    # float() rejects a signaling NaN.
+                    return double_literal(math.nan)
                 if value.is_infinite():
-                    return "-infinity()" if value.is_signed() else "infinity()"
+                    return double_literal(float(value))
             elif isinstance(value, numbers.Real) and not isinstance(value, numbers.Integral):
-                with contextlib.suppress(OverflowError):
+                try:
                     number = float(value)
-                    if not math.isfinite(number):
-                        return double_literal(number)
+                except OverflowError:
+                    return str(value)
+                if not math.isfinite(number):
+                    return double_literal(number)
             return str(value)
 
         return process

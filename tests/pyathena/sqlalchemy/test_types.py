@@ -14,20 +14,20 @@ class _JSONText(types.TypeDecorator):
     cache_ok = True
 
 
-class TestAthenaJSON:
-    @staticmethod
-    def _process(type_, value, coltype, dialect=None):
-        dialect = dialect or AthenaRestDialect()
-        processor = type_.dialect_impl(dialect).result_processor(dialect, coltype)
-        return processor(value) if processor else value
+def _process_result(type_, value, coltype, dialect=None):
+    dialect = dialect or AthenaRestDialect()
+    processor = type_.dialect_impl(dialect).result_processor(dialect, coltype)
+    return processor(value) if processor else value
 
+
+class TestAthenaJSON:
     @pytest.mark.parametrize("type_", [types.JSON(), _JSONText()])
     @pytest.mark.parametrize(
         "value",
         [{"a": 1}, [1, 2, 3], '{"a": 1}', "text", 1, True, None],
     )
     def test_keeps_converted_json_results(self, type_, value):
-        assert self._process(type_, value, "json") == value
+        assert _process_result(type_, value, "json") == value
 
     @pytest.mark.parametrize("type_", [types.JSON(), _JSONText()])
     @pytest.mark.parametrize(
@@ -35,15 +35,15 @@ class TestAthenaJSON:
         [('{"a": 1}', {"a": 1}), ("[1, 2, 3]", [1, 2, 3]), ('"text"', "text"), (None, None)],
     )
     def test_decodes_json_text_of_other_types(self, type_, value, expected):
-        assert self._process(type_, value, "varchar") == expected
+        assert _process_result(type_, value, "varchar") == expected
 
     def test_decodes_json_text_with_dialect_deserializer(self):
         dialect = AthenaRestDialect(json_deserializer=lambda v: ("custom", json.loads(v)))
-        assert self._process(types.JSON(), '{"a": 1}', "varchar", dialect) == (
+        assert _process_result(types.JSON(), '{"a": 1}', "varchar", dialect) == (
             "custom",
             {"a": 1},
         )
-        assert self._process(types.JSON(), {"a": 1}, "json", dialect) == {"a": 1}
+        assert _process_result(types.JSON(), {"a": 1}, "json", dialect) == {"a": 1}
 
 
 def _literal_sql(expression, compile_kwargs=None):
@@ -56,10 +56,6 @@ def _literal_sql(expression, compile_kwargs=None):
 
 
 class TestAthenaNumeric:
-    @pytest.mark.parametrize(
-        "type_",
-        [types.Numeric(10, 2), types.DECIMAL(10, 2), types.Numeric(10, 2, asdecimal=False)],
-    )
     @pytest.mark.parametrize(
         ("value", "expected"),
         [
@@ -75,9 +71,16 @@ class TestAthenaNumeric:
         ("literal_execute", "compile_kwargs"),
         [(False, {"literal_binds": True}), (True, {"render_postcompile": True})],
     )
-    def test_literal(self, type_, value, expected, literal_execute, compile_kwargs):
-        expression = literal(value, type_, literal_execute=literal_execute)
+    def test_literal(self, value, expected, literal_execute, compile_kwargs):
+        expression = literal(value, types.Numeric(10, 2), literal_execute=literal_execute)
         assert _literal_sql(expression, compile_kwargs) == f"SELECT {expected} AS anon_1"
+
+    @pytest.mark.parametrize(
+        "type_",
+        [types.DECIMAL(10, 2), types.NUMERIC(5), types.Numeric(10, 2, asdecimal=False)],
+    )
+    def test_adapted_type_literal(self, type_):
+        assert _literal_sql(literal(Decimal("5.52"), type_)) == "SELECT DECIMAL '5.52' AS anon_1"
 
     @pytest.mark.parametrize(
         ("expression", "expected"),
@@ -106,9 +109,7 @@ class TestAthenaNumeric:
         [(types.Numeric(10, 2), Decimal("1.5")), (types.Numeric(10, 2, asdecimal=False), 1.5)],
     )
     def test_result(self, type_, expected):
-        dialect = AthenaRestDialect()
-        processor = type_.dialect_impl(dialect).result_processor(dialect, None)
-        result = processor(Decimal("1.5")) if processor else Decimal("1.5")
+        result = _process_result(type_, Decimal("1.5"), "decimal")
         assert type(result) is type(expected)
         assert result == expected
 

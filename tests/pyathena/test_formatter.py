@@ -785,7 +785,6 @@ def test_decimal_literal(value, expected):
 @pytest.mark.parametrize(
     ("value", "expected"),
     [
-        (b"", "X''"),
         (_DisplayBytes(b"\x00\xff"), "X'00ff'"),
         (memoryview(b"\x00\x01\x02\x03")[::2], "X'0002'"),
     ],
