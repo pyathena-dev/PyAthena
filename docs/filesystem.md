@@ -186,23 +186,26 @@ ended: the first exception that a request raised, in the order of the requests, 
 an `OSError` that lists the objects that S3 did not delete.
 
 `mv` deletes the copied sources with DeleteObjects requests as `rm` sends them, and
-deletes a source only if it is still the object that was copied. A source without a
-`?versionId=` suffix is copied with `CopySourceIfMatch` on the ETag of its lookup, which
-can come from the cache. If that condition fails with 412, the source is looked up again
-without the cache and copied once more on the ETag of that lookup. The source is then
-deleted on the ETag that it was copied with. If another client replaces a source after
-its copy, S3 keeps the replacement, and once every request has ended, `mv` raises an
-`OSError` that lists it with `PreconditionFailed`. A source that another client deleted
-after its copy, including one whose current version is a delete marker, is no error. A
+deletes a source without a `?versionId=` suffix only if it still has the ETag of the
+object that was copied, so a replacement with another ETag is kept. Such a source is
+copied with `CopySourceIfMatch` on the ETag of its lookup, which can come from the
+cache. If that condition fails with 412, the source is looked up again without the cache
+and copied once more on the ETag of that lookup. The source is then deleted on the ETag
+that it was copied with. If another client replaces a source after its copy, S3 keeps
+the replacement, and once every request has ended, `mv` raises an `OSError` that lists
+it with `PreconditionFailed`. A source that another client deleted after its copy,
+including one whose current version is a delete marker, is no error. A
 `CopySourceIfMatch` given as a keyword argument is sent instead, and the source is
 deleted on that ETag. With a `CopySourceIfUnmodifiedSince` given as a keyword argument,
-no `CopySourceIfMatch` is added, and the source is looked up without the cache and
-deleted on the ETag of that lookup. A 412 of a condition on the destination, such as
-`IfNoneMatch="*"`, fails the move without another copy. A source with a `?versionId=`
-suffix, including `null`, is deleted by its version ID without an ETag, which S3 does
-not accept together with a version ID. In a bucket with versioning enabled, the deletion
-of a key adds a delete marker. Deleting on an ETag needs `s3:GetObject` on the source in
-addition to `s3:DeleteObject`.
+no `CopySourceIfMatch` is added to a CopyObject request, and the source is looked up
+without the cache and deleted on the ETag of that lookup; if the source is replaced
+between that lookup and its copy, the deletion fails with `PreconditionFailed`. A 412 of
+another condition, such as `IfNoneMatch="*"` on the destination, fails the move without
+another copy. A source with a `?versionId=` suffix, including `null`, is deleted by its
+version ID without an ETag, which S3 does not accept together with a version ID, so a
+write that replaces a `null` version after its copy is deleted. In a bucket with
+versioning enabled, the deletion of a key adds a delete marker. Deleting on an ETag
+needs `s3:GetObject` on the source in addition to `s3:DeleteObject`.
 
 `get` and `get_file` download each object in waves of parallel range reads of the block
 size: at most `max_workers` ranges at a time, and no more than the request pool runs at
@@ -395,10 +398,12 @@ from that version, which needs `s3:GetObjectVersion` and, to copy the tags,
 `s3:GetObjectVersionTagging` on the source. A source without a version, or with the
 `null` version, is copied on the condition of the ETag that HeadObject reported: each
 part copy is sent with `CopySourceIfMatch`, and a part copy that finds the source
-replaced fails the copy and aborts its multipart upload. A `CopySourceIfMatch` or
-`CopySourceIfUnmodifiedSince` given as a keyword argument is sent instead; a given
-`CopySourceIfMatch` is also sent to HeadObject as `IfMatch`, so a source with another
-ETag fails the copy with 412 before anything is written. The tags are
+replaced fails the copy and aborts its multipart upload. A `CopySourceIfMatch` given
+as a keyword argument is sent instead. HeadObject receives a given `CopySourceIfMatch`
+as `IfMatch` and a given `CopySourceIfUnmodifiedSince` as `IfUnmodifiedSince`, so a
+source that fails them fails the copy with 412 before anything is written; with a
+`CopySourceIfUnmodifiedSince`, the parts are also bound to the ETag of the object that
+HeadObject read. The tags are
 read and the annotations listed before anything is written; each annotation is read from
 the source and copied after the upload completes, so the destination exists without them until the last one is
 written. Once the upload has completed, every annotation is attempted, at most
@@ -1195,7 +1200,8 @@ make before uploading.
 up to `MULTIPART_UPLOAD_MAX_PART_SIZE`. For a larger object, `plan_multipart_copy()`
 reads the source and returns an `S3MultipartCopyPlan`: the version to copy, the byte
 ranges of the parts, the parameters of each multipart upload request (with
-`CopySourceIfMatch` on the ETag of a source without a version to pin), and the
+`CopySourceIfMatch` on the ETag of a source without a version to pin, and the given
+source conditions also sent to HeadObject), and the
 annotations to copy, so that the multipart upload writes the metadata, tags and
 annotations that CopyObject would. It sends HeadObject, then GetObjectTagging and
 ListObjectAnnotations unless the directives or the source exclude them, and writes

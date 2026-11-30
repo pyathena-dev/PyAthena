@@ -148,8 +148,11 @@ class TestS3ClientError:
         [
             # GH-1521: the ETag condition on the source of a copy fails.
             ("PreconditionFailed", 412, "x-amz-copy-source-If-Match", True),
+            ("PreconditionFailed", 412, "x-amz-copy-source-if-match", True),
             # The HeadObject of a multipart copy on IfMatch: no body.
             ("412", 412, None, True),
+            # A 412 with a body that names no condition.
+            ("PreconditionFailed", 412, None, False),
             # Other conditions of the caller.
             ("PreconditionFailed", 412, "x-amz-copy-source-If-None-Match", False),
             ("PreconditionFailed", 412, "If-None-Match", False),

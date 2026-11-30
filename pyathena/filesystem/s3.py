@@ -1417,6 +1417,8 @@ class S3FileSystem(AbstractFileSystem):
                 return bucket_info
             raise FileNotFoundError(str(path))
 
+        # A stopped lookup does not list the keys below the path either.
+        raise_if_stopped(f"look up {path.uri}")
         with self._evicting_stale(S3Path(path.bucket)):
             page = self.core.list_objects_page(
                 path.bucket,
@@ -2945,10 +2947,10 @@ class S3FileSystem(AbstractFileSystem):
         deleted once every copy has succeeded; nothing is deleted after a
         failed copy. A source without a version ID is copied with
         ``CopySourceIfMatch`` on the ETag of its lookup and deleted only if
-        it still has that ETag, so that another object that replaces it
-        after its copy is kept (see :meth:`_copy_file`); a source that
-        another client deleted is no error. A source with a version ID is
-        deleted by its version ID.
+        it still has that ETag, so that an object with another ETag that
+        replaces it after its copy is kept (see :meth:`_copy_file`); a
+        source that another client deleted is no error. A source with a
+        version ID is deleted by its version ID.
 
         Args:
             path1: Source S3 path, glob pattern, or list of paths.
@@ -3690,11 +3692,12 @@ class S3FileSystem(AbstractFileSystem):
         With ``match_source``, as :meth:`mv` copies, a source without a
         version ID is copied with ``CopySourceIfMatch`` on the ETag of its
         lookup, which may be cached, so that the copy reads that object or
-        fails. If that condition fails with 412, the source is looked up
-        again without the cache and copied once more on the ETag of that
-        lookup; the 412 is raised instead if the lookup finds no object with
-        an ETag. A second such 412 is raised, and the cached entry of the
-        source is invalidated. A
+        fails. If that condition fails with 412, the cached entry of the
+        source is invalidated, and the source is looked up again without the
+        cache and copied once more on the ETag of that lookup. The lookup
+        raises ``FileNotFoundError`` for a source that no longer exists, and
+        the 412 is raised for a source that is no object with an ETag, such
+        as a key prefix, and for a second such 412. A
         ``CopySourceIfMatch`` of the caller is sent instead and is the ETag
         of the source; with a ``CopySourceIfUnmodifiedSince`` of the
         caller, which a successful ``CopySourceIfMatch`` would override, no
@@ -3754,7 +3757,16 @@ class S3FileSystem(AbstractFileSystem):
             # Recursive copy() passes the directories too; S3 has no object
             # to copy for them.
             return None
-        condition = self.core.copy_source_condition(kwargs, info1.get("etag")) if matched else {}
+        # The source is bound to the ETag of the lookup, unless the caller
+        # gave a condition on the source that CopySourceIfMatch would
+        # replace or override.
+        condition = (
+            {"CopySourceIfMatch": info1.get("etag")}
+            if matched
+            and info1.get("etag")
+            and given.keys().isdisjoint({"CopySourceIfMatch", "CopySourceIfUnmodifiedSince"})
+            else {}
+        )
         kwargs.update(condition)
         try:
             # A source found missing is evicted, as a lookup evicts it.
@@ -3766,9 +3778,9 @@ class S3FileSystem(AbstractFileSystem):
                     except OSError as e:
                         if not condition or not S3ClientError.is_copy_source_precondition_failed(e):
                             raise
+                        # The entry of the condition is stale.
+                        self._listing_cache.invalidate(source)
                         if not retry:
-                            # The entry looked up again is stale too.
-                            self._listing_cache.invalidate(source)
                             raise
                         # A stopped copy does not look the source up again.
                         raise_if_stopped(f"look up {source.uri} again")

@@ -2360,16 +2360,17 @@ def record_core_requests(core):
     return requests
 
 
-def serve_s3_objects(fs, objects, after_copy=None):
+def serve_s3_objects(fs, objects, after_copy=None, size=2):
     """Answer the requests of a move from objects of "bucket" with ETags.
 
-    HeadObject and ListObjectsV2 report the ETag of each object; CopyObject
-    and HeadObject evaluate ``CopySourceIfMatch`` and ``IfMatch`` against it,
-    and CopyObject ``IfNoneMatch="*"`` against its destination,
-    and DeleteObjects the ``ETag`` of each object, as S3 does: an object
-    whose ETag differs is kept and reported as ``PreconditionFailed``, and a
-    key that does not exist as ``NoSuchKey``. An object with a version ID is
-    deleted by its key.
+    HeadObject and ListObjectsV2 report the ETag of each object; CopyObject,
+    UploadPartCopy and HeadObject evaluate ``CopySourceIfMatch`` and
+    ``IfMatch`` against it, as S3 does (the 412 of HeadObject has no body),
+    CopyObject ``IfNoneMatch="*"`` against its destination, and
+    DeleteObjects the ``ETag`` of each object: an object whose ETag differs
+    is kept and reported as ``PreconditionFailed``, and a key that does not
+    exist as ``NoSuchKey``. An object with a version ID is deleted by its
+    key. A copy gets an ETag of its own, ``'"copied"'``.
 
     Args:
         fs: The ``S3FileSystem``.
@@ -2377,6 +2378,8 @@ def serve_s3_objects(fs, objects, after_copy=None):
         after_copy: What another client does to the source after each copy:
             ``"replace"`` it with an object whose ETag is ``'"new"'``, or
             ``"delete"`` it.
+        size: The size of every object; above 5 GiB, a copy is a multipart
+            copy, whose requests are answered too.
 
     Returns:
         The objects, which the requests change, and the list of the
@@ -2393,14 +2396,14 @@ def serve_s3_objects(fs, objects, after_copy=None):
             if request.get("IfMatch", objects[key]) != objects[key]:
                 # The 412 of a HEAD request has no body.
                 raise s3_client_error("412", 412)
-            return {"ContentLength": 2, "ETag": objects[key]}
+            return {"ContentLength": size, "ETag": objects[key]}
         if name == "list_objects_v2":
             prefix = request.get("Prefix", "")
             files = sorted(
                 k for k in objects if k.startswith(prefix) and "/" not in k[len(prefix) :]
             )
             return {
-                "Contents": [{"Key": k, "Size": 2, "ETag": objects[k]} for k in files],
+                "Contents": [{"Key": k, "Size": size, "ETag": objects[k]} for k in files],
                 "KeyCount": len(files),
             }
         if name == "copy_object":
@@ -2411,12 +2414,26 @@ def serve_s3_objects(fs, objects, after_copy=None):
                 raise s3_client_error("PreconditionFailed", 412, "x-amz-copy-source-If-Match")
             if request.get("IfNoneMatch") == "*" and key in objects:
                 raise s3_client_error("PreconditionFailed", 412, "If-None-Match")
-            objects[key] = objects[source]
+            # A copy has an ETag of its own, as one of a multipart-uploaded
+            # or encrypted source has.
+            objects[key] = '"copied"'
             if after_copy == "replace":
                 objects[source] = '"new"'
             elif after_copy == "delete":
                 del objects[source]
             return {"CopyObjectResult": {"ETag": objects[key]}}
+        if name == "create_multipart_upload":
+            return {"Bucket": request["Bucket"], "Key": key, "UploadId": "u"}
+        if name == "upload_part_copy":
+            source = request["CopySource"]["Key"]
+            if request.get("CopySourceIfMatch", objects.get(source)) != objects.get(source):
+                raise s3_client_error("PreconditionFailed", 412, "x-amz-copy-source-If-Match")
+            return {"CopyPartResult": {"ETag": f'"p{request["PartNumber"]}"'}}
+        if name == "complete_multipart_upload":
+            objects[key] = '"copied"'
+            return {"Bucket": request["Bucket"], "Key": key, "ETag": objects[key]}
+        if name == "abort_multipart_upload":
+            return {}
         if name == "delete_objects":
             errors = []
             for object_ in request["Delete"]["Objects"]:

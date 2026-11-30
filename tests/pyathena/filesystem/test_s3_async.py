@@ -4948,30 +4948,16 @@ class TestAioS3FileSystem:
         )
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize(
-        ("after_copy", "error", "expected"),
-        [
-            # Another client replaces the source after its copy: it is kept.
-            ("replace", "PreconditionFailed", {"src": '"new"', "dst": '"old"'}),
-            # Another client deletes the source after its copy: it is gone, as
-            # the move wanted.
-            ("delete", None, {"dst": '"old"'}),
-        ],
-        ids=["replaced", "deleted"],
-    )
-    async def test_mv_deletes_only_the_copied_source(self, after_copy, error, expected):
+    async def test_mv_keeps_a_replaced_source(self):
         # GH-1521: as in S3FileSystem.mv(), the source is deleted only if it
         # still has the ETag of its copy. A replacement used to be deleted.
         fs = AioS3FileSystem(
             key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
         )
-        objects, requests = serve_s3_objects(fs._sync_fs, {"src": '"old"'}, after_copy)
-        if error:
-            with pytest.raises(OSError, match=f"bucket/src \\({error}"):
-                await fs._mv("s3://bucket/src", "s3://bucket/dst")
-        else:
+        objects, requests = serve_s3_objects(fs._sync_fs, {"src": '"old"'}, "replace")
+        with pytest.raises(OSError, match="bucket/src \\(PreconditionFailed"):
             await fs._mv("s3://bucket/src", "s3://bucket/dst")
-        assert objects == expected
+        assert objects == {"src": '"new"', "dst": '"copied"'}
         deletes = [r["Delete"]["Objects"] for name, r in requests if name == "delete_objects"]
         assert deletes == [[{"Key": "src", "ETag": '"old"'}]]
 

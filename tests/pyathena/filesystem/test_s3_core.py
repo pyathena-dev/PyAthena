@@ -1239,13 +1239,20 @@ class TestS3Core:
             {
                 "Bucket": "bucket",
                 "Delete": {
-                    "Objects": [{"Key": "a", "ETag": '"e"'}, {"Key": "b", "VersionId": "v1"}],
+                    "Objects": [
+                        {"Key": "a", "ETag": '"e"'},
+                        {"Key": "b", "VersionId": "v1"},
+                        # An empty ETag is sent as given, for S3 to judge.
+                        {"Key": "c", "ETag": ""},
+                    ],
                     "Quiet": True,
                 },
             },
         )
         batch = S3DeleteBatch(
-            "bucket", (S3Path("bucket", "a"), S3Path("bucket", "b", "v1")), etags=('"e"', None)
+            "bucket",
+            (S3Path("bucket", "a"), S3Path("bucket", "b", "v1"), S3Path("bucket", "c")),
+            etags=('"e"', None, ""),
         )
         with stubber:
             core.delete_objects(batch)
@@ -1927,11 +1934,10 @@ class TestS3Core:
     @pytest.mark.parametrize(
         ("condition", "added"),
         [
-            ({"CopySourceIfMatch": '"given"'}, {}),
-            # S3 ignores CopySourceIfUnmodifiedSince when CopySourceIfMatch
-            # holds, so it is not combined with the ETag condition,
-            ({"CopySourceIfUnmodifiedSince": MODIFIED}, {}),
-            # unlike the conditions that it does not override.
+            ({"CopySourceIfMatch": '"e"'}, {}),
+            # GH-1521: HeadObject checks CopySourceIfUnmodifiedSince, so the
+            # parts are bound to the object that it read as well.
+            ({"CopySourceIfUnmodifiedSince": MODIFIED}, {"CopySourceIfMatch": '"e"'}),
             ({"CopySourceIfNoneMatch": '"other"'}, {"CopySourceIfMatch": '"e"'}),
             ({"CopySourceIfModifiedSince": MODIFIED}, {"CopySourceIfMatch": '"e"'}),
         ],
@@ -1939,16 +1945,20 @@ class TestS3Core:
     def test_plan_multipart_copy_source_condition(self, condition, added, given_by):
         # GH-1522: a condition given for the source, with the copy or as a
         # default of the core, is sent as given, with the ETag condition of an
-        # unversioned source unless S3 would let one override the other.
+        # unversioned source unless one is given.
         core, stubber = _make_core(
             request_kwargs=condition if given_by == "request_kwargs" else None
         )
-        # GH-1521: a given CopySourceIfMatch reaches HeadObject as IfMatch.
-        if_match = condition.get("CopySourceIfMatch")
+        # GH-1521: HeadObject checks the conditions that S3 evaluates on the
+        # object of the parts.
         self._stub_head(
             stubber,
             {"ContentLength": core.MULTIPART_UPLOAD_MAX_PART_SIZE + 1, "ETag": '"e"'},
-            **({"IfMatch": if_match} if if_match else {}),
+            **{
+                name: condition[f"CopySource{name}"]
+                for name in ("IfMatch", "IfUnmodifiedSince")
+                if f"CopySource{name}" in condition
+            },
         )
         with stubber:
             plan = core.plan_multipart_copy(

@@ -185,11 +185,11 @@ class S3ClientError:
         """Tell whether an error is the 412 of an ETag condition on the source of a copy.
 
         CopyObject and UploadPartCopy name the failed
-        ``x-amz-copy-source-If-Match`` condition. The 412 of the HeadObject
-        that reads the source of a multipart copy on ``IfMatch`` has no body
-        and names none. A 412 of another condition, such as
-        ``x-amz-copy-source-If-None-Match`` or ``If-None-Match`` on the
-        destination, names that condition.
+        ``x-amz-copy-source-If-Match`` condition, compared without regard to
+        case. The 412 of the HeadObject that reads the source of a multipart
+        copy on ``IfMatch`` has no body, so its code is ``412``. A 412 of
+        another condition, such as ``x-amz-copy-source-If-None-Match`` or
+        ``If-None-Match`` on the destination, names that condition.
 
         Args:
             error: The exception, possibly raised from a botocore
@@ -202,7 +202,10 @@ class S3ClientError:
         return (
             response is not None
             and response.http_status_code == 412
-            and response._condition in ("", "x-amz-copy-source-If-Match")
+            and (
+                response.code == "412"
+                or response._condition.lower() == "x-amz-copy-source-if-match"
+            )
         )
 
     @property

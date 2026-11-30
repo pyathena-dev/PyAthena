@@ -89,9 +89,8 @@ class S3MultipartCopyPlan:
             metadata and the tags that CopyObject would write.
         part_params: The parameters of each UploadPartCopy. For a source
             without a pinned version whose HeadObject reported an ETag, they
-            include ``CopySourceIfMatch`` on that ETag unless a condition
-            that it would override is given (see
-            :meth:`S3Core.plan_multipart_copy`).
+            include ``CopySourceIfMatch`` on that ETag unless one is given
+            (see :meth:`S3Core.plan_multipart_copy`).
         complete_params: The parameters of CompleteMultipartUpload.
         abort_params: The parameters of AbortMultipartUpload.
         annotations: The names of the annotations to copy; empty if the
@@ -868,7 +867,7 @@ class S3Core:
             object_ = {"Key": path.key}
             if path.version_id:
                 object_.update({"VersionId": path.version_id})
-            if etag:
+            if etag is not None:
                 object_.update({"ETag": etag})
             objects.append(object_)
         response = self.call(
@@ -1191,11 +1190,13 @@ class S3Core:
         including for a ``null`` version, which a write can replace, each part
         is copied with ``CopySourceIfMatch`` on the ETag that HeadObject
         reported, so that a part copy that finds the source replaced fails
-        the copy. A ``CopySourceIfMatch`` or ``CopySourceIfUnmodifiedSince``
-        of ``params`` or ``request_kwargs`` is sent instead; HeadObject
-        receives that ``CopySourceIfMatch`` as ``IfMatch``, so that the plan
-        reads the object that the parts copy, and fails with 412 for another
-        one. The tags are read and the annotations listed now;
+        the copy. A ``CopySourceIfMatch`` of ``params`` or ``request_kwargs``
+        is sent instead. HeadObject receives a given ``CopySourceIfMatch`` as
+        ``IfMatch`` and a given ``CopySourceIfUnmodifiedSince`` as
+        ``IfUnmodifiedSince``, so that the plan reads an object that the
+        conditions of the parts accept, and fails with 412 otherwise; with a
+        ``CopySourceIfUnmodifiedSince``, the parts are still bound to the ETag
+        of that object. The tags are read and the annotations listed now;
         :meth:`copy_object_annotation` reads each annotation after the upload
         completes. If the reported size fits in a single
         CopyObject request, nothing else is read and the plan says so.
@@ -1264,9 +1265,16 @@ class S3Core:
 
         source_core = self._with_copy_source_params(params)
         _logger.debug(f"Head object to copy: {source.uri}")
-        # The size and the metadata come from the object that the parts copy.
-        if_match = given.get("CopySourceIfMatch")
-        head = source_core.head_object(source, **({"IfMatch": if_match} if if_match else {}))
+        # The size and the metadata come from an object that the conditions
+        # of the parts accept.
+        head = source_core.head_object(
+            source,
+            **{
+                name: given[f"CopySource{name}"]
+                for name in ("IfMatch", "IfUnmodifiedSince")
+                if f"CopySource{name}" in given
+            },
+        )
         if head.content_length is None:
             raise ValueError(f"HeadObject reported no size for {source.uri}.")
         if not source.version_id and head.version_id and head.version_id != "null":
@@ -1330,8 +1338,10 @@ class S3Core:
             raise_if_stopped(f"list the annotations of {source.uri}")
             annotations = tuple(source_core.list_object_annotations(source))
         part_params = self.operation_params("upload_part_copy", params)
-        if source.version_id in (None, "null"):
-            part_params.update(self.copy_source_condition(params, head.etag))
+        if source.version_id in (None, "null") and head.etag and "CopySourceIfMatch" not in given:
+            # HeadObject has checked a CopySourceIfUnmodifiedSince of the
+            # caller on this object, so the parts are bound to it as well.
+            part_params["CopySourceIfMatch"] = head.etag
         return S3MultipartCopyPlan(
             source=source,
             destination=destination,
@@ -1680,29 +1690,6 @@ class S3Core:
             parameters (``SSECustomer*``), where given.
         """
         return {k: v for k, v in params.items() if k in _AUTHORIZATION_PARAMS}
-
-    def copy_source_condition(self, params: Mapping[str, Any], etag: str | None) -> dict[str, Any]:
-        """Return the condition that binds a copy to the source with an ETag.
-
-        The condition is ``CopySourceIfMatch`` on the ETag. It is left out
-        when there is no ETag, and when ``params`` or the ``request_kwargs``
-        of the core have a ``CopySourceIfMatch``, which is sent instead, or
-        a ``CopySourceIfUnmodifiedSince``, which S3 ignores when
-        ``CopySourceIfMatch`` holds.
-
-        Args:
-            params: The CopyObject parameters of the copy.
-            etag: The ETag of the source, if known.
-
-        Returns:
-            ``{"CopySourceIfMatch": etag}``, or an empty dict.
-        """
-        given = {**self._request_kwargs, **params}
-        if not etag or not given.keys().isdisjoint(
-            {"CopySourceIfMatch", "CopySourceIfUnmodifiedSince"}
-        ):
-            return {}
-        return {"CopySourceIfMatch": etag}
 
     @staticmethod
     def copy_source_params(params: Mapping[str, Any]) -> dict[str, Any]:

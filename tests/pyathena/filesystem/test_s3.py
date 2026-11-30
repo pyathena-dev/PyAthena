@@ -4709,12 +4709,12 @@ class TestS3FileSystem:
     @pytest.mark.parametrize(
         ("after_copy", "error", "expected"),
         [
-            (None, None, {"dst": '"old"'}),
+            (None, None, {"dst": '"copied"'}),
             # Another client replaces the source after its copy: it is kept.
-            ("replace", "PreconditionFailed", {"src": '"new"', "dst": '"old"'}),
+            ("replace", "PreconditionFailed", {"src": '"new"', "dst": '"copied"'}),
             # Another client deletes the source after its copy: it is gone, as
             # the move wanted.
-            ("delete", None, {"dst": '"old"'}),
+            ("delete", None, {"dst": '"copied"'}),
         ],
         ids=["unchanged", "replaced", "deleted"],
     )
@@ -4744,7 +4744,7 @@ class TestS3FileSystem:
         requests.clear()
 
         fs.mv("s3://bucket/src", "s3://bucket/dst")
-        assert objects == {"dst": '"new"'}
+        assert objects == {"dst": '"copied"'}
         assert [
             (name, request.get("CopySourceIfMatch") or request.get("Delete"))
             for name, request in requests
@@ -4757,6 +4757,59 @@ class TestS3FileSystem:
                 {"Objects": [{"Key": "src", "ETag": '"new"'}], "Quiet": True},
             ),
         ]
+
+    def test_mv_multipart_copy_again_after_a_stale_etag(self):
+        # GH-1521: the HeadObject of a multipart copy fails on a stale cached
+        # ETag before anything is written; the source is looked up again,
+        # copied in parts on its current ETag, and deleted on it.
+        fs = self._make_fs()
+        objects, requests = serve_s3_objects(
+            fs, {"src": '"old"'}, size=S3Core.MULTIPART_UPLOAD_MAX_PART_SIZE + 1
+        )
+        fs.ls("s3://bucket/")
+        objects["src"] = '"new"'
+        requests.clear()
+
+        fs.mv(
+            "s3://bucket/src",
+            "s3://bucket/dst",
+            MetadataDirective="REPLACE",
+            TaggingDirective="REPLACE",
+            AnnotationDirective="EXCLUDE",
+        )
+        assert objects == {"dst": '"copied"'}
+        assert [
+            (name, request.get("IfMatch") or request.get("CopySourceIfMatch"))
+            for name, request in requests
+            if name != "delete_objects"
+        ] == [
+            ("head_object", '"old"'),
+            ("head_object", None),
+            ("head_object", '"new"'),
+            ("create_multipart_upload", None),
+            ("upload_part_copy", '"new"'),
+            ("upload_part_copy", '"new"'),
+            ("complete_multipart_upload", None),
+        ]
+        deletes = [r["Delete"]["Objects"] for name, r in requests if name == "delete_objects"]
+        assert deletes == [[{"Key": "src", "ETag": '"new"'}]]
+
+    def test_lookup_stopped_during_head_sends_no_listing(self):
+        # GH-1521: a lookup whose HeadObject finds no object does not list the
+        # keys below the path once an enclosing stop scope has stopped.
+        fs = self._make_fs()
+        _, requests = serve_s3_objects(fs, {})
+        stop = threading.Event()
+        head = fs.core.client.head_object
+
+        def head_object(**request):
+            stop.set()
+            return head(**request)
+
+        fs.core.client.head_object = head_object
+        with stop_retries_on(stop), pytest.raises(CancelledError):
+            fs.info("s3://bucket/missing")
+        assert [name for name, _ in requests] == ["head_object"]
 
     def test_mv_source_replaced_during_the_retry(self):
         # GH-1521: a source replaced again after it was looked up once more
@@ -4799,8 +4852,9 @@ class TestS3FileSystem:
             return head(**request)
 
         fs.core.client.head_object = head_object
-        with pytest.raises(OSError, match="The message of the error"):
+        with pytest.raises(OSError) as exc_info:  # noqa: PT011
             fs.mv("s3://bucket/src", "s3://bucket/dst")
+        assert S3ClientError.is_copy_source_precondition_failed(exc_info.value)
         assert [name for name, _ in requests].count("copy_object") == 1
         assert "dst" not in objects
 
