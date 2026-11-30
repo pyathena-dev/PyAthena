@@ -395,6 +395,10 @@ class TestConnection:
         assert conn.cursor(cursor_class).arraysize == 25
         assert conn.cursor(cursor_class, arraysize=50).arraysize == 50
 
+    @pytest.mark.parametrize("cursor_class", PAGED_CURSORS + UNCAPPED_CURSORS)
+    def test_cursor_arraysize_default(self, cursor_class):
+        assert placeholder_connection().cursor(cursor_class).arraysize == 1000
+
     def test_cursor_arraysize_default_fetch_size(self):
         class SmallPageCursor(Cursor):
             DEFAULT_FETCH_SIZE = 500
@@ -414,6 +418,18 @@ class TestConnection:
     def test_cursor_arraysize_not_positive(self, cursor_class):
         with pytest.raises(ProgrammingError):
             placeholder_connection().cursor(cursor_class, arraysize=0)
+
+    @pytest.mark.parametrize("cursor_class", PAGED_CURSORS + UNCAPPED_CURSORS)
+    def test_cursor_arraysize_assignment(self, cursor_class):
+        cursor = placeholder_connection().cursor(cursor_class)
+        with pytest.raises(ProgrammingError):
+            cursor.arraysize = 0
+        if cursor_class in PAGED_CURSORS:
+            with pytest.raises(ProgrammingError):
+                cursor.arraysize = 1001
+        else:
+            cursor.arraysize = 1001
+            assert cursor.arraysize == 1001
 
     def test_s3_client_built_once_across_threads(self):
         conn = placeholder_connection()

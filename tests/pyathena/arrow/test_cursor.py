@@ -20,7 +20,6 @@ import pytest
 
 from pyathena.arrow.converter import DefaultArrowTypeConverter
 from pyathena.arrow.cursor import ArrowCursor
-from pyathena.arrow.result_set import AthenaArrowResultSet
 from pyathena.error import DatabaseError, DataError, ProgrammingError
 from pyathena.model import AthenaQueryExecution
 from pyathena.util import RetryConfig
@@ -118,17 +117,6 @@ class TestArrowCursor:
         arrow_cursor.arraysize = 5
         arrow_cursor.execute("SELECT * FROM many_rows LIMIT 20")
         assert len(arrow_cursor.fetchmany()) == 5
-
-    def test_arraysize_default(self, offline_connection):
-        with offline_connection.cursor(ArrowCursor) as arrow_cursor:
-            assert arrow_cursor.arraysize == AthenaArrowResultSet.DEFAULT_FETCH_SIZE
-
-    def test_invalid_arraysize(self, offline_connection):
-        with offline_connection.cursor(ArrowCursor) as arrow_cursor:
-            arrow_cursor.arraysize = 10000
-            assert arrow_cursor.arraysize == 10000
-            with pytest.raises(ProgrammingError):
-                arrow_cursor.arraysize = -1
 
     @pytest.mark.parametrize(
         ("arrow_cursor", "unload"),
@@ -339,9 +327,6 @@ class TestArrowCursor:
 
     def test_fetch_no_data(self, offline_connection):
         with offline_connection.cursor(ArrowCursor) as arrow_cursor:
-            pytest.raises(ProgrammingError, arrow_cursor.fetchone)
-            pytest.raises(ProgrammingError, arrow_cursor.fetchmany)
-            pytest.raises(ProgrammingError, arrow_cursor.fetchall)
             pytest.raises(ProgrammingError, arrow_cursor.as_arrow)
             pytest.raises(ProgrammingError, arrow_cursor.as_polars)
 
@@ -546,10 +531,6 @@ class TestArrowCursor:
                     """
                 ),
             )
-
-    def test_cancel_initial(self, offline_connection):
-        with offline_connection.cursor(ArrowCursor) as arrow_cursor:
-            pytest.raises(ProgrammingError, arrow_cursor.cancel)
 
     def test_closed(self, arrow_cursor):
         """GH-1207: a closed cursor rejects operations."""

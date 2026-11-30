@@ -9,7 +9,6 @@ import pytest
 from pyathena.error import NotSupportedError, ProgrammingError
 from pyathena.model import AthenaQueryExecution
 from pyathena.pandas.async_cursor import AsyncPandasCursor
-from pyathena.result_set import AthenaResultSet
 from pyathena.util import RetryConfig
 from tests import ENV
 from tests.pyathena.util import (
@@ -75,17 +74,6 @@ class TestAsyncPandasCursor:
         )
         result_set = future.result()
         assert len(result_set.fetchmany()) == 5
-
-    def test_arraysize_default(self, offline_connection):
-        with offline_connection.cursor(AsyncPandasCursor) as async_pandas_cursor:
-            assert async_pandas_cursor.arraysize == AthenaResultSet.DEFAULT_FETCH_SIZE
-
-    def test_invalid_arraysize(self, offline_connection):
-        with offline_connection.cursor(AsyncPandasCursor) as async_pandas_cursor:
-            async_pandas_cursor.arraysize = 10000
-            assert async_pandas_cursor.arraysize == 10000
-            with pytest.raises(ProgrammingError):
-                async_pandas_cursor.arraysize = -1
 
     @pytest.mark.parametrize(
         ("async_pandas_cursor", "parquet_engine", "chunksize"),

@@ -15,7 +15,6 @@ from pyathena.error import ProgrammingError
 from pyathena.model import AthenaQueryExecution
 from pyathena.s3fs.async_cursor import AsyncS3FSCursor
 from pyathena.s3fs.reader import AthenaCSVReader, EmptyStringAsNullCSVReader
-from pyathena.s3fs.result_set import AthenaS3FSResultSet
 from pyathena.util import RetryConfig
 from tests.pyathena.util import (
     assert_close_stops_waiting_futures,
@@ -31,17 +30,6 @@ class TestAsyncS3FSCursor:
         result_set = future.result()
         # The values check that the cursor passes its converter to the result set too.
         assert result_set.fetchmany() == [(i,) for i in range(5)]
-
-    def test_arraysize_default(self, offline_connection):
-        with offline_connection.cursor(AsyncS3FSCursor) as async_s3fs_cursor:
-            assert async_s3fs_cursor.arraysize == AthenaS3FSResultSet.DEFAULT_FETCH_SIZE
-
-    def test_invalid_arraysize(self, offline_connection):
-        with offline_connection.cursor(AsyncS3FSCursor) as async_s3fs_cursor:
-            async_s3fs_cursor.arraysize = 10000
-            assert async_s3fs_cursor.arraysize == 10000
-            with pytest.raises(ProgrammingError):
-                async_s3fs_cursor.arraysize = -1
 
     def test_cancel(self, async_s3fs_cursor):
         query_id, future = async_s3fs_cursor.execute(

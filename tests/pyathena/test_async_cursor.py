@@ -31,17 +31,6 @@ class TestAsyncCursor:
         result_set = future.result()
         assert len(result_set.fetchmany()) == 5
 
-    def test_arraysize_default(self, offline_connection):
-        with offline_connection.cursor(AsyncCursor) as async_cursor:
-            assert async_cursor.arraysize == AthenaResultSet.DEFAULT_FETCH_SIZE
-
-    def test_invalid_arraysize(self, offline_connection):
-        with offline_connection.cursor(AsyncCursor) as async_cursor:
-            with pytest.raises(ProgrammingError):
-                async_cursor.arraysize = 10000
-            with pytest.raises(ProgrammingError):
-                async_cursor.arraysize = -1
-
     def test_description(self, async_cursor):
         query_id, future = async_cursor.execute("SELECT 1 AS foobar FROM one_row")
         result_set = future.result()
