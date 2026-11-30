@@ -5790,7 +5790,7 @@ class TestS3FileSystem:
         fs.core.put_object = mock.MagicMock()
         value = memoryview(b"ab" * 8).cast("H")[::2]
 
-        fs.pipe_file("s3://bucket/key", value, block_size=8)
+        fs.pipe_file("s3://bucket/key", value)
 
         fs.core.put_object.assert_called_once_with(S3Path("bucket", "key"), b"ab" * 4)
 
@@ -6098,6 +6098,8 @@ class TestS3FileSystem:
         # rejected before anything is uploaded.
         fs = self._make_fs()
         fs.core.MULTIPART_UPLOAD_MAX_PARTS = 3
+        # A block size of 4 bytes is valid for this core.
+        fs.core.MULTIPART_UPLOAD_MIN_PART_SIZE = 4
         fs.default_block_size = 4
         fs.open = mock.MagicMock()
         lpath = tmp_path / "data"
@@ -6143,6 +6145,8 @@ class TestS3FileSystem:
         # rejected before anything is uploaded.
         fs = self._make_fs()
         fs.core.MULTIPART_UPLOAD_MAX_PARTS = 3
+        # A block size of 4 bytes is valid for this core.
+        fs.core.MULTIPART_UPLOAD_MIN_PART_SIZE = 4
         fs.default_block_size = 4
         fs.open = mock.MagicMock()
         fs.core.put_object = mock.MagicMock()
@@ -6152,6 +6156,54 @@ class TestS3FileSystem:
         fs.open.assert_not_called()
         fs.core.put_object.assert_not_called()
         fs.core.call.assert_not_called()
+
+    @pytest.mark.parametrize("method", ["pipe_file", "put_file"])
+    @pytest.mark.parametrize("intrans", [False, True])
+    @pytest.mark.parametrize(
+        ("default_block_size", "kwargs"),
+        [
+            (S3FileSystem.DEFAULT_BLOCK_SIZE, {"block_size": 0}),
+            (S3FileSystem.DEFAULT_BLOCK_SIZE, {"block_size": -1}),
+            (
+                S3FileSystem.DEFAULT_BLOCK_SIZE,
+                {"block_size": S3Core.MULTIPART_UPLOAD_MIN_PART_SIZE - 1},
+            ),
+            (
+                S3FileSystem.DEFAULT_BLOCK_SIZE,
+                {"block_size": S3Core.MULTIPART_UPLOAD_MAX_PART_SIZE + 1},
+            ),
+            # The default of the filesystem, as for open().
+            (S3Core.MULTIPART_UPLOAD_MIN_PART_SIZE - 1, {}),
+        ],
+        ids=["zero", "negative", "below_min", "above_max", "default_below_min"],
+    )
+    def test_pipe_put_file_invalid_block_size(
+        self, tmp_path, method, intrans, default_block_size, kwargs
+    ):
+        # GH-1592: the block size of a write is checked before any request,
+        # including the lookup of mode="create", as open() checks it, whatever
+        # the size of the data and inside or outside a transaction. Data up to
+        # the block size used to be written with PutObject outside a
+        # transaction with a block size of 0 or outside the part size limits,
+        # and put_file() took 0 for the default of the filesystem.
+        fs = self._make_fs()
+        fs._transaction = None
+        fs.default_block_size = default_block_size
+        requests = self._record_requests(fs, exists=False)
+        lpath = tmp_path / "data"
+        lpath.write_bytes(b"abc")
+
+        if method == "pipe_file":
+            write = functools.partial(fs.pipe_file, "s3://bucket/key", b"abc")
+        else:
+            write = functools.partial(fs.put_file, str(lpath), "s3://bucket/key")
+
+        with (
+            fs.transaction if intrans else contextlib.nullcontext(),
+            pytest.raises(ValueError, match="Block size must be between"),
+        ):
+            write(mode="create", **kwargs)
+        assert requests == []
 
     def test_open_max_workers(self):
         # GH-1158: a file opened without max_workers takes the default of the

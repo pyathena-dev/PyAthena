@@ -316,9 +316,12 @@ keeps data of its own until it is closed, so close it before the transaction com
 and aborts its multipart upload, so that a later `close()`, also at the end of a `with`
 block, commits nothing.
 
-The block size for writing, given by the `block_size` argument of `open` or by the
-filesystem's `default_block_size`, must be between 5 MiB and 5 GiB, inclusive, the part
-size limits of a multipart upload. Otherwise, `open` raises `ValueError`.
+The block size for writing, given by the `block_size` argument of `open`, `put`, and
+`pipe` or, if it is omitted or `None`, by the filesystem's `default_block_size`, must be
+between 5 MiB and 5 GiB, inclusive, the part size limits of a multipart upload.
+Otherwise, `open`, `put`, and `pipe` raise `ValueError` before sending any request,
+whatever the size of the data and also in a transaction. A block size of 0 or a negative
+one is not valid for writing.
 
 A multipart upload consists of at most 10,000 parts. `put` and `pipe` upload one part
 per block, so with the default block size they can upload up to about 48.8 GiB

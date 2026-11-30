@@ -2689,6 +2689,8 @@ class TestAioS3FileSystem:
         # opening the file.
         fs = AioS3FileSystem(client=mock_client(), skip_instance_cache=True)
         fs._sync_fs.core.MULTIPART_UPLOAD_MAX_PARTS = 3
+        # A block size of 4 bytes is valid for this core.
+        fs._sync_fs.core.MULTIPART_UPLOAD_MIN_PART_SIZE = 4
         fs._sync_fs.default_block_size = 4
         fs.core.call = mock.MagicMock()
         fs._open = mock.MagicMock()
@@ -2699,6 +2701,36 @@ class TestAioS3FileSystem:
             with pytest.raises(ValueError, match="in 3 parts with a block size of 4 bytes"):
                 fs.pipe_file("s3://bucket/k1", b"a" * 13, **kwargs)
             with pytest.raises(ValueError, match="in 3 parts with a block size of 4 bytes"):
+                fs.put_file(str(local), "s3://bucket/k2", **kwargs)
+        fs._open.assert_not_called()
+        fs.core.call.assert_not_called()
+
+    @pytest.mark.parametrize(
+        ("default_block_size", "kwargs"),
+        [
+            (S3FileSystem.DEFAULT_BLOCK_SIZE, {"block_size": 0}),
+            (S3Core.MULTIPART_UPLOAD_MIN_PART_SIZE - 1, {}),
+        ],
+        ids=["zero", "default_below_min"],
+    )
+    def test_transaction_pipe_put_file_invalid_block_size(
+        self, tmp_path, default_block_size, kwargs
+    ):
+        # GH-1592: in a transaction, as outside one, pipe_file() and put_file()
+        # check the block size before opening the file. put_file() used to
+        # take 0 for the default of the filesystem.
+        fs = AioS3FileSystem(
+            client=mock_client(), default_block_size=default_block_size, skip_instance_cache=True
+        )
+        fs.core.call = mock.MagicMock()
+        fs._open = mock.MagicMock()
+        local = tmp_path / "local"
+        local.write_bytes(b"abc")
+
+        with fs.transaction:
+            with pytest.raises(ValueError, match="Block size must be between"):
+                fs.pipe_file("s3://bucket/k1", b"abc", **kwargs)
+            with pytest.raises(ValueError, match="Block size must be between"):
                 fs.put_file(str(local), "s3://bucket/k2", **kwargs)
         fs._open.assert_not_called()
         fs.core.call.assert_not_called()

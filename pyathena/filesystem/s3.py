@@ -3902,8 +3902,10 @@ class S3FileSystem(AbstractFileSystem):
                 (e.g., ContentType, StorageClass) on the single-request
                 path, as given. The ``block_size``, ``max_workers``,
                 ``s3_additional_kwargs`` and ``compression`` parameters of
-                ``open()`` are also accepted; ``compression`` is the codec
-                to compress the value with before it is uploaded, or
+                ``open()`` are also accepted; ``block_size`` is that of a
+                write with ``open()``, which selects the single-request
+                path for data up to its size, and ``compression`` is the
+                codec to compress the value with before it is uploaded, or
                 ``"infer"`` to take it from the extension of the path. On
                 the single-request path, PutObject receives the
                 ``s3_additional_kwargs`` that it accepts.
@@ -3913,14 +3915,44 @@ class S3FileSystem(AbstractFileSystem):
                 exists, or an object is created at it before the write is
                 committed.
             ValueError: If the path does not contain a key or specifies a
-                version, if the compression is not supported, or if the data
-                takes more than ``S3Core.MULTIPART_UPLOAD_MAX_PARTS`` blocks.
+                version, if the compression is not supported, if the block
+                size, or the ``default_block_size`` of the filesystem if
+                none is given, is not between
+                ``S3Core.MULTIPART_UPLOAD_MIN_PART_SIZE`` and
+                ``S3Core.MULTIPART_UPLOAD_MAX_PART_SIZE``, inclusive,
+                whatever the size of the data, or if the data takes more
+                than ``S3Core.MULTIPART_UPLOAD_MAX_PARTS`` blocks. Raised
+                before any request.
         """
         # In a transaction, through the buffered open() path, which keeps the
         # deferred-commit semantics of fsspec transactions.
         self._pipe_file_with_opener(
             path, value, mode, self._open_path if self._intrans else None, **kwargs
         )
+
+    def _write_block_size(self, block_size: int | None) -> int:
+        """Resolve and check the block size of a :meth:`pipe_file` or :meth:`put_file`.
+
+        The block size means what it means for a write with ``open()``, and
+        is checked before any request, so that the outcome does not depend
+        on the size of the data or on whether the write is in a transaction.
+
+        Args:
+            block_size: The block size given, or None for the
+                ``default_block_size`` of the filesystem.
+
+        Returns:
+            The block size of the write.
+
+        Raises:
+            ValueError: If the block size is not between
+                ``S3Core.MULTIPART_UPLOAD_MIN_PART_SIZE`` and
+                ``S3Core.MULTIPART_UPLOAD_MAX_PART_SIZE``, inclusive.
+        """
+        if block_size is None:
+            block_size = self.default_block_size
+        self.core.check_block_size(block_size)
+        return block_size
 
     def _pipe_file_with_opener(
         self,
@@ -3944,8 +3976,7 @@ class S3FileSystem(AbstractFileSystem):
                 and then takes the write whatever its size. None writes
                 with a single PutObject request when the data, compressed
                 if a compression is given, takes no more than the block
-                size and ``S3Core.MULTIPART_UPLOAD_MAX_PART_SIZE``, and with
-                ``open()`` otherwise.
+                size, and with ``open()`` otherwise.
             **kwargs: As in :meth:`pipe_file`.
 
         Raises:
@@ -3961,17 +3992,15 @@ class S3FileSystem(AbstractFileSystem):
             # Compressed up front, so that every path uploads the compressed
             # bytes, and open() returns the file instead of a wrapper.
             value = CompressedBuffer.compress(value, compression)
-        block_size = kwargs.get("block_size") or self.default_block_size
+        block_size = self._write_block_size(kwargs.pop("block_size", None))
         # The size in bytes; the length of a memoryview counts its items.
         size = memoryview(value).nbytes
         self.core.check_multipart_upload_size(size, block_size)
-        if open_file is not None or size > min(
-            block_size, self.core.MULTIPART_UPLOAD_MAX_PART_SIZE
-        ):
+        if open_file is not None or size > block_size:
             # Through the opener, or through open() for large data, which it
             # uploads as a parallel multipart upload.
             file = (open_file or self._open_path)(
-                path, "xb" if mode == "create" else "wb", **kwargs
+                path, "xb" if mode == "create" else "wb", block_size=block_size, **kwargs
             )
             file._write_and_close(value)
             return
@@ -3980,7 +4009,6 @@ class S3FileSystem(AbstractFileSystem):
             raise ValueError("Cannot write to the file with the version specified.")
         if not s3_path.key:
             raise ValueError("Cannot write to a bucket.")
-        kwargs.pop("block_size", None)
         kwargs.pop("max_workers", None)
         # The s3_additional_kwargs of the filesystem and of the call are the
         # request_kwargs of the core that sends the request, as for a file,
@@ -4480,8 +4508,12 @@ class S3FileSystem(AbstractFileSystem):
             FileExistsError: If the mode is "create" and the path already
                 exists, or an object is created at it before the upload is
                 committed.
-            ValueError: If the file takes more than
-                ``S3Core.MULTIPART_UPLOAD_MAX_PARTS`` blocks.
+            ValueError: If the block size, or the ``default_block_size`` of
+                the filesystem if none is given, is not between
+                ``S3Core.MULTIPART_UPLOAD_MIN_PART_SIZE`` and
+                ``S3Core.MULTIPART_UPLOAD_MAX_PART_SIZE``, inclusive, or if
+                the file takes more than ``S3Core.MULTIPART_UPLOAD_MAX_PARTS``
+                blocks. Raised before any request.
 
         Note:
             Directories are not supported for upload. If lpath is a directory,
@@ -4531,7 +4563,7 @@ class S3FileSystem(AbstractFileSystem):
             return
 
         size = os.path.getsize(lpath)
-        block_size = kwargs.pop("block_size", None) or self.default_block_size
+        block_size = self._write_block_size(kwargs.pop("block_size", None))
         max_workers = kwargs.pop("max_workers", self.max_workers)
         # The other parameters are S3 request parameters, as in pipe_file().
         s3_additional_kwargs = {**(kwargs.pop("s3_additional_kwargs", None) or {}), **kwargs}
