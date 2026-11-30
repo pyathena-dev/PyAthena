@@ -454,10 +454,10 @@ class TestAthenaStatementCompiler:
         assert "any_match" in self._compile_sql(any_(flags) == True)  # noqa: E712
         assert "all_match" in self._compile_sql(all_(flags) != False)  # noqa: E712
         assert "IS DISTINCT FROM" in self._compile_sql(any_(flags).is_distinct_from(True))
-        comparison = any_(flags) == True  # noqa: E712
-        assert self._compile_sql(~comparison) == (
+        assert self._compile_sql(any_(flags) != True) == (  # noqa: E712
             "any_match((flags), _pyathena_element_0 -> _pyathena_element_0 != true)"
         )
+        comparison = any_(flags) == True  # noqa: E712
         assert self._compile_sql(~comparison.self_group()) == (
             "NOT (any_match((flags), _pyathena_element_0 -> _pyathena_element_0 = true))"
         )
