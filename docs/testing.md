@@ -162,7 +162,7 @@ uv run --env-file .env pytest -n 1 -m aws tests/pyathena/test_cursor.py
 ```
 
 `just test offline` runs the SQLAlchemy tests on the locked SQLAlchemy.
-`just test offline-sqla` runs the SQLAlchemy tests that need no AWS (`tests/pyathena/sqlalchemy/` and `tests/pyathena/aio/sqlalchemy/`) on another release, in the same environment, and collects the compliance suites (`tests/sqlalchemy/`, synchronous and `--dburi async`), which imports them without connecting:
+`just test offline-sqla` runs the SQLAlchemy tests that need no AWS (`tests/pyathena/sqlalchemy/` and `tests/pyathena/aio/sqlalchemy/`) on another release, in the same environment, and collects the compliance suites (`tests/sqlalchemy/`, synchronous and `--dburi async`), which imports them without contacting AWS:
 
 ```bash
 just test offline-sqla min     # the lowest release that the sqlalchemy extras allow
