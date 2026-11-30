@@ -1359,6 +1359,9 @@ class S3Core:
             TypeError: If ``params`` has ``ContinuationToken``: the method
                 returns the names of all pages, from the first one.
             ValueError: If the path has no key.
+            concurrent.futures.CancelledError: If an enclosing stop scope has
+                been stopped before a further page is requested (see
+                :func:`~pyathena.filesystem.s3_retry.raise_if_stopped`).
         """
         if "ContinuationToken" in params:
             raise TypeError("The annotations are listed from the first page.")

@@ -5477,7 +5477,8 @@ class TestS3FileSystem:
             with pytest.raises(PermissionError, match="a1") as raised:
                 fs._copy_object_with_multipart_upload(plan.source, plan.destination, max_workers=1)
             assert raised.value is refs["a1"]()
-            assert refs["a2"]() is None
+            # Once the thread of the call has let it go too.
+            poll_until(lambda: refs["a2"]() is None, "a failure that is not raised is kept")
         finally:
             gc.enable()
 
@@ -5587,6 +5588,32 @@ class TestS3FileSystem:
                 "annotations": ["head_object", "get_object_tagging", "list_object_annotations"],
             }[stopped]
         )
+
+    def test_cp_file_stopped_when_source_outgrown(self):
+        # GH-1520: a copy whose scope stops while CopyObject fails because
+        # the source has grown raises the stop and does not look the source
+        # up again.
+        fs = self._make_fs()
+        cached = self._file_object("src")
+        cached.size = 1
+        fs._info_entry = mock.MagicMock(return_value=cached)
+        error = botocore.exceptions.ClientError(
+            {
+                "Error": {"Code": "InvalidRequest", "Message": "InvalidRequest"},
+                "ResponseMetadata": {"HTTPStatusCode": 400},
+            },
+            "CopyObject",
+        )
+        stop = threading.Event()
+
+        def copy_object(*args, **kwargs):
+            stop.set()
+            raise S3ClientError(error).os_error from error
+
+        fs.core.copy_object = mock.MagicMock(side_effect=copy_object)
+        with stop_retries_on(stop), pytest.raises(CancelledError):
+            fs.cp_file("s3://bucket/src", "s3://bucket/dst")
+        fs._info_entry.assert_called_once()
 
     def test_multipart_copy_without_annotations_raises_stop(self):
         # GH-1520: a multipart copy that an enclosing stop scope stops once

@@ -562,7 +562,10 @@ class AioS3FileSystem(AsyncFileSystem):
         skip. A write that the cancellation stops discards its file before
         it ends, which the cancellation waits for; the file of a write that
         ended before is discarded in a thread of the filesystem without
-        being waited for. See :class:`_S3TransactionWrite`.
+        being waited for; if the filesystem refuses to run that discard, such
+        as when it is shut down, the refusal is logged and the file, which is
+        out of the transaction, is not discarded. See
+        :class:`_S3TransactionWrite`.
 
         Args:
             write: The write, which opens its file with the callable that it

@@ -7,6 +7,7 @@ import dataclasses
 import gc
 import gzip
 import io
+import logging
 import os
 import pickle
 import sys
@@ -1723,6 +1724,39 @@ class TestAioS3FileSystem:
             release.set()
         # The stopped write discards its file once it ends.
         poll_until(lambda: file.discard.called, "the file was not discarded")
+        file.commit.assert_not_called()
+
+    def test_transaction_write_discard_refused(self, caplog):
+        # GH-1520: when the filesystem refuses to run the discard of a write
+        # that had ended before an interrupt of its wait, the refusal is
+        # logged and the interrupt is raised, with the file out of the
+        # transaction.
+        fs = AioS3FileSystem(client=mock_client(), skip_instance_cache=True)
+        file = mock.MagicMock()
+        fs._open = mock.MagicMock(return_value=file)
+
+        def write(open_file):
+            open_file("bucket/key", "wb")
+
+        pool = fs._thread_pool
+
+        async def interrupted_run(fn, /, *args, **kwargs):
+            # The write ends unstopped, and then its wait is interrupted, and
+            # the pool refuses further calls.
+            pool.submit(fn, *args, **kwargs).result(EVENT_TIMEOUT)
+            assert file in fs.transaction.files
+            pool.submit = mock.MagicMock(side_effect=RuntimeError("shut down"))
+            raise KeyboardInterrupt
+
+        pool.run = interrupted_run
+        with fs.transaction:
+            with (
+                caplog.at_level(logging.ERROR, logger="pyathena.filesystem.s3_async"),
+                pytest.raises(KeyboardInterrupt),
+            ):
+                asyncio.run(fs._write_in_transaction(write))
+            assert file not in fs.transaction.files
+        assert "Failed to schedule the discard" in caplog.text
         file.commit.assert_not_called()
 
     @pytest.mark.asyncio
