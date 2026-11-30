@@ -17,6 +17,8 @@ from pyathena.formatter import (
     date_literal,
     decimal_literal,
     double_literal,
+    hive_partition_value,
+    hive_quoted_identifier,
     hive_string_literal,
     timestamp_literal,
     trino_string_literal,
@@ -735,6 +737,43 @@ def test_trino_string_literal(value, expected):
 )
 def test_hive_string_literal(value, expected):
     assert hive_string_literal(value) == expected
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        ("a`b", "`a``b`"),
+        ("c\\d", "`c\\d`"),
+        ("50%", "`50%`"),
+    ],
+)
+def test_hive_quoted_identifier(value, expected):
+    assert hive_quoted_identifier(value) == expected
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        # Athena stores the text between the quotes as it is.
+        ("a\\b", "'a\\b'"),
+        ("a\\\\", "'a\\\\'"),
+        ("a\n  b", "'a\n  b'"),
+        ("50%", "'50%'"),
+        # An escaped quote stays inside the single-quoted string.
+        ("a\\'b\"c", "'a\\'b\"c'"),
+        ("O'Brien", '"O\'Brien"'),
+        ("a''b", "\"a''b\""),
+        ("x') LOCATION 's3://evil/' --", "\"x') LOCATION 's3://evil/' --\""),
+    ],
+)
+def test_hive_partition_value(value, expected):
+    assert hive_partition_value(value) == expected
+
+
+@pytest.mark.parametrize("value", ["a\\", 'O\'Brien "x"'])
+def test_hive_partition_value_rejects_value_without_quoting(value):
+    with pytest.raises(ProgrammingError, match="cannot be written in ALTER TABLE"):
+        hive_partition_value(value)
 
 
 @pytest.mark.parametrize(

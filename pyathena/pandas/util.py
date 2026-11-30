@@ -5,7 +5,6 @@ from __future__ import annotations
 import concurrent
 import logging
 import re
-import textwrap
 import uuid
 from collections import OrderedDict
 from collections.abc import Callable, Iterator
@@ -24,7 +23,12 @@ from pyathena import OperationalError
 from pyathena.cursor import Cursor
 from pyathena.filesystem.s3_core import S3Core
 from pyathena.filesystem.s3_object import S3DeleteResult
-from pyathena.formatter import trino_string_literal
+from pyathena.formatter import (
+    hive_partition_value,
+    hive_quoted_identifier,
+    hive_string_literal,
+    trino_string_literal,
+)
 from pyathena.model import AthenaCompression
 from pyathena.util import RetryConfig, parse_output_location, retry_api_call
 
@@ -265,10 +269,17 @@ def to_sql(
         executor_class: Executor class for parallel uploads.
         max_workers: Maximum number of parallel upload workers.
         repair_table: If True, run ALTER TABLE ADD PARTITION for partitioned tables.
+            Each partition value is the text of the value as an f-string writes it,
+            which is also its part of the S3 prefix, such as ``dt=2020-01-01``, and is
+            written by :func:`~pyathena.formatter.hive_partition_value`.
 
     Raises:
         ValueError: If if_exists is invalid, compression is unsupported,
             or partition keys contain None values.
+        ProgrammingError: If ``repair_table`` is True and a partition value cannot
+            be written in ALTER TABLE ADD PARTITION (see
+            :func:`~pyathena.formatter.hive_partition_value`). It is raised before
+            any request is sent.
         OperationalError: If if_exists="fail" and table already exists, or if
             if_exists="replace" and S3 answers that it could not delete some
             of the existing objects; this answer is not retried. The table has
@@ -295,6 +306,28 @@ def to_sql(
                 "no data will be written to the table."
             )
 
+    # The S3 prefix of each partition and, with repair_table, its partition
+    # spec, made before any request, so that a value that ALTER TABLE cannot
+    # hold leaves the table and the data as they are. Only the partition keys
+    # are grouped here; the groups of rows are made for the upload.
+    partition_specs: dict[tuple[Any, ...], tuple[str, str | None]] = {}
+    if partitions:
+        for keys, _ in df[partitions].groupby(by=partitions, observed=True):
+            keys = keys if isinstance(keys, tuple) else (keys,)
+            texts = [f"{val}" for val in keys]
+            partition_prefix = "/".join(
+                f"{key}={text}" for key, text in zip(partitions, texts, strict=True)
+            )
+            partition_spec = (
+                ", ".join(
+                    f"{hive_quoted_identifier(key)} = {hive_partition_value(text)}"
+                    for key, text in zip(partitions, texts, strict=True)
+                )
+                if repair_table
+                else None
+            )
+            partition_specs[keys] = (partition_prefix, partition_spec)
+
     bucket_name, key_prefix = parse_output_location(location)
     bucket = conn.session.resource(
         "s3", region_name=conn.region_name, config=conn.s3_config, **conn._s3_client_kwargs
@@ -304,31 +337,22 @@ def to_sql(
     # that way, so compare lowercase literals.
     schema_literal = trino_string_literal(schema.lower())
     name_literal = trino_string_literal(name.lower())
+    table_name = f"{hive_quoted_identifier(schema)}.{hive_quoted_identifier(name)}"
     with conn._internal_cursor(Cursor) as cursor:
         # The answer decides whether to drop the table, so it must reflect the
         # catalog now and query result reuse is off.
         table = cursor.execute(
-            textwrap.dedent(
-                f"""
-                SELECT table_name
-                FROM information_schema.tables
-                WHERE table_schema = {schema_literal}
-                AND table_name = {name_literal}
-                """
-            ),
+            "SELECT table_name\n"
+            "FROM information_schema.tables\n"
+            f"WHERE table_schema = {schema_literal}\n"
+            f"AND table_name = {name_literal}",
             result_reuse_enable=False,
         ).fetchall()
         if if_exists == "fail":
             if table:
                 raise OperationalError(f"Table `{schema}.{name}` already exists.")
         elif if_exists == "replace" and table:
-            cursor.execute(
-                textwrap.dedent(
-                    f"""
-                    DROP TABLE `{schema}`.`{name}`
-                    """
-                )
-            )
+            cursor.execute(f"DROP TABLE {table_name}")
             retry_config = S3Core.resolve_retry_config(conn._retry_config)
             objects = bucket.objects.filter(Prefix=key_prefix)
             if retry_api_call(lambda: list(objects.limit(1)), config=retry_config, logger=_logger):
@@ -373,23 +397,11 @@ def to_sql(
             )
         client_kwargs = deepcopy(conn._s3_client_kwargs)
         client_kwargs.update({"region_name": conn.region_name, "config": conn.s3_config})
-        partition_prefixes = []
         if partitions:
             for keys, group in df.groupby(by=partitions, observed=True):
                 keys = keys if isinstance(keys, tuple) else (keys,)
                 group = group.drop(partitions, axis=1)
-                partition_prefix = "/".join(
-                    [f"{key}={val}" for key, val in zip(partitions, keys, strict=False)]
-                )
-                partition_condition = ", ".join(
-                    [f"`{key}` = '{val}'" for key, val in zip(partitions, keys, strict=False)]
-                )
-                partition_prefixes.append(
-                    (
-                        partition_condition,
-                        f"{location}{partition_prefix}/",
-                    )
-                )
+                partition_prefix, _ = partition_specs[keys]
                 futures.extend(
                     e.submit(
                         to_parquet,
@@ -437,12 +449,11 @@ def to_sql(
     with conn._internal_cursor(Cursor) as cursor:
         cursor.execute(ddl)
         if partitions and repair_table:
-            for partition in partition_prefixes:
-                add_partition = textwrap.dedent(
-                    f"""
-                    ALTER TABLE `{schema}`.`{name}`
-                    ADD IF NOT EXISTS PARTITION ({partition[0]}) LOCATION '{partition[1]}'
-                    """
+            for partition_prefix, partition_spec in partition_specs.values():
+                partition_location = hive_string_literal(f"{location}{partition_prefix}/")
+                add_partition = (
+                    f"ALTER TABLE {table_name}\n"
+                    f"ADD IF NOT EXISTS PARTITION ({partition_spec}) LOCATION {partition_location}"
                 )
                 _logger.info(add_partition)
                 cursor.execute(add_partition)
@@ -494,7 +505,10 @@ def generate_ddl(
             with; without one, the DataFrame's names are declared.
 
     Returns:
-        The CREATE EXTERNAL TABLE DDL statement as a string.
+        The CREATE EXTERNAL TABLE DDL statement as a string. The schema, table,
+        and column names are written by
+        :func:`~pyathena.formatter.hive_quoted_identifier`, and the location and
+        the compression by :func:`~pyathena.formatter.hive_string_literal`.
     """
     if partitions is None:
         partitions = []
@@ -505,15 +519,18 @@ def generate_ddl(
     # The partition keys are not in the files, so they keep their names.
     if flavor is not None and "spark" in flavor:
         columns = [(_SPARK_DISALLOWED_CHARS.sub("_", col), type_) for col, type_ in columns]
-    ddl = f"CREATE EXTERNAL TABLE IF NOT EXISTS `{schema}`.`{name}` (\n"
-    ddl += ",\n".join([f"`{col}` {type_}" for col, type_ in columns])
+    table_name = f"{hive_quoted_identifier(schema)}.{hive_quoted_identifier(name)}"
+    ddl = f"CREATE EXTERNAL TABLE IF NOT EXISTS {table_name} (\n"
+    ddl += ",\n".join([f"{hive_quoted_identifier(col)} {type_}" for col, type_ in columns])
     ddl += "\n)\n"
     if partitions:
         ddl += "PARTITIONED BY (\n"
-        ddl += ",\n".join([f"`{p}` {column_names_and_types[p]}" for p in partitions])
+        ddl += ",\n".join(
+            [f"{hive_quoted_identifier(p)} {column_names_and_types[p]}" for p in partitions]
+        )
         ddl += "\n)\n"
     ddl += "STORED AS PARQUET\n"
-    ddl += f"LOCATION '{location}'\n"
+    ddl += f"LOCATION {hive_string_literal(location)}\n"
     if compression:
-        ddl += f"TBLPROPERTIES ('parquet.compression'='{compression.upper()}')\n"
+        ddl += f"TBLPROPERTIES ('parquet.compression'={hive_string_literal(compression.upper())})\n"
     return ddl
