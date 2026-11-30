@@ -661,11 +661,11 @@ class AthenaStatementCompiler(SQLCompiler):
         https://docs.aws.amazon.com/athena/latest/ug/ddl-sql-reference.html
     """
 
-    # The start of a time-travel hint, in any case and with any whitespace
-    # between and before the keywords.
+    # The start of a time-travel hint, with its ASCII keywords in any case and
+    # any ASCII whitespace between and before them.
     _TIME_TRAVEL_HINT_PATTERN: ClassVar[re.Pattern[str]] = re.compile(
         r"\s*FOR\s+(?:TIMESTAMP|SYSTEM_TIME|VERSION|SYSTEM_VERSION)\s+AS\s+OF\b",
-        re.IGNORECASE,
+        re.ASCII | re.IGNORECASE,
     )
 
     @util.memoized_property
@@ -1254,11 +1254,11 @@ class AthenaStatementCompiler(SQLCompiler):
         Athena reads ``FOR ... AS OF`` between a table and its alias.
         ``SQLCompiler.visit_alias()`` passes the rendered table followed by the
         alias; in a SELECT, ``SQLCompiler.visit_table()`` passes a table without
-        a schema followed by the alias that it generates when the statement
-        also has a table of the same name with a schema. The hint goes between
-        the table and the alias, so the table keeps its quoting and schema
-        translation. Other hints, tables without an alias, and subqueries keep
-        SQLAlchemy's placement after the text.
+        a schema followed by the alias that it generates when the FROM clause
+        also has an unaliased table of the same name with a schema. The hint
+        goes between the table and the alias, so the table keeps its quoting
+        and schema translation. Other hints, tables without an alias, and
+        subqueries keep SQLAlchemy's placement after the text.
 
         Args:
             sqltext: The rendered FROM element.
@@ -1272,17 +1272,14 @@ class AthenaStatementCompiler(SQLCompiler):
         element = table
         while isinstance(element, FromClauseAlias):
             element = element.element
-        # A DML target table has no generated alias, and its text may end with
-        # what a subclass hook appended.
-        if (
-            isinstance(element, TableClause)
-            and (element is not table or not iscrud)
-            and self._TIME_TRAVEL_HINT_PATTERN.match(hint)
-        ):
+        if isinstance(element, TableClause) and self._TIME_TRAVEL_HINT_PATTERN.match(hint):
             if element is table:
-                # The table as visit_table() renders it without the alias.
+                # The table as visit_table() renders it without the generated
+                # alias, followed by that alias, not by text that a subclass
+                # hook appended or a name that it rendered differently.
                 prefix = SQLCompiler.visit_table(self, table, asfrom=True)
                 suffix = sqltext.removeprefix(prefix)
+                split = sqltext.startswith(prefix + self.get_render_as_alias_suffix(""))
             else:
                 # SQLCompiler's own alias name, as visit_alias() rendered it,
                 # without what a subclass hook may append.
@@ -1290,9 +1287,8 @@ class AthenaStatementCompiler(SQLCompiler):
                     SQLCompiler.visit_alias(self, table, ashint=True)
                 )
                 prefix = sqltext.removesuffix(suffix)
-            # False when the text does not start with the table or does not end
-            # with the alias.
-            if prefix + suffix == sqltext:
+                split = sqltext.endswith(suffix)
+            if split:
                 return super().format_from_hint_text(prefix, table, hint, iscrud) + suffix
         return super().format_from_hint_text(sqltext, table, hint, iscrud)
 
