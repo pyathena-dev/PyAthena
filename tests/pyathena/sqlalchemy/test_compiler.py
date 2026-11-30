@@ -821,9 +821,7 @@ class TestAthenaStatementCompiler:
         for alias in aliases:
             from_ = from_.alias(alias)
         statement = select(from_.c.id).with_hint(from_, hint)
-        assert str(statement.compile(dialect=self.dialect)).endswith(
-            f'\nFROM "My Schema"."Weird Table"{expected}'
-        )
+        assert self._compile_sql(statement).endswith(f'\nFROM "My Schema"."Weird Table"{expected}')
 
     def test_time_travel_hint_of_orm_alias_precedes_alias(self):
         base = declarative_base()
@@ -834,17 +832,13 @@ class TestAthenaStatementCompiler:
 
         event = aliased(Event, name="a")
         statement = select(event.id).with_hint(event, "FOR VERSION AS OF 1")
-        assert str(statement.compile(dialect=self.dialect)).endswith(
-            "\nFROM events FOR VERSION AS OF 1 AS a"
-        )
+        assert self._compile_sql(statement).endswith("\nFROM events FOR VERSION AS OF 1 AS a")
 
     @pytest.mark.parametrize("name", ["BASIC", "my AS t"])
     def test_time_travel_hint_of_unaliased_table_with_as_in_name(self, name):
         table = Table(name, MetaData(), Column("id", Integer))
         statement = select(table.c.id).with_hint(table, "FOR VERSION AS OF 1")
-        assert str(statement.compile(dialect=self.dialect)).endswith(
-            f'\nFROM "{name}" FOR VERSION AS OF 1'
-        )
+        assert self._compile_sql(statement).endswith(f'\nFROM "{name}" FOR VERSION AS OF 1')
 
     @pytest.mark.parametrize(
         ("kind", "expected"),
@@ -865,7 +859,7 @@ class TestAthenaStatementCompiler:
         table = Table("events", MetaData(), Column("id", Integer))
         subquery = getattr(select(table.c.id), kind)("x")
         statement = select(subquery.c.id).with_hint(subquery, "FOR VERSION AS OF 1")
-        assert " ".join(str(statement.compile(dialect=self.dialect)).split()) == expected
+        assert " ".join(self._compile_sql(statement).split()) == expected
 
     def test_time_travel_hint_precedes_alias_under_appending_hook(self):
         # A compiler hook after the Athena compiler in the MRO that appends text
