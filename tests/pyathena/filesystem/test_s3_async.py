@@ -950,8 +950,8 @@ class TestAioS3FileSystem:
         )
         _, requests = serve_s3_keys(fs._sync_fs, {"key"})
         fs.get_mapper("s3::")["bucket/key"]
-        assert [(name, r["Bucket"], r["Key"]) for name, r in requests] == [
-            ("get_object", "bucket", "key")
+        assert [(name, r["Bucket"], r["Key"], r.get("VersionId")) for name, r in requests] == [
+            ("get_object", "bucket", "key", None)
         ]
 
     @pytest.mark.parametrize("protocol", [("other", "s3", "s3a"), "s3a"])
@@ -968,9 +968,16 @@ class TestAioS3FileSystem:
         fs = Filesystem(
             key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
         )
-        _, requests = serve_s3_keys(fs._sync_fs, {"dir/a"})
+        _, requests = serve_s3_keys(fs._sync_fs, {"dir/a", "key"})
         assert fs.get_mapper("bucket/dir", check=True).root == "bucket/dir"
         assert ("put_object", f"dir/{uuid.UUID(int=0).hex}", None) in s3_request_targets(requests)
+        # A root with the first protocol of the class, chained, reads its keys.
+        first = protocol if isinstance(protocol, str) else protocol[0]
+        requests.clear()
+        fs.get_mapper(f"{first}::")["bucket/key"]
+        assert [(name, r["Bucket"], r["Key"]) for name, r in requests] == [
+            ("get_object", "bucket", "key")
+        ]
 
     @pytest.mark.parametrize(
         ("call", "transaction"),
