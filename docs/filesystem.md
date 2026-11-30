@@ -715,8 +715,8 @@ A move compares a null version with its unversioned key using `GetBucketVersioni
 which requires `s3:GetBucketVersioning`. Each relevant bucket is looked up once
 during planning; other moves do not make this request. The result is not cached
 between moves. A failed lookup stops the move before any copy or deletion.
-Directory buckets do not support versioning, so their null versions are treated
-as the key itself without a versioning lookup.
+Directory buckets and their access points do not support versioning, so their null
+versions are treated as the key itself without a versioning lookup.
 
 The opt-in S3 versioning integration tests create dedicated temporary buckets and
 check unversioned, enabled, and suspended states. See [Testing](testing.md) for the
@@ -929,7 +929,10 @@ upload_url = core.generate_presigned_url(path, "put_object", ContentType="text/c
 filesystem's `mkdir`/`makedirs` and `rmdir`, not to calls through the core.
 `get_bucket_versioning()` returns the versioning state of a bucket, `Enabled` or
 `Suspended`, or `None` if versioning has never been enabled on it.
-`S3Path.is_directory_bucket` tells whether the bucket of a path is a directory bucket.
+`S3Path.is_directory_bucket` tells whether the bucket of a path is a directory bucket
+or an access point of one (a name that ends with `--x-s3` or `--xa-s3`). The listing
+cache keys its entries by the name in the path, so the entries cached through an access
+point and through its bucket are separate.
 
 `create_bucket()` sends a `LocationConstraint` for the `region_name` argument, or for
 the client's region by default, except in `us-east-1`. The fields of a
