@@ -106,9 +106,10 @@ jobs:
       fail-fast: false
       matrix:
         # Each series runs on the newest Python version for which its releases
-        # publish wheels, so the versions differ: SQLAlchemy 2.0 publishes none
-        # for Python 3.15, where uv would build it from source. Move a series to
-        # a newer Python version once its releases publish wheels for it.
+        # publish compiled wheels, so the versions differ: SQLAlchemy 2.0 has
+        # none for Python 3.15, where only its pure-Python wheel, without the
+        # C extensions, would install. Move a series to a newer Python version
+        # once its releases publish compiled wheels for it.
         include:
           - sqlalchemy: '2.0'
             python-version: '3.14'
@@ -124,8 +125,7 @@ jobs:
           python-version: ${{ matrix.python-version }}
           enable-cache: true
       # As in the offline job, uv's Python 3.13+ cannot compile Python.h.
-      - if: matrix.python-version == '3.15'
-        uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
+      - uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
         with:
           python-version: ${{ matrix.python-version }}
       - uses: taiki-e/install-action@7a79fe8c3a13344501c80d99cae481c1c9085912 # v2.81.10
@@ -212,7 +212,7 @@ jobs:
           REQUESTED_VERSIONS: ${{ inputs.python-versions }}
           # Every supported version, oldest first; keep in sync with the
           # pyproject.toml classifiers, the offline job's version, and the
-          # offline-sqla job's matrix and its setup-python condition.
+          # offline-sqla job's matrix.
           PYTHON_VERSIONS: '["3.11", "3.12", "3.13", "3.14", "3.15"]'
         run: |
           case "$EVENT_NAME" in
