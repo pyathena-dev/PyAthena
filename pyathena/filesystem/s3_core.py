@@ -919,7 +919,7 @@ class S3Core:
             The uploaded part.
 
         Raises:
-            ValueError: If the upload has no bucket, key, or upload ID.
+            ValueError: If the upload has no upload ID.
         """
         request: dict[str, Any] = {
             **upload.request_identity(),
@@ -959,7 +959,7 @@ class S3Core:
             The copied part.
 
         Raises:
-            ValueError: If the upload has no bucket, key, or upload ID, or the
+            ValueError: If the upload has no upload ID, or the
                 source has no key.
             FileNotFoundError: If the upload, or the source object or version,
                 does not exist.
@@ -1010,7 +1010,7 @@ class S3Core:
             The completed upload.
 
         Raises:
-            ValueError: If the upload has no bucket, key, or upload ID.
+            ValueError: If the upload has no upload ID.
         """
         request = upload.request_identity()
         if upload.checksum_type is not None:
@@ -1039,7 +1039,7 @@ class S3Core:
             **params: Additional request parameters, sent as given.
 
         Raises:
-            ValueError: If the upload has no bucket, key, or upload ID.
+            ValueError: If the upload has no upload ID.
             FileNotFoundError: If the upload does not exist, for example
                 because it was completed or aborted.
         """

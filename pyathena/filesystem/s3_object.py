@@ -37,8 +37,6 @@ _API_FIELD_TO_S3_OBJECT_FIELD = {
     "Metadata": "metadata",
     "LastModified": "last_modified",
 }
-# The storage classes of bucket and directory entries, which S3 does not know.
-_PSEUDO_STORAGE_CLASSES = frozenset({"BUCKET", "DIRECTORY"})
 # Fields read as None through attribute access when the object does not have them.
 _S3_OBJECT_FIELDS = frozenset(
     [
@@ -121,6 +119,12 @@ class S3StorageClass:
 
     S3_STORAGE_CLASS_BUCKET: str = "BUCKET"
     S3_STORAGE_CLASS_DIRECTORY: str = "DIRECTORY"
+
+
+# The storage classes of bucket and directory entries, which S3 does not know.
+_PSEUDO_STORAGE_CLASSES = frozenset(
+    {S3StorageClass.S3_STORAGE_CLASS_BUCKET, S3StorageClass.S3_STORAGE_CLASS_DIRECTORY}
+)
 
 
 class S3Object(dict[str, Any]):
@@ -1839,9 +1843,8 @@ class S3MultipartUploadPart(_S3Response):
         """
         fields = {"ETag": self.etag, "PartNumber": self.part_number}
         if checksum_algorithm is not None:
-            key = f"Checksum{checksum_algorithm}"
-            fields[key] = next(
-                (getattr(self, name) for name, k in _CHECKSUM_FIELDS.items() if k == key), None
+            fields[f"Checksum{checksum_algorithm.upper()}"] = getattr(
+                self, f"checksum_{checksum_algorithm.lower()}", None
             )
         return {key: value for key, value in fields.items() if value is not None}
 
