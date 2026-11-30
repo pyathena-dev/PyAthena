@@ -24,8 +24,12 @@ from tests.pyathena.util import (
 )
 
 
-class _FileSystemError(Exception):
-    """The error that a test raises when the S3 filesystem is created."""
+class _FileSystemError(TypeError, ValueError):
+    """The error that a test raises when the S3 filesystem is created.
+
+    It is both error types that pyarrow raises for invalid arguments, so a handler
+    of either one would catch it.
+    """
 
 
 def _csv_result_connection():
@@ -237,9 +241,10 @@ class TestAthenaArrowResultSet:
                 arraysize=1,
                 retry_config=RetryConfig(),
             )
+            fetched = result_set.fetchall()
         create_s3_file_system.assert_not_called()
         assert result_set.state == state
-        assert result_set.fetchall() == rows
+        assert fetched == rows
 
 
 class TestAthenaArrowResultSetMetadataReader:
@@ -298,13 +303,21 @@ class TestAthenaArrowResultSetMetadataReader:
             assert sts.signed_with == ["PROCESSKEY"]
             assert options["session_token"] == "session_token"
 
-    @pytest.mark.parametrize("timeout", ["connect_timeout", "request_timeout"])
+    @pytest.mark.parametrize(
+        "timeouts",
+        [
+            {"connect_timeout": 7.0},
+            {"request_timeout": 8.0},
+            {"connect_timeout": 7.0, "request_timeout": 8.0},
+        ],
+        ids=["connect_timeout", "request_timeout", "both"],
+    )
     @pytest.mark.usefixtures("offline_aws_config")
-    def test_s3_filesystem_kwargs(self, timeout):
+    def test_s3_filesystem_kwargs(self, timeouts):
         """The S3 filesystem takes the given keyword arguments, over the reader's timeouts.
 
-        The options override one timeout; the other is the reader's. No AWS calls;
-        the filesystem is only created.
+        A timeout the options leave out is the reader's. No AWS calls; the
+        filesystem is only created.
         """
         with placeholder_connection(region_name="us-west-2") as connection:
             fs = AthenaArrowResultSetMetadataReader(
@@ -318,7 +331,7 @@ class TestAthenaArrowResultSetMetadataReader:
                     "scheme": "http",
                     "proxy_options": "http://proxy:3128",
                     "tls_ca_file_path": "/etc/ssl/ca.pem",
-                    timeout: 8.0,
+                    **timeouts,
                 },
             ).filesystem
 
@@ -348,7 +361,7 @@ class TestAthenaArrowResultSetMetadataReader:
             "tls_ca_file_path": "/etc/ssl/ca.pem",
             "connect_timeout": 3.0,
             "request_timeout": 4.0,
-            timeout: 8.0,
+            **timeouts,
             "region": "us-west-2",
             "access_key": "access_key",
         }
