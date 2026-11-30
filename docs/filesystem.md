@@ -177,7 +177,12 @@ time. Its `max_workers` argument is a deprecated alias of `batch_size`.
 size: at most `max_workers` ranges at a time, and no more than the request pool runs at
 once. The ranges of a wave are written in order before the next wave is read, so a
 download holds at most one wave of data, `max_workers` × the block size, apart from a
-range that a thread of the request pool has just read until its call returns. `cache_type`
+range that a thread of the request pool has just read until its call returns. Without
+`compression`, a block size that is not positive reads an object in one range and holds
+it whole. A
+destination whose `write()` takes part of the data is given the rest again, and the
+callback counts what each write takes; a `write()` that takes nothing fails the download
+with `OSError`. `cache_type`
 and `cache_options` do not apply: no data cache reads the object. The range reads are
 conditional on the ETag, and the version, if any, of the object looked up when the
 download starts: an object replaced during the download fails it with `OSError`, unless
@@ -381,9 +386,12 @@ can be given to `open`, `pipe`, and `put` as keyword arguments or in
 of `S3FileSystem`. The parameters of a call take precedence over those of the
 filesystem. A file sends each of its requests only the parameters that the S3 operation
 accepts, so, for example, `ServerSideEncryption` for writes is not sent with reads. A
-`pipe` of data up to the block size sends its parameters with a single PutObject
-request as given. `put` sets `ContentType` from the file extension unless the call or
-the filesystem gives one.
+`pipe` of data up to the block size outside a transaction sends a single PutObject
+request with the `s3_additional_kwargs` that PutObject accepts and its keyword arguments
+as given, except that `mode="create"` sends `IfNoneMatch="*"`, and that the `Bucket` and
+`Key` of the path, and the data after any compression as `Body` unless it is empty,
+replace keyword arguments of the same names. `put` sets `ContentType` from the file extension unless the call or the
+filesystem gives one.
 
 The parameters in the `s3_additional_kwargs` argument of `S3FileSystem` that authorize
 the access to the objects, `RequestPayer`, `ExpectedBucketOwner`, and the `SSECustomer*`
@@ -396,6 +404,7 @@ writes is: a call that asks for another encryption with `ServerSideEncryption` s
 which S3 rejects. `sign` signs only the parameters given to it.
 
 ```python
+sse_c = {"SSECustomerAlgorithm": "AES256", "SSECustomerKey": YOUR_32_BYTE_KEY}
 fs = S3FileSystem(s3_additional_kwargs={"RequestPayer": "requester", **sse_c})
 data = fs.cat_file("s3://YOUR_S3_BUCKET/path/to/encrypted.csv")
 ```
@@ -441,9 +450,9 @@ fs.cp_file(
 
 A file opened for reading sends its reads on the condition of the ETag looked up when it
 was opened (`IfMatch`), so reading an object replaced since raises `OSError`; an
-`IfMatch` given to `open` is sent instead. A file that fsspec reopens, such as an
-unpickled file, keeps the request parameters of the file, including the
-`SSECustomerKey` of an SSE-C object, and this condition. `metadata()`, `getxattr()`,
+`IfMatch` given to `open` is sent instead. An unpickled file is reopened as a file of
+the same class, with the same `max_workers`, and keeps the request parameters of the
+file, including the `SSECustomerKey` of an SSE-C object, and this condition. `metadata()`, `getxattr()`,
 `url()`, and `setxattr()` of a file send its lookup parameters; `setxattr()` sends them
 also under the names of the copy source. In an append, the existing object is read when
 the file is opened, or copied as parts when its upload starts, on the condition of the
@@ -481,7 +490,10 @@ The common ones are:
   the current one is consumed.
 
 The block size is the `block_size` argument of `open` or the filesystem's
-`default_block_size` (5 MiB by default). Options of the cache, such as `maxblocks`, are
+`default_block_size` (5 MiB by default). With a block size that is not positive, each
+range that the cache requests is read in one request, and `"bytes"` and `"readahead"`
+read nothing beyond each read; `"blockcache"`, `"mmap"`, and `"background"` need a
+positive block size. Options of the cache, such as `maxblocks`, are
 given in the `cache_options` argument of `open`. See
 [Read Buffering](https://filesystem-spec.readthedocs.io/en/latest/api.html#read-buffering)
 in the fsspec documentation for the other cache types.
@@ -913,7 +925,7 @@ create a directory bucket, pass its `Location` and `Bucket` in
 ### Multipart writer
 
 `S3MultipartWriter` provides synchronous multipart requests and part planning without fsspec.
-It is the writer used by `S3File`; applications can also construct it on an `S3Core`.
+It plans and sends the parts of the write session of `S3File` and `AioS3StreamedFile`; applications can also construct it on an `S3Core`.
 The constructor validates the destination and block size without sending a request.
 The caller owns the buffer and executor, collects part results in number order, and waits for running requests before completing or aborting.
 Serialize initiation and finalization; part requests can run in parallel after initiation.
@@ -961,7 +973,7 @@ An additional interruption outside that wait can stop cleanup; once the upload i
 An abort failure retains the upload identity for `discard()` to retry.
 An abort answered with `NoSuchUpload` discards the write, since the upload no longer exists; after a completion that took effect although it failed, such as one whose response was lost, the object holds the written data.
 A failed multipart `commit()` also closes the file without its buffered data and aborts the upload; a later `commit()` raises `S3MultipartStateError`.
-Cancelling an async buffered write through `asyncio.to_thread` still allows its writer thread to finish.
+Cancelling a `write()` of a file from `open_async()` while it waits to submit a part closes the file without committing and aborts its multipart upload after the running part requests finish; a commit that `close()` or `flush(force=True)` has already queued still completes.
 
 ### Multipart requests
 
@@ -1024,8 +1036,9 @@ destination is named after its key.
 A source may also be an `S3Path`, as the filesystems pass the keys that their listings
 return. It names its bucket and key as they are, also a key that ends in what looks
 like a version ID query, such as `a/x?versionId=null`, and its destination is named
-after that key. `s3_copy_pairs()` pairs the sources as `copy_pairs()` does, and returns
-the S3 destination of an `S3Path` source as an `S3Path`. `conflict_candidates()` returns
+after that key. `s3_copy_pairs()` pairs the sources as `copy_pairs()` does, leaves out
+the bucket that the sources of a recursive copy expand to, and returns the S3
+destination of an `S3Path` source as an `S3Path`. `conflict_candidates()` returns
 the candidates of `S3Path` sources as `S3Path` objects, and `missing` accepts them.
 
 A pairing is a frozen dataclass of `path1`, `path2`, `recursive` and `maxdepth`, and
