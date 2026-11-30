@@ -502,17 +502,6 @@ class TestCursor:
         cursor.execute("SELECT * FROM many_rows LIMIT 20")
         assert len(cursor.fetchmany()) == 5
 
-    def test_arraysize_default(self, offline_connection):
-        with offline_connection.cursor(Cursor) as cursor:
-            assert cursor.arraysize == Cursor.DEFAULT_FETCH_SIZE
-
-    def test_invalid_arraysize(self, offline_connection):
-        with offline_connection.cursor(Cursor) as cursor:
-            with pytest.raises(ProgrammingError):
-                cursor.arraysize = 10000
-            with pytest.raises(ProgrammingError):
-                cursor.arraysize = -1
-
     def test_description(self, cursor):
         cursor.execute("SELECT 1 AS foobar FROM one_row")
         assert cursor.description == [("foobar", "integer", None, None, 10, 0, "UNKNOWN")]

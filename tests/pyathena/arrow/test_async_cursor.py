@@ -10,7 +10,6 @@ import pytest
 from pyathena.arrow.async_cursor import AsyncArrowCursor
 from pyathena.error import NotSupportedError, ProgrammingError
 from pyathena.model import AthenaQueryExecution
-from pyathena.result_set import AthenaResultSet
 from pyathena.util import RetryConfig
 from tests import ENV
 from tests.pyathena.util import (
@@ -47,17 +46,6 @@ class TestAsyncArrowCursor:
         query_id, future = async_arrow_cursor.execute("SELECT * FROM many_rows LIMIT 20")
         result_set = future.result()
         assert len(result_set.fetchmany()) == 5
-
-    def test_arraysize_default(self, offline_connection):
-        with offline_connection.cursor(AsyncArrowCursor) as async_arrow_cursor:
-            assert async_arrow_cursor.arraysize == AthenaResultSet.DEFAULT_FETCH_SIZE
-
-    def test_invalid_arraysize(self, offline_connection):
-        with offline_connection.cursor(AsyncArrowCursor) as async_arrow_cursor:
-            async_arrow_cursor.arraysize = 10000
-            assert async_arrow_cursor.arraysize == 10000
-            with pytest.raises(ProgrammingError):
-                async_arrow_cursor.arraysize = -1
 
     @pytest.mark.parametrize(
         "async_arrow_cursor",

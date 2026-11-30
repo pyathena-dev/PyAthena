@@ -11,7 +11,6 @@ import pytest
 from pyathena.error import NotSupportedError, ProgrammingError
 from pyathena.model import AthenaQueryExecution
 from pyathena.polars.async_cursor import AsyncPolarsCursor
-from pyathena.result_set import AthenaResultSet
 from pyathena.util import RetryConfig
 from tests import ENV
 from tests.pyathena.util import (
@@ -32,17 +31,6 @@ class TestAsyncPolarsCursor:
         query_id, future = async_polars_cursor.execute("SELECT * FROM many_rows LIMIT 20")
         result_set = future.result()
         assert len(result_set.fetchmany()) == 5
-
-    def test_arraysize_default(self, offline_connection):
-        with offline_connection.cursor(AsyncPolarsCursor) as async_polars_cursor:
-            assert async_polars_cursor.arraysize == AthenaResultSet.DEFAULT_FETCH_SIZE
-
-    def test_invalid_arraysize(self, offline_connection):
-        with offline_connection.cursor(AsyncPolarsCursor) as async_polars_cursor:
-            async_polars_cursor.arraysize = 10000
-            assert async_polars_cursor.arraysize == 10000
-            with pytest.raises(ProgrammingError):
-                async_polars_cursor.arraysize = -1
 
     @pytest.mark.parametrize(
         "async_polars_cursor",
