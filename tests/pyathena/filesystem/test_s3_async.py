@@ -2902,7 +2902,8 @@ class TestAioS3FileSystem:
         # coroutine behind; the aio batches used to create the coroutines of
         # every object up front, and those that never ran warned "coroutine
         # ... was never awaited".
-        count, max_workers = 4, 4
+        # Fewer workers than objects, so that -1 is bounded by max_workers.
+        count, max_workers = 4, 3
         window = max_workers if batch_size == -1 else batch_size
         request = self.BATCH_REQUESTS[operation]
         for i in range(count):
@@ -3026,6 +3027,96 @@ class TestAioS3FileSystem:
         with pytest.raises(asyncio.CancelledError):
             await await_bounded(task)
         assert ended == ["bucket/b"]
+
+    @pytest.mark.asyncio
+    async def test_batch_second_cancellation_stops_wait(self):
+        # GH-1456: a second cancellation of a batch stops its wait for the
+        # running calls, and the error that such a call raises when it ends
+        # later is retrieved, so that asyncio does not report it as never
+        # retrieved.
+        fs = AioS3FileSystem(client=mock_client(), skip_instance_cache=True)
+        started, stopping, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+        async def pipe_file(path, value, **kwargs):
+            started.set()
+            try:
+                await asyncio.sleep(EVENT_TIMEOUT)
+            except asyncio.CancelledError:
+                stopping.set()
+                await release.wait()
+                raise ValueError("cleanup failed") from None
+
+        fs._pipe_file = pipe_file
+        loop = asyncio.get_running_loop()
+        reported = []
+        loop.set_exception_handler(lambda _, context: reported.append(context))
+        try:
+            task = asyncio.ensure_future(fs._pipe({"s3://bucket/a": b"a"}))
+            await await_bounded(started.wait())
+            (call,) = asyncio.all_tasks() - {asyncio.current_task(), task}
+            task.cancel()
+            await await_bounded(stopping.wait())
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await await_bounded(task)
+            assert not call.done()
+            release.set()
+            await wait_until(call.done)
+            del call
+            gc.collect()
+            await asyncio.sleep(0)
+        finally:
+            loop.set_exception_handler(None)
+        assert reported == []
+
+    @pytest.mark.asyncio
+    @pytest.mark.skipif(
+        not hasattr(asyncio, "eager_task_factory"), reason="eager tasks need Python 3.12"
+    )
+    async def test_batch_failure_with_eager_tasks(self):
+        # GH-1456: with an eager task factory, a call that fails as its task
+        # is created starts no further call.
+        fs = AioS3FileSystem(client=mock_client(), skip_instance_cache=True)
+        reads = []
+
+        async def cat_file(path, start=None, end=None, **kwargs):
+            reads.append(path)
+            raise PermissionError(path)
+
+        fs._cat_file = cat_file
+        loop = asyncio.get_running_loop()
+        factory = loop.get_task_factory()
+        loop.set_task_factory(asyncio.eager_task_factory)
+        try:
+            with pytest.raises(PermissionError):
+                await fs._cat_ranges(["bucket/a", "bucket/b"], 0, 1, on_error="raise", batch_size=2)
+        finally:
+            loop.set_task_factory(factory)
+        assert reads == ["bucket/a"]
+
+    @pytest.mark.asyncio
+    async def test_transfer_arguments_reach_the_calls(self, tmp_path):
+        # GH-1456: keyword arguments of _put() named as the internal
+        # arguments of its batch reach each upload, and _pipe() passes a
+        # single path to _pipe_file() as it is given, as fsspec's _pipe()
+        # does.
+        fs = AioS3FileSystem(client=mock_client(), skip_instance_cache=True)
+        calls = []
+
+        async def put_file(lpath, rpath, **kwargs):
+            calls.append(kwargs)
+
+        async def pipe_file(path, value, **kwargs):
+            calls.append(path)
+
+        fs._put_file = put_file
+        fs._pipe_file = pipe_file
+        (tmp_path / "a").write_bytes(b"a")
+        await fs._put(str(tmp_path / "a"), "s3://bucket/a", limit=1, pairs="x")
+        await fs._pipe("s3://bucket/b", b"b")
+        assert calls[0]["limit"] == 1
+        assert calls[0]["pairs"] == "x"
+        assert calls[1] == "s3://bucket/b"
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(

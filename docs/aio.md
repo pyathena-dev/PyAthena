@@ -388,9 +388,9 @@ reads, and each upload of `_put()`, write of `_pipe()`, and copy of `_copy()` an
 `_mv()` as many parts or part copies; a smaller `max_workers` given to the method is
 kept. `n` is the number of paired paths, or the batch size when it is smaller. For
 `_put()`, `n` counts the local files only.
-As with `S3FileSystem.cat()`, `_cat()` of a single path that is not expanded raises the
-error of its read whatever `on_error` is; a list of one path returns a dictionary that
-holds the error with `on_error="return"`.
+As with `S3FileSystem.cat()`, `_cat()` of a single path whose expansion names only that
+path raises the error of its read whatever `on_error` is; a list of one path returns a
+dictionary that holds the error with `on_error="return"`.
 Pairs of `_get()`, `_put()`, `_copy()`, and `_pipe()` whose result would depend on the
 order of the transfers raise `ValueError` before anything is transferred, as with
 `S3FileSystem` (see {ref}`filesystem`), and `_get()` with `outfile` writes the objects

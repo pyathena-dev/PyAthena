@@ -726,10 +726,11 @@ class AioS3FileSystem(AsyncFileSystem):
         The coroutine form of :meth:`S3FileSystem._run_batch`. At most
         ``concurrency`` tasks run at once, and the coroutine of an item is
         created only when its task starts, so that a batch that stops leaves
-        no coroutine unawaited. The first failure that counts, in the order
-        the tasks end, starts no further task, cancels the running ones once,
-        and is raised once they have ended. A task that is cancelled other
-        than by the batch fails with ``asyncio.CancelledError``, and a stop,
+        no coroutine unawaited. The first failure that counts starts no
+        further task, cancels the running ones once, and is raised once they
+        have ended; of the tasks that the batch sees end together, the first
+        in the order of the items. A task that is cancelled other than by the
+        batch fails with its ``asyncio.CancelledError``, and a stop,
         ``concurrent.futures.CancelledError``, always counts, as in
         :meth:`S3FileSystem._run_batch`.
 
@@ -738,8 +739,8 @@ class AioS3FileSystem(AsyncFileSystem):
         with ``asyncio.run()`` cancels every task, so that their own waits
         are not stopped, and is raised once they have ended. A cancellation
         during the wait after a failure is raised in its place once the
-        tasks have ended; a repeated cancellation stops the wait. The
-        outcomes are dropped when the batch fails, so that the error does
+        tasks have ended. A second cancellation of the batch stops the wait.
+        The outcomes are dropped when the batch fails, so that the error does
         not keep them, such as the bodies of reads.
 
         Args:
@@ -753,10 +754,6 @@ class AioS3FileSystem(AsyncFileSystem):
         Returns:
             The outcomes of the items, in their order, with no failure.
         """
-        current = asyncio.current_task()
-        # The cancellations of the calling task before the batch, which a
-        # caller may have handled without uncancel().
-        baseline = current.cancelling() if current is not None else 0
 
         def retrieve(task: asyncio.Task[T]) -> None:
             """Retrieve the error of an ended task, so that asyncio does not log it.
@@ -767,22 +764,48 @@ class AioS3FileSystem(AsyncFileSystem):
             if not task.cancelled():
                 task.exception()
 
+        def stop(tasks: list[asyncio.Task[T]]) -> None:
+            """Cancel the tasks of a failed or cancelled batch that are not already being cancelled.
+
+            Their errors are retrieved when they end, also if the batch no
+            longer waits for them. The loop runs in this frame, which the
+            error of the batch does not keep.
+
+            Args:
+                tasks: The tasks.
+            """
+            for task in tasks:
+                task.add_done_callback(retrieve)
+                if not task.done() and not task.cancelling():
+                    task.cancel()
+
         outcomes: list[Any] = [None] * len(items)
         running: dict[asyncio.Task[T], int] = {}
         done: set[asyncio.Task[T]] = set()
         task: asyncio.Task[T] | None = None
         error: BaseException | None = None
+        # The cancellations of the batch itself.
+        cancellations = 0
         index = 0
         try:
             while running or index < len(items):
                 while index < len(items) and len(running) < concurrency:
-                    running[asyncio.ensure_future(fn(items[index]))] = index
+                    task = asyncio.ensure_future(fn(items[index]))
+                    running[task] = index
                     index += 1
-                done, _ = await asyncio.wait(running, return_when=asyncio.FIRST_COMPLETED)
-                # In the order of the items, for tasks that ended together.
+                    if task.done():
+                        # Ended as it was created, as with an eager task
+                        # factory: taken before another task starts.
+                        break
+                try:
+                    done, _ = await asyncio.wait(running, return_when=asyncio.FIRST_COMPLETED)
+                except asyncio.CancelledError:
+                    cancellations += 1
+                    raise
                 for task in sorted(done, key=running.__getitem__):
                     if task.cancelled():
-                        raise asyncio.CancelledError(f"A task of the batch was cancelled: {task}")
+                        # Raises the cancellation of the task, with its message.
+                        task.result()
                     error = task.exception()
                     if error is not None and (
                         not isinstance(error, Exception)
@@ -800,19 +823,15 @@ class AioS3FileSystem(AsyncFileSystem):
             running.clear()
             done = set()
             task = error = None
-            # The tasks that have not ended are cancelled, unless they are
-            # already being cancelled, and waited for.
-            for pending_task in tasks:
-                pending_task.add_done_callback(retrieve)
-                if not pending_task.done() and not pending_task.cancelling():
-                    pending_task.cancel()
+            stop(tasks)
             cancelled: asyncio.CancelledError | None = None
             try:
                 while pending := [t for t in tasks if not t.done()]:
                     try:
                         await asyncio.wait(pending)
                     except asyncio.CancelledError as e:
-                        if current is None or current.cancelling() > baseline + 1:
+                        cancellations += 1
+                        if cancellations > 1:
                             raise
                         cancelled = e
             finally:
@@ -1186,6 +1205,7 @@ class AioS3FileSystem(AsyncFileSystem):
         pairs: list[tuple[Any, Any]],
         callback: Any,
         limit: int,
+        /,
         **kwargs,
     ) -> list[Any]:
         """Run the transfers of ``_get()`` and ``_put()`` as fsspec does.
@@ -1206,7 +1226,8 @@ class AioS3FileSystem(AsyncFileSystem):
             callback: Progress callback.
             limit: The number of transfers to run at once, if there are as
                 many.
-            **kwargs: Passed to the transfers.
+            **kwargs: Passed to the transfers, also those named as the
+                other arguments.
 
         Returns:
             The results of the transfers, as fsspec's ``_get()`` and ``_put()``
@@ -1294,7 +1315,10 @@ class AioS3FileSystem(AsyncFileSystem):
                 request.
         """
         limit = self._sync_fs._batch_limit(batch_size)
-        items, _ = self._sync_fs._pipe_items(path, value)
+        items, mapping = self._sync_fs._pipe_items(path, value)
+        if not mapping:
+            # As fsspec's _pipe() passes it, with its protocol.
+            items = [(stringify_path(path), value)]
         concurrency = min(limit, len(items))
         pipe_kwargs = self._sync_fs._batch_kwargs(concurrency, kwargs)
 
@@ -1338,8 +1362,8 @@ class AioS3FileSystem(AsyncFileSystem):
             their bytes, which holds the error of a failed read with
             ``on_error="return"`` and leaves out its path with ``"omit"``.
             As in :meth:`S3FileSystem.cat`, the error of the read of a single
-            path that is not expanded is raised whatever ``on_error`` is;
-            pass ``[path]`` for a dictionary.
+            path whose expansion names only that path is raised whatever
+            ``on_error`` is; pass ``[path]`` for a dictionary.
 
         Raises:
             ValueError: If ``batch_size`` is neither positive, -1, nor None,

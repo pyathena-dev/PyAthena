@@ -134,8 +134,9 @@ As with fsspec's `AsyncFileSystem`, the mapping of `pipe` may be any object othe
 string with an `items()` method, such as a `dict` or a `types.MappingProxyType`, and the
 starts and ends of `cat_ranges` may be lists, tuples, or other sequences with one offset
 per path, or one offset for all of them.
-`cat` of a single path that is not expanded returns its bytes and raises the error of its
-read whatever `on_error` is; a list of one path, or a pattern, returns a dict.
+`cat` of a single path whose expansion names only that path returns its bytes and raises
+the error of its read whatever `on_error` is; otherwise, such as for a list of one path,
+it returns a dict.
 
 When a transfer fails, no further transfer starts, the retries of the running ones stop,
 and the error is raised once they have ended. A running multipart upload or copy sends
