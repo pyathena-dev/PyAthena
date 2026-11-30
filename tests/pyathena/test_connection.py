@@ -7,16 +7,13 @@
 
 import contextlib
 import inspect
-import re
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from inspect import signature
 from typing import Any
 from unittest.mock import MagicMock, patch
-from urllib.parse import parse_qsl
 
-import botocore.session
 import pytest
 from botocore.awsrequest import AWSResponse
 from botocore.config import Config
@@ -51,8 +48,11 @@ from pyathena.util import RetryConfig
 from tests.pyathena.util import (
     EVENT_TIMEOUT,
     RawBody,
+    STSResponder,
     answered_requests,
     placeholder_connection,
+    record_client_arguments,
+    signing_access_key,
 )
 
 # Cursors whose arraysize is the GetQueryResults page size, capped at 1000.
@@ -151,65 +151,6 @@ class RecordingCursor(Cursor):
     def __init__(self, custom_option: Any = None, **kwargs: Any) -> None:
         self.kwargs = {**kwargs, "custom_option": custom_option}
         super().__init__(**kwargs)
-
-
-def _sts_credentials(access_key_id: str, expiration: datetime) -> tuple[str, datetime]:
-    """Describe the credentials of an STS response.
-
-    Args:
-        access_key_id: The access key ID.
-        expiration: The expiration time.
-
-    Returns:
-        The access key ID and the expiration time.
-    """
-    return access_key_id, expiration
-
-
-class _STSResponder:
-    """Answer the STS requests of a botocore session with the given credentials, in order."""
-
-    def __init__(self, credentials: list[tuple[str, datetime]]) -> None:
-        """Register the responder on a new botocore session.
-
-        Args:
-            credentials: The access key ID and expiration of each response.
-        """
-        self._credentials = iter(credentials)
-        #: The parameters of each request, by name.
-        self.requests: list[dict[str, str]] = []
-        #: The access key ID that signed each request.
-        self.signed_with: list[str] = []
-        self.botocore_session = botocore.session.Session()
-        self.botocore_session.register("before-send.sts", self._send)
-
-    def _send(self, request: Any, **_: Any) -> AWSResponse:
-        """Record the request and answer it with the next credentials.
-
-        Args:
-            request: The prepared STS request.
-            **_: The other event arguments.
-
-        Returns:
-            The STS response.
-        """
-        body = request.body.decode() if isinstance(request.body, bytes) else request.body
-        params = dict(parse_qsl(body))
-        self.requests.append(params)
-        authorization = request.headers["Authorization"].decode()
-        self.signed_with.append(re.search(r"Credential=([^/]+)/", authorization).group(1))
-        access_key_id, expiration = next(self._credentials)
-        action = params["Action"]
-        xml = (
-            f'<{action}Response xmlns="https://sts.amazonaws.com/doc/2011-06-15/">'
-            f"<{action}Result><Credentials>"
-            f"<AccessKeyId>{access_key_id}</AccessKeyId>"
-            "<SecretAccessKey>secret_key</SecretAccessKey>"
-            "<SessionToken>session_token</SessionToken>"
-            f"<Expiration>{expiration.strftime('%Y-%m-%dT%H:%M:%SZ')}</Expiration>"
-            f"</Credentials></{action}Result></{action}Response>"
-        )
-        return AWSResponse(request.url, 200, {}, RawBody(xml.encode()))
 
 
 def _open_cursor(conn: Connection[Any], cursor_class: type[Any], **kwargs: Any) -> Any:
@@ -530,33 +471,39 @@ class TestConnection:
         ],
         ids=["role_arn", "serial_number", "role_arn_with_mfa"],
     )
-    def test_sts_credentials_refreshed(self, isolated_aws_config, monkeypatch, kwargs, prompts):
+    def test_sts_credentials_refreshed(self, offline_aws_config, monkeypatch, kwargs, prompts):
         # GH-1343: the STS credentials were stored as static keys, so every client
         # of a long-lived connection failed with ExpiredToken after duration_seconds.
         now = datetime.now(UTC)
-        sts = _STSResponder(
+        sts = STSResponder(
             [
-                # Expire within botocore's mandatory refresh window.
-                _sts_credentials("ASIAEXPIRING", now + timedelta(minutes=1)),
-                _sts_credentials("ASIAREFRESHED", now + timedelta(hours=1)),
+                # Expire within the mandatory refresh window, 5 minutes for a
+                # duration of 1800 seconds.
+                ("ASIAEXPIRING", now + timedelta(minutes=1)),
+                ("ASIAREFRESHED", now + timedelta(hours=1)),
             ]
         )
         codes = iter(["111111", "222222"])
         monkeypatch.setattr("builtins.input", lambda _: next(codes))
         signed_with = []
 
-        def send(request, **_):
-            authorization = request.headers["Authorization"].decode()
-            signed_with.append(re.search(r"Credential=([^/]+)/", authorization).group(1))
-            # Athena answers in JSON, S3 in XML.
-            body = b"{}" if "athena" in request.url else b"<ListAllMyBucketsResult/>"
-            return AWSResponse(request.url, 200, {}, RawBody(body))
+        def responder(body):
+            def send(request, **_):
+                signed_with.append(signing_access_key(request))
+                return AWSResponse(request.url, 200, {}, RawBody(body))
+
+            return send
 
         with contextlib.closing(
-            placeholder_connection(botocore_session=sts.botocore_session, **kwargs)
+            placeholder_connection(
+                botocore_session=sts.botocore_session, duration_seconds=1800, **kwargs
+            )
         ) as conn:
-            for client in (conn.client, conn.s3_client):
-                client.meta.events.register("before-send", send)
+            # Athena answers in JSON, S3 in XML.
+            conn.client.meta.events.register("before-send", responder(b"{}"))
+            conn.s3_client.meta.events.register(
+                "before-send", responder(b"<ListAllMyBucketsResult/>")
+            )
             conn.client.list_work_groups()
             conn.s3_client.list_buckets()
 
@@ -565,6 +512,8 @@ class TestConnection:
         assert sts.signed_with == ["access_key", "access_key"]
         action = "AssumeRole" if "role_arn" in kwargs else "GetSessionToken"
         assert [r["Action"] for r in sts.requests] == [action, action]
+        # The refresh asks for the same duration as the first request.
+        assert [r["DurationSeconds"] for r in sts.requests] == ["1800", "1800"]
         if prompts:
             # Each request prompts for a new MFA code.
             assert [r["TokenCode"] for r in sts.requests] == ["111111", "222222"]
@@ -582,15 +531,15 @@ class TestConnection:
         ids=["role_arn", "serial_number"],
     )
     def test_sts_credentials_advisory_refresh(
-        self, isolated_aws_config, monkeypatch, kwargs, requests
+        self, offline_aws_config, monkeypatch, kwargs, requests
     ):
         now = datetime.now(UTC)
-        sts = _STSResponder(
+        sts = STSResponder(
             [
                 # Within the advisory refresh window of a duration of an hour (15
                 # minutes), but not within the mandatory one (10 minutes).
-                _sts_credentials("ASIAADVISORY", now + timedelta(minutes=12)),
-                _sts_credentials("ASIAREFRESHED", now + timedelta(hours=1)),
+                ("ASIAADVISORY", now + timedelta(minutes=12)),
+                ("ASIAREFRESHED", now + timedelta(hours=1)),
             ]
         )
         monkeypatch.setattr("builtins.input", lambda _: "123456")
@@ -600,6 +549,8 @@ class TestConnection:
             conn.session.get_credentials().get_frozen_credentials()
 
         assert len(sts.requests) == requests
+        # The duration defaults to an hour.
+        assert all(r["DurationSeconds"] == "3600" for r in sts.requests)
 
     def test_close_closes_built_clients(self):
         conn = placeholder_connection()
@@ -624,10 +575,10 @@ class TestConnection:
         glue_close.assert_called_once_with()
         s3_close.assert_called_once_with()
 
-    def test_close_closes_sts_client(self, isolated_aws_config):
+    def test_close_closes_sts_client(self, offline_aws_config):
         # GH-1343: the STS client that refreshes the credentials of role_arn is
         # closed with the connection.
-        sts = _STSResponder([_sts_credentials("ASIAROLE", datetime.now(UTC) + timedelta(hours=1))])
+        sts = STSResponder()
         conn = placeholder_connection(
             role_arn="arn:aws:iam::123456789012:role/role", botocore_session=sts.botocore_session
         )
@@ -635,6 +586,25 @@ class TestConnection:
             conn.close()
 
         sts_close.assert_called_once_with()
+
+    def test_client_arguments_reach_connection_clients(self, offline_aws_config, monkeypatch):
+        sts = STSResponder()
+        created = record_client_arguments(monkeypatch, "verify", "use_ssl")
+        with contextlib.closing(
+            placeholder_connection(
+                role_arn="arn:aws:iam::123456789012:role/role",
+                botocore_session=sts.botocore_session,
+                verify="/path/to/ca.pem",
+                use_ssl=False,
+            )
+        ) as conn:
+            # The S3 and Glue clients are created on first use.
+            conn.s3_client  # noqa: B018
+            conn._glue.client  # noqa: B018
+
+        expected = {"verify": "/path/to/ca.pem", "use_ssl": False}
+        assert {"sts", "athena", "s3", "glue"} <= created.keys()
+        assert created == {name: [expected] * len(calls) for name, calls in created.items()}
 
     def test_internal_cursor_leaves_out_default_cursor_options(self):
         cursor_kwargs = {
