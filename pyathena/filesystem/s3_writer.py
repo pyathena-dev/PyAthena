@@ -446,16 +446,16 @@ class _S3WriteSession:
 
     @property
     def commit_attempts(self) -> int:
-        """The number of the requests that commit the write and have started to be sent.
+        """The number of the commit requests that have started to be sent.
 
         A request is the PutObject of :meth:`put` or the
-        CompleteMultipartUpload of :meth:`complete`, counted right before it
-        is sent, whatever its outcome: a failed or interrupted request may
-        still have committed the write. A commit that is refused, stopped, or
-        ended by a failed part before its request is not counted, nor one
-        that returns the result of an earlier successful commit. A caller
-        compares the number before and after a commit to tell whether that
-        commit sent its request.
+        CompleteMultipartUpload of :meth:`complete`, counted right before the
+        call that sends it, whatever its outcome: a failed or interrupted
+        request may still have committed the write, and one that botocore
+        rejects before sending it is counted too. A commit that is refused,
+        stopped, or ended by a failed part before its request is not
+        counted, nor one that returns the result of an earlier successful
+        commit.
         """
         return self._commit_attempts
 
