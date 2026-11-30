@@ -3189,11 +3189,13 @@ class TestAioS3FileSystem:
     @pytest.mark.skipif(
         not hasattr(asyncio, "eager_task_factory"), reason="eager tasks need Python 3.12"
     )
-    async def test_batch_cancelled_by_callback_with_eager_tasks(self, tmp_path):
+    @pytest.mark.parametrize("running", [False, True])
+    async def test_batch_cancelled_by_callback_with_eager_tasks(self, tmp_path, running):
         # GH-1456: with an eager task factory, a cancellation of the batch that
         # a callback requests as a transfer ends is delivered before another
-        # transfer starts, and counts as the first cancellation of the batch:
-        # it waits for a running transfer, and a second cancellation stops
+        # transfer starts, with one transfer at a time or with another still
+        # running. It counts as the first cancellation of the batch: the
+        # batch waits for a running transfer, and a second cancellation stops
         # that wait.
         fs = AioS3FileSystem(client=mock_client(), skip_instance_cache=True)
         batches, uploads = [], []
@@ -3201,7 +3203,7 @@ class TestAioS3FileSystem:
 
         async def put_file(lpath, rpath, **kwargs):
             uploads.append(rpath)
-            if rpath.endswith("/a"):
+            if running and rpath.endswith("/a"):
                 try:
                     await asyncio.sleep(EVENT_TIMEOUT)
                 except asyncio.CancelledError:
@@ -3211,8 +3213,11 @@ class TestAioS3FileSystem:
 
         class Cancelling(Callback):
             def relative_update(self, inc=1):
-                if not stopping.is_set():
+                if not self.size_cancelled:
+                    self.size_cancelled = True
                     batches[0].cancel()
+
+            size_cancelled = False
 
         async def batch():
             batches.append(asyncio.current_task())
@@ -3220,7 +3225,7 @@ class TestAioS3FileSystem:
                 [str(tmp_path / name) for name in ("a", "b", "c")],
                 [f"s3://bucket/{name}" for name in ("a", "b", "c")],
                 callback=Cancelling(),
-                batch_size=2,
+                batch_size=2 if running else 1,
             )
 
         fs._put_file = put_file
@@ -3233,14 +3238,15 @@ class TestAioS3FileSystem:
         loop.set_task_factory(asyncio.eager_task_factory)
         try:
             task = loop.create_task(batch())
-            await await_bounded(stopping.wait())
-            assert task.cancel()
+            if running:
+                await await_bounded(stopping.wait())
+                assert task.cancel()
             with pytest.raises(asyncio.CancelledError):
                 await await_bounded(task)
         finally:
             release.set()
             loop.set_task_factory(factory)
-        assert uploads == ["bucket/a", "bucket/b"]
+        assert uploads == (["bucket/a", "bucket/b"] if running else ["bucket/a"])
 
     @pytest.mark.asyncio
     async def test_transfer_arguments_reach_the_calls(self, tmp_path):
