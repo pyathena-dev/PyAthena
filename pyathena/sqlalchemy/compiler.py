@@ -1248,8 +1248,8 @@ class AthenaStatementCompiler(SQLCompiler):
                 suffix = self.get_render_as_alias_suffix(
                     SQLCompiler.visit_alias(self, table, ashint=True)
                 )
-                if sqltext.endswith(suffix):
-                    prefix = sqltext[: len(sqltext) - len(suffix)]
+                prefix = sqltext.removesuffix(suffix)
+                if prefix != sqltext:
                     return super().format_from_hint_text(prefix, table, hint, iscrud) + suffix
         return super().format_from_hint_text(sqltext, table, hint, iscrud)
 
