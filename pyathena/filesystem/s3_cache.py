@@ -16,6 +16,7 @@ import weakref
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any, ClassVar, cast
 
+from pyathena.filesystem.s3_object import S3ObjectType
 from pyathena.filesystem.s3_path import S3Path
 
 if TYPE_CHECKING:
@@ -52,10 +53,13 @@ class S3ListingCache:
     - the lookups made with lookup request parameters under
       ``(lookup key, "lookups")``, each with the time at which it was cached.
 
-    The ``use_listings_cache``, ``listings_expiry_time`` and ``max_paths`` of
-    the ``DirCache`` apply. The cache returns the stored entries without
-    copying them, so callers must not change them, and copy those that they
-    return.
+    The ``use_listings_cache`` and ``listings_expiry_time`` of the
+    ``DirCache`` apply. With ``max_paths``, an entry stays usable while it is
+    among the ``max_paths`` + 1 entries that were stored or read last; only
+    the reads of stored entries count, so that a lookup of a path that is
+    not cached, or a scan of the entries of a bucket, does not push the
+    others out. The cache returns the stored entries without copying them,
+    so callers must not change them, and copy those that they return.
 
     The cache also keeps, outside the ``DirCache``, a weak reference to the
     current dictionary of lookups with parameters of each lookup key, and
@@ -98,6 +102,40 @@ class S3ListingCache:
         self._lookups: weakref.WeakValueDictionary[str | tuple[str, str, str], _Lookups] = (
             weakref.WeakValueDictionary()
         )
+
+    @staticmethod
+    def _stored(dircache: DirCache) -> dict[Any, Any]:
+        """Return the dictionary in which a ``DirCache`` stores its entries.
+
+        fsspec's ``DirCache`` passes each key that it reads, also an absent
+        one, and each key that ``__iter__`` lists, through the least recently
+        used set of ``max_paths``, so that reading an absent key, or listing
+        the keys, removes entries that were valid. This is the only place
+        that reads the dictionary itself, for the keys that are present.
+
+        Args:
+            dircache: The ``DirCache``.
+
+        Returns:
+            The entries of the ``DirCache`` by key, expired or not.
+        """
+        return cast("dict[Any, Any]", dircache._cache)  # type: ignore[attr-defined]
+
+    @classmethod
+    def _get(cls, dircache: DirCache, key: Any) -> Any:
+        """Get a ``DirCache`` entry, reading only a key that is stored.
+
+        Args:
+            dircache: The ``DirCache``.
+            key: The key of the entry.
+
+        Returns:
+            The entry, or None if it is not stored, has expired, or has left
+            the entries that ``max_paths`` keeps.
+        """
+        if key not in cls._stored(dircache):
+            return None
+        return dircache.get(key)
 
     @staticmethod
     def _parent_listing_key(path: S3Path) -> str | tuple[str, str]:
@@ -180,14 +218,13 @@ class S3ListingCache:
         dircache = self.dircache
         key = self._lookup_key(path)
         if not lookup_kwargs:
-            return cast("S3Object | None", dircache.get(key))
+            return cast("S3Object | None", self._get(dircache, key))
         lookups = self._current_lookups(dircache, key)
         cached = lookups.get(self._lookup_id(lookup_kwargs)) if lookups is not None else None
         if cached is None:
             return None
         cached_at, file = cached
-        expiry_time = dircache.listings_expiry_time
-        if expiry_time and time.time() - cached_at > expiry_time:
+        if self._expired(dircache, cached_at):
             # Caching the result of any parameters renews the dircache entry
             # of the path, so each result expires on its own.
             return None
@@ -199,7 +236,10 @@ class S3ListingCache:
         The ``"null"`` version is not cached: writes invalidate only the path
         without the version, and an overwrite replaces the ``"null"`` version
         of a bucket without versioning, so that version is looked up every
-        time.
+        time. Caching a result with parameters drops the results of the path
+        with other parameters that have expired, so that a path looked up
+        with ever new parameters, such as a rotated customer-provided key,
+        does not keep them.
 
         Args:
             path: The path of the bucket or the object as it was looked up,
@@ -223,10 +263,32 @@ class S3ListingCache:
             lookups = _Lookups()
             self._lookups[key] = lookups
         # Updated in place: a copy written back could replace a result that
-        # another thread has cached since for other parameters.
+        # another thread has cached since for other parameters. The results
+        # are listed with list(), which takes each one present when the
+        # listing starts, and a result that another thread caches meanwhile
+        # for the same parameters is newer, and is not dropped.
+        for lookup_id, cached in list(lookups.items()):
+            if self._expired(dircache, cached[0]):
+                with contextlib.suppress(KeyError):
+                    if lookups[lookup_id] is cached:
+                        del lookups[lookup_id]
         lookups[self._lookup_id(lookup_kwargs)] = (time.time(), file)
         # Set again so that the expiry time of the entry is renewed.
         dircache[(key, self.LOOKUPS_KEY)] = lookups
+
+    @staticmethod
+    def _expired(dircache: DirCache, cached_at: float) -> bool:
+        """Tell whether a lookup with parameters cached at a time has expired.
+
+        Args:
+            dircache: The ``DirCache`` whose ``listings_expiry_time`` applies.
+            cached_at: The time at which the result was cached.
+
+        Returns:
+            True if the ``listings_expiry_time`` has passed since then.
+        """
+        expiry_time = dircache.listings_expiry_time
+        return bool(expiry_time and time.time() - cached_at > expiry_time)
 
     def _current_lookups(
         self, dircache: DirCache, key: str | tuple[str, str, str]
@@ -243,7 +305,7 @@ class S3ListingCache:
             or None if there is none or it is not the current one, such as
             one that an invalidation removed and a lookup stored again.
         """
-        lookups = dircache.get((key, self.LOOKUPS_KEY))
+        lookups = self._get(dircache, (key, self.LOOKUPS_KEY))
         if lookups is None or self._lookups.get(key) is not lookups:
             return None
         return cast("_Lookups", lookups)
@@ -252,30 +314,42 @@ class S3ListingCache:
         """Remove the cached entries of a bucket or an object found missing.
 
         The lookups of the path are removed, with and without lookup
-        parameters. Unless the path has a version, the cached listing that
-        would hold it, the listing of its parent directory or the bucket
-        listing, is removed too if it still lists the path.
+        parameters, and for a bucket every entry cached below it, as
+        :meth:`evict_bucket` removes them. Unless the path has a version,
+        the cached listing that would hold it, the listing of its parent
+        directory or the bucket listing, is removed too if it still lists
+        the path. A bucket listing that does not list a missing bucket is
+        kept, since it lists only the buckets that the caller owns.
 
         Args:
             path: The path of the bucket or the object, with its version, if
                 any.
         """
-        self._evict_lookup(self._lookup_key(path))
+        if path.key:
+            self._evict_lookup(self._lookup_key(path))
+        else:
+            self._evict_entries_of(path.bucket)
         if path.version_id:
             return
         key = self._parent_listing_key(path)
-        files = self.dircache.get(key)
+        files = self._get(self.dircache, key)
         name = path.name
         if files and any(f.name == name for f in files):
             self._evict(key)
 
-    def evict_parent_listing(self, path: S3Path) -> None:
-        """Remove the cached listing that would hold a path.
+    def evict_listing_without_directory(self, path: S3Path) -> None:
+        """Remove the cached listing that would hold a directory found to exist, unless it lists it.
 
         Args:
-            path: The path of the bucket or the object.
+            path: The path of the directory.
         """
-        self._evict(self._parent_listing_key(path))
+        key = self._parent_listing_key(path)
+        files = self._get(self.dircache, key)
+        name = path.name
+        if files is not None and not any(
+            f.name == name and f.type == S3ObjectType.S3_OBJECT_TYPE_DIRECTORY for f in files
+        ):
+            self._evict(key)
 
     def get_buckets(self) -> list[S3Object] | None:
         """Get the cached bucket listing.
@@ -283,7 +357,7 @@ class S3ListingCache:
         Returns:
             The buckets, or None if the listing is not cached.
         """
-        return cast("list[S3Object] | None", self.dircache.get(""))
+        return cast("list[S3Object] | None", self._get(self.dircache, ""))
 
     def put_buckets(self, buckets: list[S3Object]) -> None:
         """Cache the bucket listing.
@@ -310,7 +384,17 @@ class S3ListingCache:
             bucket: The name of the bucket.
         """
         self.evict_buckets()
-        for key in list(self.dircache):
+        self._evict_entries_of(bucket)
+
+    def _evict_entries_of(self, bucket: str) -> None:
+        """Remove every cached entry of a bucket or below it, except the bucket listing.
+
+        Args:
+            bucket: The name of the bucket.
+        """
+        # The keys are listed with list(), which takes each key present when
+        # the listing starts.
+        for key in list(self._stored(self.dircache)):
             if self._in_bucket(key, bucket):
                 self._evict(key)
         # The current dictionaries of lookups with parameters, including
@@ -354,7 +438,7 @@ class S3ListingCache:
             The listed directories and files, or None if the listing is not
             cached.
         """
-        return cast("list[S3Object] | None", self.dircache.get((name, delimiter)))
+        return cast("list[S3Object] | None", self._get(self.dircache, (name, delimiter)))
 
     def put_listing(self, name: str, delimiter: str, files: list[S3Object]) -> None:
         """Cache the listing of a directory.
@@ -403,12 +487,13 @@ class S3ListingCache:
             FileNotFoundError: If a cached listing of the parent directory of
                 a key path does not contain the path.
         """
-        cache = self.dircache.get(self._lookup_key(path))
+        dircache = self.dircache
+        cache = self._get(dircache, self._lookup_key(path))
         if cache is not None:
             return cast("list[S3Object] | S3Object", cache)
         if path.version_id:
             return None
-        parent_cache = self.dircache.get(self._parent_listing_key(path))
+        parent_cache = self._get(dircache, self._parent_listing_key(path))
         if parent_cache is not None:
             name = path.name
             files = [f for f in parent_cache if f["name"] == name]
@@ -428,7 +513,8 @@ class S3ListingCache:
     def invalidate_path(self, name: str, trailing: int = 0) -> None:
         """Remove the cached entries of a path and of the directories above it.
 
-        The bucket listing is removed only by the root, ``""``. A path with a
+        The bucket listing is removed only by the root, ``""``, and the lookup
+        of a bucket only by the bucket path. A path with a
         version invalidates the lookup of the version, and also the object
         path without the version, because deleting or copying a version can
         change the current version of the object. It also invalidates the
@@ -468,7 +554,8 @@ class S3ListingCache:
         """Remove the cached entries of a written path and of the directories above it.
 
         A path with a version removes the lookup of that version, and then
-        the entries of its key.
+        the entries of its key. The lookup of the bucket is removed only for
+        the bucket itself, since writing an object does not change it.
 
         Args:
             path: The path of the bucket or the object.
@@ -482,16 +569,20 @@ class S3ListingCache:
 
         The names of the directories are cut at their last slash without
         parsing them, so that a directory named with a version ID query or
-        an empty segment is invalidated as it is listed.
+        an empty segment is invalidated as it is listed. The listings of the
+        bucket are removed, and its lookup only if the name is the bucket.
 
         Args:
             name: The name of the bucket, the directory or the object.
         """
+        given = name
         while name:
+            parent = name.rpartition("/")[0]
             self.evict_listing(name, "/")
             self.evict_listing(name, "")
-            self._evict_lookup(name)
-            name = name.rpartition("/")[0]
+            if parent or name == given:
+                self._evict_lookup(name)
+            name = parent
 
     def _evict_lookup(self, key: str | tuple[str, str, str]) -> None:
         """Remove the cached lookups under a lookup key, with and without parameters.

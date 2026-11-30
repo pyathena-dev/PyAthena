@@ -413,6 +413,32 @@ class TestAioS3FileSystem:
         assert not await fs._exists("s3://bucket/src")
 
     @pytest.mark.asyncio
+    async def test_cp_file_missing_destination_bucket_evicts_it(self):
+        # GH-1492: see TestS3FileSystem.test_request_finding_bucket_missing_evicts_bucket.
+        fs = AioS3FileSystem(client=mock_client(), skip_instance_cache=True)
+        sync_fs = fs._sync_fs
+        cache = sync_fs._listing_cache
+        for path in (S3Path("src", "key"), S3Path("bucket", "other")):
+            cache.put_lookup(
+                path,
+                {},
+                S3Object(
+                    init={"ContentLength": 2},
+                    type=S3ObjectType.S3_OBJECT_TYPE_FILE,
+                    bucket=path.bucket,
+                    key=path.key,
+                ),
+            )
+        sync_fs.core.copy_object = mock.MagicMock(
+            side_effect=s3_client_error("NoSuchBucket", 404, bucket_name="bucket")
+        )
+
+        with pytest.raises(FileNotFoundError):
+            await fs._cp_file("s3://src/key", "s3://bucket/new")
+        assert cache.get_lookup(S3Path("bucket", "other"), {}) is None
+        assert cache.get_lookup(S3Path("src", "key"), {}) is not None
+
+    @pytest.mark.asyncio
     async def test_copy_object_with_multipart_upload_max_workers(self):
         # GH-1159: max_workers of the copy bounds its parallel part copies,
         # whatever the size of the default executor of the event loop, in
@@ -5212,6 +5238,21 @@ class TestAioS3StreamedFile:
             async with await fs.open_async("s3://bucket/key", "wb", block_size=block_size) as f:
                 await f.write(b"a" * (block_size + 1 if multipart else 2))
         assert (await fs._info("s3://bucket/key"))["size"] == 4
+
+    @pytest.mark.parametrize("multipart", [False, True])
+    @pytest.mark.asyncio
+    async def test_write_finding_bucket_missing_evicts_bucket(self, fs, multipart):
+        # GH-1492: see TestS3FileSystem.test_request_finding_bucket_missing_evicts_bucket.
+        core = fs._sync_fs.core
+        failing = core.create_multipart_upload if multipart else core.put_object
+        failing.side_effect = s3_client_error("NoSuchBucket", 404, bucket_name="bucket")
+        self._cache_file(fs, "other")
+        block_size = S3Core.MULTIPART_UPLOAD_MIN_PART_SIZE
+
+        with pytest.raises(FileNotFoundError):
+            async with await fs.open_async("s3://bucket/key", "wb", block_size=block_size) as f:
+                await f.write(b"a" * (block_size + 1 if multipart else 2))
+        assert fs._sync_fs._listing_cache.get_lookup(S3Path("bucket", "other"), {}) is None
 
     @pytest.mark.parametrize(
         ("code", "status"),

@@ -3062,10 +3062,12 @@ class AioS3StreamedFile(AbstractAsyncStreamedFile):
             return
         session = cast(_S3WriteSession, self._session)
         try:
-            session.start()
-            await self._wait_ready()
-            # Raises the failure of the creation.
-            session.check()
+            # See S3File._initiate_upload.
+            with self.fs._evicting_stale(S3Path(self.bucket, self.key)):
+                session.start()
+                await self._wait_ready()
+                # Raises the failure of the creation.
+                session.check()
             self.fs._invalidate_upload_listings(S3Path(self.bucket, self.key))
             if self.append_block:
                 size = self._append_size
@@ -3186,23 +3188,26 @@ class AioS3StreamedFile(AbstractAsyncStreamedFile):
                 file was opened in exclusive-create mode.
         """
         session = cast(_S3WriteSession, self._session)
+        path = S3Path(self.bucket, self.key)
         try:
-            if not session.multipart:
-                body = None
-                if self.tell():
-                    buffer.seek(0)
-                    body = buffer.read()
-                # None writes an empty object.
-                session.put(body)
-            else:
-                try:
-                    session.complete()
-                except BaseException:
-                    self._discard()
-                    raise
+            # See S3File.commit.
+            with self.fs._evicting_stale(path):
+                if not session.multipart:
+                    body = None
+                    if self.tell():
+                        buffer.seek(0)
+                        body = buffer.read()
+                    # None writes an empty object.
+                    session.put(body)
+                else:
+                    try:
+                        session.complete()
+                    except BaseException:
+                        self._discard()
+                        raise
         finally:
             # See S3File.commit.
-            self.fs._invalidate(S3Path(self.bucket, self.key))
+            self.fs._invalidate(path)
 
     def _discard(self) -> None:
         """Discard the write, and abort its multipart upload, if any; blocks.

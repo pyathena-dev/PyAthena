@@ -535,7 +535,9 @@ operations raise natural errors instead of botocore's `ClientError`:
 | Others | `OSError` with the matching `errno` |
 
 `S3ClientError.code_of()` returns the S3 error code of a translated error, or `None` for
-an error that is not translated from an S3 error response:
+an error that is not translated from an S3 error response. `S3ClientError.of()` returns
+the error response itself, or `None`; its `bucket_name` is the bucket that the response
+names, such as the missing bucket of `NoSuchBucket`:
 
 ```python
 from pyathena.filesystem.s3_errors import S3ClientError
@@ -780,6 +782,9 @@ fs.rmdir("s3://YOUR_NEW_BUCKET")  # The bucket must be empty.
 
 Creating a key prefix under an existing bucket requires no operation (S3 has no real
 directories below the bucket level) and is always a no-op.
+`mkdir` checks whether the bucket exists with a HeadBucket request, not with the listing
+cache. A bucket that HeadBucket denies access to (403) exists, as for `exists`, so
+`mkdir` of it raises `FileExistsError` and `mkdir` of a key prefix under it does nothing.
 
 ## Typed S3 operations
 
