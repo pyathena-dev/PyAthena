@@ -235,7 +235,9 @@ class AthenaAioAdaptedConnection(AdaptedConnection):
     ``AthenaAioAdaptedCursor``.
     """
 
-    __slots__ = ("_connection", "dbapi")
+    # The dialect holds the connections that it creates weakly until it is
+    # initialized.
+    __slots__ = ("__weakref__", "_connection", "dbapi")
 
     def __init__(self, dbapi: AthenaAioAdaptedDBAPI, connection: AioConnection) -> None:
         """Initialize the adapted connection.

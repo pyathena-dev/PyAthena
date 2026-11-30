@@ -1,9 +1,11 @@
 import contextlib
+import gc
 import importlib.metadata
 import re
 import runpy
 import textwrap
 import uuid
+import weakref
 from datetime import date, datetime
 from decimal import Decimal
 from pathlib import Path
@@ -829,6 +831,23 @@ class TestAthenaDialect:
         finally:
             engine.dispose()
         assert "LOCATION 's3://url-location/shared/events/'" in ddl
+
+    def test_uninitialized_dialect_keeps_no_closed_connections(self):
+        # A pool without an engine never initializes the dialect; the connections
+        # that it closes are not kept alive.
+        pool = sqlalchemy.create_pool_from_url(
+            "awsathena+rest://access_key:secret_key@athena.us-west-2.amazonaws.com/shared"
+            "?s3_staging_dir=s3%3A%2F%2Furl-bucket%2F",
+            poolclass=sqlalchemy.pool.NullPool,
+        )
+        references = []
+        for _ in range(5):
+            connection = pool.connect()
+            references.append(weakref.ref(connection.dbapi_connection))
+            connection.close()
+        del connection
+        gc.collect()
+        assert [reference() for reference in references] == [None] * 5
 
     def test_create_connect_args_keeps_first_connection_arguments(self, monkeypatch):
         # Building connection arguments again, as a caller of the public

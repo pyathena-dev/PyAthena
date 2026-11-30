@@ -6,6 +6,7 @@ import contextlib
 import logging
 import os
 import re
+import weakref
 from collections.abc import Mapping, MutableMapping
 from re import Pattern
 from typing import (
@@ -291,10 +292,12 @@ class AthenaDialect(DefaultDialect):
             name for name in self._URL_ENGINE_OPTIONS if name in kwargs
         )
         # The cursor options of the engine's first connection, read in
-        # initialize(), and the connections that connect() creates until then
-        # with their arguments, by connection identity.
+        # initialize(), and the arguments of the connections that connect()
+        # creates until then, by connection identity. An entry holds its
+        # connection weakly and goes with it, so a dialect that is never
+        # initialized keeps no closed connections.
         self._connected = False
-        self._connection_arguments: dict[int, tuple[Any, dict[str, Any]]] = {}
+        self._connection_arguments: dict[int, tuple[weakref.ref[Any], dict[str, Any]]] = {}
         self._connection_s3_staging_dir: str | None = None
         self._connection_catalog_name: str | None = None
 
@@ -397,7 +400,10 @@ class AthenaDialect(DefaultDialect):
         # of the connection that it initializes the dialect with.
         connection = super().connect(*cargs, **cparams)
         if not self._connected:
-            self._connection_arguments[id(connection)] = (connection, cparams)
+            # The callback removes the entry before the connection's identity
+            # can be reused.
+            arguments, key = self._connection_arguments, id(connection)
+            arguments[key] = (weakref.ref(connection, lambda _: arguments.pop(key, None)), cparams)
         return connection
 
     @staticmethod
