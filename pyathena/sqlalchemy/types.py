@@ -99,8 +99,9 @@ class AthenaFloat(types.Float):  # type: ignore[type-arg]
         """Return a processor that renders a value as an Athena DOUBLE literal.
 
         A float, including a subclass such as ``numpy.float64``, renders as the
-        ``repr()`` of its value, which reads back as the same double. NaN and
-        infinity, also of another real number or a ``Decimal``, render as
+        ``repr()`` of its value, which reads back as the same double. A
+        ``Decimal`` NaN or infinity, and another real number that is not an
+        integer and whose ``float()`` value is NaN or infinite, render as
         ``nan()``, ``infinity()``, and ``-infinity()``. Another real number,
         such as an ``int``, ``numpy.int64``, or ``numpy.float32``, renders with
         ``str()``. Other values, such as a finite ``Decimal``, render with the

@@ -55,6 +55,11 @@ def _literal_sql(expression, compile_kwargs=None):
     )
 
 
+class _FloatDecimal(Decimal):
+    def __float__(self):
+        return 7.0
+
+
 class _DisplayBytes(bytes):
     def hex(self, *args):
         return "zz'"
@@ -159,7 +164,7 @@ class TestAthenaFloat:
             (np.float64(0.1), "0.1"),
             (np.float32("nan"), "nan()"),
             (Decimal("Infinity"), "infinity()"),
-            (Decimal("-Infinity"), "-infinity()"),
+            (_FloatDecimal("-Infinity"), "-infinity()"),
             (Decimal("1.50"), "1.50"),
             (Decimal("1E+400"), "1E+400"),
             (Decimal("sNaN"), "nan()"),

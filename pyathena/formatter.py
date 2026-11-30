@@ -515,8 +515,8 @@ def decimal_literal(value: Decimal) -> str:
         scale, such as ``DECIMAL '5.520'`` for ``Decimal('5.520')`` or
         ``DECIMAL '1000'`` for ``Decimal('1E+3')``. NaN and infinity are
         written the same way, such as ``DECIMAL 'NaN'``. Athena rejects these,
-        and a literal with more than 38 digits. The value is read directly, so
-        ``__format__`` and ``__str__`` of a subclass do not apply.
+        and a literal whose precision or scale is above 38. The value is read
+        directly, so ``__format__`` and ``__str__`` of a subclass do not apply.
     """
     return f"DECIMAL '{Decimal.__format__(value, 'f')}'"
 
