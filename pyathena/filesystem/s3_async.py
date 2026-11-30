@@ -741,19 +741,19 @@ class AioS3FileSystem(AsyncFileSystem):
         during the wait after a failure is raised in its place once the
         tasks have ended. A second cancellation that reaches the batch stops
         the wait; asyncio delivers cancellations requested together as one.
-        The outcomes are dropped when the batch fails, so that the error does
+        The results are dropped when the batch fails, so that the error does
         not keep them, such as the bodies of reads.
 
         Args:
             fn: Returns the coroutine of an item.
-            items: The items, in the order of the outcomes.
+            items: The items, in the order of the results.
             concurrency: The number of tasks that run at once.
             counts: Whether a failure that is an ``Exception`` stops the
                 batch, by default every one. A failure that does not count
-                is the outcome of its item.
+                is the result of its item.
 
         Returns:
-            The outcomes of the items, in their order, with no failure.
+            The results of the items, in their order, with no failure.
         """
 
         def retrieve(task: asyncio.Task[T]) -> None:
@@ -780,7 +780,7 @@ class AioS3FileSystem(AsyncFileSystem):
                 if not task.done() and not task.cancelling():
                     task.cancel()
 
-        outcomes: list[Any] = [None] * len(items)
+        results: list[Any] = [None] * len(items)
         running: dict[asyncio.Task[T], int] = {}
         done: set[asyncio.Task[T]] = set()
         task: asyncio.Task[T] | None = None
@@ -809,7 +809,7 @@ class AioS3FileSystem(AsyncFileSystem):
                         or counts(error)
                     ):
                         raise error
-                    outcomes[running.pop(task)] = task.result() if error is None else error
+                    results[running.pop(task)] = task.result() if error is None else error
                 if not running and index >= len(items):
                     break
                 if not yielded:
@@ -843,9 +843,9 @@ class AioS3FileSystem(AsyncFileSystem):
                     raise
         except BaseException as failure:
             # The error keeps this frame in its traceback, so it drops what
-            # holds the outcomes, such as the bodies of reads.
+            # holds the results, such as the bodies of reads.
             tasks = list(running)
-            outcomes.clear()
+            results.clear()
             running.clear()
             done = set()
             task = error = None
@@ -867,7 +867,7 @@ class AioS3FileSystem(AsyncFileSystem):
                 # In place of the failure, which it keeps as its cause.
                 raise cancelled from failure
             raise
-        return S3MapResult(outcomes, None)
+        return S3MapResult(results, None)
 
     async def _mv(
         self, path1, path2, recursive=False, maxdepth=None, batch_size=None, **kwargs
@@ -933,7 +933,7 @@ class AioS3FileSystem(AsyncFileSystem):
             return await self._copy_file(*pair, **copy_kwargs)
 
         # Every copy has ended, and succeeded, before anything is deleted.
-        copied = (await self._run_batch(copy_pair, pairs, concurrency)).outcomes
+        copied = (await self._run_batch(copy_pair, pairs, concurrency)).results
         await self._delete_objects(
             [p1 for (p1, _), c in zip(pairs, copied, strict=True) if c],
             **self.core.operation_params("delete_objects", source_params),
@@ -1310,7 +1310,7 @@ class AioS3FileSystem(AsyncFileSystem):
         # Every transfer is wrapped before any runs, but its coroutine is
         # created only when its task starts.
         runs = [wrap(p1, p2) for p1, p2 in pairs]
-        return (await self._run_batch(lambda run: run(), runs, concurrency)).outcomes
+        return (await self._run_batch(lambda run: run(), runs, concurrency)).results
 
     async def _pipe(self, path, value=None, batch_size=None, **kwargs) -> list[Any]:
         """Write bytes into one or more paths.
@@ -1358,7 +1358,7 @@ class AioS3FileSystem(AsyncFileSystem):
             """
             return await self._pipe_file(*item, **pipe_kwargs)
 
-        return (await self._run_batch(pipe_item, items, concurrency)).outcomes
+        return (await self._run_batch(pipe_item, items, concurrency)).results
 
     async def _cat(self, path, recursive=False, on_error="raise", batch_size=None, **kwargs):
         """Read the contents of one or more paths.
@@ -1400,18 +1400,18 @@ class AioS3FileSystem(AsyncFileSystem):
         )
         if not by_name:
             return await self._cat_file(next(iter(targets.values())), **read_kwargs)
-        outcomes = (
+        results = (
             await self._run_batch(
                 functools.partial(self._cat_file, **read_kwargs),
                 list(targets.values()),
                 min(limit, len(targets)),
                 counts=None if on_error == "raise" else lambda e: False,
             )
-        ).outcomes
+        ).results
         return {
-            name: outcome
-            for name, outcome in zip(targets, outcomes, strict=True)
-            if on_error != "omit" or not isinstance(outcome, Exception)
+            name: result
+            for name, result in zip(targets, results, strict=True)
+            if on_error != "omit" or not isinstance(result, Exception)
         }
 
     async def _du(self, path, total=True, maxdepth=None, **kwargs):
@@ -1500,7 +1500,7 @@ class AioS3FileSystem(AsyncFileSystem):
                 min(limit, len(items)),
                 counts=None if on_error != "return" else lambda e: False,
             )
-        ).outcomes
+        ).results
 
     async def _cp_file(
         self,
