@@ -6,9 +6,11 @@
 # SPDX-License-Identifier: MIT
 
 import warnings
+from collections import UserString
 from datetime import date, datetime
 from decimal import Decimal
 from enum import Enum
+from unittest.mock import MagicMock
 
 import numpy as np
 import pytest
@@ -90,6 +92,44 @@ CreateView = getattr(sa_schema, "CreateView", None)
 requires_create_view = pytest.mark.skipif(
     CreateView is None, reason="CreateView and Select.into() require SQLAlchemy 2.1"
 )
+
+
+class _StrProxy:
+    """A proxy of a string that isinstance() takes for a str, as Werkzeug's LocalProxy."""
+
+    def __init__(self, value):
+        self._value = value
+
+    @property
+    def __class__(self):
+        return str
+
+    def __getattr__(self, name):
+        return getattr(self._value, name)
+
+    def __str__(self):
+        return self._value
+
+    def __hash__(self):
+        return hash(self._value)
+
+    def __eq__(self, other):
+        return self._value == other
+
+    def __getitem__(self, index):
+        return self._value[index]
+
+    def __len__(self):
+        return len(self._value)
+
+    def __iter__(self):
+        return iter(self._value)
+
+    def __add__(self, other):
+        return self._value + other
+
+    def __radd__(self, other):
+        return other + self._value
 
 
 class _VersionHint(str, Enum):
@@ -897,6 +937,8 @@ class TestAthenaStatementCompiler:
                 " FOR SYSTEM_TIME AS OF current_timestamp AS a",
             ),
             (("a",), "for version as of 1", " for version as of 1 AS a"),
+            (("a",), " FOR VERSION AS OF 1", "  FOR VERSION AS OF 1 AS a"),
+            (("a",), "FOR\nVERSION\tAS  OF 1", " FOR\nVERSION\tAS  OF 1 AS a"),
             (("a", "b"), "FOR VERSION AS OF 1", " FOR VERSION AS OF 1 AS b"),
             (("a",), "TABLESAMPLE BERNOULLI (50)", " AS a TABLESAMPLE BERNOULLI (50)"),
             (("a",), _VersionHint.VERSION, " FOR VERSION AS OF 1 AS a"),
@@ -907,6 +949,8 @@ class TestAthenaStatementCompiler:
             "timestamp",
             "system_time",
             "lower_case",
+            "leading_whitespace",
+            "whitespace_between_keywords",
             "nested_alias",
             "other_hint_follows_alias",
             "str_enum",
@@ -931,6 +975,26 @@ class TestAthenaStatementCompiler:
         event = aliased(Event, name="a")
         statement = select(event.id).with_hint(event, "FOR VERSION AS OF 1")
         assert self._compile_sql(statement).endswith("\nFROM events FOR VERSION AS OF 1 AS a")
+
+    @pytest.mark.parametrize(
+        ("name", "expected"),
+        [
+            ("events", 'events FOR VERSION AS OF 1 AS events_1, "My Schema".events'),
+            (
+                "Weird AS Table",
+                '"Weird AS Table" FOR VERSION AS OF 1 AS "Weird_AS_Table_1", '
+                '"My Schema"."Weird AS Table"',
+            ),
+        ],
+        ids=["plain", "quoted_with_as"],
+    )
+    def test_time_travel_hint_precedes_generated_alias(self, name, expected):
+        # SQLAlchemy aliases a table without a schema that shares its name with
+        # a table with a schema.
+        table = Table(name, MetaData(), Column("id", Integer))
+        other = Table(name, MetaData(), Column("id", Integer), schema="My Schema")
+        statement = select(table.c.id, other.c.id).with_hint(table, "FOR VERSION AS OF 1")
+        assert self._compile_sql(statement).endswith(f"\nFROM {expected}")
 
     @pytest.mark.parametrize("name", ["BASIC", "my AS t"])
     def test_time_travel_hint_of_unaliased_table_with_as_in_name(self, name):
@@ -961,23 +1025,223 @@ class TestAthenaStatementCompiler:
 
     def test_time_travel_hint_under_appending_hook(self):
         # A compiler hook after the Athena compiler in the MRO that appends text
-        # to every rendered alias. A SELECT appends it after the hint is placed;
-        # an UPDATE target is rendered with it first, so the hint stays after it.
+        # to every rendered table and alias. A SELECT appends it after the hint
+        # is placed; an UPDATE target is rendered with it first, so the hint
+        # stays after it.
         class AppendingHooks(SQLCompiler):
+            def visit_table(self, table, **kw):
+                return f"{super().visit_table(table, **kw)} /* table */"
+
             def visit_alias(self, alias, **kw):
-                return f"{super().visit_alias(alias, **kw)} /* hook */"
+                return f"{super().visit_alias(alias, **kw)} /* alias */"
 
         class HookedCompiler(self.dialect.statement_compiler, AppendingHooks):
             pass
 
-        alias = Table("events", MetaData(), Column("id", Integer)).alias("a")
+        table = Table("events", MetaData(), Column("id", Integer))
+        alias = table.alias("a")
         statement = select(alias.c.id).with_hint(alias, "FOR VERSION AS OF 1")
         assert HookedCompiler(self.dialect, statement).string.endswith(
-            "\nFROM events FOR VERSION AS OF 1 AS a /* hook */"
+            "\nFROM events /* table */ FOR VERSION AS OF 1 AS a /* alias */"
         )
         statement = update(alias).values(id=1).with_hint("FOR VERSION AS OF 1")
         assert HookedCompiler(self.dialect, statement).string.startswith(
-            "UPDATE events AS a /* hook */ FOR VERSION AS OF 1 SET "
+            "UPDATE events /* table */ AS a /* alias */ FOR VERSION AS OF 1 SET "
+        )
+        statement = update(table).values(id=1).with_hint("FOR VERSION AS OF 1")
+        assert HookedCompiler(self.dialect, statement).string.startswith(
+            "UPDATE events /* table */ FOR VERSION AS OF 1 SET "
+        )
+
+    @pytest.mark.parametrize(
+        ("name", "schema", "rendering"),
+        [
+            ("events", None, "events_archive"),
+            ("events", None, "events_archive AS events"),
+            # SQLCompiler cannot render these tables: a schema name with square
+            # brackets under schema_translate_map (CompileError), an empty name
+            # (IndexError on SQLAlchemy 2.0), and an int name (AttributeError).
+            ("events", "tenant[1]", '"events AS archive"'),
+            ("", None, "events AS archive"),
+            (1, None, "events AS archive"),
+            ("events", None, "events AS "),
+        ],
+        ids=[
+            "renamed",
+            "aliased",
+            "unrenderable_schema",
+            "empty_name",
+            "non_string_name",
+            "as_without_name",
+        ],
+    )
+    def test_time_travel_hint_of_table_renamed_by_hook(self, name, schema, rendering):
+        # A compiler hook that renders the table under another name and formats
+        # its hint, as SQLCompiler.visit_table() does. The hint keeps
+        # SQLAlchemy's placement after the text.
+        class RenamingHooks(SQLCompiler):
+            def visit_table(self, table, asfrom=False, iscrud=False, fromhints=None, **kw):
+                text = rendering
+                if fromhints and table in fromhints:
+                    text = self.format_from_hint_text(text, table, fromhints[table], iscrud)
+                return text
+
+        class HookedCompiler(self.dialect.statement_compiler, RenamingHooks):
+            pass
+
+        # Table() converts a name to a string; table() keeps it.
+        from_ = (
+            Table(name, MetaData(), Column("id", Integer), schema=schema)
+            if isinstance(name, str)
+            else table(name, column("id"))
+        )
+        statement = (
+            select(literal_column("1")).select_from(from_).with_hint(from_, "FOR VERSION AS OF 1")
+        )
+        compiler = HookedCompiler(
+            self.dialect, statement, schema_translate_map={"other": "physical"}
+        )
+        assert compiler.string.endswith(f"\nFROM {rendering} FOR VERSION AS OF 1")
+
+    @pytest.mark.parametrize(
+        "name", [UserString("events"), _StrProxy("events")], ids=["user_string", "str_proxy"]
+    )
+    def test_time_travel_hint_of_hooked_table_keeps_quoting_cache(self, name):
+        # A compiler hook that renders a table whose name is not a str. Quoting
+        # that name to compare it would cache it in the identifier preparer,
+        # which then returns it for the table named "events".
+        class RenamingHooks(SQLCompiler):
+            def visit_table(self, table, asfrom=False, iscrud=False, fromhints=None, **kw):
+                if type(table.name) is str:
+                    return super().visit_table(
+                        table, asfrom=asfrom, iscrud=iscrud, fromhints=fromhints, **kw
+                    )
+                text = "physical AS archive"
+                if fromhints and table in fromhints:
+                    text = self.format_from_hint_text(text, table, fromhints[table], iscrud)
+                return text
+
+        dialect = AthenaDialect()
+
+        class HookedCompiler(dialect.statement_compiler, RenamingHooks):
+            pass
+
+        hooked = table(name, column("id"))
+        statement = (
+            select(literal_column("1"))
+            .select_from(hooked, table("events", column("id")))
+            .with_hint(hooked, "FOR VERSION AS OF 1")
+        )
+        assert HookedCompiler(dialect, statement).string.endswith(
+            "\nFROM physical AS archive FOR VERSION AS OF 1, events"
+        )
+
+    # SQLCompiler cannot render an int name, and renders a UserString name as a
+    # UserString.
+    @pytest.mark.parametrize("name", [1, UserString("archive")], ids=["int", "user_string"])
+    def test_time_travel_hint_of_alias_named_by_hook(self, name):
+        # A compiler hook that names an alias whose name is not a str. The
+        # hint keeps SQLAlchemy's placement after the text.
+        class NamingHooks(SQLCompiler):
+            def visit_alias(self, alias, ashint=False, fromhints=None, **kw):
+                if ashint:
+                    return "archive"
+                text = "events AS archive"
+                if fromhints and alias in fromhints:
+                    text = self.format_from_hint_text(text, alias, fromhints[alias], False)
+                return text
+
+        dialect = AthenaDialect()
+
+        class HookedCompiler(dialect.statement_compiler, NamingHooks):
+            pass
+
+        alias = table("events", column("id")).alias(name)
+        statement = (
+            select(literal_column("1")).select_from(alias).with_hint(alias, "FOR VERSION AS OF 1")
+        )
+        assert HookedCompiler(dialect, statement).string.endswith(
+            "\nFROM events AS archive FOR VERSION AS OF 1"
+        )
+        # The name was not quoted to compare it, which would cache it in the
+        # identifier preparer for the table named "archive".
+        statement = select(literal_column("1")).select_from(table("archive", column("id")))
+        assert dialect.statement_compiler(dialect, statement).string.endswith("\nFROM archive")
+
+    def test_none_hint_of_dml_target_renders_no_hint(self):
+        # A DML hint of None renders nothing, as SQLCompiler does.
+        table_ = Table("events", MetaData(), Column("id", Integer))
+        statement = update(table_).values(id=1).with_hint(None)
+        assert self._compile_sql(statement) == "UPDATE events SET id=1"
+
+    @pytest.mark.parametrize("hint", [UserString(""), b""], ids=["user_string", "bytes"])
+    def test_empty_hint_that_is_not_a_string_renders_no_hint(self, hint):
+        # An empty hint that is not a string, unlike SQLAlchemy's annotation,
+        # renders nothing, as SQLCompiler does.
+        table_ = Table("events", MetaData(), Column("id", Integer))
+        statement = select(table_.c.id).with_hint(table_, hint)
+        assert self._compile_sql(statement).endswith("\nFROM events")
+
+    def test_hint_that_only_passes_isinstance_is_not_read(self):
+        # A mock that isinstance() takes for a str is not read as a hint.
+        hint = MagicMock(spec=str)
+        hint.upper.side_effect = AssertionError("the hint was read")
+        alias = Table("events", MetaData(), Column("id", Integer)).alias("a")
+        statement = update(alias).values(id=1).with_hint(hint)
+        assert self._compile_sql(statement).startswith("UPDATE events AS a ")
+
+    def test_time_travel_hint_of_generated_alias_passes_text_of_its_own(self):
+        # A compiler hook after the Athena compiler in the MRO receives the
+        # table part of the text it was given, as a plain str, not the
+        # quoted_name that SQLCompiler renders for the table.
+        received = []
+
+        class RecordingHooks(SQLCompiler):
+            def format_from_hint_text(self, sqltext, table, hint, iscrud):
+                received.append((type(sqltext), sqltext))
+                return super().format_from_hint_text(sqltext, table, hint, iscrud)
+
+        class HookedCompiler(self.dialect.statement_compiler, RecordingHooks):
+            pass
+
+        table_ = Table("events", MetaData(), Column("id", Integer))
+        other = Table("events", MetaData(), Column("id", Integer), schema="db")
+        statement = select(table_.c.id, other.c.id).with_hint(table_, "FOR VERSION AS OF 1")
+        HookedCompiler(self.dialect, statement)
+        assert received == [(str, "events")]
+
+    def test_time_travel_hint_of_dml_target_in_cte_keeps_generated_alias(self):
+        # SQLAlchemy gives an UPDATE target inside a CTE the alias that it
+        # generates when the SELECT also has a table of the same name with a
+        # schema. The hint of a DML target keeps SQLAlchemy's placement.
+        table_ = Table("events", MetaData(), Column("id", Integer))
+        other = Table("events", MetaData(), Column("id", Integer), schema="db")
+        cte = (
+            update(table_)
+            .values(id=1)
+            .with_hint("FOR VERSION AS OF 1")
+            .returning(table_.c.id)
+            .cte("d")
+        )
+        statement = select(cte.c.id, other.c.id, table_.c.id)
+        assert "(UPDATE events AS events_1 FOR VERSION AS OF 1 SET " in self._compile_sql(statement)
+
+    def test_time_travel_hint_precedes_generated_alias_of_hook(self):
+        # A compiler hook that renders every alias with a lower-case AS and a
+        # comment that reads the alias name, including the alias that
+        # SQLAlchemy generates.
+        class AliasSuffixHooks(SQLCompiler):
+            def get_render_as_alias_suffix(self, alias_name_text):
+                return f" as {alias_name_text} /* {alias_name_text[0]} */"
+
+        class HookedCompiler(self.dialect.statement_compiler, AliasSuffixHooks):
+            pass
+
+        table = Table("events", MetaData(), Column("id", Integer))
+        other = Table("events", MetaData(), Column("id", Integer), schema="db")
+        statement = select(table.c.id, other.c.id).with_hint(table, "FOR VERSION AS OF 1")
+        assert HookedCompiler(self.dialect, statement).string.endswith(
+            "\nFROM events FOR VERSION AS OF 1 as events_1 /* e */, db.events"
         )
 
     def test_time_travel_hint_of_alias_applies_schema_translate_map(self):

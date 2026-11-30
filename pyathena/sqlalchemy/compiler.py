@@ -661,11 +661,18 @@ class AthenaStatementCompiler(SQLCompiler):
         https://docs.aws.amazon.com/athena/latest/ug/ddl-sql-reference.html
     """
 
-    _TIME_TRAVEL_HINTS: ClassVar[tuple[str, ...]] = (
-        "FOR TIMESTAMP AS OF",
-        "FOR SYSTEM_TIME AS OF",
-        "FOR VERSION AS OF",
-        "FOR SYSTEM_VERSION AS OF",
+    # The start of a time-travel hint, matched against hint.upper(), with any
+    # of the whitespace that Athena reads before and between the keywords.
+    _TIME_TRAVEL_HINT_PATTERN: ClassVar[re.Pattern[str]] = re.compile(
+        r"[ \t\r\n]*FOR[ \t\r\n]+(?:TIMESTAMP|SYSTEM_TIME|VERSION|SYSTEM_VERSION)"
+        r"[ \t\r\n]+AS[ \t\r\n]+OF"
+    )
+    # Whitespace, AS, whitespace, and the first character of a name, as an
+    # alias follows a rendered table; the rendered table that precedes the
+    # match marks where the alias starts. A match starts only at the first
+    # whitespace of a run, so a search stays linear.
+    _ALIAS_KEYWORD_PATTERN: ClassVar[re.Pattern[str]] = re.compile(
+        r"(?<![ \t\r\n])[ \t\r\n]+[Aa][Ss][ \t\r\n]+[^ \t\r\n]"
     )
 
     @util.memoized_property
@@ -1249,13 +1256,17 @@ class AthenaStatementCompiler(SQLCompiler):
 
     @override
     def format_from_hint_text(self, sqltext, table, hint, iscrud):
-        """Place a time-travel hint of an aliased table before the alias.
+        """Place a time-travel hint of a table before the table's alias.
 
         Athena reads ``FOR ... AS OF`` between a table and its alias.
         ``SQLCompiler.visit_alias()`` passes the rendered table followed by the
-        alias, so the hint goes before that alias suffix and the table keeps its
-        quoting and schema translation. Other hints, unaliased tables, and
-        subqueries keep SQLAlchemy's placement after the text.
+        alias; in a SELECT, ``SQLCompiler.visit_table()`` passes a table without
+        a schema followed by the alias that it can generate when the FROM
+        clause also has an unaliased table of the same name with a schema. The
+        hint goes between the table and the alias, so the table keeps its
+        quoting and schema translation. Other hints, tables without an alias,
+        unaliased DML target tables, and subqueries keep SQLAlchemy's placement
+        after the text.
 
         Args:
             sqltext: The rendered FROM element.
@@ -1270,19 +1281,69 @@ class AthenaStatementCompiler(SQLCompiler):
         while isinstance(element, FromClauseAlias):
             element = element.element
         if (
-            element is not table
-            and isinstance(element, TableClause)
-            and hint.upper().startswith(self._TIME_TRAVEL_HINTS)
+            isinstance(element, TableClause)
+            # A DML target table keeps the default placement: its text may end
+            # with what a subclass hook appended.
+            and not (element is table and iscrud)
+            # A hint that is not a string, unlike SQLAlchemy's annotation, is
+            # not read. The type itself, not isinstance(), which a proxy can
+            # satisfy.
+            and issubclass(type(hint), str)
+            and self._TIME_TRAVEL_HINT_PATTERN.match(hint.upper())
         ):
-            # SQLCompiler's own alias name, as visit_alias() rendered it,
-            # without what a subclass hook may append.
-            suffix = self.get_render_as_alias_suffix(
-                SQLCompiler.visit_alias(self, table, ashint=True)
-            )
-            prefix = sqltext.removesuffix(suffix)
-            if prefix != sqltext:
+            try:
+                parts = self._split_alias(sqltext, table, element is table)
+            except Exception:
+                # A table or an alias that only a subclass hook can render.
+                parts = None
+            if parts is not None:
+                prefix, suffix = parts
                 return super().format_from_hint_text(prefix, table, hint, iscrud) + suffix
         return super().format_from_hint_text(sqltext, table, hint, iscrud)
+
+    def _split_alias(self, sqltext, table, is_table):
+        """Split the rendered text of a FROM element before its alias.
+
+        For an alias, the suffix is SQLCompiler's own alias name, as
+        ``visit_alias()`` rendered it, without what a subclass hook may append.
+        For a table, the text must continue the table as ``visit_table()``
+        renders it with AS and a name, such as the alias that it generates;
+        other text, such as a name that a subclass hook rendered differently,
+        does not split, and text without AS does not render the table again.
+        Only names that are strings, as SQLAlchemy annotates them, are rendered
+        again: the identifier preparer caches what it quotes for later
+        statements.
+
+        Args:
+            sqltext: The rendered FROM element.
+            table: The table or alias that the hint applies to.
+            is_table: Whether ``table`` is a table rather than an alias.
+
+        Returns:
+            The text before the alias and the alias suffix, or ``None`` when the
+            text does not split.
+        """
+        # The type itself, not isinstance(), which a proxy can satisfy.
+        schema = table.schema if is_table else None
+        if not issubclass(type(table.name), str) or not (
+            schema is None or issubclass(type(schema), str)
+        ):
+            return None
+        if is_table:
+            if self._ALIAS_KEYWORD_PATTERN.search(sqltext) is None:
+                return None
+            prefix = SQLCompiler.visit_table(self, table, asfrom=True)
+            suffix = sqltext.removeprefix(prefix)
+            if sqltext.startswith(prefix) and self._ALIAS_KEYWORD_PATTERN.match(suffix):
+                # The caller's text, not the rendering, which can be a
+                # quoted_name.
+                return sqltext[: len(prefix)], suffix
+            return None
+        suffix = self.get_render_as_alias_suffix(SQLCompiler.visit_alias(self, table, ashint=True))
+        prefix = sqltext.removesuffix(suffix)
+        if prefix != sqltext:
+            return prefix, suffix
+        return None
 
 
 class AthenaDDLCompiler(DDLCompiler):
