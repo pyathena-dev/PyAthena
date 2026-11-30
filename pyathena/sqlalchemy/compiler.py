@@ -1603,10 +1603,10 @@ class AthenaDDLCompiler(DDLCompiler):
         ``default_s3_staging_dir``, and the schema is the table's schema after
         the ``schema_translate_map``. For a table left without a schema, or
         mapped to ``None``, it is the dialect's default schema: the database
-        that the engine's first connection runs unqualified statements in.
-        Before the engine connects, the dialect has no default schema, so a
-        table left without a schema uses the ``schema_name`` that the
-        connection URL gives, or Athena's ``default`` database.
+        that unqualified statements run in on the connection that initialized
+        the dialect. Before the dialect is initialized, a table left without
+        a schema uses the ``schema_name`` that the connection URL gives, or
+        Athena's ``default`` database.
 
         Args:
             table: The table being created.
