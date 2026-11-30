@@ -5145,7 +5145,7 @@ class TestAioS3StreamedFile:
     async def test_exit_with_exception_aborts_while_another_task_closes(self, fs):
         # GH-1517: leaving an async with block with an exception while another
         # task closes the file, before the commit is reserved, aborts the
-        # upload, as without the other close, instead of waiting for it.
+        # upload, as without the other close.
         block_size = S3Core.MULTIPART_UPLOAD_MIN_PART_SIZE
         started, release = threading.Event(), threading.Event()
 
@@ -5183,9 +5183,10 @@ class TestAioS3StreamedFile:
         fs.core.abort_multipart_upload.assert_called_once()
 
     @pytest.mark.asyncio
-    async def test_concurrent_exits_with_exception_abort_once(self, fs):
-        # GH-1517: an exit with an exception while another one aborts the
-        # upload does not send another abort, also when that one fails.
+    async def test_concurrent_exits_with_exception_wait_and_abort_once(self, fs):
+        # GH-1546: an exit with an exception while another one aborts the
+        # upload waits for that abort, and sends no other abort, also when that
+        # one fails. It returned at once, while the abort still ran.
         block_size = S3Core.MULTIPART_UPLOAD_MIN_PART_SIZE
         aborting, release = threading.Event(), threading.Event()
         released = []
@@ -5199,25 +5200,584 @@ class TestAioS3StreamedFile:
         f = await fs.open_async("s3://bucket/key", "wb", block_size=block_size)
         await f.write(b"a" * block_size * 2)
 
-        async def fail():
+        async def fail(message):
             async with f:
-                raise ValueError("failed")
+                raise ValueError(message)
 
-        first = asyncio.ensure_future(fail())
+        first = asyncio.ensure_future(fail("first"))
+        second = None
         try:
             assert await asyncio.to_thread(aborting.wait, EVENT_TIMEOUT)
-            # Returns at once, without waiting for the abort of the first.
-            with pytest.raises(ValueError, match="failed"):
-                await await_bounded(fail())
-            assert not first.done()
+            second = asyncio.ensure_future(fail("second"))
+            await asyncio.sleep(0.1)
+            assert not second.done()
             release.set()
-            with pytest.raises(ValueError, match="failed"):
+            with pytest.raises(ValueError, match="first"):
                 await await_bounded(first)
+            with pytest.raises(ValueError, match="second"):
+                await await_bounded(second)
         finally:
             release.set()
         # Released by the test, not by the timeout of a blocked event loop.
         assert released == [True]
         fs.core.abort_multipart_upload.assert_called_once()
+
+    @pytest.mark.parametrize("outcome", ["cancelled", "released"])
+    @pytest.mark.asyncio
+    async def test_close_waits_for_direct_final_flush(self, fs, outcome):
+        # GH-1546: a close while another task's flush(force=True) waits to
+        # submit the last part waits for that flush, which then closes the
+        # file. The close skipped the flush and closed the file: a cancelled
+        # flush left the multipart upload neither completed nor aborted, and
+        # a released one failed to submit the part.
+        block_size = S3Core.MULTIPART_UPLOAD_MIN_PART_SIZE
+        started, release = threading.Event(), threading.Event()
+
+        def upload_part(**kwargs):
+            if kwargs["part_number"] == 1:
+                started.set()
+                release.wait(EVENT_TIMEOUT)
+            return S3MultipartUploadPart(kwargs["part_number"], {"ETag": '"e"'})
+
+        fs.core.upload_part = mock.MagicMock(side_effect=upload_part)
+        f = await fs.open_async("s3://bucket/key", "wb", block_size=block_size, max_workers=1)
+        await f.write(b"a" * block_size)
+        await f.write(b"a")
+        try:
+            assert await asyncio.to_thread(started.wait, EVENT_TIMEOUT)
+
+            async def flush_and_check():
+                await f.flush(force=True)
+                # Closed by the flush, before the waiting close resumes.
+                return f.closed
+
+            # Waits for part 1 before it submits the last byte.
+            flush = asyncio.ensure_future(flush_and_check())
+            await asyncio.sleep(0.1)
+            close = asyncio.ensure_future(f.close())
+            await asyncio.sleep(0.1)
+            if outcome == "cancelled":
+                flush.cancel()
+                await asyncio.sleep(0.1)
+            assert not close.done()
+            release.set()
+            if outcome == "cancelled":
+                with pytest.raises(asyncio.CancelledError):
+                    await await_bounded(flush)
+            else:
+                assert await await_bounded(flush)
+            await await_bounded(close)
+        finally:
+            release.set()
+        assert f.closed
+        if outcome == "cancelled":
+            fs.core.abort_multipart_upload.assert_called_once()
+            fs.core.complete_multipart_upload.assert_not_called()
+        else:
+            fs.core.complete_multipart_upload.assert_called_once()
+            fs.core.abort_multipart_upload.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_close_raises_error_of_direct_final_flush(self, fs):
+        # GH-1546: a close while another task's flush(force=True) commits
+        # raises the error of that commit; it returned as if the data had
+        # been committed.
+        block_size = S3Core.MULTIPART_UPLOAD_MIN_PART_SIZE
+        committing, release = threading.Event(), threading.Event()
+
+        def complete_multipart_upload(*args, **kwargs):
+            committing.set()
+            release.wait(EVENT_TIMEOUT)
+            raise PermissionError("Access Denied")
+
+        fs.core.complete_multipart_upload = mock.MagicMock(side_effect=complete_multipart_upload)
+        f = await fs.open_async("s3://bucket/key", "wb", block_size=block_size)
+        await f.write(b"a" * block_size * 2)
+        flush = asyncio.ensure_future(f.flush(force=True))
+        try:
+            assert await asyncio.to_thread(committing.wait, EVENT_TIMEOUT)
+            close = asyncio.ensure_future(f.close())
+            await asyncio.sleep(0.1)
+            release.set()
+            results = await await_bounded(asyncio.gather(flush, close, return_exceptions=True))
+        finally:
+            release.set()
+        assert results[0] is results[1]
+        assert isinstance(results[0], PermissionError)
+        assert f.closed
+
+    @pytest.mark.parametrize("exit_", ["during the abort", "afterwards"])
+    @pytest.mark.asyncio
+    async def test_exit_after_failed_commit_aborts_once(self, fs, exit_):
+        # GH-1546: once the commit is submitted, the file sends no abort; the
+        # commit aborts the upload itself when the completion fails. An exit
+        # with an exception sent another abort after that one failed.
+        block_size = S3Core.MULTIPART_UPLOAD_MIN_PART_SIZE
+        aborting, release = threading.Event(), threading.Event()
+
+        def abort_multipart_upload(*args, **kwargs):
+            aborting.set()
+            release.wait(EVENT_TIMEOUT)
+            raise PermissionError("Access Denied")
+
+        fs.core.complete_multipart_upload = mock.MagicMock(side_effect=OSError("complete failed"))
+        fs.core.abort_multipart_upload = mock.MagicMock(side_effect=abort_multipart_upload)
+        if exit_ == "afterwards":
+            release.set()
+        f = await fs.open_async("s3://bucket/key", "wb", block_size=block_size)
+        await f.write(b"a" * block_size * 2)
+
+        async def fail():
+            async with f:
+                raise ValueError("failed")
+
+        flush = asyncio.ensure_future(f.flush(force=True))
+        try:
+            if exit_ == "during the abort":
+                assert await asyncio.to_thread(aborting.wait, EVENT_TIMEOUT)
+                exit_task = asyncio.ensure_future(fail())
+                await asyncio.sleep(0.1)
+                assert not exit_task.done()
+                release.set()
+            with pytest.raises(OSError, match="complete failed"):
+                await await_bounded(flush)
+            if exit_ == "afterwards":
+                exit_task = asyncio.ensure_future(fail())
+            with pytest.raises(ValueError, match="failed"):
+                await await_bounded(exit_task)
+        finally:
+            release.set()
+        assert f.closed
+        fs.core.abort_multipart_upload.assert_called_once()
+
+    @pytest.mark.asyncio
+    async def test_exit_with_exception_waits_for_cancelled_close(self, fs):
+        # GH-1546: an exit with an exception after a close whose task was
+        # cancelled during the commit waits for the commit, which it does not
+        # abort. It returned at once, while the commit ran.
+        block_size = S3Core.MULTIPART_UPLOAD_MIN_PART_SIZE
+        committing, release = threading.Event(), threading.Event()
+
+        def complete_multipart_upload(*args, **kwargs):
+            committing.set()
+            release.wait(EVENT_TIMEOUT)
+
+        fs.core.complete_multipart_upload = mock.MagicMock(side_effect=complete_multipart_upload)
+        f = await fs.open_async("s3://bucket/key", "wb", block_size=block_size)
+        await f.write(b"a" * block_size * 2)
+
+        async def fail():
+            async with f:
+                raise ValueError("failed")
+
+        close = asyncio.ensure_future(f.close())
+        try:
+            assert await asyncio.to_thread(committing.wait, EVENT_TIMEOUT)
+            close.cancel()
+            await asyncio.sleep(0.1)
+            exit_ = asyncio.ensure_future(fail())
+            await asyncio.sleep(0.1)
+            assert not exit_.done()
+            release.set()
+            with pytest.raises(ValueError, match="failed"):
+                await await_bounded(exit_)
+            with pytest.raises(asyncio.CancelledError):
+                await await_bounded(close)
+        finally:
+            release.set()
+        fs.core.complete_multipart_upload.assert_called_once()
+        fs.core.abort_multipart_upload.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_close_cancelled_keeps_message(self, fs):
+        # GH-1546: a close cancelled while it waits for a read raises the
+        # cancellation with its message; it raised a new one without it.
+        started, release = threading.Event(), threading.Event()
+
+        def get_object(path, range_, **kwargs):
+            started.set()
+            release.wait(EVENT_TIMEOUT)
+            return bytes(range_[1] - range_[0])
+
+        self._serve(fs, b"0123456789")
+        fs.core.get_object.side_effect = get_object
+        f = await fs.open_async("s3://bucket/key", "rb")
+        read = asyncio.ensure_future(f.read())
+        try:
+            assert await asyncio.to_thread(started.wait, EVENT_TIMEOUT)
+            close = asyncio.ensure_future(f.close())
+            await asyncio.sleep(0.1)
+            close.cancel("deadline")
+            await asyncio.sleep(0.1)
+            release.set()
+            with pytest.raises(asyncio.CancelledError) as e:
+                await await_bounded(close)
+            assert e.value.args == ("deadline",)
+            await await_bounded(read)
+        finally:
+            release.set()
+
+    @pytest.mark.parametrize("closing", ["exit", "close"])
+    @pytest.mark.asyncio
+    async def test_cancelled_twice_keeps_first_message(self, fs, closing):
+        # GH-1546: an exit with an exception or a close, cancelled while it
+        # waits for the abort or the commit and again while it waits for the
+        # requests, raises the first cancellation.
+        block_size = S3Core.MULTIPART_UPLOAD_MIN_PART_SIZE
+        started, release = threading.Event(), threading.Event()
+
+        def upload_part(**kwargs):
+            started.set()
+            release.wait(EVENT_TIMEOUT)
+            return S3MultipartUploadPart(kwargs["part_number"], {"ETag": '"e"'})
+
+        fs.core.upload_part = mock.MagicMock(side_effect=upload_part)
+        f = await fs.open_async("s3://bucket/key", "wb", block_size=block_size, max_workers=2)
+        await f.write(b"a" * block_size)
+
+        async def fail():
+            async with f:
+                raise ValueError("failed")
+
+        try:
+            assert await asyncio.to_thread(started.wait, EVENT_TIMEOUT)
+            # The abort, or the commit, waits for the running part.
+            task = asyncio.ensure_future(fail() if closing == "exit" else f.close())
+            await asyncio.sleep(0.1)
+            task.cancel("first")
+            await asyncio.sleep(0.1)
+            task.cancel("second")
+            await asyncio.sleep(0.1)
+            release.set()
+            with pytest.raises(asyncio.CancelledError) as e:
+                await await_bounded(task)
+            assert e.value.args == ("first",)
+        finally:
+            release.set()
+        if closing == "exit":
+            fs.core.abort_multipart_upload.assert_called_once()
+        else:
+            fs.core.complete_multipart_upload.assert_called_once()
+
+    @pytest.mark.asyncio
+    async def test_close_waiting_for_write_cancelled_twice_keeps_first_message(self, fs):
+        # GH-1546: a close cancelled while it waits for a write in another
+        # task, and again while it aborts the upload, raises the first
+        # cancellation.
+        block_size = S3Core.MULTIPART_UPLOAD_MIN_PART_SIZE
+        started, release = threading.Event(), threading.Event()
+
+        def upload_part(**kwargs):
+            started.set()
+            release.wait(EVENT_TIMEOUT)
+            return S3MultipartUploadPart(kwargs["part_number"], {"ETag": '"e"'})
+
+        fs.core.upload_part = mock.MagicMock(side_effect=upload_part)
+        f = await fs.open_async("s3://bucket/key", "wb", block_size=block_size, max_workers=1)
+        await f.write(b"a" * block_size)
+        try:
+            assert await asyncio.to_thread(started.wait, EVENT_TIMEOUT)
+            # Waits for part 1 before it submits part 2.
+            write = asyncio.ensure_future(f.write(b"b" * block_size))
+            await asyncio.sleep(0.1)
+            close = asyncio.ensure_future(f.close())
+            await asyncio.sleep(0.1)
+            close.cancel("first")
+            await asyncio.sleep(0.1)
+            # The abort waits for part 1.
+            assert close.cancel("second")
+            await asyncio.sleep(0.1)
+            release.set()
+            with pytest.raises(asyncio.CancelledError) as e:
+                await await_bounded(close)
+            assert e.value.args == ("first",)
+            with pytest.raises(S3MultipartStateError):
+                await await_bounded(write)
+        finally:
+            release.set()
+        fs.core.abort_multipart_upload.assert_called_once()
+
+    @pytest.mark.asyncio
+    async def test_write_cancelled_while_close_waits_for_it(self, fs):
+        # GH-1546: a write cancelled while a close in another task waits for
+        # it closes the file without committing it: the close, which then
+        # finds the write sealed, aborts the upload once, and neither waits
+        # for the other.
+        block_size = S3Core.MULTIPART_UPLOAD_MIN_PART_SIZE
+        started, release = threading.Event(), threading.Event()
+
+        def upload_part(**kwargs):
+            started.set()
+            release.wait(EVENT_TIMEOUT)
+            return S3MultipartUploadPart(kwargs["part_number"], {"ETag": '"e"'})
+
+        fs.core.upload_part = mock.MagicMock(side_effect=upload_part)
+        f = await fs.open_async("s3://bucket/key", "wb", block_size=block_size, max_workers=1)
+        await f.write(b"a" * block_size)
+        try:
+            assert await asyncio.to_thread(started.wait, EVENT_TIMEOUT)
+            # Waits for part 1 before it submits part 2.
+            write = asyncio.ensure_future(f.write(b"b" * block_size))
+            await asyncio.sleep(0.1)
+            close = asyncio.ensure_future(f.close())
+            await asyncio.sleep(0.1)
+            write.cancel()
+            await asyncio.sleep(0.1)
+            release.set()
+            with pytest.raises(asyncio.CancelledError):
+                await await_bounded(write)
+            with pytest.raises(S3MultipartStateError):
+                await await_bounded(close)
+        finally:
+            release.set()
+        assert f.closed
+        assert fs.core.upload_part.call_count == 1
+        fs.core.complete_multipart_upload.assert_not_called()
+        fs.core.abort_multipart_upload.assert_called_once()
+
+    @pytest.mark.asyncio
+    async def test_close_runs_final_flush_through_flush(self, fs):
+        # GH-1546: close() runs the final flush through flush(force=True), as
+        # fsspec's close does, so that a subclass that overrides flush() takes
+        # part in it.
+        calls = []
+
+        class TrailerFile(AioS3StreamedFile):
+            async def flush(self, force=False):
+                if force:
+                    calls.append(force)
+                    await self.write(b"trailer")
+                await super().flush(force=force)
+
+        put = []
+        fs.core.put_object = mock.MagicMock(
+            side_effect=lambda path, body=None, **kwargs: put.append(body)
+        )
+        f = TrailerFile(fs, "bucket/key", "wb", block_size=S3Core.MULTIPART_UPLOAD_MIN_PART_SIZE)
+        await f.write(b"data")
+        await await_bounded(f.close())
+        assert calls == [True]
+        assert put == [b"datatrailer"]
+
+    @pytest.mark.asyncio
+    async def test_close_cancelled_before_final_flush_aborts(self, fs):
+        # GH-1546: a close whose final flush ends before it begins, here in an
+        # override of flush() that is cancelled before it calls the base
+        # flush, aborts the upload instead of leaving it incomplete.
+        block_size = S3Core.MULTIPART_UPLOAD_MIN_PART_SIZE
+        entered = asyncio.Event()
+
+        class SlowFile(AioS3StreamedFile):
+            async def flush(self, force=False):
+                if force:
+                    entered.set()
+                    await asyncio.Event().wait()
+                await super().flush(force=force)
+
+        f = SlowFile(fs, "bucket/key", "wb", block_size=block_size)
+        await f.write(b"a" * block_size * 2)
+        await asyncio.wrap_future(f._session.settled())
+        close = asyncio.ensure_future(f.close())
+        await await_bounded(entered.wait())
+        close.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await await_bounded(close)
+        assert f.closed
+        fs.core.complete_multipart_upload.assert_not_called()
+        fs.core.abort_multipart_upload.assert_called_once()
+
+    @pytest.mark.asyncio
+    async def test_exit_after_cancelled_final_flush_keeps_first_message(self, fs):
+        # GH-1546: leaving an async with block with the cancellation of a
+        # final flush whose commit runs on, and cancelled again while the exit
+        # waits for that commit, raises the first cancellation.
+        block_size = S3Core.MULTIPART_UPLOAD_MIN_PART_SIZE
+        committing, release = threading.Event(), threading.Event()
+
+        def complete_multipart_upload(*args, **kwargs):
+            committing.set()
+            release.wait(EVENT_TIMEOUT)
+
+        fs.core.complete_multipart_upload = mock.MagicMock(side_effect=complete_multipart_upload)
+        f = await fs.open_async("s3://bucket/key", "wb", block_size=block_size)
+        await f.write(b"a" * block_size * 2)
+
+        async def flush_in_block():
+            async with f:
+                await f.flush(force=True)
+
+        task = asyncio.ensure_future(flush_in_block())
+        try:
+            assert await asyncio.to_thread(committing.wait, EVENT_TIMEOUT)
+            assert task.cancel("first")
+            await asyncio.sleep(0.1)
+            # The exit waits for the commit.
+            assert task.cancel("second")
+            await asyncio.sleep(0.1)
+            release.set()
+            with pytest.raises(asyncio.CancelledError) as e:
+                await await_bounded(task)
+            assert e.value.args == ("first",)
+        finally:
+            release.set()
+        fs.core.complete_multipart_upload.assert_called_once()
+        fs.core.abort_multipart_upload.assert_not_called()
+
+    def test_close_waiting_for_flush_interrupted_while_releasing(self):
+        # GH-1546: a close that waits for a write's flush, which an interrupt
+        # ends while it releases its record, ends once the event loop runs
+        # again, instead of waiting forever for that flush.
+        block_size = S3Core.MULTIPART_UPLOAD_MIN_PART_SIZE
+
+        def case(interrupt):
+            fs = AioS3FileSystem(client=mock_client(), skip_instance_cache=True)
+            core = fs._sync_fs.core
+            release = threading.Event()
+
+            def upload_part(**kwargs):
+                if kwargs["part_number"] == 1:
+                    release.wait(EVENT_TIMEOUT)
+                return S3MultipartUploadPart(kwargs["part_number"], {"ETag": '"e"'})
+
+            core.create_multipart_upload = mock.MagicMock(
+                return_value=S3MultipartUpload(
+                    {"Bucket": "bucket", "Key": "key", "UploadId": "uploadid"}
+                )
+            )
+            core.upload_part = mock.MagicMock(side_effect=upload_part)
+            core.complete_multipart_upload = mock.MagicMock()
+            core.abort_multipart_upload = mock.MagicMock()
+            core.operation_params = mock.MagicMock(side_effect=lambda method, params: dict(params))
+            loop = asyncio.new_event_loop()
+            try:
+                f = loop.run_until_complete(
+                    fs.open_async("s3://bucket/key", "wb", block_size=block_size, max_workers=1)
+                )
+                loop.run_until_complete(f.write(b"a" * block_size))
+                # Waits for part 1 before it submits part 2.
+                write = loop.create_task(f.write(b"b" * block_size))
+                close = loop.create_task(f.close())
+                loop.run_until_complete(asyncio.sleep(0.1))
+                assert not close.done()
+                release.set()
+                # An interrupt ends the event loop, and the task that it hits.
+                interrupt(loop.run_until_complete, asyncio.wait({write}, timeout=EVENT_TIMEOUT))
+                done, _ = loop.run_until_complete(asyncio.wait({close}, timeout=EVENT_TIMEOUT))
+                assert done
+                # The outcomes depend on where the interrupt hit; retrieved,
+                # since run_until_complete() never returns for a task that
+                # an interrupt ended.
+                assert write.done()
+                for task in (write, close):
+                    if not task.cancelled():
+                        task.exception()
+            finally:
+                release.set()
+                loop.close()
+
+        assert interrupt_each_opcode(AioS3StreamedFile._end_walk, case) > 0
+
+    def test_cancelled_write_interrupted_while_releasing_is_not_committed(self):
+        # GH-1546: a write cancelled while a close waits for it, and
+        # interrupted while its cleanup releases the record that the close
+        # waits for, is not committed: the write is sealed before the release.
+        block_size = S3Core.MULTIPART_UPLOAD_MIN_PART_SIZE
+
+        def case(interrupt):
+            fs = AioS3FileSystem(client=mock_client(), skip_instance_cache=True)
+            core = fs._sync_fs.core
+            release = threading.Event()
+
+            def upload_part(**kwargs):
+                if kwargs["part_number"] == 1:
+                    release.wait(EVENT_TIMEOUT)
+                return S3MultipartUploadPart(kwargs["part_number"], {"ETag": '"e"'})
+
+            core.create_multipart_upload = mock.MagicMock(
+                return_value=S3MultipartUpload(
+                    {"Bucket": "bucket", "Key": "key", "UploadId": "uploadid"}
+                )
+            )
+            core.upload_part = mock.MagicMock(side_effect=upload_part)
+            core.complete_multipart_upload = mock.MagicMock()
+            core.abort_multipart_upload = mock.MagicMock()
+            core.operation_params = mock.MagicMock(side_effect=lambda method, params: dict(params))
+            loop = asyncio.new_event_loop()
+            try:
+                f = loop.run_until_complete(
+                    fs.open_async("s3://bucket/key", "wb", block_size=block_size, max_workers=1)
+                )
+                loop.run_until_complete(f.write(b"a" * block_size))
+                # Waits for part 1 before it submits part 2.
+                write = loop.create_task(f.write(b"b" * block_size))
+                close = loop.create_task(f.close())
+                loop.run_until_complete(asyncio.sleep(0.1))
+                release.set()
+                write.cancel()
+                # An interrupt ends the event loop, and the task that it hits.
+                interrupt(loop.run_until_complete, asyncio.wait({write}, timeout=EVENT_TIMEOUT))
+                done, _ = loop.run_until_complete(asyncio.wait({close}, timeout=EVENT_TIMEOUT))
+                assert done
+                # The outcomes depend on where the interrupt hit; retrieved,
+                # since run_until_complete() never returns for a task that
+                # an interrupt ended.
+                for task in (write, close):
+                    if task.done() and not task.cancelled():
+                        task.exception()
+            finally:
+                release.set()
+                loop.close()
+            core.complete_multipart_upload.assert_not_called()
+            core.abort_multipart_upload.assert_called_once()
+
+        assert interrupt_each_opcode(AioS3StreamedFile._end_walk, case) > 0
+
+    @pytest.mark.parametrize("other", ["close", "force flush", "flush"])
+    @pytest.mark.asyncio
+    async def test_flush_while_write_uploads(self, fs, other):
+        # GH-1546: a close or a final flush while a write in another task
+        # waits to submit a part waits for that write; a flush that is not
+        # final leaves the buffer to it. Both flushes walked the same buffer:
+        # the second one failed to submit a part, and the upload was aborted.
+        block_size = S3Core.MULTIPART_UPLOAD_MIN_PART_SIZE
+        started, release = threading.Event(), threading.Event()
+        bodies = {}
+
+        def upload_part(**kwargs):
+            bodies[kwargs["part_number"]] = kwargs["body"]
+            if kwargs["part_number"] == 1:
+                started.set()
+                release.wait(EVENT_TIMEOUT)
+            return S3MultipartUploadPart(kwargs["part_number"], {"ETag": '"e"'})
+
+        fs.core.upload_part = mock.MagicMock(side_effect=upload_part)
+        f = await fs.open_async("s3://bucket/key", "wb", block_size=block_size, max_workers=1)
+        await f.write(b"a" * block_size)
+        try:
+            assert await asyncio.to_thread(started.wait, EVENT_TIMEOUT)
+            # Waits for part 1 before it submits part 2.
+            write = asyncio.ensure_future(f.write(b"b" * block_size))
+            await asyncio.sleep(0.1)
+            if other == "close":
+                task = asyncio.ensure_future(f.close())
+            elif other == "force flush":
+                task = asyncio.ensure_future(f.flush(force=True))
+            else:
+                task = asyncio.ensure_future(f.flush())
+            await asyncio.sleep(0.1)
+            # A flush that is not final leaves the buffer to the write.
+            assert task.done() == (other == "flush")
+            release.set()
+            await await_bounded(write)
+            await await_bounded(task)
+            if other != "flush":
+                fs.core.complete_multipart_upload.assert_called_once()
+            await await_bounded(f.close())
+        finally:
+            release.set()
+        assert bodies == {1: b"a" * block_size, 2: b"b" * block_size}
+        fs.core.complete_multipart_upload.assert_called_once()
+        fs.core.abort_multipart_upload.assert_not_called()
 
     @forking
     @pytest.mark.asyncio
@@ -5681,6 +6241,28 @@ class TestAioS3StreamedFile:
         assert await asyncio.to_thread(aborted.wait, 5)
 
         fs.core.complete_multipart_upload.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_garbage_collected_after_failed_commit(self, fs):
+        # GH-1546: an unclosed file whose commit was submitted and failed,
+        # aborting the upload, neither warns nor aborts again when it is
+        # garbage collected, also when that abort failed.
+        block_size = S3Core.MULTIPART_UPLOAD_MIN_PART_SIZE
+        fs.core.complete_multipart_upload = mock.MagicMock(side_effect=OSError("complete failed"))
+        fs.core.abort_multipart_upload = mock.MagicMock(side_effect=PermissionError("denied"))
+        f = AioS3StreamedFile(fs, "bucket/key", "wb", block_size=block_size)
+        await f.write(b"a" * block_size * 2)
+        with pytest.raises(OSError, match="complete failed"):
+            await f.flush(force=True)
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            # Called as the garbage collector does; the traceback of the
+            # error keeps the file alive here.
+            f.__del__()
+        # Waits for an abort that the destructor would have submitted.
+        await asyncio.to_thread(fs._thread_pool.shutdown, True)
+        assert not [w for w in caught if issubclass(w.category, ResourceWarning)]
+        fs.core.abort_multipart_upload.assert_called_once()
 
     @pytest.mark.parametrize("max_workers", [1, 2])
     @pytest.mark.asyncio
