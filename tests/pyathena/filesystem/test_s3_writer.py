@@ -36,10 +36,12 @@ from pyathena.filesystem.s3_writer import (
 )
 from pyathena.util import RetryConfig, stop_retries_on
 from tests.pyathena.util import (
+    ThrottledOperation,
     call_bounded,
     forking,
     interrupt_each_opcode,
     poll_until,
+    retried,
     run_in_forked_child,
 )
 
@@ -301,6 +303,7 @@ def _make_session(
     gate=None,
     creation_gate=None,
     complete_error=None,
+    complete=None,
     abort_errors=(),
     on_abort=None,
 ):
@@ -313,6 +316,8 @@ def _make_session(
         gate: An event that each part request waits for, if any.
         creation_gate: An event that the creation waits for, if any.
         complete_error: The error that the completion raises, if any.
+        complete: Sends the completion in place of the recording stub, if
+            given.
         abort_errors: The errors that the first abort requests raise, in order.
         on_abort: A callable that each abort request calls first, if any.
 
@@ -345,10 +350,11 @@ def _make_session(
             raise errors.pop(part_number)
         return SimpleNamespace(part_number=part_number)
 
-    def complete(upload, parts, **params):
+    def complete_stub(upload, parts, **params):
         requests.completed.append([part.part_number for part in parts])
         if complete_error is not None:
             raise complete_error
+        return complete() if complete is not None else None
 
     def abort(upload, **params):
         if on_abort is not None:
@@ -359,7 +365,7 @@ def _make_session(
 
     core.create_multipart_upload = create  # type: ignore[method-assign]
     core.upload_part = upload_part  # type: ignore[method-assign]
-    core.complete_multipart_upload = complete  # type: ignore[method-assign]
+    core.complete_multipart_upload = complete_stub  # type: ignore[method-assign]
     core.abort_multipart_upload = abort  # type: ignore[method-assign]
     session = _S3WriteSession(
         core, S3Path("bucket", "key"), executor, block_size=4, max_workers=max_workers
@@ -445,6 +451,66 @@ class TestS3WriteSession:
         assert (requests.created, requests.aborts) == (
             (0, 0) if stopped in ("start", "queued_creation") else (1, 1)
         )
+
+    def test_stopped_completion_does_not_wait_for_queued_parts(self):
+        # GH-1520: a stop while the completion waits for its parts raises
+        # within the second in which the stop scopes are checked, also while
+        # a part waits for a thread that another part holds. The wait used
+        # to last until the queued part started and refused to send.
+        stop = threading.Event()
+        gate = threading.Event()
+        with S3ThreadPool(max_workers=1) as executor, stop_retries_on(stop):
+            session, requests = _make_session(executor, max_workers=2, gate=gate)
+            _start(session)
+            session.submit_part(1, b"abcd")
+            poll_until(lambda: requests.parts == [1], "part 1 did not start")
+            # Waits for the thread that part 1 holds.
+            session.submit_part(2, b"efgh")
+            waiting = threading.Event()
+            wait = session._changed.wait
+
+            def wait_for_parts(timeout=None):
+                waiting.set()
+                return wait(timeout)
+
+            session._changed.wait = wait_for_parts
+            # Stops once the completion waits for the parts.
+            threading.Thread(target=lambda: (waiting.wait(5), stop.set()), daemon=True).start()
+            try:
+                with pytest.raises(CancelledError):
+                    session.complete()
+                assert not gate.is_set()
+            finally:
+                gate.set()
+            session.abort()
+        assert (requests.parts, requests.completed, requests.aborts) == ([1], [], 1)
+
+    def test_sent_completion_keeps_its_retries(self):
+        # GH-1520: a completion that has been sent keeps its retries once an
+        # enclosing stop scope stops, since a completion that fails leaves
+        # the upload to be aborted with all of its parts; a stop before it
+        # is sent still refuses it (test_stopped_write_sends_nothing_more).
+        # Its retries used to stop.
+        stop = threading.Event()
+        operation = ThrottledOperation(
+            block=True, failures=1, operation_name="CompleteMultipartUpload"
+        )
+
+        def stop_during_completion():
+            assert operation.started.wait(5)
+            stop.set()
+            operation.release.set()
+
+        with S3ThreadPool(max_workers=1) as executor, stop_retries_on(stop):
+            session, requests = _make_session(
+                executor, complete=retried(operation, RetryConfig(attempt=2, multiplier=0))
+            )
+            _start(session)
+            session.submit_part(1, b"abcd")
+            threading.Thread(target=stop_during_completion, daemon=True).start()
+            assert session.complete() == "success"
+        assert operation.calls == 2
+        assert requests.completed == [[1]]
 
     def test_failed_part_is_released(self):
         # GH-1211: the session drops the request of a failed part, whose body

@@ -632,11 +632,16 @@ class S3Executor(metaclass=ABCMeta):
         Cancelling the waiting task cancels a call that has not started. A
         running call makes no further attempt of its AWS API calls (see
         :func:`~pyathena.filesystem.s3_retry.stop_retries_on`), and a write in
-        it sends no further part and does not commit (see
+        it sends no further part and does not commit unless its commit has
+        been sent (see
         :func:`~pyathena.filesystem.s3_retry.raise_if_stopped`); the task waits
         for the call to end before it re-raises the cancellation, also when the
         event loop shuts down with ``asyncio.run()``. A repeated cancellation
-        stops that wait, and the call then ends in the executor.
+        stops that wait, and the call then ends in the executor. An interrupt,
+        such as ``KeyboardInterrupt``, raised in the waiting task cancels a
+        call that has not started and stops a running one as a cancellation
+        does, and is raised without the wait; one that interrupts the event
+        loop outside the task leaves the call to the executor.
 
         Args:
             fn: The blocking callable.
@@ -684,6 +689,15 @@ class S3Executor(metaclass=ABCMeta):
             # The states are also checked every second, as in map_async().
             while not future.done():
                 await asyncio.wait([waiter], timeout=1.0)
+            raise
+        except BaseException:
+            # An interrupt of the thread of the event loop, such as
+            # KeyboardInterrupt, which cannot wait for the call: a call that
+            # has not started does not run, and a running one is stopped.
+            with lock:
+                if not returned:
+                    stop.set()
+            future.cancel()
             raise
 
     async def run_shielded(self, fn: Callable[..., T], /, *args: Any, **kwargs: Any) -> T:

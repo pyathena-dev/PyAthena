@@ -5367,32 +5367,340 @@ class TestS3FileSystem:
         # included, so that the object keeps all of them.
         fs = self._make_fs()
         stop = threading.Event()
-        plan = S3MultipartCopyPlan(
-            source=S3Path("bucket", "src"),
-            destination=S3Path("bucket", "dst"),
-            size=2,
-            ranges=((0, 1), (1, 2)),
-            annotations=("a",),
-        )
-        fs.core.plan_multipart_copy = mock.MagicMock(return_value=plan)
-        fs.core.create_multipart_upload = mock.MagicMock(
-            return_value=S3MultipartUpload({"Bucket": "bucket", "Key": "dst", "UploadId": "id"})
-        )
-        fs.core.upload_part_copy = lambda part_number, **kwargs: SimpleNamespace(
-            etag='"e"', part_number=part_number
-        )
 
         def complete(*args, **kwargs):
             # The batch stops once the object is committed.
             stop.set()
             return SimpleNamespace(version_id="v1", etag='"e"')
 
-        fs.core.complete_multipart_upload = complete
+        plan = self._committing_copy(fs, ("a",), complete=complete)
         operation = ThrottledOperation(failures=1, operation_name="PutObjectAnnotation")
         fs.core.copy_object_annotation = retried(operation, RetryConfig(attempt=2, multiplier=0))
-        with stop_retries_on(stop):
+        # GH-1520: the stop is raised once the annotations have been copied.
+        with stop_retries_on(stop), pytest.raises(CancelledError, match="finish the copy"):
             fs._copy_object_with_multipart_upload(plan.source, plan.destination, max_workers=2)
         assert operation.calls == 2
+
+    @staticmethod
+    def _committing_copy(fs, annotations=(), complete=None, bucket="bucket", key="dst"):
+        # A multipart copy of two parts whose upload is created and completed,
+        # with the given annotations.
+        plan = S3MultipartCopyPlan(
+            source=S3Path("bucket", "src"),
+            destination=S3Path(bucket, key),
+            size=2,
+            ranges=((0, 1), (1, 2)),
+            annotations=tuple(annotations),
+        )
+        fs.core.plan_multipart_copy = mock.MagicMock(return_value=plan)
+        fs.core.create_multipart_upload = mock.MagicMock(
+            return_value=S3MultipartUpload({"Bucket": bucket, "Key": key, "UploadId": "id"})
+        )
+        fs.core.upload_part_copy = lambda part_number, **kwargs: SimpleNamespace(
+            etag='"e"', part_number=part_number
+        )
+        fs.core.complete_multipart_upload = complete or (
+            lambda *args, **kwargs: SimpleNamespace(version_id="v1", etag='"e"')
+        )
+        fs.core.abort_multipart_upload = mock.MagicMock()
+        return plan
+
+    @pytest.mark.parametrize("max_workers", [1, 3])
+    @pytest.mark.parametrize(
+        ("failing", "raised", "logged"), [(("a2",), "a2", []), (("a3", "a1"), "a1", ["a3"])]
+    )
+    def test_multipart_copy_attempts_every_annotation(
+        self, caplog, max_workers, failing, raised, logged
+    ):
+        # GH-1520: once the upload has completed, every annotation is
+        # attempted, also after another has failed, and the first failure in
+        # the order of the annotations is raised once all have ended, with
+        # the others logged by name; the destination is kept. The
+        # annotations after a failure used to be skipped.
+        fs = self._make_fs()
+        plan = self._committing_copy(fs, ("a1", "a2", "a3"))
+        attempted = []
+        a3_settled = threading.Event()
+        submit_to = _S3PoolScope.submit_to
+
+        def record_settled(scope, future, fn, *args, **kwargs):
+            if args and args[-1] == "a3":
+                future.add_done_callback(lambda _: a3_settled.set())
+            submit_to(scope, future, fn, *args, **kwargs)
+
+        def copy_object_annotation(name, *args, **kwargs):
+            attempted.append(name)
+            if name == "a1" and "a3" in failing and max_workers > 1:
+                # a3 has failed first, so that the order of the annotations,
+                # not that of the failures, selects the error.
+                assert a3_settled.wait(EVENT_TIMEOUT)
+            if name in failing:
+                raise PermissionError(name)
+
+        fs.core.copy_object_annotation = copy_object_annotation
+        with (
+            mock.patch.object(_S3PoolScope, "submit_to", autospec=True, side_effect=record_settled),
+            caplog.at_level(logging.ERROR, logger="pyathena.filesystem.s3"),
+            pytest.raises(PermissionError, match=raised),
+        ):
+            fs._copy_object_with_multipart_upload(
+                plan.source, plan.destination, max_workers=max_workers
+            )
+        assert sorted(attempted) == ["a1", "a2", "a3"]
+        errors = [r.getMessage() for r in caplog.records if r.levelno == logging.ERROR]
+        assert len(errors) == len(logged)
+        assert all(name in error for name, error in zip(logged, errors, strict=True))
+        fs.core.abort_multipart_upload.assert_not_called()
+
+    def test_multipart_copy_keeps_no_other_failure(self, monkeypatch):
+        # GH-1520: the annotation failures that are not raised are freed
+        # while the raised one is kept, without the garbage collector: the
+        # frames that its traceback keeps hold neither them nor the results
+        # of the map. The logger, whose records would keep them, is off.
+        monkeypatch.setattr(logging.getLogger("pyathena.filesystem.s3"), "disabled", True)
+        fs = self._make_fs()
+        plan = self._committing_copy(fs, ("a1", "a2"))
+        refs = {}
+
+        class DeniedError(PermissionError):
+            # A PermissionError that a weak reference can follow.
+            pass
+
+        def copy_object_annotation(name, *args, **kwargs):
+            error = DeniedError(name)
+            refs[name] = weakref.ref(error)
+            raise error
+
+        fs.core.copy_object_annotation = copy_object_annotation
+        gc_enabled = gc.isenabled()
+        gc.disable()
+        try:
+            with pytest.raises(PermissionError, match="a1") as raised:
+                fs._copy_object_with_multipart_upload(plan.source, plan.destination, max_workers=1)
+            assert raised.value is refs["a1"]()
+            # Once the thread of the call has let it go too.
+            poll_until(lambda: refs["a2"]() is None, "a failure that is not raised is kept")
+        finally:
+            if gc_enabled:
+                gc.enable()
+
+    @pytest.mark.parametrize("interrupt", [False, True])
+    def test_multipart_copy_failed_annotation_logged_on_stop(self, caplog, interrupt):
+        # GH-1520: a stop of an enclosing scope during the annotation copies,
+        # or an interrupt of their wait, is raised in place of a failed
+        # annotation copy, which is logged with its name.
+        fs = self._make_fs()
+        stop = threading.Event()
+
+        def complete(*args, **kwargs):
+            if not interrupt:
+                # The scope stops once the object is committed.
+                stop.set()
+            return SimpleNamespace(version_id="v1", etag='"e"')
+
+        plan = self._committing_copy(fs, ("a1", "a2"), complete=complete)
+
+        def copy_object_annotation(name, *args, **kwargs):
+            if name == "a1":
+                raise PermissionError("denied")
+
+        fs.core.copy_object_annotation = copy_object_annotation
+        if interrupt:
+
+            def interrupted_map(fn, items, **kwargs):
+                # The copies end, and then the wait for them is interrupted.
+                for item in items:
+                    with contextlib.suppress(Exception):
+                        fn(item)
+                raise KeyboardInterrupt
+
+            fs._map = interrupted_map
+        with (
+            caplog.at_level(logging.ERROR, logger="pyathena.filesystem.s3"),
+            stop_retries_on(stop),
+            pytest.raises(KeyboardInterrupt if interrupt else CancelledError),
+        ):
+            fs._copy_object_with_multipart_upload(plan.source, plan.destination)
+        assert [r.getMessage() for r in caplog.records if r.levelno == logging.ERROR] == [
+            "Failed to copy annotation a1 of s3://bucket/src to s3://bucket/dst."
+        ]
+
+    def test_multipart_copy_refused_annotation_is_raised(self):
+        # GH-1520: an annotation copy that the request pool refuses, which
+        # never runs, fails the copy as a failed one does; it used to be
+        # dropped.
+        fs = self._make_fs()
+        plan = self._committing_copy(fs, ("a1", "a2"))
+        copied = []
+        fs.core.copy_object_annotation = lambda name, *args, **kwargs: copied.append(name)
+        submit_to = _S3PoolScope.submit_to
+
+        def refuse_a2(scope, future, fn, *args, **kwargs):
+            if args and args[-1] == "a2":
+                # As a pool that has been shut down fails a call it refuses.
+                future.set_exception(RuntimeError("refused"))
+                return
+            submit_to(scope, future, fn, *args, **kwargs)
+
+        with (
+            mock.patch.object(_S3PoolScope, "submit_to", autospec=True, side_effect=refuse_a2),
+            pytest.raises(RuntimeError, match="refused"),
+        ):
+            fs._copy_object_with_multipart_upload(plan.source, plan.destination, max_workers=1)
+        assert copied == ["a1"]
+
+    @pytest.mark.parametrize("stopped", ["before", "head", "tagging", "annotations"])
+    def test_multipart_copy_stopped_sends_no_lookup(self, stopped):
+        # GH-1520: a stopped multipart copy sends none of the lookups of its
+        # plan that it has not sent yet, also when the stop arrives during
+        # one of them.
+        fs = self._make_fs()
+        stop = threading.Event()
+        sent = []
+
+        def call(method, **request):
+            name = method._extract_mock_name().split(".")[-1]
+            sent.append(name)
+            if name == {
+                "head": "head_object",
+                "tagging": "get_object_tagging",
+                "annotations": "list_object_annotations",
+            }.get(stopped):
+                stop.set()
+            if name == "head_object":
+                return {"ContentLength": 2 * S3Core.MULTIPART_UPLOAD_MAX_PART_SIZE}
+            if name == "list_object_annotations":
+                # A first page of two.
+                if sent.count(name) == 1:
+                    return {"Annotations": [], "NextContinuationToken": "next"}
+                return {"Annotations": []}
+            return {"TagSet": []}
+
+        fs.core.call = call
+        if stopped == "before":
+            stop.set()
+        with stop_retries_on(stop), pytest.raises(CancelledError):
+            fs._copy_object_with_multipart_upload(S3Path("bucket", "src"), S3Path("bucket", "dst"))
+        assert (
+            sent
+            == {
+                "before": [],
+                "head": ["head_object"],
+                "tagging": ["head_object", "get_object_tagging"],
+                "annotations": ["head_object", "get_object_tagging", "list_object_annotations"],
+            }[stopped]
+        )
+
+    def test_cp_file_stopped_when_source_outgrown(self):
+        # GH-1520: a copy whose scope stops while CopyObject fails because
+        # the source has grown raises the stop, and CopyObject is its last
+        # request: the source is not looked up again.
+        fs = self._make_fs()
+        cached = self._file_object("src")
+        cached.size = 1
+        fs._listing_cache.put_lookup(S3Path("bucket", "src"), {}, cached)
+        error = botocore.exceptions.ClientError(
+            {
+                "Error": {"Code": "InvalidRequest", "Message": "InvalidRequest"},
+                "ResponseMetadata": {"HTTPStatusCode": 400},
+            },
+            "CopyObject",
+        )
+        stop = threading.Event()
+
+        def copy_object(request):
+            stop.set()
+            raise S3ClientError(error).os_error from error
+
+        requests = self._record_requests(fs, responses={"copy_object": copy_object})
+        with stop_retries_on(stop), pytest.raises(CancelledError):
+            fs.cp_file("s3://bucket/src", "s3://bucket/dst")
+        assert [name for name, _ in requests] == ["copy_object"]
+
+    def test_multipart_copy_without_annotations_raises_stop(self):
+        # GH-1520: a multipart copy that an enclosing stop scope stops once
+        # its upload has been sent to completion raises the stop once the
+        # upload has completed, also without annotations, as one with
+        # annotations does once they have been copied.
+        fs = self._make_fs()
+        stop = threading.Event()
+
+        def complete(*args, **kwargs):
+            stop.set()
+            return SimpleNamespace(version_id="v1", etag='"e"')
+
+        plan = self._committing_copy(fs, complete=complete)
+        with stop_retries_on(stop), pytest.raises(CancelledError, match="which is committed"):
+            fs._copy_object_with_multipart_upload(plan.source, plan.destination)
+        fs.core.abort_multipart_upload.assert_not_called()
+
+    def test_copy_object_stopped_sends_no_request(self):
+        # GH-1520: a copy in a stopped scope sends nothing, neither the
+        # lookup of its source nor CopyObject, and raises the stop, as a
+        # write does.
+        fs = self._make_fs()
+        requests = self._record_requests(fs)
+        stop = threading.Event()
+        stop.set()
+        with stop_retries_on(stop), pytest.raises(CancelledError):
+            fs.cp_file("s3://bucket/src", "s3://bucket/dst")
+        assert requests == []
+
+    def test_copy_object_with_multipart_upload_interrupted_cleanup_leaves_running_part(self):
+        # GH-1520: an interrupt of the cleanup of a multipart copy leaves the
+        # request scope without waiting for a part copy that still runs, as
+        # the interrupt stops the cleanup. Leaving it used to wait for the
+        # part, up to one UploadPartCopy of 5 GiB.
+        fs = self._make_fs()
+        plan = self._committing_copy(fs)
+        started, release = threading.Event(), threading.Event()
+
+        def upload_part_copy(part_number, **kwargs):
+            if part_number == 1:
+                started.set()
+                release.wait(2 * EVENT_TIMEOUT)
+                return SimpleNamespace(etag='"e"', part_number=part_number)
+            assert started.wait(EVENT_TIMEOUT)
+            raise PermissionError("Access Denied")
+
+        fs.core.upload_part_copy = upload_part_copy
+        try:
+            with (
+                mock.patch.object(_S3WriteSession, "abort", side_effect=KeyboardInterrupt),
+                pytest.raises(KeyboardInterrupt),
+            ):
+                call_bounded(
+                    fs._copy_object_with_multipart_upload,
+                    plan.source,
+                    plan.destination,
+                    max_workers=2,
+                )
+            assert not release.is_set()
+        finally:
+            release.set()
+
+    @pytest.mark.parametrize(
+        ("bucket", "evicted"), [("b--usw2-az1--x-s3", True), ("bucket", False)]
+    )
+    def test_multipart_copy_invalidates_directory_bucket_listing(self, bucket, evicted):
+        # GH-1520 (from GH-1527): as a file does, a multipart copy
+        # invalidates the listings above its upload in a directory bucket
+        # once the creation has succeeded, since a delimited listing there
+        # shows the upload. A listing cached during the copy used to lack it.
+        fs = self._make_fs()
+        plan = self._committing_copy(fs, bucket=bucket, key="dir/upload/dst")
+        cache = fs._listing_cache
+        cache.put_listing(f"{bucket}/dir", "/", [S3Object.directory(bucket, "dir/other")])
+        evictions = []
+
+        def upload_part_copy(part_number, **kwargs):
+            if part_number == 1:
+                evictions.append(cache.get_listing(f"{bucket}/dir", "/") is None)
+            return SimpleNamespace(etag='"e"', part_number=part_number)
+
+        fs.core.upload_part_copy = upload_part_copy
+        fs._copy_object_with_multipart_upload(plan.source, plan.destination, max_workers=1)
+        assert evictions == [evicted]
 
     def test_cp_file_multipart_parameters(self):
         # GH-967: block_size and max_workers control a multipart copy and are
@@ -5553,7 +5861,8 @@ class TestS3FileSystem:
 
     def test_copy_object_with_multipart_upload_failed_annotation(self):
         # GH-973: a failed annotation copy is raised; the completed
-        # destination is neither aborted nor deleted.
+        # destination is neither aborted nor deleted. GH-1520: the other
+        # annotation is still copied; it used to be skipped.
         fs = self._stubbed_copy_fs()
         with Stubber(fs.core.client) as stubber:
             stub_multipart_copy(stubber, fail_annotation=True)
