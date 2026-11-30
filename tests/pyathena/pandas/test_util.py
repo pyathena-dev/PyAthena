@@ -560,6 +560,12 @@ def test_to_sql_session_credentials_and_s3_config(monkeypatch, executor_class, c
     # GH-1067: the upload workers used the default credential chain instead of
     # the credentials of connect(session=...), and no S3 request used s3_config.
     credentials = Session().get_credentials().get_frozen_credentials()
+    session = Session(
+        aws_access_key_id=credentials.access_key,
+        aws_secret_access_key=credentials.secret_key,
+        aws_session_token=credentials.token,
+        region_name=ENV.region_name,
+    )
     # The default credential chain, as the workers would resolve it, fails.
     for key in ("AWS_PROFILE", "AWS_DEFAULT_PROFILE", "AWS_SESSION_TOKEN"):
         monkeypatch.delenv(key, raising=False)
@@ -579,12 +585,6 @@ def test_to_sql_session_credentials_and_s3_config(monkeypatch, executor_class, c
         )
         connect_kwargs = {**connect_kwargs, "botocore_session": sts.botocore_session}
     else:
-        session = Session(
-            aws_access_key_id=credentials.access_key,
-            aws_secret_access_key=credentials.secret_key,
-            aws_session_token=credentials.token,
-            region_name=ENV.region_name,
-        )
         connect_kwargs = {**connect_kwargs, "session": session}
     with (
         contextlib.closing(

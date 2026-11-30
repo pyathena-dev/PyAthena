@@ -1095,9 +1095,13 @@ class STSResponder:
     ) -> None:
         """Register the responder on a new botocore session.
 
+        The values are written into the XML response as they are; STS key IDs,
+        secret keys and session tokens use only letters, digits and "+/=".
+
         Args:
             credentials: The access key ID and expiration of each response;
-                by default, one response with credentials valid for an hour.
+                by default, one response with the key ID ``ASIAROLE`` valid for
+                an hour.
             secret_key: The secret access key of the responses.
             session_token: The session token of the responses; an empty one
                 stands for long-term credentials, which sign without a token.
