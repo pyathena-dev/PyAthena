@@ -2958,8 +2958,8 @@ class S3FileSystem(AbstractFileSystem):
                 an object at its key, such as a directory, writes no
                 destination and does not conflict. Also if ``batch_size`` is
                 neither positive, -1, nor None, or if ``block_size`` or
-                ``max_workers`` is invalid (see :meth:`cp_file`), which is
-                raised before anything is copied.
+                ``max_workers`` is invalid (see :meth:`cp_file`) and a source
+                is to be copied, which is raised before anything is copied.
             FileNotFoundError: If a source does not exist, once the running
                 copies have ended; nothing is deleted.
             OSError: If bucket versioning cannot be read.
@@ -3217,7 +3217,8 @@ class S3FileSystem(AbstractFileSystem):
                 object at its key, such as a directory, which is not copied.
                 Also if ``batch_size`` is neither positive, -1, nor None, or
                 if ``block_size`` or ``max_workers`` is invalid (see
-                :meth:`cp_file`), which is raised before anything is copied.
+                :meth:`cp_file`) and a source is to be copied, which is
+                raised before anything is copied.
             OSError: If bucket versioning cannot be read for the checks.
         """
         path1, path2 = self._stringify_paths(path1), self._stringify_paths(path2)

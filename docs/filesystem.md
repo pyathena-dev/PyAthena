@@ -126,10 +126,10 @@ threads of their own. With several transfers at once, each object sends at most
 `max(1, max_workers // n)` range reads, parts, or part copies at once, `n` being the
 smaller of `batch_size` and the number of objects, so that a batch keeps about
 `max_workers` requests in the request pool and as many parts in memory; a smaller
-positive `max_workers` given to the method is kept. A single object keeps the filesystem's
-`max_workers`. `cat`, `cat_ranges`, and a small `pipe` send their single request from the
-transfer's thread, so a `batch_size` larger than `max_workers` sends that many requests
-at once.
+positive `max_workers` given to the method is kept. A single object keeps the
+filesystem's `max_workers` by default. `cat`, `cat_ranges`, and a small `pipe` send their
+single request from the transfer's thread, so a `batch_size` larger than `max_workers`
+sends that many requests at once.
 As with fsspec's `AsyncFileSystem`, the mapping of `pipe` may be any object other than a
 string with an `items()` method, such as a `dict` or a `types.MappingProxyType`, and the
 starts and ends of `cat_ranges` may be lists, tuples, or other sequences with one offset
@@ -354,9 +354,10 @@ use parts large enough to stay within the limit.
 `cp` copies an object larger than 5 GiB with a multipart upload instead of a single
 CopyObject request, with the same result as CopyObject. Its `block_size` (5 GiB by
 default) is the target size of the copied parts (see `part_ranges()` below), and its
-`max_workers` the number of part copies at once; 0 or `None` selects the default. `cp` and `mv` raise `ValueError` for a
-`block_size` outside 5 MiB to 5 GiB or a negative `max_workers` before copying anything,
-whatever the size of the source. If HeadObject reports a size
+`max_workers` the number of part copies at once; 0 or `None` selects the default. When
+they copy an object, `cp` and `mv` raise `ValueError` for a `block_size` outside 5 MiB
+to 5 GiB or a negative `max_workers` before copying anything, whatever the size of the
+source. If HeadObject reports a size
 of at most 5 GiB when the copy starts, for example because the size that `cp` found
 came from a cached listing, the object is copied with CopyObject instead. If CopyObject
 rejects a source with `InvalidRequest` because it has grown past 5 GiB since its size
