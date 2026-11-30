@@ -3648,6 +3648,50 @@ class TestS3FileSystem:
         assert len(requests) == int(evicted)
 
     @pytest.mark.parametrize(
+        "own",
+        [
+            {"SSECustomerAlgorithm": "AES256", "SSECustomerKey": "k" * 32},
+            {"RequestPayer": "requester"},
+        ],
+        ids=["sse_c", "requester_pays"],
+    )
+    def test_lookup_with_filesystem_parameters_uses_cache(self, own):
+        # GH-1525: a lookup with the filesystem's own authorization
+        # parameters sends what one without them sends, so it uses the same
+        # cached results, also the listings. Other values are cached apart,
+        # by all the parameters that the request carries.
+        fs = self._make_fs()
+        fs._core = fs.core.with_request_kwargs(own)
+        requests = self._record_requests(fs, responses=self._store_responses({"dir/a": (1, '"a"')}))
+        fs.ls("s3://bucket/dir")
+        requests.clear()
+
+        assert fs.info("s3://bucket/dir/a", **own).size == 1
+        assert fs.exists("s3://bucket/dir/a", **own)
+        assert requests == []
+        other = {"ExpectedBucketOwner": "111122223333"}
+        fs.info("s3://bucket/dir/a", **other)
+        fs.info("s3://bucket/dir/a", **own, **other)
+        assert requests == [("head_object", {"Bucket": "bucket", "Key": "dir/a", **own, **other})]
+
+    def test_bucket_lookup_cached_by_expected_bucket_owner(self):
+        # GH-1525: HeadBucket sends only ExpectedBucketOwner, so the other
+        # lookup parameters do not send it again.
+        fs = self._make_fs()
+        requests = self._record_requests(fs, responses={"head_bucket": lambda request: {}})
+        fs.info("s3://bucket")
+
+        assert fs.info("s3://bucket", RequestPayer="requester").type == (
+            S3ObjectType.S3_OBJECT_TYPE_DIRECTORY
+        )
+        assert fs.exists("s3://bucket", **self.LOOKUP_KWARGS)
+        assert [name for name, _ in requests] == ["head_bucket", "head_bucket"]
+        assert requests[-1] == (
+            "head_bucket",
+            {"Bucket": "bucket", "ExpectedBucketOwner": "111122223333"},
+        )
+
+    @pytest.mark.parametrize(
         ("change", "cached"),
         [
             ("delete", False),
