@@ -140,7 +140,8 @@ class _S3TransactionWrite:
     coroutine for the write includes the discard. The coroutine calls
     :meth:`cancel` once the cancellation has been raised, which drops the
     file from the transaction also when the write had ended before it was
-    stopped, and then discards it.
+    stopped, and then attempts to discard it, unless the filesystem refuses
+    to schedule the discard.
 
     Args:
         fs: The filesystem, which is in a transaction.
@@ -558,8 +559,8 @@ class AioS3FileSystem(AsyncFileSystem):
         A cancellation, or an interrupt such as ``KeyboardInterrupt`` raised
         in the waiting task, keeps the file out of the transaction, which
         would otherwise commit it, and attempts to discard it: a write whose
-        last part was running when it was cancelled has nothing left that
-        its stop would skip. A write that the cancellation stops attempts to
+        last part was running when it was cancelled has no later part for its
+        stop to skip. A write that the cancellation stops attempts to
         discard its file before it ends, which a first cancellation waits
         for; a repeated one ends that wait. The discard of the file of a
         write that ended before is attempted in a thread of the filesystem
