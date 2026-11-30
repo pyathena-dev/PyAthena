@@ -186,13 +186,21 @@ S3 Requests
 .. autoclass:: pyathena.filesystem.s3_object.S3DeleteBatch
    :members:
 
-Multipart Writer
-----------------
+Multipart Writer and Write Session
+----------------------------------
 
 .. autoclass:: pyathena.filesystem.s3_writer.S3MultipartWriter
    :members:
 
-.. autoclass:: pyathena.filesystem.s3_writer.S3MultipartStateError
+.. autoclass:: pyathena.filesystem.s3_writer.S3WriteSession
+   :members:
+
+.. autoclass:: pyathena.filesystem.s3_writer.S3WriteState
+   :members:
+
+.. autoclass:: pyathena.filesystem.s3_writer.S3WriteStateError
+
+.. autodata:: pyathena.filesystem.s3_writer.S3MultipartStateError
 
 S3 Errors
 ---------
