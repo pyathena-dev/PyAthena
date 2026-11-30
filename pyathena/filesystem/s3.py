@@ -3902,10 +3902,8 @@ class S3FileSystem(AbstractFileSystem):
                 (e.g., ContentType, StorageClass) on the single-request
                 path, as given. The ``block_size``, ``max_workers``,
                 ``s3_additional_kwargs`` and ``compression`` parameters of
-                ``open()`` are also accepted; ``block_size`` is that of a
-                write with ``open()``, which selects the single-request
-                path for data up to its size, and ``compression`` is the
-                codec to compress the value with before it is uploaded, or
+                ``open()`` are also accepted; ``compression`` is the codec
+                to compress the value with before it is uploaded, or
                 ``"infer"`` to take it from the extension of the path. On
                 the single-request path, PutObject receives the
                 ``s3_additional_kwargs`` that it accepts.
@@ -3916,13 +3914,11 @@ class S3FileSystem(AbstractFileSystem):
                 committed.
             ValueError: If the path does not contain a key or specifies a
                 version, if the compression is not supported, if the block
-                size, or the ``default_block_size`` of the filesystem if
-                none is given, is not between
-                ``S3Core.MULTIPART_UPLOAD_MIN_PART_SIZE`` and
-                ``S3Core.MULTIPART_UPLOAD_MAX_PART_SIZE``, inclusive,
-                whatever the size of the data, or if the data takes more
-                than ``S3Core.MULTIPART_UPLOAD_MAX_PARTS`` blocks. Raised
-                before any request.
+                size, or the ``default_block_size`` of the filesystem if none
+                is given, is not valid for a write with ``open()`` (see
+                ``S3Core.check_block_size``), or if the data takes more than
+                ``S3Core.MULTIPART_UPLOAD_MAX_PARTS`` blocks. Raised before
+                any request.
         """
         # In a transaction, through the buffered open() path, which keeps the
         # deferred-commit semantics of fsspec transactions.
@@ -3933,10 +3929,6 @@ class S3FileSystem(AbstractFileSystem):
     def _write_block_size(self, block_size: int | None) -> int:
         """Resolve and check the block size of a :meth:`pipe_file` or :meth:`put_file`.
 
-        The block size means what it means for a write with ``open()``, and
-        is checked before any request, so that the outcome does not depend
-        on the size of the data or on whether the write is in a transaction.
-
         Args:
             block_size: The block size given, or None for the
                 ``default_block_size`` of the filesystem.
@@ -3945,9 +3937,7 @@ class S3FileSystem(AbstractFileSystem):
             The block size of the write.
 
         Raises:
-            ValueError: If the block size is not between
-                ``S3Core.MULTIPART_UPLOAD_MIN_PART_SIZE`` and
-                ``S3Core.MULTIPART_UPLOAD_MAX_PART_SIZE``, inclusive.
+            ValueError: As in ``S3Core.check_block_size``.
         """
         if block_size is None:
             block_size = self.default_block_size
@@ -4509,10 +4499,9 @@ class S3FileSystem(AbstractFileSystem):
                 exists, or an object is created at it before the upload is
                 committed.
             ValueError: If the block size, or the ``default_block_size`` of
-                the filesystem if none is given, is not between
-                ``S3Core.MULTIPART_UPLOAD_MIN_PART_SIZE`` and
-                ``S3Core.MULTIPART_UPLOAD_MAX_PART_SIZE``, inclusive, or if
-                the file takes more than ``S3Core.MULTIPART_UPLOAD_MAX_PARTS``
+                the filesystem if none is given, is not valid for a write
+                with ``open()`` (see ``S3Core.check_block_size``), or if the
+                file takes more than ``S3Core.MULTIPART_UPLOAD_MAX_PARTS``
                 blocks. Raised before any request.
 
         Note:

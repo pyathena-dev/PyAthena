@@ -6158,34 +6158,33 @@ class TestS3FileSystem:
         fs.core.call.assert_not_called()
 
     @pytest.mark.parametrize(
-        ("method", "default_block_size", "kwargs"),
+        ("method", "kwargs", "default_block_size"),
         [
-            ("pipe_file", S3FileSystem.DEFAULT_BLOCK_SIZE, {"block_size": 0}),
-            ("pipe_file", S3FileSystem.DEFAULT_BLOCK_SIZE, {"block_size": -1}),
-            (
+            pytest.param("pipe_file", {"block_size": 0}, None, id="pipe_file-zero"),
+            pytest.param("pipe_file", {"block_size": -1}, None, id="pipe_file-negative"),
+            pytest.param(
                 "pipe_file",
-                S3FileSystem.DEFAULT_BLOCK_SIZE,
                 {"block_size": S3Core.MULTIPART_UPLOAD_MIN_PART_SIZE - 1},
+                None,
+                id="pipe_file-below_min",
             ),
-            (
+            pytest.param(
                 "pipe_file",
-                S3FileSystem.DEFAULT_BLOCK_SIZE,
                 {"block_size": S3Core.MULTIPART_UPLOAD_MAX_PART_SIZE + 1},
+                None,
+                id="pipe_file-above_max",
             ),
             # The default of the filesystem, as for open().
-            ("pipe_file", S3Core.MULTIPART_UPLOAD_MIN_PART_SIZE - 1, {}),
-            ("put_file", S3FileSystem.DEFAULT_BLOCK_SIZE, {"block_size": 0}),
-        ],
-        ids=[
-            "pipe_file-zero",
-            "pipe_file-negative",
-            "pipe_file-below_min",
-            "pipe_file-above_max",
-            "pipe_file-default_below_min",
-            "put_file-zero",
+            pytest.param(
+                "pipe_file",
+                {},
+                S3Core.MULTIPART_UPLOAD_MIN_PART_SIZE - 1,
+                id="pipe_file-default_below_min",
+            ),
+            pytest.param("put_file", {"block_size": 0}, None, id="put_file-zero"),
         ],
     )
-    def test_pipe_put_file_invalid_block_size(self, tmp_path, method, default_block_size, kwargs):
+    def test_pipe_put_file_invalid_block_size(self, tmp_path, method, kwargs, default_block_size):
         # GH-1592: the block size of a write is checked before any request,
         # including the lookup of mode="create", as open() checks it, whatever
         # the size of the data. Data up to the block size used to be written
@@ -6193,7 +6192,8 @@ class TestS3FileSystem:
         # outside the part size limits, and put_file() took 0 for the default
         # of the filesystem. (In a transaction, see the aio test.)
         fs = self._make_fs()
-        fs.default_block_size = default_block_size
+        if default_block_size is not None:
+            fs.default_block_size = default_block_size
         requests = self._record_requests(fs, exists=False)
         lpath = tmp_path / "data"
         lpath.write_bytes(b"abc")
