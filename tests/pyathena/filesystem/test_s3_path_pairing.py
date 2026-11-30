@@ -257,6 +257,14 @@ class TestS3PathPairing:
                 [("s3://bucket/b", "s3://bucket/z"), ("s3://bucket/z", "s3://bucket/n")],
                 "another path that is moved",
             ),
+            # GH-1509: a path with an empty version ID names its key.
+            (
+                [
+                    (S3Path("bucket", "a"), S3Path("bucket", "k", "")),
+                    (S3Path("bucket", "b"), S3Path("bucket", "k")),
+                ],
+                "same destination",
+            ),
         ],
     )
     def test_move_pairs_conflicts(self, pairs, match):

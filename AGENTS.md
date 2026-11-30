@@ -99,6 +99,7 @@ uv run --env-file .env pytest -n 1 tests/pyathena/test_cursor.py -v
 - Make expected values independent of the implementation under test. A library comparison is appropriate when matching that library is the contract; describe intentional differences with explicit expected values.
 - Preserve test IDs, parameter coverage, marks, fixture scopes, and resource cleanup when reorganizing tests. SQLAlchemy compliance tests retain their upstream class and plugin conventions and applicable attribution.
 - **Integration tests** (need AWS) use cursor/engine fixtures with real Athena queries; **unit tests** (no AWS) call functions directly with test data
+- A test that reaches AWS without a cursor, engine, or filesystem fixture requests `aws_test_schema` with `@pytest.mark.usefixtures`; pytest marks every test under `tests/pyathena/` that depends on it `aws`, and `-m "not aws" tests/pyathena/` selects the tests that need no AWS
 
 ### Markdown Lint
 

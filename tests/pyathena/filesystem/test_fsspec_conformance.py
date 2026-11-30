@@ -22,7 +22,7 @@ from tests.pyathena.conftest import connect
 
 class S3Fixtures(abstract.AbstractFixtures):
     @pytest.fixture(scope="class")
-    def fs(self):
+    def fs(self, aws_test_schema):
         return s3_filesystem(connect())
 
     @pytest.fixture
@@ -53,7 +53,7 @@ class S3Fixtures(abstract.AbstractFixtures):
 # S3FileSystem, so only its copy, get, and put have classes of their own.
 class AioS3Fixtures(S3Fixtures):
     @pytest.fixture(scope="class")
-    def fs(self):
+    def fs(self, aws_test_schema):
         fs = s3_filesystem(connect(), AioS3FileSystem)
         yield fs
         fs.close()

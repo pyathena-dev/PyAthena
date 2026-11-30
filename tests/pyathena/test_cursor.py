@@ -1000,6 +1000,7 @@ class TestCursor:
     def test_cancel_initial(self, cursor):
         pytest.raises(ProgrammingError, cursor.cancel)
 
+    @pytest.mark.usefixtures("aws_test_schema")
     def test_multiple_connection(self):
         def execute_other_thread():
             with (
@@ -1363,6 +1364,7 @@ class TestCursor:
             cache_expiration_time=100,
         )
 
+    @pytest.mark.usefixtures("aws_test_schema")
     def test_connection_level_callback(self):
         """Test connection-level default callback."""
         callback_results = []
@@ -1385,6 +1387,7 @@ class TestCursor:
             row = cursor.fetchone()
             assert row == (3,)
 
+    @pytest.mark.usefixtures("aws_test_schema")
     def test_multiple_callbacks_invoked(self):
         """Test that both connection and execute callbacks are invoked when both are set."""
         connection_callbacks = []
@@ -1582,6 +1585,7 @@ class TestCursor:
         assert exc_info.value is raised[0]
         cancel.assert_called_once_with("query_id")
 
+    @pytest.mark.usefixtures("aws_test_schema")
     def test_on_poll_connection_level(self):
         """Connection-level on_poll fires during query execution."""
         states = []
@@ -1596,6 +1600,7 @@ class TestCursor:
             assert states[-1] == AthenaQueryExecution.STATE_SUCCEEDED
             assert cursor.fetchone() == (1,)
 
+    @pytest.mark.usefixtures("aws_test_schema")
     def test_on_poll_cursor_level(self):
         """on_poll passed via cursor() fires during query execution."""
         states = []

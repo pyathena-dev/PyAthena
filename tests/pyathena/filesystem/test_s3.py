@@ -175,14 +175,14 @@ class TestS3FileSystem:
                 cache.put_buckets([] if value is None else value)
             elif kind == "listing":
                 cache.put_listing(
-                    *args, [fs._directory_object("bucket", "dir")] if value is None else value
+                    *args, [S3Object.directory("bucket", "dir")] if value is None else value
                 )
             else:
                 (path,) = args
                 cache.put_lookup(
                     path,
                     TestS3FileSystem.LOOKUP_KWARGS if kind == "lookups" else {},
-                    fs._directory_object(path.bucket, path.key) if value is None else value,
+                    S3Object.directory(path.bucket, path.key) if value is None else value,
                 )
 
     @staticmethod
@@ -232,6 +232,7 @@ class TestS3FileSystem:
                 gc.enable()
         assert remaining == [0]
 
+    @pytest.mark.usefixtures("isolated_aws_config")
     def test_get_client_compatible_with_s3fs(self):
         # Only constructs a boto3 client; no AWS access.
         fs = S3FileSystem(
@@ -264,6 +265,7 @@ class TestS3FileSystem:
             ({"profile": "other", "profile_name": "default"}, "DEFAULTKEY"),
         ],
     )
+    @pytest.mark.usefixtures("isolated_aws_config")
     def test_get_client_compatible_with_s3fs_profile(self, monkeypatch, tmp_path, kwargs, expected):
         # Only constructs a boto3 client from local profile files; no AWS access.
         config = tmp_path / "config"
@@ -273,14 +275,6 @@ class TestS3FileSystem:
             "[default]\naws_access_key_id = DEFAULTKEY\naws_secret_access_key = secret\n"
             "[other]\naws_access_key_id = OTHERKEY\naws_secret_access_key = secret\n"
         )
-        for name in (
-            "AWS_PROFILE",
-            "AWS_DEFAULT_PROFILE",
-            "AWS_ACCESS_KEY_ID",
-            "AWS_SECRET_ACCESS_KEY",
-            "AWS_SESSION_TOKEN",
-        ):
-            monkeypatch.delenv(name, raising=False)
         monkeypatch.setenv("AWS_CONFIG_FILE", str(config))
         monkeypatch.setenv("AWS_SHARED_CREDENTIALS_FILE", str(credentials))
 
@@ -327,7 +321,7 @@ class TestS3FileSystem:
         # uncached lookup with HeadObject finds.
         fs = self._make_fs()
         fs._listing_cache.put_listing(
-            "bucket", "/", [fs._directory_object("bucket", "d"), self._file_object("d")]
+            "bucket", "/", [S3Object.directory("bucket", "d"), self._file_object("d")]
         )
 
         assert fs.isfile("s3://bucket/d")
@@ -441,7 +435,7 @@ class TestS3FileSystem:
     def test_info_bucket_missing_from_bucket_listing(self):
         # GH-980: the bucket listing holds only the buckets of the caller.
         fs = self._make_fs()
-        fs._listing_cache.put_buckets([fs._directory_object("mine", None)])
+        fs._listing_cache.put_buckets([S3Object.directory("mine")])
         fs.core.call.return_value = {}
 
         info = fs.info("s3://other-account-bucket")
@@ -460,6 +454,7 @@ class TestS3FileSystem:
 
         info = fs.info(path)
         assert (info.name, info.type, info.size) == ("", S3ObjectType.S3_OBJECT_TYPE_DIRECTORY, 0)
+        assert info.storage_class == S3StorageClass.S3_STORAGE_CLASS_BUCKET
         assert fs.isdir(path)
         assert not fs.isfile(path)
         assert fs.size(path) == 0
@@ -846,7 +841,7 @@ class TestS3FileSystem:
         if kind in ("buckets", "listing"):
             cached = [self._file_object("dir/a")]
         elif args[0].key is None:
-            cached = fs._directory_object("bucket", None)
+            cached = S3Object.directory("bucket")
         else:
             cached = self._file_object("key")
         self._cache(fs, entry, value=cached)
@@ -1085,7 +1080,7 @@ class TestS3FileSystem:
         file = self._file_object("dir/a")
         file["metadata"] = {"k": "v"}
         fs._listing_cache.put_listing(
-            "bucket/dir", "/", [file, fs._directory_object("bucket", "dir/sub")]
+            "bucket/dir", "/", [file, S3Object.directory("bucket", "dir/sub")]
         )
         fs._listing_cache.put_listing("bucket/dir", "", [file])
         fs._listing_cache.put_listing("bucket/dir/sub", "/", [self._file_object("dir/sub/b")])
@@ -1123,9 +1118,7 @@ class TestS3FileSystem:
         fs = self._make_fs()
         # A listing of another prefix fails, which the walk skips.
         fs.core.call.side_effect = FileNotFoundError
-        fs._listing_cache.put_listing(
-            "bucket/dir", "/", [fs._directory_object("bucket", "dir/sub")]
-        )
+        fs._listing_cache.put_listing("bucket/dir", "/", [S3Object.directory("bucket", "dir/sub")])
         fs._listing_cache.put_listing("bucket/dir/sub", "/", [self._file_object("dir/sub/b")])
 
         walked = []
@@ -1840,7 +1833,7 @@ class TestS3FileSystem:
 
     def test_refresh_evicts_cached_object_and_bucket_not_found(self):
         fs = self._make_fs()
-        bucket = fs._directory_object("bucket", None)
+        bucket = S3Object.directory("bucket")
         fs._listing_cache.put_lookup(S3Path("bucket", "key"), {}, self._file_object("key"))
         fs._listing_cache.put_lookup(S3Path("bucket"), {}, bucket)
         fs._listing_cache.put_buckets([bucket])
@@ -1864,7 +1857,7 @@ class TestS3FileSystem:
 
     def test_exists_refresh_bypasses_cache(self):
         fs = self._make_fs()
-        bucket = fs._directory_object("bucket", None)
+        bucket = S3Object.directory("bucket")
         fs._listing_cache.put_lookup(S3Path("bucket", "key"), {}, self._file_object("key"))
         fs._listing_cache.put_lookup(S3Path("bucket"), {}, bucket)
         fs._listing_cache.put_buckets([bucket])
@@ -1885,7 +1878,7 @@ class TestS3FileSystem:
 
     def test_missing_bucket_keeps_bucket_listing_without_it(self):
         fs = self._make_fs()
-        fs._listing_cache.put_buckets([fs._directory_object("bucket", None)])
+        fs._listing_cache.put_buckets([S3Object.directory("bucket")])
         fs.core.call.side_effect = FileNotFoundError
 
         assert not fs.exists("s3://missing")
@@ -2307,6 +2300,7 @@ class TestS3FileSystem:
         )
         assert pairs == expected
 
+    @pytest.mark.usefixtures("isolated_aws_config")
     def test_requester_pays(self):
         # GH-969: RequestPayer is sent only with the operations that accept
         # it, and one given to a call does not conflict with it (GH-946).
@@ -2765,9 +2759,7 @@ class TestS3FileSystem:
         # GH-1008: recursive copy() passes the directories, which used to be
         # sent to CopyObject and fail with NoSuchKey.
         fs = self._make_fs()
-        fs._info_entry = mock.MagicMock(
-            return_value=S3FileSystem._directory_object("bucket", "src")
-        )
+        fs._info_entry = mock.MagicMock(return_value=S3Object.directory("bucket", "src"))
         fs.core.copy_object = mock.MagicMock()
 
         fs.cp_file("s3://bucket/src", "s3://bucket/dst")
@@ -6081,7 +6073,7 @@ class TestS3FileSystem:
         # bucket listing nor the result of a lookup without them.
         fs = self._make_fs()
         fs.core.call.return_value = {}
-        fs._listing_cache.put_buckets([fs._directory_object("bucket", None)])
+        fs._listing_cache.put_buckets([S3Object.directory("bucket")])
 
         for _ in range(2):
             assert fs.exists("s3://bucket")
@@ -6289,7 +6281,7 @@ class TestS3FileSystem:
     def test_cat_file_suffix_range_key_ending_in_slash(self):
         fs, _ = self._make_object_fs(b"abc")
         # info() reports a key ending in "/" as a directory.
-        fs._info_entry.return_value = S3FileSystem._directory_object("bucket", "dir")
+        fs._info_entry.return_value = S3Object.directory("bucket", "dir")
 
         assert fs.cat_file("s3://bucket/dir/", start=-2) == b"bc"
         fs.core.client.get_object.assert_called_once_with(
@@ -6332,9 +6324,7 @@ class TestS3FileSystem:
     @pytest.mark.parametrize(("start", "end"), [(-5, 3), (0, -1), (5, 5)])
     def test_cat_file_range_directory(self, start, end):
         fs = self._make_fs()
-        fs._info_entry = mock.MagicMock(
-            return_value=S3FileSystem._directory_object("bucket", "dir")
-        )
+        fs._info_entry = mock.MagicMock(return_value=S3Object.directory("bucket", "dir"))
 
         # A prefix is not read as an empty object.
         with pytest.raises(FileNotFoundError):
@@ -6366,7 +6356,7 @@ class TestS3FileSystem:
         # which become local directories as with fsspec's get_file().
         fs = self._make_fs()
         fs.default_cache_type = "bytes"
-        fs._info_entry = mock.MagicMock(return_value=S3FileSystem._directory_object("bucket", key))
+        fs._info_entry = mock.MagicMock(return_value=S3Object.directory("bucket", key))
         rpath = f"s3://bucket/{key}" if key else "s3://bucket"
         lpath = tmp_path / "out" / "dir"
 
@@ -6479,7 +6469,7 @@ class TestS3FileSystem:
         def info_entry(path, version_id=None, **_kwargs):
             if (version_id or S3Path.of(path).version_id) == "v1":
                 return version
-            return S3FileSystem._directory_object("bucket", "key")
+            return S3Object.directory("bucket", "key")
 
         fs._info_entry.side_effect = info_entry
         get_object = fs.core.client.get_object.side_effect
@@ -7195,9 +7185,7 @@ class TestS3FileSystem:
     @pytest.mark.parametrize("cache_type", ["bytes", "all", "first"])
     def test_open_directory(self, cache_type):
         fs = self._make_fs()
-        fs._info_entry = mock.MagicMock(
-            return_value=S3FileSystem._directory_object("bucket", "dir")
-        )
+        fs._info_entry = mock.MagicMock(return_value=S3Object.directory("bucket", "dir"))
 
         # A prefix is not read as an empty object.
         with pytest.raises(FileNotFoundError):
@@ -8140,7 +8128,7 @@ class TestS3FileSystem:
             stubber.assert_no_pending_responses()
 
     @pytest.fixture(scope="class")
-    def fs(self, request):
+    def fs(self, request, aws_test_schema):
         if not hasattr(request, "param"):
             request.param = {}
         return s3_filesystem(connect(), **request.param)
@@ -9397,6 +9385,7 @@ class TestS3FileSystem:
             # A recursive call must validate before applying any ACL.
             fs.chmod(f"s3://{ENV.s3_staging_bucket}", "bucket-owner-full-control", recursive=True)
 
+    @pytest.mark.usefixtures("aws_test_schema")
     def test_error_translation_permission_error(self):
         # Unsigned access to a private object: 403 -> PermissionError.
         anon_fs = S3FileSystem(anon=True, skip_instance_cache=True)
@@ -9548,6 +9537,7 @@ class TestS3FileSystem:
                 f.setxattr(attr2="value2")
             f.write(data)
 
+    @pytest.mark.usefixtures("aws_test_schema")
     def test_pandas_read_csv(self):
         import pandas
 
@@ -9570,6 +9560,7 @@ class TestS3FileSystem:
             # (6 * (2**20),),  # 12MB
         ],
     )
+    @pytest.mark.usefixtures("aws_test_schema")
     def test_pandas_write_csv(self, line_count):
         import pandas
 
@@ -9912,7 +9903,6 @@ class TestS3File:
             "complete_multipart_upload",
         ):
             setattr(fs.core, name, mock.MagicMock())
-        fs._get_lookup_kwargs.side_effect = S3FileSystem._get_lookup_kwargs
         # The request pool, whose scopes the files take by default.
         fs.max_workers = 4
         fs._request_pool = S3ThreadPool(fs.max_workers)

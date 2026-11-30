@@ -11,7 +11,9 @@ from __future__ import annotations
 
 import os
 import re
+from collections.abc import Collection, Iterable
 from dataclasses import dataclass, replace
+from glob import has_magic
 from re import Pattern
 from typing import ClassVar
 
@@ -35,6 +37,7 @@ class S3Path:
             None. A trailing slash is kept, and a key of only slashes
             (``bucket//``) names the bucket (see ``is_bucket``).
         version_id: The version ID, or None for a path without a version.
+            An empty version ID is stored as None.
 
     Example:
         >>> path = S3Path.parse("s3://bucket/dir/key?versionId=v1")
@@ -74,9 +77,11 @@ class S3Path:
     version_id: str | None = None
 
     def __post_init__(self) -> None:
-        """Store an empty key as None, so that the path is the bucket path it prints as."""
+        """Store an empty key or version ID as None, as the path prints without them."""
         if self.key == "":
             object.__setattr__(self, "key", None)
+        if self.version_id == "":
+            object.__setattr__(self, "version_id", None)
 
     @classmethod
     def parse(cls, path: str) -> S3Path:
@@ -192,6 +197,37 @@ class S3Path:
             return ""
         return path[len(path.rstrip("/")) :]
 
+    @classmethod
+    def is_glob(cls, path: str) -> bool:
+        """Return whether a path string is a glob pattern; a version ID query is not one.
+
+        Args:
+            path: The path string.
+
+        Returns:
+            True if the path has glob characters and no version ID query.
+        """
+        return has_magic(path) and not cls.has_version_id(path)
+
+    @classmethod
+    def partition_by_version(cls, paths: Iterable[str]) -> tuple[list[str], list[str]]:
+        """Split path strings into those with a version ID query and the others.
+
+        Each list keeps the order of the paths. As with
+        :meth:`has_version_id`, any string is accepted.
+
+        Args:
+            paths: The path strings.
+
+        Returns:
+            Tuple of the paths with a version ID query and the other paths.
+        """
+        versions: list[str] = []
+        others: list[str] = []
+        for path in paths:
+            (versions if cls.has_version_id(path) else others).append(path)
+        return versions, others
+
     @property
     def is_bucket(self) -> bool:
         """Whether the path names the bucket: it has no key, or a key of only slashes."""
@@ -227,6 +263,49 @@ class S3Path:
         """
         return self.with_version_id(None) if self.version_id == "null" else self
 
+    def target_for(self, versioning_enabled_buckets: Collection[str]) -> S3Path:
+        """Return the move target of the path for a known bucket versioning state.
+
+        As :attr:`target`, except that a ``null`` version in a bucket whose
+        versioning is enabled stays distinct from its key.
+
+        Args:
+            versioning_enabled_buckets: The names of the buckets whose
+                versioning is enabled: a collection, not a single name, which
+                ``in`` would match as a substring.
+
+        Returns:
+            The path, keeping a ``null`` version only when its bucket has
+            versioning enabled.
+        """
+        return self if self.bucket in versioning_enabled_buckets else self.target
+
+    @property
+    def subtree_prefix(self) -> str:
+        """The key prefix that selects the keys under the path.
+
+        ``""`` for a path without a key, and otherwise the key without its
+        trailing slashes, followed by ``/``: ``a/`` for both ``a`` and
+        ``a//``, and ``/`` for the key ``/`` of ``bucket//``. S3 matches a
+        ``Prefix`` as a plain string, so a listing by the key also returns
+        sibling keys that merely start with the same characters (e.g.,
+        ``key.bak``), which this prefix excludes. For a listed directory,
+        whose key is taken as it is, see :meth:`S3Object.listing_prefix`.
+        """
+        return f"{self.key.rstrip('/')}/" if self.key else ""
+
+    def covers(self, key: str) -> bool:
+        """Return whether a key is the key of the path or a key under it.
+
+        Args:
+            key: The key.
+
+        Returns:
+            True for the key of the path and for the keys that start with
+            :attr:`subtree_prefix`; any key for a path without a key.
+        """
+        return key == self.key or key.startswith(self.subtree_prefix)
+
     def with_key_suffix(self, suffix: str) -> S3Path:
         """Return the path that a suffix names below this one, with the suffix as it is.
 
@@ -255,7 +334,8 @@ class S3Path:
         """Return the path with another version ID.
 
         Args:
-            version_id: The version ID, or None for the path without a version.
+            version_id: The version ID, or None or an empty string for the
+                path without a version.
 
         Returns:
             The path with the version ID.

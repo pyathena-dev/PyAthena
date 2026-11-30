@@ -833,6 +833,7 @@ class TestArrowCursor:
         assert values[3] == "N/A"
         assert values[4] == "NULL"
 
+    @pytest.mark.usefixtures("aws_test_schema")
     def test_fetch_converts_each_value_once(self):
         """The fetch methods call the converter once per value, after a set() too."""
         calls = []
@@ -911,6 +912,7 @@ class TestArrowCursor:
             arrow_cursor.fetchall()
 
     @pytest.mark.skipif(not ENV.managed_work_group, reason="AWS_ATHENA_MANAGED_WORKGROUP not set")
+    @pytest.mark.usefixtures("aws_test_schema")
     def test_managed_results_match_result_file(self):
         """Managed results have the types and values of the CSV result file.
 

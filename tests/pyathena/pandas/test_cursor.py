@@ -263,6 +263,7 @@ class TestPandasCursor:
         ],
         ids=["c", "pyarrow", "duplicate_name"],
     )
+    @pytest.mark.usefixtures("aws_test_schema")
     def test_binary_without_converter(self, engine, removed, second_column, second_value):
         """Without a varbinary converter, binary values are the hex text of the result.
 
@@ -1679,6 +1680,7 @@ class TestPandasCursor:
             pandas_cursor.fetchall()
 
     @pytest.mark.skipif(not ENV.managed_work_group, reason="AWS_ATHENA_MANAGED_WORKGROUP not set")
+    @pytest.mark.usefixtures("aws_test_schema")
     def test_managed_results_match_result_file(self):
         """Managed results have the dtypes and values of the CSV result file.
 

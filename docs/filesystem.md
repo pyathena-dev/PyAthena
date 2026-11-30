@@ -707,7 +707,8 @@ fs.put_file("local-file", path)
 `getxattr()` and `setxattr()`, their asynchronous counterparts, `S3File`, `S3Core` and
 `S3PathPairing` accept an `S3Path`. `S3Path.of()` parses a path string and returns an
 `S3Path` as it is. `S3Path("YOUR_S3_BUCKET", "")` is the bucket path, as
-`S3Path("YOUR_S3_BUCKET")` is.
+`S3Path("YOUR_S3_BUCKET")` is, and `S3Path("YOUR_S3_BUCKET", "a/x", "")` names the key
+`a/x` without a version, as `S3Path("YOUR_S3_BUCKET", "a/x")` does.
 
 `find()`, `walk()`, `tree()`, `glob()` and `expand_path()` list such keys by their
 buckets and keys, and `rm()`, `chmod()`, `cat()`, `du()`, `copy()`, `mv()` and `get()`
@@ -831,7 +832,7 @@ of up to 1,000 objects per bucket. The objects that S3 could not delete are in t
 does not exist is not an error.
 
 ```python
-from pyathena.filesystem.s3_core import S3DeleteBatch
+from pyathena.filesystem.s3_object import S3DeleteBatch
 
 paths = [
     S3Path.parse("s3://YOUR_S3_BUCKET/path/to/a"),
