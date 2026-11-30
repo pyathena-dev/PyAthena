@@ -9,13 +9,18 @@ import fsspec.config
 import pytest
 import sqlalchemy
 from botocore.client import BaseClient
-from sqlalchemy.ext.asyncio import create_async_engine as _create_async_engine
 
 from pyathena.connection import Connection
 from pyathena.spark.common import SparkBaseCursor
-from tests import ASYNC_SQLALCHEMY_CONNECTION_STRING, ENV, SQLALCHEMY_CONNECTION_STRING
+from tests import ENV
 from tests.pyathena.tables import TABLES, VIEWS, spark_group_by_csv
-from tests.pyathena.util import placeholder_connection, read_query
+from tests.pyathena.util import (
+    connect,
+    create_async_test_engine,
+    create_test_engine,
+    placeholder_connection,
+    read_query,
+)
 
 
 def pytest_configure(config):
@@ -227,71 +232,21 @@ def _create_tables(cursor):
         cursor.execute(view.create_statement(ENV.schema))
 
 
-def connect(schema_name="default", **kwargs):
-    from pyathena import connect
+def _cursor(cursor_class, request, **overrides):
+    """Yield a cursor of ``cursor_class`` on a connection to ``ENV.schema``.
 
-    if "work_group" not in kwargs:
-        kwargs["work_group"] = ENV.default_work_group
-    return connect(schema_name=schema_name, **kwargs)
+    Args:
+        cursor_class: The cursor class.
+        request: The fixture request, whose ``param`` holds connection arguments.
+        **overrides: Connection arguments that replace those of ``request.param``.
 
-
-def create_engine(**kwargs):
-    driver = kwargs.pop("driver", "rest")
-    conn_str = SQLALCHEMY_CONNECTION_STRING.replace("+rest", f"+{driver}")
-    for arg in [
-        "bucket_count",
-        "catalog_name",
-        "cluster",
-        "compression",
-        "duration_seconds",
-        "file_format",
-        "glue_metadata_fallback",
-        "kill_on_interrupt",
-        "partition",
-        "poll_interval",
-        "result_reuse_enable",
-        "result_reuse_minutes",
-        "row_format",
-        "serdeproperties",
-        "tblproperties",
-        "unload",
-        "verify",
-    ]:
-        if arg in kwargs:
-            conn_str += f"&{arg}={{{arg}}}"
-    return sqlalchemy.engine.create_engine(
-        conn_str.format(
-            region_name=ENV.region_name,
-            schema_name=ENV.schema,
-            s3_staging_dir=ENV.s3_staging_dir,
-            location=ENV.s3_staging_dir,
-            **kwargs,
-        )
-    )
-
-
-def create_async_engine(**kwargs):
-    driver = kwargs.pop("driver", "aiorest")
-    conn_str = ASYNC_SQLALCHEMY_CONNECTION_STRING.replace("+aiorest", f"+{driver}")
-    if "unload" in kwargs:
-        conn_str += "&unload={unload}"
-    return _create_async_engine(
-        conn_str.format(
-            region_name=ENV.region_name,
-            schema_name=ENV.schema,
-            s3_staging_dir=ENV.s3_staging_dir,
-            location=ENV.s3_staging_dir,
-            **kwargs,
-        )
-    )
-
-
-def _cursor(cursor_class, request):
-    if not hasattr(request, "param"):
-        request.param = {}
+    Yields:
+        The cursor, closed together with its connection on teardown.
+    """
+    kwargs = {**getattr(request, "param", {}), **overrides}
     with (
         contextlib.closing(
-            connect(schema_name=ENV.schema, cursor_class=cursor_class, **request.param)
+            connect(schema_name=ENV.schema, cursor_class=cursor_class, **kwargs)
         ) as conn,
         conn.cursor() as cursor,
     ):
@@ -479,27 +434,19 @@ def async_polars_cursor(request, aws_test_schema):
 def spark_cursor(request, aws_test_schema):
     from pyathena.spark.cursor import SparkCursor
 
-    if not hasattr(request, "param"):
-        request.param = {}
-    request.param.update({"work_group": ENV.spark_work_group})
-    yield from _cursor(SparkCursor, request)
+    yield from _cursor(SparkCursor, request, work_group=ENV.spark_work_group)
 
 
 @pytest.fixture
 def async_spark_cursor(request, aws_test_schema):
     from pyathena.spark.async_cursor import AsyncSparkCursor
 
-    if not hasattr(request, "param"):
-        request.param = {}
-    request.param.update({"work_group": ENV.spark_work_group})
-    yield from _cursor(AsyncSparkCursor, request)
+    yield from _cursor(AsyncSparkCursor, request, work_group=ENV.spark_work_group)
 
 
 @pytest.fixture
 def engine(request, aws_test_schema):
-    if not hasattr(request, "param"):
-        request.param = {}
-    engine_ = create_engine(**request.param)
+    engine_ = create_test_engine(**getattr(request, "param", {}))
     try:
         with contextlib.closing(engine_.connect()) as conn:
             yield engine_, conn
@@ -512,7 +459,7 @@ def offline_engine(request, offline_aws_config):
     """Yield an engine with placeholder credentials and a connection of it.
 
     The URL gives the ``s3_staging_dir`` and ``location`` options, as
-    ``create_engine()`` does, and an indirect parameter gives more URL query
+    ``create_test_engine()`` does, and an indirect parameter gives more URL query
     options, under ``offline_aws_config``. The test fails if any botocore client
     is called meanwhile.
 
@@ -550,9 +497,7 @@ def offline_engine(request, offline_aws_config):
 
 @pytest.fixture
 async def async_engine(request, aws_test_schema):
-    if not hasattr(request, "param"):
-        request.param = {}
-    engine_ = create_async_engine(**request.param)
+    engine_ = create_async_test_engine(**getattr(request, "param", {}))
     try:
         async with engine_.connect() as conn:
             yield engine_, conn

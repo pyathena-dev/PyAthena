@@ -228,9 +228,9 @@ location
   `<base>` is the `location` connection option or, when that option is not set, the dialect's `default_s3_staging_dir`.
   Once the engine has connected, `default_s3_staging_dir` is the S3 staging directory of its first connection, which the connection's `cursor_kwargs` override; the connection read `AWS_ATHENA_S3_STAGING_DIR` when it was created.
   This includes a connection that `creator=` or a `do_connect` event handler returns.
-  Before the engine first connects, it comes from the connection options: `s3_staging_dir` in `cursor_kwargs` if given, otherwise the `s3_staging_dir` connection option, otherwise the `AWS_ATHENA_S3_STAGING_DIR` environment variable when the statement is compiled.
+  Before the engine first connects, it comes from the `s3_staging_dir` option of the connection string, otherwise the `AWS_ATHENA_S3_STAGING_DIR` environment variable when the statement is compiled.
   `<schema>` is the table's schema after the connection's `schema_translate_map` execution option is applied; for a table left without one, or mapped to `None`, it is the default schema described in [Reflection and identifiers](#reflection-and-identifiers).
-  Before the engine first connects, a table left without a schema uses the `schema_name` connection option (which `cursor_kwargs` can override), or `default` when that is not set.
+  Before the engine first connects, a table left without a schema uses the `schema_name` query parameter of the connection string, otherwise its database, or `default` when neither is set.
   Except for [Amazon S3 Tables](#amazon-s3-tables), which take no location, compiling `CREATE TABLE` raises `CompileError` when neither `location` nor an S3 staging directory is available.
 
   value: s3://bucket/path/to/
@@ -391,6 +391,9 @@ Within a string literal, escape a backslash or a single quote with a backslash.
 Write `%` as `%%`, which is `%25%25` when url encoded.
 Dicts given as `serdeproperties` or `tblproperties` in `connect_args` are quoted like the table options.
 
+Table options given in `connect_args` apply once the dialect is initialized, which normally happens on the engine's first connection: DDL then uses the options that the dialect passed to the connection that initialized it, including changes that a `do_connect` event handler makes to them.
+A statement compiled before that uses the options of the connection string, as does an engine whose initializing connection the dialect did not create, such as one that `creator=`, `pool=`, or a `do_connect` event handler returns.
+
 With the `no_parameters` execution option, the cursor does not format the statement.
 Write `%` once in these strings; a `%` in a dict key or value, a comment, or a location reaches Athena doubled.
 
@@ -509,7 +512,7 @@ database.
 Athena does not accept a three-part `catalog.namespace.table` identifier in DDL, so select the catalog on the
 **connection** with `catalog_name` (or `cursor_kwargs`) and use the namespace as the table `schema`.
 The dialect reads the catalog as `default_catalog_name`: from the engine's first connection once it has connected,
-and from the connection options before that. Because S3
+and from the connection string before that. Because S3
 Tables use managed storage, the dialect omits the `LOCATION`, `ROW FORMAT`, and `STORED AS` clauses automatically.
 Tables must declare `awsathena_tblproperties={"table_type": "ICEBERG"}` (S3 Tables support only Iceberg), and
 `awsathena_location` must not be set — the dialect raises a compile-time error otherwise.
@@ -585,6 +588,17 @@ or `table_name$history` metadata. Again the hint goes after the select statement
 
 ```sql
     SELECT * FROM table_name FOR VERSION AS OF 949530903748831860
+```
+
+To query an aliased table, pass the alias to `with_hint()`. The hint is rendered between the table name and the alias.
+
+```python
+    snapshot = table.alias("snapshot")
+    select(snapshot.c.id).with_hint(snapshot, "FOR VERSION AS OF 949530903748831860")
+```
+
+```sql
+    SELECT snapshot.id FROM table_name FOR VERSION AS OF 949530903748831860 AS snapshot
 ```
 
 (sqlalchemy-query-execution-callback)=
@@ -1286,12 +1300,13 @@ Use `AthenaArray` for open-ended slices with `zero_indexes=True`; SQLAlchemy's g
 Indexing a multidimensional array retains the remaining dimensions, while slicing retains its array type.
 
 `any_(array)` and `all_(array)`, and the legacy `array.any(value)` and `array.all(value)` methods, compile to Athena's `any_match` and `all_match` functions.
+SQLAlchemy 2.1 deprecates the legacy methods; use `any_()` and `all_()`.
 Comparisons use SQL three-valued logic: NULL elements can produce NULL when no decisive true or false result exists.
 For an empty array, ANY is false and ALL is true.
 A NULL array produces NULL for both.
 SQLAlchemy comparison flipping is preserved.
 SQLAlchemy can rewrite negation into an element-wise comparison before dialect compilation, depending on the version and operand types.
-For example, `~(any_(flags) == True)` can become an element-wise `!= True` comparison; older SQLAlchemy 2.0 releases also rewrite non-boolean comparisons this way.
+For example, SQLAlchemy 2.0 turns `~(any_(flags) == True)` into an element-wise `!= True` comparison, and older 2.0 releases also rewrite non-boolean comparisons this way; SQLAlchemy 2.1 negates the whole match instead.
 To negate the whole match, always explicitly group the comparison first: `~(any_(flags) == True).self_group()`.
 Quantifiers over subqueries retain their usual SQL compilation.
 
@@ -1350,6 +1365,7 @@ Decimal partial updates require a declared `Numeric` precision, including SQL-ex
 Validation can raise `CompileError` during compilation, `StatementError` during binding, or `DBAPIError` from Athena; the exception class can differ when a compiled statement is reused.
 Only `step=None` and `step=1` are supported, and only the final component of a nested update path may be a slice.
 PyAthena rejects multiple partial assignments to the same array column, or a partial assignment combined with a whole-column assignment to that column.
+When one element or slice expression object is passed more than once to `ordered_values()`, SQLAlchemy 2.1 keeps only the last value for that expression, and the rules above apply to the assignments that remain; with SQLAlchemy 2.0, PyAthena raises `CompileError`.
 Use one whole-array expression when an update needs several changes to the same array.
 Partial updates can evaluate indices, boundaries, and replacement SQL expressions more than once; use deterministic expressions.
 

@@ -25,6 +25,7 @@ import urllib.request
 import uuid
 import warnings
 import weakref
+import zlib
 from base64 import b64encode
 from concurrent.futures import CancelledError, Future, ThreadPoolExecutor, wait
 from datetime import UTC, datetime
@@ -50,6 +51,7 @@ import pyathena
 from pyathena.filesystem import register_s3_filesystem, s3_path_pairing
 from pyathena.filesystem.s3 import (
     CompressedBuffer,
+    S3CompressedFile,
     S3File,
     S3FileSystem,
     S3FileTarget,
@@ -65,7 +67,6 @@ from pyathena.filesystem.s3_writer import S3MultipartStateError, _S3WriteSession
 from pyathena.fs import s3_filesystem
 from pyathena.util import RetryConfig, stop_retries_on
 from tests import ENV
-from tests.pyathena.conftest import connect
 from tests.pyathena.util import (
     EVENT_TIMEOUT,
     MOVE_SOURCE_PARAMS,
@@ -78,6 +79,7 @@ from tests.pyathena.util import (
     ThrottledOperation,
     answer_s3_requests,
     call_bounded,
+    connect,
     forking,
     interrupt_each_opcode,
     mock_client,
@@ -92,6 +94,7 @@ from tests.pyathena.util import (
     serve_s3_keys,
     shutdown_bounded,
     sigint_when,
+    store_s3_objects,
     stub_move_with_source_params,
     stub_multipart_copy,
 )
@@ -523,12 +526,6 @@ class TestS3FileSystem:
                 S3Path("bucket", "a/c.txt", "v1/"),
                 id="s3://bucket/a/c.txt?versionId=v1/-cache_key5",
             ),
-            # Without a version ID after it, the query is part of the key.
-            pytest.param(
-                "s3://bucket/a/c.txt?versionId=/",
-                S3Path("bucket", "a/c.txt?versionId="),
-                id="s3://bucket/a/c.txt?versionId=/-bucket/a/c.txt?versionId=",
-            ),
         ],
     )
     def test_invalidate_cache_version_drops_object_path(self, path, cache_key):
@@ -544,6 +541,27 @@ class TestS3FileSystem:
         kept = [("lookup", S3Path("bucket", "a/c.txt", "v2"))]
         self._cache(fs, *invalidated, *kept)
         fs.invalidate_cache(path)
+        assert self._cached(fs, invalidated + kept) == kept
+
+    def test_invalidate_cache_query_without_version(self):
+        # GH-1491: without a version ID after it, the query is part of the
+        # key, also in the spelling with the trailing slash, which named the
+        # version "/" of a/c.txt and invalidated its lookup.
+        fs = self._make_fs()
+        cache_key = S3Path("bucket", "a/c.txt?versionId=")
+        invalidated = [
+            ("lookup", cache_key),
+            ("lookups", cache_key),
+            ("lookup", S3Path("bucket", "a/c.txt?versionId=/")),
+            ("listing", "bucket/a", "/"),
+            ("listing", "bucket", "/"),
+        ]
+        kept = [
+            ("lookup", S3Path("bucket", "a/c.txt")),
+            ("lookup", S3Path("bucket", "a/c.txt", "v2")),
+        ]
+        self._cache(fs, *invalidated, *kept)
+        fs.invalidate_cache("s3://bucket/a/c.txt?versionId=/")
         assert self._cached(fs, invalidated + kept) == kept
 
     def test_invalidate_cache_version_ending_in_a_slash(self):
@@ -649,7 +667,6 @@ class TestS3FileSystem:
         [
             "s3://bucket",
             "s3://bucket/",
-            "s3://bucket?versionId=v1",
             # expand_path strips the slashes to the bucket.
             "s3://bucket//",
             ["s3://bucket/a", "s3://bucket"],
@@ -662,6 +679,74 @@ class TestS3FileSystem:
         with pytest.raises(ValueError, match="Cannot delete the bucket"):
             fs.rm(path, recursive=True)
         fs.core.call.assert_not_called()
+
+    @pytest.mark.parametrize(
+        ("method", "args"),
+        [
+            ("info", ()),
+            ("rm_file", ()),
+            ("rm", ()),
+            ("mv", ("s3://bucket/dst",)),
+            ("expand_path", ()),
+        ],
+    )
+    def test_bucket_path_with_version_is_rejected(self, method, args):
+        # GH-1491: a version ID query is read only after a key. The bucket
+        # path with a version was the bucket for info(), rm_file() returned
+        # without a request, mv() moved nothing, and expand_path() returned
+        # it.
+        fs = self._make_fs()
+
+        with pytest.raises(ValueError, match="Invalid S3 path format"):
+            getattr(fs, method)("s3://bucket?versionId=v1", *args)
+        fs.core.call.assert_not_called()
+
+    @pytest.mark.parametrize(
+        ("path", "deleted"),
+        [
+            # GH-1491: a query that names no version is part of the key, and
+            # its "?" is no glob character, which also deleted keyXversionId=.
+            ("s3://bucket/key?versionId=", ("key?versionId=", None)),
+            # Also with a trailing slash, which named the version "/" of key.
+            ("s3://bucket/key?versionId=/", ("key?versionId=", None)),
+            # A version ID that ends in a slash names that version.
+            ("s3://bucket/key?versionId=v1/", ("key", "v1/")),
+            # The key "/" may have a version, which was rejected as the bucket.
+            ("s3://bucket//?versionId=v1", ("/", "v1")),
+        ],
+    )
+    def test_rm_version_query_shape(self, path, deleted):
+        fs = S3FileSystem(
+            key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
+        )
+        _, requests = serve_s3_keys(fs, {"/", "key", "key?versionId=", "keyXversionId="})
+
+        fs.rm(path)
+        assert s3_request_targets(requests) == [("delete_objects", *deleted)]
+
+    @pytest.mark.parametrize(
+        ("path", "copied"),
+        [
+            # GH-1491: as with rm(), the query that names no version is part
+            # of the key; both keys were moved into dst/.
+            ("s3://bucket/key?versionId=", ("key?versionId=", None)),
+            ("s3://bucket/key?versionId=/", ("key?versionId=", None)),
+            # The key "/" may have a version.
+            ("s3://bucket//?versionId=v1", ("/", "v1")),
+        ],
+    )
+    def test_mv_version_query_shape(self, path, copied):
+        fs = S3FileSystem(
+            key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
+        )
+        store, requests = serve_s3_keys(fs, {"/", "key?versionId=", "keyXversionId="})
+
+        fs.mv(path, "s3://bucket/dst")
+        assert s3_copy_targets(requests) == [(*copied, "dst")]
+        assert [t for t in s3_request_targets(requests) if t[0] == "delete_objects"] == [
+            ("delete_objects", *copied)
+        ]
+        assert "keyXversionId=" in store
 
     def test_rm_errors(self):
         # GH-971: S3 reports the objects it could not delete in a successful
@@ -1300,7 +1385,7 @@ class TestS3FileSystem:
             fs.ls("s3://bucket/dir")
         assert fs.core.call.call_args_list[0].args[0] is fs.core.client.list_objects_v2
 
-    @pytest.mark.parametrize("path", ["s3://bucket", "s3://bucket/?versionId=v1"])
+    @pytest.mark.parametrize("path", ["s3://bucket"])
     def test_ls_empty_bucket(self, path):
         # An existing bucket without objects is listed as empty, unlike a key
         # path that matches nothing.
@@ -2309,6 +2394,41 @@ class TestS3FileSystem:
         self._cache(fs, cache_key)
         fs.invalidate_cache(path)
         assert self._cached(fs, [cache_key]) == []
+
+    def test_invalidate_cache_root_key_keeps_other_spellings(self):
+        # GH-1491: the listed name of a key at the bucket root that looks like
+        # a version is no version of the bucket, so the keys of the other
+        # spellings of its query stay cached.
+        fs = self._make_fs()
+        other = ("lookup", S3Path("bucket", "?versionID=v1"))
+        self._cache(fs, ("lookup", S3Path("bucket", "?versionId=v1")), other)
+        fs.invalidate_cache("s3://bucket/?versionId=v1")
+        assert self._cached(fs, [other]) == [other]
+
+    def test_copy_into_directory_named_with_a_query(self):
+        # GH-1491: a directory whose name ends in a query that names no
+        # version is written below as a key; the copy raised that it cannot
+        # copy to a versioned file.
+        fs = S3FileSystem(
+            key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
+        )
+        store, requests = serve_s3_keys(fs, {"k"})
+
+        fs.copy("s3://bucket/k", "s3://bucket/key?versionId=/")
+        assert s3_copy_targets(requests) == [("k", None, "key?versionId=/k")]
+        assert store == {"k", "key?versionId=/k"}
+
+    def test_mv_into_bucket_path_with_version_keeps_source(self):
+        # GH-1491: the destination is rejected before anything is copied or
+        # deleted, also for a list of sources named below it.
+        fs = S3FileSystem(
+            key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
+        )
+        store, _ = serve_s3_keys(fs, {"key?versionId="})
+
+        with pytest.raises(ValueError, match="Invalid S3 path format"):
+            fs.mv(["s3://bucket/key?versionId="], "s3://bucket/?versionId=v1")
+        assert store == {"key?versionId="}
 
     def test_lookups_keep_versions_apart_from_listed_keys(self):
         # GH-1402: the lookup of a version is cached apart from that of a key
@@ -3438,6 +3558,170 @@ class TestS3FileSystem:
         assert [name for name, request in requests if request.get("IfNoneMatch") == "*"] == [
             conditional
         ]
+
+    @staticmethod
+    def _make_storing_fs():
+        # A filesystem whose objects a dict holds, with parts of at least 4
+        # bytes, so that a write of a few bytes is uploaded as parts.
+        fs = S3FileSystem(
+            key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
+        )
+        fs.core.MULTIPART_UPLOAD_MIN_PART_SIZE = 4
+        fs.core.MULTIPART_UPLOAD_MAX_PART_SIZE = 1024
+        objects, requests = store_s3_objects(fs)
+        return fs, objects, requests
+
+    @pytest.mark.parametrize(
+        "size", [pytest.param(3, id="buffered"), pytest.param(9, id="multipart")]
+    )
+    def test_transaction_commits_open_file(self, size):
+        # GH-1518: a transaction commits the files that it opened, also one
+        # that was not closed. The commit closes it first, so that all its data
+        # is committed; (a commit that refused an open file would have failed
+        # the transaction, and fsspec would have discarded its other files).
+        fs, objects, _ = self._make_storing_fs()
+
+        with fs.transaction:
+            f = fs.open("s3://bucket/key", "wb", block_size=4)
+            f.write(b"x" * (size - 1))
+            # Left in the buffer, also after a part of a multipart write.
+            f.write(b"y")
+
+        assert f.closed
+        assert objects["key"] == b"x" * (size - 1) + b"y"
+
+    def test_commit_open_file_failed_flush_invalidates_cache(self):
+        # GH-1518: commit() of an open file closes it first, and a failure of
+        # its final flush, such as of the upload that an append prepares,
+        # ends the commit. Its path is invalidated, as after a failure of the
+        # commit request, since such a failure can show that the cached entry
+        # is stale.
+        fs, objects, requests = self._make_storing_fs()
+        objects["dir/key"] = b"a" * 6
+        call = fs.core.call
+
+        def fail_creation(method, **request):
+            if method.__name__ == "create_multipart_upload":
+                raise OSError("creation failed")
+            return call(method, **request)
+
+        fs.core.call = fail_creation
+        f = fs.open("s3://bucket/dir/key", "ab", block_size=4, autocommit=False)
+        # The lookup of the append is cached.
+        assert fs.exists("s3://bucket/dir/key")
+
+        with pytest.raises(OSError, match="creation failed"):
+            f.commit()
+
+        del requests[:]
+        assert fs.exists("s3://bucket/dir/key")
+        assert requests
+
+    def test_failed_commit_inside_with(self):
+        # GH-1518: a commit() inside the with block of a file that fails, such
+        # as an exclusive write whose object was created since the file was
+        # opened, raises its error and closes the file, whose exit returns
+        # quietly. The exit used to commit again and raise
+        # S3MultipartStateError over the error of the commit.
+        fs, objects, _ = self._make_storing_fs()
+
+        def write():
+            with fs.open("s3://bucket/key", "xb", block_size=4) as f:
+                f.write(b"ab")
+                objects["key"] = b"other"
+                f.commit()
+
+        with pytest.raises(FileExistsError):
+            write()
+        assert objects["key"] == b"other"
+
+    @pytest.mark.parametrize("mode", ["xb", "xt"])
+    def test_open_compressed_write_raises_commit_failure(self, mode):
+        # GH-1518: the close of a compressed file, also through its text
+        # wrapper, commits the file of the object and raises the failure of
+        # the commit. fsspec's open() returned the stream of the codec, which
+        # left the file to be committed when it was finalized, where the
+        # failure is logged.
+        fs, objects, _ = self._make_storing_fs()
+
+        f = fs.open("s3://bucket/key.gz", mode, compression="infer", block_size=4)
+        f.write(b"data" if mode == "xb" else "data")
+        # Another client creates the object before the commit.
+        objects["key.gz"] = b"other"
+
+        with pytest.raises(FileExistsError):
+            f.close()
+
+        assert objects["key.gz"] == b"other"
+
+    def test_open_compressed_write_in_transaction(self):
+        # GH-1518: a compressed file of a transaction is committed with the
+        # end of its compressed data once it is closed; its file of the object
+        # joins the transaction, as with fsspec's open().
+        fs, objects, _ = self._make_storing_fs()
+
+        with fs.transaction:
+            with fs.open("s3://bucket/key", "wb", compression="gzip", block_size=4) as f:
+                f.write(b"x" * 200)
+            assert "key" not in objects
+
+        assert gzip.decompress(objects["key"]) == b"x" * 200
+
+    def test_open_compressed_flush_arguments(self):
+        # GH-1518: flush() passes the arguments of the codec, such as the mode
+        # of GzipFile.flush(), as the stream of the codec that fsspec returned
+        # did.
+        fs, objects, _ = self._make_storing_fs()
+
+        with fs.open("s3://bucket/key", "wb", compression="gzip", block_size=512) as f:
+            f.write(b"a")
+            f.flush(zlib.Z_SYNC_FLUSH)
+            f.write(b"b")
+
+        assert gzip.decompress(objects["key"]) == b"ab"
+
+    def test_open_compressed_read(self):
+        # GH-1518: closing a compressed file that reads also closes the file
+        # of the object, which the stream of the codec left open.
+        fs, objects, _ = self._make_storing_fs()
+        objects["key"] = gzip.compress(b"data\nmore")
+
+        with fs.open("s3://bucket/key", "rb", compression="gzip") as f:
+            # The arguments of the codec pass by name too.
+            assert f.readline(size=2) == b"da"
+            assert f.read() == b"ta\nmore"
+
+        assert isinstance(f, S3CompressedFile)
+        assert f.file.closed
+
+    def test_open_compressed_codec_failure(self, monkeypatch):
+        # GH-1518: if the codec fails to finish the compressed data, the
+        # written file is discarded rather than committed without its end.
+        class FailingCodec:
+            def __init__(self, file, mode):
+                self.file = file
+
+            def writable(self):
+                return True
+
+            def write(self, data):
+                return self.file.write(data)
+
+            def close(self):
+                raise OSError("codec failed")
+
+        monkeypatch.setitem(compr, "failing", FailingCodec)
+        fs, objects, requests = self._make_storing_fs()
+
+        with (
+            pytest.raises(OSError, match="codec failed"),
+            fs.open("s3://bucket/key", "wb", compression="failing", block_size=4) as f,
+        ):
+            f.write(b"x" * 9)
+
+        assert f.file.closed
+        assert objects == {}
+        assert requests[-1] == "abort_multipart_upload"
 
     def test_cp_file_directory(self):
         # GH-1008: recursive copy() passes the directories, which used to be
@@ -5968,18 +6252,21 @@ class TestS3FileSystem:
         # to the parent.
         fs = self._make_fs()
         fs.default_cache_type = "bytes"
-        f = fs.open("s3://bucket/key", "wb")
-        f.write(b"x")
+        requests = self._record_requests(fs)
+        f = fs.open("s3://bucket/key", "wb", block_size=fs.core.MULTIPART_UPLOAD_MIN_PART_SIZE)
+        # GH-1518: with a multipart upload, which the cleanup of a failed
+        # write in the child must not abort.
+        f.write(b"x" * (fs.core.MULTIPART_UPLOAD_MIN_PART_SIZE + 1))
 
         def child():
             for use in (lambda: f.write(b"y"), f.flush, f.commit, f.discard, f.read):
                 with pytest.raises(RuntimeError, match="parent of this forked process"):
                     use()
-            requests = fs.core.call.call_count + len(fs._core.client.method_calls)
+            sent = len(requests)
+            # As after a failed write, such as in a callback of put_file().
+            f._close_without_commit()
             f.close()
-            return (
-                f.closed and fs.core.call.call_count + len(fs._core.client.method_calls) == requests
-            )
+            return f.closed and len(requests) == sent
 
         try:
             assert run_in_forked_child(child) == 0
@@ -8939,9 +9226,10 @@ class TestS3FileSystem:
                     fs._listing_cache.put_listing(f"{bucket}/dir", "/", listing)
                     file.discard()
                     assert fs._listing_cache.get_listing(f"{bucket}/dir", "/") == listing
-                    # A discarded write is not committed by the close.
-                    with pytest.raises(S3MultipartStateError):
-                        file.close()
+                    # GH-1518: the discard closes the file, whose close then
+                    # commits nothing.
+                    assert file.closed
+                    file.close()
             aborted = [
                 c.kwargs["UploadId"]
                 for c in fs.core.call.call_args_list
@@ -11798,6 +12086,98 @@ class TestS3File:
         assert events == ["part 1 ended", "abort"]
         file.fs.core.upload_part.assert_called_once()
 
+    @pytest.mark.parametrize(
+        ("mode", "existing", "writes", "autocommit"),
+        [
+            pytest.param("wb", b"", [b"ab"], False, id="buffered"),
+            # The tail after the first part stays in the buffer until the
+            # final flush.
+            pytest.param("wb", b"", [b"abcd", b"Z"], False, id="tail"),
+            pytest.param("ab", b"a" * 6, [], False, id="append"),
+            pytest.param("wb", b"", [b"abcd", b"Z"], True, id="autocommit"),
+        ],
+    )
+    def test_commit_open_file(self, mode, existing, writes, autocommit):
+        # GH-1518: commit() of a file that was still open committed what had
+        # been uploaded so far: an object opened for appending and committed
+        # at once was replaced with an empty object, and the buffered tail of
+        # a multipart write was left out. It closes the file first, so that
+        # the final flush uploads the rest, and commits all the data once.
+        fs = self._make_append_fs(existing)
+        file = S3File(fs, "s3://bucket/key.txt", mode=mode, block_size=4, autocommit=autocommit)
+        for data in writes:
+            file.write(data)
+
+        file.commit()
+
+        assert file.closed
+        assert self._uploaded_object(fs, existing) == existing + b"".join(writes)
+        # A later close or commit sends nothing.
+        file.close()
+        file.commit()
+        assert fs.core.put_object.call_count + fs.core.complete_multipart_upload.call_count == 1
+
+    def test_failed_put_closes_file(self):
+        # GH-1518: as a failed completion does, a failed PutObject closes the
+        # file without committing it. The file used to stay open with its
+        # buffer, although its write could not be committed again.
+        fs = self._make_append_fs(b"")
+        fs.core.put_object.side_effect = OSError("put failed")
+        file = S3File(fs, "s3://bucket/key.txt", mode="wb", block_size=4, autocommit=False)
+        file.write(b"ab")
+        file.flush(force=True)
+
+        with pytest.raises(OSError, match="put failed"):
+            file.commit()
+        assert file.closed
+        assert file.buffer is None
+        with pytest.raises(S3MultipartStateError):
+            file.commit()
+        fs.core.put_object.assert_called_once()
+
+    @pytest.mark.parametrize(
+        "data", [pytest.param(b"ab", id="buffered"), pytest.param(b"x" * 9, id="multipart")]
+    )
+    def test_discard_open_file(self, data):
+        # GH-1518: discard() left the file open, so that its close, also at the
+        # end of a with block, raised S3MultipartStateError. It closes the file
+        # now, and the close commits nothing.
+        fs = self._make_append_fs(b"")
+        with S3File(fs, "s3://bucket/key.txt", mode="wb", block_size=4) as file:
+            file.write(data)
+            file.discard()
+            assert file.closed
+            assert file.buffer is None
+
+        fs.core.put_object.assert_not_called()
+        fs.core.complete_multipart_upload.assert_not_called()
+        assert [c.args[0] for c in fs.core.call.call_args_list] == [
+            S3_CLIENT.abort_multipart_upload
+        ] * (len(data) >= 4)
+        with pytest.raises(ValueError, match="not in write mode"):
+            file.write(b"y")
+
+    def test_discard_open_file_abort_retry(self):
+        # GH-1518: a failed abort of an open file is raised, and the file is
+        # closed with its upload kept, so that discarding again retries the
+        # abort.
+        fs = self._make_append_fs(b"")
+        fs.core.call.side_effect = [PermissionError("abort failed"), None]
+        file = S3File(fs, "s3://bucket/key.txt", mode="wb", block_size=4)
+        file.write(b"x" * 9)
+
+        with pytest.raises(PermissionError, match="abort failed"):
+            file.discard()
+        assert file.closed
+        assert file.multipart_upload is not None
+        file.discard()
+
+        assert [c.args[0] for c in fs.core.call.call_args_list] == [
+            S3_CLIENT.abort_multipart_upload
+        ] * 2
+        assert file.multipart_upload is None
+        fs.core.complete_multipart_upload.assert_not_called()
+
     @pytest.mark.parametrize("abort_fails", [False, True])
     def test_commit_failure_and_discard(self, abort_fails):
         # GH-1014: an interrupted completion is aborted by commit(), so a
@@ -11987,7 +12367,7 @@ class TestS3File:
         assert all(closed.wait(EVENT_TIMEOUT) for closed in pending)
 
     @staticmethod
-    def _finalize_unclosed_file(fs, where, *, text=False):
+    def _finalize_unclosed_file(fs, where, *, text=False, compressed=False):
         # Write a multipart file without closing it, and finalize it in the
         # given place, using the only thread of the request pool:
         # - "last reference": its last reference is dropped in a user thread;
@@ -11997,6 +12377,8 @@ class TestS3File:
         # - "own part": the collector runs inside that first part;
         # - "last reference in pool": its last reference is dropped in the
         #   thread of the pool, while the first part is queued behind it.
+        # With `compressed`, the file is written through a gzip
+        # S3CompressedFile, which is finalized instead.
         # The user thread is a daemon, so that a finalizer that waits forever
         # fails the test instead of hanging it. Checks that a close handed
         # over during a collection starts once the collection has ended, and
@@ -12080,6 +12462,9 @@ class TestS3File:
                 if text:
                     holder.append(io.TextIOWrapper(file, encoding="utf-8"))
                     holder[0].write("abcde")
+                elif compressed:
+                    holder.append(S3CompressedFile.open(file, "gzip"))
+                    holder[0].write(b"abcde")
                 else:
                     holder.append(file)
                     file.write(b"abcde")
@@ -12146,6 +12531,30 @@ class TestS3File:
         # The close is handed over once, also when the finalizer of a text
         # wrapper closes the file before the finalizer of the file runs.
         assert len(finalization.closes) == (0 if where == "last reference" else 1)
+
+    @pytest.mark.parametrize("where", ["last reference", "last reference in pool"])
+    @pytest.mark.usefixtures("handed_over_closes_end")
+    def test_finalized_unclosed_compressed_file(self, where):
+        # GH-1518: an unclosed compressed file that is finalized writes the end
+        # of the compressed data and leaves its S3 file to the finalizer of
+        # that file, which commits it from a new thread when it is finalized
+        # in a thread of the request pool. Closing the S3 file in that thread
+        # would wait forever for a part queued behind it.
+        fs = self._make_append_fs(b"")
+        fs._request_pool = S3ThreadPool(1)
+        completed = threading.Event()
+
+        def complete(*args, **kwargs):
+            completed.set()
+            return mock.DEFAULT
+
+        fs.core.complete_multipart_upload.side_effect = complete
+        try:
+            self._finalize_unclosed_file(fs, where, compressed=True)
+            assert completed.wait(EVENT_TIMEOUT)
+        finally:
+            shutdown_bounded(fs._request_pool)
+        assert gzip.decompress(self._uploaded_object(fs, b"")) == b"abcde"
 
     @pytest.mark.usefixtures("handed_over_closes_end")
     def test_finalized_unclosed_file_with_finalized_buffer(self, caplog):

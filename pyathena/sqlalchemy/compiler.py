@@ -30,7 +30,12 @@ from sqlalchemy.sql.elements import (
     _textual_label_reference,
 )
 from sqlalchemy.sql.schema import Column
-from sqlalchemy.sql.selectable import CompoundSelect, ScalarSelect
+from sqlalchemy.sql.selectable import (
+    CompoundSelect,
+    FromClauseAlias,
+    ScalarSelect,
+    TableClause,
+)
 
 from pyathena.formatter import hive_string_literal
 from pyathena.model import (
@@ -655,6 +660,13 @@ class AthenaStatementCompiler(SQLCompiler):
         https://docs.aws.amazon.com/athena/latest/ug/ddl-sql-reference.html
     """
 
+    _TIME_TRAVEL_HINTS: ClassVar[tuple[str, ...]] = (
+        "FOR TIMESTAMP AS OF",
+        "FOR SYSTEM_TIME AS OF",
+        "FOR VERSION AS OF",
+        "FOR SYSTEM_VERSION AS OF",
+    )
+
     @util.memoized_property
     def _array_type_inspector(self):
         return _ArrayTypeInspector(self.dialect)
@@ -1205,22 +1217,40 @@ class AthenaStatementCompiler(SQLCompiler):
 
     @override
     def format_from_hint_text(self, sqltext, table, hint, iscrud):
-        hint_upper = hint.upper()
-        if (
-            any(
-                [
-                    hint_upper.startswith("FOR TIMESTAMP AS OF"),
-                    hint_upper.startswith("FOR SYSTEM_TIME AS OF"),
-                    hint_upper.startswith("FOR VERSION AS OF"),
-                    hint_upper.startswith("FOR SYSTEM_VERSION AS OF"),
-                ]
-            )
-            and "AS" in sqltext
-        ):
-            _, alias = sqltext.split(" AS ", 1)
-            return f"{table.original.fullname} {hint} AS {alias}"
+        """Place a time-travel hint of an aliased table before the alias.
 
-        return f"{sqltext} {hint}"
+        Athena reads ``FOR ... AS OF`` between a table and its alias.
+        ``SQLCompiler.visit_alias()`` passes the rendered table followed by the
+        alias, so the hint goes before that alias suffix and the table keeps its
+        quoting and schema translation. Other hints, unaliased tables, and
+        subqueries keep SQLAlchemy's placement after the text.
+
+        Args:
+            sqltext: The rendered FROM element.
+            table: The element that the hint applies to.
+            hint: The hint text.
+            iscrud: Whether the element is the target of a DML statement.
+
+        Returns:
+            The FROM element with the hint.
+        """
+        element = table
+        while isinstance(element, FromClauseAlias):
+            element = element.element
+        if (
+            element is not table
+            and isinstance(element, TableClause)
+            and hint.upper().startswith(self._TIME_TRAVEL_HINTS)
+        ):
+            # SQLCompiler's own alias name, as visit_alias() rendered it,
+            # without what a subclass hook may append.
+            suffix = self.get_render_as_alias_suffix(
+                SQLCompiler.visit_alias(self, table, ashint=True)
+            )
+            prefix = sqltext.removesuffix(suffix)
+            if prefix != sqltext:
+                return super().format_from_hint_text(prefix, table, hint, iscrud) + suffix
+        return super().format_from_hint_text(sqltext, table, hint, iscrud)
 
 
 class AthenaDDLCompiler(DDLCompiler):
@@ -1575,9 +1605,8 @@ class AthenaDDLCompiler(DDLCompiler):
         mapped to ``None``, it is the dialect's default schema: the database
         that the engine's first connection runs unqualified statements in.
         Before the engine connects, the dialect has no default schema, so a
-        table left without a schema uses the ``schema_name`` of the connection
-        options, taken from ``cursor_kwargs`` over the connection, or Athena's
-        ``default`` database.
+        table left without a schema uses the ``schema_name`` that the
+        connection URL gives, or Athena's ``default`` database.
 
         Args:
             table: The table being created.

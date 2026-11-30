@@ -27,6 +27,9 @@ S3 FileSystem
 .. autoclass:: pyathena.filesystem.s3.S3FileTarget
    :members:
 
+.. autoclass:: pyathena.filesystem.s3.S3CompressedFile
+   :members:
+
 Async S3 FileSystem
 -------------------
 

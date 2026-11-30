@@ -8,6 +8,7 @@
 import warnings
 from datetime import date, datetime
 from decimal import Decimal
+from enum import Enum
 
 import numpy as np
 import pytest
@@ -32,11 +33,13 @@ from sqlalchemy import (
     table,
     text,
     types,
+    update,
 )
-from sqlalchemy.engine.url import make_url
+from sqlalchemy.engine.url import URL, make_url
 from sqlalchemy.ext.compiler import compiles
+from sqlalchemy.orm import aliased, declarative_base
 from sqlalchemy.sql import literal, literal_column, operators
-from sqlalchemy.sql.compiler import FROM_LINTING
+from sqlalchemy.sql.compiler import FROM_LINTING, SQLCompiler
 from sqlalchemy.sql.ddl import CreateTable, DropTable
 
 from pyathena.formatter import DefaultParameterFormatter
@@ -79,6 +82,10 @@ DIFFICULT_PARAMETER_NAMES = [
     "1param",
     "1col:on",
 ]
+
+
+class _VersionHint(str, Enum):
+    VERSION = "FOR VERSION AS OF 1"
 
 
 class _FormattedInt(int):
@@ -454,10 +461,10 @@ class TestAthenaStatementCompiler:
         assert "any_match" in self._compile_sql(any_(flags) == True)  # noqa: E712
         assert "all_match" in self._compile_sql(all_(flags) != False)  # noqa: E712
         assert "IS DISTINCT FROM" in self._compile_sql(any_(flags).is_distinct_from(True))
-        comparison = any_(flags) == True  # noqa: E712
-        assert self._compile_sql(~comparison) == (
+        assert self._compile_sql(any_(flags) != True) == (  # noqa: E712
             "any_match((flags), _pyathena_element_0 -> _pyathena_element_0 != true)"
         )
+        comparison = any_(flags) == True  # noqa: E712
         assert self._compile_sql(~comparison.self_group()) == (
             "NOT (any_match((flags), _pyathena_element_0 -> _pyathena_element_0 = true))"
         )
@@ -801,6 +808,117 @@ class TestAthenaStatementCompiler:
         ((_, operation, _),) = calls
         assert " ".join(operation.split()) == f"SELECT {expected}.events.id FROM {expected}.events"
 
+    @pytest.mark.parametrize(
+        ("aliases", "hint", "expected"),
+        [
+            (("a",), "FOR VERSION AS OF 1", " FOR VERSION AS OF 1 AS a"),
+            (("a",), "FOR SYSTEM_VERSION AS OF 1", " FOR SYSTEM_VERSION AS OF 1 AS a"),
+            (
+                ("a",),
+                "FOR TIMESTAMP AS OF current_timestamp",
+                " FOR TIMESTAMP AS OF current_timestamp AS a",
+            ),
+            (
+                ("a",),
+                "FOR SYSTEM_TIME AS OF current_timestamp",
+                " FOR SYSTEM_TIME AS OF current_timestamp AS a",
+            ),
+            (("a",), "for version as of 1", " for version as of 1 AS a"),
+            (("a", "b"), "FOR VERSION AS OF 1", " FOR VERSION AS OF 1 AS b"),
+            (("a",), "TABLESAMPLE BERNOULLI (50)", " AS a TABLESAMPLE BERNOULLI (50)"),
+            (("a",), _VersionHint.VERSION, " FOR VERSION AS OF 1 AS a"),
+        ],
+        ids=[
+            "version",
+            "system_version",
+            "timestamp",
+            "system_time",
+            "lower_case",
+            "nested_alias",
+            "other_hint_follows_alias",
+            "str_enum",
+        ],
+    )
+    def test_time_travel_hint_precedes_alias(self, aliases, hint, expected):
+        from_ = Table("Weird AS Table", MetaData(), Column("id", Integer), schema="My Schema")
+        for alias in aliases:
+            from_ = from_.alias(alias)
+        statement = select(from_.c.id).with_hint(from_, hint)
+        assert self._compile_sql(statement).endswith(
+            f'\nFROM "My Schema"."Weird AS Table"{expected}'
+        )
+
+    def test_time_travel_hint_of_orm_alias_precedes_alias(self):
+        base = declarative_base()
+
+        class Event(base):
+            __tablename__ = "events"
+            id = Column(Integer, primary_key=True)
+
+        event = aliased(Event, name="a")
+        statement = select(event.id).with_hint(event, "FOR VERSION AS OF 1")
+        assert self._compile_sql(statement).endswith("\nFROM events FOR VERSION AS OF 1 AS a")
+
+    @pytest.mark.parametrize("name", ["BASIC", "my AS t"])
+    def test_time_travel_hint_of_unaliased_table_with_as_in_name(self, name):
+        table = Table(name, MetaData(), Column("id", Integer))
+        statement = select(table.c.id).with_hint(table, "FOR VERSION AS OF 1")
+        assert self._compile_sql(statement).endswith(f'\nFROM "{name}" FOR VERSION AS OF 1')
+
+    @pytest.mark.parametrize(
+        ("kind", "expected"),
+        [
+            (
+                "subquery",
+                "SELECT x.id FROM (SELECT events.id AS id FROM events) AS x FOR VERSION AS OF 1",
+            ),
+            (
+                "lateral",
+                "SELECT x.id FROM LATERAL (SELECT events.id AS id FROM events) AS x "
+                "FOR VERSION AS OF 1",
+            ),
+        ],
+        ids=["subquery", "lateral"],
+    )
+    def test_time_travel_hint_of_subquery_is_not_applied_to_its_tables(self, kind, expected):
+        table = Table("events", MetaData(), Column("id", Integer))
+        subquery = getattr(select(table.c.id), kind)("x")
+        statement = select(subquery.c.id).with_hint(subquery, "FOR VERSION AS OF 1")
+        assert " ".join(self._compile_sql(statement).split()) == expected
+
+    def test_time_travel_hint_under_appending_hook(self):
+        # A compiler hook after the Athena compiler in the MRO that appends text
+        # to every rendered alias. A SELECT appends it after the hint is placed;
+        # an UPDATE target is rendered with it first, so the hint stays after it.
+        class AppendingHooks(SQLCompiler):
+            def visit_alias(self, alias, **kw):
+                return f"{super().visit_alias(alias, **kw)} /* hook */"
+
+        class HookedCompiler(self.dialect.statement_compiler, AppendingHooks):
+            pass
+
+        alias = Table("events", MetaData(), Column("id", Integer)).alias("a")
+        statement = select(alias.c.id).with_hint(alias, "FOR VERSION AS OF 1")
+        assert HookedCompiler(self.dialect, statement).string.endswith(
+            "\nFROM events FOR VERSION AS OF 1 AS a /* hook */"
+        )
+        statement = update(alias).values(id=1).with_hint("FOR VERSION AS OF 1")
+        assert HookedCompiler(self.dialect, statement).string.startswith(
+            "UPDATE events AS a /* hook */ FOR VERSION AS OF 1 SET "
+        )
+
+    def test_time_travel_hint_of_alias_applies_schema_translate_map(self):
+        engine, calls = recording_engine()
+        alias = Table("events", MetaData(schema="logical"), Column("id", Integer)).alias("a")
+        statement = select(alias.c.id).with_hint(alias, "FOR VERSION AS OF 1")
+        with engine.connect().execution_options(schema_translate_map={"logical": "tenant"}) as conn:
+            conn.execute(statement)
+
+        ((_, operation, _),) = calls
+        assert " ".join(operation.split()) == (
+            "SELECT a.id FROM tenant.events FOR VERSION AS OF 1 AS a"
+        )
+
 
 class TestAthenaDDLCompiler:
     """Compile-only (no AWS) tests for the DDL compiler.
@@ -1103,121 +1221,68 @@ class TestAthenaDDLCompiler:
         assert "LOCATION" not in ddl
 
     @pytest.mark.parametrize(
-        ("query", "connect_args", "env_s3_staging_dir", "schema", "expected"),
+        ("query", "env_s3_staging_dir", "schema", "expected"),
         [
-            ("location=s3://bucket/base", {}, None, None, "s3://bucket/base/shared/events/"),
+            ("location=s3://bucket/base", None, None, "s3://bucket/base/shared/events/"),
             (
                 "s3_staging_dir=s3://bucket/staging",
-                {},
                 "s3://bucket/env/",
                 None,
                 "s3://bucket/staging/shared/events/",
             ),
             (
                 "location=s3://bucket/base&s3_staging_dir=s3://bucket/staging/",
-                {},
                 None,
                 None,
                 "s3://bucket/base/shared/events/",
             ),
-            ("work_group=wg", {}, "s3://bucket/env", None, "s3://bucket/env/shared/events/"),
-            (
-                "location=s3://bucket/base/",
-                {"cursor_kwargs": {"schema_name": "tenant"}},
-                None,
-                None,
-                "s3://bucket/base/tenant/events/",
-            ),
-            (
-                "location=s3://bucket/base/",
-                {"cursor_kwargs": {"schema_name": "tenant"}},
-                None,
-                "other",
-                "s3://bucket/base/other/events/",
-            ),
-            (
-                "location=s3://bucket/base/",
-                {"schema_name": "tenant"},
-                None,
-                None,
-                "s3://bucket/base/tenant/events/",
-            ),
-            (
-                "location=s3://bucket/base/",
-                {"cursor_kwargs": {"schema_name": None}},
-                None,
-                None,
-                "s3://bucket/base/default/events/",
-            ),
-            (
-                "s3_staging_dir=s3://bucket/staging/",
-                {"cursor_kwargs": {"s3_staging_dir": "s3://bucket/cursor/"}},
-                "s3://bucket/env/",
-                None,
-                "s3://bucket/cursor/shared/events/",
-            ),
+            ("work_group=wg", "s3://bucket/env", None, "s3://bucket/env/shared/events/"),
+            ("location=s3://bucket/base/", None, "other", "s3://bucket/base/other/events/"),
         ],
     )
     def test_create_table_default_location(
-        self, monkeypatch, query, connect_args, env_s3_staging_dir, schema, expected
+        self, monkeypatch, query, env_s3_staging_dir, schema, expected
     ):
         # Without awsathena_location, the location is <base>/<schema>/<table>/ in the
-        # database that the statement's cursor runs in.
+        # database that the statement's cursor runs in. Before the engine connects,
+        # the base comes from the URL or the environment variable.
         if env_s3_staging_dir is None:
             monkeypatch.delenv("AWS_ATHENA_S3_STAGING_DIR", raising=False)
         else:
             monkeypatch.setenv("AWS_ATHENA_S3_STAGING_DIR", env_s3_staging_dir)
-        engine = create_engine(
-            f"awsathena+rest://athena.us-west-2.amazonaws.com/shared?{query}",
-            connect_args=connect_args,
-        )
+        engine = create_engine(f"awsathena+rest://athena.us-west-2.amazonaws.com/shared?{query}")
         table = Table("events", MetaData(schema=schema), Column("id", Integer))
         ddl = str(CreateTable(table).compile(engine))
         assert f"LOCATION '{expected}'" in ddl
 
     @pytest.mark.parametrize(
-        ("query", "connect_args", "env_s3_staging_dir"),
+        ("query", "env_s3_staging_dir"),
         [
-            ("work_group=wg", {}, None),
-            ("work_group=wg", {"s3_staging_dir": ""}, "s3://bucket/env/"),
-            (
-                "work_group=wg&s3_staging_dir=s3://bucket/staging/",
-                {"cursor_kwargs": {"s3_staging_dir": None}},
-                None,
-            ),
+            ({"work_group": "wg"}, None),
+            ({"work_group": "wg", "s3_staging_dir": ""}, "s3://bucket/env/"),
         ],
+        ids=["no_staging_dir", "empty_staging_dir"],
     )
     def test_create_table_without_base_location_raises(
-        self, monkeypatch, query, connect_args, env_s3_staging_dir
+        self, monkeypatch, query, env_s3_staging_dir
     ):
+        # An empty staging directory, which a URL object can give, disables the
+        # environment variable.
         if env_s3_staging_dir is None:
             monkeypatch.delenv("AWS_ATHENA_S3_STAGING_DIR", raising=False)
         else:
             monkeypatch.setenv("AWS_ATHENA_S3_STAGING_DIR", env_s3_staging_dir)
         engine = create_engine(
-            f"awsathena+rest://athena.us-west-2.amazonaws.com/shared?{query}",
-            connect_args=connect_args,
+            URL.create(
+                "awsathena+rest",
+                host="athena.us-west-2.amazonaws.com",
+                database="shared",
+                query=query,
+            )
         )
         table = Table("events", MetaData(), Column("id", Integer))
         with pytest.raises(exc.CompileError):
             CreateTable(table).compile(engine)
-
-    def test_create_table_s3tables_catalog_from_cursor_kwargs(self):
-        # The cursor's catalog_name, not the connection's, decides the catalog the
-        # statement runs in.
-        engine = create_engine(
-            "awsathena+rest://athena.us-west-2.amazonaws.com/pyathena"
-            "?s3_staging_dir=s3://bucket/staging/&catalog_name=AwsDataCatalog",
-            connect_args={"cursor_kwargs": {"catalog_name": "s3tablescatalog/bucket"}},
-        )
-        table = Table(
-            "tbl",
-            MetaData(schema="pyathena"),
-            Column("id", Integer),
-            awsathena_tblproperties={"table_type": "ICEBERG"},
-        )
-        ddl = str(CreateTable(table).compile(engine))
-        assert "LOCATION" not in ddl
 
     @pytest.mark.parametrize(
         ("file_format", "expected"),

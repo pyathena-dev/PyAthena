@@ -48,7 +48,11 @@ from sqlalchemy import (
     text,
     types,
 )
+from sqlalchemy.engine import URL, Engine, make_url
+from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 
+import pyathena
+from pyathena.aio.connection import AioConnection
 from pyathena.connection import Connection
 from pyathena.error import ProgrammingError
 from pyathena.filesystem import s3_retry
@@ -61,6 +65,7 @@ from pyathena.glue import GlueMetadataClient
 from pyathena.model import AthenaCalculationExecutionStatus, AthenaQueryExecution
 from pyathena.spark.common import SparkBaseCursor
 from pyathena.util import RetryConfig, override
+from tests import ENV, SQLALCHEMY_CONNECTION_STRING
 
 _queries = Environment(
     loader=FileSystemLoader(Path(__file__).parents[1].resolve() / "resources" / "queries")
@@ -943,6 +948,121 @@ COMPLETED_CALCULATION_RESPONSES = {
         "Result": {},
     },
 }
+
+
+def connect(schema_name: str = "default", **kwargs: Any) -> Connection[Any]:
+    """Connect to Athena with the settings of the test environment.
+
+    Args:
+        schema_name: The schema name.
+        **kwargs: More connection arguments. Without ``work_group``, the
+            connection uses ``ENV.default_work_group``.
+
+    Returns:
+        The connection.
+    """
+    kwargs.setdefault("work_group", ENV.default_work_group)
+    return pyathena.connect(schema_name=schema_name, **kwargs)
+
+
+async def connect_aio(schema_name: str = "default", **kwargs: Any) -> AioConnection:
+    """Connect to Athena with an ``AioConnection`` and the settings of the test environment.
+
+    Args:
+        schema_name: The schema name.
+        **kwargs: More connection arguments. Without ``work_group``, the
+            connection uses ``ENV.default_work_group``.
+
+    Returns:
+        The connection.
+    """
+    kwargs.setdefault("work_group", ENV.default_work_group)
+    return await pyathena.aio_connect(schema_name=schema_name, **kwargs)
+
+
+# The connection options that the engine helpers accept and add to the URL query.
+ENGINE_OPTIONS = frozenset(
+    {
+        "bucket_count",
+        "catalog_name",
+        "cluster",
+        "compression",
+        "duration_seconds",
+        "file_format",
+        "glue_metadata_fallback",
+        "kill_on_interrupt",
+        "partition",
+        "poll_interval",
+        "result_reuse_enable",
+        "result_reuse_minutes",
+        "row_format",
+        "serdeproperties",
+        "tblproperties",
+        "unload",
+        "verify",
+    }
+)
+
+
+def _engine_url(driver: str, options: dict[str, Any]) -> URL:
+    """Build the URL of an engine helper from ``SQLALCHEMY_CONNECTION_STRING``.
+
+    Args:
+        driver: The driver, such as ``rest`` or ``aiopandas``.
+        options: Connection options from ``ENGINE_OPTIONS``, with plain values
+            that the URL query encodes, such as ``"col_1,col_2"``.
+
+    Returns:
+        The URL of ``ENV.schema``, with the options added to its query.
+
+    Raises:
+        TypeError: If an option is not in ``ENGINE_OPTIONS``.
+    """
+    if unknown := sorted(options.keys() - ENGINE_OPTIONS):
+        raise TypeError(f"Unknown engine options: {', '.join(unknown)}")
+    url = make_url(
+        SQLALCHEMY_CONNECTION_STRING.format(
+            region_name=ENV.region_name,
+            schema_name=ENV.schema,
+            s3_staging_dir=ENV.s3_staging_dir,
+            location=ENV.s3_staging_dir,
+        )
+    )
+    return url.set(drivername=f"awsathena+{driver}").update_query_dict(
+        {key: str(value) for key, value in options.items()}
+    )
+
+
+def create_test_engine(driver: str = "rest", **options: Any) -> Engine:
+    """Create an engine for ``ENV.schema`` with the settings of the test environment.
+
+    Args:
+        driver: The driver, such as ``rest`` or ``pandas``.
+        **options: Connection options from ``ENGINE_OPTIONS``.
+
+    Returns:
+        The engine.
+
+    Raises:
+        TypeError: If an option is not in ``ENGINE_OPTIONS``.
+    """
+    return create_engine(_engine_url(driver, options))
+
+
+def create_async_test_engine(driver: str = "aiorest", **options: Any) -> AsyncEngine:
+    """Create an async engine for ``ENV.schema`` with the settings of the test environment.
+
+    Args:
+        driver: The driver, such as ``aiorest`` or ``aiopandas``.
+        **options: Connection options from ``ENGINE_OPTIONS``.
+
+    Returns:
+        The engine.
+
+    Raises:
+        TypeError: If an option is not in ``ENGINE_OPTIONS``.
+    """
+    return create_async_engine(_engine_url(driver, options))
 
 
 def placeholder_connection(connection_class=Connection, **kwargs):
@@ -2174,3 +2294,65 @@ def serve_s3_keys(fs, keys):
     answer_s3_requests(fs, locked_answer)
     fs.core.generate_presigned_url = generate_presigned_url
     return store, requests
+
+
+def store_s3_objects(fs, objects=None):
+    """Store the objects of "bucket" that a filesystem writes, and serve their reads.
+
+    A PutObject stores its body; a multipart upload stores its parts in
+    the order that its completion lists them. A write with ``IfNoneMatch``
+    of a key that exists raises ``FileExistsError``. The requests may come
+    from several threads at once. They are answered as the core sends them
+    to the client, with the request_kwargs of the core that sends them (see
+    :func:`answer_s3_requests`).
+
+    Args:
+        fs: The ``S3FileSystem``.
+        objects: The objects that exist, by key.
+
+    Returns:
+        The objects by key, which the writes change, and the operation names
+        of the requests.
+    """
+    objects = dict(objects or {})
+    parts: dict[tuple[str, int], bytes] = {}
+    requests: list[str] = []
+    lock = threading.Lock()
+
+    def answer(name, request):
+        key = request.get("Key")
+        with lock:
+            requests.append(name)
+            if name in {"put_object", "complete_multipart_upload"} and (
+                request.get("IfNoneMatch") == "*" and key in objects
+            ):
+                # S3 rejects the conditional write with 412.
+                raise FileExistsError(key)
+            if name == "put_object":
+                objects[key] = bytes(request.get("Body") or b"")
+            elif name == "create_multipart_upload":
+                return {"Bucket": "bucket", "Key": key, "UploadId": "uploadid"}
+            elif name == "upload_part":
+                parts[(key, request["PartNumber"])] = bytes(request["Body"])
+                return {"ETag": f'"{request["PartNumber"]}"'}
+            elif name == "complete_multipart_upload":
+                numbers = [p["PartNumber"] for p in request["MultipartUpload"]["Parts"]]
+                objects[key] = b"".join(parts[(key, number)] for number in numbers)
+                return {"Bucket": "bucket", "Key": key, "ETag": '"e"'}
+            elif name in {"head_object", "get_object"}:
+                if key not in objects:
+                    raise FileNotFoundError(key)
+                data = objects[key]
+                if name == "head_object":
+                    return {"ContentLength": len(data), "ETag": '"e"'}
+                start, _, end = (
+                    request.get("Range", "bytes=0-").removeprefix("bytes=").partition("-")
+                )
+                data = data[int(start) : int(end) + 1 if end else None]
+                return {"Body": io.BytesIO(data), "ContentLength": len(data), "ETag": '"e"'}
+            elif name == "list_objects_v2":
+                return {"KeyCount": 0}
+            return {"ETag": '"e"'}
+
+    answer_s3_requests(fs, answer)
+    return objects, requests

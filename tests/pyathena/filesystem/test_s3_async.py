@@ -54,7 +54,6 @@ from pyathena.filesystem.s3_writer import S3MultipartStateError, _S3WriteSession
 from pyathena.fs import s3_filesystem
 from pyathena.util import RetryConfig, stop_retries_on
 from tests import ENV
-from tests.pyathena.conftest import connect
 from tests.pyathena.util import (
     EVENT_TIMEOUT,
     MOVE_SOURCE_PARAMS,
@@ -65,6 +64,7 @@ from tests.pyathena.util import (
     ThrottledOperation,
     await_bounded,
     cancel_when_started,
+    connect,
     forking,
     interrupt_each_opcode,
     mock_client,
@@ -79,6 +79,7 @@ from tests.pyathena.util import (
     s3_request_targets,
     serve_s3_keys,
     shutdown_bounded,
+    store_s3_objects,
     stub_move_with_source_params,
     stub_multipart_copy,
     wait_until,
@@ -1284,7 +1285,7 @@ class TestAioS3FileSystem:
             pytest.param("bucket/x?versionId=v1", "version", set(), id="version"),
             # put_file() writes nothing to a destination without a key, so two
             # of them are no conflict.
-            pytest.param("bucket?versionId=v1", None, {"ok"}, id="no-key"),
+            pytest.param("bucket", None, {"ok"}, id="no-key"),
         ],
     )
     @pytest.mark.asyncio
@@ -1299,7 +1300,7 @@ class TestAioS3FileSystem:
         for name in ("a", "b", "c"):
             (tmp_path / name).write_bytes(b"x")
             sources.append(str(tmp_path / name))
-        args = (sources, ["bucket/ok", destination, "bucket/?versionId=v1"])
+        args = (sources, ["bucket/ok", destination, "bucket/"])
 
         async def transfer():
             if run == "sync":
@@ -3762,6 +3763,24 @@ class TestAioS3FileSystem:
             == local
         )
         assert not [r for name, r in requests if name == "get_object" and r["Key"].endswith("/")]
+
+    def test_open_compressed_write_raises_commit_failure(self):
+        # GH-1518: as S3FileSystem.open() does, the close of the compressed
+        # file commits the file of the object and raises the failure of the
+        # commit.
+        fs = AioS3FileSystem(
+            key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
+        )
+        objects, _ = store_s3_objects(fs._sync_fs)
+
+        f = fs.open("s3://bucket/key", "xb", compression="gzip")
+        f.write(b"data")
+        # Another client creates the object before the commit.
+        objects["key"] = b"other"
+
+        with pytest.raises(FileExistsError):
+            f.close()
+        assert objects["key"] == b"other"
 
     @pytest.mark.asyncio
     async def test_get_looks_up_directories_once(self, tmp_path):

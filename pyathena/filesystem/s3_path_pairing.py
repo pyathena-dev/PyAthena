@@ -164,13 +164,17 @@ class S3PathPairing:
         left out after :meth:`copy_pairs` has named the destinations from all
         the sources, the bucket included.
 
-        The destination of an ``S3Path`` source, when ``path2`` is a string,
-        is an ``S3Path`` too: ``path2`` parsed, with the suffix that
+        A destination that :meth:`copy_pairs` names below ``path2``, when
+        ``path2`` is a string, is ``path2`` parsed, with the suffix that
         :meth:`copy_pairs` appends to it added to its key as it is (see
-        :meth:`~pyathena.filesystem.s3_path.S3Path.with_key_suffix`), so that
-        a key such as ``a/x?versionId=null`` is copied to the key
-        ``b/x?versionId=null`` instead of being parsed as a version. The
-        other destinations are strings, as :meth:`copy_pairs` returns them.
+        :meth:`~pyathena.filesystem.s3_path.S3Path.with_key_suffix`). It is an
+        ``S3Path`` for an ``S3Path`` source, so that a key such as
+        ``a/x?versionId=null`` is copied to the key ``b/x?versionId=null``
+        instead of being parsed as a version, and for a string source whose
+        named destination would be parsed as another path, such as
+        ``k`` copied into ``b?versionId=/``, whose destination is the key
+        ``b?versionId=/k``. The other destinations are strings, as
+        :meth:`copy_pairs` returns them.
 
         Args:
             sources: As for :meth:`copy_pairs`.
@@ -181,24 +185,62 @@ class S3PathPairing:
 
         Raises:
             ValueError: If ``sources`` or ``destination_is_dir`` is needed and
-                None, or if ``path2`` names a version, which cannot be
-                written, and a destination is an ``S3Path``.
+                None, or if a destination is named below ``path2`` or is
+                that of an ``S3Path`` source, and ``path2`` is not an S3 path
+                or names a version, which cannot be written. The destination
+                of a string source that is ``path2`` itself, without a
+                suffix, is not parsed here.
         """
         pairs = self.copy_pairs(sources, destination_is_dir)
         if self.recursive and self.expands:
             pairs = [(p1, p2) for p1, p2 in pairs if (s := S3Path.of(p1)).key or s.version_id]
-        if not isinstance(self.path2, str) or not any(isinstance(p1, S3Path) for p1, _ in pairs):
+        path2 = self.path2
+        if not isinstance(path2, str):
             return list(pairs)
         # Every destination that copy_pairs() names after a source starts with
         # path2 without its trailing slashes, followed by the suffix.
-        root_name = self.path2.rstrip("/")
+        root_name = path2.rstrip("/")
+
+        def below(p1: str | S3Path, p2: str) -> bool:
+            """Return whether a destination is named below ``path2`` or is that of an ``S3Path``.
+
+            Args:
+                p1: The source.
+                p2: The destination that copy_pairs() names.
+
+            Returns:
+                False for a string source whose destination is ``path2``,
+                with or without its trailing slashes.
+            """
+            return isinstance(p1, S3Path) or p2 not in (path2, root_name)
+
+        if not any(below(p1, p2) for p1, p2 in pairs):
+            return list(pairs)
         root = S3Path.parse(root_name)
         if root.version_id:
             raise ValueError("Cannot copy to a versioned file.")
-        return [
-            (p1, root.with_key_suffix(p2[len(root_name) :]) if isinstance(p1, S3Path) else p2)
-            for p1, p2 in pairs
-        ]
+
+        def destination(p1: str | S3Path, p2: str) -> str | S3Path:
+            """Return the destination of a source, as the class docstring describes.
+
+            Args:
+                p1: The source.
+                p2: The destination that copy_pairs() names.
+
+            Returns:
+                The destination string, or the parsed destination path.
+            """
+            if not below(p1, p2):
+                return p2
+            named = root.with_key_suffix(p2[len(root_name) :])
+            if isinstance(p1, S3Path):
+                return named
+            try:
+                return p2 if S3Path.parse(p2) == named else named
+            except ValueError:
+                return named
+
+        return [(p1, destination(p1, p2)) for p1, p2 in pairs]
 
     def conflict_candidates(
         self,
@@ -374,7 +416,8 @@ class S3PathPairing:
         """
         paths = [path] if isinstance(path, str) else list(path)
         for p in paths:
-            # expand_path strips the slashes of "bucket//" to the bucket.
+            # expand_path strips the slashes of "bucket//" to the bucket, while
+            # a version, such as one of the key "/", is deleted as given.
             if S3Path.parse(p).is_bucket:
                 raise ValueError("Cannot delete the bucket.")
         return S3Path.partition_by_version(paths)
