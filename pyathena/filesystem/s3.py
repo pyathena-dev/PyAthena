@@ -1097,9 +1097,10 @@ class S3FileSystem(AbstractFileSystem):
         exists, with a ListObjectsV2 request (``Delimiter="/"``,
         ``MaxKeys=1``) that checks whether it is a key prefix; a bucket path
         is looked up with HeadBucket. If these requests find a listed object
-        missing, or find a key prefix, the cached listing of the parent is
-        removed. With ``version_aware``, a cached file
-        entry without a version ID is looked up again. With an explicit
+        missing, the cached listing of the parent is removed, and if they
+        find a key prefix, it is removed unless it lists the directory. With
+        ``version_aware``, a cached file entry without a version ID is looked
+        up again. With an explicit
         version, the cached entries of the path are skipped, the
         HeadObject result is cached under the name and the version ID, apart
         from the key and other versions, except for the ``null`` version, which an
@@ -1248,12 +1249,11 @@ class S3FileSystem(AbstractFileSystem):
                 **self.core.operation_params("list_objects_v2", lookup_kwargs),
             )
         if (page.key_count or 0) > 0 or page.objects or page.common_prefixes:
+            key = path.key.rstrip("/") if path.key else None
             # Nothing caches the key prefix, and the cached listing of the
             # parent may predate it.
-            self._listing_cache.evict_listing_without_directory(path)
-            return S3Object.directory(
-                path.bucket, path.key.rstrip("/") if path.key else None, version_id
-            )
+            self._listing_cache.evict_listing_without_directory(S3Path(path.bucket, key))
+            return S3Object.directory(path.bucket, key, version_id)
         raise FileNotFoundError(str(path))
 
     def _find(
@@ -4539,7 +4539,9 @@ class S3FileSystem(AbstractFileSystem):
         """
         s3_path = S3Path.of(path if isinstance(path, S3Path) else stringify_path(path))
         client_method = kwargs.pop("client_method", "get_object")
-        return self.core.generate_presigned_url(s3_path, client_method, expiration, **kwargs)
+        # Signing for a directory bucket can create an S3 Express session.
+        with self._evicting_stale(s3_path):
+            return self.core.generate_presigned_url(s3_path, client_method, expiration, **kwargs)
 
     def metadata(self, path: str | os.PathLike[str] | S3Path, **kwargs) -> S3Metadata:
         """Return the metadata of the path.
@@ -4889,7 +4891,8 @@ class S3FileSystem(AbstractFileSystem):
                 for key in {upload.key for upload in uploads}:
                     self._invalidate_upload_listings(S3Path(cast(str, uploads[0].bucket), key))
         if results.failure is not None:
-            raise results.failure
+            with self._evicting_stale(S3Path(cast(str, uploads[0].bucket))):
+                raise results.failure
 
     def _invalidate_upload_listings(self, path: S3Path) -> None:
         """Invalidate the cached listings that the creation or abort of a multipart upload changes.
@@ -6060,7 +6063,8 @@ class S3File(AbstractBufferedFile):
         self._check_process()
         if self._session is not None and not self.closed:
             try:
-                self._session.check()
+                with self.fs._evicting_stale(S3Path(self.bucket, self.key)):
+                    self._session.check()
             except BaseException:
                 self._close_without_commit()
                 raise
@@ -6315,7 +6319,8 @@ class S3File(AbstractBufferedFile):
         if self._session is not None:
             discarded = self._session.state is _S3WriteState.ABORTED
             try:
-                self._session.abort()
+                with self.fs._evicting_stale(S3Path(self.bucket, self.key)):
+                    self._session.abort()
             finally:
                 # Unless the write was already discarded, or is committed
                 # instead, as the abort then sends nothing.

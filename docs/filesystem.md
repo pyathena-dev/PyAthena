@@ -784,9 +784,10 @@ Creating a key prefix under an existing bucket requires no operation (S3 has no 
 directories below the bucket level) and is always a no-op.
 `mkdir` of a bucket, and `mkdir` of a key prefix on a filesystem with
 `allow_bucket_creation=True`, check whether the bucket exists with a HeadBucket request,
-not with the listing cache; `mkdir` of a key prefix otherwise answers from the cache. A
-bucket that HeadBucket denies access to (403) exists, as for `exists`, so `mkdir` of it
-raises `FileExistsError` and `mkdir` of a key prefix under it does nothing.
+not with the listing cache; `mkdir` of a key prefix otherwise checks it as `exists` does,
+from the cache if it holds the bucket. A bucket that HeadBucket denies access to (403)
+exists, as for `exists`, so `mkdir` of it raises `FileExistsError` and `mkdir` of a key
+prefix under it does nothing.
 
 ## Typed S3 operations
 

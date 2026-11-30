@@ -2820,7 +2820,9 @@ class AioS3StreamedFile(AbstractAsyncStreamedFile):
         if self.forced:
             raise ValueError("This file has been force-flushed, can only close")
         try:
-            cast(_S3WriteSession, self._session).check()
+            # See S3File.write.
+            with self.fs._evicting_stale(S3Path(self.bucket, self.key)):
+                cast(_S3WriteSession, self._session).check()
         except BaseException:
             await self._close_without_commit()
             raise
@@ -3160,7 +3162,9 @@ class AioS3StreamedFile(AbstractAsyncStreamedFile):
         commit: Future[None] = Future()
         self._commit_future = commit
         try:
-            session.begin_complete()
+            # The failure of a part that begin_complete() raises.
+            with self.fs._evicting_stale(S3Path(self.bucket, self.key)):
+                session.begin_complete()
             # Passed, as closing the file without committing it drops the buffer.
             self.fs._thread_pool.submit_to(
                 commit, self._complete_upload, cast(BytesIO, self.buffer)

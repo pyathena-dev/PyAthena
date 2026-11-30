@@ -907,6 +907,21 @@ class TestS3FileSystem:
         raise PermissionError("Access Denied")
 
     @staticmethod
+    def _discard_file(fs, path):
+        # Discard a write whose multipart upload has started. A failed abort
+        # is retried with one that succeeds, and the discarded file is closed,
+        # so that the collected file does not raise.
+        f = fs.open(path, "wb", block_size=S3Core.MULTIPART_UPLOAD_MIN_PART_SIZE)
+        f.write(b"a" * S3Core.MULTIPART_UPLOAD_MIN_PART_SIZE)
+        try:
+            f.discard()
+        finally:
+            with mock.patch.object(fs.core, "call", return_value={}):
+                f.discard()
+            with contextlib.suppress(S3MultipartStateError):
+                f.close()
+
+    @staticmethod
     def _write_file(fs, path, mode, size, **kwargs):
         with fs.open(path, mode, block_size=S3Core.MULTIPART_UPLOAD_MIN_PART_SIZE, **kwargs) as f:
             f.write(b"a" * size)
@@ -1190,6 +1205,28 @@ class TestS3FileSystem:
                 True,
                 id="chmod_bucket",
             ),
+            # Signing for a directory bucket can create an S3 Express session.
+            pytest.param(
+                lambda fs: fs.sign("s3://bucket/d/key"),
+                "generate_presigned_url",
+                "bucket",
+                True,
+                id="sign",
+            ),
+            pytest.param(
+                lambda fs: fs.clear_multipart_uploads("s3://bucket"),
+                "abort_multipart_upload",
+                "bucket",
+                True,
+                id="clear_multipart_uploads",
+            ),
+            pytest.param(
+                lambda fs: TestS3FileSystem._discard_file(fs, "s3://bucket/new"),
+                "abort_multipart_upload",
+                "bucket",
+                True,
+                id="discard",
+            ),
             # A copy addresses two buckets, and the error names the missing one.
             pytest.param(
                 lambda fs: fs.cp_file("s3://bucket/d/key", "s3://other/new"),
@@ -1222,6 +1259,11 @@ class TestS3FileSystem:
             raise s3_client_error("NoSuchBucket", 404, bucket_name=bucket_name)
 
         responses = {operation: missing}
+        if operation == "abort_multipart_upload":
+            responses["list_multipart_uploads"] = lambda request: {
+                "Bucket": "bucket",
+                "Uploads": [{"Key": "new", "UploadId": "uploadid"}],
+            }
         if operation == "upload_part_copy":
             fs.core.MULTIPART_UPLOAD_MAX_PART_SIZE = S3Core.MULTIPART_UPLOAD_MIN_PART_SIZE
             responses["head_object"] = lambda request: {
@@ -1256,13 +1298,39 @@ class TestS3FileSystem:
                 ),
             )
 
-        with contextlib.suppress(FileNotFoundError):
-            request_bucket(fs)
+        if operation == "head_bucket":
+            assert request_bucket(fs) is False
+        else:
+            with pytest.raises(FileNotFoundError):
+                request_bucket(fs)
         assert operation in [name for name, _ in requests]
         assert self._cached(fs, bucket_entries + files + other_entries) == [
             files[1],
             *other_entries,
         ]
+
+    def test_write_after_failed_part_finding_bucket_missing_evicts_bucket(self):
+        # GH-1492: a part that finds the bucket missing after write() has
+        # returned is raised by the next write(), which evicts the bucket.
+        fs = self._make_fs()
+        fs.default_cache_type = "none"
+
+        def upload_part(request):
+            raise s3_client_error("NoSuchBucket", 404, bucket_name="bucket")
+
+        self._record_requests(fs, responses={"upload_part": upload_part})
+        entries = [("lookup", S3Path("bucket")), ("listing", "bucket/d", "/")]
+        self._cache(fs, *entries)
+        block_size = S3Core.MULTIPART_UPLOAD_MIN_PART_SIZE
+        f = fs.open("s3://bucket/new", "wb", block_size=block_size, max_workers=1)
+        f.write(b"a" * block_size)
+        # Wait until the part has failed, without evicting anything.
+        with contextlib.suppress(FileNotFoundError):
+            f._session.wait_ready()
+
+        with pytest.raises(FileNotFoundError):
+            f.write(b"b")
+        assert self._cached(fs, entries) == []
 
     def test_copy_finding_unnamed_bucket_missing_evicts_both_buckets(self):
         # GH-1492: a NoSuchBucket that names no bucket, as some S3-compatible
@@ -2795,6 +2863,18 @@ class TestS3FileSystem:
             fs.core.client.create_bucket,
         ]
 
+    def test_mkdir_bucket_without_bucket_creation_checks_bucket(self):
+        # GH-1492: mkdir() of a bucket decides on HeadBucket also when it
+        # cannot create the bucket, so that a cached entry of a bucket that
+        # another client has deleted does not make it raise FileExistsError.
+        fs = self._make_fs()
+        fs.core.call.side_effect = s3_client_error("404", 404)
+        self._cache(fs, ("lookup", S3Path("bucket")))
+
+        with pytest.raises(PermissionError, match="Bucket creation is disabled"):
+            fs.mkdir("s3://bucket")
+        assert fs.core.call.call_args.args[0] is fs.core.client.head_bucket
+
     def test_mkdir_key_prefix_without_bucket_creation_uses_cache(self):
         # GH-1492: a key prefix of a filesystem that cannot create the bucket
         # is answered from the cache, as fsspec and pyarrow call makedirs()
@@ -2923,10 +3003,16 @@ class TestS3FileSystem:
         assert [name for name, _ in requests] == expected
 
     @pytest.mark.parametrize(
-        ("listed", "kept"),
+        ("path", "listed", "kept"),
         [
-            pytest.param(S3Object.directory("bucket", "dir/sub"), True, id="directory"),
             pytest.param(
+                S3Path("bucket", "dir/sub"),
+                S3Object.directory("bucket", "dir/sub"),
+                True,
+                id="directory",
+            ),
+            pytest.param(
+                S3Path("bucket", "dir/sub"),
                 S3Object(
                     init={"Key": "dir/sub"},
                     type=S3ObjectType.S3_OBJECT_TYPE_FILE,
@@ -2936,17 +3022,36 @@ class TestS3FileSystem:
                 False,
                 id="file",
             ),
-            pytest.param(S3Object.directory("bucket", "dir/other"), False, id="other"),
+            pytest.param(
+                S3Path("bucket", "dir/sub"),
+                S3Object.directory("bucket", "dir/other"),
+                False,
+                id="other",
+            ),
+            # The directory of a path with a trailing slash, as returned.
+            pytest.param(
+                S3Path("bucket", "dir/sub/"),
+                S3Object.directory("bucket", "dir/other"),
+                False,
+                id="trailing_slash",
+            ),
         ],
     )
-    def test_directory_found_keeps_parent_listing_of_it(self, listed, kept):
-        # GH-1492: a directory that the prefix probe of info() finds keeps
-        # the cached listing of its parent if the listing lists it as a
-        # directory, and evicts it otherwise.
+    def test_prefix_found_keeps_parent_listing_of_it(self, path, listed, kept):
+        # GH-1492: a key prefix that the lookup of info() finds keeps the
+        # cached listing of its parent if the listing lists it as a
+        # directory, and evicts it otherwise. The listing is cached while
+        # the prefix is listed, after the lookup of the object has evicted
+        # the listings that list its name.
         fs = self._make_fs()
-        fs._listing_cache.put_listing("bucket/dir", "/", [listed])
 
-        fs._listing_cache.evict_listing_without_directory(S3Path("bucket", "dir/sub"))
+        def list_objects_v2(request):
+            fs._listing_cache.put_listing("bucket/dir", "/", [listed])
+            return {"KeyCount": 1, "CommonPrefixes": [{"Prefix": "dir/sub/"}]}
+
+        self._record_requests(fs, exists=False, responses={"list_objects_v2": list_objects_v2})
+
+        assert fs.info(path, refresh=True)["name"] == "bucket/dir/sub"
         assert (fs._listing_cache.get_listing("bucket/dir", "/") is not None) is kept
 
     def test_rmdir_deletes_bucket(self):

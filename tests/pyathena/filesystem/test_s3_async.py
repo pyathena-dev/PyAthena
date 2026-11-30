@@ -429,14 +429,13 @@ class TestAioS3FileSystem:
                     key=path.key,
                 ),
             )
-        sync_fs.core.copy_object = mock.MagicMock(
-            side_effect=s3_client_error("NoSuchBucket", 404, bucket_name="bucket")
-        )
+        # Without the bucket in the error, both buckets of the copy.
+        sync_fs.core.copy_object = mock.MagicMock(side_effect=s3_client_error("NoSuchBucket", 404))
 
         with pytest.raises(FileNotFoundError):
             await fs._cp_file("s3://src/key", "s3://bucket/new")
         assert cache.get_lookup(S3Path("bucket", "other"), {}) is None
-        assert cache.get_lookup(S3Path("src", "key"), {}) is not None
+        assert cache.get_lookup(S3Path("src", "key"), {}) is None
 
     @pytest.mark.asyncio
     async def test_copy_object_with_multipart_upload_max_workers(self):
@@ -5258,6 +5257,27 @@ class TestAioS3StreamedFile:
                 "s3://bucket/key", "wb", block_size=block_size, max_workers=1
             ) as f:
                 await f.write(b"a" * (parts * block_size + 1 if parts else 2))
+        assert fs._sync_fs._listing_cache.get_lookup(S3Path("bucket", "other"), {}) is None
+
+    @pytest.mark.parametrize("then", ["write", "close"])
+    @pytest.mark.asyncio
+    async def test_after_failed_part_finding_bucket_missing_evicts_bucket(self, fs, then):
+        # GH-1492: a part that finds the bucket missing after write() has
+        # returned is raised by the next write(), or by close() when no part
+        # is left to upload, which evicts the bucket.
+        fs._sync_fs.core.upload_part.side_effect = s3_client_error(
+            "NoSuchBucket", 404, bucket_name="bucket"
+        )
+        self._cache_file(fs, "other")
+        block_size = S3Core.MULTIPART_UPLOAD_MIN_PART_SIZE
+        f = await fs.open_async("s3://bucket/key", "wb", block_size=block_size, max_workers=1)
+        await f.write(b"a" * block_size)
+        # Wait until the part has failed, without evicting anything.
+        with contextlib.suppress(FileNotFoundError):
+            await asyncio.to_thread(f._session.wait_ready)
+
+        with pytest.raises(FileNotFoundError):
+            await (f.write(b"b") if then == "write" else f.close())
         assert fs._sync_fs._listing_cache.get_lookup(S3Path("bucket", "other"), {}) is None
 
     @pytest.mark.parametrize(
