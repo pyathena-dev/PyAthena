@@ -247,9 +247,8 @@ def hive_string_literal(value: str) -> str:
 def hive_quoted_identifier(value: str) -> str:
     """Render a name as a quoted identifier of a statement that Athena parses with Hive.
 
-    The name is always quoted, so a reserved word, a dot, or a space in it stays
-    part of the name, and a backslash is an ordinary character. Use it for one
-    part of a qualified name, such as
+    The name is always quoted, and a backslash in it is an ordinary character.
+    Use it for one part of a qualified name, such as
     ``f"{hive_quoted_identifier(schema)}.{hive_quoted_identifier(table)}"``.
 
     Args:
@@ -275,9 +274,10 @@ def hive_partition_value(value: str) -> str:
 
     Athena (engine version 3) stores a partition value as the text between its
     quotes, without reading a backslash as an escape, so ``'it\'s'`` is stored
-    as ``it\'s``. This function writes the value as it is, in quotes that the
-    value can stand between. Other string literals of the statement, such as
-    its ``LOCATION``, are written by ``hive_string_literal()``.
+    as ``it\'s``; it may store a run of spaces as one space. This function
+    writes the value as it is, in quotes that the value can stand between.
+    Other string literals of the statement, such as its ``LOCATION``, are
+    written by ``hive_string_literal()``.
 
     Args:
         value: The partition value to render.
