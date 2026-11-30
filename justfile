@@ -35,7 +35,7 @@ lint: license-headers
 license-headers:
     uv run python scripts/check_license_headers.py
 
-# Run tests: just test (pyathena|offline|offline-sqla [min|latest|VERSION]|sqla|sqla-async)
+# Run tests: just test (pyathena|offline|offline-sqla SERIES|VERSION|sqla|sqla-async)
 [positional-arguments]
 test target="help" *args:
     @shift && just _test-{{ if target =~ "^-" { "help" } else { target } }} "$@"
@@ -46,9 +46,9 @@ _test-help:
     @echo "Targets:"
     @echo "  pyathena    Run the PyAthena tests, including AWS integration tests (runs lint first)"
     @echo "  offline     Run the PyAthena tests that need no AWS, with no AWS credentials"
-    @echo "  offline-sqla [min|latest|VERSION]"
+    @echo "  offline-sqla SERIES|VERSION"
     @echo "              Run the SQLAlchemy tests that need no AWS and collect the compliance"
-    @echo "              suites on the declared minimum, the latest release, or a version"
+    @echo "              suites on the latest release of a series, such as 2.0, or a version"
     @echo "  sqla        Run SQLAlchemy dialect tests"
     @echo "  sqla-async  Run SQLAlchemy async dialect tests"
 
@@ -86,24 +86,22 @@ _test-offline:
 
 # The SQLAlchemy tests that need no AWS, and the collection of the compliance
 # suites (which imports them without contacting AWS), on another SQLAlchemy:
-# "min" and "latest" are the lowest and the highest release that the extras
-# allow, resolved by uv; any other value is a version. The packages are
-# resolved and cached before _offline removes the proxy settings, and the runs
-# inside it use that cache only (--offline), so the recipe needs uv's cache.
+# a series such as 2.0 runs its latest release that the extras allow, resolved
+# by uv, and any other value is a version. The packages are resolved and cached
+# before _offline removes the proxy settings, and the runs inside it use that
+# cache only (--offline), so the recipe needs uv's cache.
 [positional-arguments]
-_test-offline-sqla version="min":
+_test-offline-sqla version:
     #!/usr/bin/env bash
     set -euo pipefail
-    resolve() {
-      uv pip compile pyproject.toml --extra sqlalchemy --extra aiosqlalchemy \
-        --resolution "$1" --no-deps --no-header --no-annotate --quiet \
-        | sed -n 's/^sqlalchemy==//p'
-    }
-    case "$1" in
-      min) version=$(resolve lowest-direct) ;;
-      latest) version=$(resolve highest) ;;
-      *) version="$1" ;;
-    esac
+    if [[ "$1" =~ ^([0-9]+)\.([0-9]+)$ ]]; then
+      series="sqlalchemy>=$1,<${BASH_REMATCH[1]}.$((BASH_REMATCH[2] + 1))"
+      version=$(uv pip compile pyproject.toml --extra sqlalchemy --extra aiosqlalchemy \
+        --constraint <(echo "$series") --no-deps --no-header --no-annotate --quiet \
+        | sed -n 's/^sqlalchemy==//p')
+    else
+      version="$1"
+    fi
     with="sqlalchemy[asyncio]==$version"
     echo "SQLAlchemy $version"
     uv run --no-env-file --with "$with" true
