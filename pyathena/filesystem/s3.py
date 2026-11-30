@@ -3879,16 +3879,7 @@ class S3FileSystem(AbstractFileSystem):
                 failures[name] = e
                 raise
 
-        def log_failures() -> None:
-            """Log the failed annotation copies by name, in the order of the annotations."""
-            for name in plan.annotations:
-                if (failure := failures.get(name)) is not None:
-                    _logger.error(
-                        f"Failed to copy annotation {name} of {plan.source.uri} "
-                        f"to {plan.destination.uri}.",
-                        exc_info=failure,
-                    )
-
+        failure: BaseException | None = None
         try:
             if plan.annotations:
                 with unstoppable_retries():
@@ -3913,12 +3904,20 @@ class S3FileSystem(AbstractFileSystem):
             if first is not None:
                 raise failures.pop(first)
         except BaseException:
-            # Whatever is raised, the failures that are not are logged.
-            log_failures()
+            # Whatever is raised, the failures that are not are logged, in the
+            # order of the annotations.
+            for name in plan.annotations:
+                if (failure := failures.get(name)) is not None:
+                    _logger.error(
+                        f"Failed to copy annotation {name} of {plan.source.uri} "
+                        f"to {plan.destination.uri}.",
+                        exc_info=failure,
+                    )
             raise
         finally:
             # Not kept by this frame, which the traceback of the error keeps.
             failures.clear()
+            failure = None
 
     def pipe(self, path, value=None, batch_size=None, **kwargs) -> None:
         """Write bytes into one or more paths.
