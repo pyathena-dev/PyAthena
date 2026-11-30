@@ -86,6 +86,7 @@ from tests.pyathena.util import (
     record_core_requests,
     retried,
     run_in_forked_child,
+    s3_client_error,
     s3_copy_targets,
     s3_request_targets,
     serve_s3_keys,
@@ -900,6 +901,378 @@ class TestS3FileSystem:
         with pytest.raises(PermissionError, match="Access Denied"):
             fs.rm("s3://bucket/a")
         assert fs._listing_cache.get_lookup(S3Path("bucket", "a"), {}) is None
+
+    @staticmethod
+    def _denied(request):
+        # Answer a request as S3 answers one that is denied, or as the
+        # filesystem sees one whose response was lost.
+        raise PermissionError("Access Denied")
+
+    @staticmethod
+    def _write_file(fs, path, mode, size):
+        with fs.open(path, mode, block_size=S3Core.MULTIPART_UPLOAD_MIN_PART_SIZE) as f:
+            f.write(b"a" * size)
+
+    @pytest.mark.parametrize(
+        ("write", "requests_kwargs"),
+        [
+            pytest.param(
+                lambda fs: fs.touch("s3://bucket/d/key"),
+                {"responses": {"put_object": _denied}},
+                id="touch",
+            ),
+            pytest.param(
+                lambda fs: fs.pipe_file("s3://bucket/d/key", b"aa"),
+                {"responses": {"put_object": _denied}},
+                id="pipe_file",
+            ),
+            pytest.param(
+                lambda fs: TestS3FileSystem._write_file(fs, "s3://bucket/d/key", "wb", 2),
+                {"responses": {"put_object": _denied}},
+                id="commit",
+            ),
+            pytest.param(
+                lambda fs: TestS3FileSystem._write_file(
+                    fs, "s3://bucket/d/key", "wb", S3Core.MULTIPART_UPLOAD_MIN_PART_SIZE + 1
+                ),
+                {"responses": {"complete_multipart_upload": _denied}},
+                id="commit_multipart",
+            ),
+            pytest.param(
+                lambda fs: fs.rm_file("s3://bucket/d/key"),
+                {"responses": {"delete_object": _denied}},
+                id="rm_file",
+            ),
+            pytest.param(
+                lambda fs: fs.setxattr("s3://bucket/d/key", a="1"),
+                {"responses": {"copy_object": _denied}},
+                id="setxattr",
+            ),
+            # A 412 of a write that must not replace an object shows that an
+            # object exists, which the lookup before the write did not find.
+            pytest.param(
+                lambda fs: fs.pipe_file("s3://bucket/d/key", b"aa", mode="create"),
+                {"precondition_failed": True, "exists": False},
+                id="pipe_file_create",
+            ),
+            pytest.param(
+                lambda fs: TestS3FileSystem._write_file(fs, "s3://bucket/d/key", "xb", 2),
+                {"precondition_failed": True, "exists": False},
+                id="commit_create",
+            ),
+        ],
+    )
+    def test_failed_write_invalidates_cache(self, write, requests_kwargs):
+        # GH-1523: a write that fails may have changed the object, as when
+        # its response is lost, so the next lookup does not answer from the
+        # listing cached before it.
+        fs = self._make_fs()
+        fs.default_cache_type = "none"
+        requests = self._record_requests(fs, **requests_kwargs)
+        fs._listing_cache.put_listing("bucket/d", "/", [self._file_object("d/other")])
+
+        with pytest.raises((PermissionError, FileExistsError)):
+            write(fs)
+        requests.clear()
+        fs.exists("s3://bucket/d/key")
+        assert requests[0][0] == "head_object"
+
+    @staticmethod
+    def _looked_up_file(key, etag='"e"'):
+        # A file entry of 2 bytes in the bucket named "bucket", as HeadObject
+        # describes it.
+        return S3Object(
+            init={"ContentLength": 2, "ETag": etag},
+            type=S3ObjectType.S3_OBJECT_TYPE_FILE,
+            bucket="bucket",
+            key=key,
+        )
+
+    @staticmethod
+    def _missing(request):
+        # Answer a request as S3 answers one for a missing object.
+        raise s3_client_error("NoSuchKey", 404)
+
+    @staticmethod
+    def _precondition_failed(request):
+        # Answer a read as S3 answers one whose IfMatch names another ETag.
+        raise s3_client_error("PreconditionFailed", 412)
+
+    @staticmethod
+    def _read_file(fs, path, **kwargs):
+        with fs.open(path, "rb", **kwargs) as f:
+            return f.read()
+
+    @staticmethod
+    def _get_file(fs, path):
+        outfile = io.BytesIO()
+        fs.get_file(path, outfile)
+        return outfile.getvalue()
+
+    @pytest.mark.parametrize(
+        ("request_object", "operation"),
+        [
+            pytest.param(lambda fs: fs.cat_file("s3://bucket/d/key"), "get_object", id="cat_file"),
+            pytest.param(
+                lambda fs: TestS3FileSystem._read_file(fs, "s3://bucket/d/key"),
+                "get_object",
+                id="read",
+            ),
+            pytest.param(
+                lambda fs: TestS3FileSystem._get_file(fs, "s3://bucket/d/key"),
+                "get_object",
+                id="get_file",
+            ),
+            pytest.param(lambda fs: fs.metadata("s3://bucket/d/key"), "head_object", id="metadata"),
+            pytest.param(
+                lambda fs: fs.put_tags("s3://bucket/d/key", {"a": "1"}, mode="m"),
+                "get_object_tagging",
+                id="put_tags_merge",
+            ),
+            pytest.param(
+                lambda fs: fs.get_tags("s3://bucket/d/key"), "get_object_tagging", id="get_tags"
+            ),
+            pytest.param(
+                lambda fs: fs.put_tags("s3://bucket/d/key", {"a": "1"}),
+                "put_object_tagging",
+                id="put_tags",
+            ),
+            pytest.param(
+                lambda fs: fs.chmod("s3://bucket/d/key", "private"),
+                "put_object_acl",
+                id="chmod",
+            ),
+            pytest.param(
+                lambda fs: fs.cp_file("s3://bucket/d/key", "s3://bucket/dst"),
+                "copy_object",
+                id="cp_file_source",
+            ),
+        ],
+    )
+    def test_request_finding_object_missing_evicts_it(self, request_object, operation):
+        # GH-1523: a request that finds the object missing evicts the entry
+        # cached for it, so that exists() does not keep answering True.
+        fs = self._make_fs()
+        fs.default_cache_type = "none"
+        fs._listing_cache.put_lookup(S3Path("bucket", "d/key"), {}, self._looked_up_file("d/key"))
+        self._record_requests(fs, exists=False, responses={operation: self._missing})
+
+        with pytest.raises(FileNotFoundError):
+            request_object(fs)
+        assert not fs.exists("s3://bucket/d/key")
+
+    def test_copy_failing_on_missing_upload_keeps_source_cache(self):
+        # NoSuchUpload, of a multipart copy whose upload was aborted, says
+        # nothing about the source, whose cached entry stays.
+        fs = self._make_fs()
+        source = S3Object(
+            init={"ContentLength": S3Core.MULTIPART_UPLOAD_MAX_PART_SIZE + 1},
+            type=S3ObjectType.S3_OBJECT_TYPE_FILE,
+            bucket="bucket",
+            key="src",
+        )
+        fs._listing_cache.put_lookup(S3Path("bucket", "src"), {}, source)
+
+        def upload_part_copy(request):
+            raise s3_client_error("NoSuchUpload", 404)
+
+        requests = self._record_requests(
+            fs,
+            responses={
+                # The HeadObject of the copy plan.
+                "head_object": lambda request: {
+                    "ContentLength": S3Core.MULTIPART_UPLOAD_MAX_PART_SIZE + 1,
+                    "ETag": '"e"',
+                },
+                "upload_part_copy": upload_part_copy,
+            },
+        )
+
+        with pytest.raises(FileNotFoundError):
+            fs.cp_file(
+                "s3://bucket/src",
+                "s3://bucket/dst",
+                # Copy without reading the metadata, tags and annotations of
+                # the source.
+                MetadataDirective="REPLACE",
+                TaggingDirective="REPLACE",
+                AnnotationDirective="EXCLUDE",
+            )
+        assert "upload_part_copy" in [name for name, _ in requests]
+        requests.clear()
+        assert fs.exists("s3://bucket/src")
+        assert requests == []
+
+    def test_local_error_keeps_cache(self):
+        # A FileNotFoundError that S3 did not return, such as one of a
+        # missing credential file, says nothing about the object.
+        fs = self._make_fs()
+        fs._listing_cache.put_lookup(S3Path("bucket", "key"), {}, self._looked_up_file("key"))
+
+        def get_object(request):
+            raise FileNotFoundError("token")
+
+        requests = self._record_requests(fs, responses={"get_object": get_object})
+
+        with pytest.raises(FileNotFoundError, match="token"):
+            fs.cat_file("s3://bucket/key")
+        requests.clear()
+        assert fs.exists("s3://bucket/key")
+        assert requests == []
+
+    @pytest.mark.parametrize("read", [_read_file, _get_file], ids=["read", "get_file"])
+    def test_read_failing_on_cached_etag_evicts_it(self, read):
+        # GH-1523: a read conditioned on the ETag of a cached entry failed
+        # with 412 on every later open after another client replaced the
+        # object, until the entry expired.
+        fs = self._make_fs()
+        fs.default_cache_type = "none"
+        fs._listing_cache.put_lookup(
+            S3Path("bucket", "key"), {}, self._looked_up_file("key", '"old"')
+        )
+        # A listing that predates the object, which the lookup has found.
+        fs._listing_cache.put_listing("bucket", "/", [self._file_object("other")])
+
+        def get_object(request):
+            if request["IfMatch"] != '"new"':
+                self._precondition_failed(request)
+            return {"Body": io.BytesIO(b"bb")}
+
+        self._record_requests(
+            fs,
+            responses={
+                "get_object": get_object,
+                "head_object": lambda request: {"ContentLength": 2, "ETag": '"new"'},
+            },
+        )
+
+        with pytest.raises(OSError, match="The message of the error"):
+            read(fs, "s3://bucket/key")
+        assert read(fs, "s3://bucket/key") == b"bb"
+
+    @pytest.mark.parametrize(
+        ("request_version", "operation"),
+        [
+            pytest.param(
+                lambda fs: fs.metadata("s3://bucket/key", VersionId="v1"),
+                "head_object",
+                id="metadata",
+            ),
+            pytest.param(
+                lambda fs: fs.chmod("s3://bucket/key", "private", VersionId="v1"),
+                "put_object_acl",
+                id="chmod",
+            ),
+        ],
+    )
+    def test_request_finding_version_parameter_missing_evicts_it(self, request_version, operation):
+        # GH-1523: a VersionId parameter names the version that the request
+        # finds missing, so the entry of that version is evicted, not the
+        # entry of the current object.
+        fs = self._make_fs()
+        fs._listing_cache.put_lookup(S3Path("bucket", "key"), {}, self._looked_up_file("key"))
+        fs._listing_cache.put_lookup(S3Path("bucket", "key", "v1"), {}, self._looked_up_file("key"))
+
+        def missing_version(code, response):
+            def respond(request):
+                # Only the version is missing, if the request names it.
+                if request.get("VersionId") == "v1":
+                    raise s3_client_error(code, 404)
+                return response
+
+            return respond
+
+        requests = self._record_requests(
+            fs,
+            responses={
+                # HeadObject has no body, so botocore reports the status code.
+                "head_object": missing_version("404", {"ContentLength": 2, "ETag": '"e"'}),
+                "put_object_acl": missing_version("NoSuchVersion", {}),
+            },
+        )
+
+        with pytest.raises(FileNotFoundError):
+            request_version(fs)
+        assert [request.get("VersionId") for name, request in requests if name == operation] == [
+            "v1"
+        ]
+        requests.clear()
+        assert fs.exists("s3://bucket/key")
+        assert requests == []
+        assert not fs.exists("s3://bucket/key?versionId=v1")
+
+    def test_append_failing_on_looked_up_etag_evicts_it(self):
+        # GH-1523: opening an append reads a small existing object on the
+        # ETag that its lookup has just cached; a 412 shows that entry stale.
+        fs = self._make_fs()
+        fs.default_cache_type = "none"
+        requests = self._record_requests(fs, responses={"get_object": self._precondition_failed})
+
+        with pytest.raises(OSError, match="The message of the error"):
+            fs.open("s3://bucket/key", "ab")
+        requests.clear()
+        fs.info("s3://bucket/key")
+        assert requests[0][0] == "head_object"
+
+    def test_read_failing_on_callers_condition_keeps_cache(self):
+        # A condition given to open() is not the cached ETag, so its failure
+        # says nothing about the cached entry.
+        fs = self._make_fs()
+        fs.default_cache_type = "none"
+        fs._listing_cache.put_lookup(S3Path("bucket", "key"), {}, self._looked_up_file("key"))
+        requests = self._record_requests(fs, responses={"get_object": self._precondition_failed})
+
+        with pytest.raises(OSError, match="The message of the error"):
+            self._read_file(fs, "s3://bucket/key", IfMatch='"other"')
+        requests.clear()
+        assert fs.exists("s3://bucket/key")
+        assert requests == []
+
+    _EXCLUSIVE_WRITES = (
+        pytest.param(
+            lambda fs: fs.pipe_file("s3://bucket/d/key", b"aa", mode="create"),
+            id="pipe_file_create",
+        ),
+        pytest.param(
+            lambda fs: TestS3FileSystem._write_file(fs, "s3://bucket/d/key", "xb", 2),
+            id="open_xb",
+        ),
+    )
+
+    @pytest.mark.parametrize(
+        "write",
+        [
+            *_EXCLUSIVE_WRITES,
+            # Only here: #1522 tests the listing case of touch().
+            pytest.param(
+                lambda fs: fs.touch("s3://bucket/d/key", truncate=False),
+                id="touch_no_truncate",
+            ),
+        ],
+    )
+    def test_exclusive_write_over_stale_cached_object(self, write):
+        # GH-1523: a write that must not replace an object refused to write,
+        # from a cached entry, after another client deleted the object.
+        fs = self._make_fs()
+        fs.default_cache_type = "none"
+        fs._listing_cache.put_lookup(S3Path("bucket", "d/key"), {}, self._looked_up_file("d/key"))
+        requests = self._record_requests(fs, exists=False)
+
+        write(fs)
+        assert [name for name, _ in requests] == ["head_object", "put_object"]
+
+    @pytest.mark.parametrize("write", _EXCLUSIVE_WRITES)
+    def test_exclusive_write_under_stale_cached_listing(self, write):
+        # GH-1523: a write that must not replace an object found no object in
+        # a cached listing that predates one created by another client.
+        fs = self._make_fs()
+        fs.default_cache_type = "none"
+        fs._listing_cache.put_listing("bucket/d", "/", [self._file_object("d/other")])
+        requests = self._record_requests(fs)
+
+        with pytest.raises(FileExistsError):
+            write(fs)
+        assert [name for name, _ in requests] == ["head_object"]
 
     def test_find_prefix_bypasses_cached_listing(self):
         fs = self._make_fs()
@@ -2925,19 +3298,7 @@ class TestS3FileSystem:
             if name == "get_object":
                 return {"Body": io.BytesIO(b"aa")}
             if precondition_failed and name in {"put_object", "complete_multipart_upload"}:
-                error = botocore.exceptions.ClientError(
-                    {
-                        "Error": {
-                            "Code": "PreconditionFailed",
-                            "Message": "At least one of the pre-conditions you specified "
-                            "did not hold",
-                            "Condition": "If-None-Match",
-                        },
-                        "ResponseMetadata": {"HTTPStatusCode": 412},
-                    },
-                    name,
-                )
-                raise S3ClientError(error).os_error from error
+                raise s3_client_error("PreconditionFailed", 412, condition="If-None-Match")
             if name == "create_multipart_upload":
                 return {"Bucket": request["Bucket"], "Key": request["Key"], "UploadId": "uploadid"}
             return {"ETag": '"e"'}
@@ -6255,16 +6616,7 @@ class TestS3FileSystem:
             "Key": "key",
             **self.LOOKUP_KWARGS,
         }
-        if mode == "xb":
-            assert lookups.pop("list_objects_v2") == {
-                "Bucket": "bucket",
-                "Prefix": "key/",
-                "Delimiter": "/",
-                "MaxKeys": 1,
-                "ExpectedBucketOwner": "111122223333",
-                "RequestPayer": "requester",
-            }
-        else:
+        if mode != "xb":
             get_object = lookups.pop("get_object")
             assert self.LOOKUP_KWARGS.items() <= get_object.items()
             if mode == "ab":
@@ -9998,17 +10350,19 @@ class TestS3FileSystem:
         with pytest.raises(ValueError, match="Mode must be"):
             fs.put_tags(path, {"tag5": "value5"}, mode="x")
 
-    def test_chmod_validation(self, fs):
+    def test_chmod_validation(self):
         # Canned ACLs are validated before any API call; applying ACLs is
         # not integration-tested because the test bucket has ACLs disabled.
+        fs = self._make_fs()
+        fs.core.call.side_effect = AssertionError("No request is expected.")
         with pytest.raises(ValueError, match="ACL not in"):
-            fs.chmod(f"s3://{ENV.s3_staging_bucket}/key", "invalid-acl")
+            fs.chmod("s3://bucket/key", "invalid-acl")
         with pytest.raises(ValueError, match="ACL not in"):
             # A valid object ACL that is not valid for buckets.
-            fs.chmod(f"s3://{ENV.s3_staging_bucket}", "bucket-owner-full-control")
+            fs.chmod("s3://bucket", "bucket-owner-full-control")
         with pytest.raises(ValueError, match="ACL not in"):
             # A recursive call must validate before applying any ACL.
-            fs.chmod(f"s3://{ENV.s3_staging_bucket}", "bucket-owner-full-control", recursive=True)
+            fs.chmod("s3://bucket", "bucket-owner-full-control", recursive=True)
 
     @pytest.mark.usefixtures("aws_test_schema")
     def test_error_translation_permission_error(self):
@@ -10263,12 +10617,12 @@ class TestS3FileTarget:
     def test_read_range_stopped_sends_no_request(self):
         # GH-1322 (B2): a range read whose scope has stopped, such as one that
         # waited behind other requests of a stopped batch, sends no GetObject.
-        core = mock.MagicMock()
+        fs = mock.MagicMock()
         stop = threading.Event()
         stop.set()
         with stop_retries_on(stop), pytest.raises(CancelledError):
-            self._target(10).read_range(core, (0, 1))
-        core.get_object.assert_not_called()
+            self._target(10).read_range(fs, fs.core, (0, 1))
+        fs.core.get_object.assert_not_called()
 
 
 class TestS3File:

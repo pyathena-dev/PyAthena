@@ -922,7 +922,7 @@ def test_to_sql_with_multiple_partitions(cursor):
     assert cursor.fetchall() == [(10,)]
 
 
-def test_to_sql_invalid_args(cursor):
+def test_to_sql_invalid_args(offline_connection):
     df = pd.DataFrame({"col_int": np.int32([1])})
     table_name = f"""to_sql_{str(uuid.uuid4()).replace("-", "")}"""
     location = f"{ENV.s3_staging_dir}{ENV.schema}/{table_name}/"
@@ -931,7 +931,7 @@ def test_to_sql_invalid_args(cursor):
         to_sql(
             df,
             table_name,
-            cursor._connection,
+            offline_connection,
             location,
             schema=ENV.schema,
             if_exists="foobar",
@@ -942,7 +942,7 @@ def test_to_sql_invalid_args(cursor):
         to_sql(
             df,
             table_name,
-            cursor._connection,
+            offline_connection,
             location,
             schema=ENV.schema,
             if_exists="fail",
@@ -954,7 +954,7 @@ def test_to_sql_invalid_args(cursor):
         to_sql(
             df,
             table_name,
-            cursor._connection,
+            offline_connection,
             location,
             schema=ENV.schema,
             if_exists="fail",
@@ -971,7 +971,7 @@ def test_to_sql_invalid_args(cursor):
         to_sql(
             df_with_none,
             table_name,
-            cursor._connection,
+            offline_connection,
             location,
             schema=ENV.schema,
             if_exists="fail",

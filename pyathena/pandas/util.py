@@ -24,6 +24,7 @@ from pyathena import OperationalError
 from pyathena.cursor import Cursor
 from pyathena.filesystem.s3_core import S3Core
 from pyathena.filesystem.s3_object import S3DeleteResult
+from pyathena.formatter import trino_string_literal
 from pyathena.model import AthenaCompression
 from pyathena.util import RetryConfig, parse_output_location, retry_api_call
 
@@ -301,8 +302,8 @@ def to_sql(
 
     # Athena stores identifiers in lowercase and information_schema reports them
     # that way, so compare lowercase literals.
-    schema_literal = schema.lower().replace("'", "''")
-    name_literal = name.lower().replace("'", "''")
+    schema_literal = trino_string_literal(schema.lower())
+    name_literal = trino_string_literal(name.lower())
     with conn._internal_cursor(Cursor) as cursor:
         # The answer decides whether to drop the table, so it must reflect the
         # catalog now and query result reuse is off.
@@ -311,8 +312,8 @@ def to_sql(
                 f"""
                 SELECT table_name
                 FROM information_schema.tables
-                WHERE table_schema = '{schema_literal}'
-                AND table_name = '{name_literal}'
+                WHERE table_schema = {schema_literal}
+                AND table_name = {name_literal}
                 """
             ),
             result_reuse_enable=False,

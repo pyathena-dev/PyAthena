@@ -1471,24 +1471,26 @@ class AioS3FileSystem(AsyncFileSystem):
             return False
         size1 = info1.get("size", 0)
         try:
-            if size1 <= self.core.MULTIPART_UPLOAD_MAX_PART_SIZE:
-                try:
-                    await self._thread_pool.run(
-                        self.core.copy_object, source, destination, **kwargs
-                    )
-                    return True
-                except OSError as e:
-                    if not await self._thread_pool.run(
-                        self._sync_fs._copy_source_outgrown, e, source, source_kwargs
-                    ):
-                        raise
-            await self._copy_object_with_multipart_upload(
-                source,
-                destination,
-                max_workers=max_workers,
-                block_size=block_size,
-                **kwargs,
-            )
+            # See S3FileSystem._copy_file.
+            with self._evicting_stale(source):
+                if size1 <= self.core.MULTIPART_UPLOAD_MAX_PART_SIZE:
+                    try:
+                        await self._thread_pool.run(
+                            self.core.copy_object, source, destination, **kwargs
+                        )
+                        return True
+                    except OSError as e:
+                        if not await self._thread_pool.run(
+                            self._sync_fs._copy_source_outgrown, e, source, source_kwargs
+                        ):
+                            raise
+                await self._copy_object_with_multipart_upload(
+                    source,
+                    destination,
+                    max_workers=max_workers,
+                    block_size=block_size,
+                    **kwargs,
+                )
         finally:
             # See S3FileSystem._copy_file.
             self._sync_fs._invalidate(destination)
@@ -2459,6 +2461,23 @@ class AioS3FileSystem(AsyncFileSystem):
         """
         self._sync_fs._invalidate(path)
 
+    def _evicting_stale(
+        self, path: S3Path, if_match_from_lookup: bool = False
+    ) -> contextlib.AbstractContextManager[None]:
+        """Evict the cached entries of a path that the requests in the block show to be stale.
+
+        See :meth:`S3FileSystem._evicting_stale`.
+
+        Args:
+            path: The path of the object that the requests address.
+            if_match_from_lookup: Whether the requests are conditioned with
+                ``IfMatch`` on the ETag of the entry looked up for them.
+
+        Returns:
+            The context manager.
+        """
+        return self._sync_fs._evicting_stale(path, if_match_from_lookup)
+
     def _invalidate_upload_listings(self, path: S3Path) -> None:
         """Invalidate the cached listings that the creation or abort of a multipart upload changes.
 
@@ -2535,6 +2554,8 @@ class AioS3StreamedFile(AbstractAsyncStreamedFile):
       error.
       An append copies an existing object with ``UploadPartCopy``, or
       rewrites one smaller than a part from the buffer, as ``S3File`` does.
+      Only ``write()`` writes: ``writelines()`` raises
+      ``io.UnsupportedOperation``.
     - Closing the file commits the written data, as ``S3File.close()`` does:
       with PutObject if no part was uploaded, otherwise by completing the
       multipart upload, which is aborted if the completion fails.
@@ -3146,7 +3167,8 @@ class AioS3StreamedFile(AbstractAsyncStreamedFile):
         completes the multipart upload once its parts have been uploaded,
         aborting it if a part or the completion fails (see :meth:`_discard`).
         A failed part is raised as soon as it fails, without waiting for the
-        parts before it. Invalidates the cache of the path afterwards.
+        parts before it. Invalidates the cache of the path afterwards, also
+        when the commit fails.
 
         Args:
             buffer: The buffered data that no part has uploaded.
@@ -3156,20 +3178,23 @@ class AioS3StreamedFile(AbstractAsyncStreamedFile):
                 file was opened in exclusive-create mode.
         """
         session = cast(_S3WriteSession, self._session)
-        if not session.multipart:
-            body = None
-            if self.tell():
-                buffer.seek(0)
-                body = buffer.read()
-            # None writes an empty object.
-            session.put(body)
-        else:
-            try:
-                session.complete()
-            except BaseException:
-                self._discard()
-                raise
-        self.fs._invalidate(S3Path(self.bucket, self.key))
+        try:
+            if not session.multipart:
+                body = None
+                if self.tell():
+                    buffer.seek(0)
+                    body = buffer.read()
+                # None writes an empty object.
+                session.put(body)
+            else:
+                try:
+                    session.complete()
+                except BaseException:
+                    self._discard()
+                    raise
+        finally:
+            # See S3File.commit.
+            self.fs._invalidate(S3Path(self.bucket, self.key))
 
     def _discard(self) -> None:
         """Discard the write, and abort its multipart upload, if any; blocks.
@@ -3228,7 +3253,7 @@ class AioS3StreamedFile(AbstractAsyncStreamedFile):
         ranges = target.read_ranges(start, end, self.blocksize, self.max_workers)
         if not ranges:
             return b""
-        read = functools.partial(target.read_range, self._request_core())
+        read = functools.partial(target.read_range, self.fs._sync_fs, self._request_core())
         # Not kept by a variable of this frame, which the traceback of a
         # cancellation keeps (F5).
         return b"".join(cast(list[bytes], (await self._requests.map_async(read, ranges)).outcomes))
@@ -3280,15 +3305,17 @@ class AioS3StreamedFile(AbstractAsyncStreamedFile):
             file.seek(loc)
         return file
 
-    def _unsupported_read(self, *args: Any, **kwargs: Any) -> NoReturn:
-        """Not supported, since a read is a coroutine.
+    def _unsupported(self, *args: Any, **kwargs: Any) -> NoReturn:
+        """Not supported, since a read and a write are coroutines.
 
         Raises:
-            io.UnsupportedOperation: Always; use ``await read()``.
+            io.UnsupportedOperation: Always; use ``await read()`` or
+                ``await write()``.
         """
         raise UnsupportedOperation(
-            "AioS3StreamedFile reads only with 'await read()': its line and buffer "
-            "reads and iteration are not supported."
+            "AioS3StreamedFile reads and writes only with 'await read()' and "
+            "'await write()': its line and buffer reads, writelines(), and "
+            "iteration are not supported."
         )
 
-    readinto = readinto1 = readuntil = readline = readlines = __next__ = _unsupported_read
+    readinto = readinto1 = readuntil = readline = readlines = __next__ = writelines = _unsupported

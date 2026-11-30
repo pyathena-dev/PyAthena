@@ -891,9 +891,9 @@ class TestAthenaDDLCompiler:
             "events",
             MetaData(),
             Column("id", Integer),
-            awsathena_location="s3://bucket/o'brien\\x%20y/",
+            awsathena_location="s3://bucket/o'brien\\x%20y\t\n/",
         )
-        assert r"LOCATION 's3://bucket/o\'brien\\x%20y/'" in executed_sql(CreateTable(table))
+        assert r"LOCATION 's3://bucket/o\'brien\\x%20y\t\n/'" in executed_sql(CreateTable(table))
 
     @pytest.mark.parametrize(
         ("option", "clause"),
@@ -909,12 +909,12 @@ class TestAthenaDDLCompiler:
             Column("id", Integer),
             awsathena_location="s3://bucket/events/",
             awsathena_row_format="SERDE 'org.apache.hadoop.hive.serde2.lazy.LazySimpleSerDe'",
-            **{option: {"it's %": "a\\b 100%", "skip.header.line.count": 1}},
+            **{option: {"it's %": "a\\b\t100%\n", "skip.header.line.count": 1}},
         )
         expected = "\n".join(
             [
                 f"{clause} (",
-                "\t" + r"'it\'s %' = 'a\\b 100%',",
+                "\t" + r"'it\'s %' = 'a\\b\t100%\n',",
                 "\t'skip.header.line.count' = '1'",
                 ")",
             ]

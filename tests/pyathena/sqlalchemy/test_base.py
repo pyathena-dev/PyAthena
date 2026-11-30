@@ -1,6 +1,5 @@
 import contextlib
 import importlib.metadata
-import re
 import runpy
 import textwrap
 import uuid
@@ -1780,14 +1779,13 @@ class TestSQLAlchemyAthena:
         rows = conn.execute(many_rows.select().offset(10).limit(5)).fetchall()
         assert rows == [(i,) for i in range(10, 15)]
 
-    def test_reserved_words(self, engine):
+    def test_reserved_words(self):
         """Presto uses double quotes, not backticks"""
-        engine, conn = engine
         fake_table = Table("bernoulli", MetaData(), Column("current_catalog", types.String()))
         query = (
             fake_table.select()
             .where(fake_table.c.current_catalog == "a")
-            .compile(dialect=engine.dialect)
+            .compile(dialect=AthenaRestDialect())
             .string
         )
         assert '"bernoulli"' in query
@@ -1795,9 +1793,8 @@ class TestSQLAlchemyAthena:
         assert "`bernoulli`" not in query
         assert "`current_catalog`" not in query
 
-    def test_get_column_type(self, engine):
-        engine, conn = engine
-        dialect = engine.dialect
+    def test_get_column_type(self):
+        dialect = AthenaRestDialect()
         assert isinstance(dialect._get_column_type("boolean"), types.BOOLEAN)
         assert isinstance(dialect._get_column_type("tinyint"), TINYINT)
         assert isinstance(dialect._get_column_type("smallint"), types.SMALLINT)
@@ -2080,36 +2077,48 @@ class TestSQLAlchemyAthena:
             )
         ]
 
-    @pytest.mark.parametrize("engine", [{"verify": "false"}], indirect=["engine"])
-    def test_conn_str_verify(self, engine):
-        engine, conn = engine
+    @pytest.mark.parametrize(
+        "offline_engine", [{"verify": "false"}], indirect=True, ids=["engine0"]
+    )
+    def test_conn_str_verify(self, offline_engine):
+        engine, conn = offline_engine
         kwargs = conn.connection._kwargs
         assert not kwargs["verify"]
 
-    @pytest.mark.parametrize("engine", [{"duration_seconds": "1800"}], indirect=["engine"])
-    def test_conn_str_duration_seconds(self, engine):
-        engine, conn = engine
+    @pytest.mark.parametrize(
+        "offline_engine", [{"duration_seconds": "1800"}], indirect=True, ids=["engine0"]
+    )
+    def test_conn_str_duration_seconds(self, offline_engine):
+        engine, conn = offline_engine
         kwargs = conn.connection._kwargs
         assert kwargs["duration_seconds"] == 1800
 
-    @pytest.mark.parametrize("engine", [{"poll_interval": "5"}], indirect=["engine"])
-    def test_conn_str_poll_interval(self, engine):
-        engine, conn = engine
+    @pytest.mark.parametrize(
+        "offline_engine", [{"poll_interval": "5"}], indirect=True, ids=["engine0"]
+    )
+    def test_conn_str_poll_interval(self, offline_engine):
+        engine, conn = offline_engine
         assert conn.connection.poll_interval == 5
 
-    @pytest.mark.parametrize("engine", [{"kill_on_interrupt": "false"}], indirect=["engine"])
-    def test_conn_str_kill_on_interrupt(self, engine):
-        engine, conn = engine
+    @pytest.mark.parametrize(
+        "offline_engine", [{"kill_on_interrupt": "false"}], indirect=True, ids=["engine0"]
+    )
+    def test_conn_str_kill_on_interrupt(self, offline_engine):
+        engine, conn = offline_engine
         assert not conn.connection.kill_on_interrupt
 
-    @pytest.mark.parametrize("engine", [{"result_reuse_enable": "true"}], indirect=["engine"])
-    def test_conn_str_result_reuse_enable(self, engine):
-        engine, conn = engine
-        assert conn.connection.result_reuse_enable
+    @pytest.mark.parametrize(
+        "offline_engine", [{"result_reuse_enable": "true"}], indirect=True, ids=["engine0"]
+    )
+    def test_conn_str_result_reuse_enable(self, offline_engine):
+        engine, conn = offline_engine
+        assert conn.connection.result_reuse_enable is True
 
-    @pytest.mark.parametrize("engine", [{"result_reuse_minutes": "10"}], indirect=["engine"])
-    def test_conn_str_result_reuse_minutes(self, engine):
-        engine, conn = engine
+    @pytest.mark.parametrize(
+        "offline_engine", [{"result_reuse_minutes": "10"}], indirect=True, ids=["engine0"]
+    )
+    def test_conn_str_result_reuse_minutes(self, offline_engine):
+        engine, conn = offline_engine
         assert conn.connection.result_reuse_minutes == 10
 
     def test_datetime_microseconds_through_casts(self, engine):
@@ -2144,8 +2153,8 @@ class TestSQLAlchemyAthena:
         table.create(bind=conn)
         assert insp.has_table(table_name, schema=ENV.schema)
 
-    def test_create_table_location(self, engine):
-        engine, conn = engine
+    def test_create_table_location(self, offline_engine):
+        engine, conn = offline_engine
         table_name = "test_create_table_location"
         column_name = "col"
         table = Table(
@@ -2532,6 +2541,22 @@ OUTPUTFORMAT 'org.apache.hadoop.hive.ql.io.HiveIgnoreKeyTextOutputFormat'
         engine, conn = engine
         table_name = "test_create_table_avro"
         column_name = "col"
+        avro_schema = textwrap.dedent(
+            """
+            {
+             "type" : "record",
+             "name" : "test_create_table_avro",
+             "namespace" : "default",
+             "fields" : [ {
+              "name" : "col",
+              "type" : [ "null", "string" ],
+              "default" : null
+             } ]
+            }
+            """
+        )
+        # Hive DDL writes a line feed in a string literal as \n.
+        avro_schema_literal = "'" + avro_schema.replace("\n", "\\n") + "'"
         table = Table(
             table_name,
             MetaData(schema=ENV.schema),
@@ -2540,22 +2565,7 @@ OUTPUTFORMAT 'org.apache.hadoop.hive.ql.io.HiveIgnoreKeyTextOutputFormat'
             awsathena_location=f"{ENV.s3_staging_dir}{ENV.schema}/{table_name}/",
             awsathena_file_format="AVRO",
             awsathena_row_format="SERDE 'org.apache.hadoop.hive.serde2.avro.AvroSerDe'",
-            awsathena_serdeproperties={
-                "avro.schema.literal": textwrap.dedent(
-                    """
-                    {
-                     "type" : "record",
-                     "name" : "test_create_table_avro",
-                     "namespace" : "default",
-                     "fields" : [ {
-                      "name" : "col",
-                      "type" : [ "null", "string" ],
-                      "default" : null
-                     } ]
-                    }
-                    """
-                ),
-            },
+            awsathena_serdeproperties={"avro.schema.literal": avro_schema},
         )
         ddl = CreateTable(table).compile(bind=conn)
         table.create(bind=conn)
@@ -2571,18 +2581,7 @@ OUTPUTFORMAT 'org.apache.hadoop.hive.ql.io.HiveIgnoreKeyTextOutputFormat'
             )
             ROW FORMAT SERDE 'org.apache.hadoop.hive.serde2.avro.AvroSerDe'
             WITH SERDEPROPERTIES (
-            \t'avro.schema.literal' = '
-            {{
-             "type" : "record",
-             "name" : "test_create_table_avro",
-             "namespace" : "default",
-             "fields" : [ {{
-              "name" : "col",
-              "type" : [ "null", "string" ],
-              "default" : null
-             }} ]
-            }}
-            '
+            \t'avro.schema.literal' = {avro_schema_literal}
             )
             STORED AS AVRO
             LOCATION '{ENV.s3_staging_dir}{ENV.schema}/{table_name}/'
@@ -2595,9 +2594,9 @@ OUTPUTFORMAT 'org.apache.hadoop.hive.ql.io.HiveIgnoreKeyTextOutputFormat'
             == "INPUTFORMAT 'org.apache.hadoop.hive.ql.io.avro.AvroContainerInputFormat' "
             "OUTPUTFORMAT 'org.apache.hadoop.hive.ql.io.avro.AvroContainerOutputFormat'"
         )
-        assert dialect_opts["serdeproperties"]["avro.schema.literal"].replace(
-            "\n", ""
-        ) == textwrap.dedent(
+        # The line breaks are stored as given, and Athena stores a run of spaces as
+        # one space.
+        assert dialect_opts["serdeproperties"]["avro.schema.literal"] == textwrap.dedent(
             """
                 {
                  "type" : "record",
@@ -2610,7 +2609,7 @@ OUTPUTFORMAT 'org.apache.hadoop.hive.ql.io.HiveIgnoreKeyTextOutputFormat'
                  } ]
                 }
                 """
-        ).replace("\n", "")
+        )
         assert dialect_opts["tblproperties"] is not None
 
     def test_create_table_with_comments(self, engine):
@@ -2642,20 +2641,16 @@ OUTPUTFORMAT 'org.apache.hadoop.hive.ql.io.HiveIgnoreKeyTextOutputFormat'
             CREATE EXTERNAL TABLE {ENV.schema}.{table_name} (
             \t{column_name} VARCHAR(10) COMMENT '{column_comment}'
             )
-            COMMENT '
-            table comment
-
-            multiline table comment
-            '
+            COMMENT '\\ntable comment\\n\\nmultiline table comment\\n'
             STORED AS PARQUET
             LOCATION '{ENV.s3_staging_dir}{ENV.schema}/{table_name}/'
             """
         )
         assert actual.c[column_name].comment == column_comment
-        # The AWS API seems to return comments with squashed whitespace and line breaks.
-        # assert actual.comment == table.comment
-        assert actual.comment
-        assert actual.comment.strip() == re.sub(r"\s+", " ", table_comment.strip())
+        # Written as \n, the line breaks, including the blank line, are stored as
+        # given. Written raw, Athena stored the blank line and the line breaks
+        # around it as one space.
+        assert actual.comment == table_comment
 
     def test_create_table_with_special_character_comments(self, engine):
         engine, conn = engine
@@ -3633,8 +3628,7 @@ SELECT {ENV.schema}.{table_name}.id, {ENV.schema}.{table_name}.name \n\
         assert type(actual.c.col_float2.type) in [types.FLOAT, types.Float]
         assert type(actual.c.col_decimal.type) in [types.DECIMAL]
 
-    def test_compile_temporal_query_by_version_with_hint(self, engine):
-        engine, conn = engine
+    def test_compile_temporal_query_by_version_with_hint(self):
         table_name = "test_compile_temporal_query_by_version_with_hint"
         table = Table(
             table_name,
@@ -3650,14 +3644,15 @@ SELECT {ENV.schema}.{table_name}.id, {ENV.schema}.{table_name}.name \n\
 
         version = 1
         query = select(func.count(table.c.col_1)).with_hint(table, f"FOR VERSION AS OF {version}")
-        compiled = query.compile(compile_kwargs={"literal_binds": True}, dialect=engine.dialect)
+        compiled = query.compile(
+            compile_kwargs={"literal_binds": True}, dialect=AthenaRestDialect()
+        )
         assert compiled.string == (
             f"SELECT count({ENV.schema}.{table_name}.col_1) AS count_1 \n"
             f"FROM {ENV.schema}.{table_name} FOR VERSION AS OF {version}"
         )
 
-    def test_compile_temporal_query_with_hint_by_version_alias(self, engine):
-        engine, conn = engine
+    def test_compile_temporal_query_with_hint_by_version_alias(self):
         table_name = "test_compile_temporal_query_with_hint_by_version_alias"
         table = Table(
             table_name,
@@ -3676,14 +3671,15 @@ SELECT {ENV.schema}.{table_name}.id, {ENV.schema}.{table_name}.name \n\
         query = select(func.count(table_alias.c.col_1)).with_hint(
             table_alias, f"FOR VERSION AS OF {version}"
         )
-        compiled = query.compile(compile_kwargs={"literal_binds": True}, dialect=engine.dialect)
+        compiled = query.compile(
+            compile_kwargs={"literal_binds": True}, dialect=AthenaRestDialect()
+        )
         assert compiled.string == textwrap.dedent(
             f"SELECT count({table_name}_1.col_1) AS count_1 \n"
             f"FROM {ENV.schema}.{table_name} FOR VERSION AS OF {version} AS {table_name}_1"
         )
 
-    def test_compile_temporal_query_by_timestamp_with_hint(self, engine):
-        engine, conn = engine
+    def test_compile_temporal_query_by_timestamp_with_hint(self):
         table_name = "test_compile_temporal_query_by_timestamp_with_hint"
         table = Table(
             table_name,
@@ -3701,7 +3697,9 @@ SELECT {ENV.schema}.{table_name}.id, {ENV.schema}.{table_name}.name \n\
         query = select(func.count(table.c.col_1)).with_hint(
             table, f"FOR VERSION AS OF '{timestamp}'"
         )
-        compiled = query.compile(compile_kwargs={"literal_binds": True}, dialect=engine.dialect)
+        compiled = query.compile(
+            compile_kwargs={"literal_binds": True}, dialect=AthenaRestDialect()
+        )
         assert compiled.string == (
             f"SELECT count({ENV.schema}.{table_name}.col_1) AS count_1 \n"
             f"FROM {ENV.schema}.{table_name} FOR VERSION AS OF '{timestamp}'"

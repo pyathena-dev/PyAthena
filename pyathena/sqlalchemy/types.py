@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING, Any
 from sqlalchemy import types
 from sqlalchemy.sql import sqltypes
 
-from pyathena.formatter import _float_literal, _non_finite_literal
+from pyathena.formatter import _non_finite_literal, double_literal
 from pyathena.sqlalchemy.array import ARRAY, AthenaArray
 from pyathena.sqlalchemy.map import MAP, AthenaMap
 from pyathena.sqlalchemy.struct import STRUCT, AthenaStruct
@@ -77,7 +77,7 @@ class AthenaFloat(types.Float):  # type: ignore[type-arg]
 
         def process(value: Any) -> str:
             if isinstance(value, float):
-                return _float_literal(value)
+                return double_literal(value)
             return _non_finite_literal(value) or str(value)
 
         return process
