@@ -404,6 +404,19 @@ class _FoundDirectory(_Observation):
 
     __slots__ = ()
 
+    def __init__(self, name: str, keyed: bool = False) -> None:
+        """Create the observation.
+
+        Args:
+            name: The name of the directory.
+            keyed: Whether a key below it was listed, rather than only a
+                common prefix, which in a directory bucket can be that of an
+                upload in progress.
+        """
+        super().__init__(name)
+        if keyed:
+            self.weak_directories = False
+
     @override
     def found(self, prefix: str, delimiter: str) -> Iterator[tuple[str, bool]]:
         if self.name.startswith(prefix):
@@ -583,9 +596,13 @@ class S3ListingCache:
 
     The cache adds no lock: a result whose request started before an
     invalidation of its bucket through the cache (see :meth:`generation`)
-    is not cached, and no other order is kept, so that of the results of
-    overlapping requests an older one can stay cached until it is
-    invalidated, a later result contradicts it, or it expires.
+    does not stay cached, though it can be read in the moment between its
+    store and its removal, and no other order is kept, so that of the
+    results of overlapping requests an older one can stay cached until it is
+    invalidated, a later result contradicts it, or it expires. The probe of
+    ``info()`` that finds a key prefix empty compares only the listings of
+    the directory and those above it, not the entries below it (see
+    :meth:`put_listing`).
 
     Attributes:
         dircache: The ``DirCache`` that stores the entries, which the
@@ -685,7 +702,16 @@ class S3ListingCache:
         """
         while isinstance(key, tuple):
             key = key[0]
-        return cast(str, key).partition("/")[0]
+        name = cast(str, key)
+        if name.startswith("arn:"):
+            # The bucket of an access point ARN includes its name after
+            # "accesspoint/", as in arn:aws:s3:region:account:accesspoint/name
+            # and in the Outposts form ...:outpost/id/accesspoint/name.
+            segments = name.split("/")
+            for i, segment in enumerate(segments):
+                if segment.endswith("accesspoint"):
+                    return "/".join(segments[: i + 2])
+        return name.partition("/")[0]
 
     def _kept(self, since: tuple[object, object] | None, bucket: str) -> bool:
         """Tell whether a result can be cached, or stays cached.
@@ -970,7 +996,7 @@ class S3ListingCache:
             observation = _MissingObject(path.name)
         self._evict_contradicted(observation)
 
-    def evict_listing_without_directory(self, path: S3Path, name: str) -> None:
+    def evict_listing_without_directory(self, path: S3Path, name: str, keyed: bool = False) -> None:
         """Remove the listings above a path found to be a directory that do not show it.
 
         The listing that would hold the path is removed unless it lists the
@@ -986,13 +1012,15 @@ class S3ListingCache:
         Args:
             path: The path that was found to be a key prefix.
             name: The name of the directory that the path was found to be.
+            keyed: Whether the probe listed a key below the directory, which
+                a directory bucket's recursive listings show too.
         """
         key, files = self._parent_listing(path)
         if files is not None and not any(
             f.name == name and f.type == S3ObjectType.S3_OBJECT_TYPE_DIRECTORY for f in files
         ):
             self._evict(key)
-        self._evict_contradicted(_FoundDirectory(name))
+        self._evict_contradicted(_FoundDirectory(name, keyed))
 
     def _parent_listing(self, path: S3Path) -> tuple[str | tuple[str, str], list[S3Object] | None]:
         """Get the key and the cached entries of the listing that would hold a path.
@@ -1035,6 +1063,8 @@ class S3ListingCache:
                     ):
                         value.pop(lookup_id, None)
                         evicted = True
+                if not value:
+                    self._evict_lookups_with_parameters(key[0])
             elif self._contradicts(observation, key, value):
                 self._evict(key)
                 evicted = True
@@ -1153,7 +1183,7 @@ class S3ListingCache:
             bucket: The name of the bucket.
         """
         for key in list(self._stored(self.dircache)):
-            if self._bucket_of(key) == bucket:
+            if self._in_bucket(key, bucket):
                 self._evict(key)
         # The current dictionaries of lookups with parameters, including
         # those whose DirCache entry is gone, are known only to the registry.
@@ -1163,8 +1193,24 @@ class S3ListingCache:
         # meanwhile, and dict.copy() can compare keys.
         registry: dict[Any, Any] = self._lookups.data  # type: ignore[attr-defined]
         for lookup_key in list(registry):
-            if self._bucket_of(lookup_key) == bucket:
+            if self._in_bucket(lookup_key, bucket):
                 self._evict_lookup(lookup_key)
+
+    @staticmethod
+    def _in_bucket(key: Any, bucket: str) -> bool:
+        """Tell whether a key of the cache belongs to a bucket or a path below it.
+
+        Args:
+            key: A ``dircache`` key or a lookup key (see :meth:`_bucket_of`).
+            bucket: The name of the bucket, which can contain slashes, as an
+                access point ARN does.
+
+        Returns:
+            True if the name is the bucket or starts with ``bucket/``.
+        """
+        while isinstance(key, tuple):
+            key = key[0]
+        return bool(key == bucket or key.startswith(bucket + "/"))
 
     def get_listing(self, name: str, delimiter: str) -> list[S3Object] | None:
         """Get the cached listing of a directory.

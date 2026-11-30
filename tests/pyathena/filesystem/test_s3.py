@@ -3664,7 +3664,15 @@ class TestS3FileSystem:
         assert fs.ls("s3://bucket") == ["bucket/top"]
         assert [name for name, _ in requests] == ["list_objects_v2"]
 
-    def test_prefix_found_empty_on_a_truncated_page_keeps_listings(self):
+    @pytest.mark.parametrize(
+        "page",
+        [
+            {"KeyCount": 0, "IsTruncated": True, "NextContinuationToken": "t"},
+            {"KeyCount": 0, "NextContinuationToken": "t"},
+        ],
+        ids=["truncated", "continuation_token"],
+    )
+    def test_prefix_found_empty_on_a_truncated_page_keeps_listings(self, page):
         # GH-1525: a probe whose page is empty but truncated does not show
         # the directory gone.
         fs = self._make_fs()
@@ -3674,7 +3682,7 @@ class TestS3FileSystem:
 
         def truncated_probe(request):
             if request.get("MaxKeys") == 1:
-                return {"KeyCount": 0, "IsTruncated": True, "NextContinuationToken": "t"}
+                return dict(page)
             return list_objects_v2(request)
 
         responses["list_objects_v2"] = truncated_probe
@@ -3721,6 +3729,22 @@ class TestS3FileSystem:
         with pytest.raises(FileNotFoundError):
             fs.ls(f"s3://{bucket}/p/d")
         assert [name for name, _ in requests][:1] == ["list_objects_v2"]
+
+    def test_prefix_found_with_a_key_evicts_recursive_listing_of_directory_bucket(self):
+        # GH-1525: in a directory bucket, a probe of info() that lists a key
+        # below the directory, not only the prefix of an upload, shows that a
+        # recursive listing above without it is stale.
+        fs = self._make_fs()
+        bucket = "bucket--usw2-az1--x-s3"
+        objects = {"top": (1, '"t"')}
+        self._record_requests(fs, exists=False, responses=self._store_responses(objects))
+        assert fs.find(f"s3://{bucket}") == [f"{bucket}/top"]
+        objects["d/x"] = (1, '"x"')
+
+        assert fs.info(f"s3://{bucket}/d", refresh=True).type == (
+            S3ObjectType.S3_OBJECT_TYPE_DIRECTORY
+        )
+        assert fs.find(f"s3://{bucket}") == [f"{bucket}/d/x", f"{bucket}/top"]
 
     @pytest.mark.parametrize("with_parameters", [False, True], ids=["plain", "parameters"])
     @pytest.mark.parametrize("key", ["dir/new", "dir/a"], ids=["created", "changed"])
@@ -3838,6 +3862,35 @@ class TestS3FileSystem:
         requests.clear()
         assert fs.info("s3://bucket/key").version_id == ("v2" if evicted else "v1")
         assert len(requests) == int(evicted)
+
+    def test_missing_version_keeps_other_lookups_with_parameters(self):
+        # GH-1525: a version found missing removes, of the results of a path
+        # with lookup parameters, only those that name it.
+        fs = self._make_fs()
+
+        def head_object(request):
+            response = {"ContentLength": 2, "ETag": '"e"'}
+            if "ExpectedBucketOwner" in request:
+                if request.get("VersionId", "v1") != "v1":
+                    raise FileNotFoundError(request["Key"])
+                response["VersionId"] = "v1"
+            elif request.get("VersionId"):
+                raise FileNotFoundError(request["Key"])
+            return response
+
+        requests = self._record_requests(fs, responses={"head_object": head_object})
+        path = "s3://bucket/key"
+        owner = {"ExpectedBucketOwner": "111122223333"}
+        payer = {"RequestPayer": "requester"}
+        assert fs.info(path, **owner).version_id == "v1"
+        assert fs.info(path, **payer).version_id is None
+
+        assert not fs.exists(f"{path}?versionId=v1")
+        requests.clear()
+        fs.info(path, **payer)
+        assert requests == []
+        fs.info(path, **owner)
+        assert [name for name, _ in requests] == ["head_object"]
 
     @pytest.mark.parametrize(
         "own",
@@ -4029,6 +4082,30 @@ class TestS3FileSystem:
         requests.clear()
         assert fs.ls("") == ["bucket"]
         assert [name for name, _ in requests] == ["list_buckets"]
+
+    def test_access_point_arn_lookup_answered_before_an_invalidation_is_not_cached(self):
+        # GH-1525: the bucket of an access point ARN, which contains a slash,
+        # is the one that an invalidation of its path invalidates.
+        fs = self._make_fs()
+        arn = "arn:aws:s3:us-east-1:111122223333:accesspoint/myap"
+        path = S3Path(arn, "dir/k")
+        answers = []
+
+        def head_object(request):
+            if not answers:
+                answers.append(request)
+                fs.invalidate_cache(f"s3://{arn}/dir/k")
+            return {"ContentLength": 2, "ETag": '"e"'}
+
+        requests = self._record_requests(fs, responses={"head_object": head_object})
+        fs.info(path)
+        requests.clear()
+        fs.info(path)
+        assert [name for name, _ in requests] == ["head_object"]
+        fs._listing_cache.evict_bucket(arn)
+        requests.clear()
+        fs.info(path)
+        assert [name for name, _ in requests] == ["head_object"]
 
     def test_rmdir_deletes_bucket(self):
         fs = self._make_fs()

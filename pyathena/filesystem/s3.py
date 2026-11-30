@@ -1468,9 +1468,11 @@ class S3FileSystem(AbstractFileSystem):
         if (page.key_count or 0) > 0 or page.objects or page.common_prefixes:
             # Nothing caches the key prefix, and the cached listing of the
             # parent may predate it.
-            self._listing_cache.evict_listing_without_directory(path, directory.name)
+            self._listing_cache.evict_listing_without_directory(
+                path, directory.name, keyed=bool(page.objects)
+            )
             return directory
-        if not page.is_truncated:
+        if not (page.is_truncated or page.next_continuation_token):
             # The probe lists the prefix of the directory, which has no keys.
             self._listing_cache.put_listing(directory.name, "/", [], since, below=False)
         raise FileNotFoundError(str(path))
