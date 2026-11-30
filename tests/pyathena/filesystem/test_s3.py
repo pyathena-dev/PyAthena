@@ -4766,24 +4766,15 @@ class TestS3FileSystem:
         objects, requests = serve_s3_objects(fs, {"src": '"old"'})
         fs.ls("s3://bucket/")
         objects["src"] = '"new"'
-        answering = fs.core._client
+        head = fs.core.client.head_object
 
-        class ReplacingClient:
-            meta = answering.meta
+        def head_object(**request):
+            response = head(**request)
+            # Another client replaces the source after the lookup.
+            objects["src"] = '"newer"'
+            return response
 
-            def __getattr__(self, name):
-                method = getattr(answering, name)
-
-                def call(**request):
-                    response = method(**request)
-                    if name == "head_object":
-                        # Another client replaces the source after the lookup.
-                        objects["src"] = '"newer"'
-                    return response
-
-                return call
-
-        fs.core._client = ReplacingClient()
+        fs.core.client.head_object = head_object
         with pytest.raises(OSError):  # noqa: PT011
             fs.mv("s3://bucket/src", "s3://bucket/dst")
         assert objects == {"src": '"newer"'}
@@ -4791,21 +4782,27 @@ class TestS3FileSystem:
         assert fs.info("s3://bucket/src")["etag"] == '"newer"'
         assert [name for name, _ in requests] == ["head_object"]
 
-    def test_mv_caller_etag_over_a_stale_lookup(self):
-        # GH-1521: a CopySourceIfMatch of the caller is the ETag that the
-        # source is deleted on, not that of a stale cached lookup.
+    def test_mv_source_gone_during_the_retry(self):
+        # GH-1521: a source that is no object with an ETag when it is looked
+        # up again, such as a key prefix that replaced it, fails the move with
+        # the 412 of its copy, without another copy.
         fs = self._make_fs()
         objects, requests = serve_s3_objects(fs, {"src": '"old"'})
         fs.ls("s3://bucket/")
         objects["src"] = '"new"'
+        head = fs.core.client.head_object
 
-        fs.mv("s3://bucket/src", "s3://bucket/dst", CopySourceIfMatch='"new"')
-        assert objects == {"dst": '"new"'}
-        # The condition of the caller is sent as given, in one copy.
-        copies = [r["CopySourceIfMatch"] for name, r in requests if name == "copy_object"]
-        assert copies == ['"new"']
-        deletes = [r["Delete"]["Objects"] for name, r in requests if name == "delete_objects"]
-        assert deletes == [[{"Key": "src", "ETag": '"new"'}]]
+        def head_object(**request):
+            # Another client replaces the object with keys below it.
+            objects.pop("src", None)
+            objects["src/child"] = '"child"'
+            return head(**request)
+
+        fs.core.client.head_object = head_object
+        with pytest.raises(OSError, match="The message of the error"):
+            fs.mv("s3://bucket/src", "s3://bucket/dst")
+        assert [name for name, _ in requests].count("copy_object") == 1
+        assert "dst" not in objects
 
     def test_mv_destination_condition_is_not_retried(self):
         # GH-1521: a 412 of a condition on the destination fails the move
@@ -4821,6 +4818,15 @@ class TestS3FileSystem:
     @pytest.mark.parametrize(
         ("path1", "kwargs", "copy_condition", "delete"),
         [
+            # A CopySourceIfMatch of the caller is sent as given, in one copy,
+            # and is the ETag that the source is deleted on, not that of the
+            # stale lookup.
+            (
+                "s3://bucket/src",
+                {"CopySourceIfMatch": '"new"'},
+                {"CopySourceIfMatch": '"new"'},
+                {"Key": "src", "ETag": '"new"'},
+            ),
             # CopySourceIfMatch would override CopySourceIfUnmodifiedSince, so
             # none is added; the source is deleted on the ETag of a lookup
             # that does not use the stale cache.
@@ -4839,7 +4845,7 @@ class TestS3FileSystem:
                 {"Key": "src", "VersionId": "v1"},
             ),
         ],
-        ids=["caller-if-unmodified-since", "version"],
+        ids=["caller-if-match", "caller-if-unmodified-since", "version"],
     )
     def test_mv_source_conditions(self, path1, kwargs, copy_condition, delete):
         # GH-1521: the cache holds an ETag that another client made stale.
@@ -4848,11 +4854,12 @@ class TestS3FileSystem:
         fs.ls("s3://bucket/")
         objects["src"] = '"new"'
         fs.mv(path1, "s3://bucket/dst", **kwargs)
-        sent = dict(requests)
-        assert {
-            k: v for k, v in sent["copy_object"].items() if k.startswith("CopySourceIf")
-        } == copy_condition
-        assert sent["delete_objects"]["Delete"]["Objects"] == [delete]
+        assert [
+            {k: v for k, v in request.items() if k.startswith("CopySourceIf")}
+            for name, request in requests
+            if name == "copy_object"
+        ] == [copy_condition]
+        assert dict(requests)["delete_objects"]["Delete"]["Objects"] == [delete]
 
     @pytest.mark.parametrize(
         ("keys", "path1", "path2", "expected"),

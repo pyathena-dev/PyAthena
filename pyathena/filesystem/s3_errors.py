@@ -182,13 +182,14 @@ class S3ClientError:
 
     @classmethod
     def is_copy_source_precondition_failed(cls, error: BaseException) -> bool:
-        """Tell whether an error is the 412 of a condition on the source of a copy.
+        """Tell whether an error is the 412 of an ETag condition on the source of a copy.
 
-        CopyObject and UploadPartCopy name the failed condition on the
-        source, such as ``x-amz-copy-source-If-Match``. The 412 of the
-        HeadObject that reads the source of a multipart copy has no body and
-        names none. A 412 of a condition on the destination, such as
-        ``If-None-Match``, names that condition.
+        CopyObject and UploadPartCopy name the failed
+        ``x-amz-copy-source-If-Match`` condition. The 412 of the HeadObject
+        that reads the source of a multipart copy on ``IfMatch`` has no body
+        and names none. A 412 of another condition, such as
+        ``x-amz-copy-source-If-None-Match`` or ``If-None-Match`` on the
+        destination, names that condition.
 
         Args:
             error: The exception, possibly raised from a botocore
@@ -201,7 +202,7 @@ class S3ClientError:
         return (
             response is not None
             and response.http_status_code == 412
-            and (not response._condition or response._condition.startswith("x-amz-copy-source-"))
+            and response._condition in ("", "x-amz-copy-source-If-Match")
         )
 
     @property

@@ -142,3 +142,23 @@ class TestS3ClientError:
         ).os_error
         assert type(actual) is FileNotFoundError
         assert "error message" in str(actual)
+
+    @pytest.mark.parametrize(
+        ("code", "status_code", "condition", "expected"),
+        [
+            # GH-1521: the ETag condition on the source of a copy fails.
+            ("PreconditionFailed", 412, "x-amz-copy-source-If-Match", True),
+            # The HeadObject of a multipart copy on IfMatch: no body.
+            ("412", 412, None, True),
+            # Other conditions of the caller.
+            ("PreconditionFailed", 412, "x-amz-copy-source-If-None-Match", False),
+            ("PreconditionFailed", 412, "If-None-Match", False),
+            ("PreconditionFailed", 412, "If-Match", False),
+            ("NoSuchKey", 404, None, False),
+        ],
+    )
+    def test_is_copy_source_precondition_failed(self, code, status_code, condition, expected):
+        client_error = _client_error(code, status_code=status_code, condition=condition)
+        error = S3ClientError(client_error).os_error
+        error.__cause__ = client_error
+        assert S3ClientError.is_copy_source_precondition_failed(error) is expected

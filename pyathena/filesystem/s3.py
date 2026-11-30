@@ -3691,9 +3691,10 @@ class S3FileSystem(AbstractFileSystem):
         version ID is copied with ``CopySourceIfMatch`` on the ETag of its
         lookup, which may be cached, so that the copy reads that object or
         fails. If that condition fails with 412, the source is looked up
-        again without the cache and copied once more on its new ETag; a
-        second such 412 is raised, and the cached entry of the source is
-        invalidated. A
+        again without the cache and copied once more on the ETag of that
+        lookup; the 412 is raised instead if the lookup finds no object with
+        an ETag. A second such 412 is raised, and the cached entry of the
+        source is invalidated. A
         ``CopySourceIfMatch`` of the caller is sent instead and is the ETag
         of the source; with a ``CopySourceIfUnmodifiedSince`` of the
         caller, which a successful ``CopySourceIfMatch`` would override, no
@@ -3745,7 +3746,7 @@ class S3FileSystem(AbstractFileSystem):
             refresh=bool(
                 matched
                 and "CopySourceIfUnmodifiedSince" in given
-                and not given.get("CopySourceIfMatch")
+                and "CopySourceIfMatch" not in given
             ),
             **source_kwargs,
         )
@@ -3753,40 +3754,42 @@ class S3FileSystem(AbstractFileSystem):
             # Recursive copy() passes the directories too; S3 has no object
             # to copy for them.
             return None
-        etag: str | None = None
-        generated = False
-        if matched:
-            condition = self.core.copy_source_condition(kwargs, info1.get("etag"))
-            kwargs.update(condition)
-            generated = bool(condition)
-            etag = given.get("CopySourceIfMatch") or info1.get("etag")
+        condition = self.core.copy_source_condition(kwargs, info1.get("etag")) if matched else {}
+        kwargs.update(condition)
         try:
             # A source found missing is evicted, as a lookup evicts it.
             with self._evicting_stale(source, other_bucket=destination.bucket):
-                retry = generated
-                while True:
+                for retry in (True, False):
                     try:
                         self._copy_object(source, destination, info1.get("size", 0), **kwargs)
                         break
                     except OSError as e:
-                        if not generated or not S3ClientError.is_copy_source_precondition_failed(e):
+                        if not condition or not S3ClientError.is_copy_source_precondition_failed(e):
                             raise
                         if not retry:
                             # The entry looked up again is stale too.
                             self._listing_cache.invalidate(source)
                             raise
-                        retry = False
                         # A stopped copy does not look the source up again.
                         raise_if_stopped(f"look up {source.uri} again")
                         info1 = self._info_entry(source, refresh=True, **source_kwargs)
+                        if info1.get(
+                            "type"
+                        ) == S3ObjectType.S3_OBJECT_TYPE_DIRECTORY or not info1.get("etag"):
+                            # No object to copy on an ETag any more.
+                            raise
                         # Copied once more, on the ETag of the object that
                         # replaced the one looked up.
-                        etag = kwargs["CopySourceIfMatch"] = info1.get("etag")
+                        kwargs["CopySourceIfMatch"] = info1.get("etag")
         finally:
             # A multipart copy that fails to copy an annotation has already
             # written the destination.
             self._invalidate(destination)
-        return source, etag
+        if not matched:
+            return source, None
+        # The ETag that the copy was bound to, or, with the caller's
+        # CopySourceIfUnmodifiedSince, that of the lookup.
+        return source, given.get("CopySourceIfMatch", info1.get("etag"))
 
     def _copy_object(self, source: S3Path, destination: S3Path, size: int, **kwargs) -> None:
         """Copy an object of a known size with CopyObject or a multipart copy.

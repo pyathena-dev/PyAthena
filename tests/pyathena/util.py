@@ -2391,7 +2391,8 @@ def serve_s3_objects(fs, objects, after_copy=None):
             if key not in objects:
                 raise FileNotFoundError(key)
             if request.get("IfMatch", objects[key]) != objects[key]:
-                raise s3_client_error("PreconditionFailed", 412, "If-Match")
+                # The 412 of a HEAD request has no body.
+                raise s3_client_error("412", 412)
             return {"ContentLength": 2, "ETag": objects[key]}
         if name == "list_objects_v2":
             prefix = request.get("Prefix", "")

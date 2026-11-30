@@ -188,8 +188,8 @@ an `OSError` that lists the objects that S3 did not delete.
 `mv` deletes the copied sources with DeleteObjects requests as `rm` sends them, and
 deletes a source only if it is still the object that was copied. A source without a
 `?versionId=` suffix is copied with `CopySourceIfMatch` on the ETag of its lookup, which
-can come from the cache. If that copy fails with 412, the source is looked up again
-without the cache and copied once more when its ETag has changed. The source is then
+can come from the cache. If that condition fails with 412, the source is looked up again
+without the cache and copied once more on the ETag of that lookup. The source is then
 deleted on the ETag that it was copied with. If another client replaces a source after
 its copy, S3 keeps the replacement, and once every request has ended, `mv` raises an
 `OSError` that lists it with `PreconditionFailed`. A source that another client deleted
@@ -198,11 +198,11 @@ after its copy, including one whose current version is a delete marker, is no er
 deleted on that ETag. With a `CopySourceIfUnmodifiedSince` given as a keyword argument,
 no `CopySourceIfMatch` is added, and the source is looked up without the cache and
 deleted on the ETag of that lookup. A 412 of a condition on the destination, such as
-`IfNoneMatch="*"`, fails the move without another copy. A
-source with a `?versionId=` suffix, including `null`, is copied without a condition and
-deleted by its version ID, which S3 does not accept together with an ETag. In a bucket
-with versioning enabled, the deletion of a key adds a delete marker. Deleting on an ETag
-needs `s3:GetObject` on the source in addition to `s3:DeleteObject`.
+`IfNoneMatch="*"`, fails the move without another copy. A source with a `?versionId=`
+suffix, including `null`, is deleted by its version ID without an ETag, which S3 does
+not accept together with a version ID. In a bucket with versioning enabled, the deletion
+of a key adds a delete marker. Deleting on an ETag needs `s3:GetObject` on the source in
+addition to `s3:DeleteObject`.
 
 `get` and `get_file` download each object in waves of parallel range reads of the block
 size: at most `max_workers` ranges at a time, and no more than the request pool runs at
