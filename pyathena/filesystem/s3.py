@@ -937,6 +937,11 @@ class S3FileSystem(AbstractFileSystem):
         evicts its entries and, unless a version was requested, the cached
         listing of its parent that still lists it.
 
+        The entry records the ``VersionId`` that HeadObject returns, or else
+        the requested version, and is named after the request (see
+        :meth:`S3Object.from_metadata`). Only a ``version_aware`` filesystem
+        pins its reads to the recorded version.
+
         Args:
             path: The path of the object, optionally with a version ID.
             refresh: If True, bypass the cache and call HeadObject.
@@ -946,7 +951,6 @@ class S3FileSystem(AbstractFileSystem):
         Returns:
             The object, or None if it does not exist.
         """
-        version_id = path.version_id
         lookup_kwargs = lookup_kwargs or {}
         file = None if refresh else self._listing_cache.get_lookup(path, lookup_kwargs)
         if file is None:
@@ -962,13 +966,9 @@ class S3FileSystem(AbstractFileSystem):
                     # An error that S3 returned has been evicted above.
                     self._listing_cache.evict_missing(path)
                 return None
-            if self.version_aware and not version_id:
-                # Pin the version of the object so that subsequent reads see
-                # the version observed here even if the object is overwritten.
-                version_id = metadata.version_id
-            file = S3Object.from_metadata(metadata, version_id=version_id)
-            # Cached under the path as looked up, so that the lookup of the
-            # key stays cached under the key when the version is pinned.
+            file = S3Object.from_metadata(metadata)
+            # Cached under the path as looked up, apart from the lookups of
+            # the key and of its other versions.
             self._listing_cache.put_lookup(path, lookup_kwargs, file)
         return file
 
@@ -1168,7 +1168,7 @@ class S3FileSystem(AbstractFileSystem):
 
         A version names one object, which has nothing below it, so no
         directory is listed. The entry is named as ``ls(versions=True)``
-        names a version.
+        names a version (see :meth:`_head_object`).
 
         Args:
             s3_path: The key path with a version ID.
@@ -1178,13 +1178,7 @@ class S3FileSystem(AbstractFileSystem):
             The entry of the version, or an empty list if it does not exist.
         """
         file = self._head_object(s3_path, refresh=refresh)
-        if not file:
-            return []
-        if s3_path.version_id != "null":
-            # The cached entry of the lookup is named without the version.
-            file = file.copy()
-            file.name = str(s3_path)
-        return [file]
+        return [file] if file else []
 
     def _ls_object_versions(self, path: str) -> list[S3Object]:
         """List a prefix including all versions of the objects.
@@ -1895,13 +1889,14 @@ class S3FileSystem(AbstractFileSystem):
 
         Unlike fsspec, which looks up each path that ``find()`` returns, the
         sizes are those of the entries that ``find()`` lists, as a cached
-        listing holds them, with no further request. Each entry is named by
-        its bucket and key without a version (see :meth:`S3Object.to_path`):
-        an object by the name that ``info()`` gives it, also the version that
-        the path names, and a directory such as ``bucket/d/`` of the keys
-        ``d//x`` by its key, or by its bucket if its key is empty. The sizes
-        of the entries of one name, such as an object and the key prefix of
-        the same name, are added.
+        listing holds them, with no further request. An object is named as
+        ``info()`` names it: by its bucket and key, or, for a version other
+        than ``"null"`` that the path names, as ``bucket/key?versionId=<id>``.
+        A directory is named as the listing names it, by its bucket and key
+        (see :meth:`S3Object.to_path`), such as ``bucket/d/`` of the keys
+        ``d//x``, or by its bucket if its key is empty. The sizes of the
+        entries of one name, such as an object and the key prefix of the same
+        name, are added.
 
         Args:
             path: The path to search under.
@@ -1921,7 +1916,10 @@ class S3FileSystem(AbstractFileSystem):
             info = self._info_entry(path)
             sizes[info["name"]] = info["size"]
         for entry in self._find(path, maxdepth=maxdepth, withdirs=withdirs, **kwargs):
-            name = entry.to_path().name
+            if entry["type"] == S3ObjectType.S3_OBJECT_TYPE_FILE:
+                name = entry["name"]
+            else:
+                name = entry.to_path().name
             sizes[name] = sizes.get(name, 0) + entry["size"]
         return sum(sizes.values()) if total else sizes
 
@@ -5284,7 +5282,9 @@ class S3FileSystem(AbstractFileSystem):
 
         Returns:
             The last-modified time of the object, or None for a bucket or a
-            directory, which have none.
+            directory, which have none. The creation date of a bucket is in
+            the :class:`~pyathena.filesystem.s3_object.S3Bucket` of
+            ``core.list_buckets()``.
         """
         return self.modified(path)
 
