@@ -27,9 +27,8 @@ class AthenaDMLIdentifierPreparer(IdentifierPreparer):
     statement reserved words to determine when quoting is necessary.
 
     Athena parses DML with Trino, which differs from the Hive syntax of most
-    DDL (backticks). ``CREATE VIEW``, ``DROP VIEW``, and ``CREATE TABLE AS``
-    are also parsed with Trino, so ``AthenaDDLCompiler`` uses this preparer
-    for them.
+    DDL (backticks). ``AthenaDDLCompiler`` also uses this preparer for the DDL
+    statements that Athena parses with Trino.
 
     See Also:
         :class:`AthenaDDLIdentifierPreparer`: Preparer for DDL statements.
