@@ -233,8 +233,8 @@ transaction commits, and the multipart upload is aborted.
 `max_workers` is an argument of `S3FileSystem`, `AioS3FileSystem`, `open`, and the
 transfer methods, such as `get`, `put`, `pipe`, `cp`, and `mv`. `open`, `get_file`,
 `put_file`, and `pipe_file` raise `ValueError` for a `max_workers` that is not positive
-when they transfer a file, whatever its size, before transferring anything; `get`, `put`, and `pipe`
-take 0 for the default, as `None`.
+when they transfer a file, whatever its size, before transferring anything; `get`,
+`put`, and `pipe` take 0 for the default, as `None`.
 
 The requests that the files and operations of a filesystem run in parallel (range
 reads, parts, part copies, the ACLs of a recursive `chmod`, the DeleteObjects batches of
