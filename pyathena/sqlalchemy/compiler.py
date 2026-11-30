@@ -1320,8 +1320,11 @@ class AthenaStatementCompiler(SQLCompiler):
             The text before the alias and the alias suffix, or ``None`` when the
             text does not split.
         """
+        # The type itself, not isinstance(), which a proxy can satisfy.
         schema = table.schema if is_table else None
-        if not isinstance(table.name, str) or not isinstance(schema, (str, type(None))):
+        if not issubclass(type(table.name), str) or not (
+            schema is None or issubclass(type(schema), str)
+        ):
             return None
         if is_table:
             if self._ALIAS_KEYWORD_PATTERN.search(sqltext) is None:
