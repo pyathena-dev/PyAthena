@@ -532,6 +532,30 @@ class TestAthenaDialect:
             engine.dispose()
         assert "LOCATION 's3://handler-first/shared/events/'" in ddl
 
+    def test_create_table_takes_arguments_of_initializing_connection(self, monkeypatch):
+        # A connection that the dialect creates while another initializes it, as a
+        # concurrent one can, does not change the arguments that DDL takes.
+        monkeypatch.delenv("AWS_ATHENA_S3_STAGING_DIR", raising=False)
+        engine = create_engine(
+            "awsathena+rest://access_key:secret_key@athena.us-west-2.amazonaws.com/shared"
+            "?s3_staging_dir=s3%3A%2F%2Furl-bucket%2F",
+            connect_args={"location": "s3://args-location/"},
+        )
+
+        @sqlalchemy.event.listens_for(engine.pool, "first_connect")
+        def connect_another(dbapi_connection, connection_record):
+            _, arguments = engine.dialect.create_connect_args(engine.url)
+            engine.dialect.connect(**arguments, location="s3://other-location/").close()
+
+        table = Table("events", MetaData(), Column("id", types.Integer))
+        try:
+            with engine.connect():
+                pass
+            ddl = str(CreateTable(table).compile(engine))
+        finally:
+            engine.dispose()
+        assert "LOCATION 's3://args-location/shared/events/'" in ddl
+
     @pytest.mark.parametrize(
         ("schema_name", "cursor_kwargs"),
         [("shared", {"schema_name": None}), ("shared", {"schema_name": ""}), (None, {})],

@@ -56,7 +56,10 @@ class AthenaAioPolarsDialect(AthenaAioDialect):
             cursor_kwargs.update({"unload": strtobool(opts.pop("unload"))})
         if cursor_kwargs:
             opts.update({"cursor_kwargs": cursor_kwargs})
-        self._connect_options = opts
+        # The options of the engine's first connection, once it has connected,
+        # are kept (see AthenaDialect.initialize()).
+        if not self._connected:
+            self._connect_options = opts
         return [[], opts]
 
     @classmethod
