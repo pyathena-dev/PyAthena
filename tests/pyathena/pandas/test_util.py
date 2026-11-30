@@ -34,6 +34,7 @@ from pyathena.util import RetryConfig
 from tests import ENV
 from tests.pyathena.util import (
     RawBody,
+    STSResponder,
     answered_requests,
     connect,
     query_results_response,
@@ -574,19 +575,20 @@ def test_to_sql_session_credentials_and_s3_config(monkeypatch, executor_class, c
     table_name = f"""to_sql_{str(uuid.uuid4()).replace("-", "")}"""
     location = f"{ENV.s3_staging_dir}{ENV.schema}/{table_name}/"
     resource = Session.resource
-    # The role's credentials, as AssumeRole would return them.
-    sts_credentials = {
-        "AccessKeyId": credentials.access_key,
-        "SecretAccessKey": credentials.secret_key,
-        "SessionToken": credentials.token,
-        "Expiration": datetime.now(UTC) + timedelta(hours=1),
-    }
+    if "role_arn" in connect_kwargs:
+        # AssumeRole is answered locally with the credentials of the environment.
+        sts = STSResponder(
+            [(credentials.access_key, datetime.now(UTC) + timedelta(hours=1))],
+            secret_key=credentials.secret_key,
+            session_token=credentials.token or "",
+        )
+        connect_kwargs = {**connect_kwargs, "botocore_session": sts.botocore_session}
+    else:
+        connect_kwargs = {**connect_kwargs, "session": session}
     with (
-        patch.object(Connection, "_assume_role", return_value=sts_credentials),
         contextlib.closing(
             connect(
                 schema_name=ENV.schema,
-                session=None if "role_arn" in connect_kwargs else session,
                 s3_config=Config(max_pool_connections=37),
                 **connect_kwargs,
             )
