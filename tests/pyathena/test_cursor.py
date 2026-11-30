@@ -43,7 +43,6 @@ from pyathena.result_set import AthenaDictResultSet
 from pyathena.util import RetryConfig, stop_retries_on
 from tests import ENV
 from tests.pyathena import temporal
-from tests.pyathena.conftest import connect
 from tests.pyathena.tables import TABLES, VIEWS
 from tests.pyathena.util import (
     AMBIGUOUS_TIME_ZONE_QUERY,
@@ -53,6 +52,7 @@ from tests.pyathena.util import (
     QueryExecutionHistory,
     ThrottledOperation,
     cache_search_cursor,
+    connect,
     interrupt_start_waits,
     placeholder_connection,
     succeeded_query_execution,

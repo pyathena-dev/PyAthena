@@ -19,12 +19,12 @@ from pyathena.s3fs.result_set import AthenaS3FSResultSet
 from pyathena.util import RetryConfig
 from tests import ENV
 from tests.pyathena import temporal
-from tests.pyathena.conftest import connect
 from tests.pyathena.util import (
     AMBIGUOUS_TIME_ZONE_QUERY,
     CONVERTED_VALUES_QUERY,
     CONVERTED_VALUES_ROW,
     cached_file_systems,
+    connect,
 )
 
 

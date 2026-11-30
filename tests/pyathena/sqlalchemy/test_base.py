@@ -49,7 +49,7 @@ from pyathena.sqlalchemy.types import (
     Tinyint,
 )
 from pyathena.util import RetryConfig
-from tests.pyathena.conftest import ENV
+from tests import ENV
 from tests.pyathena.util import (
     binary_columns,
     decorated,

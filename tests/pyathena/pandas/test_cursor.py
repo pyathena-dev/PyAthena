@@ -27,7 +27,6 @@ from pyathena.pandas.result_set import AthenaPandasResultSet
 from pyathena.util import RetryConfig
 from tests import ENV
 from tests.pyathena import temporal
-from tests.pyathena.conftest import connect
 from tests.pyathena.util import (
     AMBIGUOUS_TIME_ZONE_QUERY,
     CONVERTED_VALUES_QUERY,
@@ -35,6 +34,7 @@ from tests.pyathena.util import (
     RESULT_FILE_VALUES_QUERY,
     LocalBucketFileSystem,
     cached_file_systems,
+    connect,
     query_results_response,
 )
 

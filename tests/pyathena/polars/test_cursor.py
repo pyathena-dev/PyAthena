@@ -31,13 +31,13 @@ from pyathena.polars.result_set import AthenaPolarsResultSet
 from pyathena.util import RetryConfig
 from tests import ENV
 from tests.pyathena import temporal
-from tests.pyathena.conftest import connect
 from tests.pyathena.util import (
     AMBIGUOUS_TIME_ZONE_QUERY,
     CONVERTED_VALUES_QUERY,
     CONVERTED_VALUES_ROW,
     RESULT_FILE_VALUES_QUERY,
     cached_file_systems,
+    connect,
 )
 
 # Polars 2.0 reads INT96 at the time unit of the read schema; Polars 1.x at nanoseconds.
