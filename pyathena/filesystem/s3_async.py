@@ -2596,6 +2596,12 @@ class AioS3StreamedFile(AbstractAsyncStreamedFile):
       a cancelled write close the file without committing it: the requests
       that have started are waited for and the multipart upload is aborted,
       so that the existing object is left unchanged.
+    - Closing the file, its final ``flush(force=True)``, and closing it
+      without committing it run once; a close, or a close without commit,
+      that another task starts meanwhile waits for it (see :meth:`close`).
+      A close or a final flush
+      waits for a write in progress in another task. Writes from several
+      tasks at once are not supported.
 
     The commit and the abort, which wait for the requests, run to their end
     in the threads of the filesystem, also if the task that waits for them is
@@ -2613,6 +2619,13 @@ class AioS3StreamedFile(AbstractAsyncStreamedFile):
 
     #: See :attr:`S3File._invalidated_commit_attempts`.
     _invalidated_commit_attempts = 0
+    #: Whether a close waits for the final phase in progress, which then
+    #: closes the file before it ends; see :meth:`_close_once`.
+    _close_requested = False
+    #: The end of the flush in progress that uploads the buffer, if any,
+    #: which the final flush waits for, and the task of that flush; see
+    #: :meth:`flush`.
+    _walk: tuple[asyncio.Future[None], asyncio.Task[Any] | None] | None = None
 
     fs: AioS3FileSystem
     buffer: BytesIO | None
@@ -2753,6 +2766,8 @@ class AioS3StreamedFile(AbstractAsyncStreamedFile):
             not getattr(self, "closed", True)
             and session is not None
             and session.state not in (_S3WriteState.COMPLETING, _S3WriteState.COMPLETED)
+            # A submitted commit aborts the upload itself if it fails.
+            and not self._commit_submitted()
         ):
             warnings.warn(
                 f"s3://{self.bucket}/{self.key} was not closed, and the written data "
@@ -2852,8 +2867,8 @@ class AioS3StreamedFile(AbstractAsyncStreamedFile):
             # See S3File.write.
             with self.fs._evicting_stale(S3Path(self.bucket, self.key)):
                 cast(_S3WriteSession, self._session).check()
-        except BaseException:
-            await self._close_without_commit()
+        except BaseException as e:
+            await self._close_without_commit_after(e)
             raise
         buffer = cast(BytesIO, self.buffer)
         out = buffer.write(data)
@@ -2864,6 +2879,15 @@ class AioS3StreamedFile(AbstractAsyncStreamedFile):
 
     async def flush(self, force: bool = False) -> None:
         """Upload the buffered data if it fills a block, or all of it if forced.
+
+        A forced flush is the final flush of the file, which commits the
+        written data. It runs once, as the close of the file does (see
+        :meth:`close`): a close in another task meanwhile waits for it, and
+        it waits for a flush in progress in another task, such as that of a
+        write, before it uploads the buffer. Unless a close waits for it, it
+        leaves the file open. A flush that is not forced does nothing while
+        the final flush or another flush is in progress, which uploads the
+        buffer.
 
         Args:
             force: Whether this is the final flush of the file, after which
@@ -2879,72 +2903,165 @@ class AioS3StreamedFile(AbstractAsyncStreamedFile):
             raise ValueError("Flush on closed file")
         if force and self.forced:
             raise ValueError("Force flush cannot be called more than once")
-        if force:
-            self.forced = True
         if self.mode not in {"wb", "ab", "xb"}:
+            if force:
+                self.forced = True
             return
-        buffer = cast(BytesIO, self.buffer)
-        if not force and buffer.tell() < self.blocksize:
+        if force:
+            await self._close_once(self._final_flush)
             return
-        if self.offset is None:
-            self.offset = 0
-            await self._initiate_upload()
-        if await self._upload_chunk(final=force) is not False:
-            self.offset += cast(BytesIO, self.buffer).seek(0, 2)
-            self.buffer = BytesIO()
+        if self.forced or self._flush_in_progress() is not None:
+            # The flush in progress, or the final flush, uploads the buffer.
+            return
+        if cast(BytesIO, self.buffer).tell() < self.blocksize:
+            return
+        # Recorded before the first wait, so that a final flush waits for
+        # this walk of the buffer instead of walking it too.
+        walk: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+        self._walk = (walk, asyncio.current_task())
+        try:
+            if self.offset is None:
+                self.offset = 0
+                await self._initiate_upload()
+            if await self._upload_chunk() is not False:
+                self.offset += cast(BytesIO, self.buffer).seek(0, 2)
+                self.buffer = BytesIO()
+        finally:
+            self._end_walk(walk)
+
+    async def _final_flush(self) -> None:
+        """Upload the buffered data, and commit the written data; see :meth:`flush`.
+
+        Runs as the final phase of the file (see :meth:`_close_once`), which
+        marks the file force-flushed before its first wait, so that writes
+        raise from then on.
+        """
+        self.forced = True
+        try:
+            while (walk := self._flush_in_progress()) is not None:
+                # Unlike awaiting it, wait() does not cancel the flush in
+                # progress when this task is cancelled. Checked again every
+                # second, in case an interrupt ended that flush before it
+                # released its record.
+                await asyncio.wait([walk], timeout=1.0)
+            if self.offset is None:
+                self.offset = 0
+                await self._initiate_upload()
+            await self._upload_chunk(final=True)
+        except BaseException as e:
+            if not self._commit_submitted():
+                # Also for an interrupt outside the cleanup of the steps.
+                await self._close_without_commit_after(e)
+            raise
+
+    def _flush_in_progress(self) -> asyncio.Future[None] | None:
+        """Return the end of the flush in progress that uploads the buffer, if any.
+
+        A record whose flush no longer runs is released here: one of the
+        calling task, whose flush has failed or which an interrupt has ended,
+        after the write is sealed (see :meth:`_seal`), as its buffer may have
+        been partly submitted; and one whose task an interrupt has ended.
+
+        Returns:
+            The future that the flush resolves when it ends, or None.
+        """
+        if self._walk is None:
+            return None
+        walk, task = self._walk
+        if task is asyncio.current_task():
+            # Sealed first, so that an interrupt of the release cannot let a
+            # final flush upload the buffer again.
+            self._seal()
+            self._end_walk(walk)
+            return None
+        if task is not None and task.done():
+            self._end_walk(walk)
+            return None
+        return walk
+
+    def _end_walk(self, walk: asyncio.Future[None]) -> None:
+        """Release the record of a flush that uploads the buffer, which a final flush waits for.
+
+        Args:
+            walk: The future of the record that the flush set.
+        """
+        if self._walk is not None and self._walk[0] is walk:
+            self._walk = None
+        if not walk.done():
+            walk.set_result(None)
 
     async def close(self) -> None:
         """Close the file, committing the written data.
 
         Returns once the requests of the file and its scheduled commit have
         ended, also when the close or an earlier read or flush was
-        cancelled; the event loop runs meanwhile. A close, or an exit of an
-        ``async with`` block, while another task closes the file waits for
-        that close to end, and raises its error, if any, unless the waiting
-        task was cancelled. An exit with an exception from a file opened for
-        writing does not wait for it: it returns at once if the file is
-        already closed, such as by another exit whose abort still runs, and
-        otherwise aborts the write unless its commit has been reserved. A
-        close after a close has ended returns. In a forked child process, a file that the parent
-        opened is only marked closed, without committing or aborting
-        anything.
+        cancelled; the event loop runs meanwhile. The first of a close, a
+        final ``flush(force=True)``, and a close without commit, such as an
+        exit of an ``async with`` block with an exception, runs. A close or a
+        close without commit that another task starts meanwhile waits for it
+        to end, also if its task is cancelled, which it raises afterwards; a
+        final flush raises ``ValueError``. A close that waits raises the error of the one that
+        it waited for, if any, unless its task was cancelled, and the file is
+        closed when it returns, also after a final flush, which then closes
+        the file before it ends. An exit with an exception that waits begins
+        the abort of the write first, unless its commit has been submitted,
+        and raises its own exception. A close after a close has ended
+        returns. In a forked child process, a file that the parent opened is
+        only marked closed, without committing or aborting anything.
         """
         await self._close_once(self._commit_and_close)
 
     async def _commit_and_close(self) -> None:
         """Commit the written data, and wait for the requests of the file; see :meth:`close`."""
+        cancellation: asyncio.CancelledError | None = None
         try:
             if self.mode != "rb" and not self.forced:
+                # Runs _final_flush() in this close, which owns the final phase.
                 await self.flush(force=True)
+        except BaseException as e:
+            if isinstance(e, asyncio.CancelledError):
+                cancellation = e
+            if self.mode != "rb" and not self._commit_submitted():
+                # A final flush that ended before it began, such as one that an
+                # override of flush() or an interrupt ended.
+                await self._close_without_commit_after(e)
+            raise
         finally:
             self.closed = True
-            await self._drain()
+            await self._drain(cancellation)
 
     async def _close_once(self, close: Callable[[], Awaitable[None]]) -> None:
-        """Close the file unless it is closed, or wait for the close in progress.
+        """Run the final phase of the file once, or wait for the one in progress.
 
-        The first close, including one that a failed write starts, records
-        its end, with its error, if any, before its first wait, so that a
-        concurrent close waits for it instead of returning while its
-        requests run; the waiting is not cancelled by a cancellation of the
-        waiting task, which is re-raised once the close has ended, instead
-        of the error of the close, as :meth:`_drain` does. A cancellation of
-        the first close is not passed to those that wait for it. A close
-        without commit while another task closes the file, such as an exit
-        of an ``async with`` block with an exception, does not wait: unless
-        the file is closed, it aborts the write unless its commit has been
-        reserved, and waits for the requests of the file, as without the
-        other close. The close in progress itself, such as a final flush
-        that fails and closes the file without committing it, runs
-        ``close`` without waiting for itself.
+        The final phase is the final flush (:meth:`_final_flush`), the close
+        (:meth:`_commit_and_close`), or the close without commit
+        (:meth:`_discard_and_drain`), and the first of them, including one
+        that a failed write starts, owns it. The owner records its end, with
+        its error, if any, before its first wait, so that the others wait for
+        it instead of running alongside.
+
+        One that waits asks the owner to close the file, which a final flush
+        then does before its end, so that the file is closed and its requests
+        have ended when the waiting ends. A close without commit that waits
+        first seals the write unless its commit has been submitted (see
+        :meth:`_seal`): the owner fails at its next step and closes the file
+        without committing it, which sends the only abort. The waiting is not
+        cancelled by a cancellation of the waiting task, which is re-raised
+        once the owner has ended, instead of the error of the owner, as
+        :meth:`_drain` does. A close raises the error of the owner; a close
+        without commit does not, as its caller raises its own. A cancellation
+        of the owner is not passed to those that wait for it. The owner
+        itself, such as a final flush that fails and closes the file without
+        committing it, runs ``close`` without waiting for itself.
 
         Args:
-            close: The coroutine function that closes the file:
-                :meth:`_commit_and_close` or :meth:`_discard_and_drain`.
+            close: The coroutine function of the phase:
+                :meth:`_final_flush`, :meth:`_commit_and_close`, or
+                :meth:`_discard_and_drain`.
 
         Raises:
-            Exception: The error of the close, also in the closes that
-                waited for it.
+            Exception: The error of the owner, also in the closes that waited
+                for it.
         """
         if self._inherited():
             # The close of the parent, if any, is not this process's.
@@ -2955,52 +3072,72 @@ class AioS3StreamedFile(AbstractAsyncStreamedFile):
             if not self.closed:
                 await close()
             return
-        if closing is not None and close == self._discard_and_drain:
-            if not self.closed:
-                await close()
-            return
         if closing is not None:
+            discard = close == self._discard_and_drain
+            # Releases a flush of this task, which has failed or which an
+            # interrupt has ended, so that the owner, which waits for it, does
+            # not wait for this close.
+            self._flush_in_progress()
+            if discard:
+                self._seal()
+            self._close_requested = True
             cancellation: asyncio.CancelledError | None = None
             while not closing.done():
                 try:
-                    # Unlike awaiting it, wait() does not cancel the close
+                    # Unlike awaiting it, wait() does not cancel the owner
                     # when this task is cancelled.
                     await asyncio.wait([closing])
                 except asyncio.CancelledError as e:
                     cancellation = cancellation or e
             if cancellation is not None:
                 raise cancellation
-            if (failure := closing.result()) is not None:
+            if not discard and (failure := closing.result()) is not None:
                 raise failure
             return
         if self.closed:
             return
         error: Exception | None = None
+        cancelled: asyncio.CancelledError | None = None
         closing = asyncio.get_running_loop().create_future()
         try:
             # Published within the try block, so that an interrupt cannot
             # leave it unresolved.
             self._closing, self._closing_task = closing, asyncio.current_task()
-            await close()
-        except Exception as e:
-            error = e
-            raise
+            try:
+                try:
+                    await close()
+                except asyncio.CancelledError as e:
+                    cancelled = e
+                    raise
+                finally:
+                    if self._close_requested and not self.closed:
+                        # A final flush that a close waits for.
+                        self.closed = True
+                        await self._drain(cancelled)
+            except Exception as e:
+                error = e
+                raise
         finally:
             closing.set_result(error)
             # Not kept with the error once the waiting closes have it, by the
             # file or by this frame, which the traceback of the error keeps.
             self._closing = self._closing_task = None
-            del closing, error
+            del closing, error, cancelled
 
-    async def _drain(self) -> None:
+    async def _drain(self, cancelled: asyncio.CancelledError | None = None) -> None:
         """Wait, without blocking the event loop, for the requests, commit, and abort of the file.
 
         A cancellation of the waiting task, also a repeated one, does not stop
-        the wait; it is re-raised once they have ended, so that nothing of
-        the file runs after its close returns (I1). A commit or abort whose
-        queuing did not return, as when interrupts stopped it and its
-        cleanup, is cancelled unless it has started, so that the wait does
+        the wait; the first one is re-raised once they have ended, so that
+        nothing of the file runs after its close returns (I1). A commit or
+        abort whose queuing did not return, as when interrupts stopped it and
+        its cleanup, is cancelled unless it has started, so that the wait does
         not last forever for one that was never queued.
+
+        Args:
+            cancelled: The cancellation that the caller handles, if any,
+                which is re-raised instead of one caught here, so that the
+                first cancellation, with its message, reaches the caller.
         """
         self._requests.shutdown(wait=False)
         pending = self._requests.pending()
@@ -3012,7 +3149,7 @@ class AioS3StreamedFile(AbstractAsyncStreamedFile):
         # The outcomes belong to the reads, the commit, and the abort that
         # awaited them; retrieved, so that asyncio does not log them.
         waiters = [S3Executor.waiter(future) for future in pending]
-        cancelled = False
+        caught: asyncio.CancelledError | None = None
         # The states are also checked every second, since an interrupt of a
         # cancellation can skip the callbacks that the waiters rely on.
         while not all(future.done() for future in pending):
@@ -3020,14 +3157,14 @@ class AioS3StreamedFile(AbstractAsyncStreamedFile):
                 # Unlike gather(), wait() neither raises their outcomes nor
                 # cancels them when this task is cancelled.
                 await asyncio.wait(waiters, timeout=1.0)
-            except asyncio.CancelledError:
-                cancelled = True
-        if cancelled:
-            raise asyncio.CancelledError
+            except asyncio.CancelledError as e:
+                caught = caught or e
+        if caught is not None:
+            raise cancelled or caught
 
     async def __aexit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
         if exc_type is not None and self.mode != "rb":
-            await self._close_without_commit()
+            await self._close_without_commit_after(exc_val)
         else:
             await self.close()
 
@@ -3035,16 +3172,38 @@ class AioS3StreamedFile(AbstractAsyncStreamedFile):
         """Close the file without uploading the written data.
 
         Drops the buffered data, and discards the write (see
-        :meth:`_discard`), unless its commit has been reserved, which runs
-        on. When no other task closes the file, a close in another task
-        meanwhile waits for this one, as in :meth:`close`; while another task
-        closes it, this does not wait for that close (see
-        :meth:`_close_once`).
+        :meth:`_discard`), unless its commit has been submitted, which runs
+        on. While another task closes or force-flushes the file, it seals the
+        write instead, unless the commit has been submitted, and waits for
+        that task, which discards the write (see :meth:`_close_once`).
         """
         await self._close_once(self._discard_and_drain)
 
+    async def _close_without_commit_after(self, error: BaseException) -> None:
+        """Close the file without committing it after a step failed with ``error``.
+
+        A cancellation of the cleanup while ``error`` is itself a
+        cancellation raises ``error``, so that the first cancellation, with
+        its message, reaches the caller; otherwise the caller re-raises
+        ``error``.
+
+        Args:
+            error: The error that stopped the step.
+
+        Raises:
+            asyncio.CancelledError: ``error``, or a cancellation of the
+                cleanup while ``error`` is another error.
+        """
+        try:
+            await self._close_without_commit()
+        except asyncio.CancelledError:
+            if isinstance(error, asyncio.CancelledError):
+                raise error from None
+            raise
+
     async def _discard_and_drain(self) -> None:
         """Discard the write and wait for the requests; see :meth:`_close_without_commit`."""
+        cancellation: asyncio.CancelledError | None = None
         try:
             if self._begin_close_without_commit():
                 # Tracked before it is queued, so that the drain below waits
@@ -3054,9 +3213,12 @@ class AioS3StreamedFile(AbstractAsyncStreamedFile):
                 self.fs._thread_pool.submit_to(discard, self._discard)
                 self._queued.add(discard)
                 await self.fs._thread_pool.wait_shielded(discard)
+        except asyncio.CancelledError as e:
+            cancellation = e
+            raise
         finally:
             # A commit that was scheduled before runs on, and is waited for.
-            await self._drain()
+            await self._drain(cancellation)
 
     def _close_without_commit_blocking(self) -> None:
         """Close the file without committing it; blocks.
@@ -3085,11 +3247,54 @@ class AioS3StreamedFile(AbstractAsyncStreamedFile):
         Returns:
             Whether the caller has to discard the write; see
             :meth:`_S3WriteSession.begin_abort`. False for a file without a
-            write session.
+            write session, and once the commit has been submitted (see
+            :meth:`_commit_submitted`).
         """
         self.closed = True
         self.buffer = None
-        return self._session is not None and self._session.begin_abort()
+        return (
+            self._session is not None
+            and not self._commit_submitted()
+            and self._session.begin_abort()
+        )
+
+    def _commit_submitted(self) -> bool:
+        """Whether the commit of the write has been handed to a thread.
+
+        Such a commit owns the outcome of the write: it completes the write,
+        or aborts its multipart upload itself if the completion fails (see
+        :meth:`_complete_upload`), so nothing else aborts it, also when that
+        abort fails. A commit that was cancelled before it started does not
+        count.
+
+        Returns:
+            Whether the commit has been queued, has started, or has ended.
+        """
+        commit = self._commit_future
+        return (
+            commit is not None
+            and not commit.cancelled()
+            and (commit in self._queued or commit.running() or commit.done())
+        )
+
+    def _seal(self) -> None:
+        """Begin the abort of a write that may still submit parts, without blocking.
+
+        For a close without commit, or a failed flush, while another task
+        owns the final phase of the file: the owner finds the write sealed at
+        its next step, which raises, and closes the file without committing
+        it, which finishes the abort (see :meth:`_close_once`). Does nothing
+        once the commit has been submitted, or once the write can no longer
+        submit parts, such as after a failure or while it is being aborted,
+        so that an abort is begun by one owner only.
+        """
+        session = self._session
+        if (
+            session is not None
+            and not self._commit_submitted()
+            and session.state in (_S3WriteState.IDLE, _S3WriteState.CREATING, _S3WriteState.ACTIVE)
+        ):
+            session.begin_abort()
 
     async def _initiate_upload(self) -> None:
         if not self.append_block and self.tell() < self.blocksize:
@@ -3112,10 +3317,10 @@ class AioS3StreamedFile(AbstractAsyncStreamedFile):
                         # parts do.
                         await self._wait_ready()
                         session.submit_copy(part_number, path, None if whole_source else range_)
-        except BaseException:
+        except BaseException as e:
             # A creation that has started may still create an upload, which
             # the abort waits for.
-            await self._close_without_commit()
+            await self._close_without_commit_after(e)
             raise
 
     async def _upload_chunk(self, final: bool = False) -> bool:
@@ -3152,8 +3357,8 @@ class AioS3StreamedFile(AbstractAsyncStreamedFile):
                     # Otherwise the parts waiting for a thread pile up in memory.
                     await self._wait_ready()
                     session.submit_part(part_number, data)
-        except BaseException:
-            await self._close_without_commit()
+        except BaseException as e:
+            await self._close_without_commit_after(e)
             raise
         if final:
             await self._commit()
@@ -3199,12 +3404,12 @@ class AioS3StreamedFile(AbstractAsyncStreamedFile):
                 commit, self._complete_upload, cast(BytesIO, self.buffer)
             )
             self._queued.add(commit)
-        except BaseException:
+        except BaseException as e:
             if commit.cancel():
                 # Not started, and now never: a commit that was queued by a
                 # submission that an interrupt stopped finds itself cancelled.
                 session.withdraw_complete()
-            await self._close_without_commit()
+            await self._close_without_commit_after(e)
             raise
         await self.fs._thread_pool.wait_shielded(commit)
 

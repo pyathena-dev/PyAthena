@@ -1093,9 +1093,13 @@ class STSResponder:
     def __init__(self, credentials: list[tuple[str, datetime]] | None = None) -> None:
         """Register the responder on a new botocore session.
 
+        Each response carries the secret key ``secret_key`` and the session
+        token ``session_token``.
+
         Args:
             credentials: The access key ID and expiration of each response;
-                by default, one response with credentials valid for an hour.
+                by default, one response with the key ID ``ASIAROLE`` valid for
+                an hour.
         """
         if credentials is None:
             credentials = [("ASIAROLE", datetime.now(UTC) + timedelta(hours=1))]
