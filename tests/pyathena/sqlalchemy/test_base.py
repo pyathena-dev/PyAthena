@@ -5,7 +5,7 @@ import runpy
 import textwrap
 import uuid
 import weakref
-from datetime import UTC, date, datetime, timedelta
+from datetime import date, datetime
 from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
@@ -62,7 +62,6 @@ from tests.pyathena.util import (
     record_client_arguments,
     recording_engine,
     started_queries,
-    sts_credentials,
     throttle_metadata_api,
 )
 
@@ -2346,7 +2345,7 @@ class TestSQLAlchemyAthena:
     def test_url_options_reach_sts_and_clients(self, offline_aws_config, monkeypatch):
         # The URL values are strings: an unconverted "false" would be taken as a
         # CA bundle path, and an unconverted "1800" would fail the connection.
-        sts = STSResponder([sts_credentials("ASIAROLE", datetime.now(UTC) + timedelta(hours=1))])
+        sts = STSResponder()
         created = record_client_arguments(monkeypatch, "verify")
         url = sqlalchemy.engine.URL.create(
             "awsathena+rest",
@@ -2372,9 +2371,9 @@ class TestSQLAlchemyAthena:
         assert [(r["Action"], r["DurationSeconds"]) for r in sts.requests] == [
             ("AssumeRole", "1800")
         ]
-        assert {name: created.get(name) for name in ("sts", "athena")} == {
-            "sts": [{"verify": False}],
-            "athena": [{"verify": False}],
+        services = ("sts", "athena")
+        assert {name: created.get(name) for name in services} == {
+            name: [{"verify": False}] for name in services
         }
 
     def test_datetime_microseconds_through_casts(self, engine):

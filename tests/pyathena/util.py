@@ -1081,28 +1081,18 @@ def signing_access_key(request: Any) -> str:
     return re.search(r"Credential=([^/]+)/", authorization).group(1)
 
 
-def sts_credentials(access_key_id: str, expiration: datetime) -> tuple[str, datetime]:
-    """Describe the credentials of an STS response.
-
-    Args:
-        access_key_id: The access key ID.
-        expiration: The expiration time.
-
-    Returns:
-        The access key ID and the expiration time.
-    """
-    return access_key_id, expiration
-
-
 class STSResponder:
     """Answer the STS requests of a botocore session with the given credentials, in order."""
 
-    def __init__(self, credentials: list[tuple[str, datetime]]) -> None:
+    def __init__(self, credentials: list[tuple[str, datetime]] | None = None) -> None:
         """Register the responder on a new botocore session.
 
         Args:
-            credentials: The access key ID and expiration of each response.
+            credentials: The access key ID and expiration of each response;
+                by default, one response with credentials valid for an hour.
         """
+        if credentials is None:
+            credentials = [("ASIAROLE", datetime.now(UTC) + timedelta(hours=1))]
         self._credentials = iter(credentials)
         #: The parameters of each request, by name.
         self.requests: list[dict[str, str]] = []
