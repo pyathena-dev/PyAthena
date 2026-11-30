@@ -30,7 +30,7 @@ For a change to, or a refactor of, a caller-visible rule shared by more than one
 Check dependency behavior against the versions resolved by the repository and the supported compatibility range when relevant.
 Treat potential findings as hypotheses: verify the named code and a concrete failure scenario before editing.
 Apply verified defects and useful simplifications within the task's scope, and run affected checks.
-Distinguish pre-existing defects from introduced regressions and record out-of-scope findings without silently enlarging the PR.
+Distinguish pre-existing defects from introduced regressions, and resolve each as [Resolve found defects](../development-workflow/SKILL.md#resolve-found-defects) describes.
 
 Record the covered inventory, findings, repairs, and limitations as round one.
 Then run [self-review-round-two](../self-review-round-two/SKILL.md), whose initial claim audit remains a full pass even if round one needed only a narrow repair follow-up.

@@ -28,6 +28,7 @@ Preserve existing and upstream copyright notices; do not apply the new original-
 - Follow [independent-review](.agents/skills/independent-review/SKILL.md) after both rounds; Codex-authored changes use Claude Code `claude-fable-5-1`, profile `max`, effort `high`, never Enterprise.
 - Post new review records inline on relevant diff lines using the GitHub review API's `comments` array with an empty review body; record repairs with the review-comment reply API.
 - Use `gh` for GitHub operations, and write commits, PR text, and review comments in English.
+- Fix a bug or problem found while working in the current PR when it can contain the fix; open an issue only for a fix that needs its own PR, and then fix it in the same session unless the user defers it ([Resolve found defects](.agents/skills/development-workflow/SKILL.md#resolve-found-defects)).
 - A review-only request keeps its specified scope and side-effect limits; it does not start PR delivery.
 
 ### Agent Skill Entry Points

@@ -39,6 +39,13 @@ Keep unrelated worktrees and changes intact.
    Keep the PR Draft while required review or validation remains incomplete, unless the user explicitly changes that requirement.
    Merging requires the user's instruction.
 
+## Resolve found defects
+
+Fix a bug or problem found while working, including one that a review reports, in the current PR when the PR can contain the fix.
+Open an issue only when the fix needs its own PR: it is in another code path, needs a design decision, or belongs to another tracked issue's scope.
+Then fix that issue in the same session, unless the user defers it.
+An issue records a problem; it does not resolve it.
+
 ## Validate the affected behavior
 
 Run `just format` and `just lint` before committing; lint precedes tests.
