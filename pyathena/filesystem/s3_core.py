@@ -1631,8 +1631,10 @@ class S3Core:
     ) -> str:
         """Generate a presigned URL for a request on an object.
 
-        The URL is signed locally with the client's credentials; no request
-        is sent. ``request_kwargs`` are not added to the signed parameters.
+        The URL is signed locally with the client's credentials, without an
+        S3 request of its own; signing can still refresh the credentials,
+        such as the S3 Express session of a directory bucket (CreateSession).
+        ``request_kwargs`` are not added to the signed parameters.
 
         Args:
             path: The path of the object, with the version ID to sign for,

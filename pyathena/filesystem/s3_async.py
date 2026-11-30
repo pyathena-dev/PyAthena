@@ -2337,6 +2337,26 @@ class AioS3FileSystem(AsyncFileSystem):
         """
         self._sync_fs._invalidate(path)
 
+    def _evicting_stale(
+        self, path: S3Path, if_match_from_lookup: bool = False, other_bucket: str | None = None
+    ) -> contextlib.AbstractContextManager[None]:
+        """Evict the cached entries of a path that the requests in the block show to be stale.
+
+        See :meth:`S3FileSystem._evicting_stale`.
+
+        Args:
+            path: The path of the bucket or the object that the requests
+                address.
+            if_match_from_lookup: Whether the requests are conditioned with
+                ``IfMatch`` on the ETag of the entry looked up for them.
+            other_bucket: The other bucket that the requests address, such as
+                the bucket of the destination of a copy.
+
+        Returns:
+            The context manager.
+        """
+        return self._sync_fs._evicting_stale(path, if_match_from_lookup, other_bucket)
+
     def _invalidate_upload_listings(self, path: S3Path) -> None:
         """Invalidate the cached listings that the creation or abort of a multipart upload changes.
 
@@ -2690,7 +2710,9 @@ class AioS3StreamedFile(AbstractAsyncStreamedFile):
         if self.forced:
             raise ValueError("This file has been force-flushed, can only close")
         try:
-            cast(_S3WriteSession, self._session).check()
+            # See S3File.write.
+            with self.fs._evicting_stale(S3Path(self.bucket, self.key)):
+                cast(_S3WriteSession, self._session).check()
         except BaseException as e:
             await self._close_without_commit_after(e)
             raise
@@ -3124,20 +3146,23 @@ class AioS3StreamedFile(AbstractAsyncStreamedFile):
         if not self.append_block and self.tell() < self.blocksize:
             return
         session = cast(_S3WriteSession, self._session)
+        path = S3Path(self.bucket, self.key)
         try:
-            session.start()
-            await self._wait_ready()
-            # Raises the failure of the creation.
-            session.check()
-            self.fs._invalidate_upload_listings(S3Path(self.bucket, self.key))
-            if self.append_block:
-                size = self._append_size
-                whole_source = size <= self.fs.core.MULTIPART_UPLOAD_MAX_PART_SIZE
-                source = S3Path(self.bucket, self.key)
-                for part_number, range_ in session.iter_copy_parts(size):
-                    # The part copies count toward max_workers, as the parts do.
-                    await self._wait_ready()
-                    session.submit_copy(part_number, source, None if whole_source else range_)
+            # See S3File._initiate_upload.
+            with self.fs._evicting_stale(path):
+                session.start()
+                await self._wait_ready()
+                # Raises the failure of the creation.
+                session.check()
+                self.fs._invalidate_upload_listings(path)
+                if self.append_block:
+                    size = self._append_size
+                    whole_source = size <= self.fs.core.MULTIPART_UPLOAD_MAX_PART_SIZE
+                    for part_number, range_ in session.iter_copy_parts(size):
+                        # The part copies count toward max_workers, as the
+                        # parts do.
+                        await self._wait_ready()
+                        session.submit_copy(part_number, path, None if whole_source else range_)
         except BaseException as e:
             # A creation that has started may still create an upload, which
             # the abort waits for.
@@ -3172,10 +3197,12 @@ class AioS3StreamedFile(AbstractAsyncStreamedFile):
         buffer = cast(BytesIO, self.buffer)
         buffer.seek(0)
         try:
-            for part_number, data in session.iter_parts(buffer):
-                # Otherwise the parts waiting for a thread pile up in memory.
-                await self._wait_ready()
-                session.submit_part(part_number, data)
+            # See S3File._upload_chunk.
+            with self.fs._evicting_stale(S3Path(self.bucket, self.key)):
+                for part_number, data in session.iter_parts(buffer):
+                    # Otherwise the parts waiting for a thread pile up in memory.
+                    await self._wait_ready()
+                    session.submit_part(part_number, data)
         except BaseException as e:
             await self._close_without_commit_after(e)
             raise
@@ -3215,7 +3242,9 @@ class AioS3StreamedFile(AbstractAsyncStreamedFile):
         commit: Future[None] = Future()
         self._commit_future = commit
         try:
-            session.begin_complete()
+            # The failure of a part that begin_complete() raises.
+            with self.fs._evicting_stale(S3Path(self.bucket, self.key)):
+                session.begin_complete()
             # Passed, as closing the file without committing it drops the buffer.
             self.fs._thread_pool.submit_to(
                 commit, self._complete_upload, cast(BytesIO, self.buffer)
@@ -3249,24 +3278,27 @@ class AioS3StreamedFile(AbstractAsyncStreamedFile):
                 file was opened in exclusive-create mode.
         """
         session = cast(_S3WriteSession, self._session)
+        path = S3Path(self.bucket, self.key)
+        # See S3File.commit.
         try:
-            if not session.multipart:
-                body = None
-                if self.tell():
-                    buffer.seek(0)
-                    body = buffer.read()
-                # None writes an empty object.
-                session.put(body)
-            else:
-                try:
-                    session.complete()
-                except BaseException:
-                    self._discard()
-                    raise
+            with self.fs._evicting_stale(path):
+                if not session.multipart:
+                    body = None
+                    if self.tell():
+                        buffer.seek(0)
+                        body = buffer.read()
+                    # None writes an empty object.
+                    session.put(body)
+                else:
+                    try:
+                        session.complete()
+                    except BaseException:
+                        self._discard()
+                        raise
         finally:
             if session.commit_attempts != self._invalidated_commit_attempts:
                 # See S3File._commit.
-                self.fs._invalidate(S3Path(self.bucket, self.key))
+                self.fs._invalidate(path)
                 self._invalidated_commit_attempts = session.commit_attempts
 
     def _discard(self) -> None:
