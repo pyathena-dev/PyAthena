@@ -1927,15 +1927,23 @@ class TestSQLAlchemyAthena:
                 (large + large) / literal_column("2", types.Integer()),
                 # SQLAlchemy types the product NUMERIC(10, 2); Athena types it decimal(20, 4).
                 (small * small) / one,
+                # Rendered inline when the statement runs, as DECIMAL literals.
+                sqlalchemy.literal(Decimal("5.52"), literal_execute=True)
+                / sqlalchemy.literal(Decimal("2.4"), literal_execute=True),
+                sqlalchemy.literal(Decimal("5"), literal_execute=True)
+                / sqlalchemy.literal(Decimal("2"), literal_execute=True),
             )
         ).one()
-        # Each quotient has the larger scale of its operands.
+        # Each quotient has the larger scale of its operands, and a quotient of
+        # two operands with scale 0 is rounded to an integer.
         assert [str(value) for value in row] == [
             "2.30",
             "2.30",
             "4.4714",
             "99999999.99",
             "0.0225",
+            "2.30",
+            "3",
         ]
 
     def test_char_length(self, engine):

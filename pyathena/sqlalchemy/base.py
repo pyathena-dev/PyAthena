@@ -46,6 +46,7 @@ from pyathena.sqlalchemy.types import (
     AthenaFloat,
     AthenaJSON,
     AthenaMap,
+    AthenaNumeric,
     AthenaStruct,
     AthenaTimestamp,
 )
@@ -253,6 +254,7 @@ class AthenaDialect(DefaultDialect):
         types.Double: AthenaDouble,
         types.Float: AthenaFloat,
         types.JSON: AthenaJSON,
+        types.Numeric: AthenaNumeric,
     }
 
     ischema_names: dict[str, type[Any]] = ischema_names

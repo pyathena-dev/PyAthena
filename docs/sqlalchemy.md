@@ -842,6 +842,16 @@ Use `Double` for 64-bit values.
 `Float(precision)` does not change the Athena type.
 A value of a floating-point type rendered inline, as with `literal_binds`, `literal_execute`, or in an ARRAY literal, is written with Python's `repr()` for a `float`, which Athena reads as the same `DOUBLE` value, and as `nan()`, `infinity()`, and `-infinity()` for NaN and infinity, also of a `Decimal` or a NumPy value.
 
+## Fixed-point types
+
+The dialect adapts `Numeric`, `NUMERIC`, and `DECIMAL` to `AthenaNumeric`.
+A `Decimal` of a fixed-point type rendered inline, as with `literal_binds`, `literal_execute`, or in an ARRAY literal, is written with `decimal_literal()`: a DECIMAL literal with the value's own scale and no exponent, such as `DECIMAL '5.520'` for `Decimal("5.520")` and `DECIMAL '1000'` for `Decimal("1E+3")`.
+Athena rejects a DECIMAL literal whose precision or scale is above 38, such as the one for `Decimal("1E-39")`, with scale 39, and a NaN or infinity, such as `DECIMAL 'NaN'` or `DECIMAL '-Infinity'`.
+A `float` is written as for a floating-point type, and other values, such as an `int`, as SQLAlchemy's `Numeric` writes them.
+
+A subclass of `Numeric` other than a floating-point type is adapted to `AthenaNumeric` too, so its own processors, such as `literal_processor()` and `result_processor()`, are not used.
+To change how a value is processed, subclass `AthenaNumeric`, or use a `TypeDecorator` with a `Numeric` implementation.
+
 ## Division
 
 The `/` operator performs true division.
