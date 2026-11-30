@@ -2,7 +2,7 @@ import contextlib
 import textwrap
 import uuid
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
-from datetime import UTC, date, datetime, timedelta
+from datetime import UTC, date, datetime
 from decimal import Decimal
 from functools import partial
 from multiprocessing import get_context
@@ -34,6 +34,7 @@ from pyathena.util import RetryConfig
 from tests import ENV
 from tests.pyathena.util import (
     RawBody,
+    STSResponder,
     answered_requests,
     connect,
     query_results_response,
@@ -566,7 +567,7 @@ def test_to_sql_session_credentials_and_s3_config(monkeypatch, executor_class, c
         region_name=ENV.region_name,
     )
     # The default credential chain, as the workers would resolve it, fails.
-    for key in ("AWS_PROFILE", "AWS_DEFAULT_PROFILE", "AWS_SESSION_TOKEN"):
+    for key in ("AWS_PROFILE", "AWS_DEFAULT_PROFILE", "AWS_SESSION_TOKEN", "AWS_SECURITY_TOKEN"):
         monkeypatch.delenv(key, raising=False)
     monkeypatch.setenv("AWS_ACCESS_KEY_ID", "AKIAIOSFODNN7EXAMPLE")
     monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "invalid")
@@ -574,19 +575,27 @@ def test_to_sql_session_credentials_and_s3_config(monkeypatch, executor_class, c
     table_name = f"""to_sql_{str(uuid.uuid4()).replace("-", "")}"""
     location = f"{ENV.s3_staging_dir}{ENV.schema}/{table_name}/"
     resource = Session.resource
-    # The role's credentials, as AssumeRole would return them.
-    sts_credentials = {
-        "AccessKeyId": credentials.access_key,
-        "SecretAccessKey": credentials.secret_key,
-        "SessionToken": credentials.token,
-        "Expiration": datetime.now(UTC) + timedelta(hours=1),
-    }
+    sts = None
+    if "role_arn" in connect_kwargs:
+        # AssumeRole is answered locally, and its parsed response is given the
+        # credentials of the environment, which the response body leaves out.
+        sts = STSResponder()
+
+        def environment_credentials(parsed, **_):
+            parsed["Credentials"].update(
+                AccessKeyId=credentials.access_key,
+                SecretAccessKey=credentials.secret_key,
+                SessionToken=credentials.token,
+            )
+
+        sts.botocore_session.register("after-call.sts.AssumeRole", environment_credentials)
+        connect_kwargs = {**connect_kwargs, "botocore_session": sts.botocore_session}
+    else:
+        connect_kwargs = {**connect_kwargs, "session": session}
     with (
-        patch.object(Connection, "_assume_role", return_value=sts_credentials),
         contextlib.closing(
             connect(
                 schema_name=ENV.schema,
-                session=None if "role_arn" in connect_kwargs else session,
                 s3_config=Config(max_pool_connections=37),
                 **connect_kwargs,
             )
@@ -609,6 +618,9 @@ def test_to_sql_session_credentials_and_s3_config(monkeypatch, executor_class, c
     # Every S3 resource of this process uses s3_config.
     assert resources.call_args_list
     assert all(c.kwargs["config"].max_pool_connections == 37 for c in resources.call_args_list)
+    if sts is not None:
+        # The role's credentials came from AssumeRole.
+        assert [r["Action"] for r in sts.requests] == ["AssumeRole"]
 
 
 def test_to_sql_workers_resolve_credentials(cursor):
