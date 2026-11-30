@@ -257,7 +257,7 @@ _HIVE_STATEMENT_PATTERN = re.compile(
 )
 
 # A query that wrap_unload() converts, after its leading comments.
-_UNLOAD_QUERY_PATTERN = re.compile(r"(?:SELECT|WITH)\b", re.IGNORECASE | re.ASCII)
+_UNLOAD_QUERY_PATTERN = re.compile(r"(?ai:SELECT|WITH)\b")
 
 
 def _strip_leading_comments(operation: str) -> str:
