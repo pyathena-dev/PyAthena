@@ -918,6 +918,27 @@ class TestAthenaStatementCompiler:
             "UPDATE events /* table */ FOR VERSION AS OF 1 SET "
         )
 
+    def test_time_travel_hint_of_table_renamed_by_hook(self):
+        # A compiler hook that renders the table under another name and formats
+        # its hint, as SQLCompiler.visit_table() does.
+        class RenamingHooks(SQLCompiler):
+            def visit_table(self, table, asfrom=False, iscrud=False, fromhints=None, **kw):
+                text = f"{table.name}_archive"
+                if fromhints and table in fromhints:
+                    text = self.format_from_hint_text(text, table, fromhints[table], iscrud)
+                return text
+
+        class HookedCompiler(self.dialect.statement_compiler, RenamingHooks):
+            pass
+
+        table = Table("events", MetaData(), Column("id", Integer))
+        statement = (
+            select(literal_column("1")).select_from(table).with_hint(table, "FOR VERSION AS OF 1")
+        )
+        assert HookedCompiler(self.dialect, statement).string.endswith(
+            "\nFROM events_archive FOR VERSION AS OF 1"
+        )
+
     def test_time_travel_hint_of_alias_applies_schema_translate_map(self):
         engine, calls = recording_engine()
         alias = Table("events", MetaData(schema="logical"), Column("id", Integer)).alias("a")
