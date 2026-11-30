@@ -6,6 +6,7 @@
 # SPDX-License-Identifier: MIT
 
 import warnings
+from collections import UserString
 from datetime import date, datetime
 from decimal import Decimal
 from enum import Enum
@@ -929,8 +930,17 @@ class TestAthenaStatementCompiler:
             ("events", "tenant[1]", '"events AS archive"'),
             ("", None, "events AS archive"),
             (1, None, "events AS archive"),
+            # SQLCompiler renders a UserString name as a UserString.
+            (UserString("events"), None, "events AS archive"),
         ],
-        ids=["renamed", "aliased", "unrenderable_schema", "empty_name", "non_string_name"],
+        ids=[
+            "renamed",
+            "aliased",
+            "unrenderable_schema",
+            "empty_name",
+            "non_string_name",
+            "user_string_name",
+        ],
     )
     def test_time_travel_hint_of_table_renamed_by_hook(self, name, schema, rendering):
         # A compiler hook that renders the table under another name and formats
@@ -960,10 +970,13 @@ class TestAthenaStatementCompiler:
         )
         assert compiler.string.endswith(f"\nFROM {rendering} FOR VERSION AS OF 1")
 
-    def test_time_travel_hint_of_alias_named_by_hook(self):
-        # A compiler hook that names an alias whose name SQLCompiler cannot
-        # render, because it is not a string. The hint keeps SQLAlchemy's
-        # placement after the text.
+    # SQLCompiler cannot render a name that is not a string, and renders a
+    # UserString name as a UserString.
+    @pytest.mark.parametrize("name", [1, UserString("archive")], ids=["int", "user_string"])
+    def test_time_travel_hint_of_alias_named_by_hook(self, name):
+        # A compiler hook that names an alias whose name SQLCompiler does not
+        # render as a string. The hint keeps SQLAlchemy's placement after the
+        # text.
         class NamingHooks(SQLCompiler):
             def visit_alias(self, alias, ashint=False, fromhints=None, **kw):
                 if ashint:
@@ -976,13 +989,19 @@ class TestAthenaStatementCompiler:
         class HookedCompiler(self.dialect.statement_compiler, NamingHooks):
             pass
 
-        alias = table("events", column("id")).alias(1)
+        alias = table("events", column("id")).alias(name)
         statement = (
             select(literal_column("1")).select_from(alias).with_hint(alias, "FOR VERSION AS OF 1")
         )
         assert HookedCompiler(self.dialect, statement).string.endswith(
             "\nFROM events AS archive FOR VERSION AS OF 1"
         )
+
+    def test_none_hint_of_dml_target_renders_no_hint(self):
+        # A DML hint of None renders nothing, as SQLCompiler does.
+        table_ = Table("events", MetaData(), Column("id", Integer))
+        statement = update(table_).values(id=1).with_hint(None)
+        assert self._compile_sql(statement) == "UPDATE events SET id=1"
 
     def test_time_travel_hint_of_dml_target_aliased_by_hook(self):
         # A compiler hook that renders a DML target table with an alias. The
