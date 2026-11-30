@@ -163,7 +163,7 @@ class S3Object(dict[str, Any]):
     ) -> None:
         """Initialize the object from an S3 API response.
 
-        Only the fields of ``init`` that have a property mapping are kept,
+        Only the fields of ``init`` that have a field mapping are kept,
         under their field names (e.g., ``ContentType`` -> ``content_type``).
         ``storage_class`` defaults to ``STANDARD`` when ``init`` has no
         ``StorageClass``, and ``size`` is taken from ``Size`` or

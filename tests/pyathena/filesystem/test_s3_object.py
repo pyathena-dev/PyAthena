@@ -105,9 +105,10 @@ class TestS3Object:
             key=None,
             version_id=None,
         )
-        # GH-1529: the pseudo storage class of a bucket entry is no request
-        # parameter.
+        # GH-1529: the pseudo storage classes of bucket and directory entries
+        # are no request parameters.
         assert actual.to_api_repr() == {}
+        assert S3Object.directory("test-bucket", "dir").to_api_repr() == {}
 
         actual = S3Object(
             init={
@@ -663,6 +664,8 @@ class TestS3MultipartUploadPart:
         algorithm = field.removeprefix("Checksum")
         assert part.to_api_repr(algorithm) == {"ETag": '"part"', "PartNumber": 2, field: "checksum"}
         assert part.to_api_repr(None) == {"ETag": '"part"', "PartNumber": 2}
+        with pytest.raises(TypeError):
+            part.to_api_repr()  # type: ignore[call-arg]
         other = "SHA1" if algorithm != "SHA1" else "SHA256"
         assert part.to_api_repr(other) == {"ETag": '"part"', "PartNumber": 2}
 
@@ -1070,14 +1073,22 @@ def test_delete_result_stores_deleted_objects():
     # GH-1529: a result stores its deleted objects and derives their paths,
     # so that the two views cannot disagree; the fields after the bucket are
     # keyword-only, and RequestCharged takes no part in the equality.
-    path = S3Path("b", "k")
+    path, versioned = S3Path("b", "k"), S3Path("b", "a", "v1")
     actual = S3DeleteResult.from_response(
         "b",
-        {"Deleted": [{"Key": "k", "DeleteMarker": True}], "RequestCharged": "requester"},
+        {
+            # In the order of the response, not of the keys.
+            "Deleted": [{"Key": "k", "DeleteMarker": True}, {"Key": "a", "VersionId": "v1"}],
+            "RequestCharged": "requester",
+        },
     )
-    assert actual.deleted == (path,)
-    assert actual == S3DeleteResult("b", deleted_objects=(S3DeletedObject(path, True),))
-    assert actual != S3DeleteResult("b", deleted_objects=(S3DeletedObject(path),))
+    objects = (S3DeletedObject(path, True), S3DeletedObject(versioned))
+    assert actual.deleted_objects == objects
+    assert actual.deleted == (path, versioned)
+    assert actual == S3DeleteResult("b", deleted_objects=objects)
+    assert actual != S3DeleteResult(
+        "b", deleted_objects=(S3DeletedObject(path), S3DeletedObject(versioned))
+    )
     assert dataclasses.replace(actual, deleted_objects=()).deleted == ()
     with pytest.raises(TypeError):
         S3DeleteResult("b", (path,))  # type: ignore[misc]
