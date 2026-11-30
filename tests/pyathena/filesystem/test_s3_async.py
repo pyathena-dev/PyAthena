@@ -940,7 +940,7 @@ class TestAioS3FileSystem:
         with pytest.raises(ValueError, match="Invalid S3 path format"):
             call(fs, dst)
         assert sorted(store) == ["key"]
-        assert [t for t in s3_request_targets(requests) if t[0] != "head_object"] == []
+        assert [name for name, _ in requests if name != "head_object"] == []
 
     def test_mapper_of_chained_root(self):
         # GH-1491: as in S3FileSystem, a store rooted at "s3::" reads the keys
@@ -950,7 +950,27 @@ class TestAioS3FileSystem:
         )
         _, requests = serve_s3_keys(fs._sync_fs, {"key"})
         fs.get_mapper("s3::")["bucket/key"]
-        assert s3_request_targets(requests) == [("get_object", "key", None)]
+        assert [(name, r["Bucket"], r["Key"]) for name, r in requests] == [
+            ("get_object", "bucket", "key")
+        ]
+
+    @pytest.mark.parametrize("protocol", [("other", "s3", "s3a"), "s3a"])
+    def test_mapper_of_relative_root_in_subclass(self, monkeypatch, protocol):
+        # A root that does not start with a "::" protocol of the class is
+        # passed as it is: the check touches the root as given, where a
+        # protocol added by fsspec would not parse.
+        monkeypatch.setattr(uuid, "uuid4", lambda: uuid.UUID(int=0))
+
+        class Filesystem(AioS3FileSystem):
+            pass
+
+        Filesystem.protocol = protocol
+        fs = Filesystem(
+            key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
+        )
+        _, requests = serve_s3_keys(fs._sync_fs, {"dir/a"})
+        assert fs.get_mapper("bucket/dir", check=True).root == "bucket/dir"
+        assert ("put_object", f"dir/{uuid.UUID(int=0).hex}", None) in s3_request_targets(requests)
 
     @pytest.mark.parametrize(
         ("call", "transaction"),

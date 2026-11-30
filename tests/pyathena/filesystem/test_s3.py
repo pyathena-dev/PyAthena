@@ -3725,7 +3725,7 @@ class TestS3FileSystem:
         with pytest.raises(ValueError, match="Invalid S3 path format"):
             call(fs, dst)
         assert sorted(store) == ["key"]
-        assert [t for t in s3_request_targets(requests) if t[0] != "head_object"] == []
+        assert [name for name, _ in requests if name != "head_object"] == []
 
     def test_mapper_of_chained_root(self):
         # GH-1491: fsspec joins the root of a store with its keys, so the
@@ -3735,16 +3735,22 @@ class TestS3FileSystem:
         )
         _, requests = serve_s3_keys(fs, {"key"})
         fs.get_mapper("s3::")["bucket/key"]
-        assert s3_request_targets(requests) == [("get_object", "key", None)]
+        assert [(name, r["Bucket"], r["Key"]) for name, r in requests] == [
+            ("get_object", "bucket", "key")
+        ]
 
-    def test_mapper_of_relative_root_in_subclass(self, monkeypatch):
-        # A root without a protocol is passed as it is, also when the class
-        # has other protocols: its check touches the root as given, and the
-        # protocol "other://" would not parse there.
+    @pytest.mark.parametrize("protocol", [("other", "s3", "s3a"), "s3a"])
+    def test_mapper_of_relative_root_in_subclass(self, monkeypatch, protocol):
+        # A root that does not start with a "::" protocol of the class is
+        # passed as it is, also when the class has other protocols: its check
+        # touches the root as given, where a protocol added by fsspec would
+        # not parse.
         monkeypatch.setattr(uuid, "uuid4", lambda: uuid.UUID(int=0))
 
         class Filesystem(S3FileSystem):
-            protocol = ("other", "s3", "s3a")
+            pass
+
+        Filesystem.protocol = protocol
 
         fs = Filesystem(
             key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
@@ -8449,9 +8455,12 @@ class TestS3FileSystem:
         requests = self._record_requests(fs)
 
         fs.cat_file(path, start=-2, end=-1, version_id="v1")
-        assert [(name, r["Key"], r.get("VersionId"), r.get("Range")) for name, r in requests] == [
-            ("head_object", key, "v1", None),
-            ("get_object", key, "v1", "bytes=0-0"),
+        assert [
+            (name, r["Bucket"], r["Key"], r.get("VersionId"), r.get("Range"))
+            for name, r in requests
+        ] == [
+            ("head_object", "bucket", key, "v1", None),
+            ("get_object", "bucket", key, "v1", "bytes=0-0"),
         ]
 
     def _make_object_fs(self, data):
