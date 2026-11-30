@@ -747,6 +747,7 @@ def test_trino_quoted_identifier(value, expected):
         ("/* c */ SELECT 1 ;\n", "/* c */ SELECT 1"),
         ("/* c */ SHOW TABLES", None),
         ("/* c */ WITHIN", None),
+        ("/* c */ W\u0130TH", None),
     ],
 )
 def test_wrap_unload_converts_select_and_with_after_comments(operation, embedded):
