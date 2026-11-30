@@ -24,14 +24,6 @@ from tests.pyathena.util import (
 )
 
 
-class _FileSystemError(TypeError, ValueError):
-    """The error that a test raises when the S3 filesystem is created.
-
-    It is both error types that pyarrow raises for invalid arguments, so a handler
-    of either one would catch it.
-    """
-
-
 def _csv_result_connection():
     """Return a mocked connection whose query has a 4-byte CSV result file of one column.
 
@@ -182,16 +174,17 @@ class TestAthenaArrowResultSet:
                 )
         assert file_system.call_args.kwargs["endpoint_override"] == "s3.internal:443"
 
-    def test_csv_read_raises_filesystem_error_as_is(self):
+    @pytest.mark.parametrize("error_type", [TypeError, ValueError])
+    def test_csv_read_raises_filesystem_error_as_is(self, error_type):
         """An error creating the S3 filesystem of a CSV read is raised as it is.
 
         No AWS calls; the Athena and S3 clients are mocked, and pyarrow's
-        ``S3FileSystem`` raises.
+        ``S3FileSystem`` raises one of the errors it raises for invalid arguments.
         """
-        error = _FileSystemError()
+        error = error_type("invalid S3 filesystem argument")
         with (
             patch("pyarrow.fs.S3FileSystem", side_effect=error),
-            pytest.raises(_FileSystemError) as raised,
+            pytest.raises(error_type) as raised,
         ):
             AthenaArrowResultSet(
                 connection=_csv_result_connection(),
@@ -378,13 +371,14 @@ class TestAthenaArrowResultSetMetadataReader:
                 _ = reader.filesystem
 
     @pytest.mark.usefixtures("offline_aws_config")
-    def test_unload_read_raises_filesystem_error_as_is(self):
+    @pytest.mark.parametrize("error_type", [TypeError, ValueError])
+    def test_unload_read_raises_filesystem_error_as_is(self, error_type):
         """An error creating the S3 filesystem of an UNLOAD read is raised as it is.
 
         No AWS calls; the data manifest is mocked, and pyarrow's ``S3FileSystem``
-        raises.
+        raises one of the errors it raises for invalid arguments.
         """
-        error = _FileSystemError()
+        error = error_type("invalid S3 filesystem argument")
         with (
             placeholder_connection() as connection,
             patch("pyarrow.fs.S3FileSystem", side_effect=error),
@@ -404,7 +398,7 @@ class TestAthenaArrowResultSetMetadataReader:
                     "get_object",
                     return_value={"Body": io.BytesIO(b"s3://bucket/path/part-0.parquet")},
                 ),
-                pytest.raises(_FileSystemError) as raised,
+                pytest.raises(error_type) as raised,
             ):
                 reader.read()
         assert raised.value is error
