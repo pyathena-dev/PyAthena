@@ -396,8 +396,9 @@ class TestConnection:
         assert conn.cursor(cursor_class, arraysize=50).arraysize == 50
 
     @pytest.mark.parametrize("cursor_class", PAGED_CURSORS + UNCAPPED_CURSORS)
-    def test_cursor_arraysize_default(self, offline_connection, cursor_class):
-        assert offline_connection.cursor(cursor_class).arraysize == 1000
+    async def test_cursor_arraysize_default(self, offline_connection, cursor_class):
+        async with _opened_cursor(offline_connection, cursor_class) as cursor:
+            assert cursor.arraysize == 1000
 
     def test_cursor_arraysize_default_fetch_size(self):
         class SmallPageCursor(Cursor):
@@ -420,20 +421,20 @@ class TestConnection:
             placeholder_connection().cursor(cursor_class, arraysize=0)
 
     @pytest.mark.parametrize("cursor_class", PAGED_CURSORS)
-    def test_cursor_arraysize_assignment_paged(self, offline_connection, cursor_class):
-        cursor = offline_connection.cursor(cursor_class)
-        for value in (0, -1, 1001):
-            with pytest.raises(ProgrammingError):
-                cursor.arraysize = value
+    async def test_cursor_arraysize_assignment_paged(self, offline_connection, cursor_class):
+        async with _opened_cursor(offline_connection, cursor_class) as cursor:
+            for value in (0, -1, 1001):
+                with pytest.raises(ProgrammingError):
+                    cursor.arraysize = value
 
     @pytest.mark.parametrize("cursor_class", UNCAPPED_CURSORS)
-    def test_cursor_arraysize_assignment_uncapped(self, offline_connection, cursor_class):
-        cursor = offline_connection.cursor(cursor_class)
-        for value in (0, -1):
-            with pytest.raises(ProgrammingError):
-                cursor.arraysize = value
-        cursor.arraysize = 1001
-        assert cursor.arraysize == 1001
+    async def test_cursor_arraysize_assignment_uncapped(self, offline_connection, cursor_class):
+        async with _opened_cursor(offline_connection, cursor_class) as cursor:
+            for value in (0, -1):
+                with pytest.raises(ProgrammingError):
+                    cursor.arraysize = value
+            cursor.arraysize = 10_000
+            assert cursor.arraysize == 10_000
 
     def test_s3_client_built_once_across_threads(self):
         conn = placeholder_connection()
