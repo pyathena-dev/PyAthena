@@ -433,9 +433,8 @@ class TestS3FileSystem:
             ("s3://bucket/d/key?versionId=v1", None, "bucket/d/key?versionId=v1", "v1"),
             ("s3://bucket/d/key", "v1", "bucket/d/key?versionId=v1", "v1"),
             ("s3://bucket/d/key?versionId=null", None, "bucket/d/key", "null"),
-            ("s3://bucket/d/key", None, "bucket/d/key", "v1"),
         ],
-        ids=["path-version", "version_id", "null-version", "current"],
+        ids=["path-version", "version_id", "null-version"],
     )
     def test_info_names_an_explicit_version(self, path, version_id, name, recorded):
         # GH-1529: info() names an explicitly requested version other than

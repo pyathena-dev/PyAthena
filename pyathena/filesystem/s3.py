@@ -937,10 +937,10 @@ class S3FileSystem(AbstractFileSystem):
         evicts its entries and, unless a version was requested, the cached
         listing of its parent that still lists it.
 
-        The entry records the ``VersionId`` that HeadObject returns, or the
-        requested version. It is named after the request: an explicitly
-        requested version other than ``"null"`` as ``bucket/key?versionId=<id>``,
-        as ``ls()`` names a version, and any other lookup as ``bucket/key``.
+        The entry records the requested version, or else the ``VersionId``
+        that HeadObject returns, and is named after the request (see
+        :meth:`S3Object.from_metadata`). Only a ``version_aware`` filesystem
+        pins its reads to the recorded version.
 
         Args:
             path: The path of the object, optionally with a version ID.
@@ -951,7 +951,6 @@ class S3FileSystem(AbstractFileSystem):
         Returns:
             The object, or None if it does not exist.
         """
-        version_id = path.version_id
         lookup_kwargs = lookup_kwargs or {}
         file = None if refresh else self._listing_cache.get_lookup(path, lookup_kwargs)
         if file is None:
@@ -967,15 +966,9 @@ class S3FileSystem(AbstractFileSystem):
                     # An error that S3 returned has been evicted above.
                     self._listing_cache.evict_missing(path)
                 return None
-            # Recorded whenever HeadObject returns it; only a version-aware
-            # filesystem pins its reads to it.
-            file = S3Object.from_metadata(metadata, version_id=version_id or metadata.version_id)
-            if version_id and version_id != "null":
-                # The name comes from the request, the metadata from the
-                # response.
-                file["name"] = str(path)
-            # Cached under the path as looked up, so that the lookup of the
-            # key stays cached under the key when the version is pinned.
+            file = S3Object.from_metadata(metadata)
+            # Cached under the path as looked up, apart from the lookups of
+            # the key and of its other versions.
             self._listing_cache.put_lookup(path, lookup_kwargs, file)
         return file
 

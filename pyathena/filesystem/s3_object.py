@@ -269,7 +269,7 @@ class S3Object(dict[str, Any]):
         directory ``bucket/`` of the key ``/x``, names the bucket, as in
         :class:`S3Path`. The entry of the root gives ``S3Path("")``. A version
         ID that the entry records, such as that of a version entry or of a
-        ``version_aware`` lookup, is not part of the path.
+        HeadObject lookup, is not part of the path.
 
         Returns:
             The path of the bucket, the directory or the object.
@@ -392,23 +392,24 @@ class S3Object(dict[str, Any]):
         return cls._from_listing(version, **fields)
 
     @classmethod
-    def from_metadata(cls, metadata: S3Metadata, version_id: str | None = None) -> S3Object:
+    def from_metadata(cls, metadata: S3Metadata) -> S3Object:
         """Build the file entry of an object looked up with HeadObject.
 
         The S3 API fields that the response does not have are left out,
         except ``Metadata``, which botocore always returns. ``version_id`` is
-        always set, to None for an entry without a version, and ``type``,
+        always set: to the version of the looked up path, or else to the
+        ``VersionId`` that HeadObject returned, or None. ``type``,
         ``bucket``, ``key``, ``name``, ``size``, ``content_length`` (0
         without ``ContentLength``) and ``storage_class`` are set as the
         constructor sets them.
 
         Args:
             metadata: The metadata of the object, with the looked up path.
-            version_id: The version ID of the entry, which may be pinned or
-                omitted apart from the looked up path.
 
         Returns:
-            The file entry, named ``bucket/key``.
+            The file entry, named after the looked up path, as
+            :meth:`from_version` names a version: ``bucket/key?versionId=<id>``
+            for a version other than ``null``, and ``bucket/key`` otherwise.
 
         Raises:
             ValueError: If the metadata has no object path.
@@ -436,13 +437,19 @@ class S3Object(dict[str, Any]):
             "Metadata": metadata.user_metadata,
             "LastModified": metadata.last_modified,
         }
-        return cls(
+        path = metadata.path
+        entry = cls(
             init={k: v for k, v in fields.items() if v is not None},
             type=S3ObjectType.S3_OBJECT_TYPE_FILE,
-            bucket=metadata.path.bucket,
-            key=metadata.path.key,
-            version_id=version_id,
+            bucket=path.bucket,
+            key=path.key,
+            version_id=path.version_id or metadata.version_id,
         )
+        if path.version_id and path.version_id != "null":
+            # The name comes from the request, the metadata from the
+            # response.
+            entry["name"] = str(path)
+        return entry
 
     @classmethod
     def from_bucket(cls, bucket: S3Bucket) -> S3Object:
