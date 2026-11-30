@@ -1999,6 +1999,19 @@ class TestSQLAlchemyAthena:
             "3",
         ]
 
+    def test_truediv_type_decorator(self, engine):
+        engine, conn = engine
+        row = conn.execute(
+            select(
+                literal_column("5", decorated(types.Integer()))
+                / literal_column("2", types.Integer()),
+                literal_column("1", types.Integer())
+                / literal_column("3", decorated(types.Float())),
+            )
+        ).one()
+        # Each TypeDecorator divides as its impl type, so both quotients are DOUBLE.
+        assert list(row) == [2.5, 1 / 3]
+
     def test_char_length(self, engine):
         engine, conn = engine
         one_row_complex = Table("one_row_complex", MetaData(schema=ENV.schema), autoload_with=conn)

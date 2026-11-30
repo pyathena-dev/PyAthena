@@ -32,6 +32,7 @@ from sqlalchemy import (
     select,
     table,
     text,
+    type_coerce,
     types,
     update,
 )
@@ -57,7 +58,7 @@ from pyathena.sqlalchemy.types import (
     AthenaTimestamp,
 )
 from tests import ENV
-from tests.pyathena.util import decorated, executed_sql, recording_engine
+from tests.pyathena.util import decorated, executed_sql, fetched_scalar, recording_engine
 
 # Bind parameter names from SQLAlchemy's DifficultParametersTest.
 DIFFICULT_PARAMETER_NAMES = [
@@ -374,6 +375,41 @@ class TestAthenaStatementCompiler:
                 literal_column("5.52", type_=Float()) / literal_column("2.4", type_=Float()),
                 "SELECT CAST(5.52 AS DOUBLE) / CAST(2.4 AS DOUBLE) AS anon_1",
             ),
+            # A TypeDecorator operand divides as its impl type.
+            (
+                literal_column("5.52", type_=decorated(Float()))
+                / literal_column("2", type_=Integer()),
+                "SELECT CAST(5.52 AS DOUBLE) / CAST(2 AS DOUBLE) AS anon_1",
+            ),
+            (
+                literal_column("15", type_=Integer())
+                / literal_column("2.4", type_=decorated(decorated(Float()))),
+                "SELECT CAST(15 AS DOUBLE) / CAST(2.4 AS DOUBLE) AS anon_1",
+            ),
+            (
+                literal_column("15", type_=decorated(Integer()))
+                / literal_column("10", type_=Integer()),
+                "SELECT 15 / CAST(10 AS DOUBLE) AS anon_1",
+            ),
+            (
+                literal_column("5.52", type_=decorated(Numeric(10, 2)))
+                / literal_column("2", type_=Integer()),
+                "SELECT CAST(5.52 AS DECIMAL(38, 2)) / 2 AS anon_1",
+            ),
+            (
+                # SQLAlchemy 2.1 types the product as the TypeDecorator, 2.0 as FLOAT.
+                (column("x", type_=decorated(Float())) * column("y", type_=Integer()))
+                / column("z", type_=Integer()),
+                "SELECT CAST((x * y) AS DOUBLE) / CAST(z AS DOUBLE) AS anon_1",
+            ),
+            (
+                # The statement cache key does not include a variant, so it is not read.
+                literal_column(
+                    "5.52", type_=decorated(Float()).with_variant(Integer(), "awsathena")
+                )
+                / literal_column("2", type_=Integer()),
+                "SELECT CAST(5.52 AS DOUBLE) / CAST(2 AS DOUBLE) AS anon_1",
+            ),
         ],
     )
     def test_visit_truediv_binary(self, expression, expected):
@@ -390,6 +426,27 @@ class TestAthenaStatementCompiler:
         assert executed_sql(statement) == (
             "SELECT CAST(5.52 AS DECIMAL(38, 2)) / DECIMAL '1.2345' AS anon_1"
         )
+
+    def test_visit_truediv_binary_double_quotient_in_array(self):
+        # SQLAlchemy types an INTEGER quotient NUMERIC; Athena computes it as DOUBLE.
+        quotient = column("i", type_=Integer()) / column("j", type_=Integer())
+        assert fetched_scalar(
+            select(func.array_agg(quotient)), '{"_pyathena_array":["0.125"]}'
+        ) == [Decimal("0.125")]
+        with pytest.raises(exc.CompileError, match="explicit Numeric precision"):
+            executed_sql(select(func.array_agg(quotient).concat([0.25])))
+
+        # The documented workaround gives the quotient its Athena type.
+        double = func.array_agg(type_coerce(quotient, types.Double()))
+        assert executed_sql(select(double.concat([0.25]))) == (
+            "SELECT json_format(CAST(MAP(ARRAY['_pyathena_array'], ARRAY[CAST(transform("
+            "array_agg(i / CAST(j AS DOUBLE)) || CAST(ARRAY[0.25] AS ARRAY(DOUBLE)), "
+            "_pyathena_array_0 -> CAST(CAST(_pyathena_array_0 AS VARCHAR) AS JSON)) AS JSON)]) "
+            "AS JSON)) AS anon_1"
+        )
+        (element,) = fetched_scalar(select(double), '{"_pyathena_array":["0.125"]}')
+        assert type(element) is float
+        assert element == 0.125
 
     def _compile_sql(self, expression):
         return str(expression.compile(dialect=self.dialect, compile_kwargs={"literal_binds": True}))
