@@ -388,7 +388,9 @@ filesystem. A file sends each of its requests only the parameters that the S3 op
 accepts, so, for example, `ServerSideEncryption` for writes is not sent with reads. A
 `pipe` of data up to the block size outside a transaction sends a single PutObject
 request with the `s3_additional_kwargs` that PutObject accepts and its keyword arguments
-as given, except that `mode="create"` sends `IfNoneMatch="*"`. `put` sets `ContentType` from the file extension unless the call or the
+as given, except that `mode="create"` sends `IfNoneMatch="*"`, and that the `Bucket` and
+`Key` of the path, and the data as `Body` unless it is empty, replace keyword arguments
+of the same names. `put` sets `ContentType` from the file extension unless the call or the
 filesystem gives one.
 
 The parameters in the `s3_additional_kwargs` argument of `S3FileSystem` that authorize
