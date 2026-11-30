@@ -28,6 +28,7 @@ Preserve existing and upstream copyright notices; do not apply the new original-
 - Follow [independent-review](.agents/skills/independent-review/SKILL.md) after both rounds; Codex-authored changes use Claude Code `claude-fable-5-1`, profile `max`, effort `high`, never Enterprise.
 - Post new review records inline on relevant diff lines using the GitHub review API's `comments` array with an empty review body; record repairs with the review-comment reply API.
 - Use `gh` for GitHub operations, and write commits, PR text, and review comments in English.
+- During PR delivery, fix the bugs and problems found while working as [Resolve found defects](.agents/skills/development-workflow/SKILL.md#resolve-found-defects) describes; an issue alone does not resolve them.
 - A review-only request keeps its specified scope and side-effect limits; it does not start PR delivery.
 
 ### Agent Skill Entry Points
@@ -54,13 +55,16 @@ just lint   # Python lint, format check, mypy, CloudFormation validation, and li
 
 ```bash
 # ALWAYS run `just lint` first — tests will fail if lint doesn't pass
+just test offline     # PyAthena tests that need no AWS, with no AWS credentials or .env
 just test pyathena    # PyAthena tests, including AWS integration (runs lint first)
 just test sqla        # SQLAlchemy compliance suite
 just test sqla-async  # SQLAlchemy async compliance suite
 just test sqla-duckdb # SQLAlchemy compliance suite on Athena DuckDB
 ```
 
-Tests require AWS environment variables. Use a `.env` file (gitignored):
+Run `just test offline` first; it needs no AWS credentials, and the testing guide's [offline section](docs/testing.md#run-the-tests-that-need-no-aws) describes its guard. When a change affects a request to AWS or how a result from AWS is read, also run the affected `aws` tests (`-m aws` with a path) against AWS.
+
+Tests that use AWS require AWS environment variables. Use a `.env` file (gitignored):
 
 ```bash
 AWS_DEFAULT_REGION=<region>
@@ -102,6 +106,7 @@ uv run --env-file .env pytest -n 1 tests/pyathena/test_cursor.py -v
 - Make expected values independent of the implementation under test. A library comparison is appropriate when matching that library is the contract; describe intentional differences with explicit expected values.
 - Preserve test IDs, parameter coverage, marks, fixture scopes, and resource cleanup when reorganizing tests. SQLAlchemy compliance tests retain their upstream class and plugin conventions and applicable attribution.
 - **Integration tests** (need AWS) use cursor/engine fixtures with real Athena queries; **unit tests** (no AWS) call functions directly with test data
+- A test that reaches AWS without a cursor, engine, or filesystem fixture requests `aws_test_schema` with `@pytest.mark.usefixtures`; pytest marks every test under `tests/pyathena/` that depends on it `aws`, and `-m "not aws" tests/pyathena/` selects the tests that need no AWS
 
 ### Markdown Lint
 
@@ -135,6 +140,7 @@ Each cursor type lives in its own subpackage (`pandas/`, `arrow/`, `polars/`, `s
 - Match `s3fs` library behavior where possible (users migrate from it)
 - Use `delimiter="/"` in S3 API calls to minimize requests
 - Handle edge cases: empty paths, trailing slashes, bucket-only paths
+- Import nothing from PyAthena outside `pyathena/filesystem/`; PyAthena-side helpers such as `pyathena.fs.s3_filesystem()` live outside the package (`tests/pyathena/filesystem/test_package.py` checks it)
 
 ### Version Management
 
@@ -143,4 +149,4 @@ Versions are derived from git tags via `hatch-vcs` — never edit `pyathena/_ver
 ### Google-style Docstrings
 
 Follow the [docstring rules](docs/contributing.md#write-docstrings), which `just lint` checks with ruff's pydocstyle rules for `pyathena/`.
-Mark overrides with `pyathena.util.override` instead of repeating the base method's docstring.
+Mark overrides with `pyathena.util.override` (`pyathena.filesystem.util.override` in `pyathena/filesystem/`) instead of repeating the base method's docstring.

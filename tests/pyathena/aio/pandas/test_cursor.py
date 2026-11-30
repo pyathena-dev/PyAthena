@@ -51,15 +51,16 @@ class TestAioPandasCursor:
         assert df.columns.tolist() == ["number_of_rows"]
         assert df["number_of_rows"].iloc[0] == 1
 
-    async def test_no_result_set_raises(self, aio_pandas_cursor):
-        with pytest.raises(ProgrammingError):
-            await aio_pandas_cursor.fetchone()
-        with pytest.raises(ProgrammingError):
-            await aio_pandas_cursor.fetchmany()
-        with pytest.raises(ProgrammingError):
-            await aio_pandas_cursor.fetchall()
-        with pytest.raises(ProgrammingError):
-            await aio_pandas_cursor.as_pandas()
+    async def test_no_result_set_raises(self, offline_connection):
+        async with offline_connection.cursor(AioPandasCursor) as aio_pandas_cursor:
+            with pytest.raises(ProgrammingError):
+                await aio_pandas_cursor.fetchone()
+            with pytest.raises(ProgrammingError):
+                await aio_pandas_cursor.fetchmany()
+            with pytest.raises(ProgrammingError):
+                await aio_pandas_cursor.fetchall()
+            with pytest.raises(ProgrammingError):
+                await aio_pandas_cursor.as_pandas()
 
     @pytest.mark.parametrize(
         "aio_pandas_cursor",
@@ -104,7 +105,7 @@ class TestAioPandasCursor:
         )
         query_execution = MagicMock(state=AthenaQueryExecution.STATE_SUCCEEDED)
         with (
-            patch.object(AioPandasCursor, "_execute", return_value="query_id"),
+            patch.object(AioPandasCursor, "_execute_query", return_value="query_id"),
             patch.object(AioPandasCursor, "_poll", return_value=query_execution),
             patch("pyathena.aio.pandas.cursor.AthenaPandasResultSet") as result_set_class,
         ):

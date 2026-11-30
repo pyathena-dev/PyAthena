@@ -8,7 +8,9 @@
 import warnings
 from datetime import date, datetime
 from decimal import Decimal
+from enum import Enum
 
+import numpy as np
 import pytest
 from sqlalchemy import (
     Column,
@@ -31,20 +33,23 @@ from sqlalchemy import (
     table,
     text,
     types,
+    update,
 )
-from sqlalchemy.engine.url import make_url
+from sqlalchemy.engine.url import URL, make_url
 from sqlalchemy.ext.compiler import compiles
+from sqlalchemy.orm import aliased, declarative_base
 from sqlalchemy.sql import literal, literal_column, operators
-from sqlalchemy.sql.compiler import FROM_LINTING
+from sqlalchemy.sql.compiler import FROM_LINTING, SQLCompiler
 from sqlalchemy.sql.ddl import (
     CreateTable,
     DropColumnComment,
+    DropTable,
     DropTableComment,
 )
 from sqlalchemy.sql.elements import BinaryExpression
 
 from pyathena.engine import ENGINE_DUCKDB
-from pyathena.formatter import DuckDBParameterFormatter
+from pyathena.formatter import DefaultParameterFormatter, DuckDBParameterFormatter
 from pyathena.sqlalchemy.base import AthenaDialect
 from pyathena.sqlalchemy.compiler import AthenaTypeCompiler
 from pyathena.sqlalchemy.pandas import AthenaPandasDialect
@@ -84,6 +89,17 @@ DIFFICULT_PARAMETER_NAMES = [
     "1param",
     "1col:on",
 ]
+
+
+class _VersionHint(str, Enum):
+    VERSION = "FOR VERSION AS OF 1"
+
+
+class _FormattedInt(int):
+    """An int whose formatting is not its number."""
+
+    def __format__(self, format_spec):
+        return "4 BUCKETS --"
 
 
 class TestAthenaTypeCompiler:
@@ -256,7 +272,49 @@ class TestAthenaStatementCompiler:
     )
     def test_visit_filter_func(self, expression, expected):
         # A string literal is the lambda itself, so it is rendered unquoted.
-        assert str(select(expression).compile(dialect=self.dialect)) == expected
+        compiled = select(expression).compile(
+            dialect=self.dialect, compile_kwargs={"render_postcompile": True}
+        )
+        assert str(compiled) == expected
+
+    def test_visit_filter_func_cached(self):
+        # The statements share one cache key, so the second one reuses the
+        # compiled form of the first and still runs its own lambda.
+        engine, calls = recording_engine()
+        numbers = column("numbers", ARRAY(Integer))
+        with engine.connect() as conn:
+            for lambda_ in ("x -> x > 1", "x -> x % 2 = 1"):
+                conn.execute(select(func.filter(numbers, lambda_)))
+        formatter = DefaultParameterFormatter()
+        assert [formatter.format(operation, parameters) for _, operation, parameters in calls] == [
+            "SELECT filter(numbers, x -> x > 1) AS filter_1",
+            "SELECT filter(numbers, x -> x % 2 = 1) AS filter_1",
+        ]
+
+    @pytest.mark.parametrize("type_", [String, None], ids=["string", "untyped"])
+    def test_visit_filter_func_execution_parameter(self, type_):
+        statement = select(
+            func.filter(column("numbers", ARRAY(Integer)), bindparam("lambda_", type_=type_))
+        )
+        assert executed_sql(statement, {"lambda_": "x -> x > 1"}) == (
+            "SELECT filter(numbers, x -> x > 1) AS filter_1"
+        )
+
+    def test_visit_filter_func_typed_bind(self):
+        # A bind of another type is a value, not the lambda text.
+        statement = select(
+            func.filter(column("numbers", ARRAY(Integer)), bindparam("lambda_", type_=Integer))
+        )
+        assert str(statement.compile(dialect=self.dialect)) == (
+            "SELECT filter(numbers, %(lambda_)s) AS filter_1"
+        )
+
+    def test_visit_filter_func_literal_binds(self):
+        expression = func.filter(column("numbers", ARRAY(Integer)), literal("x -> x > 0"))
+        compiled = select(expression).compile(
+            dialect=self.dialect, compile_kwargs={"literal_binds": True}
+        )
+        assert str(compiled) == "SELECT filter(numbers, x -> x > 0) AS filter_1"
 
     def test_visit_filter_func_wrong_argument_count(self):
         """Test filter() function with wrong number of arguments."""
@@ -287,13 +345,19 @@ class TestAthenaStatementCompiler:
                 "SELECT 15 / CAST(10 AS DOUBLE) AS anon_1",
             ),
             (
-                literal_column("5.52", type_=Numeric(10, 2))
-                / literal_column("2.4", type_=Numeric(10, 2)),
-                "SELECT CAST(5.52 AS DECIMAL(10, 2)) / CAST(2.4 AS DECIMAL(10, 2)) AS anon_1",
+                literal_column("5.52", type_=types.DECIMAL(10, 2))
+                / literal_column("2.4", type_=Numeric(10, 4)),
+                "SELECT CAST(5.52 AS DECIMAL(38, 2)) / CAST(2.4 AS DECIMAL(38, 4)) AS anon_1",
             ),
             (
                 literal_column("5.52", type_=Numeric(10, 2)) / literal_column("2", type_=Integer()),
-                "SELECT CAST(5.52 AS DECIMAL(10, 2)) / CAST(2 AS DECIMAL(10, 2)) AS anon_1",
+                "SELECT CAST(5.52 AS DECIMAL(38, 2)) / 2 AS anon_1",
+            ),
+            (
+                # SQLAlchemy types the product NUMERIC(10, 2); Athena types it decimal(20, 4).
+                (column("x", type_=Numeric(10, 2)) * column("x", type_=Numeric(10, 2)))
+                / column("y", type_=Numeric(10, 4)),
+                "SELECT (x * x) / y AS anon_1",
             ),
             (
                 literal_column("5.52", type_=Float()) / literal_column("2.4", type_=Float()),
@@ -307,6 +371,14 @@ class TestAthenaStatementCompiler:
         )
 
         assert str(compiled) == expected
+
+    def test_visit_truediv_binary_decimal_bind(self):
+        # SQLAlchemy gives the bind the column's NUMERIC(10, 2), but the formatted
+        # value keeps its own scale.
+        statement = select(literal_column("5.52", type_=Numeric(10, 2)) / Decimal("1.2345"))
+        assert executed_sql(statement) == (
+            "SELECT CAST(5.52 AS DECIMAL(38, 2)) / DECIMAL '1.2345' AS anon_1"
+        )
 
     def _compile_sql(self, expression):
         return str(expression.compile(dialect=self.dialect, compile_kwargs={"literal_binds": True}))
@@ -396,10 +468,10 @@ class TestAthenaStatementCompiler:
         assert "any_match" in self._compile_sql(any_(flags) == True)  # noqa: E712
         assert "all_match" in self._compile_sql(all_(flags) != False)  # noqa: E712
         assert "IS DISTINCT FROM" in self._compile_sql(any_(flags).is_distinct_from(True))
-        comparison = any_(flags) == True  # noqa: E712
-        assert self._compile_sql(~comparison) == (
+        assert self._compile_sql(any_(flags) != True) == (  # noqa: E712
             "any_match((flags), _pyathena_element_0 -> _pyathena_element_0 != true)"
         )
+        comparison = any_(flags) == True  # noqa: E712
         assert self._compile_sql(~comparison.self_group()) == (
             "NOT (any_match((flags), _pyathena_element_0 -> _pyathena_element_0 = true))"
         )
@@ -727,6 +799,133 @@ class TestAthenaStatementCompiler:
         stmt = select(column("x", String)).where(column("x", String).like("%(x)s"))
         assert executed_sql(stmt).endswith("WHERE x LIKE '%(x)s'")
 
+    @pytest.mark.parametrize(
+        ("cursor_kwargs", "expected"),
+        [(None, "default"), ({"schema_name": "tenant"}, "tenant")],
+        ids=["default_database", "cursor_kwargs_schema"],
+    )
+    def test_schema_translate_map_none_names_cursor_database(self, cursor_kwargs, expected):
+        # A None target names the database that the engine's first connection runs
+        # unqualified statements in.
+        engine, calls = recording_engine(cursor_kwargs=cursor_kwargs)
+        table = Table("events", MetaData(schema="logical"), Column("id", Integer))
+        with engine.connect().execution_options(schema_translate_map={"logical": None}) as conn:
+            conn.execute(select(table.c.id))
+
+        ((_, operation, _),) = calls
+        assert " ".join(operation.split()) == f"SELECT {expected}.events.id FROM {expected}.events"
+
+    @pytest.mark.parametrize(
+        ("aliases", "hint", "expected"),
+        [
+            (("a",), "FOR VERSION AS OF 1", " FOR VERSION AS OF 1 AS a"),
+            (("a",), "FOR SYSTEM_VERSION AS OF 1", " FOR SYSTEM_VERSION AS OF 1 AS a"),
+            (
+                ("a",),
+                "FOR TIMESTAMP AS OF current_timestamp",
+                " FOR TIMESTAMP AS OF current_timestamp AS a",
+            ),
+            (
+                ("a",),
+                "FOR SYSTEM_TIME AS OF current_timestamp",
+                " FOR SYSTEM_TIME AS OF current_timestamp AS a",
+            ),
+            (("a",), "for version as of 1", " for version as of 1 AS a"),
+            (("a", "b"), "FOR VERSION AS OF 1", " FOR VERSION AS OF 1 AS b"),
+            (("a",), "TABLESAMPLE BERNOULLI (50)", " AS a TABLESAMPLE BERNOULLI (50)"),
+            (("a",), _VersionHint.VERSION, " FOR VERSION AS OF 1 AS a"),
+        ],
+        ids=[
+            "version",
+            "system_version",
+            "timestamp",
+            "system_time",
+            "lower_case",
+            "nested_alias",
+            "other_hint_follows_alias",
+            "str_enum",
+        ],
+    )
+    def test_time_travel_hint_precedes_alias(self, aliases, hint, expected):
+        from_ = Table("Weird AS Table", MetaData(), Column("id", Integer), schema="My Schema")
+        for alias in aliases:
+            from_ = from_.alias(alias)
+        statement = select(from_.c.id).with_hint(from_, hint)
+        assert self._compile_sql(statement).endswith(
+            f'\nFROM "My Schema"."Weird AS Table"{expected}'
+        )
+
+    def test_time_travel_hint_of_orm_alias_precedes_alias(self):
+        base = declarative_base()
+
+        class Event(base):
+            __tablename__ = "events"
+            id = Column(Integer, primary_key=True)
+
+        event = aliased(Event, name="a")
+        statement = select(event.id).with_hint(event, "FOR VERSION AS OF 1")
+        assert self._compile_sql(statement).endswith("\nFROM events FOR VERSION AS OF 1 AS a")
+
+    @pytest.mark.parametrize("name", ["BASIC", "my AS t"])
+    def test_time_travel_hint_of_unaliased_table_with_as_in_name(self, name):
+        table = Table(name, MetaData(), Column("id", Integer))
+        statement = select(table.c.id).with_hint(table, "FOR VERSION AS OF 1")
+        assert self._compile_sql(statement).endswith(f'\nFROM "{name}" FOR VERSION AS OF 1')
+
+    @pytest.mark.parametrize(
+        ("kind", "expected"),
+        [
+            (
+                "subquery",
+                "SELECT x.id FROM (SELECT events.id AS id FROM events) AS x FOR VERSION AS OF 1",
+            ),
+            (
+                "lateral",
+                "SELECT x.id FROM LATERAL (SELECT events.id AS id FROM events) AS x "
+                "FOR VERSION AS OF 1",
+            ),
+        ],
+        ids=["subquery", "lateral"],
+    )
+    def test_time_travel_hint_of_subquery_is_not_applied_to_its_tables(self, kind, expected):
+        table = Table("events", MetaData(), Column("id", Integer))
+        subquery = getattr(select(table.c.id), kind)("x")
+        statement = select(subquery.c.id).with_hint(subquery, "FOR VERSION AS OF 1")
+        assert " ".join(self._compile_sql(statement).split()) == expected
+
+    def test_time_travel_hint_under_appending_hook(self):
+        # A compiler hook after the Athena compiler in the MRO that appends text
+        # to every rendered alias. A SELECT appends it after the hint is placed;
+        # an UPDATE target is rendered with it first, so the hint stays after it.
+        class AppendingHooks(SQLCompiler):
+            def visit_alias(self, alias, **kw):
+                return f"{super().visit_alias(alias, **kw)} /* hook */"
+
+        class HookedCompiler(self.dialect.statement_compiler, AppendingHooks):
+            pass
+
+        alias = Table("events", MetaData(), Column("id", Integer)).alias("a")
+        statement = select(alias.c.id).with_hint(alias, "FOR VERSION AS OF 1")
+        assert HookedCompiler(self.dialect, statement).string.endswith(
+            "\nFROM events FOR VERSION AS OF 1 AS a /* hook */"
+        )
+        statement = update(alias).values(id=1).with_hint("FOR VERSION AS OF 1")
+        assert HookedCompiler(self.dialect, statement).string.startswith(
+            "UPDATE events AS a /* hook */ FOR VERSION AS OF 1 SET "
+        )
+
+    def test_time_travel_hint_of_alias_applies_schema_translate_map(self):
+        engine, calls = recording_engine()
+        alias = Table("events", MetaData(schema="logical"), Column("id", Integer)).alias("a")
+        statement = select(alias.c.id).with_hint(alias, "FOR VERSION AS OF 1")
+        with engine.connect().execution_options(schema_translate_map={"logical": "tenant"}) as conn:
+            conn.execute(statement)
+
+        ((_, operation, _),) = calls
+        assert " ".join(operation.split()) == (
+            "SELECT a.id FROM tenant.events FOR VERSION AS OF 1 AS a"
+        )
+
 
 class TestAthenaDDLCompiler:
     """Compile-only (no AWS) tests for the DDL compiler.
@@ -759,6 +958,104 @@ class TestAthenaDDLCompiler:
             awsathena_file_format="PARQUET",
         )
         return str(CreateTable(table).compile(dialect=AthenaDialect()))
+
+    @pytest.mark.parametrize(
+        ("schema", "schema_translate_map", "expected_table", "expected_location"),
+        [
+            ("logical", {"logical": "tenant"}, "tenant.events", "tenant"),
+            (None, {None: "tenant"}, "tenant.events", "tenant"),
+            # The translated name keeps the DDL quoting rules and reserved words.
+            ("logical", {"logical": "external"}, "`external`.events", "external"),
+            ("other", {"logical": "tenant"}, "other.events", "other"),
+        ],
+    )
+    def test_ddl_applies_schema_translate_map(
+        self, schema, schema_translate_map, expected_table, expected_location
+    ):
+        engine, calls = recording_engine(query="s3_staging_dir=s3%3A%2F%2Fbucket%2Fpath%2F")
+        table = Table("events", MetaData(schema=schema), Column("id", Integer))
+        with engine.connect().execution_options(schema_translate_map=schema_translate_map) as conn:
+            conn.execute(CreateTable(table))
+            conn.execute(DropTable(table))
+
+        (_, create, _), (_, drop, _) = calls
+        assert f"CREATE EXTERNAL TABLE {expected_table} (" in create
+        assert f"LOCATION 's3://bucket/path/{expected_location}/events/'" in create
+        assert drop.strip() == f"DROP TABLE {expected_table}"
+
+    @pytest.mark.parametrize(
+        ("schema", "schema_translate_map", "cursor_kwargs", "expected_table", "expected_location"),
+        [
+            ("logical", {"logical": None}, None, "default.events", "default"),
+            ("logical", {"logical": None}, {"schema_name": "tenant"}, "tenant.events", "tenant"),
+            (None, None, {"schema_name": "tenant"}, "events", "tenant"),
+        ],
+        ids=["none_target_default", "none_target_cursor_kwargs", "unqualified_cursor_kwargs"],
+    )
+    def test_ddl_default_schema_names_cursor_database(
+        self, schema, schema_translate_map, cursor_kwargs, expected_table, expected_location
+    ):
+        # The default location of a table mapped to None or left without a schema
+        # names the database of the engine's first connection, even when it
+        # differs from the URL database.
+        engine, calls = recording_engine(
+            query="s3_staging_dir=s3%3A%2F%2Fbucket%2Fpath%2F", cursor_kwargs=cursor_kwargs
+        )
+        table = Table("events", MetaData(schema=schema), Column("id", Integer))
+        with engine.connect().execution_options(schema_translate_map=schema_translate_map) as conn:
+            conn.execute(CreateTable(table))
+            conn.execute(DropTable(table))
+
+        (_, create, _), (_, drop, _) = calls
+        assert f"CREATE EXTERNAL TABLE {expected_table} (" in create
+        assert f"LOCATION 's3://bucket/path/{expected_location}/events/'" in create
+        assert drop.strip() == f"DROP TABLE {expected_table}"
+
+    def test_create_table_location_is_escaped(self):
+        table = Table(
+            "events",
+            MetaData(),
+            Column("id", Integer),
+            awsathena_location="s3://bucket/o'brien\\x%20y\t\n/",
+        )
+        assert r"LOCATION 's3://bucket/o\'brien\\x%20y\t\n/'" in executed_sql(CreateTable(table))
+
+    @pytest.mark.parametrize(
+        ("option", "clause"),
+        [
+            ("awsathena_serdeproperties", "WITH SERDEPROPERTIES"),
+            ("awsathena_tblproperties", "TBLPROPERTIES"),
+        ],
+    )
+    def test_create_table_dict_properties_are_escaped(self, option, clause):
+        table = Table(
+            "events",
+            MetaData(),
+            Column("id", Integer),
+            awsathena_location="s3://bucket/events/",
+            awsathena_row_format="SERDE 'org.apache.hadoop.hive.serde2.lazy.LazySimpleSerDe'",
+            **{option: {"it's %": "a\\b\t100%\n", "skip.header.line.count": 1}},
+        )
+        expected = "\n".join(
+            [
+                f"{clause} (",
+                "\t" + r"'it\'s %' = 'a\\b\t100%\n',",
+                "\t'skip.header.line.count' = '1'",
+                ")",
+            ]
+        )
+        assert expected in executed_sql(CreateTable(table))
+
+    def test_create_table_compression_is_escaped(self):
+        table = Table(
+            "events",
+            MetaData(),
+            Column("id", Integer),
+            awsathena_location="s3://bucket/events/",
+            awsathena_file_format="PARQUET",
+            awsathena_compression="it's\\%",
+        )
+        assert r"'parquet.compression' = 'it\'s\\%'" in executed_sql(CreateTable(table))
 
     def test_create_table_s3tables_catalog_omits_location(self):
         table = Table(
@@ -931,6 +1228,70 @@ class TestAthenaDDLCompiler:
         assert "LOCATION" not in ddl
 
     @pytest.mark.parametrize(
+        ("query", "env_s3_staging_dir", "schema", "expected"),
+        [
+            ("location=s3://bucket/base", None, None, "s3://bucket/base/shared/events/"),
+            (
+                "s3_staging_dir=s3://bucket/staging",
+                "s3://bucket/env/",
+                None,
+                "s3://bucket/staging/shared/events/",
+            ),
+            (
+                "location=s3://bucket/base&s3_staging_dir=s3://bucket/staging/",
+                None,
+                None,
+                "s3://bucket/base/shared/events/",
+            ),
+            ("work_group=wg", "s3://bucket/env", None, "s3://bucket/env/shared/events/"),
+            ("location=s3://bucket/base/", None, "other", "s3://bucket/base/other/events/"),
+        ],
+    )
+    def test_create_table_default_location(
+        self, monkeypatch, query, env_s3_staging_dir, schema, expected
+    ):
+        # Without awsathena_location, the location is <base>/<schema>/<table>/ in the
+        # database that the statement's cursor runs in. Before the engine connects,
+        # the base comes from the URL or the environment variable.
+        if env_s3_staging_dir is None:
+            monkeypatch.delenv("AWS_ATHENA_S3_STAGING_DIR", raising=False)
+        else:
+            monkeypatch.setenv("AWS_ATHENA_S3_STAGING_DIR", env_s3_staging_dir)
+        engine = create_engine(f"awsathena+rest://athena.us-west-2.amazonaws.com/shared?{query}")
+        table = Table("events", MetaData(schema=schema), Column("id", Integer))
+        ddl = str(CreateTable(table).compile(engine))
+        assert f"LOCATION '{expected}'" in ddl
+
+    @pytest.mark.parametrize(
+        ("query", "env_s3_staging_dir"),
+        [
+            ({"work_group": "wg"}, None),
+            ({"work_group": "wg", "s3_staging_dir": ""}, "s3://bucket/env/"),
+        ],
+        ids=["no_staging_dir", "empty_staging_dir"],
+    )
+    def test_create_table_without_base_location_raises(
+        self, monkeypatch, query, env_s3_staging_dir
+    ):
+        # An empty staging directory, which a URL object can give, disables the
+        # environment variable.
+        if env_s3_staging_dir is None:
+            monkeypatch.delenv("AWS_ATHENA_S3_STAGING_DIR", raising=False)
+        else:
+            monkeypatch.setenv("AWS_ATHENA_S3_STAGING_DIR", env_s3_staging_dir)
+        engine = create_engine(
+            URL.create(
+                "awsathena+rest",
+                host="athena.us-west-2.amazonaws.com",
+                database="shared",
+                query=query,
+            )
+        )
+        table = Table("events", MetaData(), Column("id", Integer))
+        with pytest.raises(exc.CompileError):
+            CreateTable(table).compile(engine)
+
+    @pytest.mark.parametrize(
         ("file_format", "expected"),
         [
             ("PARQUET", "'parquet.compression' = 'SNAPPY'"),
@@ -1019,6 +1380,177 @@ class TestAthenaDDLCompiler:
         ddl = str(CreateTable(table).compile(dialect=AthenaDialect()))
         assert expected in ddl
         assert ddl.count("compress") == 1
+
+    def test_create_table_compression_replaces_table_property(self):
+        # Reflection returns the compression both as an option and as a table property.
+        table = Table(
+            "tbl",
+            MetaData(schema="pyathena"),
+            Column("id", Integer),
+            awsathena_location="s3://bucket/path/to/",
+            awsathena_file_format="PARQUET",
+            awsathena_compression="SNAPPY",
+            awsathena_tblproperties={"parquet.compression": "GZIP", "classification": "parquet"},
+        )
+        ddl = str(CreateTable(table).compile(dialect=AthenaDialect()))
+        assert (
+            "TBLPROPERTIES (\n"
+            "\t'classification' = 'parquet',\n"
+            "\t'parquet.compression' = 'SNAPPY'\n"
+            ")"
+        ) in ddl
+
+    def _bucketed_ddl(self, table_kwargs, connect_opts, cluster=True):
+        """Compile CREATE TABLE for a table whose ``id`` column may be clustered."""
+        dialect = AthenaDialect()
+        dialect._connect_options = {"location": "s3://bucket/path/to/", **connect_opts}
+        table = Table(
+            "tbl",
+            MetaData(),
+            Column("id", Integer, awsathena_cluster=cluster),
+            **table_kwargs,
+        )
+        return str(CreateTable(table).compile(dialect=dialect))
+
+    @pytest.mark.parametrize(
+        ("table_kwargs", "connect_opts", "cluster", "expected"),
+        [
+            ({"awsathena_bucket_count": 4}, {}, True, ") INTO 4 BUCKETS\n"),
+            ({"awsathena_bucket_count": np.int64(4)}, {}, True, ") INTO 4 BUCKETS\n"),
+            # The number is rendered, not the value's own formatting.
+            ({"awsathena_bucket_count": _FormattedInt(4)}, {}, True, ") INTO 4 BUCKETS\n"),
+            # The URL gives the connection option as a string of digits.
+            ({}, {"bucket_count": "08"}, True, ") INTO 8 BUCKETS\n"),
+            # A table count is used without validating the connection's.
+            (
+                {"awsathena_bucket_count": 4},
+                {"bucket_count": "bad"},
+                True,
+                ") INTO 4 BUCKETS\n",
+            ),
+            # An empty option is unset, as for the other table options.
+            ({"awsathena_bucket_count": ""}, {"bucket_count": "8"}, True, ") INTO 8 BUCKETS\n"),
+            ({}, {"bucket_count": ""}, True, None),
+            # The count of a table without clustered columns is not used.
+            ({}, {"bucket_count": "not a number"}, False, None),
+        ],
+        ids=[
+            "table",
+            "numpy",
+            "int-subclass",
+            "connection",
+            "table-over-connection",
+            "empty-table",
+            "empty-connection",
+            "unclustered",
+        ],
+    )
+    def test_create_table_bucket_count(self, table_kwargs, connect_opts, cluster, expected):
+        ddl = self._bucketed_ddl(table_kwargs, connect_opts, cluster)
+        if expected is None:
+            assert "CLUSTERED BY" not in ddl
+        else:
+            assert expected in ddl
+
+    @pytest.mark.parametrize(
+        ("table_kwargs", "connect_opts", "option"),
+        [
+            ({"awsathena_bucket_count": "4 BUCKETS --"}, {}, "awsathena_bucket_count"),
+            # A count of zero is rejected instead of falling back to the connection's.
+            ({"awsathena_bucket_count": 0}, {"bucket_count": "8"}, "awsathena_bucket_count"),
+            ({"awsathena_bucket_count": True}, {}, "awsathena_bucket_count"),
+            ({"awsathena_bucket_count": 1.5}, {}, "awsathena_bucket_count"),
+            # str.isdigit() accepts it, but int() does not.
+            ({"awsathena_bucket_count": "\u00b2"}, {}, "awsathena_bucket_count"),
+            ({}, {"bucket_count": "4 BUCKETS --"}, "bucket_count"),
+        ],
+        ids=[
+            "table-text",
+            "table-zero",
+            "table-bool",
+            "table-float",
+            "table-superscript",
+            "connection-text",
+        ],
+    )
+    def test_create_table_rejects_invalid_bucket_count(self, table_kwargs, connect_opts, option):
+        with pytest.raises(exc.CompileError, match=rf"\b{option}\b"):
+            self._bucketed_ddl(table_kwargs, connect_opts)
+
+    def _iceberg_partition_table(self, transform, option=None, value=None):
+        """Build an Iceberg table whose ``id`` column is partitioned by a transform.
+
+        The transform argument option is left out when ``value`` is ``None``.
+        """
+        argument = {} if value is None else {f"awsathena_{option}": value}
+        return Table(
+            "tbl",
+            MetaData(),
+            Column(
+                "id",
+                Integer,
+                awsathena_partition=True,
+                awsathena_partition_transform=transform,
+                **argument,
+            ),
+            awsathena_location="s3://bucket/path/to/",
+            awsathena_tblproperties={"table_type": "ICEBERG"},
+        )
+
+    @pytest.mark.parametrize(
+        ("transform", "option", "value", "expected"),
+        [
+            ("bucket", "partition_transform_bucket_count", 16, "bucket(16, id)"),
+            ("bucket", "partition_transform_bucket_count", "016", "bucket(16, id)"),
+            ("BUCKET", "partition_transform_bucket_count", 16, "BUCKET(16, id)"),
+            ("truncate", "partition_transform_truncate_length", "04", "truncate(4, id)"),
+        ],
+        ids=["bucket-int", "bucket-string", "bucket-upper-case", "truncate"],
+    )
+    def test_create_iceberg_table_partition_transform_argument(
+        self, transform, option, value, expected
+    ):
+        table = self._iceberg_partition_table(transform, option, value)
+        ddl = str(CreateTable(table).compile(dialect=AthenaDialect()))
+        assert f"PARTITIONED BY (\n\t{expected}\n)" in ddl
+
+    @pytest.mark.parametrize(
+        ("transform", "option", "value"),
+        [
+            ("bucket", "partition_transform_bucket_count", "16) --"),
+            ("bucket", "partition_transform_bucket_count", None),
+            ("Bucket", "partition_transform_bucket_count", None),
+            ("truncate", "partition_transform_truncate_length", 0),
+        ],
+        ids=["bucket-text", "bucket-unset", "bucket-mixed-case-unset", "truncate-zero"],
+    )
+    def test_create_iceberg_table_rejects_invalid_partition_transform_argument(
+        self, transform, option, value
+    ):
+        # Before, an invalid argument was copied into the statement; a missing or
+        # zero one left the column out of PARTITIONED BY, or rendered the
+        # transform without its argument when it was not in lower case.
+        table = self._iceberg_partition_table(transform, option, value)
+        with pytest.raises(exc.CompileError, match=rf"\bawsathena_{option}\b"):
+            CreateTable(table).compile(dialect=AthenaDialect())
+
+    @pytest.mark.parametrize("transform", ["bukcet", "identity"])
+    def test_create_iceberg_table_rejects_unknown_partition_transform(self, transform):
+        # Before, the column was left out of PARTITIONED BY.
+        table = self._iceberg_partition_table(transform)
+        with pytest.raises(exc.CompileError, match=r"\bawsathena_partition_transform\b"):
+            CreateTable(table).compile(dialect=AthenaDialect())
+
+    def test_create_hive_table_ignores_partition_transform(self):
+        table = Table(
+            "tbl",
+            MetaData(),
+            Column("id", Integer),
+            Column("dt", Date, awsathena_partition=True, awsathena_partition_transform="bukcet"),
+            awsathena_location="s3://bucket/path/to/",
+        )
+        ddl = str(CreateTable(table).compile(dialect=AthenaDialect()))
+        assert "PARTITIONED BY (\n\tdt DATE\n)" in ddl
 
     def test_create_table_renders_hive_struct_syntax(self):
         ddl = self._ddl(

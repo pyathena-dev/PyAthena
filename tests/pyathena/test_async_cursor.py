@@ -6,18 +6,19 @@ from random import randint
 
 import pytest
 
+import pyathena
 from pyathena.async_cursor import AsyncCursor, AsyncDictCursor
 from pyathena.error import NotSupportedError, ProgrammingError
 from pyathena.model import AthenaQueryExecution
 from pyathena.result_set import AthenaDictResultSet, AthenaResultSet
 from tests import ENV
-from tests.pyathena.conftest import connect
 from tests.pyathena.util import (
     EVENT_TIMEOUT,
     answered_requests,
     assert_close_stops_waiting_futures,
     assert_closes_result_sets_after_close,
     assert_description_reads_only_metadata,
+    connect,
     csv_result_responses,
     placeholder_connection,
 )
@@ -29,15 +30,6 @@ class TestAsyncCursor:
         query_id, future = async_cursor.execute("SELECT * FROM many_rows LIMIT 20")
         result_set = future.result()
         assert len(result_set.fetchmany()) == 5
-
-    def test_arraysize_default(self, async_cursor):
-        assert async_cursor.arraysize == AthenaResultSet.DEFAULT_FETCH_SIZE
-
-    def test_invalid_arraysize(self, async_cursor):
-        with pytest.raises(ProgrammingError):
-            async_cursor.arraysize = 10000
-        with pytest.raises(ProgrammingError):
-            async_cursor.arraysize = -1
 
     def test_description(self, async_cursor):
         query_id, future = async_cursor.execute("SELECT 1 AS foobar FROM one_row")
@@ -128,6 +120,7 @@ class TestAsyncCursor:
             AthenaQueryExecution.STATE_CANCELLED,
         ]
 
+    @pytest.mark.usefixtures("aws_test_schema")
     def test_on_poll(self):
         """on_poll fires during async polling (issue #723 example)."""
         states = []
@@ -167,19 +160,24 @@ class TestAsyncCursor:
         assert result_set.fetchmany() == []
         assert result_set.fetchall() == []
 
+    @pytest.mark.usefixtures("offline_aws_config")
     def test_open_close(self):
-        with contextlib.closing(connect()) as conn, conn.cursor(AsyncCursor):
+        with (
+            contextlib.closing(placeholder_connection(pyathena.connect)) as conn,
+            conn.cursor(AsyncCursor),
+        ):
             pass
 
-    def test_no_ops(self):
-        conn = connect()
+    def test_no_ops(self, offline_connection):
+        conn = offline_connection
         cursor = conn.cursor(AsyncCursor)
         pytest.raises(NotSupportedError, lambda: cursor.executemany("SELECT * FROM one_row", []))
         cursor.close()
         conn.close()
 
-    def test_closed(self, async_cursor):
+    def test_closed(self, offline_connection):
         """GH-1207: a closed cursor rejects operations."""
+        async_cursor = offline_connection.cursor(AsyncCursor)
         async_cursor.close()
 
         with pytest.raises(ProgrammingError):

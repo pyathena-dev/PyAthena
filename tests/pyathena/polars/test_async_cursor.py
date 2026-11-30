@@ -11,10 +11,8 @@ import pytest
 from pyathena.error import NotSupportedError, ProgrammingError
 from pyathena.model import AthenaQueryExecution
 from pyathena.polars.async_cursor import AsyncPolarsCursor
-from pyathena.result_set import AthenaResultSet
 from pyathena.util import RetryConfig
 from tests import ENV
-from tests.pyathena.conftest import connect
 from tests.pyathena.util import (
     assert_close_stops_waiting_futures,
     assert_closes_result_sets_after_close,
@@ -33,15 +31,6 @@ class TestAsyncPolarsCursor:
         query_id, future = async_polars_cursor.execute("SELECT * FROM many_rows LIMIT 20")
         result_set = future.result()
         assert len(result_set.fetchmany()) == 5
-
-    def test_arraysize_default(self, async_polars_cursor):
-        assert async_polars_cursor.arraysize == AthenaResultSet.DEFAULT_FETCH_SIZE
-
-    def test_invalid_arraysize(self, async_polars_cursor):
-        async_polars_cursor.arraysize = 10000
-        assert async_polars_cursor.arraysize == 10000
-        with pytest.raises(ProgrammingError):
-            async_polars_cursor.arraysize = -1
 
     @pytest.mark.parametrize(
         "async_polars_cursor",
@@ -242,8 +231,8 @@ class TestAsyncPolarsCursor:
         assert result_set.fetchmany() == []
         assert result_set.fetchall() == []
 
-    def test_no_ops(self):
-        conn = connect()
+    def test_no_ops(self, offline_connection):
+        conn = offline_connection
         cursor = conn.cursor(AsyncPolarsCursor)
         pytest.raises(NotSupportedError, lambda: cursor.executemany("SELECT * FROM one_row", []))
         cursor.close()
@@ -316,7 +305,7 @@ class TestAsyncPolarsCursor:
                 retry_config=RetryConfig(),
                 **cursor_kwargs,
             ) as cursor,
-            patch.object(AsyncPolarsCursor, "_execute", return_value="query_id"),
+            patch.object(AsyncPolarsCursor, "_execute_query", return_value="query_id"),
             patch.object(AsyncPolarsCursor, "_poll", return_value=query_execution),
             patch.object(cursor, "_result_set_class") as result_set_class,
         ):
@@ -339,8 +328,9 @@ class TestAsyncPolarsCursor:
         """GH-1281: description() reads only the metadata of a CSV result (no AWS)."""
         assert_description_reads_only_metadata(AsyncPolarsCursor)
 
-    def test_closed(self, async_polars_cursor):
+    def test_closed(self, offline_connection):
         """GH-1207: a closed cursor rejects execute()."""
+        async_polars_cursor = offline_connection.cursor(AsyncPolarsCursor)
         async_polars_cursor.close()
 
         with pytest.raises(ProgrammingError):

@@ -9,7 +9,6 @@
 
 from __future__ import annotations
 
-import contextlib
 import enum
 import threading
 from collections.abc import Callable, Iterator, Mapping, Sequence
@@ -17,6 +16,7 @@ from concurrent.futures import CancelledError, Future, wait
 from typing import Any, BinaryIO, TypeVar, cast
 
 from pyathena.filesystem.s3_core import S3Core
+from pyathena.filesystem.s3_errors import S3ClientError
 from pyathena.filesystem.s3_executor import S3Executor
 from pyathena.filesystem.s3_object import (
     S3CompleteMultipartUpload,
@@ -25,7 +25,7 @@ from pyathena.filesystem.s3_object import (
     S3PutObject,
 )
 from pyathena.filesystem.s3_path import S3Path
-from pyathena.util import stop_retries_on
+from pyathena.filesystem.s3_retry import raise_if_stopped, stop_retries_on, unstoppable_retries
 
 T = TypeVar("T")
 
@@ -68,20 +68,20 @@ class S3MultipartWriter:
             raise ValueError(f"The path has no key: {path.uri}.")
         if path.version_id:
             raise ValueError(f"Cannot write to a version: {path.uri}.")
-        if (
-            not core.MULTIPART_UPLOAD_MIN_PART_SIZE
-            <= block_size
-            <= core.MULTIPART_UPLOAD_MAX_PART_SIZE
-        ):
-            raise ValueError("block_size must be between the minimum and maximum part sizes.")
-        self._core = core
+        core.check_block_size(block_size)
+        # The inherited parameters are the request_kwargs of the core that
+        # sends the requests, so that they yield to the fields of a request.
+        self._core = (
+            core.with_request_kwargs({**core.request_kwargs, **request_kwargs})
+            if request_kwargs
+            else core
+        )
         self._path = path
         self._block_size = block_size
-        self._request_kwargs = dict(request_kwargs or {})
         self.upload: S3MultipartUpload | None = None
 
     def _params(self, method: str, params: Mapping[str, Any]) -> dict[str, Any]:
-        return self._core.operation_params(method, {**self._request_kwargs, **params})
+        return self._core.operation_params(method, params)
 
     def _require_upload(self) -> S3MultipartUpload:
         if self.upload is None:
@@ -119,7 +119,7 @@ class S3MultipartWriter:
         """Plan numbered parts from the stream's current position to EOF.
 
         A short trailing block is merged into the preceding block, splitting
-        the result in half if it reaches the maximum part size. This keeps
+        the result in half if it exceeds the maximum part size. This keeps
         every part large enough for later writes, unless the entire stream
         is shorter than the minimum part size and must be the final part.
         Reads are bounded by the block size; the stream is not rewound.
@@ -143,7 +143,7 @@ class S3MultipartWriter:
             next_data = self._read_block(stream)
             if 0 < len(next_data) < self._core.MULTIPART_UPLOAD_MIN_PART_SIZE:
                 merged = data + next_data
-                if len(merged) < self._core.MULTIPART_UPLOAD_MAX_PART_SIZE:
+                if len(merged) <= self._core.MULTIPART_UPLOAD_MAX_PART_SIZE:
                     bodies = [merged]
                 else:
                     split = len(merged) // 2
@@ -341,7 +341,8 @@ class _S3WriteSession:
     from an existing object. The session sends the requests, on the executor
     for the creation and the parts, and in the calling thread for the
     completion and the abort, so that those also work after the executor is
-    shut down. It owns its :class:`S3MultipartWriter`.
+    shut down. It owns its upload, and plans the parts with an
+    :class:`S3MultipartWriter`.
 
     The caller buffers the data, plans the parts with :meth:`iter_parts` and
     :meth:`iter_copy_parts`, and submits them from one thread, after the
@@ -375,13 +376,14 @@ class _S3WriteSession:
             max_workers: The number of part requests in flight after which
                 :meth:`ready` waits for one of them to finish.
             request_kwargs: Parameters inherited by each request that accepts
-                them. The mapping is read when each request is sent, so later
-                changes to it apply to the requests that follow.
-            prepared_params: The parameters of the requests of some
+                them, which the core adds under the fields of the request
+                (see :meth:`S3Core.with_request_kwargs`). The mapping is read
+                when each request is sent, so later changes to it apply to
+                the requests that follow.
+            prepared_params: The explicit parameters of the requests of some
                 operations, by client method name, such as
-                ``create_multipart_upload``. They are sent as given, instead
-                of those selected from ``request_kwargs``, so that botocore
-                rejects one that the operation does not accept.
+                ``create_multipart_upload``. They are sent as given, so that
+                botocore rejects one that the operation does not accept.
 
         Raises:
             ValueError: If the destination, the block size, or
@@ -397,9 +399,9 @@ class _S3WriteSession:
             request_kwargs if request_kwargs is not None else {}
         )
         self._prepared_params = dict(prepared_params or {})
-        # The requests pass the parameters themselves, as the writer would
-        # copy the mapping that they are read from.
+        # Plans the parts; the session sends the requests itself.
         self._writer = S3MultipartWriter(core, path, block_size=block_size)
+        self._upload: S3MultipartUpload | None = None
         self._lock = threading.Lock()
         # Notified whenever a request settles or the state changes.
         self._changed = threading.Condition(self._lock)
@@ -428,6 +430,11 @@ class _S3WriteSession:
         self._reservation: _S3WriteState | None = None
         # Set by begin_abort() until abort() takes over the abort that it began.
         self._abort_pending = False
+        # The commit requests that have started to be sent.
+        self._commit_attempts = 0
+        # The thread of the abort() call that is aborting the upload, until
+        # that call records its outcome.
+        self._abort_owner: threading.Thread | None = None
 
     @property
     def state(self) -> _S3WriteState:
@@ -442,7 +449,22 @@ class _S3WriteSession:
     @property
     def upload(self) -> S3MultipartUpload | None:
         """The multipart upload, from its creation until it is aborted."""
-        return self._writer.upload
+        return self._upload
+
+    @property
+    def commit_attempts(self) -> int:
+        """The number of the commit requests that have started to be sent.
+
+        A request is the PutObject of :meth:`put` or the
+        CompleteMultipartUpload of :meth:`complete`, counted right before the
+        call that sends it, whatever its outcome: a failed or interrupted
+        request may still have committed the write, and one that botocore
+        rejects before sending it is counted too. A commit that is refused,
+        stopped, or ended by a failed part before its request is not
+        counted, nor one that returns the result of an earlier successful
+        commit.
+        """
+        return self._commit_attempts
 
     @property
     def completed_parts(self) -> tuple[S3MultipartUploadPart, ...]:
@@ -485,7 +507,10 @@ class _S3WriteSession:
 
         Raises:
             S3MultipartStateError: If a request has already been sent.
+            concurrent.futures.CancelledError: If an enclosing stop scope has
+                been stopped (see :func:`~pyathena.filesystem.s3_retry.raise_if_stopped`).
         """
+        raise_if_stopped(f"create a multipart upload to {self._path.uri}")
         creation: Future[S3MultipartUpload] = Future()
         creation.add_done_callback(self._on_created)
         with self._lock:
@@ -500,8 +525,10 @@ class _S3WriteSession:
                 )
         except BaseException as e:
             # Recorded before the cancellation, which would record its own.
-            with self._update():
+            with self._lock:
                 self._fail(e, raised=True)
+                waiters = self._publish()
+            self._notify(waiters)
             # A creation that was not scheduled never runs.
             creation.cancel()
             raise
@@ -537,9 +564,17 @@ class _S3WriteSession:
         """Block until another part may be submitted; see :meth:`ready`.
 
         The requests are checked again every second, in case the done callback
-        of one was stopped before it resolved the wait.
+        of one was stopped before it resolved the wait, and so are the
+        enclosing stop scopes, so that a stopped write does not wait for a
+        queued request to start only to refuse it.
+
+        Raises:
+            concurrent.futures.CancelledError: If an enclosing stop scope has
+                been stopped (see
+                :func:`~pyathena.filesystem.s3_retry.raise_if_stopped`).
         """
         while True:
+            raise_if_stopped(f"wait for the requests of the multipart upload to {self._path.uri}")
             waiter = self.ready()
             try:
                 waiter.result(_RECHECK_INTERVAL)
@@ -579,7 +614,7 @@ class _S3WriteSession:
             ValueError: If the part number is not the next one.
         """
         self._submit(
-            self._writer.upload_part,
+            "upload_part",
             part_number=part_number,
             body=body,
             **self._params("upload_part"),
@@ -603,7 +638,7 @@ class _S3WriteSession:
             ValueError: If the part number is not the next one.
         """
         self._submit(
-            self._writer.upload_part_copy,
+            "upload_part_copy",
             part_number=part_number,
             source=source,
             range_=range_,
@@ -625,11 +660,11 @@ class _S3WriteSession:
         Raises:
             S3MultipartStateError: If the write started a multipart upload,
                 failed, or has been discarded.
+            concurrent.futures.CancelledError: If an enclosing stop scope has
+                been stopped before the request (see
+                :func:`~pyathena.filesystem.s3_retry.raise_if_stopped`); the write fails then.
         """
-        return self._commit(
-            _S3WriteState.IDLE,
-            lambda: self._core.put_object(self._path, body, **self._params("put_object")),
-        )
+        return self._commit(_S3WriteState.IDLE, lambda: self._put_object(body))
 
     def complete(self) -> S3CompleteMultipartUpload:
         """Commit the write by completing its multipart upload.
@@ -648,6 +683,9 @@ class _S3WriteSession:
                 raised yet, or the failure of the completion.
             S3MultipartStateError: If no upload is active, or the write failed
                 earlier or has been discarded.
+            concurrent.futures.CancelledError: If an enclosing stop scope has
+                been stopped before the request (see
+                :func:`~pyathena.filesystem.s3_retry.raise_if_stopped`); the write fails then.
         """
         return self._commit(_S3WriteState.ACTIVE, self._complete_parts)
 
@@ -685,19 +723,22 @@ class _S3WriteSession:
         nothing if no commit is reserved, or once :meth:`put` or
         :meth:`complete` has taken the reservation, whose commit runs on.
         """
-        with self._update():
-            if self._state is not _S3WriteState.COMPLETING or self._reservation is None:
-                return
-            # Failed first, so that an interrupt in between never leaves a
-            # COMPLETING state without its reservation, which abort() leaves
-            # to a commit that nothing sends.
-            self._fail(
-                S3MultipartStateError(
-                    f"The commit of the write to {self._path.uri} was withdrawn."
-                ),
-                raised=True,
-            )
-            self._reservation = None
+        with self._lock:
+            if self._state is _S3WriteState.COMPLETING and self._reservation is not None:
+                # Failed first, so that an interrupt in between never leaves
+                # a COMPLETING state without its reservation, which abort()
+                # leaves to a commit that nothing sends.
+                self._fail(
+                    S3MultipartStateError(
+                        f"The commit of the write to {self._path.uri} was withdrawn."
+                    ),
+                    raised=True,
+                )
+                self._reservation = None
+            # Also without a reservation, for a call that an interrupt kept
+            # from notifying the waits of the withdrawal.
+            waiters = self._publish()
+        self._notify(waiters)
 
     def begin_abort(self) -> bool:
         """Begin discarding the write without blocking.
@@ -739,22 +780,40 @@ class _S3WriteSession:
         cancelled, and the running ones make no further attempt and are
         waited for first, since a part that is still uploading when the
         upload is aborted may be stored after it. The retries of the abort
-        request itself are not stopped. While a running creation is waited
-        for, KeyboardInterrupts are suppressed, so that its upload is
-        recovered and aborted. Does nothing if the write is being or has been
-        committed, or has been discarded; another call that is aborting the
-        upload is waited for. Finishes an abort begun by :meth:`begin_abort`.
+        request itself are not stopped. An abort answered with
+        ``NoSuchUpload`` finds the upload gone, such as after a completion
+        that took effect although it failed, and discards the write. An
+        interrupt while a running creation is waited for does not stop the
+        wait, so that the upload is recovered and aborted; it is raised once
+        the upload is aborted. Does nothing if the write is being or has been
+        committed, or has been discarded. Another call that is aborting the
+        upload is waited for, unless a second interrupt may have ended that
+        call before it recorded its outcome; interrupts reach the main thread
+        only. This call takes the abort over from a call in the calling
+        thread or in a thread that has ended. In another thread, it returns
+        without waiting for a call in the main thread, which finishes the
+        abort, or, if an interrupt ended it, leaves the upload to a later
+        call there. Finishes an abort begun by :meth:`begin_abort`.
 
         Raises:
             BaseException: The failure of the abort request, or an interrupt
                 of the wait for the parts. The upload is then kept, and a later
                 call retries the abort.
+            KeyboardInterrupt: The first interrupt of the wait for the
+                creation, once the upload is aborted.
         """
         owned = False
+        interrupt: KeyboardInterrupt | None = None
         try:
             with self._lock:
                 while self._state is _S3WriteState.ABORTING and not self._abort_pending:
-                    self._changed.wait()
+                    owner = self._abort_owner
+                    if owner is None or owner is threading.current_thread() or not owner.is_alive():
+                        # Not inside the call, which has ended.
+                        break
+                    if owner is threading.main_thread():
+                        return
+                    self._changed.wait(_RECHECK_INTERVAL)
                 if self._state in (
                     _S3WriteState.COMPLETING,
                     _S3WriteState.COMPLETED,
@@ -769,69 +828,98 @@ class _S3WriteSession:
                 # a later abort() would wait for.
                 owned = True
                 self._abort_pending = False
+                self._abort_owner = threading.current_thread()
                 self._state = _S3WriteState.ABORTING
                 waiters = self._take_waiters()
             self._notify(waiters)
             # Again after begin_abort(), which an interrupt may have stopped.
             self._stop_requests()
-            self._settle_creation()
+            interrupt = self._settle_creation()
             with self._lock:
                 self._consume_finished()
                 while self._requests:
                     self._changed.wait(_RECHECK_INTERVAL)
                     self._consume_finished()
-            self._writer.abort(**self._params("abort_multipart_upload"))
-            with self._update():
-                self._state = _S3WriteState.ABORTED
-                # A discarded write reports its state, not a failure that it
-                # was discarded after.
-                self._failure = None
-                self._parts.clear()
+            try:
+                if self._upload is not None:
+                    self._request_core().abort_multipart_upload(
+                        self._upload, **self._params("abort_multipart_upload")
+                    )
+            except FileNotFoundError as e:
+                if not S3ClientError.is_no_such_upload(e):
+                    raise
+            # Cleared after a successful abort, or after S3 reported that the
+            # upload no longer exists; a failed abort retains it to retry.
+            self._upload = None
+            self._end_abort(_S3WriteState.ABORTED)
         except BaseException:
             if owned:
-                with self._update():
-                    self._state = _S3WriteState.ABORT_FAILED
+                self._end_abort(_S3WriteState.ABORT_FAILED)
+            # A failed abort raises its failure, which stops the caller as
+            # the interrupt would, and which the callers log with the upload.
             raise
+        if interrupt is not None:
+            raise interrupt
 
     def _params(self, method: str) -> dict[str, Any]:
-        """Select the parameters of a request of an S3 operation.
+        """Return the explicit parameters of a request of an S3 operation.
 
         Args:
             method: The name of the client method, such as ``upload_part``.
 
         Returns:
-            The prepared parameters of the operation, if any, else the
-            inherited parameters that it accepts.
+            The prepared parameters of the operation, sent as given, or none.
         """
-        prepared = self._prepared_params.get(method)
-        if prepared is not None:
-            return dict(prepared)
-        return self._core.operation_params(method, self._request_kwargs)
+        return dict(self._prepared_params.get(method) or {})
 
-    def _initiate(self, params: Mapping[str, Any]) -> S3MultipartUpload:
-        """Create the multipart upload; the request of the creation.
-
-        Sent through the core, as the writer would select the parameters
-        again and drop the prepared ones that the operation does not accept.
-
-        Args:
-            params: The parameters of the request, sent as given.
+    def _request_core(self) -> S3Core:
+        """Return the core that sends a request with the inherited parameters as they are now.
 
         Returns:
-            The upload, stored in the writer before this method returns, as
-            :meth:`S3MultipartWriter.initiate` stores it.
+            The core, with the inherited parameters added to its
+            ``request_kwargs``, so that they yield to the fields of the
+            request, or the core itself if there are none.
         """
-        self._writer.upload = self._core.create_multipart_upload(self._path, **params)
-        return self._writer.upload
+        if not self._request_kwargs:
+            return self._core
+        return self._core.with_request_kwargs({**self._core.request_kwargs, **self._request_kwargs})
 
-    def _submit(self, fn: Callable[..., S3MultipartUploadPart], **kwargs: Any) -> None:
+    def _initiate(self, params: Mapping[str, Any]) -> S3MultipartUpload:
+        """Create the multipart upload unless the write has been stopped meanwhile.
+
+        A creation that waited behind other requests of the executor checks
+        the stop scopes of its context, as :meth:`_send_part` does.
+
+        Args:
+            params: The explicit parameters of the request, sent as given.
+
+        Returns:
+            The upload, stored in the session before this method returns, so
+            that a caller can recover it after an interrupted wait.
+
+        Raises:
+            concurrent.futures.CancelledError: If an enclosing stop scope has
+                been stopped.
+        """
+        raise_if_stopped(f"create a multipart upload to {self._path.uri}")
+        self._upload = self._request_core().create_multipart_upload(self._path, **params)
+        return self._upload
+
+    def _submit(self, method: str, **kwargs: Any) -> None:
         """Track a part request and schedule it.
 
         Args:
-            fn: The writer method that sends the request.
+            method: The name of the core method that sends the request (see
+                :meth:`_send_part`).
             **kwargs: The arguments of the method, whose ``part_number`` must
                 be the next one.
+
+        Raises:
+            concurrent.futures.CancelledError: If an enclosing stop scope has
+                been stopped, before the request is tracked, so that nothing
+                waits for a request that never runs.
         """
+        raise_if_stopped(f"upload part {kwargs['part_number']} to {self._path.uri}")
         request: Future[S3MultipartUploadPart] = Future()
         # Added first, so that a cancellation of the tracked request always
         # stops tracking it.
@@ -853,15 +941,60 @@ class _S3WriteSession:
             self._next_part_number += 1
         try:
             with stop_retries_on(self._stop):
-                self._executor.submit_to(request, fn, **kwargs)
+                self._executor.submit_to(request, self._send_part, method, **kwargs)
         except BaseException as e:
             # Recorded before the cancellation, which would record its own.
-            with self._update():
+            with self._lock:
                 self._fail(e, raised=True)
+                waiters = self._publish()
+            self._notify(waiters)
             # A request that was not scheduled never runs. A started one is
             # tracked until it settles.
             request.cancel()
             raise
+
+    def _send_part(self, method: str, **kwargs: Any) -> S3MultipartUploadPart:
+        """Send a part request unless the write has been stopped meanwhile.
+
+        A part that waited behind other requests of the executor checks the
+        stop scopes of its context, which :meth:`_submit` copied, when it
+        starts: the retry stop does not cover the first attempt.
+
+        Args:
+            method: The name of the core method that sends the request, such
+                as ``upload_part``, which is given the upload. It is sent
+                through :meth:`_request_core` as it is when the request runs.
+            **kwargs: The arguments of the method.
+
+        Returns:
+            The uploaded part.
+
+        Raises:
+            concurrent.futures.CancelledError: If an enclosing stop scope has
+                been stopped.
+        """
+        raise_if_stopped(f"upload part {kwargs['part_number']} to {self._path.uri}")
+        self._writer._check_part_number(kwargs["part_number"])
+        # The upload is read when the request runs, after the creation set it.
+        send = getattr(self._request_core(), method)
+        return cast(S3MultipartUploadPart, send(upload=self._upload, **kwargs))
+
+    def _put_object(self, body: bytes | None) -> S3PutObject:
+        """Send the PutObject request of :meth:`put` unless the write has been stopped.
+
+        Args:
+            body: The data of the object, or None for an empty object.
+
+        Returns:
+            The result of the request.
+
+        Raises:
+            concurrent.futures.CancelledError: If an enclosing stop scope has
+                been stopped.
+        """
+        raise_if_stopped(f"put {self._path.uri}")
+        self._commit_attempts += 1
+        return self._request_core().put_object(self._path, body, **self._params("put_object"))
 
     def _commit(self, state: _S3WriteState, send: Callable[[], T]) -> T:
         """Reserve the commit, send its request, and record the outcome.
@@ -893,19 +1026,28 @@ class _S3WriteSession:
                     reserved = True
                     self._state = _S3WriteState.COMPLETING
             result = send()
-            with self._update():
+            with self._lock:
                 # The result first, as the state publishes it.
                 self._result = cast(S3PutObject | S3CompleteMultipartUpload, result)
                 self._state = _S3WriteState.COMPLETED
+                waiters = self._publish()
+            self._notify(waiters)
         except BaseException as e:
             if reserved and self._state is not _S3WriteState.COMPLETED:
-                with self._update():
+                with self._lock:
                     self._fail(e, raised=True)
+                    waiters = self._publish()
+                self._notify(waiters)
             raise
         return result
 
     def _complete_parts(self) -> S3CompleteMultipartUpload:
         """Complete the upload once its part requests have settled.
+
+        A stop of an enclosing stop scope before the request raises instead
+        of sending it; once it has been sent, the request keeps its retries,
+        since a completion that fails would leave the upload to be aborted
+        with all of its parts.
 
         Returns:
             The result of the completion.
@@ -918,6 +1060,9 @@ class _S3WriteSession:
         with self._lock:
             self._consume_finished()
             while self._requests and self._failure_summary is None:
+                # Also every second, so that a stopped write does not wait
+                # for a queued request to start only to refuse it.
+                raise_if_stopped(f"complete the multipart upload to {self._path.uri}")
                 self._changed.wait(_RECHECK_INTERVAL)
                 self._consume_finished()
             self._refuse_unless(_S3WriteState.COMPLETING, operation="commit")
@@ -927,7 +1072,17 @@ class _S3WriteSession:
             # invariant that no part is completed without its data.
             missing = sorted(set(range(1, self._next_part_number)) - set(self._parts))
             raise RuntimeError(f"The parts {missing} of {self._path.uri} have not been uploaded.")
-        return self._writer.complete(parts, **self._params("complete_multipart_upload"))
+        # After the wait for the parts, which a stop may end, and inside the
+        # commit, so that a stopped completion leaves the write failed for
+        # the caller to abort.
+        raise_if_stopped(f"complete the multipart upload to {self._path.uri}")
+        self._commit_attempts += 1
+        with unstoppable_retries():
+            return self._request_core().complete_multipart_upload(
+                cast(S3MultipartUpload, self._upload),
+                parts,
+                **self._params("complete_multipart_upload"),
+            )
 
     def _on_created(self, creation: Future[S3MultipartUpload]) -> None:
         """Consume the finished creation; the done callback of its future.
@@ -935,8 +1090,10 @@ class _S3WriteSession:
         Args:
             creation: The finished future of the creation.
         """
-        with self._update():
+        with self._lock:
             self._consume_creation(creation)
+            waiters = self._publish()
+        self._notify(waiters)
 
     def _on_part_done(self, request: Future[S3MultipartUploadPart]) -> None:
         """Consume a finished part request; the done callback of its future.
@@ -944,8 +1101,10 @@ class _S3WriteSession:
         Args:
             request: The finished future of the part request.
         """
-        with self._update():
+        with self._lock:
             self._consume(request)
+            waiters = self._publish()
+        self._notify(waiters)
 
     def _consume_finished(self) -> None:
         """Consume the requests that have finished; called with the lock held.
@@ -1029,21 +1188,21 @@ class _S3WriteSession:
         if self._state in _WRITABLE_STATES or (raised and self._state is _S3WriteState.COMPLETING):
             self._state = _S3WriteState.FAILED
 
-    @contextlib.contextmanager
-    def _update(self) -> Iterator[None]:
-        """Change the session with the lock held, and notify the waits.
+    def _publish(self) -> list[Future[None]]:
+        """Notify the waits of a change; called with the lock held.
 
-        The waiters of :meth:`ready` are resolved after the lock is released,
-        as their callbacks run in this thread.
+        Every change takes the lock with a ``with`` statement of the lock
+        itself, which CPython releases whatever interrupts it, and calls this
+        before it releases the lock. A context manager whose generator held
+        the lock across its ``yield`` would keep the lock held, by the
+        suspended generator, after an interrupt as it handed the lock over.
 
-        Yields:
-            Nothing; the body changes the session.
+        Returns:
+            The waiters of :meth:`ready` to resolve with :meth:`_notify` once
+            the lock is released, as their callbacks run in this thread.
         """
-        with self._lock:
-            yield
-            self._changed.notify_all()
-            waiters = self._take_waiters()
-        self._notify(waiters)
+        self._changed.notify_all()
+        return self._take_waiters()
 
     def _refuse_unless(self, *states: _S3WriteState, operation: str) -> None:
         """Raise unless the write is in one of the states without a failure.
@@ -1074,21 +1233,49 @@ class _S3WriteSession:
         finally:
             error = None
 
-    def _settle_creation(self) -> None:
+    def _settle_creation(self) -> KeyboardInterrupt | None:
         """Cancel the creation, or wait for a running one to finish.
 
-        KeyboardInterrupts are suppressed while waiting, so that an upload
-        that the creation still creates is recovered for the abort.
+        An interrupt does not stop the wait, so that an upload that the
+        creation still creates is recovered for the abort.
+
+        Returns:
+            The first interrupt of the wait, if any, for the caller to raise
+            once the abort has ended.
         """
         with self._lock:
             creation = self._creation
         if creation is None or creation.cancel():
-            return
-        while not creation.done():
+            return None
+        interrupt: KeyboardInterrupt | None = None
+        while True:
             try:
+                # Checked inside the handler, so that an interrupt as the
+                # check returns does not end the wait.
+                if creation.done():
+                    return interrupt
                 wait([creation])
-            except KeyboardInterrupt:
-                continue
+            except KeyboardInterrupt as e:
+                if interrupt is None:
+                    interrupt = e
+
+    def _end_abort(self, state: _S3WriteState) -> None:
+        """Record the outcome of the abort that this call owns, and notify the waits.
+
+        Args:
+            state: ABORTED, or ABORT_FAILED for an abort that failed or was
+                interrupted.
+        """
+        with self._lock:
+            self._state = state
+            self._abort_owner = None
+            if state is _S3WriteState.ABORTED:
+                # A discarded write reports its state, not a failure that it
+                # was discarded after.
+                self._failure = None
+                self._parts.clear()
+            waiters = self._publish()
+        self._notify(waiters)
 
     def _stop_requests(self) -> None:
         """Cancel the requests that have not started, and stop the retries of the others.
@@ -1120,13 +1307,16 @@ class _S3WriteSession:
             A future whose result is None.
         """
         waiter: Future[None] = Future()
-        with self._update():
+        with self._lock:
             self._consume_finished()
             self._drop_cancelled_waiters()
-            if not self._is_ready(limit):
+            ready = self._is_ready(limit)
+            if not ready:
                 self._waiters.append((waiter, limit))
-                return waiter
-        waiter.set_result(None)
+            waiters = self._publish()
+        self._notify(waiters)
+        if ready:
+            waiter.set_result(None)
         return waiter
 
     def _is_ready(self, limit: int) -> bool:

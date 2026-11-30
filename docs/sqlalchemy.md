@@ -2,8 +2,8 @@
 
 # SQLAlchemy
 
-Install SQLAlchemy with `pip install "SQLAlchemy>=2.0.0"` or `pip install PyAthena[sqlalchemy]`.
-Supported SQLAlchemy is 2.0.0 or higher.
+Install SQLAlchemy with `pip install "SQLAlchemy>=2.0.52"` or `pip install PyAthena[sqlalchemy]`.
+Supported SQLAlchemy is 2.0.52 or higher.
 
 For async support (`create_async_engine`), install with `pip install PyAthena[aiosqlalchemy]`.
 
@@ -72,15 +72,22 @@ async with engine.connect() as connection:
     )
 ```
 
+(reflection-and-identifiers)=
+
 ## Reflection and identifiers
 
 The dialect reflects schemas, tables, views, columns, comments, and Athena table options.
+Without an explicit schema, reflection reads the database that statements run in: the cursor's `schema_name` (which `cursor_kwargs` can override), or `default` when that is not set.
+This database is also the dialect's default schema (`Inspector.default_schema_name`), which the dialect reads from the connection that initializes it, normally the engine's first connection.
+Later connections that run in another database do not change it, and neither does a connection that fails to initialize the dialect.
+A `schema_translate_map` value of `None` qualifies tables with this name.
 Athena does not support primary key, foreign key, unique, or index constraints.
 Its `CREATE TABLE` syntax does not enforce `nullable=False`, and reflected columns report `nullable=True` and `autoincrement=False`.
 Iceberg strings do not preserve `CHAR` or `VARCHAR` length constraints; `CHAR` is not a supported Iceberg type.
 See the [Iceberg data type documentation](https://docs.aws.amazon.com/athena/latest/ug/querying-iceberg-supported-data-types.html).
 Hive preserves explicit `CHAR(n)` and `VARCHAR(n)` lengths; SQLAlchemy's generic `String` compiles to unbounded `STRING`.
-Table comments returned by Athena metadata can have whitespace and line breaks normalized.
+Athena stores a run of spaces in a table comment or a table or SerDe property value as one space.
+The dialect writes a carriage return, a line feed, and a tab in a table comment or in a property given in a dict as `\r`, `\n`, and `\t`, which Athena stores as given; a blank line written with raw line breaks in a table comment, as other tools may write it, is stored as one space.
 Glue rejects line breaks in Hive column comments.
 On Athena engine version 3, Athena does not persist the table-level `COMMENT` when creating an Iceberg table, so its reflected table comment is `None`; column comments are preserved. On Athena DuckDB, the dialect sets the table comment with a separate statement, which Iceberg tables keep.
 
@@ -176,6 +183,9 @@ select(cast(events.c.created_at, AthenaTimestamp(precision=3)))
 
 Column definitions in `CREATE TABLE` render `TIMESTAMP` for `DateTime` and for `AthenaTimestamp` whatever its precision.
 
+The dialect reads `schema_name`, `s3_staging_dir`, `catalog_name`, and `cursor_kwargs` from the connection that initializes it, normally the engine's first connection.
+A connection that `creator=`, `pool=`, or a `do_connect` event handler returns must expose them, as a PyAthena connection does; otherwise initializing the dialect with it raises `AttributeError`.
+
 ## Dialect & driver
 
 ### Sync
@@ -201,6 +211,12 @@ Requires `pip install PyAthena[aiosqlalchemy]`.
 | `awsathena` | `aiopolars` | `awsathena+aiopolars` | {ref}`polars-cursor` (async) |
 | `awsathena` | `aios3fs`   | `awsathena+aios3fs`   | {ref}`s3fs-cursor` (async)   |
 
+### Parameter style
+
+Every dialect compiles statements with `pyformat` placeholders and runs statements passed to a SQLAlchemy connection's `execute()` or `exec_driver_sql()` with the `pyformat` parameter style, whatever `pyathena.paramstyle` is.
+Pass `exec_driver_sql()` parameters as a dict, or a list of dicts for several executions, for `%(name)s` placeholders.
+The cursor renders the bound values into the statement; they are not sent as Athena execution parameters.
+
 ## Dialect options
 
 ### Table options
@@ -209,6 +225,15 @@ location
 : Type: `str`
 
   Description: Specifies the location of the underlying data in the Amazon S3 from which the table is created.
+
+  Without this option, the location is `<base>/<schema>/<table>/`.
+  `<base>` is the `location` connection option or, when that option is not set, the dialect's `default_s3_staging_dir`.
+  Once the dialect is initialized, `default_s3_staging_dir` is the S3 staging directory of the connection that initialized it, which the connection's `cursor_kwargs` override; a PyAthena connection created without `s3_staging_dir` read `AWS_ATHENA_S3_STAGING_DIR` when it was created.
+  This includes a connection that `creator=`, `pool=`, or a `do_connect` event handler returns.
+  Before the dialect is initialized, it comes from the `s3_staging_dir` option of the connection string, otherwise the `AWS_ATHENA_S3_STAGING_DIR` environment variable when the statement is compiled.
+  `<schema>` is the table's schema after the connection's `schema_translate_map` execution option is applied; for a table left without one, or mapped to `None`, it is the default schema described in [Reflection and identifiers](#reflection-and-identifiers).
+  Before the dialect is initialized, a table left without a schema uses the `schema_name` query parameter of the connection string, otherwise its database, or `default` when neither is set.
+  Except for [Amazon S3 Tables](#amazon-s3-tables), which take no location, compiling `CREATE TABLE` raises `CompileError` when neither `location` nor an S3 staging directory is available.
 
   value: s3://bucket/path/to/
 
@@ -222,6 +247,10 @@ compression
 : Type: `str`
 
   Description: Specifies the compression format.
+
+  When the file format or the row format is set, the value is stored in the `parquet.compression` table property for the `PARQUET` file format and in `orc.compress` for `ORC`, matched case-insensitively.
+  For any other file format, the row format `SERDE '<class>'` with the Parquet or ORC SerDe class, as reflection returns it, chooses the same properties, and other tables use `write.compression`.
+  It replaces a property of the same name given in a `tblproperties` dict.
 
   Value:
 
@@ -295,12 +324,22 @@ serdeproperties
   { "property_name": "property_value", "property_name": "property_value", ... }
   ```
 
+  Keys and values are the text to store.
+  They are quoted as string literals, so pass them without escaping, in the form that reflection returns.
+
   Example:
 
   ```python
-  Table("some_table", metadata, ..., awsathena_serdeproperties={
-      "separatorChar": ",", "escapeChar": "\\\\"
-  })
+  Table(
+      "some_table",
+      metadata,
+      ...,
+      awsathena_row_format="SERDE 'org.apache.hadoop.hive.serde2.OpenCSVSerde'",
+      awsathena_serdeproperties={
+          "separatorChar": ",",
+          "escapeChar": "\\",  # One backslash.
+      },
+  )
   ```
 
 tblproperties
@@ -314,6 +353,8 @@ tblproperties
   { "property_name": "property_value", "property_name": "property_value", ... }
   ```
 
+  Keys and values are the text to store, as for `serdeproperties`.
+
   Example:
 
   ```python
@@ -326,11 +367,13 @@ tblproperties
   ```
 
 bucket_count
-: Type: `int`
+: Type: `int` or `str`
 
   Description: The number of buckets for bucketing your data.
+  Used only when a column is clustered.
 
-  Value: Positive integer
+  Value: Positive integer, or a string of ASCII decimal digits that gives one, the form that the connection string uses.
+  `None` or an empty string leaves it unset; another value, including zero, raises `CompileError`.
 
   Example:
 
@@ -345,7 +388,16 @@ awsathena+rest://:@athena.us-west-2.amazonaws.com:443/default?s3_staging_dir=s3%
 ```
 
 `serdeproperties` and `tblproperties` must be converted to strings in the `'key'='value','key'='value'` format and url encoded.
-If single quotes are included, escape them with a backslash.
+These strings, and the `row_format` and `file_format` options, are inserted into the statement as given.
+Within a string literal, escape a backslash or a single quote with a backslash.
+Write `%` as `%%`, which is `%25%25` when url encoded.
+Dicts given as `serdeproperties` or `tblproperties` in `connect_args` are quoted like the table options.
+
+Table options given in `connect_args` apply once the dialect is initialized, which normally happens on the engine's first connection: DDL then uses the options that the dialect passed to the connection that initialized it, including changes that a `do_connect` event handler makes to them.
+A statement compiled before that uses the options of the connection string, as does an engine whose initializing connection the dialect did not create, such as one that `creator=`, `pool=`, or a `do_connect` event handler returns.
+
+With the `no_parameters` execution option, the cursor does not format the statement.
+Write `%` once in these strings; a `%` in a dict key or value, a comment, or a location reaches Athena doubled.
 
 For example, if you configure a projection setting `'projection.enabled'='true','projection.dt.type'='date','projection.dt.range'='NOW-1YEARS,NOW','projection.dt.format'= 'yyyy-MM-dd'` in tblproperties, it would look like this
 
@@ -383,6 +435,8 @@ partition_transform
 - bucket
 - truncate
 
+  The name is matched case-insensitively; an empty value partitions by the column itself, and another name raises `CompileError`.
+
   Example:
 
   ```python
@@ -390,13 +444,14 @@ partition_transform
   ```
 
 partition_transform_bucket_count
-: Type: `int`
+: Type: `int` or `str`
 
   Description: Used for N in the bucket partition transform function, partitions by hashed value mod N buckets.
   Only has an effect for ICEBERG tables and when partition is set to true and
   when the partition transform is set to 'bucket' for the column.
 
-  Value: Positive integer
+  Value: Positive integer, or a string of ASCII decimal digits that gives one.
+  Required for the 'bucket' transform; a missing or other value raises `CompileError`.
 
   Example:
 
@@ -405,13 +460,14 @@ partition_transform_bucket_count
   ```
 
 partition_transform_truncate_length
-: Type: `int`
+: Type: `int` or `str`
 
   Description: Used for L in the truncate partition transform function, partitions by value truncated to L.
   Only has an effect for ICEBERG tables and when partition is set to true and
   when the partition transform is set to 'truncate' for the column.
 
-  Value: Positive integer
+  Value: Positive integer, or a string of ASCII decimal digits that gives one.
+  Required for the 'truncate' transform; a missing or other value raises `CompileError`.
 
   Example:
 
@@ -446,6 +502,8 @@ If you want to limit the column options to specific table names only, specify th
 awsathena+rest://:@athena.us-west-2.amazonaws.com:443/default?partition=table1.column1%2Ctable1.column2&cluster=table2.column1%2Ctable2.column2&...
 ```
 
+(amazon-s3-tables)=
+
 ## Amazon S3 Tables
 
 [Amazon S3 Tables](https://docs.aws.amazon.com/AmazonS3/latest/userguide/s3-tables.html) are Iceberg-backed
@@ -454,9 +512,11 @@ Athena registers it as a catalog named `s3tablescatalog/<table-bucket>`, with th
 database.
 
 Athena does not accept a three-part `catalog.namespace.table` identifier in DDL, so select the catalog on the
-**connection** with `catalog_name` and use the namespace as the table `schema`. Because S3 Tables use managed
-storage, the dialect omits the `LOCATION`, `ROW FORMAT`, and `STORED AS` clauses automatically on Athena engine version 3. Tables must
-declare `awsathena_tblproperties={"table_type": "ICEBERG"}` (S3 Tables support only Iceberg), and
+**connection** with `catalog_name` (or `cursor_kwargs`) and use the namespace as the table `schema`.
+The dialect reads the catalog as `default_catalog_name`: from the connection that initialized the dialect once it is
+initialized, and from the connection string before that. Because S3
+Tables use managed storage, the dialect omits the `LOCATION`, `ROW FORMAT`, and `STORED AS` clauses automatically on Athena engine version 3.
+Tables must declare `awsathena_tblproperties={"table_type": "ICEBERG"}` (S3 Tables support only Iceberg), and
 `awsathena_location` must not be set — the dialect raises a compile-time error otherwise.
 
 ```python
@@ -654,6 +714,17 @@ or `table_name$history` metadata. Again the hint goes after the select statement
 
 ```sql
     SELECT * FROM table_name FOR VERSION AS OF 949530903748831860
+```
+
+To query an aliased table, pass the alias to `with_hint()`. The hint is rendered between the table name and the alias.
+
+```python
+    snapshot = table.alias("snapshot")
+    select(snapshot.c.id).with_hint(snapshot, "FOR VERSION AS OF 949530903748831860")
+```
+
+```sql
+    SELECT snapshot.id FROM table_name FOR VERSION AS OF 949530903748831860 AS snapshot
 ```
 
 On Athena DuckDB, the `FOR ... AS OF` forms are syntax errors.
@@ -907,6 +978,43 @@ An `AthenaStruct` without fields raises `CompileError` in both.
 Athena `FLOAT` and `REAL` are the same 32-bit floating-point type, which keeps about seven significant digits.
 Use `Double` for 64-bit values.
 `Float(precision)` does not change the Athena type.
+A value of a floating-point type rendered inline, as with `literal_binds`, `literal_execute`, or in an ARRAY literal, is written with Python's `repr()` for a `float`, which Athena reads as the same `DOUBLE` value, and as `nan()`, `infinity()`, and `-infinity()` for NaN and infinity, also of a `Decimal` or a NumPy value.
+A value that is not a real number, such as a string, is written by SQLAlchemy's `Float`, which writes a numeric string such as `"1.250"` as is and rejects a value for which `decimal.Decimal(value)` raises, such as `"1 OR 1=1"`.
+
+## Fixed-point types
+
+The dialect adapts `Numeric`, `NUMERIC`, and `DECIMAL` to `AthenaNumeric`.
+A `Decimal` of a fixed-point type rendered inline, as with `literal_binds`, `literal_execute`, or in an ARRAY literal, is written with `decimal_literal()`: a DECIMAL literal with the value's own scale and no exponent, such as `DECIMAL '5.520'` for `Decimal("5.520")` and `DECIMAL '1000'` for `Decimal("1E+3")`.
+Athena rejects a DECIMAL literal whose precision or scale is above 38, such as the one for `Decimal("1E-39")`, with scale 39, and a NaN or infinity, such as `DECIMAL 'NaN'` or `DECIMAL '-Infinity'`.
+A `float` is written as for a floating-point type, and other values, such as an `int` or a numeric string, as SQLAlchemy's `Numeric` writes them; it rejects a value for which `decimal.Decimal(value)` raises, such as `"1 OR 1=1"` or a NumPy integer.
+SQLAlchemy raises such a rejection as `CompileError` when the statement is compiled, and, for a `literal_execute` parameter, as a `StatementError` whose `orig` is the `CompileError` when the statement is executed.
+
+A subclass of `Numeric` other than a floating-point type is adapted to `AthenaNumeric` too, so its own processors, such as `literal_processor()` and `result_processor()`, are not used.
+To change how a value is processed, subclass `AthenaNumeric`, or use a `TypeDecorator` with a `Numeric` implementation.
+
+## Division
+
+The `/` operator performs true division.
+
+| Operand types | SQL |
+|---|---|
+| `Integer` and `Integer` | `a / CAST(b AS DOUBLE)` |
+| A `Float` operand | `CAST(a AS DOUBLE) / CAST(b AS DOUBLE)` |
+| Otherwise, a `Numeric` operand | `a / b`, with each `literal_column()` typed `Numeric(p, s)` or `DECIMAL(p, s)` cast to `DECIMAL(38, s)` |
+
+In a `Numeric` division, Athena types the operands.
+Columns, expressions, aggregates, and `cast()` keep their Athena types, and a bind parameter takes its type from its value, such as `DECIMAL '1.2345'` for a `Decimal`.
+Athena reads a decimal literal such as `5.52` as `DOUBLE`, so a `literal_column()` with a precision is cast, and `literal_column("5.52", Numeric())`, without a precision, divides as `DOUBLE`.
+A quotient of two DECIMAL operands has the larger scale of the two, and a quotient of two operands with scale 0, such as `DECIMAL '5' / DECIMAL '2'`, is rounded to an integer.
+A `Numeric` type that is not in the SQL, such as one given by `type_coerce()` or a column type that differs from the table's Athena type, leaves the operands to Athena, so two integer operands divide as integers.
+Use `cast()` on an operand to divide with its precision and scale, and on the quotient to get a given result type:
+
+```python
+from sqlalchemy import Numeric, cast, select
+
+statement = select(cast(orders.c.quantity, Numeric(10, 2)) / orders.c.boxes)
+statement = select(cast(orders.c.amount / orders.c.boxes, Numeric(10, 2)))
+```
 
 ## Bulk inserts
 
@@ -1275,6 +1383,8 @@ Athena `Float` uses 32-bit REAL values; use `Double` for 64-bit floating-point e
 
 Typed SQLAlchemy SELECT expressions use a JSON transport projection to preserve nested values and strings containing commas, quotes, whitespace, or the word `null`.
 Scalar leaves for supported Athena table types are decoded according to the declared type, preserving decimal precision, dates, timestamps, and binary values.
+A floating-point leaf is passed as a Python `float` to the result processor of its declared type, including a variant's or a `TypeDecorator`'s.
+SQLAlchemy's processor for a floating-point type with `asdecimal=True` returns a `Decimal` rounded to the type's `decimal_return_scale`, 10 digits by default for `Float` and `Double`.
 SQL predicates and intermediate subqueries still operate on native arrays.
 Arrays with unknown (`NullType`) elements keep the cursor's native conversion instead of using typed transport.
 For ordered typed ARRAY results, use SQLAlchemy column expressions.
@@ -1342,14 +1452,32 @@ Use `AthenaArray` for open-ended slices with `zero_indexes=True`; SQLAlchemy's g
 Indexing a multidimensional array retains the remaining dimensions, while slicing retains its array type.
 
 `any_(array)` and `all_(array)`, and the legacy `array.any(value)` and `array.all(value)` methods, compile to Athena's `any_match` and `all_match` functions on Athena engine version 3, and to `ANY` and `ALL` comparisons on Athena DuckDB ({ref}`sqlalchemy-duckdb`).
+SQLAlchemy 2.1 deprecates the legacy methods; use `any_()` and `all_()`.
 Comparisons use SQL three-valued logic: NULL elements can produce NULL when no decisive true or false result exists.
 For an empty array, ANY is false and ALL is true.
 A NULL array produces NULL for both.
 SQLAlchemy comparison flipping is preserved.
 SQLAlchemy can rewrite negation into an element-wise comparison before dialect compilation, depending on the version and operand types.
-For example, `~(any_(flags) == True)` can become an element-wise `!= True` comparison; older SQLAlchemy 2.0 releases also rewrite non-boolean comparisons this way.
+For example, SQLAlchemy 2.0 turns `~(any_(flags) == True)` into an element-wise `!= True` comparison, and older 2.0 releases also rewrite non-boolean comparisons this way; SQLAlchemy 2.1 negates the whole match instead.
 To negate the whole match, always explicitly group the comparison first: `~(any_(flags) == True).self_group()`.
 Quantifiers over subqueries retain their usual SQL compilation.
+
+`func.filter(array, lambda)` compiles to Athena's `filter()` function.
+A string, or a bind parameter of type `String` or without a type, as the second argument is the text of the lambda expression, which is inserted into the SQL unquoted when the statement runs, so pass only trusted text.
+`literal_column()` and `text()` also give the lambda expression.
+
+```python
+from sqlalchemy import bindparam, func, select, String
+
+statement = select(func.filter(orders.c.item_ids, "x -> x > 1"))
+statement = select(func.filter(orders.c.item_ids, bindparam("predicate", type_=String)))
+result = conn.execute(statement, {"predicate": "x -> x > 1"})
+```
+
+A statement with such a lambda, including a plain string, can't run with more than one parameter set (`executemany()`); use `literal_column()` or `text()` for the lambda there.
+
+`str()` of the compiled statement shows a bind parameter lambda as `__[POSTCOMPILE_<name>]`.
+Compile with the Athena dialect and `compile_kwargs={"render_postcompile": True}`, such as `statement.compile(conn, compile_kwargs={"render_postcompile": True})`, to get the lambda text in the SQL; give a lambda that is only an execution parameter its value first, as in `statement.params(predicate="x -> x > 1")`.
 
 #### Partial ARRAY updates
 
@@ -1389,6 +1517,7 @@ Decimal partial updates require a declared `Numeric` precision, including SQL-ex
 Validation can raise `CompileError` during compilation, `StatementError` during binding, or `DBAPIError` from Athena; the exception class can differ when a compiled statement is reused.
 Only `step=None` and `step=1` are supported, and only the final component of a nested update path may be a slice.
 PyAthena rejects multiple partial assignments to the same array column, or a partial assignment combined with a whole-column assignment to that column.
+When one element or slice expression object is passed more than once to `ordered_values()`, SQLAlchemy 2.1 keeps only the last value for that expression, and the rules above apply to the assignments that remain; with SQLAlchemy 2.0, PyAthena raises `CompileError`.
 Use one whole-array expression when an update needs several changes to the same array.
 Partial updates can evaluate indices, boundaries, and replacement SQL expressions more than once; use deterministic expressions.
 

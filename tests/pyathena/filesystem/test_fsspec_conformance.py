@@ -14,16 +14,16 @@ import uuid
 import fsspec.tests.abstract as abstract
 import pytest
 
-from pyathena.filesystem.s3 import S3FileSystem
 from pyathena.filesystem.s3_async import AioS3FileSystem
+from pyathena.fs import s3_filesystem
 from tests import ENV
-from tests.pyathena.conftest import connect
+from tests.pyathena.util import connect
 
 
 class S3Fixtures(abstract.AbstractFixtures):
     @pytest.fixture(scope="class")
-    def fs(self):
-        return S3FileSystem(connect())
+    def fs(self, aws_test_schema):
+        return s3_filesystem(connect())
 
     @pytest.fixture
     def fs_join(self):
@@ -53,8 +53,8 @@ class S3Fixtures(abstract.AbstractFixtures):
 # S3FileSystem, so only its copy, get, and put have classes of their own.
 class AioS3Fixtures(S3Fixtures):
     @pytest.fixture(scope="class")
-    def fs(self):
-        fs = AioS3FileSystem(connection=connect())
+    def fs(self, aws_test_schema):
+        fs = s3_filesystem(connect(), AioS3FileSystem)
         yield fs
         fs.close()
 

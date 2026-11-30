@@ -15,7 +15,7 @@ from sqlalchemy.sql.schema import Column
 from sqlalchemy.sql.type_api import TypeEngine
 from sqlalchemy.sql.visitors import InternalTraversal
 
-from pyathena.formatter import _ComplexParameter
+from pyathena.formatter import _ComplexParameter, varbinary_literal
 from pyathena.sqlalchemy.map import AthenaMap
 from pyathena.sqlalchemy.struct import AthenaStruct
 from pyathena.sqlalchemy.temporal import AthenaDate, AthenaTimestamp
@@ -23,6 +23,8 @@ from pyathena.util import override
 
 # SQLAlchemy 2.0.0's ARRAY comparator is not generic at runtime.
 if TYPE_CHECKING:
+    from sqlalchemy.sql.type_api import _ResultProcessorType
+
     _ArrayComparatorBase = sqltypes.ARRAY.Comparator[Any]
 else:
     _ArrayComparatorBase = sqltypes.ARRAY.Comparator
@@ -283,6 +285,11 @@ class _ArrayValueProcessor:
         self.type_ = type_
         self.dialect = dialect
         self._type_inspector = _ArrayTypeInspector(dialect)
+        # Keyed by id(), with the type kept alive, because a type need not be hashable.
+        self._decorator_impls: dict[int, tuple[TypeEngine[Any], TypeEngine[Any]]] = {}
+        self._result_processors: dict[
+            int, tuple[TypeEngine[Any], _ResultProcessorType[Any] | None]
+        ] = {}
 
     def bind(self, value: Any) -> Any:
         return self._bind(value, self.type_)
@@ -398,18 +405,84 @@ class _ArrayValueProcessor:
         if isinstance(value, (list, tuple, Mapping)):
             raise TypeError("ARRAY element shape does not match its declared type.")
         if isinstance(type_, (types.LargeBinary, types.BINARY, types.VARBINARY)):
-            return f"X'{bytes(value).hex()}'"
+            return varbinary_literal(bytes(value))
         processor = type_.dialect_impl(self.dialect).literal_processor(self.dialect)
         if processor is None:
             raise exc.CompileError(f"No ARRAY element literal processor for {type_!r}.")
         return str(processor(value))
 
+    def _decorator_impl(self, type_: types.TypeDecorator[Any]) -> TypeEngine[Any]:
+        """Return the implementation of a TypeDecorator, resolved once per decorator.
+
+        ``load_dialect_impl()`` may return a new type on each call, so resolving
+        it once keeps the types of its elements, and their cached processors,
+        the same across values.
+
+        Args:
+            type_: The declared TypeDecorator.
+
+        Returns:
+            Its implementation for this dialect.
+        """
+        entry = self._decorator_impls.get(id(type_))
+        if entry is None:
+            entry = self._decorator_impls[id(type_)] = (
+                type_,
+                self._type_inspector.decorator_impl(type_),
+            )
+        return entry[1]
+
+    def _is_float(self, type_: TypeEngine[Any]) -> bool:
+        """Return whether a type resolves to a Float type through variants and decorators.
+
+        Args:
+            type_: The declared type.
+
+        Returns:
+            True if the dialect uses a Float type for it.
+        """
+        while True:
+            variant = self._type_inspector.variant(type_)
+            if variant is not None:
+                type_ = variant
+            elif isinstance(type_, types.TypeDecorator):
+                type_ = self._decorator_impl(type_)
+            else:
+                return isinstance(type_, types.Float)
+
+    def _result_processor(self, type_: TypeEngine[Any]) -> _ResultProcessorType[Any] | None:
+        """Return the dialect's result processor of an element type, cached per type.
+
+        Args:
+            type_: The declared element type.
+
+        Returns:
+            The processor, or None if the type has none.
+        """
+        entry = self._result_processors.get(id(type_))
+        if entry is None:
+            entry = self._result_processors[id(type_)] = (
+                type_,
+                type_.dialect_impl(self.dialect).result_processor(self.dialect, None),
+            )
+        return entry[1]
+
     def _decode(self, value: Any, type_: TypeEngine[Any], as_tuple: bool = False) -> Any:
         variant = self._type_inspector.variant(type_)
+        if (variant is None and isinstance(type_, types.Float)) or (
+            (variant is not None or isinstance(type_, types.TypeDecorator))
+            and self._is_float(type_)
+        ):
+            # Convert as a column of the declared type: its processor, including
+            # a variant's or a TypeDecorator's, receives the float that the
+            # cursor returns.
+            processor = self._result_processor(type_)
+            value = None if value is None else float(value)
+            return processor(value) if processor else value
         if variant is not None:
             return self._decode(value, variant, as_tuple)
         if isinstance(type_, types.TypeDecorator):
-            value = self._decode(value, self._type_inspector.decorator_impl(type_), as_tuple)
+            value = self._decode(value, self._decorator_impl(type_), as_tuple)
             if type(type_).result_processor is not types.TypeDecorator.result_processor:
                 processor = type_.result_processor(self.dialect, None)
                 return processor(value) if processor else value
@@ -451,7 +524,7 @@ class _ArrayValueProcessor:
             return value if isinstance(value, bytes) else bytes.fromhex(value)
         if isinstance(type_, types.String):
             value = str(value)
-            processor = type_.dialect_impl(self.dialect).result_processor(self.dialect, None)
+            processor = self._result_processor(type_)
             return processor(value) if processor else value
         return value
 
@@ -537,10 +610,37 @@ class _ArrayUpdate(ColumnElement[Any]):
 
     @classmethod
     def rewrite(cls, statement, dialect):
+        """Rewrite the partial ARRAY assignments of an UPDATE into whole-column ones.
+
+        The values of ``ordered_values()`` keep their order: SQLAlchemy 2.0
+        keeps them in ``_ordered_values``, and SQLAlchemy 2.1, which removed
+        that attribute, keeps them in ``_values`` with ``_maintain_values_ordering``,
+        which ``_clone()`` copies.
+
+        Args:
+            statement: The UPDATE statement.
+            dialect: The dialect that compiles it.
+
+        Returns:
+            A copy of the statement with each partial ARRAY assignment replaced
+            by an assignment of the whole column, or the statement itself when
+            it assigns no ARRAY element or slice.
+
+        Raises:
+            CompileError: If a partial ARRAY assignment does not target a
+                ``Column`` of the table being updated, uses a slice before its
+                final index, or shares its column key with another assignment
+                of the statement. SQLAlchemy 2.1 keeps only the last value of a
+                key passed more than once to ``ordered_values()``, before this
+                method runs.
+        """
         inspector = _ArrayTypeInspector(dialect)
-        values = statement._ordered_values
-        if values is None:
-            values = list((statement._values or {}).items())
+        ordered_values = getattr(statement, "_ordered_values", None)
+        values = (
+            ordered_values
+            if ordered_values is not None
+            else list((statement._values or {}).items())
+        )
         rewritten = []
         seen = set()
         partial = set()
@@ -575,7 +675,7 @@ class _ArrayUpdate(ColumnElement[Any]):
         if not partial:
             return statement
         result = statement._clone()
-        if statement._ordered_values is not None:
+        if ordered_values is not None:
             result._ordered_values = rewritten
         else:
             result._values = util.immutabledict(rewritten)

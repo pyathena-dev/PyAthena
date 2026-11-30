@@ -7,6 +7,8 @@
 
 """fsspec filesystem implementations for Amazon S3."""
 
+from __future__ import annotations
+
 import logging
 
 import fsspec

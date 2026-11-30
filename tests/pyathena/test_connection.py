@@ -7,11 +7,8 @@
 
 import contextlib
 import inspect
-import os
-import re
 import threading
 import warnings
-from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
@@ -19,11 +16,9 @@ from decimal import Decimal
 from inspect import signature
 from typing import Any
 from unittest.mock import MagicMock, patch
-from urllib.parse import parse_qsl
 
 import boto3
 import botocore.loaders
-import botocore.session
 import pytest
 from botocore.awsrequest import AWSResponse
 from botocore.config import Config
@@ -50,8 +45,8 @@ from pyathena.engine import (
     ENGINE_VERSION_3,
 )
 from pyathena.error import NotSupportedError, OperationalError, ProgrammingError
-from pyathena.filesystem.s3 import S3FileSystem
 from pyathena.formatter import DefaultParameterFormatter, DuckDBParameterFormatter
+from pyathena.fs import s3_filesystem
 from pyathena.pandas.async_cursor import AsyncPandasCursor
 from pyathena.pandas.cursor import PandasCursor
 from pyathena.polars.async_cursor import AsyncPolarsCursor
@@ -64,7 +59,16 @@ from pyathena.spark.common import SparkBaseCursor
 from pyathena.spark.cursor import SparkCursor
 from pyathena.stream.converter import StreamConverter
 from pyathena.util import RetryConfig
-from tests.pyathena.util import EVENT_TIMEOUT, answered_requests, csv_result_responses
+from tests.pyathena.util import (
+    EVENT_TIMEOUT,
+    RawBody,
+    STSResponder,
+    answered_requests,
+    csv_result_responses,
+    placeholder_connection,
+    record_client_arguments,
+    signing_access_key,
+)
 
 # Cursors whose arraysize is the GetQueryResults page size, capped at 1000.
 PAGED_CURSORS = [Cursor, DictCursor, AsyncCursor, AsyncDictCursor, AioCursor, AioDictCursor]
@@ -162,131 +166,6 @@ class RecordingCursor(Cursor):
     def __init__(self, custom_option: Any = None, **kwargs: Any) -> None:
         self.kwargs = {**kwargs, "custom_option": custom_option}
         super().__init__(**kwargs)
-
-
-class _RawBody:
-    """The raw body of a botocore HTTP response."""
-
-    def __init__(self, body: bytes) -> None:
-        """Initialize the body.
-
-        Args:
-            body: The bytes of the response body.
-        """
-        self._body = body
-
-    def stream(self, **_: Any) -> Iterator[bytes]:
-        """Yield the body.
-
-        Args:
-            **_: The streaming options, which are ignored.
-
-        Yields:
-            The bytes of the body.
-        """
-        yield self._body
-
-
-def _sts_credentials(access_key_id: str, expiration: datetime) -> tuple[str, datetime]:
-    """Describe the credentials of an STS response.
-
-    Args:
-        access_key_id: The access key ID.
-        expiration: The expiration time.
-
-    Returns:
-        The access key ID and the expiration time.
-    """
-    return access_key_id, expiration
-
-
-class _STSResponder:
-    """Answer the STS requests of a botocore session with the given credentials, in order."""
-
-    def __init__(self, credentials: list[tuple[str, datetime]]) -> None:
-        """Register the responder on a new botocore session.
-
-        Args:
-            credentials: The access key ID and expiration of each response.
-        """
-        self._credentials = iter(credentials)
-        #: The parameters of each request, by name.
-        self.requests: list[dict[str, str]] = []
-        #: The access key ID that signed each request.
-        self.signed_with: list[str] = []
-        self.botocore_session = botocore.session.Session()
-        self.botocore_session.register("before-send.sts", self._send)
-
-    def _send(self, request: Any, **_: Any) -> AWSResponse:
-        """Record the request and answer it with the next credentials.
-
-        Args:
-            request: The prepared STS request.
-            **_: The other event arguments.
-
-        Returns:
-            The STS response.
-        """
-        body = request.body.decode() if isinstance(request.body, bytes) else request.body
-        params = dict(parse_qsl(body))
-        self.requests.append(params)
-        authorization = request.headers["Authorization"].decode()
-        self.signed_with.append(re.search(r"Credential=([^/]+)/", authorization).group(1))
-        access_key_id, expiration = next(self._credentials)
-        action = params["Action"]
-        xml = (
-            f'<{action}Response xmlns="https://sts.amazonaws.com/doc/2011-06-15/">'
-            f"<{action}Result><Credentials>"
-            f"<AccessKeyId>{access_key_id}</AccessKeyId>"
-            "<SecretAccessKey>secret_key</SecretAccessKey>"
-            "<SessionToken>session_token</SessionToken>"
-            f"<Expiration>{expiration.strftime('%Y-%m-%dT%H:%M:%SZ')}</Expiration>"
-            f"</Credentials></{action}Result></{action}Response>"
-        )
-        return AWSResponse(request.url, 200, {}, _RawBody(xml.encode()))
-
-
-def _connection(**kwargs: Any) -> Connection[Any]:
-    return Connection(
-        region_name="us-east-1",
-        s3_staging_dir="s3://bucket/path/",
-        aws_access_key_id="access_key",
-        aws_secret_access_key="secret_key",
-        **kwargs,
-    )
-
-
-@pytest.fixture
-def isolated_aws_config(monkeypatch, tmp_path):
-    """Hide the developer's AWS environment variables and config files.
-
-    Args:
-        monkeypatch: The pytest monkeypatch fixture.
-        tmp_path: The pytest temporary directory, holding no config files.
-    """
-    for key in list(os.environ):
-        if key.startswith("AWS_"):
-            monkeypatch.delenv(key)
-    monkeypatch.setenv("AWS_CONFIG_FILE", str(tmp_path / "config"))
-    monkeypatch.setenv("AWS_SHARED_CREDENTIALS_FILE", str(tmp_path / "credentials"))
-
-
-@pytest.fixture
-def offline_connection():
-    """Yield a connection whose cursors fail the test if they call AWS.
-
-    A Spark cursor reports a started session without calling AWS.
-    """
-    conn = _connection()
-    with (
-        patch.object(
-            conn.client, "_make_api_call", side_effect=AssertionError("unexpected AWS request")
-        ) as request,
-        patch.object(SparkBaseCursor, "_start_session", return_value="session"),
-    ):
-        yield conn
-    request.assert_not_called()
-    conn.close()
 
 
 def _open_cursor(conn: Connection[Any], cursor_class: type[Any], **kwargs: Any) -> Any:
@@ -425,7 +304,7 @@ def test_cursor_execute_supported_keywords(offline_connection, cursor_class, kwa
     cursor = _open_cursor(offline_connection, cursor_class)
     with (
         cursor,
-        patch.object(cursor, "_execute", side_effect=RuntimeError("query started")),
+        patch.object(cursor, "_execute_query", side_effect=RuntimeError("query started")),
         pytest.raises(RuntimeError, match="query started"),
     ):
         cursor.execute("SELECT 1", **kwargs)
@@ -444,7 +323,7 @@ class TestConnection:
     )
     def test_cursor_arguments_override_cursor_kwargs(self, key, configured, explicit):
         cursor_kwargs = {key: configured}
-        conn = _connection(cursor_kwargs=cursor_kwargs)
+        conn = placeholder_connection(cursor_kwargs=cursor_kwargs)
 
         cursor = conn.cursor(RecordingCursor, **{key: explicit})
 
@@ -454,7 +333,7 @@ class TestConnection:
         assert conn.cursor(RecordingCursor).kwargs[key] is configured
 
     def test_cursor_kwargs_override_connection_defaults(self):
-        conn = _connection(
+        conn = placeholder_connection(
             schema_name="connection",
             kill_on_interrupt=True,
             cursor_kwargs={"schema_name": "configured", "kill_on_interrupt": False},
@@ -467,33 +346,54 @@ class TestConnection:
 
     @pytest.mark.parametrize("cursor_class", PAGED_CURSORS + UNCAPPED_CURSORS)
     def test_cursor_arraysize(self, cursor_class):
-        conn = _connection(cursor_kwargs={"arraysize": 25})
+        conn = placeholder_connection(cursor_kwargs={"arraysize": 25})
 
         assert conn.cursor(cursor_class).arraysize == 25
         assert conn.cursor(cursor_class, arraysize=50).arraysize == 50
+
+    @pytest.mark.parametrize("cursor_class", PAGED_CURSORS + UNCAPPED_CURSORS)
+    def test_cursor_arraysize_default(self, offline_connection, cursor_class):
+        with contextlib.closing(offline_connection.cursor(cursor_class)) as cursor:
+            assert cursor.arraysize == 1000
 
     def test_cursor_arraysize_default_fetch_size(self):
         class SmallPageCursor(Cursor):
             DEFAULT_FETCH_SIZE = 500
 
-        assert _connection().cursor(SmallPageCursor).arraysize == 500
+        assert placeholder_connection().cursor(SmallPageCursor).arraysize == 500
 
     @pytest.mark.parametrize("cursor_class", PAGED_CURSORS)
     def test_cursor_arraysize_over_page_size(self, cursor_class):
         with pytest.raises(ProgrammingError):
-            _connection().cursor(cursor_class, arraysize=1001)
+            placeholder_connection().cursor(cursor_class, arraysize=1001)
 
     @pytest.mark.parametrize("cursor_class", UNCAPPED_CURSORS)
     def test_cursor_arraysize_uncapped(self, cursor_class):
-        assert _connection().cursor(cursor_class, arraysize=1001).arraysize == 1001
+        assert placeholder_connection().cursor(cursor_class, arraysize=1001).arraysize == 1001
 
     @pytest.mark.parametrize("cursor_class", PAGED_CURSORS + UNCAPPED_CURSORS)
     def test_cursor_arraysize_not_positive(self, cursor_class):
         with pytest.raises(ProgrammingError):
-            _connection().cursor(cursor_class, arraysize=0)
+            placeholder_connection().cursor(cursor_class, arraysize=0)
+
+    @pytest.mark.parametrize("cursor_class", PAGED_CURSORS)
+    def test_cursor_arraysize_assignment_paged(self, offline_connection, cursor_class):
+        with contextlib.closing(offline_connection.cursor(cursor_class)) as cursor:
+            for value in (0, -1, 1001):
+                with pytest.raises(ProgrammingError):
+                    cursor.arraysize = value
+
+    @pytest.mark.parametrize("cursor_class", UNCAPPED_CURSORS)
+    def test_cursor_arraysize_assignment_uncapped(self, offline_connection, cursor_class):
+        with contextlib.closing(offline_connection.cursor(cursor_class)) as cursor:
+            for value in (0, -1):
+                with pytest.raises(ProgrammingError):
+                    cursor.arraysize = value
+            cursor.arraysize = 10_000
+            assert cursor.arraysize == 10_000
 
     def test_s3_client_built_once_across_threads(self):
-        conn = _connection()
+        conn = placeholder_connection()
         created = []
         session_client = conn.session.client
 
@@ -524,7 +424,7 @@ class TestConnection:
 
     def test_s3_client_leaves_out_athena_endpoint(self, isolated_aws_config):
         # GH-576: Athena's endpoint_url (e.g. its VPC endpoint) was sent to S3.
-        conn = _connection(
+        conn = placeholder_connection(
             endpoint_url="https://athena.us-east-1.amazonaws.com",
             # Athena's API version, which S3 does not have.
             api_version="2017-05-18",
@@ -536,26 +436,29 @@ class TestConnection:
 
     def test_s3_client_uses_s3_endpoint_setting(self, isolated_aws_config, monkeypatch):
         monkeypatch.setenv("AWS_ENDPOINT_URL_S3", "http://localhost:4566")
-        conn = _connection(endpoint_url="https://athena.us-east-1.amazonaws.com")
+        conn = placeholder_connection(endpoint_url="https://athena.us-east-1.amazonaws.com")
 
         assert conn.s3_client.meta.endpoint_url == "http://localhost:4566"
         assert conn.client.meta.endpoint_url == "https://athena.us-east-1.amazonaws.com"
 
     def test_s3_filesystem_uses_connection_s3_client(self):
-        conn = _connection()
+        # A policy with the default codes gets a copy with the S3 codes
+        # (GH-1375); one with other codes is used as is.
+        conn = placeholder_connection(retry_config=RetryConfig(exceptions=["SlowDown"], attempt=3))
 
-        fs = S3FileSystem(connection=conn, skip_instance_cache=True)
+        fs = s3_filesystem(conn, skip_instance_cache=True)
 
-        assert fs._client is conn.s3_client
+        assert fs.core.client is conn.s3_client
+        assert fs.core.retry_config is conn.retry_config
 
     def test_s3_config_defaults_to_config(self):
-        conn = _connection(config=Config(max_pool_connections=20))
+        conn = placeholder_connection(config=Config(max_pool_connections=20))
 
         assert conn.s3_config is conn.config
         assert conn.s3_client.meta.config.max_pool_connections == 20
 
     def test_s3_config_merged_over_config(self):
-        conn = _connection(
+        conn = placeholder_connection(
             config=Config(connect_timeout=3, max_pool_connections=20),
             s3_config=Config(max_pool_connections=50, user_agent_extra="s3-agent"),
         )
@@ -583,33 +486,39 @@ class TestConnection:
         ],
         ids=["role_arn", "serial_number", "role_arn_with_mfa"],
     )
-    def test_sts_credentials_refreshed(self, isolated_aws_config, monkeypatch, kwargs, prompts):
+    def test_sts_credentials_refreshed(self, offline_aws_config, monkeypatch, kwargs, prompts):
         # GH-1343: the STS credentials were stored as static keys, so every client
         # of a long-lived connection failed with ExpiredToken after duration_seconds.
         now = datetime.now(UTC)
-        sts = _STSResponder(
+        sts = STSResponder(
             [
-                # Expire within botocore's mandatory refresh window.
-                _sts_credentials("ASIAEXPIRING", now + timedelta(minutes=1)),
-                _sts_credentials("ASIAREFRESHED", now + timedelta(hours=1)),
+                # Expire within the mandatory refresh window, 5 minutes for a
+                # duration of 1800 seconds.
+                ("ASIAEXPIRING", now + timedelta(minutes=1)),
+                ("ASIAREFRESHED", now + timedelta(hours=1)),
             ]
         )
         codes = iter(["111111", "222222"])
         monkeypatch.setattr("builtins.input", lambda _: next(codes))
         signed_with = []
 
-        def send(request, **_):
-            authorization = request.headers["Authorization"].decode()
-            signed_with.append(re.search(r"Credential=([^/]+)/", authorization).group(1))
-            # Athena answers in JSON, S3 in XML.
-            body = b"{}" if "athena" in request.url else b"<ListAllMyBucketsResult/>"
-            return AWSResponse(request.url, 200, {}, _RawBody(body))
+        def responder(body):
+            def send(request, **_):
+                signed_with.append(signing_access_key(request))
+                return AWSResponse(request.url, 200, {}, RawBody(body))
+
+            return send
 
         with contextlib.closing(
-            _connection(botocore_session=sts.botocore_session, **kwargs)
+            placeholder_connection(
+                botocore_session=sts.botocore_session, duration_seconds=1800, **kwargs
+            )
         ) as conn:
-            for client in (conn.client, conn.s3_client):
-                client.meta.events.register("before-send", send)
+            # Athena answers in JSON, S3 in XML.
+            conn.client.meta.events.register("before-send", responder(b"{}"))
+            conn.s3_client.meta.events.register(
+                "before-send", responder(b"<ListAllMyBucketsResult/>")
+            )
             conn.client.list_work_groups()
             conn.s3_client.list_buckets()
 
@@ -618,6 +527,8 @@ class TestConnection:
         assert sts.signed_with == ["access_key", "access_key"]
         action = "AssumeRole" if "role_arn" in kwargs else "GetSessionToken"
         assert [r["Action"] for r in sts.requests] == [action, action]
+        # The refresh asks for the same duration as the first request.
+        assert [r["DurationSeconds"] for r in sts.requests] == ["1800", "1800"]
         if prompts:
             # Each request prompts for a new MFA code.
             assert [r["TokenCode"] for r in sts.requests] == ["111111", "222222"]
@@ -635,27 +546,29 @@ class TestConnection:
         ids=["role_arn", "serial_number"],
     )
     def test_sts_credentials_advisory_refresh(
-        self, isolated_aws_config, monkeypatch, kwargs, requests
+        self, offline_aws_config, monkeypatch, kwargs, requests
     ):
         now = datetime.now(UTC)
-        sts = _STSResponder(
+        sts = STSResponder(
             [
                 # Within the advisory refresh window of a duration of an hour (15
                 # minutes), but not within the mandatory one (10 minutes).
-                _sts_credentials("ASIAADVISORY", now + timedelta(minutes=12)),
-                _sts_credentials("ASIAREFRESHED", now + timedelta(hours=1)),
+                ("ASIAADVISORY", now + timedelta(minutes=12)),
+                ("ASIAREFRESHED", now + timedelta(hours=1)),
             ]
         )
         monkeypatch.setattr("builtins.input", lambda _: "123456")
         with contextlib.closing(
-            _connection(botocore_session=sts.botocore_session, **kwargs)
+            placeholder_connection(botocore_session=sts.botocore_session, **kwargs)
         ) as conn:
             conn.session.get_credentials().get_frozen_credentials()
 
         assert len(sts.requests) == requests
+        # The duration defaults to an hour.
+        assert all(r["DurationSeconds"] == "3600" for r in sts.requests)
 
     def test_close_closes_built_clients(self):
-        conn = _connection()
+        conn = placeholder_connection()
         with (
             patch.object(conn.session, "client") as build,
             patch.object(conn.client, "close") as athena_close,
@@ -677,17 +590,36 @@ class TestConnection:
         glue_close.assert_called_once_with()
         s3_close.assert_called_once_with()
 
-    def test_close_closes_sts_client(self, isolated_aws_config):
+    def test_close_closes_sts_client(self, offline_aws_config):
         # GH-1343: the STS client that refreshes the credentials of role_arn is
         # closed with the connection.
-        sts = _STSResponder([_sts_credentials("ASIAROLE", datetime.now(UTC) + timedelta(hours=1))])
-        conn = _connection(
+        sts = STSResponder()
+        conn = placeholder_connection(
             role_arn="arn:aws:iam::123456789012:role/role", botocore_session=sts.botocore_session
         )
         with patch.object(conn._sts_client, "close") as sts_close:
             conn.close()
 
         sts_close.assert_called_once_with()
+
+    def test_client_arguments_reach_connection_clients(self, offline_aws_config, monkeypatch):
+        sts = STSResponder()
+        created = record_client_arguments(monkeypatch, "verify", "use_ssl")
+        with contextlib.closing(
+            placeholder_connection(
+                role_arn="arn:aws:iam::123456789012:role/role",
+                botocore_session=sts.botocore_session,
+                verify="/path/to/ca.pem",
+                use_ssl=False,
+            )
+        ) as conn:
+            # The S3 and Glue clients are created on first use.
+            conn.s3_client  # noqa: B018
+            conn._glue.client  # noqa: B018
+
+        expected = {"verify": "/path/to/ca.pem", "use_ssl": False}
+        assert {"sts", "athena", "s3", "glue"} <= created.keys()
+        assert created == {name: [expected] * len(calls) for name, calls in created.items()}
 
     def test_internal_cursor_leaves_out_default_cursor_options(self):
         cursor_kwargs = {
@@ -696,7 +628,7 @@ class TestConnection:
             "arraysize": 5000,
             "schema_name": "configured",
         }
-        conn = _connection(
+        conn = placeholder_connection(
             cursor_class=PandasCursor,
             cursor_kwargs=cursor_kwargs,
             converter=PandasCursor.get_default_converter(True),
@@ -719,7 +651,7 @@ class TestConnection:
                 self.trace_id = kwargs.pop("trace_id")
                 super().__init__(**kwargs)
 
-        conn = _connection(cursor_class=CustomCursor, cursor_kwargs={"trace_id": "x"})
+        conn = placeholder_connection(cursor_class=CustomCursor, cursor_kwargs={"trace_id": "x"})
 
         assert conn.cursor().trace_id == "x"
         assert type(conn._internal_cursor(Cursor)) is Cursor
@@ -729,7 +661,7 @@ class TestConnection:
     )
     def test_internal_cursor_reads_with_auto_result_fetcher(self, kwargs):
         # Cursor cannot read "S3"; PyAthena's own queries read wherever they can.
-        conn = _connection(**kwargs)
+        conn = placeholder_connection(**kwargs)
         cursor = conn._internal_cursor(Cursor)
         with answered_requests(conn.client, csv_result_responses()):
             cursor.execute("SELECT 1")
@@ -779,7 +711,7 @@ class TestConnection:
                     on_poll=on_poll,
                 )
 
-        conn = _connection(stream_converter=stream_converter)
+        conn = placeholder_connection(stream_converter=stream_converter)
         cursor = conn.cursor(EarlierCursor)
         with answered_requests(conn.client, csv_result_responses()):
             cursor.execute("SELECT 1")
@@ -830,7 +762,7 @@ class TestConnection:
                     on_poll=on_poll,
                 )
 
-        conn = _connection(stream_converter=StreamConverter())
+        conn = placeholder_connection(stream_converter=StreamConverter())
         assert isinstance(conn.cursor(PositionalCursor), PositionalCursor)
 
     def test_cursor_kwargs_named_cursor(self):
@@ -839,7 +771,7 @@ class TestConnection:
                 self.custom_cursor = cursor
                 super().__init__(**kwargs)
 
-        conn = _connection(cursor_class=CustomCursor, cursor_kwargs={"cursor": "x"})
+        conn = placeholder_connection(cursor_class=CustomCursor, cursor_kwargs={"cursor": "x"})
 
         assert conn.cursor().custom_cursor == "x"
 
@@ -872,7 +804,7 @@ class TestEngineResolution:
     @pytest.mark.parametrize("engine_version", ["duckdb", "AUTO", "Athena engine version 2"])
     def test_unknown_engine_version(self, engine_version):
         with pytest.raises(ProgrammingError, match="Unknown engine_version"):
-            _connection(engine_version=engine_version)
+            placeholder_connection(engine_version=engine_version)
 
     def test_engine_version_needs_botocore_model(self):
         # A loader without AWS_DATA_PATH reads only botocore's own Athena model,
@@ -891,7 +823,7 @@ class TestEngineResolution:
             )
 
     def test_engine_version_without_request(self):
-        conn = _connection(engine_version=ATHENA_DUCKDB)
+        conn = placeholder_connection(engine_version=ATHENA_DUCKDB)
         calls = _count_get_work_group(conn)
         with Stubber(conn.client):
             assert conn._resolve_engine_profile("wg") is ENGINE_DUCKDB
@@ -902,7 +834,7 @@ class TestEngineResolution:
         [(ATHENA_DUCKDB, ENGINE_DUCKDB), (ATHENA_ENGINE_VERSION_3, ENGINE_VERSION_3)],
     )
     def test_work_group_engine_cached(self, engine, expected):
-        conn = _connection(work_group="wg")
+        conn = placeholder_connection(work_group="wg")
         calls = _count_get_work_group(conn)
         with Stubber(conn.client) as stubber:
             stubber.add_response(
@@ -914,7 +846,7 @@ class TestEngineResolution:
         assert calls == ["wg"]
 
     def test_each_work_group_looked_up(self):
-        conn = _connection()
+        conn = placeholder_connection()
         calls = _count_get_work_group(conn)
         with Stubber(conn.client) as stubber:
             stubber.add_response(
@@ -932,7 +864,7 @@ class TestEngineResolution:
 
     @pytest.mark.parametrize("engine", [None, "AUTO", "Athena engine version 9"])
     def test_unknown_work_group_engine_assumes_version_3(self, engine, caplog):
-        conn = _connection(work_group="wg")
+        conn = placeholder_connection(work_group="wg")
         calls = _count_get_work_group(conn)
         with Stubber(conn.client) as stubber:
             stubber.add_response(
@@ -955,7 +887,7 @@ class TestEngineResolution:
         ],
     )
     def test_failed_lookup_assumes_version_3(self, code, status, cached, caplog):
-        conn = _connection(work_group="wg", retry_config=RetryConfig(attempt=1))
+        conn = placeholder_connection(work_group="wg", retry_config=RetryConfig(attempt=1))
         calls = _count_get_work_group(conn)
         with Stubber(conn.client) as stubber:
             stubber.add_client_error(
@@ -987,7 +919,7 @@ class TestEngineResolution:
         # A given profile is used wherever the built-in one would be: with
         # engine_version, from GetWorkGroup, and as the fallback. Each engine
         # gets the other's formatter, so the query shows which profile ran.
-        conn = _connection(
+        conn = placeholder_connection(
             work_group="wg",
             engine_profiles=[
                 replace(ENGINE_VERSION_3, formatter=DuckDBParameterFormatter()),
@@ -1023,15 +955,15 @@ class TestEngineResolution:
     def test_invalid_engine_profiles(self, profiles):
         # An unknown engine name and a second profile of one engine are rejected.
         with pytest.raises(ProgrammingError):
-            _connection(engine_profiles=profiles)
+            placeholder_connection(engine_profiles=profiles)
 
     def test_start_query_execution_engine_version(self):
-        conn = _connection(engine_version=ATHENA_DUCKDB)
+        conn = placeholder_connection(engine_version=ATHENA_DUCKDB)
         request = conn.cursor()._build_start_query_execution_request("SELECT 1")
         assert request["EngineVersion"] == ATHENA_DUCKDB
 
     def test_start_query_execution_without_engine_version(self):
-        request = _connection().cursor()._build_start_query_execution_request("SELECT 1")
+        request = placeholder_connection().cursor()._build_start_query_execution_request("SELECT 1")
         assert "EngineVersion" not in request
 
 
@@ -1042,7 +974,9 @@ class TestEngineAwareRequests:
     def test_result_configuration(self, engine, expected):
         # The connection's result location is sent only to an engine that accepts it.
         request = (
-            _connection().cursor()._build_start_query_execution_request("SELECT 1", engine=engine)
+            placeholder_connection()
+            .cursor()
+            ._build_start_query_execution_request("SELECT 1", engine=engine)
         )
         assert ("ResultConfiguration" in request) is expected
 
@@ -1052,21 +986,21 @@ class TestEngineAwareRequests:
     )
     def test_encryption_rejected_on_duckdb(self, kwargs):
         # An encryption option is not dropped silently where it cannot be sent.
-        cursor = _connection(**kwargs).cursor()
+        cursor = placeholder_connection(**kwargs).cursor()
         request = cursor._build_start_query_execution_request("SELECT 1", engine=ENGINE_VERSION_3)
         assert "EncryptionConfiguration" in request["ResultConfiguration"]
         with pytest.raises(ProgrammingError, match="encryption"):
             cursor._build_start_query_execution_request("SELECT 1", engine=ENGINE_DUCKDB)
 
     def test_result_location_rejected_on_duckdb(self):
-        cursor = _connection().cursor()
+        cursor = placeholder_connection().cursor()
         with pytest.raises(ProgrammingError, match="result location"):
             cursor._build_start_query_execution_request(
                 "SELECT 1", s3_staging_dir="s3://bucket/other/", engine=ENGINE_DUCKDB
             )
 
     def test_qmark_parameters(self):
-        cursor = _connection().cursor()
+        cursor = placeholder_connection().cursor()
         request = cursor._build_start_query_execution_request(
             "SELECT ?", execution_parameters=["1"], engine=ENGINE_VERSION_3
         )
@@ -1079,17 +1013,17 @@ class TestEngineAwareRequests:
             )
 
     def test_unload_rejected_on_duckdb(self):
-        cursor = _connection().cursor(ArrowCursor, unload=True)
+        cursor = placeholder_connection().cursor(ArrowCursor, unload=True)
         cursor._check_unload(ENGINE_VERSION_3)
         with pytest.raises(NotSupportedError, match="unload"):
             cursor._check_unload(ENGINE_DUCKDB)
         # Without the unload option, any engine is accepted.
-        _connection().cursor(ArrowCursor)._check_unload(ENGINE_DUCKDB)
+        placeholder_connection().cursor(ArrowCursor)._check_unload(ENGINE_DUCKDB)
 
     def test_execute_uses_work_group_engine(self):
         # The connection's result location is left out for the DuckDB workgroup,
         # and the parameters are formatted as DuckDB literals.
-        conn = _connection(work_group="wg")
+        conn = placeholder_connection(work_group="wg")
         with Stubber(conn.client) as stubber:
             stubber.add_response(
                 "get_work_group", _work_group_response(ATHENA_DUCKDB), {"WorkGroup": "wg"}
@@ -1112,7 +1046,7 @@ class TestEngineAwareRequests:
     def test_execute_given_formatter_on_duckdb(self, given_to):
         # A formatter given to the connection or the cursor is used on every engine.
         formatter = DefaultParameterFormatter()
-        conn = _connection(
+        conn = placeholder_connection(
             engine_version=ATHENA_DUCKDB,
             **({"formatter": formatter} if given_to == "connection" else {}),
         )
@@ -1158,12 +1092,14 @@ class TestEngineAwareRequests:
     def test_formatter_none_not_deprecated(self):
         with warnings.catch_warnings():
             warnings.simplefilter("error", DeprecationWarning)
-            _connection(formatter=None, cursor_kwargs={"formatter": None}).cursor(formatter=None)
+            placeholder_connection(formatter=None, cursor_kwargs={"formatter": None}).cursor(
+                formatter=None
+            )
 
     def test_cursor_without_work_group_uses_primary(self):
         # A cursor that clears the connection's workgroup sends no WorkGroup, which
         # Athena runs on primary, so the engine of primary is looked up.
-        conn = _connection(work_group="wg")
+        conn = placeholder_connection(work_group="wg")
         calls = _count_get_work_group(conn)
         with Stubber(conn.client) as stubber:
             stubber.add_response(
@@ -1185,7 +1121,7 @@ class TestEngineAwareRequests:
     def test_unload_rejected_after_one_lookup(self):
         # On a DuckDB workgroup the query wrapped in UNLOAD is rejected after the
         # one lookup and never started.
-        conn = _connection()
+        conn = placeholder_connection()
         calls = _count_get_work_group(conn)
         with Stubber(conn.client) as stubber:
             stubber.add_response(
@@ -1200,7 +1136,7 @@ class TestEngineAwareRequests:
         # The lookup is throttled and falls back to version 3, which is not cached,
         # so a second lookup would ask again. The query is wrapped for, and sent to,
         # the engine of the one lookup.
-        conn = _connection(retry_config=RetryConfig(attempt=1))
+        conn = placeholder_connection(retry_config=RetryConfig(attempt=1))
         calls = _count_get_work_group(conn)
         queries: list[str] = []
         conn.client.meta.events.register(

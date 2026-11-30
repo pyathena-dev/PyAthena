@@ -45,24 +45,6 @@ async def _connection(**kwargs: Any) -> AioConnection:
     )
 
 
-@pytest.fixture
-async def offline_connection():
-    """Yield a connection whose cursors fail the test if they call AWS.
-
-    A Spark cursor reports a started session without calling AWS.
-    """
-    conn = await _connection()
-    with (
-        patch.object(
-            conn.client, "_make_api_call", side_effect=AssertionError("unexpected AWS request")
-        ) as request,
-        patch.object(SparkBaseCursor, "_start_session", return_value="session"),
-    ):
-        yield conn
-    request.assert_not_called()
-    conn.close()
-
-
 def _open_cursor(conn: AioConnection, cursor_class: type[Any], **kwargs: Any) -> Any:
     if issubclass(cursor_class, SparkBaseCursor):
         # The session was not started, so closing the cursor must not terminate it.
@@ -106,7 +88,7 @@ async def test_cursor_execute_unknown_keyword(offline_connection, cursor_class):
 async def test_cursor_execute_supported_keywords(offline_connection, cursor_class, kwargs):
     async with _open_cursor(offline_connection, cursor_class) as cursor:
         with (
-            patch.object(cursor, "_execute", side_effect=RuntimeError("query started")),
+            patch.object(cursor, "_execute_query", side_effect=RuntimeError("query started")),
             pytest.raises(RuntimeError, match="query started"),
         ):
             await cursor.execute("SELECT 1", **kwargs)

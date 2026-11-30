@@ -45,7 +45,11 @@ The `polars1` and `polars2` dependency groups select Polars 1.x or 2.x, which Po
 The environments above have `polars1`; a second environment beside each, `benchmarks/.venv-polars2` or `/opt/pyathena/.venv-polars2`, has `polars2`.
 The `s3fs` dependency group installs [s3fs](https://github.com/fsspec/s3fs) for the filesystem suite's `s3fs` API in a third environment, `benchmarks/.venv-s3fs` or `/opt/pyathena/.venv-s3fs`, whose Polars version is not pinned.
 s3fs depends on aiobotocore, which pins botocore to a few patch releases, so the group is resolved apart from the other environments.
-The root `pyproject.toml` declares the three groups and the root `dev` group as conflicting, so `uv.lock` resolves each of them separately.
+The `filesystem` dependency group has only PyAthena, s3fs, and psutil, for interpreters that lack wheels of the DataFrame backends, such as free-threaded builds (#1324).
+It is synced alone, with `--only-group filesystem`, which leaves out the benchmark's own dependencies, into `benchmarks/.venv-fs315` or `/opt/pyathena/.venv-fs315` with Python 3.15, and into `.venv-fs315t` with its free-threaded build, 3.15t.
+These environments run only the filesystem and objects suites, every API of them, s3fs included, and the harness imports none of the DataFrame backends there.
+Python 3.15t has no wheel of psutil on Linux, so its sync builds psutil from source with a C compiler.
+The root `pyproject.toml` declares the four groups and the root `dev` group as conflicting, so `uv.lock` resolves each of them separately.
 The benchmark's default dependency groups include `polars1`; a sync with `--no-default-groups` needs `--group polars1` or `--group polars2`, or it installs whichever Polars version the lock resolves without them.
 The root `uv build -v` still builds only PyAthena, including a wheel built from its sdist.
 Benchmark dependencies do not become PyAthena runtime dependencies, and `uv sync --group dev` at the root does not install them.
@@ -130,7 +134,7 @@ As the results location, it removes leftovers by itself, but reports must be rec
 
 The deployment identity needs permission to create these resources and pass the instance role.
 Use an immutable, remotely accessible commit that contains this directory and the root `uv.lock`.
-Bootstrap checks out that commit, installs pinned uv and Python versions, and syncs the benchmark with `uv sync --locked`: with the `polars1` group into `/opt/pyathena/.venv`, and with the `polars2` group into `/opt/pyathena/.venv-polars2`.
+Bootstrap checks out that commit, installs pinned uv and Python versions, and syncs the benchmark with `uv sync --locked`: with the `polars1` group into `/opt/pyathena/.venv`, with the `polars2` group into `/opt/pyathena/.venv-polars2`, with the `s3fs` group into `/opt/pyathena/.venv-s3fs`, and with the `filesystem` group alone into `/opt/pyathena/.venv-fs315` and `/opt/pyathena/.venv-fs315t`, with the template's `FilesystemPythonVersion`, 3.15.2 by default, and its free-threaded build; it installs gcc for the latter.
 It signals setup completion to CloudFormation but does not prepare data or start measurements.
 The EC2 commands use `--no-sync` to reuse this verified environment; they do not revalidate the lockfile on every invocation.
 
@@ -228,13 +232,29 @@ The filesystem suite transfers one S3 object through PyAthena's `S3FileSystem` (
 Its operations, selected with `--transport`, are:
 
 - `read`: one `read()` of the whole object from a file opened with `block_size`; PyAthena's files read it as parallel range requests of that size and hold the parts and the joined object, about twice the object's size, in memory, while s3fs's file reads it as one stream through fsspec's read-ahead cache;
-- `get`: `get_file()` to a local file in the trial's temporary directory; PyAthena's reads one block at a time through a file opened with `block_size`, whose `bytes` cache requests the next block with the first read and one block at a time afterwards, and s3fs's reads parallel ranges of `chunksize` with `max_concurrency` requests at a time;
+- `get`: `get_file()` to a local file in the trial's temporary directory; PyAthena's reads waves of up to `max_workers` parallel ranges of `block_size`, at most as many as the request pool runs, and writes each wave before it reads the next (#1323), and s3fs's reads parallel ranges of `chunksize` with `max_concurrency` requests at a time;
 - `write`: writes through a file opened with `block_size`, which uploads the object as a multipart upload with parts of that size; PyAthena's files upload up to `max_workers` parts at a time, and s3fs's file one part at a time;
 - `put`: `put_file()` from a sparse local file of the object's size, so that no disk read bounds the upload; PyAthena's uploads up to `max_workers` parts of `block_size` at a time, and s3fs's `max_concurrency` parts of `chunksize`, or one PutObject for an object below both twice `chunksize` and 5 GiB;
 - `copy`: `cp_file()`, or `_cp_file()` of `AioS3FileSystem`, with parts of `block_size`; PyAthena copies an object over 5 GiB as a multipart copy with up to `max_workers` part copies at a time, and s3fs copies one over 150 MiB (`s3fs.core.MANAGED_COPY_THRESHOLD`) as a multipart copy of one part at a time; the copies of smaller objects, single CopyObject requests, are recorded as unsupported; PyAthena's copies exclude tags and annotations, which the generated objects do not have.
 
 Each case sets the filesystem's `max_workers` and the S3 client's `max_pool_connections`, through the connection's `s3_config` for PyAthena, and as `max_concurrency` and `config_kwargs` for s3fs, which creates its own client from the session's credentials.
 The `[filesystem]` section of `config.toml` sets the swept values, 8 and 40 workers and pools of 10 and 40 by default, and a `block_size` of 8 MiB.
+Its `clients` tables name sets of other botocore `Config` options of the S3 clients, passed the same way with every API; each is a case, and a name other than `default`, the only one by default, ends the case IDs, such as `filesystem-s3-sync-put-w8-p10-required`.
+The clients may not set `max_pool_connections`, which `pool_connections` sweeps.
+A run takes them from its `--config`, and a fleet worker from the queue's `config.toml`, so give `jobs` and `queue` the same configuration.
+For example, the upload checksum settings of #1325:
+
+```toml
+[filesystem.clients.default]
+
+[filesystem.clients.required]
+request_checksum_calculation = "when_required"
+
+[filesystem.clients.unsigned]
+request_checksum_calculation = "when_required"
+s3 = { payload_signing_enabled = false }
+```
+
 The suite's scales are the object sizes in bytes in `[filesystem] sizes`, not the row counts in `[scales]`: 64 MiB (small), 256 MiB (medium), 1 GiB (large), and 6 GiB (xlarge) by default.
 A `get` also writes the object to the trial's temporary directory, which the parent process measures as the peak temp dir and removes; on the Amazon Linux 2023 hosts, that directory is on the tmpfs `/tmp`, so the object stays in memory outside the process's RSS. A `put` reads a sparse file, which no disk bounds.
 
@@ -295,11 +315,12 @@ Its operations, selected with `--transport`, and the result each trial checks ar
 - `find`: `find(prefix)` of the set's listing; the keys returned;
 - `info`: `info(path)` of each file, through a thread pool of the case's concurrency for the synchronous filesystem and through batches of `fsspec.asyn._run_coros_in_chunks` for the other two; the entries returned.
 
-Each case sets one concurrency from `[objects] concurrency`, 8 and 40 by default: the filesystem's `max_workers` and connection pool, as in the filesystem suite, and the `batch_size` of the `aio` and s3fs operations, which is the number of files they transfer at the same time.
-The synchronous `S3FileSystem` inherits fsspec's sequential loops for `cat`, `get`, `put`, `pipe`, and `copy`, so its concurrency only sizes its executor and pool; its `rm` and the other two APIs' delete in DeleteObjects requests of 1,000 keys, which no batch size affects; and `find` pages through ListObjectsV2 with every API.
+Each case sets one concurrency from `[objects] concurrency`, 8 and 40 by default: the filesystem's `max_workers` and connection pool, as in the filesystem suite, and the `batch_size` of the `cat`, `get`, `put`, `pipe`, and `copy` operations of every API, which is the number of files they transfer at the same time; the synchronous `S3FileSystem` runs them concurrently since #1322.
+With a concurrency of 1, `cat`, `get`, `put`, `pipe`, and `copy` transfer one object at a time, so their time per object is the latency of one call.
+`rm` deletes in DeleteObjects requests of up to 1,000 keys with every API, PyAthena's up to `max_workers` of them at once, so a set of up to 1,000 objects takes one request at any concurrency; `find` pages through ListObjectsV2 with every API.
 The `aio` API awaits each operation's coroutine on the trial's event loop, whose lag is sampled; the `sync` and `s3fs` APIs call the operation on the trial's thread.
 Besides the metrics of the filesystem suite, each trial records the objects per second and the process CPU time of the operation, user and system, as `cpu_seconds`.
-The objects that `put`, `pipe`, and `copy` create, the copies that an `rm` trial prepares, and the local files of `get` and `put`, are removed after the check, also when the preparation or the operation failed, and a removal that fails makes the trial an error; a write of the `aio` API that a failed batch leaves running in a thread may create an object after the removal.
+The objects that `put`, `pipe`, and `copy` create, the copies that an `rm` trial prepares, and the local files of `get` and `put`, are removed after the check, also when the preparation or the operation failed, and a removal that fails makes the trial an error.
 `cleanup` removes the sets and any remaining trial objects.
 
 ```bash
@@ -312,7 +333,7 @@ uv run --no-sync python -m pyathena_bench jobs \
 ## Measurement semantics
 
 Each warmup and measured trial runs in a fresh child process, with imports outside the measurement baseline.
-All DataFrame backends are imported before the baseline, including for row cursors.
+All DataFrame backends are imported before the baseline, including for row cursors, except in the `fs315` and `fs315t` environments, which have none; compare the RSS of their trials with each other, not with those of the other environments.
 Absolute RSS therefore includes the harness's common imports; inspect the baseline and increase when interpreting memory overhead.
 A concurrent batch shares one child process, so its RSS belongs to the batch rather than an individual query.
 Defaults are one discarded warmup and five measured trials per case, executed serially by the parent.
@@ -418,6 +439,8 @@ With `--split-pages`, a job whose single trial needs at least that many pages be
 `jobs` accepts `--warmups` and `--repetitions` too; with either option, every job that is not split carries both values as arguments, so one queue can combine jobs with different trial counts under one stored configuration.
 `queue --jobs` accepts several job files, rejects duplicate job IDs, and orders the combined jobs as `jobs` orders one selection.
 `jobs --environment polars2` runs the selected jobs with Polars 2.x: each job names the environment, and its ID ends with `-polars2`, so one queue can hold the same cases for both Polars versions.
+`jobs --environment fs315` and `--environment fs315t` run jobs of the filesystem and objects suites with Python 3.15 and 3.15t in the same way, s3fs jobs included, which end with the environment's name too; `jobs` rejects the other suites for them.
+Each trial records `gil_enabled`, whether the GIL was enabled after the measurement, so that a run in `fs315t` shows whether an import re-enabled it; the run's environment records it as well.
 A worker runs such a job with the interpreter of `.venv-polars2` beside its own environment, and refuses to start if a job's environment is missing on its host; start the worker from the default environment, whose interpreter runs the other jobs.
 Select the families that use Polars, `polars` and `sqla_polars`, for this environment.
 

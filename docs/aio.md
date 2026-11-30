@@ -288,9 +288,9 @@ its coroutines run the blocking boto3 calls in threads that PyAthena owns, sized
 | | S3FileSystem | AioS3FileSystem |
 |---|---|---|
 | **Blocking calls** | Caller's thread | Thread pool of the filesystem |
-| **Parallelism** | Request pool of the filesystem | `asyncio.gather` on a thread pool; requests in the request pool |
+| **Parallelism** | Request pool of the filesystem | Tasks on the event loop, `batch_size` at a time; blocking calls on a thread pool; requests in the request pool |
 | **File handles** | `S3File` with thread pool | `AioS3File` with thread pool; `AioS3StreamedFile` from `open_async()` |
-| **Bulk delete** | Request pool, `max_workers` requests at once | Request pool, `max_workers` requests at once |
+| **Bulk delete** | Request pool, `batch_size` requests at once | Request pool, `batch_size` requests at once |
 | **Multipart copy** | Request pool, `max_workers` requests per copy | Request pool, `max_workers` requests per copy |
 | **Best for** | Synchronous applications | Async frameworks (FastAPI, aiohttp, etc.) |
 
@@ -301,18 +301,40 @@ default executor of the event loop, so `loop.set_default_executor()` neither lim
 blocks them:
 
 - The filesystem has a pool of `max_workers` threads for the blocking calls of its
-  coroutines, such as `_info()`, `_cat_file()`, `_put_file()`, and the completion and
-  cleanup of a multipart copy, and for the commit and abort of the files of
-  `open_async()`.
+  coroutines, such as `_info()`, `_cat_file()`, `_put_file()`, and `_cp_file()`, and for
+  the commit and abort of the files of `open_async()`. A copy runs the copy of
+  `S3FileSystem` in one of these threads, which it holds until the copy has ended, also
+  for a multipart copy, whose part and annotation copies run in the request pool.
 - Its internal `S3FileSystem` has a request pool of `max_workers` threads for the
   requests that these calls and the files run in parallel: the part copies of multipart
   copies and their annotation copies, the DeleteObjects batches of `_rm()`, and the
   range reads and parts of the files of `open()` and `open_async()`. A file or a copy
   runs at most its own `max_workers` requests at once, and all of them together run at
-  most the `max_workers` of the filesystem.
+  most the `max_workers` of the filesystem. A request submitted from a thread of the
+  request pool runs in that thread without counting toward the limit of its file or
+  copy.
 
 `max_workers` defaults to the `max_pool_connections` of the S3 client, 10 unless
 configured, as for `S3FileSystem`.
+
+`metadata()`, `getxattr()`, `setxattr()`, `get_tags()`, `put_tags()`, `chmod()`,
+`object_version_info()`, `list_multipart_uploads()`, `clear_multipart_uploads()`,
+`checksum()`, `created()`, `modified()`, `walk()`, `tree()`, `touch()`, and `rmdir()`
+run on the caller's thread, as with `S3FileSystem`, instead of through fsspec's event
+loop, so they also work inside a running event loop; the parallel requests of a
+recursive `chmod()` and of `clear_multipart_uploads()` run in the request pool. The
+coroutines `_metadata()`, `_getxattr()`, `_setxattr()`, `_get_tags()`, `_put_tags()`,
+`_chmod()`, `_object_version_info()`, `_list_multipart_uploads()`,
+`_clear_multipart_uploads()`, `_checksum()`, `_created()`, `_modified()`, `_tree()`,
+`_touch()`, and `_rmdir()` run them in the threads of the filesystem, and so do the
+listings of the asynchronous generator `_walk()`. A cancellation of
+`_clear_multipart_uploads()` that stops its call before the listing returns aborts no
+upload.
+
+`default_block_size`, `default_cache_type`, `max_workers`, `s3_additional_kwargs`,
+`allow_bucket_creation`, `allow_bucket_deletion`, `version_aware`, and `request_kwargs`
+are read-only attributes that return those of the internal `S3FileSystem`;
+`request_kwargs` returns a copy.
 
 The pools create threads as the calls need them, and each call runs with the caller's
 context variables, as with `asyncio.to_thread()`.
@@ -337,14 +359,53 @@ async with AioS3FileSystem(asynchronous=True) as fs:
 Cancelling a coroutine of the filesystem also stops the retries of the S3 requests that
 its call makes in these threads, including the part uploads and range reads that the
 call runs in parallel: no further attempt is made, and the wait before the next attempt
-ends. A request that has already been sent still runs to its end in its thread. The
-requests that run to their end after a cancellation keep their retries: the commit of a
-file, the CompleteMultipartUpload request of a multipart copy, and the aborts of
-multipart uploads.
-The range reads of a file from `open_async()`, the DeleteObjects requests of `_rm()`, and the annotation
-copies of a multipart copy are waited for before the cancellation is raised, also when
-the shutdown of the event loop at the end of `asyncio.run()` cancels the coroutine; a
-second cancellation stops that wait.
+ends. A write, such as one of `_put_file()` or `_pipe_file()`, sends no further part and
+aborts its multipart upload instead of completing it, and `_get_file()` reads and writes
+no further block. In a transaction, a cancelled `_put_file()` or `_pipe_file()` is left
+out of the commit, and its discard is attempted. A request that has already been sent still runs to its end in its
+thread. The requests that run to their end after a cancellation keep their retries: the
+commit of a file, the CompleteMultipartUpload request of a multipart upload or copy
+once it has been sent, and the aborts of multipart uploads. A copy whose upload has
+completed attempts every annotation before the cancellation is raised, as with a stop of
+an `S3FileSystem` batch.
+The call, the range reads of a file from `open_async()`, the DeleteObjects requests of
+`_rm()` are waited for before the
+cancellation is raised, also when the shutdown of the event loop at the end of
+`asyncio.run()` cancels the coroutine; a second cancellation stops that wait, and the
+call then ends in its thread. A copy invalidates the cached entries of its destination
+when it ends, also after that wait has stopped.
+
+`_cat()`, `_cat_ranges()`, `_pipe()`, `_put()`, `_get()`, `_copy()`, and `_mv()` run the
+coroutines of their objects as tasks, at most `batch_size` at a time, with the failure
+policy of the batch operations of `S3FileSystem` (see {ref}`filesystem`): a failure,
+other than an error that `on_error` keeps, starts no further task, cancels the running
+ones, and is raised once they have ended. The coroutine of an object is created only
+when its task starts, and `_mv()` deletes nothing after a failed copy.
+Cancelling one of these coroutines cancels its tasks and waits for them before the
+cancellation is raised, also when the shutdown of the event loop cancels them together
+with the coroutine.
+`batch_size` has the meaning that it has for `S3FileSystem`: the `batch_size` of the
+method, else that of the filesystem, else `max_workers`; `-1` is `max_workers`, and `0`
+and other negative values raise `ValueError` before any request. fsspec's default batch
+sizes, such as `gather_batch_size` in its configuration, do not apply to these
+coroutines. The `batch_size` of `AioS3FileSystem` is that of its internal
+`S3FileSystem`; assigning it sets that one.
+As with `S3FileSystem`, each download of `_get()` gets `max(1, max_workers // n)` range
+reads, and each upload of `_put()`, write of `_pipe()`, and copy of `_copy()` and
+`_mv()` as many parts or part copies; a smaller `max_workers` given to the method is
+kept. `n` is the number of paired paths, or the batch size when it is smaller. For
+`_put()`, `n` counts the local files only.
+As with `S3FileSystem.cat()`, `_cat()` of a single path whose expansion names only that
+path raises the error of its read whatever `on_error` is; a list of one path returns a
+dictionary that holds the error with `on_error="return"`.
+Pairs of `_get()`, `_put()`, `_copy()`, and `_pipe()` whose result would depend on the
+order of the transfers raise `ValueError` before anything is transferred, as with
+`S3FileSystem` (see {ref}`filesystem`), and `_get()` with `outfile` writes the objects
+into it one after another, in order, with `n` = 1.
+A recursive `_put()` sends no request for the local directories. `_rm()` sends
+`batch_size` DeleteObjects requests at a time, as `S3FileSystem.rm()` does; its
+`max_workers` argument is a deprecated alias of `batch_size`. Like `S3FileSystem.rm()`,
+it sends every request, also after one fails, and raises once they have ended.
 
 ### Executor strategy
 
@@ -355,11 +416,13 @@ creates new threads. `S3ThreadPoolExecutor` and `S3AioThreadPool` are aliases of
 `S3AioExecutor` is kept for compatibility: it is an `S3ThreadPool` that ignores its
 `loop` argument, with a `DeprecationWarning` if one is given.
 `S3Executor.map()` and `S3Executor.map_async()` run a callable for each item in the
-executor and return the outcomes in the order of the items. With `stop_on_failure`,
-the default, the first failure cancels the calls that have not started, stops the
-retries of the running ones, and is raised once they have ended. A call that runs in an
-`S3ThreadPool` must not map on that pool, which would wait for the threads that the
-call holds; a scope of the filesystem runs such calls in the calling thread.
+executor and return an `S3MapResult`, whose `results` hold the result of each call, or
+the exception of a call that failed or did not run, in the order of the items. With
+`stop_on_failure`, the default, the first failure that counts, every one by default,
+cancels the calls that have not started, stops the retries of the running ones, and is
+raised once they have ended. A call that runs in an `S3ThreadPool` must not map on that
+pool, which would wait for the threads that the call holds; a scope of the filesystem
+runs such calls in the calling thread.
 
 The file handles of `AioS3FileSystem.open()` run their multipart uploads and parallel
 range reads in the request pool of the filesystem, at most the `max_workers` of the
@@ -388,8 +451,13 @@ async with await fs.open_async("s3://my-bucket/data/file.bin", "rb") as f:
 ```
 
 - A read splits the requested range into ranges of the block size, and reads them in
-  parallel. When a range fails, the reads that have not finished are cancelled, and the
-  running ones make no further attempt. The file has no read cache.
+  parallel, or reads it in one request if the block size is not positive. When a range
+  fails, the reads that have not finished are cancelled, and the running ones make no
+  further attempt. The file has no read cache, and the `cache_type` and `cache_options`
+  arguments of `open_async()` are not used.
+- Only `read()` reads and only `write()` writes. `readline()`, `readlines()`,
+  `readuntil()`, `readinto()`, `readinto1()`, iteration, and `writelines()` raise
+  `io.UnsupportedOperation`.
 - A write uploads each full block as a part of a multipart upload, with at most
   `max_workers` parts, including the parts copied from the existing object in an
   append, in flight. A write that would upload another part awaits one of them, so the
@@ -407,13 +475,28 @@ async with await fs.open_async("s3://my-bucket/data/file.bin", "rb") as f:
 - Once closing or the final flush has begun the commit, the commit completes even if
   the task that closes or flushes the file is cancelled, and leaving an `async with`
   block with an exception afterward does not abort it. A commit that fails aborts the
-  upload; leaving the block with an exception after a cancelled final flush, while that
-  abort runs, waits for it. An interrupt while the commit is being queued, such as a
+  upload; leaving the block with an exception afterward does not abort it again, also
+  if that abort failed. An interrupt while the commit is being queued, such as a
   repeated Ctrl+C under `asyncio.run()`, closes the file without committing it and
   aborts its multipart upload, if any. A further interrupt during that cleanup can leave
   the multipart upload incomplete; the close still does not wait forever.
 - Closing a file, or leaving its `async with` block, waits for its range reads, commit,
   and abort, also if the task is cancelled, and raises the cancellation after they end.
+- Closing the file, its final `flush(force=True)`, and leaving its `async with` block
+  with an exception run once. A close, or leaving the block with an exception, while
+  another task runs one of them waits for it, also if the task is cancelled, and raises
+  the cancellation afterward; a final flush meanwhile raises `ValueError`, as a second
+  final flush does. A close that waits raises the error of the one that it waited for,
+  if any, unless the task was cancelled, and returns with the file closed, also after a
+  final flush.
+  Leaving the block with an exception meanwhile aborts the upload unless its commit
+  has begun, and raises its own exception.
+- A close or a final flush while a write in another task uploads a part waits for that
+  write, and a flush meanwhile does nothing. Writing to a file from several tasks at
+  once is not supported.
+- An unpickled file is an `AioS3StreamedFile` with the same `max_workers`. Unpickling it
+  looks up the object, which can send a request and block; in a coroutine, unpickle it
+  in a thread, such as with `asyncio.to_thread()`.
 - A file opened for writing must be closed with `await f.close()` or an `async with`
   block. A file that is garbage collected before it is closed or its commit has begun
   is not committed: it emits a `ResourceWarning`, and its multipart upload is aborted.

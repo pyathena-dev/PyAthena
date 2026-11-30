@@ -5,117 +5,108 @@
 #
 # SPDX-License-Identifier: MIT
 
+import contextlib
+
 import pytest
 
+from pyathena.aio.connection import AioConnection
 from tests import ENV
+from tests.pyathena.util import connect_aio
 
 
-async def _aio_connect(schema_name="default", **kwargs):
-    from pyathena import aio_connect
+@contextlib.asynccontextmanager
+async def _cursor(cursor_class, request):
+    """Open a cursor of ``cursor_class`` on a connection to ``ENV.schema``.
 
-    if "work_group" not in kwargs:
-        kwargs["work_group"] = ENV.default_work_group
-    return await aio_connect(schema_name=schema_name, **kwargs)
+    Args:
+        cursor_class: The cursor class.
+        request: The fixture request, whose ``param`` holds connection options.
+
+    Yields:
+        The cursor, closed together with its connection on exit.
+    """
+    conn = await connect_aio(
+        schema_name=ENV.schema, cursor_class=cursor_class, **getattr(request, "param", {})
+    )
+    try:
+        async with conn.cursor() as cursor:
+            yield cursor
+    finally:
+        conn.close()
 
 
 @pytest.fixture
-async def aio_cursor(request):
+def offline_connection_class():
+    """Return ``AioConnection``, the class of ``offline_connection`` in the aio tests.
+
+    Returns:
+        The connection class.
+    """
+    return AioConnection
+
+
+@pytest.fixture
+async def aio_cursor(request, aws_test_schema):
     from pyathena.aio.cursor import AioCursor
 
-    if not hasattr(request, "param"):
-        request.param = {}
-    conn = await _aio_connect(schema_name=ENV.schema, cursor_class=AioCursor, **request.param)
-    try:
-        async with conn.cursor() as cursor:
-            yield cursor
-    finally:
-        conn.close()
+    async with _cursor(AioCursor, request) as cursor:
+        yield cursor
 
 
 @pytest.fixture
-async def aio_dict_cursor(request):
+async def aio_dict_cursor(request, aws_test_schema):
     from pyathena.aio.cursor import AioDictCursor
 
-    if not hasattr(request, "param"):
-        request.param = {}
-    conn = await _aio_connect(schema_name=ENV.schema, cursor_class=AioDictCursor, **request.param)
-    try:
-        async with conn.cursor() as cursor:
-            yield cursor
-    finally:
-        conn.close()
+    async with _cursor(AioDictCursor, request) as cursor:
+        yield cursor
 
 
 @pytest.fixture
-async def aio_pandas_cursor(request):
+async def aio_pandas_cursor(request, aws_test_schema):
     from pyathena.aio.pandas.cursor import AioPandasCursor
 
-    if not hasattr(request, "param"):
-        request.param = {}
-    conn = await _aio_connect(schema_name=ENV.schema, cursor_class=AioPandasCursor, **request.param)
-    try:
-        async with conn.cursor() as cursor:
-            yield cursor
-    finally:
-        conn.close()
+    async with _cursor(AioPandasCursor, request) as cursor:
+        yield cursor
 
 
 @pytest.fixture
-async def aio_arrow_cursor(request):
+async def aio_arrow_cursor(request, aws_test_schema):
     from pyathena.aio.arrow.cursor import AioArrowCursor
 
-    if not hasattr(request, "param"):
-        request.param = {}
-    conn = await _aio_connect(schema_name=ENV.schema, cursor_class=AioArrowCursor, **request.param)
-    try:
-        async with conn.cursor() as cursor:
-            yield cursor
-    finally:
-        conn.close()
+    async with _cursor(AioArrowCursor, request) as cursor:
+        yield cursor
 
 
 @pytest.fixture
-async def aio_polars_cursor(request):
+async def aio_polars_cursor(request, aws_test_schema):
     from pyathena.aio.polars.cursor import AioPolarsCursor
 
-    if not hasattr(request, "param"):
-        request.param = {}
-    conn = await _aio_connect(schema_name=ENV.schema, cursor_class=AioPolarsCursor, **request.param)
-    try:
-        async with conn.cursor() as cursor:
-            yield cursor
-    finally:
-        conn.close()
+    async with _cursor(AioPolarsCursor, request) as cursor:
+        yield cursor
 
 
 @pytest.fixture
-async def aio_s3fs_cursor(request):
+async def aio_s3fs_cursor(request, aws_test_schema):
     from pyathena.aio.s3fs.cursor import AioS3FSCursor
 
-    if not hasattr(request, "param"):
-        request.param = {}
-    conn = await _aio_connect(schema_name=ENV.schema, cursor_class=AioS3FSCursor, **request.param)
-    try:
-        async with conn.cursor() as cursor:
-            yield cursor
-    finally:
-        conn.close()
+    async with _cursor(AioS3FSCursor, request) as cursor:
+        yield cursor
 
 
 @pytest.fixture
-async def aio_spark_cursor(request):
+async def aio_spark_cursor(request, aws_test_schema):
     from pyathena.aio.spark.cursor import AioSparkCursor
 
-    if not hasattr(request, "param"):
-        request.param = {}
-    conn = await _aio_connect(
+    conn = await connect_aio(
         schema_name=ENV.schema,
         cursor_class=AioSparkCursor,
-        work_group=ENV.spark_work_group,
-        **request.param,
+        **{**getattr(request, "param", {}), "work_group": ENV.spark_work_group},
     )
-    cursor = await AioSparkCursor.create(conn)
     try:
-        yield cursor
+        cursor = await AioSparkCursor.create(conn)
+        try:
+            yield cursor
+        finally:
+            await cursor.close()
     finally:
-        await cursor.close()
+        conn.close()

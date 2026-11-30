@@ -73,9 +73,9 @@ awsathena = "pyathena.sqlalchemy.rest:AthenaRestDialect"
 "awsathena.aios3fs" = "pyathena.aio.sqlalchemy.s3fs:AthenaAioS3FSDialect"
 
 [project.optional-dependencies]
-sqlalchemy = ["sqlalchemy>=2.0.0"]
+sqlalchemy = ["sqlalchemy>=2.0.52"]
 aiosqlalchemy = [
-    "sqlalchemy[asyncio]>=2.0.0",
+    "sqlalchemy[asyncio]>=2.0.52",
 ]
 pandas = [
     "pandas>=3.0.0",
@@ -89,7 +89,7 @@ polars = [
 
 [dependency-groups]
 dev = [
-    "sqlalchemy[asyncio]>=2.0.0",
+    "sqlalchemy[asyncio]>=2.0.52",
     "pandas>=3.0.0",
     "pyarrow>=22.0.0",
     "polars>=1.39.0",
@@ -109,7 +109,11 @@ dev = [
     "sphinx",
     "sphinx-multiversion",
     "sphinxext-opengraph",
-    "furo",
+    # Furo depends on soupsieve through beautifulsoup4. Soupsieve 4.0, the first
+    # release that fixes all of GHSA-mmhr-3c5m-f64f, GHSA-6655-6qjp-jx7x, and
+    # GHSA-7g44-g9rc-x53w, requires Python 3.11.5 or later, so earlier Python 3.11
+    # releases leave out Furo and cannot build the documentation.
+    "furo; python_full_version >= '3.11.5'",
     "myst-parser",
     "sphinx-design",
     "cfn-lint>=1",
@@ -148,6 +152,7 @@ conflicts = [
         { package = "pyathena-benchmarks", group = "polars1" },
         { package = "pyathena-benchmarks", group = "polars2" },
         { package = "pyathena-benchmarks", group = "s3fs" },
+        { package = "pyathena-benchmarks", group = "filesystem" },
     ],
 ]
 
@@ -207,7 +212,7 @@ ignore = [
 [tool.ruff.lint.pydocstyle]
 convention = "google"
 # Overrides marked with @override inherit the base method's documentation.
-ignore-decorators = ["pyathena.util.override"]
+ignore-decorators = ["pyathena.util.override", "pyathena.filesystem.util.override"]
 
 [tool.ruff.lint.per-file-ignores]
 "tests/**" = [

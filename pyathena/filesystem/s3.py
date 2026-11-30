@@ -2,36 +2,42 @@
 
 from __future__ import annotations
 
+import _thread
+import atexit
 import contextlib
+import contextvars
 import functools
-import hashlib
+import gc
 import logging
 import mimetypes
 import os.path
-import time
-from collections.abc import Callable, Iterable, Mapping
+import sys
+import threading
+import warnings
+from collections.abc import Callable, Generator, Iterable, Mapping
+from concurrent.futures import CancelledError
 from copy import deepcopy
 from dataclasses import dataclass, field
 from datetime import datetime
-from io import BytesIO
-from typing import Any, BinaryIO, cast
-from urllib.parse import unquote_plus
+from glob import has_magic
+from io import BufferedIOBase, BufferedRandom, BufferedReader, BufferedWriter, BytesIO, FileIO
+from stat import S_ISDIR, S_ISREG
+from typing import TYPE_CHECKING, Any, BinaryIO, ClassVar, cast
 
-import botocore.exceptions
 from boto3 import Session
 from botocore import UNSIGNED
 from botocore.client import BaseClient, Config
 from fsspec import AbstractFileSystem
 from fsspec.callbacks import _DEFAULT_CALLBACK, Callback
 from fsspec.compression import compr
+from fsspec.config import apply_config
 from fsspec.core import get_compression
 from fsspec.implementations.local import LocalFileSystem, make_path_posix, trailing_sep
 from fsspec.spec import AbstractBufferedFile
-from fsspec.utils import check_contained, isfilelike, tokenize
+from fsspec.utils import check_contained, isfilelike, other_paths, stringify_path, tokenize
 
-import pyathena
-from pyathena.connection import Connection
-from pyathena.filesystem.s3_core import S3Core, S3DeleteBatch, S3DeleteResult
+from pyathena.filesystem.s3_cache import S3ListingCache
+from pyathena.filesystem.s3_core import S3Core, S3MultipartCopyPlan
 from pyathena.filesystem.s3_errors import S3ClientError
 from pyathena.filesystem.s3_executor import (
     ItemT,
@@ -42,35 +48,67 @@ from pyathena.filesystem.s3_executor import (
     _S3PoolScope,
 )
 from pyathena.filesystem.s3_object import (
+    S3CompleteMultipartUpload,
+    S3DeleteBatch,
+    S3DeleteResult,
     S3Metadata,
     S3MultipartUpload,
     S3MultipartUploadPart,
     S3Object,
     S3ObjectType,
     S3ObjectVersion,
-    S3StorageClass,
 )
+
+# Importable from here, as it was before the directory entries moved to S3Object.
+from pyathena.filesystem.s3_object import S3StorageClass as S3StorageClass
 from pyathena.filesystem.s3_path import S3Path
 from pyathena.filesystem.s3_path_pairing import S3PathPairing
-from pyathena.filesystem.s3_writer import _S3WriteSession
-from pyathena.util import RetryConfig, override
+from pyathena.filesystem.s3_retry import (
+    RetryPolicy,
+    S3RetryConfig,
+    raise_if_stopped,
+    unstoppable_retries,
+)
+from pyathena.filesystem.s3_writer import _S3WriteSession, _S3WriteState
+from pyathena.filesystem.util import override, user_agent_extra
+
+if TYPE_CHECKING:
+    from fsspec.dircache import DirCache
 
 _logger = logging.getLogger(__name__)
 
-# The request parameters on which the authorization of a lookup (HeadObject,
-# HeadBucket, or ListObjectsV2) depends.
-_LOOKUP_REQUEST_PARAMETERS = frozenset(
-    {
-        "ExpectedBucketOwner",
-        "RequestPayer",
-        "SSECustomerAlgorithm",
-        "SSECustomerKey",
-        "SSECustomerKeyMD5",
-    }
+
+# The message of the TypeError that a filesystem with an injected client, and
+# the files that it opens for reading, raise when they are pickled.
+_UNPICKLABLE_CLIENT_MESSAGE = (
+    "{cls} built with client= cannot be pickled, as its boto3 client "
+    "cannot be. To pickle it, for example to send it to Dask, Ray, or multiprocessing "
+    "workers, build it from s3fs-style arguments such as profile=, region_name=, or "
+    "key=, secret=, and token=."
 )
-# The second element of the dircache key, ``(path, _LOOKUPS_CACHE_KEY)``, of
-# the lookup results of a path made with lookup request parameters.
-_LOOKUPS_CACHE_KEY = "lookups"
+# The TypeError of the connection argument, which the filesystems no longer take.
+_CONNECTION_REMOVED_MESSAGE = (
+    "{cls} no longer takes the connection argument. Use "
+    "pyathena.fs.s3_filesystem(connection, {cls}), or pass client=connection.s3_client "
+    "and retry_config=connection.retry_config."
+)
+
+# Whether the cyclic garbage collector runs in a thread, and the closes of
+# files that it handed over (S3File._track_collection).
+_collecting = threading.local()
+
+# The ends of the closes that run in threads of the _thread module, which an
+# exit waits for (S3File._wait_for_handed_over_closes), and whether it has.
+_handed_over_closes: set[threading.Event] = set()
+_handed_over_closes_waited = False
+
+# The keyword arguments of the expansion of paths, which are not request
+# parameters: those that _expand_unversioned(), glob() (also fsspec's) and
+# _find_paths() take or pop. A new one belongs here, or cat() sends it with
+# GetObject.
+_EXPANSION_KWARGS = frozenset(
+    {"assume_literal", "detail", "maxdepth", "prefix", "refresh", "withdirs"}
+)
 
 
 class CompressedBuffer(BytesIO):
@@ -107,6 +145,329 @@ class CompressedBuffer(BytesIO):
         with compr[compression](buffer, mode="w") as f:
             f.write(value)
         return buffer.getvalue()
+
+
+class S3CompressedFile(BufferedIOBase):
+    """A file of ``open()`` that reads or writes its object through a codec of fsspec.
+
+    The stream of a codec does not close the file that it reads from or
+    writes to. Closing this closes the stream and then the file, which
+    commits a written file, unless the file belongs to a transaction, which
+    commits it afterwards. If closing the stream of a written file fails,
+    the file is discarded instead, so that no object is committed without
+    the end of its compressed data. Other attributes are those of the
+    stream.
+
+    Args:
+        stream: The stream of the codec, which reads from or writes to the
+            file. The streams of the codecs share no common base class.
+        file: The file of the object.
+    """
+
+    def __init__(self, stream: Any, file: S3File) -> None:
+        """Initialize the file.
+
+        Args:
+            stream: The stream of the codec, which reads from or writes to
+                the file.
+            file: The file of the object.
+        """
+        super().__init__()
+        self._stream = stream
+        self._file = file
+        self._closed = False
+
+    @classmethod
+    def open(cls, file: S3File, compression: str) -> S3CompressedFile:
+        """Read or write a file through a codec of fsspec.
+
+        Args:
+            file: The file of the object, opened in a binary mode.
+            compression: Name of a codec in ``fsspec.compression.compr``.
+
+        Returns:
+            The file that reads or writes through the codec.
+        """
+        try:
+            stream = compr[compression](file, mode=file.mode[0])
+        except BaseException:
+            cls._release(file)
+            raise
+        return cls(stream, file)
+
+    @property
+    def file(self) -> S3File:
+        """The file of the object, which the codec reads from or writes to."""
+        return self._file
+
+    @property
+    @override
+    def closed(self) -> bool:
+        return self._closed
+
+    @override
+    def close(self) -> None:
+        if self._closed:
+            # Waits for a close of the file that was handed over to another
+            # thread (see S3File.close()).
+            self._file.close()
+            return
+        self._closed = True
+        try:
+            self._stream.close()
+        except BaseException:
+            self._release(self._file)
+            raise
+        self._file.close()
+
+    @override
+    def __del__(self) -> None:
+        """Close nothing when the file is finalized without having been closed.
+
+        The stream of the codec and the file of the object are finalized
+        themselves, as without this file: the stream writes the end of the
+        compressed data, and the file, which commits the data then, hands
+        its close over to another thread where a wait could last forever,
+        such as during a garbage collection or in a thread of an
+        :class:`S3ThreadPool` (see :meth:`S3File.__del__`). Closing them
+        here, as ``IOBase`` does, would close the file in this thread.
+        """
+
+    @staticmethod
+    def _release(file: S3File) -> None:
+        """Release a file whose codec failed: close it, or discard it if it is written.
+
+        A failure is logged instead of raised, so that it does not mask the
+        error of the codec.
+
+        Args:
+            file: The file of the object.
+        """
+        try:
+            if "r" in file.mode:
+                file.close()
+            else:
+                file.discard()
+        except Exception:
+            _logger.exception(f"Failed to release s3://{file.path}.")
+
+    @override
+    def readable(self) -> bool:
+        return bool(self._stream.readable())
+
+    @override
+    def writable(self) -> bool:
+        return bool(self._stream.writable())
+
+    @override
+    def seekable(self) -> bool:
+        return bool(self._stream.seekable())
+
+    @override
+    def read(self, *args: Any, **kwargs: Any) -> bytes:
+        # Passes the arguments of a codec, whose names differ, such as `n` of
+        # zipfile.ZipExtFile.read().
+        return cast(bytes, self._stream.read(*args, **kwargs))
+
+    @override
+    def read1(self, *args: Any, **kwargs: Any) -> bytes:
+        read1 = getattr(self._stream, "read1", None) or self._stream.read
+        return cast(bytes, read1(*args, **kwargs))
+
+    @override
+    def readline(self, *args: Any, **kwargs: Any) -> bytes:
+        return cast(bytes, self._stream.readline(*args, **kwargs))
+
+    @override
+    def readinto(self, buffer: Any) -> int:
+        return cast(int, self._stream.readinto(buffer))
+
+    @override
+    def write(self, data: Any) -> int:
+        return cast(int, self._stream.write(data))
+
+    @override
+    def flush(self, *args: Any, **kwargs: Any) -> None:
+        # Passes the arguments of a codec, such as the mode of GzipFile.flush().
+        self._stream.flush(*args, **kwargs)
+
+    @override
+    def seek(self, offset: int, whence: int = 0) -> int:
+        return cast(int, self._stream.seek(offset, whence))
+
+    @override
+    def tell(self) -> int:
+        return cast(int, self._stream.tell())
+
+    def __getattr__(self, name: str) -> Any:
+        """Look up the other attributes on the stream of the codec.
+
+        Args:
+            name: The name of the attribute.
+
+        Returns:
+            The attribute of the stream.
+
+        Raises:
+            AttributeError: If the stream has no such attribute.
+        """
+        if name in {"_stream", "_file", "_closed"}:
+            # Not set yet, such as during initialization.
+            raise AttributeError(name)
+        return getattr(self._stream, name)
+
+
+class _S3LockedCallback(Callback):
+    """A progress callback whose uses, and those of its branches, are serialized.
+
+    The per-object calls of a batch operation run in parallel threads and
+    update the callback of the operation and the branches that it creates.
+    fsspec does not require a callback to be thread-safe, nor its branches to
+    be independent of it, so every use goes through one lock.
+
+    Args:
+        callback: The callback of the operation, or a branch of it.
+        lock: The lock of the operation.
+    """
+
+    def __init__(self, callback: Callback, lock: threading.Lock) -> None:
+        super().__init__()
+        self._callback = callback
+        self._lock = lock
+
+    def __enter__(self) -> _S3LockedCallback:
+        """Enter the callback.
+
+        Returns:
+            This callback, or a proxy of the callback that the wrapped one
+            returned from ``__enter__()``, if that is another one.
+        """
+        with self._lock:
+            entered = self._callback.__enter__()
+        if entered is self._callback:
+            return self
+        return _S3LockedCallback(entered, self._lock)
+
+    def __exit__(self, *exc_args: Any) -> Any:
+        """Exit the callback.
+
+        Args:
+            *exc_args: The exception of the block, if any.
+
+        Returns:
+            What the callback's ``__exit__()`` returns.
+        """
+        with self._lock:
+            return self._callback.__exit__(*exc_args)
+
+    def close(self) -> None:
+        """Close the callback."""
+        with self._lock:
+            self._callback.close()
+
+    def branched(self, path_1, path_2, **kwargs) -> Callback:
+        """Return a branch of the callback for the transfer of one file.
+
+        Args:
+            path_1: The source of the transfer.
+            path_2: The destination of the transfer.
+            **kwargs: Passed to the callback's ``branched()``.
+
+        Returns:
+            The branch, whose uses take the lock of this callback.
+        """
+        with self._lock:
+            return _S3LockedCallback(self._callback.branched(path_1, path_2, **kwargs), self._lock)
+
+    def set_size(self, size) -> None:
+        """Set the size of the callback.
+
+        Args:
+            size: The total.
+        """
+        with self._lock:
+            self._callback.set_size(size)
+
+    def absolute_update(self, value) -> None:
+        """Set the progress of the callback.
+
+        Args:
+            value: The progress.
+        """
+        with self._lock:
+            self._callback.absolute_update(value)
+
+    def relative_update(self, inc=1) -> None:
+        """Advance the progress of the callback.
+
+        Args:
+            inc: The increment.
+        """
+        with self._lock:
+            self._callback.relative_update(inc)
+
+    def call(self, hook_name=None, **kwargs) -> Any:
+        """Run the hooks of the callback.
+
+        Args:
+            hook_name: The hook to run, or None for all of them.
+            **kwargs: Passed to the hooks.
+
+        Returns:
+            What the callback's ``call()`` returns.
+        """
+        with self._lock:
+            return self._callback.call(hook_name, **kwargs)
+
+
+class _S3TreeListing:
+    """The listings of one ``tree()`` of an ``S3FileSystem``.
+
+    fsspec's ``tree()`` lists each directory with ``ls()`` of its name, which
+    a version ID query or an empty segment at the end of the name changes.
+    This object runs fsspec's ``tree()`` in place of the filesystem: a
+    directory that a listing of the same ``tree()`` returned is listed by
+    its key prefix (see :meth:`S3Object.listing_prefix`), and any
+    other path with ``ls()``.
+    """
+
+    def __init__(self, fs: S3FileSystem) -> None:
+        """Initialize the listings with no listed directory.
+
+        Args:
+            fs: The filesystem to list.
+        """
+        self._fs = fs
+        self._directories: dict[str, S3Object] = {}
+
+    def ls(self, path: str, detail: bool = True) -> list[S3Object]:
+        """List a path as ``S3FileSystem.ls(detail=True)`` does.
+
+        Args:
+            path: The path, or the name of a directory listed before.
+            detail: Unused; the entries are always returned, as fsspec's
+                ``tree()`` asks for them.
+
+        Returns:
+            A new list of the entries, which fsspec's ``tree()`` sorts in place.
+        """
+        directory = self._directories.get(path)
+        files = list(self._fs._walk_listing(path if directory is None else directory))
+        for f in files:
+            if f.type == S3ObjectType.S3_OBJECT_TYPE_DIRECTORY:
+                self._directories[f.name] = f
+        return files
+
+    def tree(self, **kwargs: Any) -> str:
+        """Run fsspec's ``tree()`` with these listings.
+
+        Args:
+            **kwargs: The arguments of ``tree()``.
+
+        Returns:
+            The tree as a string.
+        """
+        return cast(str, AbstractFileSystem.tree(self, **kwargs))
 
 
 class S3FileSystem(AbstractFileSystem):
@@ -167,11 +528,52 @@ class S3FileSystem(AbstractFileSystem):
     DEFAULT_BLOCK_SIZE: int = 5 * 2**20  # 5MiB
 
     protocol = ("s3", "s3a")
-    _extra_tokenize_attributes = ("default_block_size",)
+    # The boto3 session arguments of the client that the filesystem builds.
+    _SESSION_PASSING_ARGS: ClassVar[frozenset[str]] = frozenset(
+        {
+            "aws_access_key_id",
+            "aws_secret_access_key",
+            "aws_session_token",
+            "region_name",
+            "botocore_session",
+            "profile_name",
+        }
+    )
+    # The arguments of ``Session.client()`` taken from ``client_kwargs``.
+    _CLIENT_PASSING_ARGS: ClassVar[frozenset[str]] = frozenset(
+        {
+            "aws_access_key_id",
+            "aws_secret_access_key",
+            "aws_session_token",
+            "api_version",
+            "use_ssl",
+            "verify",
+            "endpoint_url",
+            "region_name",
+            "config",
+        }
+    )
+    # The arguments from which the filesystem builds its client, which an
+    # injected client (``client``) does not take.
+    _CLIENT_BUILDING_ARGS: ClassVar[frozenset[str]] = _SESSION_PASSING_ARGS | {
+        "key",
+        "username",
+        "secret",
+        "password",
+        "token",
+        "profile",
+        "anon",
+        "use_ssl",
+        "endpoint_url",
+        "connect_timeout",
+        "read_timeout",
+        "client_kwargs",
+        "config_kwargs",
+    }
 
     def __init__(
         self,
-        connection: Connection[Any] | None = None,
+        *,
         default_block_size: int | None = None,
         default_cache_type: str | None = None,
         max_workers: int | None = None,
@@ -179,16 +581,20 @@ class S3FileSystem(AbstractFileSystem):
         allow_bucket_creation: bool = False,
         allow_bucket_deletion: bool = False,
         version_aware: bool = False,
-        *args,
+        batch_size: int | None = None,
+        client: BaseClient | None = None,
+        retry_config: RetryPolicy | None = None,
         **kwargs,
     ) -> None:
         """Create a filesystem for Amazon S3.
 
+        The filesystem sends its requests with the boto3 S3 client given as
+        ``client``, or with a client that it builds from s3fs-compatible
+        arguments in ``kwargs``. :func:`pyathena.fs.s3_filesystem`
+        creates one with the S3 client and retry policy of a PyAthena
+        connection. All arguments are keyword arguments.
+
         Args:
-            connection: A PyAthena connection whose S3 client
-                (``Connection.s3_client``) and retry policy the filesystem uses.
-                Without one, the client is built from s3fs-compatible arguments
-                in ``kwargs``.
             default_block_size: The block size for reads and writes; defaults to
                 ``DEFAULT_BLOCK_SIZE``.
             default_cache_type: The fsspec cache type for reads, the name of a
@@ -207,7 +613,8 @@ class S3FileSystem(AbstractFileSystem):
                 None, the ``max_pool_connections`` of the S3 client (10
                 unless configured). A client that the filesystem builds gets
                 ``max_pool_connections`` from ``max_workers`` unless
-                ``config_kwargs`` sets it.
+                ``config_kwargs`` sets it; the connection pool of a given
+                ``client`` keeps its size.
             s3_additional_kwargs: Extra arguments for the object requests of
                 ``open()``, ``pipe_file()`` and ``put_file()``. Their
                 authorization parameters (``RequestPayer``,
@@ -222,19 +629,39 @@ class S3FileSystem(AbstractFileSystem):
             allow_bucket_deletion: Whether ``rmdir`` may delete a bucket.
             version_aware: Whether reads pin the object version observed at open
                 time.
-            *args: Passed to ``fsspec.AbstractFileSystem``.
-            **kwargs: Passed to ``fsspec.AbstractFileSystem``; without a
-                ``connection``, also s3fs-compatible client arguments.
-                ``requester_pays=True`` sends requester-pays requests with
-                the operations that accept ``RequestPayer``.
+            batch_size: The number of per-object calls of a batch operation
+                (``cat``, ``get``, ``put``, ``copy``, and the like) that run at
+                once, and of DeleteObjects requests of ``rm``, unless the call
+                gives its own. None or -1 is ``max_workers``.
+            client: The boto3 S3 client that the filesystem sends its requests
+                with. The filesystem does not close it. A filesystem with a
+                given client cannot be pickled.
+            retry_config: The retry policy of the requests, such as an
+                :class:`~pyathena.filesystem.s3_retry.S3RetryConfig` or a
+                :class:`pyathena.util.RetryConfig`; defaults to
+                ``S3RetryConfig()``. A policy with the default ``exceptions``
+                also retries the transient S3 error codes
+                (:attr:`~pyathena.filesystem.s3_core.S3Core.RETRY_ERROR_CODES`).
+            **kwargs: Passed to ``fsspec.AbstractFileSystem``; without
+                ``client``, also s3fs-compatible client arguments.
+                ``requester_pays=True`` sends requester-pays requests with the
+                operations that accept ``RequestPayer``.
+
+        Raises:
+            ValueError: If ``batch_size`` is neither positive, -1, nor None.
+            TypeError: If ``connection`` is given, or ``client`` with an
+                argument from which the filesystem builds a client, such as
+                ``key``, ``profile``, ``anon``, ``endpoint_url``,
+                ``client_kwargs``, or ``region_name``, other than one that
+                fsspec's configuration supplies.
         """
-        super().__init__(*args, **kwargs)
-        if connection:
-            client = connection.s3_client
-            retry_config = connection.retry_config
-        else:
+        self._reject_connection(type(self), kwargs)
+        super().__init__(**kwargs)
+        self.batch_size = self._check_batch_size(batch_size)
+        self._check_injected_client(type(self), client, kwargs)
+        self._client_injected = client is not None
+        if client is None:
             client = self._get_client_compatible_with_s3fs(max_workers=max_workers, **kwargs)
-            retry_config = RetryConfig()
         self.default_block_size = (
             default_block_size if default_block_size else self.DEFAULT_BLOCK_SIZE
         )
@@ -253,14 +680,90 @@ class S3FileSystem(AbstractFileSystem):
         requester_pays = kwargs.pop("requester_pays", False)
         # The parameters that authorize the access to the objects, sent with
         # every request that accepts them, and with a copy for its source.
-        request_kwargs = self._get_lookup_kwargs(self.s3_additional_kwargs)
+        request_kwargs = S3Core.authorization_params(self.s3_additional_kwargs)
         if requester_pays:
             request_kwargs.setdefault("RequestPayer", "requester")
         self._core = S3Core(
             client,
-            retry_config=retry_config,
+            retry_config=retry_config if retry_config is not None else S3RetryConfig(),
             request_kwargs={**request_kwargs, **S3Core.copy_from_source_params(request_kwargs)},
         )
+
+    @staticmethod
+    def _reject_connection(
+        filesystem_class: type[AbstractFileSystem], kwargs: Mapping[str, Any]
+    ) -> None:
+        """Reject the removed ``connection`` argument before anything else is checked.
+
+        Unknown arguments are passed to fsspec without an error, so without this
+        the filesystem would build its own client in place of the connection's.
+        ``AioS3FileSystem`` checks its arguments with it too.
+
+        Args:
+            filesystem_class: The class of the filesystem being created, whose
+                name and factory call the error shows.
+            kwargs: The keyword arguments of the filesystem.
+
+        Raises:
+            TypeError: If ``connection`` is given, even as None.
+        """
+        if "connection" in kwargs:
+            raise TypeError(_CONNECTION_REMOVED_MESSAGE.format(cls=filesystem_class.__name__))
+
+    @classmethod
+    def _check_injected_client(
+        cls,
+        filesystem_class: type[AbstractFileSystem],
+        client: BaseClient | None,
+        kwargs: Mapping[str, Any],
+    ) -> None:
+        """Reject the arguments that conflict with an injected client.
+
+        ``AioS3FileSystem`` checks its arguments with it too.
+
+        Args:
+            filesystem_class: The class of the filesystem being created, whose
+                fsspec configuration applies.
+            client: The ``client`` argument.
+            kwargs: The other keyword arguments of the filesystem, merged with
+                fsspec's configuration for the protocol.
+
+        Raises:
+            TypeError: If ``client`` is given with an argument from which the
+                filesystem builds a client, other than one that fsspec's
+                configuration supplies.
+        """
+        if client is not None:
+            # The settings of fsspec's configuration for the protocol, such as
+            # the FSSPEC_S3_* environment variables, apply to every filesystem
+            # and are ignored instead.
+            configured = apply_config(filesystem_class, {})
+            building_args = sorted(
+                k
+                for k in cls._CLIENT_BUILDING_ARGS
+                if kwargs.get(k) is not None and (k not in configured or kwargs[k] != configured[k])
+            )
+            if building_args:
+                raise TypeError(
+                    f"{', '.join(building_args)} cannot be combined with client, which the "
+                    "filesystem uses as it is."
+                )
+
+    @override
+    def __reduce__(self) -> tuple[Any, ...]:
+        """Reduce the filesystem for pickling, as fsspec does.
+
+        Returns:
+            The reduction of ``fsspec.AbstractFileSystem``, which creates the
+            filesystem again from its arguments.
+
+        Raises:
+            TypeError: If the filesystem was built with ``client``, whose
+                boto3 client cannot be pickled.
+        """
+        if self._client_injected:
+            raise TypeError(_UNPICKLABLE_CLIENT_MESSAGE.format(cls=type(self).__name__))
+        return cast(tuple[Any, ...], super().__reduce__())
 
     @property
     def core(self) -> S3Core:
@@ -268,14 +771,23 @@ class S3FileSystem(AbstractFileSystem):
         return self._core
 
     @property
-    def _client(self) -> BaseClient:
-        """The boto3 S3 client of the filesystem (``core.client``)."""
-        return self._core.client
+    def dircache(self) -> DirCache:
+        """The fsspec ``DirCache`` that holds the cached lookups and listings."""
+        return self._listing_cache.dircache
 
-    @property
-    def _retry_config(self) -> RetryConfig:
-        """The retry policy of the requests (``core.retry_config``)."""
-        return self._core.retry_config
+    @dircache.setter
+    def dircache(self, value: DirCache) -> None:
+        """Replace the ``DirCache`` that holds the cached lookups and listings.
+
+        Args:
+            value: The new ``DirCache``.
+        """
+        listing_cache = getattr(self, "_listing_cache", None)
+        if listing_cache is None:
+            # fsspec's __init__ assigns the first one.
+            self._listing_cache = S3ListingCache(value)
+        else:
+            listing_cache.dircache = value
 
     @property
     def request_kwargs(self) -> dict[str, Any]:
@@ -331,10 +843,10 @@ class S3FileSystem(AbstractFileSystem):
         if max_workers is not None:
             config_kwargs.setdefault("max_pool_connections", max_workers)
 
-        user_agent_extra = config_kwargs.pop("user_agent_extra", None)
-        if user_agent_extra and pyathena.user_agent_extra not in user_agent_extra:
-            user_agent_extra = f"{pyathena.user_agent_extra} {user_agent_extra}"
-        config_kwargs.update({"user_agent_extra": user_agent_extra or pyathena.user_agent_extra})
+        extra = config_kwargs.pop("user_agent_extra", None)
+        if extra and user_agent_extra not in extra:
+            extra = f"{user_agent_extra} {extra}"
+        config_kwargs.update({"user_agent_extra": extra or user_agent_extra})
         if connect_timeout := kwargs.pop("connect_timeout", None):
             config_kwargs.update({"connect_timeout": connect_timeout})
         if read_timeout := kwargs.pop("read_timeout", None):
@@ -362,30 +874,11 @@ class S3FileSystem(AbstractFileSystem):
         if profile := kwargs.pop("profile", None):
             kwargs.setdefault("profile_name", profile)
 
-        session = Session(
-            **{k: v for k, v in kwargs.items() if k in Connection._SESSION_PASSING_ARGS}
-        )
+        session = Session(**{k: v for k, v in kwargs.items() if k in self._SESSION_PASSING_ARGS})
         return session.client(
             "s3",
             config=Config(**config_kwargs),
-            **{k: v for k, v in client_kwargs.items() if k in Connection._CLIENT_PASSING_ARGS},
-        )
-
-    @staticmethod
-    def _directory_object(bucket: str, key: str | None, version_id: str | None = None) -> S3Object:
-        """Build an S3Object representing a directory entry."""
-        return S3Object(
-            init={
-                "ContentLength": 0,
-                "ContentType": None,
-                "StorageClass": S3StorageClass.S3_STORAGE_CLASS_DIRECTORY,
-                "ETag": None,
-                "LastModified": None,
-            },
-            type=S3ObjectType.S3_OBJECT_TYPE_DIRECTORY,
-            bucket=bucket,
-            key=key,
-            version_id=version_id,
+            **{k: v for k, v in client_kwargs.items() if k in self._CLIENT_PASSING_ARGS},
         )
 
     def _head_bucket(
@@ -396,109 +889,93 @@ class S3FileSystem(AbstractFileSystem):
     ) -> S3Object | None:
         """Get the bucket as a directory object with HeadBucket.
 
-        The result is cached under the bucket name, apart for each set of
-        lookup parameters (see ``_get_cached_lookup``). A missing bucket
-        evicts its entries and the cached bucket listing that still lists it.
+        The result is cached apart for each set of lookup parameters (see
+        :meth:`S3ListingCache.get_lookup`). A missing bucket evicts its
+        entries, every entry cached below it, and the cached bucket listing
+        that still lists it.
 
         Args:
             bucket: The bucket name.
             refresh: If True, bypass the cache and call HeadBucket.
-            lookup_kwargs: The lookup parameters (see ``_get_lookup_kwargs``)
+            lookup_kwargs: The lookup parameters (see :meth:`S3Core.authorization_params`)
                 to send with the request.
 
         Returns:
             The bucket object, or None if the bucket does not exist.
         """
         lookup_kwargs = lookup_kwargs or {}
-        file = None if refresh else self._get_cached_lookup(bucket, lookup_kwargs)
+        path = S3Path(bucket)
+        file = None if refresh else self._listing_cache.get_lookup(path, lookup_kwargs)
         if file is None:
             try:
-                bucket_entry = self.core.head_bucket(
-                    bucket, **self.core.operation_params("head_bucket", lookup_kwargs)
-                )
-            except FileNotFoundError:
-                self._evict_cache(bucket)
-                self._evict_cache((bucket, _LOOKUPS_CACHE_KEY))
-                # Evict the cached bucket listing only if it still lists the bucket.
-                buckets = self.dircache.get("")
-                if buckets and any(b.name == bucket for b in buckets):
-                    self._evict_cache("")
+                # Signing for a directory bucket or access point can create an
+                # S3 Express session, which names the bucket that is missing.
+                with self._evicting_stale(path):
+                    bucket_entry = self.core.head_bucket(
+                        bucket, **self.core.operation_params("head_bucket", lookup_kwargs)
+                    )
+            except FileNotFoundError as e:
+                if S3ClientError.code_of(e) is None:
+                    # An error that S3 returned has been evicted above.
+                    self._listing_cache.evict_missing(path)
                 return None
             file = S3Object.from_bucket(bucket_entry)
-            self._cache_lookup(bucket, lookup_kwargs, file)
+            self._listing_cache.put_lookup(path, lookup_kwargs, file)
         return file
 
     def _head_object(
         self,
-        path: str,
-        version_id: str | None = None,
+        path: S3Path,
         refresh: bool = False,
         lookup_kwargs: Mapping[str, Any] | None = None,
     ) -> S3Object | None:
         """Get the object with HeadObject.
 
-        The result is cached under the path, or under the version-qualified
-        path (spelled ``?versionId=``) for an explicit version, apart for each
-        set of lookup parameters
-        (see ``_get_cached_lookup``). An explicitly requested ``"null"``
-        version is not cached. A missing object evicts its entries and,
-        unless a version was requested, the cached listing of its parent that
-        still lists it.
+        The result is cached apart for an explicit version and for each set
+        of lookup parameters, except for an explicitly requested ``"null"``
+        version (see :meth:`S3ListingCache.put_lookup`). A missing object
+        evicts its entries and, unless a version was requested, the cached
+        listing of its parent that still lists it.
 
         Args:
-            path: The object path, optionally with a versionId query.
-            version_id: The version to get when the path has no version.
+            path: The path of the object, optionally with a version ID.
             refresh: If True, bypass the cache and call HeadObject.
-            lookup_kwargs: The lookup parameters (see ``_get_lookup_kwargs``)
+            lookup_kwargs: The lookup parameters (see :meth:`S3Core.authorization_params`)
                 to send with the request.
 
         Returns:
             The object, or None if it does not exist.
         """
-        s3_path = S3Path.parse(path)
-        version_id = s3_path.version_id if s3_path.version_id else version_id
-        if version_id:
-            # Cache an explicit version under its version-qualified path so
-            # that it neither reuses nor replaces the entry of another version,
-            # with a single spelling of the query so that a missing version
-            # evicts the entry whatever spelling looked it up.
-            path = str(s3_path.with_version_id(version_id))
-        # Writes invalidate only the path without the version, and an
-        # overwrite replaces the "null" version of a bucket without
-        # versioning, so that version is looked up every time.
-        cacheable = version_id != "null"
+        version_id = path.version_id
         lookup_kwargs = lookup_kwargs or {}
-        file = None if refresh else self._get_cached_lookup(path, lookup_kwargs)
+        file = None if refresh else self._listing_cache.get_lookup(path, lookup_kwargs)
         if file is None:
             try:
-                metadata = self.core.head_object(
-                    s3_path.with_version_id(version_id),
-                    **self.core.operation_params("head_object", lookup_kwargs),
-                )
-            except FileNotFoundError:
-                self._evict_cache(path)
-                self._evict_cache((path, _LOOKUPS_CACHE_KEY))
-                if not version_id:
-                    # Evict the cached listing of the parent only if it still
-                    # lists the path.
-                    parent_key = (self._parent(path), "/")
-                    files = self.dircache.get(parent_key)
-                    if files and any(f.name == path for f in files):
-                        self._evict_cache(parent_key)
+                # Signing for a directory bucket can create an S3 Express
+                # session, which reports a missing bucket.
+                with self._evicting_stale(path):
+                    metadata = self.core.head_object(
+                        path, **self.core.operation_params("head_object", lookup_kwargs)
+                    )
+            except FileNotFoundError as e:
+                if S3ClientError.code_of(e) is None:
+                    # An error that S3 returned has been evicted above.
+                    self._listing_cache.evict_missing(path)
                 return None
             if self.version_aware and not version_id:
                 # Pin the version of the object so that subsequent reads see
                 # the version observed here even if the object is overwritten.
                 version_id = metadata.version_id
             file = S3Object.from_metadata(metadata, version_id=version_id)
-            if cacheable:
-                self._cache_lookup(path, lookup_kwargs, file)
+            # Cached under the path as looked up, so that the lookup of the
+            # key stays cached under the key when the version is pinned.
+            self._listing_cache.put_lookup(path, lookup_kwargs, file)
         return file
 
     def _ls_buckets(self, refresh: bool = False) -> list[S3Object]:
         """List the buckets with ListBuckets, following its pages.
 
-        The listing is cached under ``""``.
+        The listing is cached.
 
         Args:
             refresh: If True, bypass the cache and call ListBuckets.
@@ -506,12 +983,12 @@ class S3FileSystem(AbstractFileSystem):
         Returns:
             The buckets as directory objects.
         """
-        buckets = None if refresh else self.dircache.get("")
+        buckets = None if refresh else self._listing_cache.get_buckets()
         if buckets is None:
             buckets = [
                 S3Object.from_bucket(b) for page in self.core.list_buckets() for b in page.buckets
             ]
-            self.dircache[""] = buckets
+            self._listing_cache.put_buckets(buckets)
         return buckets
 
     def _ls_dirs(
@@ -519,78 +996,91 @@ class S3FileSystem(AbstractFileSystem):
         path: str,
         prefix: str = "",
         delimiter: str = "/",
-        next_token: str | None = None,
-        max_keys: int | None = None,
         refresh: bool = False,
     ) -> list[S3Object]:
-        """List the objects and common prefixes under a path.
+        """List the objects and common prefixes under a bucket or key path.
 
-        A complete, non-empty listing of the path is cached under
-        ``(path, delimiter)``, and an empty one, or a listing that raises
-        FileNotFoundError because the bucket does not exist, evicts it.
-        ``invalidate_cache`` drops it when the path or a path under it is
-        invalidated.
-
-        A common prefix is named after its prefix without the final
-        delimiter, so the common prefix ``dir//`` of a key with an empty
-        segment, such as ``dir//x``, is the directory ``bucket/dir/``, and
-        ``/`` at the top of the bucket is ``bucket/``. Listing such a name
-        lists the keys under that prefix.
+        Lists the directory that the path names, as :meth:`_ls_prefix`
+        describes.
 
         Args:
-            path: The bucket or directory path to list, without the protocol.
+            path: The bucket or key path to list, without the protocol or a
+                trailing slash.
             prefix: Key prefix to filter by, relative to the path. A prefixed
                 listing is neither read from nor written to the cache.
             delimiter: Delimiter to group keys by; ``""`` lists recursively.
-            next_token: Continuation token to start listing from. A listing
-                that starts from a token is neither read from nor written to
-                the cache.
-            max_keys: Maximum number of keys per ListObjectsV2 request.
             refresh: If True, bypass the cache and list from S3.
 
         Returns:
             The listed directories and files.
         """
         s3_path = S3Path.parse(path)
-        use_cache = not prefix and not next_token
-        # S3Path.parse() names the bucket by "bucket/" too, but here it is the
-        # directory of the common prefix "/".
-        key = "" if s3_path.key is None and path.endswith("/") else s3_path.key
-        if key is not None:
-            prefix = f"{key}/{prefix}"
+        return self._ls_prefix(
+            S3Object.directory(s3_path.bucket, s3_path.key),
+            prefix=prefix,
+            delimiter=delimiter,
+            refresh=refresh,
+        )
 
-        cache_key = (path, delimiter)
-        cached = self.dircache.get(cache_key) if use_cache and not refresh else None
+    def _ls_prefix(
+        self,
+        directory: S3Object,
+        prefix: str = "",
+        delimiter: str = "/",
+        refresh: bool = False,
+    ) -> list[S3Object]:
+        """List the objects and common prefixes under the key prefix of a directory.
+
+        A complete, non-empty listing of the directory is cached with the
+        name of the directory and the delimiter, and an empty one evicts it.
+        A listing that finds the bucket missing evicts every entry cached
+        of the bucket (see :meth:`_evicting_stale`). ``invalidate_cache``
+        drops it when the path or a path under it is invalidated.
+
+        A common prefix is named after its prefix without the final
+        delimiter, so the common prefix ``dir//`` of a key with an empty
+        segment, such as ``dir//x``, is the directory ``bucket/dir/``, and
+        ``/`` at the top of the bucket is ``bucket/``. Its key is the prefix
+        without the final delimiter (see :meth:`S3Object.listing_prefix`).
+
+        Args:
+            directory: The bucket or directory to list, as a listing or
+                :meth:`S3Object.directory` returns it.
+            prefix: Key prefix to filter by, relative to the directory. A
+                prefixed listing is neither read from nor written to the
+                cache.
+            delimiter: Delimiter to group keys by; ``""`` lists recursively.
+            refresh: If True, bypass the cache and list from S3.
+
+        Returns:
+            The listed directories and files.
+        """
+        bucket = directory.bucket
+        use_cache = not prefix
+        name = directory.name
+        cached = (
+            self._listing_cache.get_listing(name, delimiter) if use_cache and not refresh else None
+        )
         if cached is not None:
-            return cast(list[S3Object], cached)
+            return cached
 
         files: list[S3Object] = []
-        try:
+        with self._evicting_stale(S3Path(bucket)):
             for page in self.core.list_objects(
-                s3_path.bucket,
-                prefix=prefix,
+                bucket,
+                prefix=directory.listing_prefix() + prefix,
                 delimiter=delimiter,
-                max_keys=max_keys,
-                continuation_token=next_token,
             ):
                 files.extend(
-                    self._directory_object(s3_path.bucket, c.prefix[:-1])
-                    for c in page.common_prefixes
+                    S3Object.directory(bucket, c.prefix[:-1]) for c in page.common_prefixes
                 )
                 files.extend(S3Object.from_summary(o) for o in page.objects)
-        except FileNotFoundError:
-            # The bucket does not exist, so the cached listing is stale.
-            self._evict_cache(cache_key)
-            raise
         if use_cache:
-            if files:
-                self.dircache[cache_key] = files
-            else:
-                self._evict_cache(cache_key)
+            self._listing_cache.put_listing(name, delimiter, files)
         return files
 
     def ls(
-        self, path: str, detail: bool = False, refresh: bool = False, **kwargs
+        self, path: str | os.PathLike[str], detail: bool = False, refresh: bool = False, **kwargs
     ) -> list[S3Object] | list[str]:
         """List contents of an S3 path.
 
@@ -608,7 +1098,8 @@ class S3FileSystem(AbstractFileSystem):
                     ``version_aware=True``.
 
         Returns:
-            List of S3Object instances (if detail=True) or paths as strings (if detail=False).
+            Copies of the entries (if detail=True; see :meth:`S3Object.copy`),
+            or their paths as strings (if detail=False).
 
         Raises:
             FileNotFoundError: If the bucket does not exist, or if a key path
@@ -621,32 +1112,56 @@ class S3FileSystem(AbstractFileSystem):
             >>> fs.ls("s3://my-bucket")  # List objects in bucket
             >>> fs.ls("s3://my-bucket/", detail=True)  # Get detailed object info
         """
-        versions = kwargs.pop("versions", False)
+        files = self._ls_entries(path, refresh=refresh, versions=kwargs.pop("versions", False))
+        return [f.copy() for f in files] if detail else [f["name"] for f in files]
+
+    def _ls_entries(
+        self, path: str | os.PathLike[str], refresh: bool = False, versions: bool = False
+    ) -> list[S3Object]:
+        """List the entries of an S3 path as :meth:`ls` does, without copying them.
+
+        For the internal callers that only read the entries, which may be the
+        cached ones.
+
+        Args:
+            path: The path, as in :meth:`ls`.
+            refresh: If True, bypass the cache and fetch fresh results from S3.
+            versions: Whether to list all versions of the objects, as in
+                :meth:`ls`.
+
+        Returns:
+            The entries, in a list that the caller must not change.
+
+        Raises:
+            ValueError: If ``versions`` is True and the filesystem is not
+                version aware.
+            FileNotFoundError: As in :meth:`ls`.
+        """
         if versions and not self.version_aware:
             raise ValueError(
                 "Cannot list the object versions unless the filesystem is version aware."
             )
-        path = self._strip_protocol(path).rstrip("/")
+        path = self._strip_protocol(path)
         if path in ["", "/"]:
             files = self._ls_buckets(refresh)
         else:
             s3_path = S3Path.parse(path)
             key = s3_path.key
-            if key and s3_path.version_id:
+            if s3_path.version_id:
                 files = self._ls_version(s3_path, refresh=refresh)
             elif versions:
                 files = self._ls_object_versions(path)
             else:
                 files = self._ls_dirs(path, refresh=refresh)
                 if not files and key:
-                    file = self._head_object(path, refresh=refresh)
+                    file = self._head_object(s3_path, refresh=refresh)
                     if file:
                         files = [file]
             # An empty bucket lists nothing, while a missing bucket raises
             # from the listing.
             if not files and key:
                 raise FileNotFoundError(path)
-        return list(files) if detail else [f.name for f in files]
+        return files
 
     def _ls_version(self, s3_path: S3Path, refresh: bool = False) -> list[S3Object]:
         """List the object version that a key path with a version ID names.
@@ -662,7 +1177,7 @@ class S3FileSystem(AbstractFileSystem):
         Returns:
             The entry of the version, or an empty list if it does not exist.
         """
-        file = self._head_object(str(s3_path), refresh=refresh)
+        file = self._head_object(s3_path, refresh=refresh)
         if not file:
             return []
         if s3_path.version_id != "null":
@@ -675,31 +1190,80 @@ class S3FileSystem(AbstractFileSystem):
         """List a prefix including all versions of the objects.
 
         The listing is always fetched from S3 and is not cached, because the
-        dircache stores the current view of a path.
+        dircache stores the current view of a path. A key path with nothing
+        under it lists the versions of its object.
+
+        Args:
+            path: The bucket or key path, without the protocol.
+
+        Returns:
+            The listed directories and versions.
         """
         s3_path = S3Path.parse(path)
-        prefix = f"{s3_path.key}/" if s3_path.key else ""
-
-        files: list[S3Object] = []
-        for page in self.core.list_object_versions(s3_path.bucket, prefix=prefix, delimiter="/"):
-            files.extend(
-                self._directory_object(s3_path.bucket, c.prefix[:-1]) for c in page.common_prefixes
-            )
-            files.extend(S3Object.from_version(v) for v in page.versions)
-
+        files = self._ls_prefix_versions(S3Object.directory(s3_path.bucket, s3_path.key))
         if not files and s3_path.key:
             # The path may point at an object rather than a key prefix.
-            files = [
-                S3Object.from_version(v)
-                for page in self.core.list_object_versions(
-                    s3_path.bucket, prefix=s3_path.key, delimiter="/"
-                )
-                for v in page.versions
-                if v.key == s3_path.key
-            ]
+            with self._evicting_stale(S3Path(s3_path.bucket)):
+                files = [
+                    S3Object.from_version(v)
+                    for page in self.core.list_object_versions(
+                        s3_path.bucket, prefix=s3_path.key, delimiter="/"
+                    )
+                    for v in page.versions
+                    if v.key == s3_path.key
+                ]
         return files
 
-    def info(self, path: str, **kwargs) -> S3Object:
+    def _ls_prefix_versions(self, directory: S3Object) -> list[S3Object]:
+        """List the common prefixes and the versions of the objects under a directory.
+
+        Args:
+            directory: The bucket or directory to list (see
+                :meth:`S3Object.listing_prefix`).
+
+        Returns:
+            The listed directories and versions, not cached.
+        """
+        bucket = directory.bucket
+        files: list[S3Object] = []
+        with self._evicting_stale(S3Path(bucket)):
+            for page in self.core.list_object_versions(
+                bucket, prefix=directory.listing_prefix(), delimiter="/"
+            ):
+                files.extend(
+                    S3Object.directory(bucket, c.prefix[:-1]) for c in page.common_prefixes
+                )
+                files.extend(S3Object.from_version(v) for v in page.versions)
+        return files
+
+    def _ls_directory(
+        self, directory: S3Object, refresh: bool = False, versions: bool = False
+    ) -> list[S3Object]:
+        """List a listed directory or bucket by its key prefix, as ``ls()`` lists a path.
+
+        Args:
+            directory: A directory or bucket entry of a listing (see
+                :meth:`S3Object.listing_prefix`).
+            refresh: If True, bypass the cache and list from S3.
+            versions: Whether to list all versions of the objects, as
+                ``ls(versions=True)`` does.
+
+        Returns:
+            A new list of the listed directories and files.
+
+        Raises:
+            FileNotFoundError: If nothing is listed under a directory, such as
+                one whose keys have been deleted since it was listed.
+        """
+        if versions:
+            files = self._ls_prefix_versions(directory)
+        else:
+            files = self._ls_prefix(directory, refresh=refresh)
+        if not files and directory.key is not None:
+            raise FileNotFoundError(directory.name)
+        return list(files)
+
+    def info(self, path: str | os.PathLike[str] | S3Path, **kwargs) -> S3Object:
         """Return information about an S3 path.
 
         Uses the directory cache first: a cached entry for the path is
@@ -713,12 +1277,14 @@ class S3FileSystem(AbstractFileSystem):
         exists, with a ListObjectsV2 request (``Delimiter="/"``,
         ``MaxKeys=1``) that checks whether it is a key prefix; a bucket path
         is looked up with HeadBucket. If these requests find a listed object
-        missing, or find a key prefix, the cached listing of the parent is
-        removed. With ``version_aware``, a cached file
-        entry without a version ID is looked up again. With an explicit
+        missing, the cached listing of the parent is removed, and if they
+        find a key prefix, a cached listing of the parent that is left is
+        removed unless it lists the directory. With
+        ``version_aware``, a cached file entry without a version ID is looked
+        up again. With an explicit
         version, the cached entries of the path are skipped, the
-        HeadObject result is cached under the version-qualified path apart
-        from other versions, except for the ``null`` version, which an
+        HeadObject result is cached under the name and the version ID, apart
+        from the key and other versions, except for the ``null`` version, which an
         overwrite replaces, and a missing version is not looked up as a key
         prefix, since a version names an object. With request parameters on which the
         authorization of the requests depends (``ExpectedBucketOwner``,
@@ -729,7 +1295,9 @@ class S3FileSystem(AbstractFileSystem):
         parameters are used.
 
         Args:
-            path: S3 path (e.g., "s3://bucket" or "s3://bucket/key").
+            path: S3 path (e.g., "s3://bucket" or "s3://bucket/key"), or an
+                ``S3Path``, whose bucket, key and version are looked up as
+                they are, such as a key that a listing returns.
             **kwargs: Additional arguments including:
                 refresh: If True, bypass the cache and query S3.
                 version_id: The version ID to look up when the path has none.
@@ -738,32 +1306,76 @@ class S3FileSystem(AbstractFileSystem):
                 described above. Other request parameters are ignored.
 
         Returns:
-            S3Object describing the bucket, directory, or file. The root path
-            (``""``, ``"/"`` or ``"s3://"``) is a directory.
+            A copy of the S3Object describing the bucket, directory, or file
+            (see :meth:`S3Object.copy`). The root path (``""``, ``"/"`` or
+            ``"s3://"``) is a directory.
+
+        Raises:
+            FileNotFoundError: If the path does not exist.
+        """
+        return self._info_entry(path, **kwargs).copy()
+
+    def _info_entry(self, path: str | os.PathLike[str] | S3Path, **kwargs) -> S3Object:
+        """Return the entry of an S3 path as :meth:`info` does, without copying it.
+
+        For the internal callers that only read the entry, which may be the
+        cached one.
+
+        Args:
+            path: The path, as in :meth:`info`.
+            **kwargs: The arguments of :meth:`info`.
+
+        Returns:
+            The entry, which the caller must not change.
 
         Raises:
             FileNotFoundError: If the path does not exist.
         """
         refresh = kwargs.pop("refresh", False)
-        path = self._strip_protocol(path)
-        if path in ["/", ""]:
-            # S3Path.parse rejects the root path.
-            return S3Object(
-                init={
-                    "ContentLength": 0,
-                    "ContentType": None,
-                    "StorageClass": S3StorageClass.S3_STORAGE_CLASS_BUCKET,
-                    "ETag": None,
-                    "LastModified": None,
-                },
-                type=S3ObjectType.S3_OBJECT_TYPE_DIRECTORY,
-                bucket="",
-                key=None,
-                version_id=None,
-            )
-        s3_path = S3Path.parse(path)
-        version_id = s3_path.version_id if s3_path.version_id else kwargs.pop("version_id", None)
-        lookup_kwargs = self._get_lookup_kwargs(kwargs)
+        version_id = kwargs.pop("version_id", None)
+        if isinstance(path, S3Path):
+            s3_path = path
+        else:
+            name = self._strip_protocol(path)
+            if name in ["/", ""]:
+                # S3Path.parse rejects the root path.
+                return S3Object.root()
+            s3_path = S3Path.parse(name)
+        if version_id and not s3_path.version_id:
+            s3_path = s3_path.with_version_id(version_id)
+        # A lookup sends only the parameters that authorize it, which also
+        # select its cached result. Others that HeadObject accepts, such as
+        # IfMatch, PartNumber or ResponseContentType, would change the result.
+        return self._path_info(
+            s3_path, refresh=refresh, lookup_kwargs=self.core.authorization_params(kwargs)
+        )
+
+    def _path_info(
+        self,
+        path: S3Path,
+        refresh: bool = False,
+        lookup_kwargs: Mapping[str, Any] | None = None,
+    ) -> S3Object:
+        """Return information about the bucket, object or directory of a path.
+
+        As :meth:`info` describes, for a path whose bucket, key and version
+        are given as they are, such as a key listed with a version ID query
+        in its name.
+
+        Args:
+            path: The path, with the version to look up, if any.
+            refresh: If True, bypass the cache and query S3.
+            lookup_kwargs: The lookup parameters (see :meth:`S3Core.authorization_params`).
+
+        Returns:
+            S3Object describing the bucket, directory, or file.
+
+        Raises:
+            FileNotFoundError: If the path does not exist.
+        """
+        version_id = path.version_id
+        lookup_kwargs = lookup_kwargs or {}
+        name = path.name
         # Cached entries describe the current version of a path as looked up
         # without lookup parameters, so an explicit version or lookup
         # parameters use only the HeadObject cache of that version and those
@@ -772,13 +1384,13 @@ class S3FileSystem(AbstractFileSystem):
             caches: list[S3Object] | S3Object | None = self._ls_from_cache(path)
             if caches is not None:
                 if isinstance(caches, list):
-                    matches = [c for c in caches if c.name == path]
+                    matches = [c for c in caches if c["name"] == name]
                     # A key can be both an object and a key prefix.
                     cache = next(
                         (c for c in matches if c.type == S3ObjectType.S3_OBJECT_TYPE_FILE),
                         next(iter(matches), None),
                     )
-                elif caches.name == path:
+                elif caches.name == name:
                     cache = caches
                 else:
                     cache = None
@@ -795,84 +1407,39 @@ class S3FileSystem(AbstractFileSystem):
                         refresh = True
                     else:
                         return cache
-                else:
-                    return self._directory_object(
-                        s3_path.bucket, s3_path.key.rstrip("/") if s3_path.key else None, version_id
-                    )
-        if s3_path.key:
-            object_info = self._head_object(
-                path, refresh=refresh, version_id=version_id, lookup_kwargs=lookup_kwargs
-            )
+        if path.key:
+            object_info = self._head_object(path, refresh=refresh, lookup_kwargs=lookup_kwargs)
             if object_info:
                 return object_info
             if version_id:
-                raise FileNotFoundError(path)
+                raise FileNotFoundError(str(path))
         else:
-            bucket_info = self._head_bucket(path, refresh=refresh, lookup_kwargs=lookup_kwargs)
+            bucket_info = self._head_bucket(
+                path.bucket, refresh=refresh, lookup_kwargs=lookup_kwargs
+            )
             if bucket_info:
                 return bucket_info
-            raise FileNotFoundError(path)
+            raise FileNotFoundError(str(path))
 
-        page = self.core.list_objects_page(
-            s3_path.bucket,
-            prefix=f"{s3_path.key.rstrip('/')}/" if s3_path.key else "",
-            delimiter="/",
-            max_keys=1,
-            **self.core.operation_params("list_objects_v2", lookup_kwargs),
-        )
+        with self._evicting_stale(S3Path(path.bucket)):
+            page = self.core.list_objects_page(
+                path.bucket,
+                prefix=path.subtree_prefix,
+                delimiter="/",
+                max_keys=1,
+                **self.core.operation_params("list_objects_v2", lookup_kwargs),
+            )
         if (page.key_count or 0) > 0 or page.objects or page.common_prefixes:
+            directory = S3Object.directory(path.bucket, path.key.rstrip("/") if path.key else None)
             # Nothing caches the key prefix, and the cached listing of the
             # parent may predate it.
-            self._evict_cache((self._parent(path), "/"))
-            return self._directory_object(
-                s3_path.bucket, s3_path.key.rstrip("/") if s3_path.key else None, version_id
-            )
-        raise FileNotFoundError(path)
-
-    def _extract_parent_directories(
-        self, files: list[S3Object], bucket: str, base_key: str | None
-    ) -> list[S3Object]:
-        """Extract parent directory objects from file paths.
-
-        When listing files without delimiter, S3 doesn't return directory entries.
-        This method creates directory objects by analyzing file paths.
-
-        Args:
-            files: List of S3Object instances representing files.
-            bucket: S3 bucket name.
-            base_key: Base key path to calculate relative paths from.
-
-        Returns:
-            List of S3Object instances representing directories.
-        """
-        dirs = set()
-        base_key = base_key.rstrip("/") if base_key else ""
-
-        for f in files:
-            if f.key and f.type == S3ObjectType.S3_OBJECT_TYPE_FILE:
-                # Extract directory paths from file paths
-                f_key = f.key
-                if base_key and f_key.startswith(base_key + "/"):
-                    relative_path = f_key[len(base_key) + 1 :]
-                elif not base_key:
-                    relative_path = f_key
-                else:
-                    continue
-
-                # Get all parent directories
-                parts = relative_path.split("/")
-                for i in range(1, len(parts)):
-                    if base_key:
-                        dir_path = base_key + "/" + "/".join(parts[:i])
-                    else:
-                        dir_path = "/".join(parts[:i])
-                    dirs.add(dir_path)
-
-        return [self._directory_object(bucket, dir_path) for dir_path in dirs]
+            self._listing_cache.evict_listing_without_directory(path, directory.name)
+            return directory
+        raise FileNotFoundError(str(path))
 
     def _find(
         self,
-        path: str,
+        path: str | os.PathLike[str],
         maxdepth: int | None = None,
         withdirs: bool | None = None,
         **kwargs,
@@ -893,6 +1460,37 @@ class S3FileSystem(AbstractFileSystem):
         Raises:
             ValueError: If ``maxdepth`` is less than 1 or the path is the root.
         """
+        return [f for f, _ in self._find_paths(path, maxdepth, withdirs, **kwargs)]
+
+    def _find_paths(
+        self,
+        path: str | os.PathLike[str],
+        maxdepth: int | None = None,
+        withdirs: bool | None = None,
+        **kwargs,
+    ) -> list[tuple[S3Object, str | S3Path]]:
+        """List the objects below a path as :meth:`_find` does, with the paths they name.
+
+        A listed entry names its bucket and key (see :meth:`S3Object.to_path`),
+        and the path itself, also a version that its entry names after its
+        key alone, is named by the path string as given (see
+        :meth:`_find_under`).
+
+        Args:
+            path: S3 path to search under.
+            maxdepth: Maximum number of levels to descend, at least 1
+                (None for unlimited).
+            withdirs: Whether to include directories in the result.
+            **kwargs: Additional arguments including ``prefix`` and
+                ``refresh``, as described in ``find``.
+
+        Returns:
+            The objects found, and the directories if ``withdirs`` is True,
+            with the paths that they name.
+
+        Raises:
+            ValueError: If ``maxdepth`` is less than 1 or the path is the root.
+        """
         if maxdepth is not None and maxdepth < 1:
             raise ValueError("maxdepth must be at least 1")
         path = self._strip_protocol(path)
@@ -902,52 +1500,105 @@ class S3FileSystem(AbstractFileSystem):
         prefix = kwargs.pop("prefix", "")
         refresh = kwargs.pop("refresh", False)
 
-        if s3_path.key and s3_path.version_id:
-            return self._ls_version(s3_path, refresh=refresh)
+        if s3_path.version_id:
+            return [(f, path) for f in self._ls_version(s3_path, refresh=refresh)]
+        return self._find_under(
+            S3Object.directory(s3_path.bucket, s3_path.key),
+            maxdepth=maxdepth,
+            withdirs=withdirs,
+            prefix=prefix,
+            refresh=refresh,
+            name=path,
+        )
+
+    def _find_under(
+        self,
+        directory: S3Object,
+        maxdepth: int | None = None,
+        withdirs: bool | None = None,
+        prefix: str = "",
+        refresh: bool = False,
+        name: str | None = None,
+    ) -> list[tuple[S3Object, str | S3Path]]:
+        """List the objects below a directory, as described in ``find``, with the paths they name.
+
+        The directory is listed by its key prefix (see
+        :meth:`S3Object.listing_prefix`), never by parsing its name. A listed entry
+        names its bucket and key (see :meth:`S3Object.to_path`).
+
+        Args:
+            directory: The bucket, the directory or the object to search
+                under, as a listing or :meth:`S3Object.directory` returns it.
+            maxdepth: Maximum number of levels to descend, at least 1
+                (None for unlimited).
+            withdirs: Whether to include directories in the result.
+            prefix: Key prefix, relative to the directory, to filter the
+                listed keys by.
+            refresh: If True, bypass the cache and list from S3.
+            name: The path string that the caller passed for the directory,
+                which names the directory itself and which ``info()`` looks
+                up when nothing is listed below it; None for a listed
+                directory, which names its bucket and key.
+
+        Returns:
+            The objects found, and the directories if ``withdirs`` is True,
+            with the paths that they name.
+        """
+        bucket, key = directory.bucket, directory.key
+        own: str | S3Path = name if name is not None else S3Path(bucket, key)
         if maxdepth is not None:
             # The entries listed with the prefix lie as many levels further
             # below the path as the prefix has slashes.
             files = self._find_levels(
-                path, maxdepth - prefix.count("/"), prefix=prefix, refresh=refresh
+                directory, maxdepth - prefix.count("/"), prefix=prefix, refresh=refresh
             )
         else:
-            files = self._ls_dirs(path, prefix=prefix, delimiter="", refresh=refresh)
+            files = self._ls_prefix(directory, prefix=prefix, delimiter="", refresh=refresh)
             # S3 doesn't return directory entries without a delimiter, so the
             # directories are derived from the listed keys, below the last
-            # slash of the prefix, as with maxdepth.
+            # slash of the listed key prefix, as with maxdepth.
             if withdirs:
-                base_key = "/".join(k for k in (s3_path.key, prefix.rpartition("/")[0]) if k)
+                listed = directory.listing_prefix() + prefix
                 # Build a new list; files may be the cached listing.
-                files = files + self._extract_parent_directories(files, s3_path.bucket, base_key)
+                files = files + S3Object.parent_directories(
+                    files, bucket, listed[: listed.rfind("/") + 1]
+                )
 
-        if files:
+        found: list[tuple[S3Object, str | S3Path]] = [(f, f.to_path()) for f in files]
+        if found:
             # Something is listed below the path, so the path is a directory,
             # which fsspec includes with the directories. A bucket is not
             # included, since cp_file() cannot copy it in a recursive copy.
-            if withdirs and s3_path.key:
-                files = [self._directory_object(s3_path.bucket, s3_path.key), *files]
-        elif s3_path.key:
+            if withdirs and key:
+                found = [(S3Object.directory(bucket, key), own), *found]
+        elif key:
             # As in fsspec, the path itself is returned if it is an object,
             # or with withdirs if it is a directory.
             try:
-                files = [self.info(path, refresh=refresh)]
+                if name is not None:
+                    found = [(self._info_entry(name, refresh=refresh), own)]
+                else:
+                    found = [(self._path_info(S3Path(bucket, key), refresh=refresh), own)]
             except FileNotFoundError:
-                files = []
+                found = []
 
         if not withdirs:
-            files = [f for f in files if f.type != S3ObjectType.S3_OBJECT_TYPE_DIRECTORY]
-        return files
+            found = [(f, t) for f, t in found if f.type != S3ObjectType.S3_OBJECT_TYPE_DIRECTORY]
+        return found
 
     def _find_levels(
-        self, path: str, maxdepth: int, prefix: str = "", refresh: bool = False
+        self, directory: S3Object, maxdepth: int, prefix: str = "", refresh: bool = False
     ) -> list[S3Object]:
-        """List the entries below a path level by level with ``Delimiter="/"``.
+        """List the entries below a directory level by level with ``Delimiter="/"``.
+
+        Each listed directory is listed by its key prefix, never by parsing
+        its name (see :meth:`S3Object.listing_prefix`).
 
         Args:
-            path: S3 path to search under.
+            directory: The bucket or directory to search under.
             maxdepth: Number of levels to list.
-            prefix: Key prefix, relative to the path, to filter the first
-                level by.
+            prefix: Key prefix, relative to the directory, to filter the
+                first level by.
             refresh: If True, bypass the cache and list from S3.
 
         Returns:
@@ -956,15 +1607,15 @@ class S3FileSystem(AbstractFileSystem):
         if maxdepth < 1:
             return []
         result: list[S3Object] = []
-        for item in self._ls_dirs(path, prefix=prefix, delimiter="/", refresh=refresh):
+        for item in self._ls_prefix(directory, prefix=prefix, delimiter="/", refresh=refresh):
             result.append(item)
             if item.type == S3ObjectType.S3_OBJECT_TYPE_DIRECTORY:
-                result.extend(self._find_levels(item.name, maxdepth - 1, refresh=refresh))
+                result.extend(self._find_levels(item, maxdepth - 1, refresh=refresh))
         return result
 
     def find(
         self,
-        path: str,
+        path: str | os.PathLike[str],
         maxdepth: int | None = None,
         withdirs: bool | None = None,
         detail: bool = False,
@@ -996,8 +1647,9 @@ class S3FileSystem(AbstractFileSystem):
                 refresh: If True, bypass the cache and list from S3.
 
         Returns:
-            Dictionary mapping paths to S3Objects (if detail=True) or
-            list of paths (if detail=False).
+            Dictionary mapping paths to copies of their entries (if
+            detail=True; see :meth:`S3Object.copy`) or list of paths (if
+            detail=False).
 
         Raises:
             ValueError: If ``maxdepth`` is less than 1 or the path is the root.
@@ -1009,8 +1661,462 @@ class S3FileSystem(AbstractFileSystem):
         """
         files = self._find(path=path, maxdepth=maxdepth, withdirs=withdirs, **kwargs)
         if detail:
-            return {f.name: f for f in files}
-        return [f.name for f in files]
+            return {f["name"]: f.copy() for f in files}
+        return [f["name"] for f in files]
+
+    def walk(self, path, maxdepth=None, topdown=True, on_error="omit", **kwargs):
+        """Walk the directories below a path, as fsspec's ``walk()`` does.
+
+        Unlike fsspec, a listed directory is listed by its key prefix rather
+        than by its name (see :meth:`S3Object.listing_prefix`), so a directory whose
+        name ends in a version ID query or in an empty segment is walked as
+        it was listed. Its name in the listing of its parent is the part of
+        its name after the parent's name, such as ``""`` for the directory
+        ``bucket/dir/`` of the keys ``dir//x`` in ``bucket/dir``, and it is
+        walked under its name as listed.
+
+        Args:
+            path: The path to walk.
+            maxdepth: Maximum number of levels to walk, at least 1 (None for
+                unlimited).
+            topdown: Whether to yield a directory before the directories
+                below it. When True, removing names from the yielded
+                directory names skips their directories.
+            on_error: For the listing of the path, ``"omit"`` to yield
+                nothing if it fails, ``"raise"`` to raise its error, or a
+                callable that receives the error. As in fsspec, a directory
+                below the path whose listing fails is skipped.
+            **kwargs: ``refresh`` and ``versions``, as in ``ls()``, and
+                ``detail=True`` to yield copies of the entries by name
+                instead of the names. Other arguments are ignored.
+
+        Yields:
+            Tuples of a directory path, its directories, and its files.
+
+        Raises:
+            ValueError: If ``maxdepth`` is less than 1.
+        """
+        yield from self._walk_tree(
+            self._strip_protocol(path), maxdepth, topdown, on_error, False, kwargs
+        )
+
+    def _walk_tree(
+        self,
+        path: str,
+        maxdepth: int | None,
+        topdown: bool,
+        on_error: Any,
+        yield_failed: bool,
+        options: dict[str, Any],
+    ) -> Generator[tuple[str, Any, Any], None, None]:
+        """Walk a path as :meth:`walk` describes, listing in the calling thread.
+
+        Runs :meth:`_walk_steps` and lists what it asks for.
+
+        Args:
+            path: The path to walk, without the protocol.
+            maxdepth: Maximum number of levels to walk, at least 1.
+            topdown: Whether to yield a directory before those below it.
+            on_error: What to do with an error of the listing of the path,
+                as in :meth:`walk`.
+            yield_failed: Whether to yield a directory whose listing failed
+                with no entries, as fsspec's ``_walk()`` does.
+            options: The keyword arguments of :meth:`walk`, of which
+                ``detail``, ``refresh`` and ``versions`` are used.
+
+        Yields:
+            Tuples of a directory path, its directories, and its files.
+
+        Raises:
+            ValueError: If ``maxdepth`` is less than 1.
+        """
+        steps = self._walk_steps(
+            path, None, maxdepth, topdown, on_error, yield_failed, options.get("detail", False)
+        )
+        reply: list[S3Object] | OSError | None = None
+        while True:
+            try:
+                step = steps.send(reply)
+            except StopIteration:
+                return
+            if isinstance(step, tuple):
+                reply = None
+                yield step
+                continue
+            try:
+                reply = self._walk_listing(
+                    step, options.get("refresh", False), options.get("versions", False)
+                )
+            except OSError as e:
+                reply = e
+
+    def _walk_steps(
+        self,
+        path: str,
+        directory: S3Object | None,
+        maxdepth: int | None,
+        topdown: bool,
+        on_error: Any,
+        yield_failed: bool,
+        detail: bool,
+    ) -> Generator[tuple[str, Any, Any] | str | S3Object, list[S3Object] | OSError | None, None]:
+        """Walk a path, or a listed directory, as :meth:`walk` describes, without listing.
+
+        The walk of :meth:`walk` and of ``AioS3FileSystem._walk()``. Before
+        it yields the tuples of a directory, the generator yields what to
+        list, the path or the listed directory (see :meth:`_walk_listing`),
+        and is sent the entries, or the ``OSError`` of the listing. A tuple
+        is sent None, and the directories that the caller removes from the
+        names of a tuple yielded before those below it are not walked.
+
+        Args:
+            path: The path to walk, without the protocol, or the name of
+                ``directory``.
+            directory: The listed directory to walk, or None to list
+                ``path`` with ``ls()``.
+            maxdepth: Maximum number of levels to walk, at least 1.
+            topdown: Whether to yield a directory before those below it.
+            on_error: What to do with an error of the listing of the path,
+                as in :meth:`walk`.
+            yield_failed: Whether to yield a directory whose listing failed
+                with no entries, as fsspec's ``_walk()`` does.
+            detail: Whether to yield copies of the entries by name instead of
+                the names.
+
+        Yields:
+            What to list, and the tuples of a directory path, its
+            directories, and its files.
+
+        Raises:
+            ValueError: If ``maxdepth`` is less than 1.
+        """
+        if maxdepth is not None and maxdepth < 1:
+            raise ValueError("maxdepth must be at least 1")
+        listing = yield path if directory is None else directory
+        if isinstance(listing, OSError):
+            # As in fsspec, on_error runs while the error is handled, so that
+            # a bare raise in it raises the error again. Raising it here
+            # would replace the context that it was raised in.
+            context = listing.__context__
+            try:
+                raise listing
+            except OSError:
+                listing.__context__ = context
+                if on_error == "raise":
+                    raise
+                if callable(on_error):
+                    on_error(listing)
+            if yield_failed:
+                yield path, {} if detail else [], {} if detail else []
+            return
+        dirs, files = self._walk_entries(path, cast(list[S3Object], listing))
+        # The copies are yielded, and the listed entries are walked.
+        names: Any = {k: v.copy() for k, v in dirs.items()} if detail else list(dirs)
+        listed: Any = {k: v.copy() for k, v in files.items()} if detail else list(files)
+
+        if topdown:
+            yield path, names, listed
+        if maxdepth is not None:
+            maxdepth -= 1
+            if maxdepth < 1:
+                if not topdown:
+                    yield path, names, listed
+                return
+        for d in names:
+            # As in fsspec, on_error applies to the path itself, and the
+            # failed listings of the directories below it are omitted.
+            yield from self._walk_steps(
+                dirs[d].name, dirs[d], maxdepth, topdown, "omit", yield_failed, detail
+            )
+        if not topdown:
+            yield path, names, listed
+
+    def _walk_listing(
+        self, target: str | S3Object, refresh: bool = False, versions: bool = False
+    ) -> list[S3Object]:
+        """List a directory of a walk or of a tree.
+
+        Args:
+            target: The path to list as ``ls()`` does, or a directory that
+                a listing returned, which is listed by its key prefix (see
+                :meth:`S3Object.listing_prefix`).
+            refresh: If True, bypass the cache and list from S3.
+            versions: Whether to list the versions of the objects.
+
+        Returns:
+            The entries of the directory.
+
+        Raises:
+            FileNotFoundError: If nothing exists at the path, or nothing is
+                listed under the key prefix of a directory.
+        """
+        if isinstance(target, S3Object):
+            return self._ls_directory(target, refresh=refresh, versions=versions)
+        return self._ls_entries(target, refresh=refresh, versions=versions)
+
+    @staticmethod
+    def _walk_entries(
+        path: str, listing: list[S3Object]
+    ) -> tuple[dict[str, S3Object], dict[str, S3Object]]:
+        """Name the directories and files of a walked directory.
+
+        An entry named below the path is named by the rest of its name, which
+        an empty segment, or the folder marker of the path (its key followed
+        by ``/``), leaves empty. Another entry, such as the object that
+        ``ls()`` returns for the path itself, is named as fsspec's ``walk()``
+        names it.
+
+        Args:
+            path: The path of the walked directory.
+            listing: The entries of the directory.
+
+        Returns:
+            The directories and the files, by name.
+        """
+        dirs: dict[str, S3Object] = {}
+        files: dict[str, S3Object] = {}
+        for info in listing:
+            name = info["name"]
+            is_directory = info["type"] == S3ObjectType.S3_OBJECT_TYPE_DIRECTORY
+            if name.startswith(path + "/"):
+                (dirs if is_directory else files)[name[len(path) + 1 :]] = info
+                continue
+            pathname = S3Path.split_trailing_separators(name)[0]
+            if is_directory and pathname != path:
+                dirs[pathname.rsplit("/", 1)[-1]] = info
+            elif pathname == path:
+                files[""] = info
+            else:
+                files[pathname.rsplit("/", 1)[-1]] = info
+        return dirs, files
+
+    def du(self, path, total=True, maxdepth=None, withdirs=False, **kwargs):
+        """Return the sizes of the objects below a path, as fsspec's ``du()`` does.
+
+        Unlike fsspec, which looks up each path that ``find()`` returns, the
+        sizes are those of the entries that ``find()`` lists, as a cached
+        listing holds them, with no further request. Each entry is named by
+        its bucket and key without a version (see :meth:`S3Object.to_path`):
+        an object by the name that ``info()`` gives it, also the version that
+        the path names, and a directory such as ``bucket/d/`` of the keys
+        ``d//x`` by its key, or by its bucket if its key is empty. The sizes
+        of the entries of one name, such as an object and the key prefix of
+        the same name, are added.
+
+        Args:
+            path: The path to search under.
+            total: Whether to return the sum of the sizes instead of the
+                sizes by name.
+            maxdepth: Maximum number of levels to descend, at least 1 (None
+                for unlimited).
+            withdirs: Whether to include the directories, and the path itself
+                if it is a directory.
+            **kwargs: Additional arguments passed to ``find()``.
+
+        Returns:
+            The total size, or the sizes by name.
+        """
+        sizes: dict[str, int] = {}
+        if withdirs and self.isdir(path):
+            info = self._info_entry(path)
+            sizes[info["name"]] = info["size"]
+        for entry in self._find(path, maxdepth=maxdepth, withdirs=withdirs, **kwargs):
+            name = entry.to_path().name
+            sizes[name] = sizes.get(name, 0) + entry["size"]
+        return sum(sizes.values()) if total else sizes
+
+    def glob(self, path, maxdepth=None, **kwargs):
+        """Find the paths that match a glob pattern.
+
+        As fsspec's ``glob()``, except that only the keys that start with the
+        part of the last path component before the first wildcard are listed,
+        as with fsspec's asynchronous ``_glob()``.
+
+        Args:
+            path: S3 glob pattern, as a string or an ``os.PathLike``.
+            maxdepth: Maximum depth of the paths below the literal part of the
+                pattern, at least 1.
+            **kwargs: Additional arguments passed to ``find``, such as
+                ``detail``.
+
+        Returns:
+            The matching paths, or a dictionary of them and their objects with
+            ``detail=True``.
+        """
+        stripped = self._strip_protocol(path)
+        wildcards = [i for i in (stripped.find(c) for c in "*?[") if i >= 0]
+        stem = stripped[: min(wildcards)].rpartition("/")[2] if wildcards else ""
+        if stem and "prefix" not in kwargs:
+            kwargs["prefix"] = stem
+        if stripped.endswith("/"):
+            # The slashes that _strip_protocol() keeps after what looks like a
+            # version ID query end a pattern, which matches directories, as
+            # fsspec matches a pattern that ends in a slash.
+            detail = kwargs.pop("detail", False)
+            found = super().glob(stripped.rstrip("/"), maxdepth=maxdepth, detail=True, **kwargs)
+            return self._glob_directories(found, detail)
+        return super().glob(stringify_path(path), maxdepth=maxdepth, **kwargs)
+
+    @staticmethod
+    def _glob_directories(found: dict[str, Any], detail: bool) -> dict[str, Any] | list[str]:
+        """Return the directories among the paths that a glob found.
+
+        As fsspec's ``glob()`` returns them for a pattern that ends in a slash.
+
+        Args:
+            found: The paths that the glob found and their objects.
+            detail: Whether to return the objects too.
+
+        Returns:
+            The directories and their objects with ``detail``, or their paths.
+        """
+        directories = {
+            name: info
+            for name, info in found.items()
+            if info["type"] == S3ObjectType.S3_OBJECT_TYPE_DIRECTORY
+        }
+        return directories if detail else list(directories)
+
+    def tree(
+        self,
+        path: str | os.PathLike[str] = "/",
+        recursion_limit: int = 2,
+        max_display: int = 25,
+        display_size: bool = False,
+        prefix: str = "",
+        is_last: bool = True,
+        first: bool = True,
+        indent_size: int = 4,
+    ) -> str:
+        """Return a tree of the paths below a path, as fsspec's ``tree()`` does.
+
+        Unlike fsspec, a listed directory is listed by its key prefix rather
+        than by its name, as in :meth:`walk`.
+
+        Args:
+            path: The root path, as a string or an ``os.PathLike``.
+            recursion_limit: Maximum depth of the tree.
+            max_display: Maximum number of entries shown per directory.
+            display_size: Whether to show the sizes of the files.
+            prefix: The prefix of each line.
+            is_last: Whether the path is the last entry of its directory.
+            first: Whether the path is the root of the tree.
+            indent_size: Number of spaces per level.
+
+        Returns:
+            The tree as a string.
+        """
+        return _S3TreeListing(self).tree(
+            path=stringify_path(path),
+            recursion_limit=recursion_limit,
+            max_display=max_display,
+            display_size=display_size,
+            prefix=prefix,
+            is_last=is_last,
+            first=first,
+            indent_size=indent_size,
+        )
+
+    def get_mapper(
+        self,
+        root: str | os.PathLike[str] = "",
+        check: bool = False,
+        create: bool = False,
+        missing_exceptions=None,
+    ):
+        """Return a key/value store at a path, as fsspec's ``get_mapper()`` does.
+
+        Args:
+            root: The root path of the store, as a string or an ``os.PathLike``.
+            check: Whether to check that the root is writable.
+            create: Whether to create the root if it does not exist.
+            missing_exceptions: The exceptions that mean a missing key.
+
+        Returns:
+            The ``fsspec.mapping.FSMap`` of the root.
+        """
+        return super().get_mapper(
+            stringify_path(root),
+            check=check,
+            create=create,
+            missing_exceptions=missing_exceptions,
+        )
+
+    @classmethod
+    def _strip_protocol(cls, path):
+        """Remove the protocol and the trailing slashes from a path, as fsspec does.
+
+        Unlike fsspec, the slashes that end a version ID are kept (see
+        :meth:`S3Path.split_trailing_separators`), so that
+        ``s3://bucket/key?versionId=v1/`` names the version ``v1/``, also
+        when fsspec reopens a file of that version by its path.
+
+        Args:
+            path: The path, an ``os.PathLike``, or a list of them.
+
+        Returns:
+            The path without the protocol, or a list of them.
+        """
+        if isinstance(path, list):
+            return [cls._strip_protocol(p) for p in path]
+        # fsspec strips the slashes of a version ID too.
+        return super()._strip_protocol(path) + S3Path.version_separators(stringify_path(path))
+
+    @classmethod
+    def _parent(cls, path):
+        """Return the parent of a path, as fsspec's ``_parent()`` does.
+
+        A path with a version ID is split at the last slash before its version
+        ID query, also when the version ID contains slashes:
+        ``bucket/a/key?versionId=x/y`` is in ``bucket/a``, and the version
+        ``bucket/a/dir/?versionId=v1`` of a folder marker in ``bucket/a/dir``,
+        as fsspec splits it.
+
+        Args:
+            path: The path.
+
+        Returns:
+            The parent path, without the protocol.
+        """
+        stripped = cls._strip_protocol(path)
+        name, version_id = S3Path.split_version_id(stripped)
+        if version_id is None:
+            return super()._parent(path)
+        if "/" not in name:
+            return cls.root_marker
+        # As fsspec joins the parent to the root marker.
+        return cls.root_marker + name.rsplit("/", 1)[0].lstrip(cls.root_marker)
+
+    def unstrip_protocol(self, name: str | os.PathLike[str]) -> str:
+        """Add the protocol to a path, as fsspec's ``unstrip_protocol()`` does.
+
+        Args:
+            name: The path, as a string or an ``os.PathLike``.
+
+        Returns:
+            The path with the ``s3://`` protocol.
+        """
+        return cast(str, super().unstrip_protocol(stringify_path(name)))
+
+    @staticmethod
+    def _stringify_paths(path: Any) -> Any:
+        """Convert an ``os.PathLike`` path, or those of a list or tuple, to strings.
+
+        The paths are converted with fsspec's ``stringify_path``, as
+        ``_strip_protocol()`` converts them, but their slashes are kept. A
+        tuple becomes a list, so that the methods pair and expand it as a
+        list.
+
+        Args:
+            path: A path, or a list or tuple of paths.
+
+        Returns:
+            The converted path, or a new list of the converted paths.
+            Strings are returned unchanged.
+        """
+        if isinstance(path, (list, tuple)):
+            return [stringify_path(p) for p in path]
+        return stringify_path(path)
 
     def expand_path(self, path, recursive=False, maxdepth=None, **kwargs) -> list[str]:
         """Expand glob patterns and directories into the paths they match.
@@ -1031,24 +2137,156 @@ class S3FileSystem(AbstractFileSystem):
             The sorted matching paths.
 
         Raises:
-            ValueError: If ``maxdepth`` is less than 1.
+            ValueError: If ``maxdepth`` is less than 1, or a path with a
+                version ID is not an S3 path, such as a bucket path with a
+                version.
+            FileNotFoundError: If nothing matches.
+        """
+        # The expansion is sorted by name; a name of two paths is returned once.
+        return list(
+            dict.fromkeys(
+                name for name, _ in self._expand_paths(path, recursive, maxdepth, **kwargs)
+            )
+        )
+
+    def _expand_paths(
+        self, path, recursive: bool = False, maxdepth: int | None = None, **kwargs
+    ) -> list[tuple[str, str | S3Path]]:
+        """Expand glob patterns and directories as :meth:`expand_path`, with the paths they name.
+
+        A path that the caller passes names itself, as the string that
+        :meth:`expand_path` returns. A path that a listing returns names the
+        bucket and key of its entry (see :meth:`S3Object.to_path`), also when its
+        name ends in what looks like a version ID query, and the expansion
+        below a matched directory lists it by its key prefix. As in fsspec,
+        the directories are expanded below the matches of a recursive glob
+        pattern.
+
+        Args:
+            path: S3 path, glob pattern, or list of them.
+            recursive: Whether to include the paths below the directories.
+            maxdepth: Maximum depth of the expansion, at least 1.
+            **kwargs: Additional arguments passed to ``glob`` and ``find``,
+                and ``assume_literal``, as in fsspec.
+
+        Returns:
+            The names, as :meth:`expand_path` returns them, and the paths
+            that they name, sorted by name: the name itself for a path that
+            the caller passed, which the caller parses as a path string, and
+            an ``S3Path`` for a listed entry. A path that the caller passed
+            and a listed entry that name the same object are returned once,
+            as the first of them.
+
+        Raises:
+            ValueError: If ``maxdepth`` is less than 1, or a path with a
+                version ID is not an S3 path, such as a bucket path with a
+                version.
             FileNotFoundError: If nothing matches.
         """
         if maxdepth is not None and maxdepth < 1:
             raise ValueError("maxdepth must be at least 1")
         versions, others = self._split_version_paths(path)
-        out = {p for p in versions if not recursive or self.exists(p)}
+        for p in versions:
+            # A version ID query is read only after a key.
+            S3Path.parse(p)
+        # Insertion-ordered set of the names and the paths that they name.
+        out: dict[tuple[str, str | S3Path], None] = {
+            (p, p): None for p in versions if not recursive or self.exists(p)
+        }
         if others:
             try:
-                out.update(
-                    super().expand_path(others, recursive=recursive, maxdepth=maxdepth, **kwargs)
-                )
+                out.update(self._expand_unversioned(others, recursive, maxdepth, **kwargs))
             except FileNotFoundError:
                 if not out:
                     raise
         if not out:
             raise FileNotFoundError(path)
-        return sorted(out)
+        # The first name and path of each object, by what the path names.
+        expanded: dict[S3Path | str, tuple[str, str | S3Path]] = {}
+        for name, target in out:
+            try:
+                identity: S3Path | str = S3Path.of(target)
+            except ValueError:
+                # Such as the root path, which names no bucket.
+                identity = target
+            expanded.setdefault(identity, (name, target))
+        return sorted(expanded.values(), key=lambda item: item[0])
+
+    def _expand_unversioned(
+        self, paths: list[str], recursive: bool, maxdepth: int | None, **kwargs
+    ) -> dict[tuple[str, str | S3Path], None]:
+        """Expand paths without a version ID as fsspec's ``expand_path()`` does.
+
+        As :meth:`_expand_paths` describes: a path that the caller passes
+        names itself, and a listed entry names its bucket and key. As in
+        fsspec, a recursive glob pattern that matches nothing raises
+        ``FileNotFoundError`` when the matches are expanded below.
+
+        Args:
+            paths: The paths and glob patterns, without the protocol.
+            recursive: Whether to include the paths below the directories.
+            maxdepth: Maximum depth of the expansion.
+            **kwargs: Additional arguments passed to ``glob`` and ``find``,
+                and ``assume_literal``, as in fsspec.
+
+        Returns:
+            The insertion-ordered names and the paths that they name.
+
+        Raises:
+            FileNotFoundError: If nothing matches, or a recursive glob pattern
+                matches nothing.
+        """
+        assume_literal = kwargs.pop("assume_literal", False)
+        # The expansion asks glob() for the entries.
+        kwargs.pop("detail", None)
+        out: dict[tuple[str, str | S3Path], None] = {}
+        names: set[str] = set()
+
+        def add(name: str, target: str | S3Path) -> None:
+            """Add a name and the path that it names.
+
+            Args:
+                name: The name.
+                target: The path.
+            """
+            out[(name, target)] = None
+            names.add(name)
+
+        for p in paths:
+            if not assume_literal and S3Path.is_glob(p):
+                matches = cast(
+                    dict[str, S3Object], self.glob(p, maxdepth=maxdepth, detail=True, **kwargs)
+                )
+                for name, match in matches.items():
+                    add(name, match.to_path())
+                # As fsspec expands the matches, one level fewer deep.
+                if recursive and not (maxdepth is not None and maxdepth <= 1):
+                    if not matches:
+                        # As fsspec's expansion of no paths raises.
+                        raise FileNotFoundError([])
+                    depth = maxdepth - 1 if maxdepth is not None else None
+                    for match in matches.values():
+                        for f, target in self._find_under(
+                            match,
+                            depth,
+                            withdirs=True,
+                            prefix=kwargs.get("prefix", ""),
+                            refresh=kwargs.get("refresh", False),
+                        ):
+                            add(f.name, target)
+                continue
+            if recursive:
+                # With the directories, also when a caller's get() passes
+                # withdirs, which glob() above follows.
+                for f, target in self._find_paths(
+                    p, maxdepth=maxdepth, **{**kwargs, "withdirs": True}
+                ):
+                    add(f.name, target)
+            if p not in names and (not recursive or self.exists(p)):
+                add(p, p)
+        if not out:
+            raise FileNotFoundError(paths)
+        return out
 
     def _split_version_paths(self, path) -> tuple[list[str], list[str]]:
         """Split paths into those with a version ID and the others.
@@ -1060,17 +2298,14 @@ class S3FileSystem(AbstractFileSystem):
             Tuple of the paths with a version ID and the other paths, without
             the protocol.
         """
-        paths = [
-            self._strip_protocol(p)
-            for p in ([path] if isinstance(path, (str, os.PathLike)) else path)
-        ]
-        versions: list[str] = []
-        others: list[str] = []
-        for p in paths:
-            (versions if S3Path.has_version_id(p) else others).append(p)
-        return versions, others
+        return S3Path.partition_by_version(
+            [
+                self._strip_protocol(p)
+                for p in ([path] if isinstance(path, (str, os.PathLike)) else path)
+            ]
+        )
 
-    def exists(self, path: str, **kwargs) -> bool:
+    def exists(self, path: str | os.PathLike[str], **kwargs) -> bool:
         """Check if an S3 path exists.
 
         Determines whether a bucket, object, or prefix exists in S3.
@@ -1090,6 +2325,11 @@ class S3FileSystem(AbstractFileSystem):
             True if the path exists, False otherwise. A bucket that HeadBucket
             denies access to (403) exists.
 
+        Raises:
+            PermissionError: If the lookup of an object is denied (403).
+                Without ``s3:ListBucket`` on the bucket, S3 also answers 403
+                for a key that does not exist.
+
         Example:
             >>> fs = S3FileSystem()
             >>> fs.exists("s3://my-bucket/file.txt")
@@ -1101,18 +2341,18 @@ class S3FileSystem(AbstractFileSystem):
             # The root always exists.
             return True
         s3_path = S3Path.parse(path)
-        lookup_kwargs = self._get_lookup_kwargs(kwargs)
+        lookup_kwargs = self.core.authorization_params(kwargs)
         # The cached listings are made without lookup parameters.
         use_listings = not refresh and not lookup_kwargs
         if s3_path.key:
             try:
-                if use_listings and self._ls_from_cache(path):
+                if use_listings and self._ls_from_cache(s3_path):
                     return True
-                info = self.info(path, refresh=refresh, **lookup_kwargs)
+                info = self._info_entry(path, refresh=refresh, **lookup_kwargs)
                 return bool(info)
             except FileNotFoundError:
                 return False
-        if use_listings and self._ls_from_cache(s3_path.bucket):
+        if use_listings and self._ls_from_cache(S3Path(s3_path.bucket)):
             return True
         try:
             file = self._head_bucket(s3_path.bucket, refresh=refresh, lookup_kwargs=lookup_kwargs)
@@ -1122,7 +2362,7 @@ class S3FileSystem(AbstractFileSystem):
             return True
         return bool(file)
 
-    def rm_file(self, path: str, **kwargs) -> None:
+    def rm_file(self, path: str | os.PathLike[str], **kwargs) -> None:
         """Delete an S3 object with DeleteObject.
 
         Does nothing for a bucket path. If the path has a version ID, that
@@ -1138,6 +2378,7 @@ class S3FileSystem(AbstractFileSystem):
             TypeError: If kwargs has ``bucket``, ``key`` or ``version_id``,
                 or ``Bucket``, ``Key`` or ``VersionId``, which the path gives.
         """
+        path = stringify_path(path)
         s3_path = S3Path.parse(path)
         if not s3_path.key:
             return
@@ -1145,10 +2386,16 @@ class S3FileSystem(AbstractFileSystem):
             if name in kwargs:
                 raise TypeError(f"rm_file() got multiple values for keyword argument '{name}'")
         _logger.debug(f"Delete object: {s3_path.uri}")
-        self.core.delete_object(s3_path, **self.core.operation_params("delete_object", kwargs))
-        self.invalidate_cache(path)
+        try:
+            with self._evicting_stale(s3_path):
+                self.core.delete_object(
+                    s3_path, **self.core.operation_params("delete_object", kwargs)
+                )
+        finally:
+            # Also after a failure, which may have deleted the object.
+            self.invalidate_cache(path)
 
-    def rm(self, path, recursive=False, maxdepth=None, **kwargs) -> None:
+    def rm(self, path, recursive=False, maxdepth=None, batch_size=None, **kwargs) -> None:
         """Delete objects with DeleteObjects requests.
 
         Expands the paths with ``expand_path`` and deletes the matched objects
@@ -1156,23 +2403,64 @@ class S3FileSystem(AbstractFileSystem):
         one set of requests per bucket. A path with a version ID deletes that
         version without expansion.
 
+        Unlike the other batch operations, ``rm`` sends every DeleteObjects
+        request, also after another has failed, and raises once all of them
+        have ended: the first exception that a request raised, in the order
+        of the requests, with a note that lists the objects that S3 reported
+        as not deleted, or else an ``OSError`` that lists them. An interrupt
+        cancels the requests that have not started.
+
         Args:
             path: S3 path (s3://bucket/key) or list of paths to delete.
             recursive: Whether to delete all objects below the paths.
             maxdepth: Maximum depth to expand when ``recursive`` is True.
+            batch_size: Number of DeleteObjects requests to send at the same
+                time. By default the ``batch_size`` of the filesystem; None or
+                -1 there is ``max_workers``. ``max_workers`` is a deprecated
+                alias.
             **kwargs: Additional parameters passed to the DeleteObjects API.
                 ``Quiet`` (default True) sets the quiet mode of the requests.
 
         Raises:
-            ValueError: If a path is a bucket.
+            ValueError: If a path is a bucket, or ``batch_size`` is neither
+                positive, -1, nor None.
+            TypeError: If both ``batch_size`` and ``max_workers`` are given.
             OSError: If S3 could not delete some of the objects.
         """
+        path = self._stringify_paths(path)
+        max_workers = self._delete_batch_limit(batch_size, kwargs)
         paths = self._delete_paths(path, recursive=recursive, maxdepth=maxdepth)
-        self._delete_objects(paths, **kwargs)
+        self._delete_objects(paths, max_workers=max_workers, **kwargs)
+
+    def _delete_batch_limit(self, batch_size: int | None, kwargs: dict[str, Any]) -> int:
+        """Return the number of DeleteObjects requests of ``rm()`` to send at once.
+
+        Args:
+            batch_size: The ``batch_size`` argument of ``rm()``.
+            kwargs: The other arguments of ``rm()``, from which its deprecated
+                alias ``max_workers`` is removed.
+
+        Returns:
+            The number of requests.
+
+        Raises:
+            ValueError: If the number is neither positive, -1, nor None.
+            TypeError: If both ``batch_size`` and ``max_workers`` are given.
+        """
+        if "max_workers" in kwargs:
+            if batch_size is not None:
+                raise TypeError("rm() got both batch_size and its alias max_workers.")
+            warnings.warn(
+                "The max_workers argument of rm() is deprecated; use batch_size.",
+                DeprecationWarning,
+                stacklevel=3,
+            )
+            batch_size = kwargs.pop("max_workers")
+        return self._batch_limit(batch_size)
 
     def _delete_paths(
         self, path: str | list[str], recursive: bool = False, maxdepth: int | None = None
-    ) -> list[str]:
+    ) -> list[str | S3Path]:
         """Expand the paths that ``rm()`` deletes (see :meth:`S3PathPairing.delete_paths`).
 
         Args:
@@ -1181,19 +2469,25 @@ class S3FileSystem(AbstractFileSystem):
             maxdepth: Maximum depth to expand when ``recursive`` is True.
 
         Returns:
-            The paths with a version ID as given, followed by the expansion
-            of the other paths by ``expand_path``.
+            The paths with a version ID as given, followed by the paths that
+            the expansion of the other paths names (see
+            :meth:`_expand_paths`): the path strings that the caller passed,
+            and the listed paths.
 
         Raises:
             ValueError: If a path is a bucket.
         """
         versioned_paths, unversioned_paths = S3PathPairing.delete_paths(path)
+        paths: list[str | S3Path] = list(versioned_paths)
         if not unversioned_paths:
-            # expand_path raises FileNotFoundError for no paths.
-            return versioned_paths
-        return versioned_paths + self.expand_path(
-            unversioned_paths, recursive=recursive, maxdepth=maxdepth
-        )
+            # The expansion raises FileNotFoundError for no paths.
+            return paths
+        return paths + [
+            target
+            for _, target in self._expand_paths(
+                unversioned_paths, recursive=recursive, maxdepth=maxdepth
+            )
+        ]
 
     def _create_executor(self, max_workers: int) -> _S3PoolScope:
         """Create the executor of the parallel requests of a file or an operation.
@@ -1238,7 +2532,7 @@ class S3FileSystem(AbstractFileSystem):
             **kwargs: The options of ``S3Executor.map()``.
 
         Returns:
-            The outcomes of the requests.
+            The results of the requests.
         """
         executor = self._create_executor(max_workers=max_workers or self.max_workers)
         try:
@@ -1246,7 +2540,114 @@ class S3FileSystem(AbstractFileSystem):
         finally:
             executor.shutdown(wait=False)
 
-    def _delete_objects(self, paths: list[str], max_workers: int | None = None, **kwargs) -> None:
+    @staticmethod
+    def _check_batch_size(batch_size: int | None) -> int | None:
+        """Check a ``batch_size`` argument.
+
+        Args:
+            batch_size: The argument.
+
+        Returns:
+            The argument.
+
+        Raises:
+            ValueError: If it is neither positive, -1, nor None.
+        """
+        if batch_size is not None and batch_size != -1 and batch_size <= 0:
+            raise ValueError("batch_size must be a positive integer, -1, or None.")
+        return batch_size
+
+    def _batch_limit(self, batch_size: int | None) -> int:
+        """Return the number of calls of a batch operation that may run at once.
+
+        Args:
+            batch_size: The ``batch_size`` of the call. None takes that of the
+                filesystem; None or -1 there is ``max_workers``, the size of
+                the request pool.
+
+        Returns:
+            The number of calls.
+
+        Raises:
+            ValueError: If ``batch_size`` is neither positive, -1, nor None.
+        """
+        batch_size = self._check_batch_size(batch_size)
+        if batch_size is None:
+            batch_size = self.batch_size
+        if batch_size is None or batch_size == -1:
+            return self.max_workers
+        return batch_size
+
+    def _batch_kwargs(self, concurrency: int, kwargs: dict[str, Any]) -> dict[str, Any]:
+        """Return the arguments of the per-object calls of a batch operation.
+
+        With several calls at once, each object gets ``max_workers //
+        concurrency`` parallel requests, at least one, so that a batch keeps
+        about ``max_workers`` requests in the request pool. A ``max_workers``
+        of the caller is capped at that; None or 0 takes it, also for a
+        single call, which then gets the ``max_workers`` of the filesystem.
+
+        Args:
+            concurrency: The number of calls that run at once.
+            kwargs: The arguments that the caller gave the operation.
+
+        Returns:
+            The arguments of each call.
+        """
+        given = kwargs.get("max_workers")
+        if concurrency <= 1:
+            if "max_workers" in kwargs and not given:
+                return {k: v for k, v in kwargs.items() if k != "max_workers"}
+            return kwargs
+        window = max(1, self.max_workers // concurrency)
+        return {**kwargs, "max_workers": min(given, window) if given else window}
+
+    def _run_batch(
+        self,
+        fn: Callable[[ItemT], T],
+        items: list[ItemT],
+        concurrency: int,
+        counts: Callable[[BaseException], bool] | None = None,
+    ) -> S3MapResult[T]:
+        """Run the per-object calls of a batch operation.
+
+        The calls are composite: each one waits for requests of its object in
+        the request pool. They run in threads of a pool of their own, at most
+        ``concurrency`` at once, and never in the request pool. A single
+        item runs in the calling thread, as the map would: not once an
+        enclosing stop scope has stopped, and a ``CancelledError`` always
+        counts. See :meth:`S3Executor.map()
+        <pyathena.filesystem.s3_executor.S3Executor.map>` for the failures,
+        interrupts, and ``counts``.
+
+        Args:
+            fn: The call to run for each item.
+            items: The items, in the order of the results.
+            concurrency: The number of calls that run at once.
+            counts: Whether a failure stops the batch, by default every one.
+
+        Returns:
+            The results of the calls.
+        """
+        if len(items) == 1:
+            raise_if_stopped("start the batch")
+            try:
+                return S3MapResult([fn(items[0])], None)
+            except Exception as e:
+                if counts is None or isinstance(e, CancelledError) or counts(e):
+                    raise
+                return S3MapResult([e], None)
+        executor = S3ThreadPool(max_workers=concurrency)
+        try:
+            return executor.map(fn, items, counts=counts)
+        finally:
+            # The map has waited for the calls that it started, unless a
+            # second interrupt stopped it.
+            executor.shutdown(wait=False)
+
+    def _delete_objects(
+        self, paths: list[str | S3Path], max_workers: int | None = None, **kwargs
+    ) -> None:
         """Delete objects with DeleteObjects requests grouped by bucket.
 
         Args:
@@ -1266,16 +2667,18 @@ class S3FileSystem(AbstractFileSystem):
 
         # Every request runs also after another failed, and an interrupt
         # cancels those that have not started.
-        results = self._map(
+        mapped = self._map(
             functools.partial(self._delete_batch, **params),
             batches,
             max_workers=max_workers,
             stop_on_failure=False,
         )
-        self._raise_delete_errors(results.outcomes)
+        S3DeleteResult.raise_for_errors(mapped.results)
 
     @staticmethod
-    def _delete_batches(paths: list[str], **kwargs) -> tuple[list[S3DeleteBatch], dict[str, Any]]:
+    def _delete_batches(
+        paths: list[str | S3Path], **kwargs
+    ) -> tuple[list[S3DeleteBatch], dict[str, Any]]:
         """Group the objects that ``rm`` deletes into DeleteObjects batches.
 
         Args:
@@ -1294,9 +2697,10 @@ class S3FileSystem(AbstractFileSystem):
             if name in kwargs:
                 raise TypeError(f"rm() got an unexpected keyword argument '{name}'")
         quiet = kwargs.pop("Quiet", True)
-        batches = S3DeleteBatch.from_paths(
-            [p for p in map(S3Path.parse, paths) if p.key], quiet=quiet
-        )
+        s3_paths = [S3Path.parse(p) if isinstance(p, str) else p for p in paths]
+        # The expansion of a pattern such as "bucket/**" names the bucket
+        # itself when a key starts with "/" (the directory "bucket/").
+        batches = S3DeleteBatch.from_paths([p for p in s3_paths if p.key], quiet=quiet)
         return batches, kwargs
 
     def _delete_batch(self, batch: S3DeleteBatch, **kwargs) -> S3DeleteResult:
@@ -1313,39 +2717,13 @@ class S3FileSystem(AbstractFileSystem):
             The result of the request.
         """
         try:
-            return self.core.delete_objects(batch, **kwargs)
+            with self._evicting_stale(S3Path(batch.bucket)):
+                return self.core.delete_objects(batch, **kwargs)
         finally:
             for path in batch.objects:
-                self.invalidate_cache(str(path))
+                self._invalidate(path)
 
-    @staticmethod
-    def _raise_delete_errors(results: list[S3DeleteResult | BaseException]) -> None:
-        """Raise an error for the batches that S3 could not delete.
-
-        Args:
-            results: The result or the exception of each batch.
-
-        Raises:
-            BaseException: The first exception of the batches, with a note
-                that lists the errors of the results, if any.
-            OSError: If no batch raised and a result has errors.
-        """
-        exceptions: list[BaseException] = []
-        errors: list[str] = []
-        for result in results:
-            if isinstance(result, BaseException):
-                exceptions.append(result)
-            else:
-                errors.extend(str(e) for e in result.errors)
-        message = f"Failed to delete objects: {', '.join(sorted(errors))}" if errors else None
-        if exceptions:
-            if message:
-                exceptions[0].add_note(message)
-            raise exceptions[0]
-        if message:
-            raise OSError(message)
-
-    def mkdir(self, path: str, create_parents: bool = True, **kwargs) -> None:
+    def mkdir(self, path: str | os.PathLike[str], create_parents: bool = True, **kwargs) -> None:
         """Create an S3 bucket.
 
         S3 has no real directories below the bucket level; creating a key
@@ -1376,13 +2754,19 @@ class S3FileSystem(AbstractFileSystem):
                 ``create_parents`` is False.
             PermissionError: If the bucket would be created but bucket
                 creation is not enabled on this filesystem instance.
-            ValueError: If the ACL is invalid or the path is empty.
+            ValueError: If the ACL is invalid, the path is empty, or
+                botocore rejects the parameters of the CreateBucket request.
         """
         path = self._strip_protocol(path).rstrip("/")
         if not path:
             raise ValueError("Cannot create the root directory.")
         s3_path = S3Path.parse(path)
-        if self.exists(s3_path.bucket):
+        # Looked up with HeadBucket when the answer decides whether the
+        # bucket is created or FileExistsError is raised, since the cache may
+        # predate a bucket that another client has created or deleted. A key
+        # prefix that cannot create the bucket uses the cache. A bucket that
+        # HeadBucket denies access to (403) exists, as for exists().
+        if self.exists(s3_path.bucket, refresh=not s3_path.key or self.allow_bucket_creation):
             if not s3_path.key:
                 # Requested to create a bucket, but the bucket already exists.
                 raise FileExistsError(s3_path.bucket)
@@ -1393,25 +2777,22 @@ class S3FileSystem(AbstractFileSystem):
                     "Bucket creation is disabled. "
                     "Set allow_bucket_creation=True on the filesystem to enable it."
                 )
-            try:
-                self.core.create_bucket(
-                    s3_path.bucket,
-                    acl=kwargs.pop("acl", None),
-                    region_name=kwargs.pop("region_name", None),
-                    **self.core.operation_params("create_bucket", kwargs),
-                )
-            except botocore.exceptions.ParamValidationError as e:
-                raise ValueError(f"Bucket create failed {s3_path.bucket!r}: {e}") from e
-            # invalidate_cache of the bucket keeps the cached bucket
-            # listing, so evict it directly.
-            self._evict_cache("")
+            self.core.create_bucket(
+                s3_path.bucket,
+                acl=kwargs.pop("acl", None),
+                region_name=kwargs.pop("region_name", None),
+                **self.core.operation_params("create_bucket", kwargs),
+            )
+            # invalidate_cache() is still called for the subclasses that
+            # override it.
+            self._listing_cache.evict_bucket(s3_path.bucket)
             self.invalidate_cache(s3_path.bucket)
         else:
             # exists() has already confirmed the bucket does not exist,
             # and it is not requested to be created.
             raise FileNotFoundError(s3_path.bucket)
 
-    def makedirs(self, path: str, exist_ok: bool = False) -> None:
+    def makedirs(self, path: str | os.PathLike[str], exist_ok: bool = False) -> None:
         """Recursively create a directory, creating the bucket if necessary.
 
         Creating the bucket requires ``allow_bucket_creation=True`` on the
@@ -1434,7 +2815,7 @@ class S3FileSystem(AbstractFileSystem):
             if not exist_ok:
                 raise
 
-    def rmdir(self, path: str) -> None:
+    def rmdir(self, path: str | os.PathLike[str]) -> None:
         """Remove an S3 bucket, which must be empty.
 
         S3 has no real directories below the bucket level, so only bucket
@@ -1456,7 +2837,7 @@ class S3FileSystem(AbstractFileSystem):
                 filesystem instance.
             OSError: If the bucket is not empty.
         """
-        path = self._strip_protocol(path).rstrip("/")
+        path = self._strip_protocol(path)
         s3_path = S3Path.parse(path)
         if s3_path.key:
             if self.exists(path):
@@ -1469,49 +2850,69 @@ class S3FileSystem(AbstractFileSystem):
                 "Set allow_bucket_deletion=True on the filesystem to enable it."
             )
 
-        self.core.delete_bucket(s3_path.bucket)
+        try:
+            self.core.delete_bucket(s3_path.bucket)
+        except FileNotFoundError:
+            # NoSuchBucket: the entries cached of the bucket are stale too.
+            self._listing_cache.evict_bucket(s3_path.bucket)
+            raise
+        # invalidate_cache() is still called for the subclasses that override
+        # it.
         self.invalidate_cache(s3_path.bucket)
-        # invalidate_cache of the bucket keeps the cached bucket listing,
-        # so evict it directly.
-        self._evict_cache("")
+        self._listing_cache.evict_bucket(s3_path.bucket)
 
-    def touch(self, path: str, truncate: bool = True, **kwargs) -> dict[str, Any]:
+    def touch(
+        self, path: str | os.PathLike[str], truncate: bool = True, **kwargs
+    ) -> dict[str, Any]:
         """Create an empty object with PutObject.
 
         Args:
             path: S3 path (s3://bucket/key) of the object.
             truncate: If True, replace an existing object with an empty one;
-                if False, raise if the object exists. A key that is only a
-                prefix of other keys has no object.
+                if False, raise if the object exists, as HeadObject finds it
+                or as PutObject, sent with ``IfNoneMatch="*"``, reports it. A
+                key that is only a prefix of other keys has no object.
             **kwargs: Additional parameters passed to the PutObject API,
                 except ``Body``: the object is empty.
 
         Returns:
-            The PutObject response as a dictionary (see
-            :meth:`S3PutObject.to_dict`).
+            The PutObject response as botocore returns it, including
+            ``ResponseMetadata``, as s3fs returns it.
 
         Raises:
-            TypeError: If kwargs has ``Body``.
+            TypeError: If kwargs has ``Body``, ``Bucket`` or ``Key``.
             ValueError: If the path has a version ID, is a bucket, or exists
                 while ``truncate`` is False.
         """
+        path = stringify_path(path)
         s3_path = S3Path.parse(path)
         if s3_path.version_id:
             raise ValueError("Cannot touch the file with the version specified.")
         if "Body" in kwargs:
             raise TypeError("touch() creates an empty object; use pipe_file() to write data.")
-        if not truncate and self._key_exists(s3_path, self._get_lookup_kwargs(kwargs)):
-            raise ValueError("Cannot touch the existing file without specifying truncate.")
         if not s3_path.key:
             raise ValueError("Cannot touch the bucket.")
+        exists = "Cannot touch the existing file without specifying truncate."
+        if not truncate:
+            if self._key_exists(s3_path, self.core.authorization_params(kwargs)):
+                raise ValueError(exists)
+            kwargs = {"IfNoneMatch": "*", **kwargs}
 
-        # The empty body is passed, so that a body keyword argument raises
-        # TypeError.
-        object_ = self.core.put_object(s3_path, None, **kwargs)
-        self.invalidate_cache(path)
-        return object_.to_dict()
+        try:
+            with self._evicting_stale(s3_path):
+                return self.core.call(
+                    self.core.client.put_object, Bucket=s3_path.bucket, Key=s3_path.key, **kwargs
+                )
+        except FileExistsError as e:
+            if truncate:
+                raise
+            raise ValueError(exists) from e
+        finally:
+            # Also after a failure, which may have written the object, and
+            # after a 412, which shows that the object exists.
+            self.invalidate_cache(path)
 
-    def mv(self, path1, path2, recursive=False, maxdepth=None, **kwargs) -> None:
+    def mv(self, path1, path2, recursive=False, maxdepth=None, batch_size=None, **kwargs) -> None:
         """Move files from one S3 location to another.
 
         Copies the files to the destinations that ``copy()`` gives them, and
@@ -1529,7 +2930,14 @@ class S3FileSystem(AbstractFileSystem):
         Comparing a ``null`` version with its unversioned key calls
         GetBucketVersioning once per bucket during the move's planning and
         requires ``s3:GetBucketVersioning``. The result is not cached across
-        moves. Directory buckets do not support versioning and need no lookup.
+        moves. Directory buckets and their access points do not support
+        versioning and need no lookup.
+        A source without a version whose destination conflicts with another
+        pair is looked up with HeadObject during the planning too.
+
+        The files are copied in parallel as ``copy()`` copies them, and are
+        deleted once every copy has succeeded; nothing is deleted after a
+        failed copy.
 
         Args:
             path1: Source S3 path, glob pattern, or list of paths.
@@ -1537,6 +2945,8 @@ class S3FileSystem(AbstractFileSystem):
                 list.
             recursive: Whether to move the directories with their contents.
             maxdepth: Maximum depth of a recursive move.
+            batch_size: Number of copies to run at the same time, as in
+                ``copy()``.
             **kwargs: Additional S3 copy parameters passed to ``cp_file()``.
                 The lookups and the deletion of the sources receive
                 ``RequestPayer`` and the source's expected bucket owner (see
@@ -1546,25 +2956,48 @@ class S3FileSystem(AbstractFileSystem):
         Raises:
             ValueError: If two sources have the same destination, or a
                 destination is another source, including one left in place,
-                which is checked before anything is copied. A directory with
-                no object at its key, which is not copied, does not conflict.
+                which is checked before anything is copied. A source without
+                an object at its key, such as a directory, writes no
+                destination and does not conflict. Also if ``batch_size`` is
+                neither positive, -1, nor None.
+            FileNotFoundError: If a source does not exist, once the running
+                copies have ended; nothing is deleted.
             OSError: If bucket versioning cannot be read.
         """
+        path1, path2 = self._stringify_paths(path1), self._stringify_paths(path2)
         if path1 == path2:
             return
+        limit = self._batch_limit(batch_size)
         source_params = self.core.copy_source_params(kwargs)
-        copied = [
-            p1
-            for p1, p2 in self._move_pairs(
-                path1,
-                path2,
-                recursive=recursive,
-                maxdepth=maxdepth,
-                source_params=source_params,
-            )
-            if self._copy_file(p1, p2, **kwargs)
-        ]
-        self._delete_objects(copied, **self.core.operation_params("delete_objects", source_params))
+        pairs = self._move_pairs(
+            path1,
+            path2,
+            recursive=recursive,
+            maxdepth=maxdepth,
+            source_params=source_params,
+        )
+        if not pairs:
+            return
+        concurrency = min(limit, len(pairs))
+        call_kwargs = self._batch_kwargs(concurrency, kwargs)
+
+        def copy_pair(pair: tuple[str | S3Path, str | S3Path]) -> bool:
+            """Copy a pair of the move.
+
+            Args:
+                pair: The source and its destination.
+
+            Returns:
+                Whether the source was copied, as ``_copy_file()`` returns it.
+            """
+            return self._copy_file(*pair, **call_kwargs)
+
+        # Every copy has ended, and succeeded, before anything is deleted.
+        copied = self._run_batch(copy_pair, pairs, concurrency).results
+        self._delete_objects(
+            [p1 for (p1, _), c in zip(pairs, copied, strict=True) if c],
+            **self.core.operation_params("delete_objects", source_params),
+        )
 
     def _move_pairs(
         self,
@@ -1573,7 +3006,7 @@ class S3FileSystem(AbstractFileSystem):
         recursive: bool = False,
         maxdepth: int | None = None,
         source_params: Mapping[str, Any] | None = None,
-    ) -> list[tuple[str, str]]:
+    ) -> list[tuple[str | S3Path, str | S3Path]]:
         """Pair and check the paths of a move (see :meth:`S3PathPairing.move_pairs`).
 
         Args:
@@ -1595,65 +3028,171 @@ class S3FileSystem(AbstractFileSystem):
         """
         pairing = S3PathPairing(path1, path2, recursive=recursive, maxdepth=maxdepth)
         pairs = self._copy_pairs(pairing)
-        paths = {p: S3Path.parse(p) for pair in pairs for p in pair}
-        unversioned = {p.name for p in paths.values() if not p.version_id}
+        missing, versioned_buckets = self._conflict_lookups(pairing, pairs, source_params)
+        return pairing.move_pairs(
+            pairs, missing=missing, versioning_enabled_buckets=versioned_buckets
+        )
+
+    def _conflict_lookups(
+        self,
+        pairing: S3PathPairing,
+        pairs: list[tuple[str | S3Path, str | S3Path]],
+        source_params: Mapping[str, Any] | None = None,
+    ) -> tuple[set[str | S3Path], set[str]]:
+        """Look up what the conflict checks of a move or a copy need.
+
+        See :meth:`S3PathPairing.conflict_candidates`.
+
+        Args:
+            pairing: The paths of the move or the copy.
+            pairs: The pairs of the paths.
+            source_params: The parameters of the requests that read the
+                sources (see :meth:`S3Core.copy_source_params`), sent with
+                the lookups of the sources.
+
+        Returns:
+            The conflict candidates with no object at their key, and the
+            buckets whose versioning is enabled among those with a ``null``
+            version and its unversioned key in the pairs.
+
+        Raises:
+            OSError: If bucket versioning cannot be read.
+        """
+        paths = {S3Path.of(p) for pair in pairs for p in pair}
+        unversioned = {p.name for p in paths if not p.version_id}
         buckets = {
             p.bucket
-            for p in paths.values()
+            for p in paths
             if p.version_id == "null" and p.name in unversioned and not p.is_directory_bucket
         }
         versioned_buckets = {
             bucket for bucket in buckets if self.core.get_bucket_versioning(bucket) == "Enabled"
         }
-        lookup_kwargs = self._get_lookup_kwargs(source_params or {})
+        lookup_kwargs = self.core.authorization_params(source_params or {})
         missing = {
             source
             for source in pairing.conflict_candidates(
                 pairs, versioning_enabled_buckets=versioned_buckets
             )
-            if self._head_object(source, lookup_kwargs=lookup_kwargs) is None
+            if self._head_object(S3Path.of(source), lookup_kwargs=lookup_kwargs) is None
         }
-        return pairing.move_pairs(
-            pairs, missing=missing, versioning_enabled_buckets=versioned_buckets
-        )
+        return missing, versioned_buckets
 
     def _copy_pairs(
-        self, pairing: S3PathPairing, isdir: Callable[[str], bool] | None = None
-    ) -> list[tuple[str, str]]:
-        """Expand and pair the paths of a copy (see :meth:`S3PathPairing.copy_pairs`).
+        self,
+        pairing: S3PathPairing,
+        local: bool = False,
+        versioned: bool = False,
+        /,
+        **kwargs: Any,
+    ) -> list[tuple[str | S3Path, str | S3Path]]:
+        """Expand and pair the paths of a copy (see :meth:`S3PathPairing.s3_copy_pairs`).
 
-        The destination is looked up only when it decides the pairing.
+        The sources are expanded as :meth:`_expand_paths` names them: a path
+        that the caller passes as the string it was given, and a listed entry
+        as its bucket and key. The destination is looked up only when it
+        decides the pairing.
 
         Args:
             pairing: The paths of the copy.
-            isdir: Whether the destination is a directory, by default
-                ``self.isdir``; ``get()`` passes the local filesystem's.
+            local: Whether the destinations are the local paths of ``get()``,
+                which the local filesystem looks up, and which are named as
+                :meth:`S3PathPairing.copy_pairs` names them.
+            versioned: Whether every source names a version of an object,
+                which the ``get_file()`` arguments of a ``get()`` request (see
+                :meth:`_requests_version`), so that only a source whose name
+                ends in a separator, which names a local directory, is left
+                out as a directory.
+            **kwargs: Passed to the expansion, as fsspec's ``get()`` passes its
+                keyword arguments to ``expand_path()``.
 
         Returns:
             The sources and their destinations.
         """
         if not pairing.expands:
-            return pairing.copy_pairs()
-        sources = self.expand_path(
-            pairing.path1, recursive=pairing.recursive, maxdepth=pairing.maxdepth
-        )
-        if pairing.skips_directories:
-            sources = [p for p in sources if not (trailing_sep(p) or self.isdir(p))]
+            return list(pairing.copy_pairs())
+        sources = [
+            target
+            for name, target in self._expand_paths(
+                pairing.path1, recursive=pairing.recursive, maxdepth=pairing.maxdepth, **kwargs
+            )
+            if not (
+                pairing.skips_directories
+                and (
+                    S3PathPairing.names_directory(name, target)
+                    or (not versioned and self.isdir(target))
+                )
+            )
+        ]
+        isdir = LocalFileSystem().isdir if local else self.isdir
         destination_is_dir = (
             # A string, as looks_up_destination checks.
-            (isdir or self.isdir)(cast(str, pairing.path2))
-            if sources and pairing.looks_up_destination
-            else None
+            isdir(cast(str, pairing.path2)) if sources and pairing.looks_up_destination else None
         )
-        return pairing.copy_pairs(sources, destination_is_dir)
+        if local:
+            return list(pairing.copy_pairs(sources, destination_is_dir))
+        return pairing.s3_copy_pairs(sources, destination_is_dir)
 
-    def copy(self, path1, path2, recursive=False, maxdepth=None, on_error=None, **kwargs) -> None:
+    def _checked_copy_pairs(
+        self,
+        path1: str | list[str],
+        path2: str | list[str],
+        recursive: bool = False,
+        maxdepth: int | None = None,
+        source_params: Mapping[str, Any] | None = None,
+    ) -> list[tuple[str | S3Path, str | S3Path]]:
+        """Pair and check the paths of a copy (see :meth:`S3PathPairing.check_copy_pairs`).
+
+        Args:
+            path1: Source S3 path, glob pattern, or list of them.
+            path2: Destination S3 path, or list of paths when ``path1`` is a
+                list.
+            recursive: Whether to include the contents of the directories.
+            maxdepth: Maximum depth of the expansion.
+            source_params: The parameters of the requests that read the
+                sources (see :meth:`S3Core.copy_source_params`), sent with
+                the lookups of the sources.
+
+        Returns:
+            The sources and destinations that are copied.
+
+        Raises:
+            ValueError: If the copy has conflicting paths.
+            OSError: If bucket versioning cannot be read.
+        """
+        pairing = S3PathPairing(path1, path2, recursive=recursive, maxdepth=maxdepth)
+        pairs = self._copy_pairs(pairing)
+        if pairs:
+            missing, versioned_buckets = self._conflict_lookups(pairing, pairs, source_params)
+            pairing.check_copy_pairs(
+                pairs, missing=missing, versioning_enabled_buckets=versioned_buckets
+            )
+        return pairs
+
+    def copy(
+        self,
+        path1,
+        path2,
+        recursive=False,
+        maxdepth=None,
+        on_error=None,
+        batch_size=None,
+        **kwargs,
+    ) -> None:
         """Copy files within S3.
 
         As fsspec's ``copy()``, except that a source with a version ID copies
         that version of the object to a destination named after its key, as
         :meth:`~pyathena.filesystem.s3_path_pairing.S3PathPairing.copy_pairs`
-        pairs them.
+        pairs them, and that the files are copied in parallel, ``batch_size``
+        at a time. Pairs that would depend on the order of the copies raise
+        before anything is copied (see
+        :meth:`~pyathena.filesystem.s3_path_pairing.S3PathPairing.check_copy_pairs`).
+
+        An error that ``on_error`` does not ignore starts no further copy,
+        stops the running ones before their next request where it can (a
+        multipart copy sends no further part and is aborted), and is raised
+        once they have ended. Copies that ended before it stay in place.
 
         Args:
             path1: Source S3 path, glob pattern, or list of them.
@@ -1661,63 +3200,417 @@ class S3FileSystem(AbstractFileSystem):
                 list.
             recursive: Whether to copy the directories with their contents.
             maxdepth: Maximum depth of a recursive copy.
-            on_error: ``"raise"`` or ``"ignore"`` for a missing source; by
-                default ``"ignore"`` with ``recursive`` and ``"raise"``
-                otherwise.
+            on_error: ``"ignore"`` to skip a missing source; any other value
+                raises its ``FileNotFoundError``, as in fsspec's
+                ``AsyncFileSystem._copy()``. By default ``"ignore"`` with
+                ``recursive`` and ``"raise"`` otherwise.
+            batch_size: Number of copies to run at the same time. By default
+                the ``batch_size`` of the filesystem; None or -1 there is
+                ``max_workers``. With ``n`` copies at once, the smaller of
+                ``batch_size`` and the number of pairs, each multipart copy
+                sends at most ``max(1, max_workers // n)`` parts at once.
             **kwargs: Additional S3 copy parameters passed to ``cp_file()``.
+
+        Raises:
+            ValueError: If two sources have the same destination, or a
+                destination is another source, except for a source without an
+                object at its key, such as a directory, which is not copied.
+                Also if ``batch_size`` is neither positive, -1, nor None.
+            OSError: If bucket versioning cannot be read for the checks.
         """
-        sources = [path1] if isinstance(path1, (str, os.PathLike)) else path1
-        if isinstance(path2, str) and any(S3Path.has_version_id(p) for p in sources):
-            pairs = self._copy_pairs(
-                S3PathPairing(path1, path2, recursive=recursive, maxdepth=maxdepth)
-            )
-            if not pairs:
-                return
-            path1, path2 = [p1 for p1, _ in pairs], [p2 for _, p2 in pairs]
-        super().copy(
-            path1, path2, recursive=recursive, maxdepth=maxdepth, on_error=on_error, **kwargs
+        path1, path2 = self._stringify_paths(path1), self._stringify_paths(path2)
+        if on_error is None:
+            on_error = "ignore" if recursive else "raise"
+        limit = self._batch_limit(batch_size)
+        pairs = self._checked_copy_pairs(
+            path1,
+            path2,
+            recursive=recursive,
+            maxdepth=maxdepth,
+            source_params=self.core.copy_source_params(kwargs),
+        )
+        if not pairs:
+            return
+        concurrency = min(limit, len(pairs))
+        call_kwargs = self._batch_kwargs(concurrency, kwargs)
+
+        def copy_pair(pair: tuple[str | S3Path, str | S3Path]) -> None:
+            """Copy a pair.
+
+            Args:
+                pair: The source and its destination.
+            """
+            self.cp_file(*pair, **call_kwargs)
+
+        self._run_batch(
+            copy_pair,
+            pairs,
+            concurrency,
+            counts=None if on_error != "ignore" else lambda e: not isinstance(e, FileNotFoundError),
         )
 
     def get(
-        self, rpath, lpath, recursive=False, callback=_DEFAULT_CALLBACK, maxdepth=None, **kwargs
+        self,
+        rpath,
+        lpath,
+        recursive=False,
+        callback=_DEFAULT_CALLBACK,
+        maxdepth=None,
+        batch_size=None,
+        **kwargs,
     ) -> None:
         """Copy files from S3 to the local filesystem.
 
         As fsspec's ``get()``, except that a source with a version ID
         downloads that version of the object to a local path named after its
         key, as :meth:`~pyathena.filesystem.s3_path_pairing.S3PathPairing.copy_pairs`
-        pairs them. Those destinations are checked to lie under ``lpath``.
+        pairs them, and that the files are downloaded in parallel, as with
+        ``copy()``. The destinations named after the sources are checked to
+        lie under ``lpath``. With ``outfile``, the files are written to it
+        one after another, in order. A sequence of local destinations, such
+        as a tuple, is paired as a list is: in order with a list or tuple of
+        sources, or with the expanded sources, which are sorted. Its paths
+        are made absolute, with ``~`` expanded, as one destination path is. A
+        version that the arguments of ``get_file()`` request (``version_id``,
+        or a ``VersionId`` parameter) names the version of every source, which
+        ``get_file()`` downloads as an object, so only a source whose name
+        ends in a slash, which names a local directory, is left out as a
+        directory. The destinations are checked before any download (see
+        :meth:`_check_local_destinations`), and a source that the check finds
+        to be a directory, such as a listed folder marker, creates its local
+        directory without a call of ``get_file()``.
+
+        A failed download starts no further one, the running ones read and
+        write no further block, and the error is raised once they have ended.
 
         Args:
             rpath: Source S3 path, glob pattern, or list of them.
-            lpath: Local destination path, or list of paths when ``rpath`` is
-                a list.
+            lpath: Local destination path, or sequence of paths or file-like
+                objects, one for each source.
             recursive: Whether to copy the directories with their contents.
-            callback: Progress callback.
+            callback: Progress callback, advanced by one as each download
+                ends, also a failed one. It and its branches for the files
+                are used from the threads that download them, one at a time.
             maxdepth: Maximum depth of a recursive copy.
-            **kwargs: Additional parameters passed to ``get_file()``.
+            batch_size: Number of downloads to run at the same time, as in
+                ``copy()``.
+            **kwargs: Additional parameters passed to ``get_file()`` and, as
+                in fsspec, to the expansion of the sources, such as
+                ``prefix``.
 
         Raises:
-            ValueError: If a source with a version ID is paired, and a
-                destination lies outside ``lpath``.
+            ValueError: If a destination named after a source lies outside
+                ``lpath``, two downloads write the same local file, a download
+                writes a file at a local path that another destination lies
+                below, or ``batch_size`` is neither positive, -1, nor None.
         """
-        sources = [rpath] if isinstance(rpath, (str, os.PathLike)) else rpath
-        if isinstance(lpath, (str, os.PathLike)) and any(S3Path.has_version_id(p) for p in sources):
-            root = make_path_posix(lpath)
-            pairs = self._copy_pairs(
-                S3PathPairing(rpath, root, recursive=recursive, maxdepth=maxdepth),
-                isdir=LocalFileSystem().isdir,
-            )
-            rpath, lpath = [p1 for p1, _ in pairs], [p2 for _, p2 in pairs]
-            check_contained(root, lpath)
-            if not rpath:
-                return
-        super().get(
-            rpath, lpath, recursive=recursive, callback=callback, maxdepth=maxdepth, **kwargs
+        rpath = self._stringify_paths(rpath)
+        limit = self._batch_limit(batch_size)
+        pairs, directories = self._checked_get_pairs(
+            rpath, lpath, kwargs, limit, recursive=recursive, maxdepth=maxdepth, **kwargs
         )
+        if not pairs:
+            return
+        # get_file() writes to an outfile instead of the local paths.
+        outfile = kwargs.get("outfile") is not None
+        concurrency = 1 if outfile else min(limit, len(pairs))
+        call_kwargs = self._batch_kwargs(concurrency, kwargs)
+        locked = _S3LockedCallback(callback, threading.Lock())
+
+        def get_pair(pair: tuple[str | S3Path, Any]) -> None:
+            """Download a pair with a branch of the callback.
+
+            Args:
+                pair: The S3 source and its local destination. The branch
+                    is named after the source as a string.
+            """
+            rp, lp = pair
+            try:
+                with locked.branched(str(rp), lp) as child:
+                    # A file-like or ignored destination may not be hashable.
+                    if directories and not isfilelike(lp) and (rp, lp) in directories:
+                        os.makedirs(lp, exist_ok=True)
+                    else:
+                        self.get_file(rp, lp, callback=child, **call_kwargs)
+            finally:
+                # As each download ends, also a failed one, as in _get().
+                locked.relative_update(1)
+
+        locked.set_size(len(pairs))
+        if outfile:
+            # One after another, in order, in the calling thread, which may
+            # own the stream.
+            for pair in pairs:
+                get_pair(pair)
+            return
+        self._run_batch(get_pair, pairs, concurrency)
+
+    def _local_root(self, lpath: Any) -> Any:
+        """Return the local destination of a ``get()`` as :meth:`get` pairs it.
+
+        In a sequence, file-like objects are kept, also when they are
+        ``os.PathLike``, as ``get_file()`` writes into them. One
+        ``os.PathLike`` destination is a path, as in fsspec's ``_get()``; a
+        list or tuple is a sequence, also when it is ``os.PathLike`` or looks
+        file-like, as the sources are (see :meth:`_stringify_paths`).
+
+        Args:
+            lpath: Local destination path, or sequence of paths or file-like
+                objects.
+
+        Returns:
+            The absolute path, ``lpath`` if it is file-like, or a list of
+            the destinations.
+        """
+        if isinstance(lpath, (list, tuple)):
+            # A sequence, also when it is path-like or file-like.
+            return [
+                make_path_posix(p) if isinstance(p, (str, os.PathLike)) and not isfilelike(p) else p
+                for p in lpath
+            ]
+        if isinstance(lpath, (str, os.PathLike)):
+            return make_path_posix(lpath)
+        if isfilelike(lpath):
+            return lpath
+        return [
+            make_path_posix(p) if isinstance(p, (str, os.PathLike)) and not isfilelike(p) else p
+            for p in lpath
+        ]
+
+    def _checked_get_pairs(
+        self,
+        rpath: Any,
+        lpath: Any,
+        file_kwargs: Mapping[str, Any],
+        limit: int,
+        /,
+        *,
+        recursive: bool = False,
+        maxdepth: int | None = None,
+        **kwargs: Any,
+    ) -> tuple[list[tuple[str | S3Path, Any]], set[tuple[str | S3Path, Any]]]:
+        """Expand, pair and check the paths of a ``get()``.
+
+        The destinations named after the sources are checked to lie under the
+        local destination. Without ``outfile``, the files are downloaded in
+        parallel, so no two of them may write the same local file, and no
+        file may be written where another destination needs a directory (see
+        :meth:`_check_local_destinations`).
+
+        Args:
+            rpath: The S3 sources, with their paths as strings.
+            lpath: The local destination, as given to :meth:`get` (see
+                :meth:`_local_root`).
+            file_kwargs: The arguments of ``get_file()``, whose ``outfile``
+                and requested version (see :meth:`_is_directory_source`) the
+                pairing and the checks follow.
+            limit: The number of lookups of the check that may run at once.
+            recursive: Whether to copy the directories with their contents.
+            maxdepth: Maximum depth of a recursive copy.
+            **kwargs: Passed to the expansion of the sources.
+
+        Returns:
+            The S3 sources and their local destinations, and the pairs whose
+            source the check found to be a directory (see
+            :meth:`_check_local_destinations`).
+
+        Raises:
+            ValueError: If a destination named after a source lies outside
+                the local destination, two downloads write the same local
+                file, or a download writes a file at a local path that another
+                destination lies below.
+        """
+        pairing = S3PathPairing(
+            rpath, self._local_root(lpath), recursive=recursive, maxdepth=maxdepth
+        )
+        # Positional, so that the keyword arguments of the expansion cannot
+        # collide with them.
+        pairs = self._copy_pairs(pairing, True, self._requests_version(file_kwargs), **kwargs)
+        if isinstance(pairing.path2, str):
+            check_contained(pairing.path2, [lp for _, lp in pairs])
+        if pairs and file_kwargs.get("outfile") is None:
+            return pairs, self._check_local_destinations(pairs, file_kwargs, limit)
+        return pairs, set()
+
+    def _check_local_destinations(
+        self,
+        pairs: list[tuple[str | S3Path, Any]],
+        file_kwargs: Mapping[str, Any],
+        limit: int,
+    ) -> set[tuple[str | S3Path, Any]]:
+        """Check the local destinations of a batch of downloads, and find its directories.
+
+        Destinations are compared by the file for existing paths, such as
+        hard links to one file, and for the regular files that ``open()``
+        returns in binary mode, also read-only; by the object for other
+        file-like objects, such as subclasses of those or text files;
+        and by the resolved path otherwise, and local paths are also compared
+        by their resolved paths, such as an existing file and that path with
+        a trailing slash. A source that ``get_file()`` creates as a local
+        directory writes no file, so several of them may share a local path,
+        and other destinations may lie below it, while a file may not be
+        written at a local path that another destination lies below, such as
+        an object ``key`` with the key ``key/child``.
+
+        A listed key that ends in a slash, such as a folder marker, names a
+        local directory, also with a requested version, and is not looked
+        up. Only the slash, the separator of S3 keys, counts, also where
+        :meth:`S3PathPairing.names_directory` takes another local separator
+        for one, such as a backslash on Windows.
+        The other sources are looked up only when their local path is shared
+        or another destination lies below it, at most ``limit`` at once, and
+        the first one that is not a directory stops the lookups.
+
+        Args:
+            pairs: The S3 sources and their local paths or file-like objects.
+            file_kwargs: The arguments of ``get_file()``, whose requested
+                version (see :meth:`_is_directory_source`) the check follows.
+            limit: The number of lookups that may run at once.
+
+        Returns:
+            The pairs with a local path whose source names or was found to be
+            a directory, whose local directory :meth:`get` creates instead of
+            ``get_file()``.
+
+        Raises:
+            ValueError: If two downloads write the same file, one creates
+                a directory where another writes a file, or one writes a
+                file at a local path that another destination lies below.
+        """
+        # The listed keys that name a local directory.
+        markers = {rp for rp, _ in pairs if isinstance(rp, S3Path) and rp.name.endswith("/")}
+        sources: dict[tuple[Any, ...], list[str | S3Path]] = {}
+        # The keys of file-like objects, which get_file() writes into
+        # whatever the source.
+        streams: set[tuple[Any, ...]] = set()
+        # The sources of each resolved local path that is not an existing
+        # directory, to find the destinations that others lie below.
+        paths: dict[str, list[str | S3Path]] = {}
+        for rpath, destination in pairs:
+            key: tuple[Any, ...]
+            if isfilelike(destination):
+                # Other streams are not asked for a file descriptor, which
+                # some create, such as a spooled temporary file.
+                raw = (
+                    getattr(destination, "raw", None)
+                    if type(destination) in (BufferedRandom, BufferedReader, BufferedWriter)
+                    else destination
+                )
+                key = ("object", id(destination))
+                if type(raw) is FileIO and not raw.closed:
+                    info = os.fstat(raw.fileno())
+                    if S_ISREG(info.st_mode):
+                        key = ("file", info.st_dev, info.st_ino)
+                streams.add(key)
+            else:
+                path = os.fspath(destination)
+                try:
+                    stat: os.stat_result | None = os.stat(path)
+                except OSError:
+                    stat = None
+                if stat is not None and S_ISDIR(stat.st_mode):
+                    # Directories are created, not written.
+                    continue
+                resolved = os.path.normcase(os.path.realpath(path))
+                key = ("path", resolved) if stat is None else ("file", stat.st_dev, stat.st_ino)
+                paths.setdefault(resolved, []).append(rpath)
+            sources.setdefault(key, []).append(rpath)
+        shared = {key: rpaths for key, rpaths in sources.items() if len(rpaths) > 1}
+        if shared.keys() & streams:
+            raise ValueError("Cannot get several paths to the same destination.")
+        # The sources that must be directories, with the error that each one
+        # that is not raises: those of the local paths that other destinations
+        # lie below, walking up each path until a directory already walked,
+        # and those of a shared file or resolved local path.
+        errors: dict[str | S3Path, str] = {}
+        walked: set[str] = set()
+        for path in paths:
+            child, parent = path, os.path.dirname(path)
+            while parent != child and parent not in walked:
+                walked.add(parent)
+                for rp in paths.get(parent, ()):
+                    errors[rp] = "Cannot get paths below the destination of a file."
+                child, parent = parent, os.path.dirname(parent)
+        for rpaths in [*shared.values(), *(r for r in paths.values() if len(r) > 1)]:
+            for rp in rpaths:
+                errors[rp] = "Cannot get several paths to the same destination."
+        lookups = [rp for rp in errors if rp not in markers]
+
+        def look_up(rpath: str | S3Path) -> None:
+            """Look up a source that must be a directory.
+
+            Args:
+                rpath: The S3 source.
+
+            Raises:
+                ValueError: If the source is not a directory, which stops the
+                    other lookups.
+            """
+            if not self._is_directory_source(rpath, file_kwargs):
+                raise ValueError(errors[rpath])
+
+        if lookups:
+            # At once, as get_file() looked them up in the batch.
+            self._run_batch(look_up, lookups, min(limit, len(lookups)))
+        directories = markers.union(lookups)
+        return {(rp, lp) for rp, lp in pairs if not isfilelike(lp) and rp in directories}
+
+    def _is_directory_source(
+        self,
+        rpath: str | os.PathLike[str] | S3Path,
+        file_kwargs: Mapping[str, Any] | None = None,
+    ) -> bool:
+        """Return whether ``get_file()`` creates a local directory for a source.
+
+        A requested version always names an object, while ``isdir()`` would
+        look up the latest version, or the prefix of the same name when the
+        version does not exist.
+
+        Args:
+            rpath: The S3 source, or an ``S3Path``, as for ``get_file()``.
+            file_kwargs: The arguments of ``get_file()``, which ``open()``
+                receives: its ``version_id``, or a non-empty ``VersionId``
+                among the request parameters of the file (see
+                :meth:`S3FileTarget.resolve`), requests a version.
+
+        Returns:
+            True if the source has no version and is a directory.
+        """
+        path = rpath if isinstance(rpath, S3Path) else S3Path.parse(self._strip_protocol(rpath))
+        if path.version_id or self._requests_version(file_kwargs):
+            return False
+        return bool(self.isdir(rpath))
+
+    def _requests_version(self, file_kwargs: Mapping[str, Any] | None) -> bool:
+        """Return whether the arguments of ``get_file()`` request a version.
+
+        Args:
+            file_kwargs: The arguments of ``get_file()``, which ``open()``
+                receives: its ``version_id``, or a non-empty ``VersionId``
+                among the request parameters of the file (see
+                :meth:`S3FileTarget.resolve`), requests a version.
+
+        Returns:
+            Whether a version is requested.
+        """
+        file_kwargs = file_kwargs or {}
+        # The request parameters of the file, as S3FileTarget.resolve() merges
+        # them.
+        params = {
+            **self.s3_additional_kwargs,
+            **(file_kwargs.get("s3_additional_kwargs") or {}),
+            **file_kwargs,
+        }
+        return bool(file_kwargs.get("version_id") or params.get("VersionId"))
 
     def cp_file(
-        self, path1: str, path2: str, recursive=False, maxdepth=None, on_error=None, **kwargs
+        self,
+        path1: str | os.PathLike[str] | S3Path,
+        path2: str | os.PathLike[str] | S3Path,
+        recursive=False,
+        maxdepth=None,
+        on_error=None,
+        **kwargs,
     ):
         """Copy an S3 object to another S3 location.
 
@@ -1726,8 +3619,11 @@ class S3FileSystem(AbstractFileSystem):
         and multipart copy based on object size.
 
         Args:
-            path1: Source S3 path (s3://bucket/key).
-            path2: Destination S3 path (s3://bucket/key).
+            path1: Source S3 path (s3://bucket/key), whose key is used as
+                written, also with a trailing slash, such as the folder marker
+                ``dir/``, or an ``S3Path``, whose bucket, key and version are
+                used as they are, such as a key that a listing returns.
+            path2: Destination S3 path (s3://bucket/key), or an ``S3Path``.
             recursive: Unused parameter for fsspec compatibility.
             maxdepth: Unused parameter for fsspec compatibility.
             on_error: Unused parameter for fsspec compatibility.
@@ -1752,14 +3648,18 @@ class S3FileSystem(AbstractFileSystem):
             A directory ``path1``, which recursive ``copy()`` passes along
             with the files under it, is skipped.
         """
-        self._copy_file(path1, path2, **kwargs)
+        self._copy_file(
+            path1 if isinstance(path1, S3Path) else stringify_path(path1),
+            path2 if isinstance(path2, S3Path) else stringify_path(path2),
+            **kwargs,
+        )
 
-    def _copy_file(self, path1: str, path2: str, **kwargs) -> bool:
+    def _copy_file(self, path1: str | S3Path, path2: str | S3Path, **kwargs) -> bool:
         """Copy an S3 object as :meth:`cp_file` does.
 
         Args:
-            path1: Source S3 path (s3://bucket/key).
-            path2: Destination S3 path (s3://bucket/key).
+            path1: Source S3 path (s3://bucket/key), or an ``S3Path``.
+            path2: Destination S3 path (s3://bucket/key), or an ``S3Path``.
             **kwargs: Additional S3 copy parameters, as for :meth:`cp_file`.
 
         Returns:
@@ -1772,25 +3672,35 @@ class S3FileSystem(AbstractFileSystem):
         # Parameters of the multipart copy, not of the S3 requests.
         block_size = kwargs.pop("block_size", None)
         max_workers = kwargs.pop("max_workers", None)
-        source = S3Path.parse(path1)
-        destination = S3Path.parse(path2)
+        source = S3Path.of(path1)
+        destination = S3Path.of(path2)
         if destination.version_id:
             raise ValueError("Cannot copy to a versioned file.")
         if not source.key or not destination.key:
             raise ValueError("Cannot copy buckets.")
 
-        # Looked up with the parameters that authorize the access to the
-        # source, such as its customer-provided key.
-        info1 = self.info(path1, **self.core.copy_source_params(kwargs))
+        # A stopped copy sends nothing, also not the lookup of its source.
+        raise_if_stopped(f"copy {source.uri} to {destination.uri}")
+        # The object that is copied, looked up with the parameters that
+        # authorize the access to it, such as its customer-provided key.
+        source_kwargs = self.core.copy_source_params(kwargs)
+        info1 = self._info_entry(source, **source_kwargs)
         if info1.get("type") == S3ObjectType.S3_OBJECT_TYPE_DIRECTORY:
             # Recursive copy() passes the directories too; S3 has no object
             # to copy for them.
             return False
         size1 = info1.get("size", 0)
         try:
-            if size1 <= self.core.MULTIPART_UPLOAD_MAX_PART_SIZE:
-                self.core.copy_object(source, destination, **kwargs)
-            else:
+            # A source found missing is evicted, as a lookup evicts it.
+            with self._evicting_stale(source, other_bucket=destination.bucket):
+                if size1 <= self.core.MULTIPART_UPLOAD_MAX_PART_SIZE:
+                    raise_if_stopped(f"copy {source.uri} to {destination.uri}")
+                    try:
+                        self.core.copy_object(source, destination, **kwargs)
+                        return True
+                    except OSError as e:
+                        if not self._copy_source_outgrown(e, source, source_kwargs):
+                            raise
                 self._copy_object_with_multipart_upload(
                     source,
                     destination,
@@ -1801,8 +3711,37 @@ class S3FileSystem(AbstractFileSystem):
         finally:
             # A multipart copy that fails to copy an annotation has already
             # written the destination.
-            self.invalidate_cache(path2)
+            self._invalidate(destination)
         return True
+
+    def _copy_source_outgrown(
+        self, error: OSError, source: S3Path, lookup_kwargs: Mapping[str, Any]
+    ) -> bool:
+        """Tell whether CopyObject failed because the source has grown since its size was cached.
+
+        S3 answers ``InvalidRequest`` to a CopyObject of a source larger than
+        it copies. The source is then looked up again, without the cache.
+
+        Args:
+            error: The error that CopyObject raised.
+            source: The object that CopyObject copied.
+            lookup_kwargs: The lookup parameters of the source (see
+                :meth:`S3Core.copy_source_params`).
+
+        Returns:
+            True if the error is ``InvalidRequest`` and the source is now
+            larger than a single CopyObject request copies; False otherwise,
+            also if the lookup fails, so that the error of CopyObject is raised.
+        """
+        if S3ClientError.code_of(error) != "InvalidRequest":
+            return False
+        # A stopped copy does not look the source up again.
+        raise_if_stopped(f"look up {source.uri} again")
+        try:
+            info = self._info_entry(source, refresh=True, **lookup_kwargs)
+        except Exception:
+            return False
+        return bool(info.get("size", 0) > self.core.MULTIPART_UPLOAD_MAX_PART_SIZE)
 
     def _copy_object_with_multipart_upload(
         self,
@@ -1819,13 +3758,20 @@ class S3FileSystem(AbstractFileSystem):
         parts are copied in parallel with UploadPartCopy, ``max_workers`` at
         a time, each one sent once an earlier one has finished, and the
         annotations are copied onto the destination after the upload
-        completes. A failed part or completion aborts the upload, and so does
-        an interrupt, after the creation of the upload and the running part
-        copies, which then make no further attempt, have finished. Further
-        interrupts while the creation is waited for are suppressed; one while
-        the part copies are waited for or the upload is aborted stops the
-        cleanup, and the upload ID is logged. A failed annotation copy is
-        raised and leaves the destination in place. If HeadObject reports a
+        completes (see :meth:`_copy_annotations`). Once the upload has been
+        created, the listings above it are invalidated, which show it in a
+        directory bucket. A failed part or completion aborts the upload, and
+        so does an interrupt, after the creation of the upload and the running
+        part copies, which then make no further attempt, have finished. A
+        further interrupt while the creation is waited for does not stop that
+        wait, and is raised once the upload is aborted; one while the part
+        copies are waited for or the upload is aborted stops the cleanup
+        without waiting for the part copies that still run, and the upload ID
+        is logged. A stop of an enclosing stop scope, such as that of a batch
+        operation, sends no further part or completion, and the upload is
+        aborted; a completion that has been sent keeps its retries, the
+        annotations of the destination that it commits are attempted, and
+        the stop is then raised. If HeadObject reports a
         size that fits in a single CopyObject request, the reported version is
         copied with CopyObject instead.
 
@@ -1843,18 +3789,27 @@ class S3FileSystem(AbstractFileSystem):
                 size.
         """
         max_workers = max_workers if max_workers else self.max_workers
+        # Its lookups are not sent by a stopped copy either.
+        raise_if_stopped(f"copy {source.uri} to {destination.uri}")
         plan = self.core.plan_multipart_copy(source, destination, block_size, **kwargs)
+        # The requests of the plan are sent with its defaults, which already
+        # applied the directives, instead of those of the core.
+        core = self.core.with_request_kwargs(plan.request_kwargs)
         if plan.fits_single_request:
             # The size that the caller found, which may come from a cached
             # listing, was larger than the copied version, which fits in a
             # single CopyObject request.
-            self.core.copy_object(plan.source, plan.destination, **kwargs)
+            raise_if_stopped(f"copy {plan.source.uri} to {plan.destination.uri}")
+            core.copy_object(plan.source, plan.destination, **kwargs)
             return
-        with self._create_executor(max_workers=max_workers) as executor:
-            # The requests run on the executor, so that an interrupt lets the
-            # running ones finish and the upload be aborted.
+        # The requests run on the executor, so that an interrupt lets the
+        # running ones finish and the upload be aborted. It is shut down
+        # without another wait, since the completion or the abort has waited
+        # for its requests, unless a further interrupt stopped that wait.
+        executor = self._create_executor(max_workers=max_workers)
+        try:
             session = _S3WriteSession(
-                self.core,
+                core,
                 plan.destination,
                 executor,
                 block_size=block_size if block_size else self.core.MULTIPART_UPLOAD_MAX_PART_SIZE,
@@ -1868,6 +3823,10 @@ class S3FileSystem(AbstractFileSystem):
             )
             try:
                 session.start()
+                session.wait_ready()
+                # Raises the failure of the creation.
+                session.check()
+                self._invalidate_upload_listings(plan.destination)
                 for part_number, range_ in enumerate(plan.ranges, 1):
                     session.wait_ready()
                     session.submit_copy(part_number, plan.source, range_)
@@ -1891,18 +3850,187 @@ class S3FileSystem(AbstractFileSystem):
                         f"to s3://{upload.bucket}/{upload.key}."
                     )
                 raise
-        for name in plan.annotations:
-            self.core.copy_object_annotation(
-                name,
-                plan.source,
-                plan.destination,
-                completed.version_id,
-                completed.etag,
-                **kwargs,
-            )
+        finally:
+            executor.shutdown(wait=False)
+        self._copy_annotations(core, plan, completed, max_workers, **kwargs)
+
+    def _copy_annotations(
+        self,
+        core: S3Core,
+        plan: S3MultipartCopyPlan,
+        completed: S3CompleteMultipartUpload,
+        max_workers: int,
+        **kwargs,
+    ) -> None:
+        """Copy the annotations of a committed multipart copy, then raise a stop of its scope.
+
+        The destination is committed, so every annotation is attempted, at
+        most ``max_workers`` at once in the request pool, each with its
+        retries, also after another has failed and once an enclosing stop
+        scope, such as that of a batch operation or of the cancellation of an
+        ``AioS3FileSystem`` coroutine, has been stopped. Once all of them
+        have ended, the first failure in the order of the annotations is
+        raised, with the other failures logged by name, or, if an enclosing
+        stop scope has been stopped, the stop, with the failures logged by
+        name; the stop is raised also when there is no annotation to copy.
+        An interrupt, such as
+        ``KeyboardInterrupt``, stops them as :meth:`S3Executor.map()
+        <pyathena.filesystem.s3_executor.S3Executor.map>` does and is raised,
+        with the failures logged by name.
+
+        Args:
+            core: The core that sends the requests of the copy, with the
+                defaults of its plan.
+            plan: The plan of the copy.
+            completed: The result of the completion of the upload.
+            max_workers: Maximum number of parallel requests.
+            **kwargs: The CopyObject parameters of the copy.
+
+        Raises:
+            BaseException: The first failure of an annotation copy.
+            concurrent.futures.CancelledError: If an enclosing stop scope has
+                been stopped.
+        """
+        failures: dict[str, BaseException] = {}
+
+        def copy_annotation(name: str) -> None:
+            """Copy an annotation, and record its failure.
+
+            Args:
+                name: The name of the annotation.
+            """
+            try:
+                core.copy_object_annotation(
+                    name,
+                    plan.source,
+                    plan.destination,
+                    completed.version_id,
+                    completed.etag,
+                    **kwargs,
+                )
+            except BaseException as e:
+                failures[name] = e
+                raise
+
+        failure: BaseException | None = None
+        try:
+            if plan.annotations:
+                with unstoppable_retries():
+                    mapped = self._map(
+                        copy_annotation,
+                        plan.annotations,
+                        max_workers=max_workers,
+                        stop_on_failure=False,
+                    )
+                # Also those that did not run, such as those that a shut
+                # down pool refused.
+                for name, result in zip(plan.annotations, mapped.results, strict=True):
+                    if isinstance(result, BaseException):
+                        failures.setdefault(name, result)
+                # Not kept by this frame, which the traceback of the error
+                # keeps.
+                del mapped, result
+            # Also without annotations, so that a committed copy reports the
+            # stop whatever annotations its source has.
+            raise_if_stopped(f"finish the copy to {plan.destination.uri}, which is committed")
+            first = next((name for name in plan.annotations if name in failures), None)
+            if first is not None:
+                raise failures.pop(first)
+        except BaseException:
+            # Whatever is raised, the failures that are not are logged, in the
+            # order of the annotations.
+            for name in plan.annotations:
+                if (failure := failures.get(name)) is not None:
+                    _logger.error(
+                        f"Failed to copy annotation {name} of {plan.source.uri} "
+                        f"to {plan.destination.uri}.",
+                        exc_info=failure,
+                    )
+            raise
+        finally:
+            # Not kept by this frame, which the traceback of the error keeps.
+            failures.clear()
+            failure = None
+
+    def pipe(self, path, value=None, batch_size=None, **kwargs) -> None:
+        """Write bytes into one or more paths.
+
+        As fsspec's ``pipe()``, except that the values of a mapping are
+        written in parallel with ``pipe_file()``, as ``copy()`` copies its
+        files. As in fsspec's ``AsyncFileSystem._pipe()``, the mapping may be
+        any object other than a string with an ``items()`` method, such as a
+        ``dict`` or a ``types.MappingProxyType``.
+
+        Args:
+            path: S3 path to write ``value`` to, or a mapping of the values
+                to write by path.
+            value: The bytes to write to a single path; ignored with a
+                mapping.
+            batch_size: Number of writes to run at the same time, as in
+                ``copy()``.
+            **kwargs: Additional parameters passed to ``pipe_file()``.
+
+        Raises:
+            ValueError: If ``path`` is neither a path nor a mapping, two paths
+                of a mapping name the same object, or ``batch_size`` is
+                neither positive, -1, nor None.
+        """
+        limit = self._batch_limit(batch_size)
+        items, mapping = self._pipe_items(path, value)
+        if not mapping:
+            # A single path, which is written without a batch.
+            self.pipe_file(self._strip_protocol(items[0][0]), value, **kwargs)
+            return
+        if not items:
+            return
+        concurrency = min(limit, len(items))
+        call_kwargs = self._batch_kwargs(concurrency, kwargs)
+
+        def pipe_item(item: tuple[str, Any]) -> None:
+            """Write a value.
+
+            Args:
+                item: The path and its value.
+            """
+            self.pipe_file(*item, **call_kwargs)
+
+        self._run_batch(pipe_item, items, concurrency)
+
+    def _pipe_items(self, path: Any, value: Any = None) -> tuple[list[tuple[str, Any]], bool]:
+        """Return the paths and values that ``pipe()`` writes.
+
+        Args:
+            path: The ``path`` argument of ``pipe()``: a mapping of the
+                values by path, which is any object other than a string with
+                an ``items()`` method, or a single path, a string or an
+                ``os.PathLike`` object.
+            value: The value of a single path.
+
+        Returns:
+            The paths and their values, those of a mapping without the
+            protocol and a single path as a string as it is given; and
+            whether ``path`` is a mapping.
+
+        Raises:
+            ValueError: If ``path`` is neither a path nor a mapping, or two
+                paths of a mapping name the same object.
+        """
+        if isinstance(path, str) or not callable(getattr(path, "items", None)):
+            path = stringify_path(path)
+            if not isinstance(path, str):
+                raise ValueError("path must be a str or a mapping")
+            return [(path, value)], False
+        items = [(self._strip_protocol(k), v) for k, v in path.items()]
+        if len({k for k, _ in items}) != len(items):
+            raise ValueError("Cannot pipe several values to the same destination.")
+        return items, True
 
     def pipe_file(
-        self, path: str, value: bytes | bytearray | memoryview, mode: str = "overwrite", **kwargs
+        self,
+        path: str | os.PathLike[str],
+        value: bytes | bytearray | memoryview,
+        mode: str = "overwrite",
+        **kwargs,
     ) -> None:
         """Write bytes into the path.
 
@@ -1922,12 +4050,13 @@ class S3FileSystem(AbstractFileSystem):
                 one created during the write, which is not replaced.
             **kwargs: Additional parameters passed to the PutObject API
                 (e.g., ContentType, StorageClass) on the single-request
-                path. The ``block_size``, ``max_workers``, and
-                ``s3_additional_kwargs`` parameters of the ``open()`` path
-                are also accepted, and so is ``compression``: the codec of
-                ``open()`` to compress the value with before it is
-                uploaded, or ``"infer"`` to take it from the extension of
-                the path.
+                path, as given. The ``block_size``, ``max_workers``,
+                ``s3_additional_kwargs`` and ``compression`` parameters of
+                ``open()`` are also accepted; ``compression`` is the codec
+                to compress the value with before it is uploaded, or
+                ``"infer"`` to take it from the extension of the path. On
+                the single-request path, PutObject receives the
+                ``s3_additional_kwargs`` that it accepts.
 
         Raises:
             FileExistsError: If the mode is "create" and the path already
@@ -1936,6 +4065,42 @@ class S3FileSystem(AbstractFileSystem):
             ValueError: If the path does not contain a key or specifies a
                 version, if the compression is not supported, or if the data
                 takes more than ``S3Core.MULTIPART_UPLOAD_MAX_PARTS`` blocks.
+        """
+        # In a transaction, through the buffered open() path, which keeps the
+        # deferred-commit semantics of fsspec transactions.
+        self._pipe_file_with_opener(
+            path, value, mode, self._open_path if self._intrans else None, **kwargs
+        )
+
+    def _pipe_file_with_opener(
+        self,
+        path: str | os.PathLike[str],
+        value: bytes | bytearray | memoryview,
+        mode: str,
+        open_file: Callable[..., S3File] | None,
+        **kwargs,
+    ) -> None:
+        """Write bytes into the path as :meth:`pipe_file` does, or through an opener.
+
+        The body of :meth:`pipe_file`, which ``AioS3FileSystem`` also runs
+        for a write of its transaction, whose file it opens with the
+        opener of the write.
+
+        Args:
+            path: S3 path (s3://bucket/key) to write to.
+            value: The bytes to write.
+            mode: "overwrite" or "create", as in :meth:`pipe_file`.
+            open_file: Opens the file, with the arguments of ``open()``,
+                and then takes the write whatever its size. None writes
+                with a single PutObject request when the data, compressed
+                if a compression is given, takes no more than the block
+                size and ``S3Core.MULTIPART_UPLOAD_MAX_PART_SIZE``, and with
+                ``open()`` otherwise.
+            **kwargs: As in :meth:`pipe_file`.
+
+        Raises:
+            FileExistsError: As in :meth:`pipe_file`.
+            ValueError: As in :meth:`pipe_file`.
         """
         # Normalized as open() normalizes it, so that the key written, and
         # the codec that "infer" takes from its extension, do not depend on
@@ -1950,11 +4115,15 @@ class S3FileSystem(AbstractFileSystem):
         # The size in bytes; the length of a memoryview counts its items.
         size = memoryview(value).nbytes
         self.core.check_multipart_upload_size(size, block_size)
-        if self._intrans or size > min(block_size, self.core.MULTIPART_UPLOAD_MAX_PART_SIZE):
-            # Defer to the buffered open() path, which keeps the
-            # deferred-commit semantics of fsspec transactions and uploads
-            # large data as a parallel multipart upload.
-            self.open(path, "xb" if mode == "create" else "wb", **kwargs)._write_and_close(value)
+        if open_file is not None or size > min(
+            block_size, self.core.MULTIPART_UPLOAD_MAX_PART_SIZE
+        ):
+            # Through the opener, or through open() for large data, which it
+            # uploads as a parallel multipart upload.
+            file = (open_file or self._open_path)(
+                path, "xb" if mode == "create" else "wb", **kwargs
+            )
+            file._write_and_close(value)
             return
         s3_path = S3Path.parse(path)
         if s3_path.version_id:
@@ -1963,27 +4132,225 @@ class S3FileSystem(AbstractFileSystem):
             raise ValueError("Cannot write to a bucket.")
         kwargs.pop("block_size", None)
         kwargs.pop("max_workers", None)
-        request_kwargs = {
-            **self.core.operation_params("put_object", self.s3_additional_kwargs),
-            **kwargs.pop("s3_additional_kwargs", {}),
-            **kwargs,
+        # The s3_additional_kwargs of the filesystem and of the call are the
+        # request_kwargs of the core that sends the request, as for a file,
+        # so that PutObject receives those that it accepts under its own
+        # fields; the keyword arguments are sent as given.
+        additional = {
+            **self.s3_additional_kwargs,
+            **(kwargs.pop("s3_additional_kwargs", None) or {}),
         }
+        core = self.core.with_request_kwargs({**self.core.request_kwargs, **additional})
         if mode == "create":
             # Checked up front, as open() does in "xb" mode, and with
             # IfNoneMatch for an object created since.
-            if self._object_exists(path, self._get_lookup_kwargs(request_kwargs)):
+            if self._object_exists(path, self.core.authorization_params({**additional, **kwargs})):
                 raise FileExistsError(path)
-            request_kwargs["IfNoneMatch"] = "*"
+            kwargs["IfNoneMatch"] = "*"
         if not isinstance(value, bytes):
             # Accept bytes-like values (bytearray, memoryview) as the
             # buffered path does.
             value = bytes(value)
 
-        self.core.put_object(s3_path, value, **request_kwargs)
-        self.invalidate_cache(path)
+        raise_if_stopped(f"put {s3_path.uri}")
+        try:
+            with self._evicting_stale(s3_path):
+                core.put_object(s3_path, value, **kwargs)
+        finally:
+            # Also after a failure, which may have written the object, and
+            # after a 412, which shows that an object exists.
+            self.invalidate_cache(path)
+
+    def cat(self, path, recursive=False, on_error="raise", batch_size=None, **kwargs):
+        """Read the contents of one or more paths.
+
+        As fsspec's ``cat()``, except that the objects are read in parallel
+        with ``cat_file()``, as ``copy()`` copies its files. With
+        ``on_error="raise"``, an error starts no further read and is raised
+        once the running reads have ended.
+
+        Args:
+            path: S3 path, glob pattern, or list of them.
+            recursive: Whether to read the files below the directories.
+            on_error: ``"raise"`` to raise an error of a read, ``"omit"`` to
+                leave out the paths whose read failed, or ``"return"`` to
+                return the error in place of their contents. As in fsspec,
+                the error of a single path that is not expanded is raised.
+            batch_size: Number of reads to run at the same time, as in
+                ``copy()``.
+            **kwargs: Additional parameters passed to ``expand_path()``, such
+                as ``prefix``, and to ``cat_file()``, except those of the
+                expansion.
+
+        Returns:
+            The contents of the path, or a dict of the contents by path if
+            there are several paths or the path was expanded.
+
+        Raises:
+            ValueError: If ``batch_size`` is neither positive, -1, nor None.
+        """
+        limit = self._batch_limit(batch_size)
+        targets, kwargs, by_name = self._cat_targets(path, recursive=recursive, **kwargs)
+        if not by_name:
+            return self.cat_file(next(iter(targets.values())), **kwargs)
+        results: list[Any] | None = None
+        contents: dict[str, Any] | None = None
+        result = None
+        try:
+            results = self._run_batch(
+                functools.partial(self.cat_file, **kwargs),
+                list(targets.values()),
+                min(limit, len(targets)),
+                counts=None if on_error == "raise" else lambda e: False,
+            ).results
+            contents = {}
+            for p, result in zip(targets, results, strict=True):
+                if on_error != "omit" or not isinstance(result, Exception):
+                    contents[p] = result
+            return contents
+        except BaseException:
+            # Not kept by this frame, which the traceback of an interrupt
+            # keeps (F5).
+            contents = results = result = None
+            raise
+
+    def _cat_targets(
+        self, path: Any, recursive: bool = False, **kwargs: Any
+    ) -> tuple[dict[str, str | S3Path], dict[str, Any], bool]:
+        """Expand the paths of a ``cat()`` and select the arguments of its reads.
+
+        An explicit version and a listed key that ends in the same query
+        share a name. The contents are returned by name, so a name is read
+        once, as the first path that it names, which is the path that the
+        caller passed.
+
+        Args:
+            path: S3 path, glob pattern, or list of them.
+            recursive: Whether to include the files below the directories.
+            **kwargs: The keyword arguments of ``cat()``, which are passed to
+                the expansion (see :meth:`_expand_paths`).
+
+        Returns:
+            The first path that each name of the expansion names, by name in
+            the order of the names; the keyword arguments of the reads, which
+            leave out those of the expansion, such as ``prefix``, since they
+            are not sent with GetObject; and whether the contents are
+            returned by name, as they are unless ``path`` is a single path
+            that names only itself.
+        """
+        targets: dict[str, str | S3Path] = {}
+        for name, target in self._expand_paths(path, recursive=recursive, **kwargs):
+            targets.setdefault(name, target)
+        by_name = (
+            len(targets) > 1
+            or isinstance(path, list)
+            or next(iter(targets)) != self._strip_protocol(path)
+        )
+        read_kwargs = {k: v for k, v in kwargs.items() if k not in _EXPANSION_KWARGS}
+        return targets, read_kwargs, by_name
+
+    @staticmethod
+    def _range_items(
+        paths: Any, starts: Any, ends: Any, max_gap: Any = None
+    ) -> list[tuple[Any, Any, Any]]:
+        """Return the path, start and end of each range that ``cat_ranges()`` reads.
+
+        As in fsspec's ``AsyncFileSystem._cat_ranges()``, a start or an end
+        that is not iterable is the same for every path; a sequence, such as
+        a list or a tuple, gives one for each path.
+
+        Args:
+            paths: The ``paths`` argument of ``cat_ranges()``.
+            starts: The ``starts`` argument of ``cat_ranges()``.
+            ends: The ``ends`` argument of ``cat_ranges()``.
+            max_gap: The ``max_gap`` argument of ``cat_ranges()``.
+
+        Returns:
+            The ranges, in the order of the paths.
+
+        Raises:
+            NotImplementedError: If ``max_gap`` is given.
+            TypeError: If ``paths`` is not a list.
+            ValueError: If the numbers of paths, starts, and ends differ.
+        """
+        if max_gap is not None:
+            raise NotImplementedError
+        if not isinstance(paths, list):
+            raise TypeError
+        if not isinstance(starts, Iterable):
+            starts = [starts] * len(paths)
+        if not isinstance(ends, Iterable):
+            ends = [ends] * len(paths)
+        if len(starts) != len(paths) or len(ends) != len(paths):
+            raise ValueError
+        return list(zip(paths, starts, ends, strict=True))
+
+    def cat_ranges(
+        self, paths, starts, ends, max_gap=None, on_error="return", batch_size=None, **kwargs
+    ) -> list[bytes | Exception]:
+        """Read byte ranges of one or more paths.
+
+        As fsspec's ``cat_ranges()``, except that the ranges are read in
+        parallel with ``cat_file()``, as ``copy()`` copies its files, and
+        that, as in fsspec's ``AsyncFileSystem._cat_ranges()``, the starts or
+        the ends may be any sequence, such as a tuple. Unless ``on_error`` is
+        ``"return"``, an error starts no further read and is raised once the
+        running reads have ended.
+
+        Args:
+            paths: The S3 paths, one per range.
+            starts: The start offset of each range, as a list, a tuple, or
+                another sequence, or one for all of them.
+            ends: The end offset of each range, as the starts, or one for
+                all of them.
+            max_gap: Not supported; must be None.
+            on_error: ``"return"`` to return the error of a read in place of
+                its bytes; otherwise the error is raised.
+            batch_size: Number of reads to run at the same time, as in
+                ``copy()``.
+            **kwargs: Additional parameters passed to ``cat_file()``.
+
+        Returns:
+            The bytes of each range, or the error of its read.
+
+        Raises:
+            NotImplementedError: If ``max_gap`` is given.
+            TypeError: If ``paths`` is not a list.
+            ValueError: If the numbers of paths, starts, and ends differ, or
+                if ``batch_size`` is neither positive, -1, nor None.
+        """
+        items = self._range_items(paths, starts, ends, max_gap)
+        limit = self._batch_limit(batch_size)
+        if not items:
+            return []
+
+        def cat_range(item: tuple[str, int | None, int | None]) -> bytes:
+            """Read a range.
+
+            Args:
+                item: The path, start, and end.
+
+            Returns:
+                The bytes of the range.
+            """
+            return self.cat_file(*item, **kwargs)
+
+        return cast(
+            list[bytes | Exception],
+            self._run_batch(
+                cat_range,
+                items,
+                min(limit, len(items)),
+                counts=None if on_error != "return" else lambda e: False,
+            ).results,
+        )
 
     def cat_file(
-        self, path: str, start: int | None = None, end: int | None = None, **kwargs
+        self,
+        path: str | os.PathLike[str] | S3Path,
+        start: int | None = None,
+        end: int | None = None,
+        **kwargs,
     ) -> bytes:
         """Read the contents of an S3 object with GetObject.
 
@@ -1997,14 +4364,16 @@ class S3FileSystem(AbstractFileSystem):
         range and receives the lookup parameters among ``kwargs``.
 
         Args:
-            path: S3 path (s3://bucket/key) of the object.
+            path: S3 path (s3://bucket/key) of the object, or an ``S3Path``,
+                whose bucket, key and version are read as they are, such as a
+                key that a listing returns.
             start: Byte offset to start reading at. A negative value counts
                 from the end of the object.
             end: Byte offset to stop reading at (exclusive). A negative value
                 counts from the end of the object.
             **kwargs: Additional parameters passed to the GetObject API,
                 except ``version_id``: the version ID to read when the path
-                has none.
+                has none, which takes precedence over ``VersionId``.
 
         Returns:
             The bytes read from the object.
@@ -2013,12 +4382,50 @@ class S3FileSystem(AbstractFileSystem):
             FileNotFoundError: If the path has no key or the key does not
                 exist.
         """
-        s3_path = S3Path.parse(path)
-        if not s3_path.key:
-            raise FileNotFoundError(path)
+        if isinstance(path, S3Path):
+            return self._cat_object(path, start=start, end=end, **kwargs)
+        path = stringify_path(path)
+        return self._cat_object(S3Path.parse(path), start=start, end=end, name=path, **kwargs)
+
+    def _cat_object(
+        self,
+        path: S3Path,
+        start: int | None = None,
+        end: int | None = None,
+        name: str | None = None,
+        **kwargs,
+    ) -> bytes:
+        """Read the contents of the object of a path, as :meth:`cat_file` describes.
+
+        Args:
+            path: The path of the object, whose bucket, key and version are
+                used as they are.
+            start: Byte offset to start reading at, as in :meth:`cat_file`.
+            end: Byte offset to stop reading at, as in :meth:`cat_file`.
+            name: The path string that the caller passed, which ``info()``
+                looks up for the size of the object of a negative offset or
+                an empty range if ``path`` has no version, and which the
+                errors raised here name; None to use ``path`` itself.
+            **kwargs: Additional parameters passed to the GetObject API, and
+                ``version_id``, as in :meth:`cat_file`.
+
+        Returns:
+            The bytes read from the object.
+
+        Raises:
+            FileNotFoundError: If the path has no key or the key does not
+                exist.
+        """
+        if not path.key:
+            raise FileNotFoundError(name or str(path))
         version_id = kwargs.pop("version_id", None)
-        if s3_path.version_id:
-            version_id = s3_path.version_id
+        # The version that GetObject reads, which also sizes a negative
+        # offset: that of the path, then version_id, then a non-empty
+        # VersionId parameter. An empty one is sent as given when neither of
+        # the others names a version.
+        version_id = path.version_id or version_id or kwargs.get("VersionId") or None
+        if version_id:
+            kwargs.pop("VersionId", None)
         ranges: tuple[int, int | None] | None = None
         if start is not None and start < 0 and end is None:
             # S3 returns the last bytes, or the whole object when it is
@@ -2031,15 +4438,22 @@ class S3FileSystem(AbstractFileSystem):
                 # A negative offset needs the size of the object, and an
                 # empty range sends no GetObject request that would report a
                 # missing object.
-                info = self.info(path, version_id=version_id, **self._get_lookup_kwargs(kwargs))
+                lookup_kwargs = self.core.authorization_params(kwargs)
+                info = self._info_entry(
+                    # A version of the path is looked up as parsed, also one
+                    # that ends in a slash, which the name would drop.
+                    name if name is not None and not path.version_id else path,
+                    version_id=version_id,
+                    **lookup_kwargs,
+                )
                 if (
                     info.get("type") == S3ObjectType.S3_OBJECT_TYPE_DIRECTORY
-                    or info.key != s3_path.key
+                    or info.key != path.key
                 ):
                     # There is no object to read, as GetObject reports for
                     # the other ranges, or info() describes the key without
                     # the trailing slash of this one.
-                    raise FileNotFoundError(path)
+                    raise FileNotFoundError(name or str(path))
                 start, end, _ = slice(start, end).indices(info.get("size", 0))
             if start is not None or end is not None:
                 start = start or 0
@@ -2047,18 +4461,190 @@ class S3FileSystem(AbstractFileSystem):
                     # S3 would return the whole object for an empty range.
                     return b""
                 ranges = (start, end)
+        path = path.with_version_id(version_id)
         try:
-            return self.core.get_object(s3_path.with_version_id(version_id), ranges, **kwargs)
+            with self._evicting_stale(path):
+                return self.core.get_object(path, ranges, **kwargs)
         except OSError as e:
             if ranges and S3ClientError.code_of(e) == "InvalidRange":
                 # The range starts at or past the end of the object.
                 return b""
             raise
 
+    def put(
+        self,
+        lpath,
+        rpath,
+        recursive=False,
+        callback=_DEFAULT_CALLBACK,
+        maxdepth=None,
+        batch_size=None,
+        **kwargs,
+    ) -> None:
+        """Copy files from the local filesystem to S3.
+
+        As fsspec's ``put()``, except that the files are uploaded in parallel
+        with ``put_file()``, as ``copy()`` copies its files. A failed upload
+        starts no further one, the running ones send no further part and do
+        not commit, and the error is raised once they have ended. Each upload
+        sends ``max(1, max_workers // n)`` parts at once, or the caller's
+        smaller ``max_workers``, where ``n`` is the number of local files, or
+        ``batch_size`` when it is smaller; the local directories upload
+        nothing and are not counted.
+
+        Args:
+            lpath: Local source path, glob pattern, or list of them.
+            rpath: S3 destination path, or list of paths when ``lpath`` is a
+                list.
+            recursive: Whether to copy the directories with their contents.
+            callback: Progress callback, advanced by one as each upload
+                ends, also a failed one; the local directories, which upload
+                nothing, are not counted. It and its branches for the files
+                are used from the threads that upload them, one at a time.
+            maxdepth: Maximum depth of a recursive copy.
+            batch_size: Number of uploads to run at the same time, as in
+                ``copy()``.
+            **kwargs: Additional parameters passed to ``put_file()``.
+
+        Raises:
+            ValueError: If two files have the same destination, the
+                destination of a local file is not an S3 path or names a
+                version, also when ``rpath`` names one and the file is named
+                below it, or ``batch_size`` is neither positive, -1, nor
+                None. A destination without a key, to which ``put_file()``
+                writes nothing, is not checked.
+        """
+        lpath, rpath = self._stringify_paths(lpath), self._stringify_paths(rpath)
+        limit = self._batch_limit(batch_size)
+        pairs, files = self._put_pairs(
+            lpath, rpath, recursive=recursive, maxdepth=maxdepth, **kwargs
+        )
+        if not pairs:
+            return
+        # The local directories, which upload nothing, take no share of the
+        # requests of the uploads.
+        concurrency = min(limit, max(1, len(files)))
+        call_kwargs = self._batch_kwargs(concurrency, kwargs)
+        locked = _S3LockedCallback(callback, threading.Lock())
+
+        def put_pair(pair: tuple[str, str | S3Path]) -> None:
+            """Upload a pair with a branch of the callback.
+
+            Args:
+                pair: The local source and its S3 destination.
+            """
+            lp, rp = pair
+            try:
+                # Named after the destination as a string.
+                with locked.branched(lp, str(rp)) as child:
+                    self.put_file(lp, rp, callback=child, **call_kwargs)
+            finally:
+                # As each upload ends, also a failed one, as in _put().
+                locked.relative_update(1)
+
+        # As in _put(), only the files are transferred and counted.
+        locked.set_size(len(files))
+        self._run_batch(put_pair, files, concurrency)
+
+    def _put_pairs(
+        self, lpath, rpath, recursive=False, maxdepth=None, **kwargs
+    ) -> tuple[list[tuple[str, str | S3Path]], list[tuple[str, str | S3Path]]]:
+        """Pair the local sources of ``put()`` with their S3 destinations as fsspec does.
+
+        The files are uploaded in parallel, so no two files may have the
+        same destination; a local directory uploads nothing.
+
+        The destination of a local file named after it below ``rpath`` is an
+        ``S3Path``: ``rpath`` parsed, with the rest of the local name added to
+        its key as it is (see :meth:`S3Path.with_key_suffix`), so that a file
+        named, e.g., ``x?versionId=v1`` is written to that key instead of
+        naming a version. Any other destination, such as ``rpath`` itself,
+        one of a list of destinations, or that of a local directory, is a
+        string without the protocol, unlike the sources of two lists of
+        :meth:`get`, which are passed to ``get_file()`` with the protocol they
+        are given with, if any.
+
+        Args:
+            lpath: Local source path, glob pattern, or list of them.
+            rpath: S3 destination path, or list of paths when ``lpath`` is a
+                list.
+            recursive: Whether to include the directories with their contents.
+            maxdepth: Maximum depth of a recursive copy.
+            **kwargs: Additional arguments passed to the ``expand_path()`` of
+                the local filesystem.
+
+        Returns:
+            The local paths, including the directories of a recursive copy,
+            with their destinations without the protocol, and those of the
+            local files among them, which ``put_file()`` uploads.
+
+        Raises:
+            ValueError: If two files have the same destination, the
+                destination of a file is not an S3 path or names a version,
+                or ``rpath`` names a version and a local file is named below
+                it. A destination without a key, to which ``put_file()``
+                writes nothing, is not checked.
+        """
+        if isinstance(lpath, list) and isinstance(rpath, list):
+            pairs: list[tuple[str, str | S3Path]] = [
+                (lp, self._strip_protocol(rp)) for lp, rp in zip(lpath, rpath, strict=False)
+            ]
+            directories = [os.path.isdir(lp) for lp, _ in pairs]
+        else:
+            source_is_str = isinstance(lpath, str)
+            if source_is_str:
+                lpath = make_path_posix(lpath)
+            local = LocalFileSystem()
+            lpaths = local.expand_path(lpath, recursive=recursive, maxdepth=maxdepth, **kwargs)
+            if source_is_str and (not recursive or maxdepth is not None):
+                # A string source without recursion does not copy directories.
+                lpaths = [p for p in lpaths if not (trailing_sep(p) or local.isdir(p))]
+                if not lpaths:
+                    return [], []
+            dest_is_dir = isinstance(rpath, str) and (trailing_sep(rpath) or self.isdir(rpath))
+            # A list of destinations or one path, also path-like, as in fsspec.
+            rpath = self._strip_protocol(rpath)
+            exists = source_is_str and (
+                (has_magic(lpath) and len(lpaths) == 1)
+                or (not has_magic(lpath) and dest_is_dir and not trailing_sep(lpath))
+            )
+            rpaths: list[str | S3Path] = other_paths(
+                lpaths, rpath, exists=exists, flatten=not source_is_str
+            )
+            directories = [os.path.isdir(lp) for lp in lpaths]
+            # The files named after their local names below rpath; a local
+            # directory, which put_file() skips, keeps its string.
+            named = [
+                rp != rpath and not is_dir for rp, is_dir in zip(rpaths, directories, strict=True)
+            ]
+            if isinstance(rpath, str) and any(named):
+                root = S3Path.parse(rpath)
+                if root.version_id:
+                    raise ValueError("Cannot write to the file with the version specified.")
+                # Every destination starts with rpath, which has no trailing
+                # slash, followed by the rest of the local name.
+                rpaths = [
+                    root.with_key_suffix(cast(str, rp)[len(rpath) :]) if typed else rp
+                    for rp, typed in zip(rpaths, named, strict=True)
+                ]
+            pairs = list(zip(lpaths, rpaths, strict=True))
+        # put_file() uploads nothing for a local directory.
+        files = [pair for pair, is_dir in zip(pairs, directories, strict=True) if not is_dir]
+        # Checked as the S3 paths that put_file() parses them into, before
+        # anything is uploaded: one that is not an S3 path or names a version
+        # raises, as put_file() would. put_file() writes nothing to one
+        # without a key.
+        destinations = [d for d in (S3Path.of(rp) for _, rp in files) if d.key]
+        if any(d.version_id for d in destinations):
+            raise ValueError("Cannot write to the file with the version specified.")
+        if len(set(destinations)) != len(destinations):
+            raise ValueError("Cannot put several paths to the same destination.")
+        return pairs, files
+
     def put_file(
         self,
-        lpath: str,
-        rpath: str,
+        lpath: str | os.PathLike[str],
+        rpath: str | os.PathLike[str] | S3Path,
         callback=_DEFAULT_CALLBACK,
         mode: str = "overwrite",
         **kwargs,
@@ -2073,7 +4659,8 @@ class S3FileSystem(AbstractFileSystem):
 
         Args:
             lpath: Local file path to upload.
-            rpath: S3 destination path (s3://bucket/key).
+            rpath: S3 destination path (s3://bucket/key), or an ``S3Path``,
+                whose bucket and key are written as they are.
             callback: Progress callback for tracking upload progress.
             mode: "overwrite" (default) or "create". With "create", the file
                 is written as with ``open()`` in ``xb`` mode: raise
@@ -2095,11 +4682,45 @@ class S3FileSystem(AbstractFileSystem):
             the method returns without performing any operation. Bucket-only
             destinations (without key) are also not supported.
         """
+        self._put_file_with_opener(lpath, rpath, callback, mode, self._open_path, **kwargs)
+
+    def _put_file_with_opener(
+        self,
+        lpath: str | os.PathLike[str],
+        rpath: str | os.PathLike[str] | S3Path,
+        callback: Callback,
+        mode: str,
+        open_file: Callable[..., S3File],
+        **kwargs,
+    ) -> None:
+        """Upload a local file as :meth:`put_file` does, through an opener.
+
+        The body of :meth:`put_file`, which opens the file with
+        :meth:`_open_path`, and which ``AioS3FileSystem`` also runs for a
+        write of its transaction, whose file it opens with the opener of the
+        write.
+
+        Args:
+            lpath: Local file path to upload.
+            rpath: S3 destination path (s3://bucket/key), or an ``S3Path``,
+                whose bucket and key are written as they are.
+            callback: Progress callback for tracking upload progress.
+            mode: "overwrite" or "create", as in :meth:`put_file`.
+            open_file: Opens the file, with the arguments of ``open()``, for
+                a path string or an ``S3Path``.
+            **kwargs: As in :meth:`put_file`.
+
+        Raises:
+            FileExistsError: As in :meth:`put_file`.
+            ValueError: As in :meth:`put_file`.
+        """
+        target: str | S3Path = rpath if isinstance(rpath, S3Path) else stringify_path(rpath)
         if os.path.isdir(lpath):
             # No support for directory uploads.
             return
 
-        if not S3Path.parse(rpath).key:
+        s3_path = S3Path.of(target)
+        if not s3_path.key:
             # No support for bucket copy.
             return
 
@@ -2107,7 +4728,7 @@ class S3FileSystem(AbstractFileSystem):
         block_size = kwargs.pop("block_size", None) or self.default_block_size
         max_workers = kwargs.pop("max_workers", self.max_workers)
         # The other parameters are S3 request parameters, as in pipe_file().
-        s3_additional_kwargs = {**kwargs.pop("s3_additional_kwargs", {}), **kwargs}
+        s3_additional_kwargs = {**(kwargs.pop("s3_additional_kwargs", None) or {}), **kwargs}
         self.core.check_multipart_upload_size(size, block_size)
         callback.set_size(size)
         if "ContentType" not in {**self.s3_additional_kwargs, **s3_additional_kwargs}:
@@ -2118,63 +4739,112 @@ class S3FileSystem(AbstractFileSystem):
         # The local file is opened first, so that an unreadable one fails
         # before the remote file is opened.
         with open(lpath, "rb") as local:
-            self.open(
-                rpath,
+            open_file(
+                target,
                 "xb" if mode == "create" else "wb",
                 block_size=block_size,
                 max_workers=max_workers,
                 s3_additional_kwargs=s3_additional_kwargs,
             )._write_file_and_close(local, callback)
 
-        self.invalidate_cache(rpath)
-
-    def get_file(self, rpath: str, lpath=None, callback=_DEFAULT_CALLBACK, outfile=None, **kwargs):
+    def get_file(
+        self,
+        rpath: str | os.PathLike[str] | S3Path,
+        lpath=None,
+        callback=_DEFAULT_CALLBACK,
+        outfile=None,
+        **kwargs,
+    ):
         """Download an S3 file to local filesystem.
 
-        Downloads a file from S3 to the local filesystem with progress tracking.
-        Reads the file in chunks to handle large files efficiently.
+        The object is read in waves of parallel range requests of the block
+        size, at most ``max_workers`` of them at once, but no more than the
+        request pool of the filesystem runs, and the bodies of each wave are
+        written in order before the next wave is read, so that the download
+        holds at most one wave of bodies; a thread of the pool that has just
+        read a range drops its body when its call returns (see
+        :meth:`S3File._download`). The reads are
+        conditional on the version and the ETag of the object looked up when
+        the download starts, possibly in the listing cache, as with
+        ``open()``, so that an object replaced during the download fails it
+        instead of mixing two objects, unless the download reads a version
+        other than ``null``, which a replacement does not change. An
+        ``IfMatch`` given is sent instead. A failed
+        download leaves the part written so far in a local file ``lpath``,
+        as fsspec's ``AbstractFileSystem.get_file()`` does.
 
         As with fsspec's ``AbstractFileSystem.get_file()``, a directory
         ``rpath`` creates the local directory ``lpath``, and the parent
         directories of a local file ``lpath`` are created as needed.
 
         Args:
-            rpath: S3 source path (s3://bucket/key).
+            rpath: S3 source path (s3://bucket/key), or an ``S3Path``, whose
+                bucket, key and version are used as they are, such as a key
+                that a listing returns.
             lpath: Local destination path, or a file-like object to write to.
                 Not needed when ``outfile`` is given.
-            callback: Progress callback for tracking download progress.
+            callback: Progress callback for tracking download progress, with
+                the size of the object, updated with the number of bytes that
+                each write of the destination takes. A write that takes fewer
+                bytes than it is given is called again with the rest, and one
+                that takes none raises ``OSError``.
             outfile: A file-like object to write to instead of ``lpath``.
-            **kwargs: Additional S3 parameters passed to open().
+            **kwargs: The arguments of ``open()``, such as ``block_size``,
+                ``max_workers``, ``version_id``, and ``s3_additional_kwargs``,
+                and additional S3 parameters. ``cache_type`` and
+                ``cache_options`` are not used. With ``compression``, the
+                object is decompressed into the destination, read in order
+                through ``open()`` with a block cache, whose block size, if
+                not positive, is that of the filesystem, or
+                ``DEFAULT_BLOCK_SIZE`` if that is not positive either, and the
+                size of the callback is unknown.
         """
-        path_version_id = S3Path.parse(self._strip_protocol(rpath)).version_id
+        s3_path = S3Path.of(rpath if isinstance(rpath, S3Path) else self._strip_protocol(rpath))
         if outfile is None and isfilelike(lpath):
             outfile = lpath
-        elif (
-            outfile is None
-            and not (path_version_id or kwargs.get("version_id"))
-            and self.isdir(rpath)
-        ):
-            # A requested version always names an object, while isdir()
-            # would look up the latest version, or the prefix of the same
-            # name when the version does not exist.
+        elif outfile is None and self._is_directory_source(rpath, kwargs):
             os.makedirs(lpath, exist_ok=True)
             return
 
+        # The codec, if any, as fsspec's open() resolves it, with "infer"
+        # from the key without the version.
+        codec = get_compression(s3_path.key or "", kwargs.pop("compression", None))
+        # Not the caller's cache: one such as "all" would read the whole
+        # object when the file is opened, and "background" reads outside
+        # the stop scopes of the caller. Without a codec, the object is read
+        # in ranges without a cache; with one, the decompressor's small reads
+        # go through a block cache, which needs a positive block size.
+        kwargs.pop("cache_options", None)
+        kwargs["cache_type"] = "none" if codec is None else "bytes"
+        if codec is not None and not (
+            isinstance(kwargs.get("block_size"), int) and kwargs["block_size"] > 0
+        ):
+            kwargs["block_size"] = (
+                self.default_block_size if self.default_block_size > 0 else self.DEFAULT_BLOCK_SIZE
+            )
         # The remote file is opened first so that no local file is created
         # when open() finds no object at the path.
         with contextlib.ExitStack() as stack:
-            remote = stack.enter_context(self.open(rpath, "rb", **kwargs))
+            remote = stack.enter_context(self._open_path(rpath, "rb", **kwargs))
+            reader: Any = None
+            if codec is not None:
+                # As fsspec's open() wraps the file, but closed with it.
+                reader = stack.enter_context(compr[codec](remote, mode="r"))
             if outfile is None:
                 # Not abspath(), which would resolve ".." before symlinks.
                 if parent := os.path.dirname(lpath):
                     os.makedirs(parent, exist_ok=True)
                 outfile = stack.enter_context(open(lpath, "wb"))
-            callback.set_size(remote.size)
-            while data := remote.read(remote.blocksize):
-                outfile.write(data)
-                callback.relative_update(len(data))
+            if reader is None:
+                callback.set_size(remote.size)
+                remote._download(outfile, callback)
+                return
+            # The size of the decompressed data is unknown.
+            callback.set_size(None)
+            while data := reader.read(remote.blocksize):
+                remote._write_all(outfile, data, callback)
 
-    def checksum(self, path: str, **kwargs):
+    def checksum(self, path: str | os.PathLike[str], **kwargs):
         """Get checksum for S3 object or directory.
 
         Computes a checksum for the specified S3 path. For individual objects,
@@ -2194,12 +4864,12 @@ class S3FileSystem(AbstractFileSystem):
             part before the dash is used for checksum calculation.
         """
         refresh = kwargs.pop("refresh", False)
-        info = self.info(path, refresh=refresh)
+        info = self._info_entry(path, refresh=refresh)
         if info.get("type") != S3ObjectType.S3_OBJECT_TYPE_DIRECTORY:
-            return int(info.get("etag").strip('"').split("-")[0], 16)
+            return int(cast(str, info.get("etag")).strip('"').split("-")[0], 16)
         return int(tokenize(info), 16)
 
-    def sign(self, path: str, expiration: int = 3600, **kwargs):
+    def sign(self, path: str | os.PathLike[str] | S3Path, expiration: int = 3600, **kwargs):
         """Generate a presigned URL for S3 object access.
 
         Creates a presigned URL that allows temporary access to an S3 object
@@ -2207,7 +4877,8 @@ class S3FileSystem(AbstractFileSystem):
         time-limited access to resources.
 
         Args:
-            path: S3 path (s3://bucket/key) to generate URL for.
+            path: S3 path (s3://bucket/key) to generate URL for, or an
+                ``S3Path``, whose bucket, key and version are used as they are.
             expiration: URL expiration time in seconds. Defaults to 3600 (1 hour).
             **kwargs: Additional parameters including:
                 client_method: S3 operation ('get_object', 'put_object', etc.).
@@ -2228,16 +4899,18 @@ class S3FileSystem(AbstractFileSystem):
             ...     client_method="put_object"
             ... )
         """
+        s3_path = S3Path.of(path if isinstance(path, S3Path) else stringify_path(path))
         client_method = kwargs.pop("client_method", "get_object")
-        return self.core.generate_presigned_url(
-            S3Path.parse(path), client_method, expiration, **kwargs
-        )
+        # Signing for a directory bucket can create an S3 Express session.
+        with self._evicting_stale(s3_path):
+            return self.core.generate_presigned_url(s3_path, client_method, expiration, **kwargs)
 
-    def metadata(self, path: str, **kwargs) -> S3Metadata:
+    def metadata(self, path: str | os.PathLike[str] | S3Path, **kwargs) -> S3Metadata:
         """Return the metadata of the path.
 
         Args:
-            path: S3 path (s3://bucket/key) to get metadata for.
+            path: S3 path (s3://bucket/key) to get metadata for, or an
+                ``S3Path``, whose bucket, key and version are used as they are.
             **kwargs: Additional parameters passed to the HeadObject API.
 
         Returns:
@@ -2246,17 +4919,24 @@ class S3FileSystem(AbstractFileSystem):
             system-defined metadata (content type, encryption settings,
             etc.) as typed properties.
         """
-        s3_path = S3Path.parse(path)
+        s3_path = S3Path.of(path if isinstance(path, S3Path) else stringify_path(path))
         if not s3_path.key:
             raise ValueError("Cannot get metadata of a bucket.")
         _logger.debug(f"Head object metadata: {s3_path.uri}")
-        return self.core.head_object(s3_path, **kwargs)
+        # A VersionId parameter names the version that is looked up.
+        with self._evicting_stale(
+            s3_path.with_version_id(s3_path.version_id or kwargs.get("VersionId") or None)
+        ):
+            return self.core.head_object(s3_path, **kwargs)
 
-    def getxattr(self, path: str, attr_name: str, **kwargs) -> str | None:
+    def getxattr(
+        self, path: str | os.PathLike[str] | S3Path, attr_name: str, **kwargs
+    ) -> str | None:
         """Get an attribute from the user-defined metadata of the path.
 
         Args:
-            path: S3 path (s3://bucket/key) to get the attribute for.
+            path: S3 path (s3://bucket/key) to get the attribute for, or an
+                ``S3Path``, as for :meth:`metadata`.
             attr_name: The name of the attribute.
             **kwargs: Additional parameters passed to :meth:`metadata`.
 
@@ -2265,7 +4945,12 @@ class S3FileSystem(AbstractFileSystem):
         """
         return self.metadata(path, **kwargs).get(attr_name)
 
-    def setxattr(self, path: str, copy_kwargs: dict[str, Any] | None = None, **kw_args) -> None:
+    def setxattr(
+        self,
+        path: str | os.PathLike[str] | S3Path,
+        copy_kwargs: dict[str, Any] | None = None,
+        **kw_args,
+    ) -> None:
         """Set the user-defined metadata of the path.
 
         S3 does not allow updating the metadata of an existing object in
@@ -2278,9 +4963,10 @@ class S3FileSystem(AbstractFileSystem):
         ``Expires`` value that botocore cannot parse as a date is not kept.
 
         Args:
-            path: S3 path (s3://bucket/key) to set metadata for. A path with
-                a version ID is rejected, since copying a version onto the
-                key would replace the current object with it.
+            path: S3 path (s3://bucket/key) to set metadata for, or an
+                ``S3Path``, as for :meth:`metadata`. A path with a version ID
+                is rejected, since copying a version onto the key would
+                replace the current object with it.
             copy_kwargs: Additional parameters to use for the underlying
                 CopyObject API call. They take precedence over the kept
                 system-defined metadata and storage class. Any encryption
@@ -2304,7 +4990,7 @@ class S3FileSystem(AbstractFileSystem):
         Raises:
             ValueError: If the path is a bucket or has a version ID.
         """
-        s3_path = S3Path.parse(path)
+        s3_path = S3Path.of(path if isinstance(path, S3Path) else stringify_path(path))
         if not s3_path.key:
             raise ValueError("Cannot set metadata of a bucket.")
         if s3_path.version_id:
@@ -2312,17 +4998,21 @@ class S3FileSystem(AbstractFileSystem):
         copy_kwargs = copy_kwargs or {}
         # Looked up with the parameters that authorize the access to the
         # object as the source of the copy, such as its customer-provided key.
-        head = self.metadata(path, **self.core.copy_source_params(copy_kwargs))
+        head = self.metadata(s3_path, **self.core.copy_source_params(copy_kwargs))
         metadata = dict(head)
         for k, v in kw_args.items():
             if v is None:
                 metadata.pop(k, None)
             else:
                 metadata[k] = v
-        self.core.replace_object_metadata(s3_path, head, metadata, **copy_kwargs)
-        self.invalidate_cache(path)
+        try:
+            with self._evicting_stale(s3_path):
+                self.core.replace_object_metadata(s3_path, head, metadata, **copy_kwargs)
+        finally:
+            # Also after a failure, which may have rewritten the object.
+            self._invalidate(s3_path)
 
-    def get_tags(self, path: str) -> dict[str, str]:
+    def get_tags(self, path: str | os.PathLike[str]) -> dict[str, str]:
         """Retrieve the tag key/values for the given path.
 
         Args:
@@ -2331,12 +5021,14 @@ class S3FileSystem(AbstractFileSystem):
         Returns:
             Dictionary mapping tag keys to tag values.
         """
+        path = stringify_path(path)
         s3_path = S3Path.parse(path)
         if not s3_path.key:
             raise ValueError("Cannot get tags of a bucket.")
-        return self.core.get_object_tagging(s3_path)
+        with self._evicting_stale(s3_path):
+            return self.core.get_object_tagging(s3_path)
 
-    def put_tags(self, path: str, tags: dict[str, str], mode: str = "o") -> None:
+    def put_tags(self, path: str | os.PathLike[str], tags: dict[str, str], mode: str = "o") -> None:
         """Set the tags for the given existing key.
 
         Tags are a str:str mapping that can be attached to any key, distinct
@@ -2352,18 +5044,19 @@ class S3FileSystem(AbstractFileSystem):
                 'm' will merge in new tags with existing tags, which incurs
                 two remote calls.
         """
+        path = stringify_path(path)
         s3_path = S3Path.parse(path)
         if not s3_path.key:
             raise ValueError("Cannot put tags of a bucket.")
-        if mode == "m":
-            new_tags = {**self.core.get_object_tagging(s3_path), **tags}
-        elif mode == "o":
-            new_tags = tags
-        else:
+        if mode not in ("o", "m"):
             raise ValueError(f"Mode must be {{'o', 'm'}}, not {mode}.")
-        self.core.put_object_tagging(s3_path, new_tags)
+        with self._evicting_stale(s3_path):
+            new_tags = {**self.core.get_object_tagging(s3_path), **tags} if mode == "m" else tags
+            self.core.put_object_tagging(s3_path, new_tags)
 
-    def chmod(self, path: str, acl: str, recursive: bool = False, **kwargs) -> None:
+    def chmod(
+        self, path: str | os.PathLike[str], acl: str, recursive: bool = False, **kwargs
+    ) -> None:
         """Set the Access Control on a bucket/key.
 
         See https://docs.aws.amazon.com/AmazonS3/latest/userguide/acl-overview.html#canned-acl
@@ -2379,6 +5072,7 @@ class S3FileSystem(AbstractFileSystem):
             **kwargs: Additional parameters passed to the PutObjectAcl or
                 PutBucketAcl API.
         """
+        path = stringify_path(path)
         s3_path = S3Path.parse(path)
         # Validate before any ACL is applied so that a recursive call cannot
         # partially apply object ACLs and then fail on the bucket ACL.
@@ -2386,12 +5080,12 @@ class S3FileSystem(AbstractFileSystem):
             raise ValueError(f"ACL not in {self.core.BUCKET_ACLS}.")
         if s3_path.key and acl not in self.core.OBJECT_ACLS:
             raise ValueError(f"ACL not in {self.core.OBJECT_ACLS}.")
-        if recursive and not (s3_path.key and s3_path.version_id):
-            found = self.find(path, withdirs=False)
-            items = [(p, False) for p in found]
+        if recursive and not s3_path.version_id:
+            found = self._find_paths(path, withdirs=False)
+            items: list[tuple[str | S3Path, bool]] = [(target, False) for _, target in found]
             name = self._strip_protocol(path)
             # The key of the path as find() names it ("bucket//" is the bucket).
-            if S3Path.parse(name).key and found and name not in found:
+            if S3Path.parse(name).key and found and name not in {f.name for f, _ in found}:
                 # Objects lie below the key, so find() has not looked the key
                 # itself up; it may be an object too, which is skipped if missing.
                 items.append((name, True))
@@ -2399,12 +5093,13 @@ class S3FileSystem(AbstractFileSystem):
             if s3_path.key:
                 return
         if s3_path.key:
-            self.core.put_object_acl(s3_path, acl, **kwargs)
+            self._chmod_object(s3_path, False, acl, **kwargs)
         else:
-            self.core.put_bucket_acl(s3_path.bucket, acl, **kwargs)
+            with self._evicting_stale(s3_path):
+                self.core.put_bucket_acl(s3_path.bucket, acl, **kwargs)
 
-    def _chmod_object(self, path: str, missing_ok: bool, acl: str, **kwargs) -> None:
-        """Apply a canned ACL to an object in a recursive ``chmod``.
+    def _chmod_object(self, path: str | S3Path, missing_ok: bool, acl: str, **kwargs) -> None:
+        """Apply a canned ACL to an object for :meth:`chmod`.
 
         Args:
             path: S3 path of the object.
@@ -2416,13 +5111,18 @@ class S3FileSystem(AbstractFileSystem):
             FileNotFoundError: If the object does not exist and ``missing_ok``
                 is False.
         """
+        s3_path = S3Path.parse(path) if isinstance(path, str) else path
         try:
-            self.core.put_object_acl(S3Path.parse(path), acl, **kwargs)
+            # A VersionId parameter names the version that is updated.
+            with self._evicting_stale(
+                s3_path.with_version_id(s3_path.version_id or kwargs.get("VersionId") or None)
+            ):
+                self.core.put_object_acl(s3_path, acl, **kwargs)
         except FileNotFoundError:
             if not missing_ok:
                 raise
 
-    def list_multipart_uploads(self, path: str) -> list[S3MultipartUpload]:
+    def list_multipart_uploads(self, path: str | os.PathLike[str]) -> list[S3MultipartUpload]:
         """List in-progress (incomplete) multipart uploads in a bucket.
 
         Incomplete multipart uploads continue to accrue storage costs until
@@ -2434,28 +5134,34 @@ class S3FileSystem(AbstractFileSystem):
                 "s3://bucket/prefix"). If the path contains a key, only the
                 uploads to that key and to the keys under ``key/`` are
                 listed, not those to sibling keys that merely start with the
-                same characters (e.g., ``prefix2/a``).
+                same characters (e.g., ``prefix2/a``). In a directory bucket or
+                an access point of one, which accept only a prefix that ends
+                with ``/``, the uploads
+                under the directory of the key are requested and filtered.
 
         Returns:
             List of S3MultipartUpload instances describing the in-progress
             multipart uploads.
         """
+        path = stringify_path(path)
         s3_path = S3Path.parse(path)
-        # S3 matches Prefix as a plain string, so the uploads are filtered to
-        # the key itself and the keys under it.
-        prefix = f"{s3_path.key.rstrip('/')}/" if s3_path.key else ""
-
         _logger.debug(f"List multipart uploads: {s3_path.uri}")
-        return [
-            upload
-            for page in self.core.list_multipart_uploads(s3_path.bucket, prefix=s3_path.key or None)
-            for upload in page.uploads
-            if upload.key is not None
-            and (upload.key == s3_path.key or upload.key.startswith(prefix))
-        ]
+        prefix = s3_path.key or None
+        if prefix is not None and s3_path.is_directory_bucket and not prefix.endswith("/"):
+            # The directory of the key, or the whole bucket for a key
+            # without one.
+            directory, separator, _ = prefix.rpartition("/")
+            prefix = directory + separator if separator else None
+        with self._evicting_stale(S3Path(s3_path.bucket)):
+            return [
+                upload
+                for page in self.core.list_multipart_uploads(s3_path.bucket, prefix=prefix)
+                for upload in page.uploads
+                if upload.key is not None and s3_path.covers(upload.key)
+            ]
 
     def object_version_info(
-        self, path: str, delete_markers: bool = False, **kwargs
+        self, path: str | os.PathLike[str], delete_markers: bool = False, **kwargs
     ) -> list[S3ObjectVersion]:
         """List the versions of the object or of the objects under the path.
 
@@ -2477,78 +5183,98 @@ class S3FileSystem(AbstractFileSystem):
         Returns:
             List of S3ObjectVersion instances describing the versions.
         """
+        path = stringify_path(path)
         s3_path = S3Path.parse(path)
-        # S3 matches Prefix as a plain string, so the versions are filtered to
-        # the key itself or the keys under it.
-        prefix = f"{s3_path.key.rstrip('/')}/" if s3_path.key else ""
-
         _logger.debug(f"List object versions: {s3_path.uri}")
         versions: list[S3ObjectVersion] = []
         # Explicit markers start the listing, which the pages then advance.
         key_marker = kwargs.pop("KeyMarker", None)
         version_id_marker = kwargs.pop("VersionIdMarker", None)
-        for page in self.core.list_object_versions(
-            s3_path.bucket,
-            prefix=s3_path.key or "",
-            key_marker=key_marker,
-            version_id_marker=version_id_marker,
-            **kwargs,
+        with self._evicting_stale(S3Path(s3_path.bucket)):
+            for page in self.core.list_object_versions(
+                s3_path.bucket,
+                prefix=s3_path.key or "",
+                key_marker=key_marker,
+                version_id_marker=version_id_marker,
+                **kwargs,
+            ):
+                versions.extend(page.versions)
+                # Delete markers are kept until the key is chosen, so that the
+                # choice is the same with and without them.
+                versions.extend(page.delete_markers)
+        # The core decodes the keys of an explicit EncodingType="url".
+        if (
+            s3_path.key
+            and not s3_path.key.endswith("/")
+            and any(v.key == s3_path.key for v in versions)
         ):
-            versions.extend(page.versions)
-            # Delete markers are kept until the key is chosen, so that the
-            # choice is the same with and without them.
-            versions.extend(page.delete_markers)
-        # botocore decodes the keys only when it sets EncodingType itself, so
-        # the keys of an explicit EncodingType="url" are decoded for matching.
-        url_encoded = kwargs.get("EncodingType") == "url"
-        keys = [unquote_plus(v.key) if url_encoded else v.key for v in versions]
-        if s3_path.key and not s3_path.key.endswith("/") and s3_path.key in keys:
-            selected = [v for v, k in zip(versions, keys, strict=True) if k == s3_path.key]
+            selected = [v for v in versions if v.key == s3_path.key]
         else:
-            selected = [v for v, k in zip(versions, keys, strict=True) if k.startswith(prefix)]
+            prefix = s3_path.subtree_prefix
+            selected = [v for v in versions if v.key.startswith(prefix)]
         return [v for v in selected if delete_markers or not v.is_delete_marker]
 
-    def clear_multipart_uploads(self, path: str) -> None:
+    def clear_multipart_uploads(self, path: str | os.PathLike[str]) -> None:
         """Abort any incomplete multipart uploads in the bucket.
 
         Uploads completed or aborted after listing are already cleared.
         All abort results are checked before another abort error is raised.
+        When the enclosing scopes are stopped by the time a listing that
+        returned uploads has ended, such as by the cancellation of
+        ``AioS3FileSystem._clear_multipart_uploads()``, nothing is aborted.
 
         Args:
             path: S3 bucket or key path (e.g., "bucket", "s3://bucket" or
                 "s3://bucket/prefix"). If the path contains a key, only the
                 uploads to that key and to the keys under ``key/`` are
                 aborted, as listed by :meth:`list_multipart_uploads`.
+
+        Raises:
+            concurrent.futures.CancelledError: If the enclosing scopes are
+                stopped when a listing that returned uploads has ended.
+            OSError: The error of an abort that failed, other than for an
+                upload that no longer exists.
         """
         uploads = self.list_multipart_uploads(path)
         if not uploads:
             return
-        # Every abort runs also after another failed, and an interrupt cancels
-        # those that have not started.
-        results = self._map(
-            self.core.abort_multipart_upload,
-            uploads,
-            stop_on_failure=False,
-            counts=self._is_not_no_such_upload,
-        )
-        if results.failure is not None:
-            raise results.failure
+        # A caller that stopped during the listing, such as a cancelled
+        # _clear_multipart_uploads() of AioS3FileSystem, aborts nothing.
+        raise_if_stopped("abort the listed multipart uploads")
+        try:
+            # Every abort runs also after another failed, and an interrupt
+            # cancels those that have not started.
+            mapped = self._map(
+                self.core.abort_multipart_upload,
+                uploads,
+                stop_on_failure=False,
+                counts=lambda e: not S3ClientError.is_no_such_upload(e),
+            )
+        finally:
+            if S3Path.parse(stringify_path(path)).is_directory_bucket:
+                for key in {upload.key for upload in uploads}:
+                    self._invalidate_upload_listings(S3Path(cast(str, uploads[0].bucket), key))
+        if mapped.failure is not None:
+            with self._evicting_stale(S3Path(cast(str, uploads[0].bucket))):
+                raise mapped.failure
 
-    @staticmethod
-    def _is_not_no_such_upload(error: BaseException) -> bool:
-        """Return whether an error of an abort is other than an upload that no longer exists.
+    def _invalidate_upload_listings(self, path: S3Path) -> None:
+        """Invalidate the cached listings that the creation or abort of a multipart upload changes.
+
+        A delimited listing of a directory bucket, or of an access point of
+        one, includes the prefix of a multipart upload in progress, so its
+        creation can add a prefix and its abort can remove one; the path and
+        the directories above it are invalidated.
+        The listings of a general purpose bucket do not show uploads.
 
         Args:
-            error: The error of ``abort_multipart_upload``.
-
-        Returns:
-            False for the ``FileNotFoundError`` of a ``NoSuchUpload`` error.
+            path: The path of an upload that has been created, or whose abort
+                has been sent, whatever its outcome.
         """
-        return not (
-            isinstance(error, FileNotFoundError) and S3ClientError.code_of(error) == "NoSuchUpload"
-        )
+        if path.is_directory_bucket:
+            self._invalidate(path)
 
-    def created(self, path: str) -> datetime:
+    def created(self, path: str | os.PathLike[str]) -> datetime | None:
         """Return the creation time of the path.
 
         Returns the same value as :meth:`modified`.
@@ -2557,11 +5283,12 @@ class S3FileSystem(AbstractFileSystem):
             path: S3 path (s3://bucket/key).
 
         Returns:
-            The last-modified time of the object.
+            The last-modified time of the object, or None for a bucket or a
+            directory, which have none.
         """
         return self.modified(path)
 
-    def modified(self, path: str) -> datetime:
+    def modified(self, path: str | os.PathLike[str]) -> datetime | None:
         """Return the last-modified time of the path.
 
         Args:
@@ -2571,19 +5298,25 @@ class S3FileSystem(AbstractFileSystem):
             The ``last_modified`` field from :meth:`info`, which is None for
             buckets and directories.
         """
-        info = self.info(path)
-        return cast(datetime, info.get("last_modified"))
+        info = self._info_entry(path)
+        return cast(datetime | None, info.get("last_modified"))
 
-    def invalidate_cache(self, path: str | None = None) -> None:
+    def invalidate_cache(self, path: str | os.PathLike[str] | None = None) -> None:
         """Remove the cached entries of the path and its parent paths.
 
         The cached bucket listing is removed only by the root path (``""``,
-        ``"/"`` or ``"s3://"``), not by the paths of buckets or keys.
-        A version-qualified path invalidates the version under every query
-        spelling that :meth:`S3Path.parse <pyathena.filesystem.s3_path.S3Path.parse>`
-        accepts, and also the object path without the version, because deleting
-        or copying a version can change the
-        current version of the object.
+        ``"/"`` or ``"s3://"``), not by the paths of buckets or keys, and the
+        cached lookup of a bucket only by the bucket path, not by the paths of
+        its keys.
+        A version-qualified path invalidates the lookup of the version, and
+        also the object path without the version, because deleting or
+        copying a version can change the current version of the object. It
+        also invalidates the keys that end in its query, in each spelling
+        that names the version, such as the keys ``a/x?versionId=v1`` and
+        ``a/x?version_id=v1`` of ``bucket/a/x?versionId=v1``, which a listing
+        names as the paths. Only the path itself is parsed for a version: its
+        parent paths are directories, named as they are listed, such as
+        ``bucket/a/dir?versionId=v1`` for the key ``a/dir?versionId=v1/x``.
         A path that ends in slashes is invalidated both with and without
         them, since lookups strip them while a key such as ``dir//`` is
         listed in the directory ``bucket/dir/``.
@@ -2592,259 +5325,206 @@ class S3FileSystem(AbstractFileSystem):
             path: The path to invalidate. If None, clear the whole cache.
         """
         if path is None:
-            self.dircache.clear()
+            self._listing_cache.clear()
             return
-        raw = os.fspath(path)
-        stripped = self._strip_protocol(raw)
-        if not stripped:
-            self._evict_cache("")
-            return
-        self._invalidate_path(stripped)
-        trailing = len(raw) - len(raw.rstrip("/"))
-        if trailing:
-            self._invalidate_path(stripped + "/" * trailing)
+        raw = stringify_path(path)
+        self._listing_cache.invalidate_path(
+            self._strip_protocol(raw), len(S3Path.split_trailing_separators(raw)[1])
+        )
 
-    def _invalidate_path(self, path: str) -> None:
-        """Remove the cached entries of a path and its parent paths.
+    def _invalidate(self, path: S3Path) -> None:
+        """Remove the cached entries of a path and of the directories above it.
+
+        See :meth:`S3ListingCache.invalidate`.
 
         Args:
-            path: The path without the protocol, as described in
-                :meth:`invalidate_cache`.
+            path: The path of the bucket or the object.
         """
-        while path:
-            base, version_id = S3Path.split_version_id(path)
-            cache_paths = [path]
-            if version_id:
-                cache_paths.extend(
-                    f"{base}?{name}={version_id}"
-                    for name in ("versionId", "versionID", "versionid", "version_id")
-                )
-            for cache_path in cache_paths:
-                # _ls_dirs caches listings under (path, delimiter), and
-                # lookups with parameters are cached under
-                # (path, _LOOKUPS_CACHE_KEY).
-                for cache_key in (
-                    cache_path,
-                    (cache_path, "/"),
-                    (cache_path, ""),
-                    (cache_path, _LOOKUPS_CACHE_KEY),
-                ):
-                    self._evict_cache(cache_key)
-            # A version-qualified path continues with the path without the
-            # version, keeping a trailing slash of its key. Otherwise, one
-            # segment is removed; _parent() would also strip the slash of
-            # "bucket/dir/" (from "dir//x").
-            path = base if version_id else path.rpartition("/")[0]
+        self._listing_cache.invalidate(path)
 
-    def _evict_cache(self, key: str | tuple[str, str]) -> None:
-        """Remove a dircache entry if it exists.
+    @contextlib.contextmanager
+    def _evicting_stale(
+        self, path: S3Path, if_match_from_lookup: bool = False, other_bucket: str | None = None
+    ) -> Generator[None, None, None]:
+        """Evict the cached entries of a path that the requests in the block show to be stale.
 
-        ``DirCache.pop()`` reads and then deletes the entry, so it raises
-        KeyError when another thread removes the same entry in between,
-        such as the request threads of ``rm()`` invalidating a shared parent
-        at once. A single ``del`` raises KeyError only when the entry is
-        already gone, which this ignores.
+        Only an error that S3 returned is considered, and is raised again.
+        ``NoSuchBucket`` evicts the bucket that the error names, or else the
+        bucket of the path and the other bucket, if any, and every entry
+        cached below them, as :meth:`S3ListingCache.evict_missing` does for
+        a bucket. Another ``FileNotFoundError``, such as one translated from
+        ``NoSuchKey`` or a HeadObject 404, evicts the entries of the path as
+        :meth:`S3ListingCache.evict_missing` does; ``NoSuchUpload``, of a
+        multipart upload that no longer exists, says nothing about the path.
 
         Args:
-            key: The dircache key, a path, a ``(path, delimiter)`` listing
-                key, or a ``(path, _LOOKUPS_CACHE_KEY)`` key.
+            path: The path of the bucket or the object that the requests
+                address, with its version, if any.
+            if_match_from_lookup: Whether the requests are conditioned with
+                ``IfMatch`` on the ETag of the entry looked up for them,
+                possibly in the cache. A ``PreconditionFailed`` error then
+                shows that another object replaced that one, and invalidates
+                the path as a write does, so that the next lookup finds it.
+            other_bucket: The other bucket that the requests address, such as
+                the bucket of the destination of a copy, either of which can
+                be the missing one.
         """
-        with contextlib.suppress(KeyError):
-            del self.dircache[key]
+        try:
+            yield
+        except OSError as e:
+            response = S3ClientError.of(e)
+            if response is None:
+                raise
+            code = response.code
+            if if_match_from_lookup and code == "PreconditionFailed":
+                self._listing_cache.invalidate(path)
+            elif code == "NoSuchBucket":
+                if response.bucket_name:
+                    buckets = {response.bucket_name}
+                else:
+                    buckets = {b for b in (path.bucket, other_bucket) if b}
+                for bucket in buckets:
+                    self._listing_cache.evict_missing(S3Path(bucket))
+            elif isinstance(e, FileNotFoundError) and code != "NoSuchUpload":
+                self._listing_cache.evict_missing(path)
+            raise
 
     def _key_exists(self, path: S3Path, lookup_kwargs: Mapping[str, Any]) -> bool:
         """Check whether an object exists at the key of the path as written.
 
-        Unlike :meth:`_object_exists`, a key that ends in a slash, such as a
-        folder marker, is looked up as it is, for a write of that key.
+        Unlike :meth:`_object_exists`, the key is looked up as it is, also one
+        that ends in a slash, such as a folder marker, with HeadObject and
+        without the listing cache, which can predate an object created or
+        deleted since; the result replaces the cached lookup. A key that is
+        only a prefix of other keys has no object.
 
         Args:
             path: The path of the object.
-            lookup_kwargs: The lookup parameters (see ``_get_lookup_kwargs``)
+            lookup_kwargs: The lookup parameters (see :meth:`S3Core.authorization_params`)
                 to send with the requests.
 
         Returns:
             True if an object exists at the key.
         """
-        if not (path.key or "").endswith("/"):
-            return self._object_exists(path.uri, lookup_kwargs)
-        try:
-            self.core.head_object(path, **lookup_kwargs)
-        except FileNotFoundError:
-            return False
-        return True
+        return self._head_object(path, refresh=True, lookup_kwargs=lookup_kwargs) is not None
 
-    def _object_exists(self, path: str, lookup_kwargs: Mapping[str, Any]) -> bool:
+    def _object_exists(self, path: str | S3Path, lookup_kwargs: Mapping[str, Any]) -> bool:
         """Check whether an object exists at the path, for a write that must not replace one.
 
-        A key that is only a prefix of other keys has no object, as when
-        reading.
+        The object is looked up with HeadObject, without the listing cache,
+        whose entries may predate a change by another client. A key that is
+        only a prefix of other keys has no object, as when reading.
 
         Args:
-            path: S3 path (s3://bucket/key).
-            lookup_kwargs: The lookup parameters (see ``_get_lookup_kwargs``)
-                to send with the requests.
+            path: S3 path (s3://bucket/key) with a key, normalized as
+                ``open()`` normalizes it, or an ``S3Path``, whose key is looked
+                up as it is.
+            lookup_kwargs: The lookup parameters (see :meth:`S3Core.authorization_params`)
+                to send with the request.
 
         Returns:
             True if an object exists at the path.
         """
-        try:
-            info = self.info(path, **lookup_kwargs)
-        except FileNotFoundError:
-            return False
-        return bool(info.get("type") != S3ObjectType.S3_OBJECT_TYPE_DIRECTORY)
+        s3_path = path if isinstance(path, S3Path) else S3Path.parse(self._strip_protocol(path))
+        return self._head_object(s3_path, refresh=True, lookup_kwargs=lookup_kwargs) is not None
 
-    @staticmethod
-    def _get_lookup_kwargs(kwargs: Mapping[str, Any]) -> dict[str, Any]:
-        """Select the request parameters that lookups send.
-
-        Lookups (``info()`` and ``exists()``) send only the parameters on
-        which their authorization depends, which also select their cached
-        results. Other parameters that HeadObject accepts, such as
-        ``IfMatch``, ``PartNumber`` or ``ResponseContentType``, are not sent,
-        because the result would depend on them.
-
-        Args:
-            kwargs: The parameters to select from.
-
-        Returns:
-            The lookup parameters.
-        """
-        return {k: v for k, v in kwargs.items() if k in _LOOKUP_REQUEST_PARAMETERS}
-
-    def _get_cached_lookup(self, path: str, lookup_kwargs: Mapping[str, Any]) -> S3Object | None:
-        """Get the cached HeadObject or HeadBucket result of a lookup.
-
-        A lookup without lookup parameters uses the entry under the path. A
-        lookup with them uses only the result of a lookup with the same
-        values, cached under ``(path, _LOOKUPS_CACHE_KEY)``, because the
-        authorization of the request depends on them. Each of these results
-        expires on its own after the ``listings_expiry_time`` of the
-        dircache.
-
-        Args:
-            path: The path of the object, optionally version-qualified, or
-                the bucket name.
-            lookup_kwargs: The lookup parameters (see ``_get_lookup_kwargs``).
-
-        Returns:
-            The cached object, or None if there is none.
-        """
-        if not lookup_kwargs:
-            return cast("S3Object | None", self.dircache.get(path))
-        lookups = self.dircache.get((path, _LOOKUPS_CACHE_KEY))
-        cached = lookups.get(self._get_lookup_cache_id(lookup_kwargs)) if lookups else None
-        if cached is None:
-            return None
-        cached_at, file = cached
-        expiry_time = self.dircache.listings_expiry_time
-        if expiry_time and time.time() - cached_at > expiry_time:
-            # Caching the result of any parameters renews the dircache entry
-            # of the path, so each result expires on its own.
-            return None
-        return cast(S3Object, file)
-
-    def _cache_lookup(self, path: str, lookup_kwargs: Mapping[str, Any], file: S3Object) -> None:
-        """Cache the HeadObject or HeadBucket result of a lookup.
-
-        Args:
-            path: The path of the object, optionally version-qualified, or
-                the bucket name.
-            lookup_kwargs: The lookup parameters (see ``_get_lookup_kwargs``)
-                that the request was made with.
-            file: The object to cache.
-        """
-        if not lookup_kwargs:
-            self.dircache[path] = file
-            return
-        key = (path, _LOOKUPS_CACHE_KEY)
-        lookups = self.dircache.get(key)
-        if lookups is None:
-            lookups = {}
-        # Updated in place: a copy written back could replace a result that
-        # another thread has cached since for other parameters.
-        lookups[self._get_lookup_cache_id(lookup_kwargs)] = (time.time(), file)
-        # Set again so that the expiry time of the entry is renewed.
-        self.dircache[key] = lookups
-
-    @staticmethod
-    def _get_lookup_cache_id(lookup_kwargs: Mapping[str, Any]) -> tuple[tuple[str, Any], ...]:
-        """Identify a set of lookup parameters in the cache.
-
-        Args:
-            lookup_kwargs: The lookup parameters (see ``_get_lookup_kwargs``).
-
-        Returns:
-            The sorted parameters, with ``SSECustomerKey`` replaced by its
-            SHA-256 digest so that the cache does not keep the key.
-        """
-        return tuple(
-            sorted(
-                (
-                    k,
-                    hashlib.sha256(v if isinstance(v, bytes) else str(v).encode()).hexdigest()
-                    if k == "SSECustomerKey"
-                    else v,
-                )
-                for k, v in lookup_kwargs.items()
-            )
-        )
-
-    def _ls_from_cache(self, path: str) -> list[S3Object] | S3Object | None:
-        """Check the dircache for a cached entry of the path.
+    def _ls_from_cache(self, path: S3Path) -> list[S3Object] | S3Object | None:
+        """Check the listing cache for a cached entry of the path.
 
         fsspec's implementation looks up listings under the path itself, but
-        S3FileSystem caches a single S3Object under the path of an object or
-        a bucket (HeadObject/HeadBucket results), the bucket listing under
-        ``""``, and the other listings under ``(path, delimiter)`` (see
-        ``_ls_dirs``).
+        S3FileSystem caches the lookups and the listings under the keys of
+        its listing cache (see :meth:`S3ListingCache.get_entries`).
 
         Args:
-            path: The path without the protocol.
+            path: The path of the bucket or the object.
 
         Returns:
             The cached entry of the path, the entries of a cached parent
             listing named as the path, or None if no cached entry describes
             the path. A listing of the path itself is not used, because it
-            cannot tell whether an object of the same name exists. A
-            version-qualified path uses only its own entry, because listings
+            cannot tell whether an object of the same name exists. A path
+            with a version uses only its own entry, because listings
             describe the current versions.
 
         Raises:
             FileNotFoundError: If a cached listing of the parent directory of
                 a key path does not contain the path.
         """
-        cache = self.dircache.get(path.rstrip("/"))
-        if cache is not None:
-            return cast("list[S3Object] | S3Object", cache)
-        s3_path = S3Path.parse(path)
-        if s3_path.version_id:
-            return None
-        if s3_path.key:
-            parent_cache = self.dircache.get((self._parent(path), "/"))
-        else:
-            parent_cache = self.dircache.get("")
-        if parent_cache is not None:
-            files = [
-                f
-                for f in parent_cache
-                if f["name"] == path
-                or (
-                    f["name"] == path.rstrip("/")
-                    and f["type"] == S3ObjectType.S3_OBJECT_TYPE_DIRECTORY
-                )
-            ]
-            if files:
-                return files
-            if s3_path.key:
-                raise FileNotFoundError(path)
-            # The bucket listing holds only the buckets that the caller owns,
-            # so a bucket missing from it is looked up with HeadBucket.
-        return None
+        return self._listing_cache.get_entries(path)
+
+    def open(
+        self,
+        path: Any,
+        mode: str = "rb",
+        block_size: int | None = None,
+        cache_options: dict[Any, Any] | None = None,
+        compression: str | None = None,
+        **kwargs,
+    ) -> Any:
+        """Open a file, as fsspec's ``open()`` does.
+
+        With ``compression``, a binary file is returned as an
+        :class:`S3CompressedFile`, whose close also closes the file of the
+        object, so that a written file is committed when it is closed, or,
+        in a transaction, can be committed afterwards. fsspec's ``open()``
+        returns the stream of the codec, whose close leaves that file open.
+        A text file wraps it, as in fsspec.
+
+        Args:
+            path: S3 path (s3://bucket/key).
+            mode: The mode, as in fsspec's ``open()``.
+            block_size: The block size, as in fsspec's ``open()``.
+            cache_options: The options of the cache, as in fsspec's ``open()``.
+            compression: A codec of fsspec, or ``"infer"`` to infer it from
+                the extension of the path.
+            **kwargs: The other arguments of ``open()``.
+
+        Returns:
+            The file.
+        """
+        if compression is None or "b" not in mode:
+            # A text file reopens the path in binary mode through this method.
+            return super().open(
+                path,
+                mode,
+                block_size=block_size,
+                cache_options=cache_options,
+                compression=compression,
+                **kwargs,
+            )
+        codec = get_compression(self._strip_protocol(path), compression)
+        file = super().open(
+            path, mode, block_size=block_size, cache_options=cache_options, **kwargs
+        )
+        return S3CompressedFile.open(file, codec) if codec is not None else file
+
+    def _open_path(self, path: str | os.PathLike[str] | S3Path, mode: str, **kwargs) -> S3File:
+        """Open a binary file as ``open()`` does, also for an ``S3Path``.
+
+        A path string is opened with ``open()``. An ``S3Path`` is opened by
+        its bucket, key and version, and a file written in a transaction of
+        the filesystem joins it, as with ``open()``.
+
+        Args:
+            path: S3 path (s3://bucket/key), or an ``S3Path``.
+            mode: A binary mode of ``open()``.
+            **kwargs: The other arguments of ``open()``, except
+                ``compression``.
+
+        Returns:
+            The file.
+        """
+        if not isinstance(path, S3Path):
+            return cast(S3File, self.open(path, mode, **kwargs))
+        autocommit = kwargs.pop("autocommit", not self._intrans)
+        file = self._open(path, mode, autocommit=autocommit, **kwargs)
+        if not autocommit and "r" not in mode:
+            self.transaction.files.append(file)
+        return file
 
     def _open(
         self,
-        path: str,
+        path: str | S3Path,
         mode: str = "rb",
         block_size: int | None = None,
         cache_type: str | None = None,
@@ -2852,57 +5532,54 @@ class S3FileSystem(AbstractFileSystem):
         cache_options: dict[Any, Any] | None = None,
         **kwargs,
     ) -> S3File:
-        if block_size is None:
-            block_size = self.default_block_size
-        if cache_type is None:
-            cache_type = self.default_cache_type
-        max_workers = kwargs.pop("max_workers", None)
-        if max_workers is None:
-            # None takes the default of the filesystem.
-            max_workers = self.max_workers
-        # The parameters of the call take precedence over those of the
-        # filesystem; the caller's dictionary is not modified.
-        s3_additional_kwargs = {
-            **self.s3_additional_kwargs,
-            **kwargs.pop("s3_additional_kwargs", {}),
-        }
-
+        # The file takes the defaults of the filesystem for the arguments
+        # that are None. It creates its own executor, which it shuts down when
+        # it closes, so that an executor given to open() raises TypeError.
         return S3File(
             self,
             path,
             mode,
-            max_workers=max_workers,
-            executor=self._create_executor(max_workers=max_workers),
+            executor=None,
             block_size=block_size,
             cache_type=cache_type,
             autocommit=autocommit,
             cache_options=cache_options,
-            s3_additional_kwargs=s3_additional_kwargs,
             **kwargs,
         )
 
-    def _call(self, method: str | Callable[..., Any], **kwargs) -> dict[str, Any]:
-        """Send a request with the core (see :meth:`S3Core.call`).
 
-        Args:
-            method: The name of the client method, or the method itself.
-            **kwargs: The request parameters.
-
-        Returns:
-            The response.
-        """
-        return self._core.call(method, **kwargs)
+# The parameters of the encryption of a written object, kept from an appended
+# object as a whole.
+_ENCRYPTION_PARAMS = frozenset(
+    [
+        "ServerSideEncryption",
+        "SSEKMSKeyId",
+        "SSEKMSEncryptionContext",
+        "BucketKeyEnabled",
+        "SSECustomerAlgorithm",
+        "SSECustomerKey",
+        "SSECustomerKeyMD5",
+    ]
+)
+# The object lock of an appended object, which the rewritten object does not
+# keep.
+_OBJECT_LOCK_PARAMS = frozenset(
+    ["ObjectLockMode", "ObjectLockRetainUntilDate", "ObjectLockLegalHoldStatus"]
+)
 
 
 @dataclass
 class S3FileTarget:
     """The object that a file reads or writes, resolved when it is opened.
 
-    In read mode, the object is looked up, and the reads are made conditional
-    on its ETag (``IfMatch``). In append mode, an existing object is looked
-    up; one smaller than ``S3Core.MULTIPART_UPLOAD_MIN_PART_SIZE`` is also
-    read, so that the file rewrites it from its buffer, and a larger one is
-    copied by the file as the first parts of a multipart upload. In
+    In read mode, the object is looked up, possibly in the listing cache, and
+    the reads are made conditional on its ETag (``IfMatch``), unless the
+    caller gives ``IfMatch``; a read that fails on the ETag looked up evicts
+    the cached entry. In append mode, an existing
+    object is looked up; one smaller than
+    ``S3Core.MULTIPART_UPLOAD_MIN_PART_SIZE`` is also read, so that the file
+    rewrites it from its buffer, and a larger one is copied by the file as the
+    first parts of a multipart upload. In
     exclusive-create mode, the object must not exist, and the upload is
     committed with ``IfNoneMatch="*"``.
 
@@ -2914,30 +5591,42 @@ class S3FileTarget:
         key: The key of the object.
         version_id: The version that is read, if any.
         request_kwargs: The parameters of the S3 requests of the file, with
-            the conditions above and, in append mode, the metadata of the
-            existing object, which the rewritten object keeps.
+            the conditions above and, in append mode, the attributes of the
+            existing object that the request parameters (those of the call
+            and of the filesystem) do not give, which the rewritten object
+            keeps: its system-defined and user-defined metadata, storage
+            class, and encryption, unless they give any encryption
+            parameter. Its object lock is not kept.
         details: The object that is read or appended, or an empty dictionary.
         size: The size of the object that is read, if known.
         appended: The existing object in append mode, if any.
         append_data: The data of an appended object that the file rewrites
             from its buffer, if any.
+        if_match_from_lookup: Whether the reads are conditioned with
+            ``IfMatch`` on the ETag of the object looked up for reading,
+            possibly in the listing cache, rather than on the caller's
+            condition or none.
     """
 
     path: str
     bucket: str
     key: str
     version_id: str | None
-    request_kwargs: dict[str, Any]
+    # Left out of the representation, which logs may show: the parameters
+    # can hold a customer-provided key (SSECustomerKey), and the data is
+    # the buffered content of the object.
+    request_kwargs: dict[str, Any] = field(repr=False)
     details: S3Object | dict[str, Any] = field(default_factory=dict)
     size: int | None = None
     appended: S3Object | None = None
-    append_data: bytes | None = None
+    append_data: bytes | None = field(default=None, repr=False)
+    if_match_from_lookup: bool = False
 
     @classmethod
     def resolve(
         cls,
         fs: S3FileSystem,
-        path: str,
+        path: str | S3Path,
         mode: str,
         *,
         block_size: int,
@@ -2951,15 +5640,23 @@ class S3FileTarget:
 
         Args:
             fs: The filesystem that the file belongs to.
-            path: S3 path (s3://bucket/key) of the file.
+            path: S3 path (s3://bucket/key) of the file, or an ``S3Path``,
+                whose bucket, key and version are used as they are, such as
+                a key that a listing returns, and which is looked up by them.
+                The path of the file is then the string of the ``S3Path``.
             mode: The file mode: ``rb``, ``wb``, ``ab``, or ``xb``.
             block_size: The block size of the file.
             version_id: The version ID to read. Must match the version ID in
                 the path if both are given. A version cannot be given, in
                 either form, for writing or appending.
             size: The size of the object to read, if known.
-            request_kwargs: The parameters of the S3 requests of the file. A
-                copy is kept.
+            request_kwargs: The parameters of the S3 requests of the file,
+                which take precedence over the ``s3_additional_kwargs`` of
+                the filesystem; a merged copy is kept. When reading, a
+                non-empty ``VersionId`` among them names the version to read,
+                as ``version_id`` does, and must match ``version_id`` and the
+                version ID in the path if they are given; the write requests
+                drop it.
 
         Returns:
             The resolved target.
@@ -2969,14 +5666,24 @@ class S3FileTarget:
                 exclusive-create mode.
             FileNotFoundError: If no object exists at the path when reading,
                 including when the path is a prefix.
+            NotImplementedError: If the mode is not supported. Raised before
+                any request.
             ValueError: If the path has no key, the version IDs do not match,
                 a version is given for writing, or the block size is not
                 between ``S3Core.MULTIPART_UPLOAD_MIN_PART_SIZE`` and
                 ``S3Core.MULTIPART_UPLOAD_MAX_PART_SIZE`` for writing.
         """
-        # A new dictionary, so that the caller's is not modified.
-        kwargs: dict[str, Any] = dict(request_kwargs or {})
-        s3_path = S3Path.parse(path)
+        if mode not in {"rb", "wb", "ab", "xb"}:
+            # As fsspec's file initializer rejects it, but before the lookups.
+            raise NotImplementedError("File mode not supported")
+        # A new dictionary, so that neither the caller's nor the filesystem's
+        # is modified.
+        kwargs: dict[str, Any] = {**fs.s3_additional_kwargs, **(request_kwargs or {})}
+        # The path as it is looked up: a path string as a string, and an
+        # S3Path by its bucket, key and version.
+        target = path
+        s3_path = S3Path.of(path)
+        path = str(path)
         path_version_id = s3_path.version_id
         if not s3_path.key:
             raise ValueError("The path does not contain a key.")
@@ -2988,42 +5695,54 @@ class S3FileTarget:
                 )
         elif path_version_id:
             version_id = path_version_id
+        requested_version_id = kwargs.get("VersionId")
+        if requested_version_id and "r" in mode:
+            # A VersionId parameter names the version to read as version_id
+            # does, so that the lookup sizes the version that the reads get.
+            # It stays among the parameters, which a reopened file is given
+            # again. The write requests do not accept it and drop it, and an
+            # empty one is sent as given, as cat_file() sends it.
+            if version_id and requested_version_id != version_id:
+                raise ValueError(
+                    f"The VersionId: {requested_version_id} specified in the parameters and "
+                    f"the version_id: {version_id} specified in the argument or the path "
+                    "do not match."
+                )
+            version_id = requested_version_id
         if version_id and "r" not in mode:
             raise ValueError("Cannot write to the file with the version specified.")
         if version_id and not path_version_id:
             # Carry the version in the path, as with the ?versionId= suffix,
             # so that a reopened (e.g., unpickled) file reads the same version.
             path = f"{path}?versionId={version_id}"
-        if "r" not in mode and not (
-            fs.core.MULTIPART_UPLOAD_MIN_PART_SIZE
-            <= block_size
-            <= fs.core.MULTIPART_UPLOAD_MAX_PART_SIZE
-        ):
+        if version_id:
+            # A version is looked up by its bucket, key and version, without
+            # parsing the path again.
+            target = s3_path.with_version_id(version_id)
+        if "r" not in mode:
             # When writing, every full block is uploaded as a part of a
             # multipart upload.
-            raise ValueError(
-                "Block size for writing must be between "
-                f"5 MiB ({fs.core.MULTIPART_UPLOAD_MIN_PART_SIZE} bytes) and "
-                f"5 GiB ({fs.core.MULTIPART_UPLOAD_MAX_PART_SIZE} bytes), inclusive: {block_size}."
-            )
+            fs.core.check_block_size(block_size)
 
         details: S3Object | dict[str, Any] = {}
         appended: S3Object | None = None
         append_data: bytes | None = None
+        if_match_from_lookup = False
         # The lookups need the parameters of the file on which their
         # authorization depends, such as the customer-provided key.
-        lookup_kwargs = fs._get_lookup_kwargs(kwargs)
+        lookup_kwargs = fs.core.authorization_params(kwargs)
         if "r" in mode:
             # Looked up here; the base class initializer of a file would
             # otherwise take the size from the latest version of the object.
-            info = fs.info(path, version_id=version_id, **lookup_kwargs)
+            info = fs._info_entry(target, version_id=version_id, **lookup_kwargs)
             if info.get("type") == S3ObjectType.S3_OBJECT_TYPE_DIRECTORY:
                 # A prefix has no object to read.
                 raise FileNotFoundError(path)
-            if fs.version_aware and not version_id:
+            if fs.version_aware and not version_id and requested_version_id is None:
                 # Pin the version observed at open time so that reads are
                 # consistent even if the object is overwritten. info() heads
-                # the object when the cached entry carries no version.
+                # the object when the cached entry carries no version. An
+                # empty VersionId parameter is sent instead, as given.
                 version_id = info.get("version_id")
                 if version_id:
                     # Carried in the path as an explicit version is, so that
@@ -3033,14 +5752,16 @@ class S3FileTarget:
                 # A caller's condition is sent as given, so that a read of
                 # another object fails as S3 answers it (412).
                 kwargs.setdefault("IfMatch", etag)
-            details = info
+                if_match_from_lookup = kwargs["IfMatch"] == etag
+            details = info.copy()
             if size is None:
                 size = info.get("size")
         elif "a" in mode:
             # The rewritten object keeps the metadata of the existing one,
             # which a cached listing entry lacks, so look up the object.
             with contextlib.suppress(FileNotFoundError):
-                appended = fs.info(path, refresh=True, **lookup_kwargs)
+                # A copy, whose metadata the file sends.
+                appended = fs._info_entry(target, refresh=True, **lookup_kwargs).copy()
             if (
                 appended is not None
                 and appended.get("type") == S3ObjectType.S3_OBJECT_TYPE_DIRECTORY
@@ -3056,8 +5777,19 @@ class S3FileTarget:
                     # the whole object is read, and an object replaced since
                     # is not.
                     condition = {"IfMatch": etag} if etag else {}
-                    append_data = fs.cat_file(path, **condition, **lookup_kwargs)
-                kwargs.update(appended.to_api_repr())
+                    # A 412 shows that the entry just cached is stale.
+                    with fs._evicting_stale(s3_path, if_match_from_lookup=bool(etag)):
+                        append_data = fs.cat_file(target, **condition, **lookup_kwargs)
+                # The attributes of the object looked up are kept where the
+                # caller gives none: the encryption as a whole, so that its
+                # fields are not combined with another encryption, and
+                # without the object lock, which the caller sets.
+                inherited = appended.to_api_repr()
+                if _ENCRYPTION_PARAMS.intersection(kwargs):
+                    inherited = {k: v for k, v in inherited.items() if k not in _ENCRYPTION_PARAMS}
+                for k, v in inherited.items():
+                    if k not in _OBJECT_LOCK_PARAMS:
+                        kwargs.setdefault(k, v)
                 # The part copies read the object looked up, with the
                 # parameters that authorize the access to it under the names
                 # of the copy source; a caller's values are kept.
@@ -3066,11 +5798,12 @@ class S3FileTarget:
                     copy_source["CopySourceIfMatch"] = etag
                 for k, v in copy_source.items():
                     kwargs.setdefault(k, v)
-                details = appended
+                # Another copy, apart from the metadata that is sent.
+                details = appended.copy()
         elif "x" in mode:
             # Checked up front so that no data is uploaded for an existing
             # object, and on commit with IfNoneMatch for one created since.
-            if fs._object_exists(path, lookup_kwargs):
+            if fs._object_exists(target, lookup_kwargs):
                 raise FileExistsError(path)
             kwargs.update({"IfNoneMatch": "*"})
         return cls(
@@ -3083,7 +5816,68 @@ class S3FileTarget:
             size=size,
             appended=appended,
             append_data=append_data,
+            if_match_from_lookup=if_match_from_lookup,
         )
+
+    def read_ranges(
+        self, start: int, end: int, block_size: int, max_workers: int
+    ) -> list[tuple[int, int]]:
+        """Split a byte range of the object that is read into the ranges of its requests.
+
+        The range is clamped to the size of the object, since fsspec caches
+        may request a range that is empty or reaches past the end of the
+        object. It is read in one range if the block size is not positive,
+        ``max_workers`` is 1, or the range is no larger than a block, and
+        otherwise in ranges of the block size, the last of them shorter if
+        needed.
+
+        Args:
+            start: The offset of the first byte to read.
+            end: The offset to stop reading at (exclusive).
+            block_size: The block size of the file.
+            max_workers: The number of parallel requests of the file.
+
+        Returns:
+            The ranges, each with an exclusive end, in order; empty if the
+            clamped range is empty.
+        """
+        if self.size is not None:
+            end = min(end, self.size)
+        if start >= end:
+            return []
+        if block_size <= 0 or max_workers <= 1 or end - start <= block_size:
+            return [(start, end)]
+        return [(offset, min(offset + block_size, end)) for offset in range(start, end, block_size)]
+
+    def read_range(self, fs: S3FileSystem, core: S3Core, range_: tuple[int, int], /) -> bytes:
+        """Read a byte range of the object with GetObject unless the read has been stopped.
+
+        A range that waited behind other requests checks the stop scopes of
+        its context when it starts, since the retry stop does not cover the
+        first attempt. A range that finds the object missing, or replaced
+        since the ETag of its condition was looked up, evicts the cached
+        entries of the object in the thread that reads it, so that the next
+        open looks it up again, also when another range has failed first or
+        the read has been cancelled.
+
+        Args:
+            fs: The filesystem, which caches the object.
+            core: The core that sends the request, whose ``request_kwargs``
+                carry the parameters of the read, such as the conditions of
+                a file (see :meth:`S3File._request_core`).
+            range_: The range, with an exclusive end.
+
+        Returns:
+            The bytes of the range.
+
+        Raises:
+            concurrent.futures.CancelledError: If an enclosing stop scope has
+                been stopped.
+        """
+        path = S3Path(self.bucket, self.key, self.version_id)
+        raise_if_stopped(f"read {path.uri}")
+        with fs._evicting_stale(path, self.if_match_from_lookup):
+            return core.get_object(path, range_)
 
 
 class S3File(AbstractBufferedFile):
@@ -3092,19 +5886,23 @@ class S3File(AbstractBufferedFile):
     Instances are returned by ``S3FileSystem.open()``.
     """
 
+    #: The commit requests of the write session counted when the cache of
+    #: the path was last invalidated after a commit.
+    _invalidated_commit_attempts = 0
+
     fs: S3FileSystem
     buffer: BytesIO | None
 
     def __init__(
         self,
         fs: S3FileSystem,
-        path: str,
+        path: str | S3Path,
         mode: str = "rb",
         version_id: str | None = None,
         max_workers: int | None = None,
         executor: S3Executor | None = None,
-        block_size: int = S3FileSystem.DEFAULT_BLOCK_SIZE,
-        cache_type: str = "bytes",
+        block_size: int | None = None,
+        cache_type: str | None = None,
         autocommit: bool = True,
         cache_options: dict[Any, Any] | None = None,
         size: int | None = None,
@@ -3113,8 +5911,11 @@ class S3File(AbstractBufferedFile):
     ) -> None:
         """Initialize the file for the path and mode.
 
-        In read mode, the object is looked up with ``info()`` and the reads
-        are made conditional on its ETag (``IfMatch``). In append mode, an
+        In read mode, the object is looked up with ``info()``, which can
+        answer from the listing cache, and the reads are made conditional on
+        its ETag (``IfMatch``), unless ``IfMatch`` is given; a read that fails
+        on the ETag looked up evicts the cached entry, so that a file opened
+        afterwards looks the object up again. In append mode, an
         existing object smaller than ``S3Core.MULTIPART_UPLOAD_MIN_PART_SIZE`` is
         read into the write buffer; a larger one is copied with
         ``UploadPartCopy`` as the first parts of a multipart upload, whatever
@@ -3125,31 +5926,43 @@ class S3File(AbstractBufferedFile):
 
         Args:
             fs: The filesystem that the file belongs to.
-            path: S3 path (s3://bucket/key) of the file.
+            path: S3 path (s3://bucket/key) of the file, or an ``S3Path``
+                (see :meth:`S3FileTarget.resolve`).
             mode: The file mode: ``rb``, ``wb``, ``ab``, or ``xb``.
             version_id: The version ID to read. Must match the version ID in
-                the path if both are given. A version cannot be given, in
-                either form, for writing or appending.
+                the path, and a non-empty ``VersionId`` parameter, if they are
+                given. A version cannot be given, as an argument or in the
+                path, for writing or appending.
             max_workers: The number of parallel requests of the file: range
                 reads, part copies, and part uploads. A write keeps at most
                 ``max_workers`` parts, including the part copies of an append,
                 in flight, waiting for one of them to finish before it submits
                 another. If None, the ``max_workers`` of the filesystem.
-            executor: The executor for parallel operations. If None, one on
-                the request pool of the filesystem (``fs._create_executor()``).
-            block_size: The block size for reads and writes. Must be between
+            executor: The executor for parallel operations, which the file
+                shuts down when it closes. If None, one on the request pool of
+                the filesystem (``fs._create_executor()``).
+            block_size: The block size for reads and writes. If None, the
+                ``default_block_size`` of the filesystem. Must be between
                 ``S3Core.MULTIPART_UPLOAD_MIN_PART_SIZE`` and
-                ``S3Core.MULTIPART_UPLOAD_MAX_PART_SIZE``, inclusive, unless reading.
+                ``S3Core.MULTIPART_UPLOAD_MAX_PART_SIZE``, inclusive, unless
+                reading. A read with a block size that is not positive reads
+                each range that its cache requests in one request, and the
+                ``"bytes"`` and ``"readahead"`` caches read ahead nothing;
+                the ``"blockcache"``, ``"mmap"``, and ``"background"`` caches
+                need a positive block size.
             cache_type: The fsspec cache type for reads; see
-                ``S3FileSystem.__init__()``.
+                ``S3FileSystem.__init__()``. If None, the
+                ``default_cache_type`` of the filesystem.
             autocommit: Whether to commit the written data when the file is
                 closed. If False, :meth:`commit` must be called.
             cache_options: Options for the fsspec cache.
             size: The size of the object, if known. Passed to
                 ``fsspec.spec.AbstractBufferedFile``.
             s3_additional_kwargs: Additional parameters for the S3 requests of
-                the file, such as ``ContentType`` or ``RequestPayer``. Each
-                request receives those that its operation accepts.
+                the file, such as ``ContentType`` or ``RequestPayer``, which
+                take precedence over the ``s3_additional_kwargs`` of the
+                filesystem. Each request receives those that its operation
+                accepts.
             **kwargs: Additional parameters for the S3 requests of the file,
                 which take precedence over ``s3_additional_kwargs``.
 
@@ -3158,6 +5971,8 @@ class S3File(AbstractBufferedFile):
                 exclusive-create mode.
             FileNotFoundError: If no object exists at the path when reading,
                 including when the path is a prefix.
+            NotImplementedError: If the mode is not supported. Raised before
+                any request.
             ValueError: If the path has no key, the version IDs do not match,
                 a version is given for writing, or the block size is not
                 between ``S3Core.MULTIPART_UPLOAD_MIN_PART_SIZE`` and
@@ -3168,6 +5983,10 @@ class S3File(AbstractBufferedFile):
             max_workers = fs.max_workers
         if max_workers <= 0:
             raise ValueError("max_workers must be greater than 0")
+        if block_size is None:
+            block_size = fs.default_block_size
+        if cache_type is None:
+            cache_type = fs.default_cache_type
         # The process that opened the file; a forked child rejects it.
         self._pid = os.getpid()
         self.max_workers = max_workers
@@ -3188,6 +6007,9 @@ class S3File(AbstractBufferedFile):
         self.version_id: str | None = target.version_id
         self.s3_additional_kwargs: dict[str, Any] = target.request_kwargs
         self._details: S3Object | dict[str, Any] = target.details
+        # The object that is read, which splits and sends the range reads;
+        # None when writing.
+        self._target: S3FileTarget | None = target if mode == "rb" else None
 
         self._executor: S3Executor = executor or fs._create_executor(max_workers=max_workers)
         # The requests and the state of the write; None when reading.
@@ -3203,11 +6025,15 @@ class S3File(AbstractBufferedFile):
                 # sent, as before; a mapping assigned later is not read.
                 request_kwargs=self.s3_additional_kwargs,
             )
+        negative_read_block = mode == "rb" and isinstance(block_size, int) and block_size < 0
         super().__init__(
             fs=fs,
             path=target.path,
             mode=mode,
-            block_size=block_size,
+            # The cache of a negative block size reads ahead nothing, as that
+            # of 0: fsspec's caches, such as "bytes" and "readahead", would read
+            # short or divide by zero. fsspec replaces "default" and None.
+            block_size=0 if negative_read_block else block_size,
             autocommit=autocommit,
             cache_type=cache_type,
             cache_options=cache_options,
@@ -3218,6 +6044,10 @@ class S3File(AbstractBufferedFile):
             # up, so that the reopened file reads the same object or fails.
             **(target.request_kwargs if mode == "rb" else {}),
         )
+        if negative_read_block:
+            # Kept for the reads that take the block size as their length,
+            # such as fsspec's readline(), which reads the rest with it.
+            self.blocksize = block_size
 
         self.append_block = False
         # The size of the appended object, as looked up when opening.
@@ -3230,33 +6060,328 @@ class S3File(AbstractBufferedFile):
                 self.append_block = True
             self._append_size = self.loc = target.appended.get("size", 0)
 
-    def _get_request_kwargs(self, method: str) -> dict[str, Any]:
-        """Select the parameters of the file that an S3 operation accepts.
+    @property
+    def _s3_path(self) -> S3Path:
+        """The bucket, key and version of the object that the file reads or writes."""
+        return S3Path(self.bucket, self.key, self.version_id)
 
-        Args:
-            method: The name of the client method, such as ``get_object``.
+    def _request_core(self) -> S3Core:
+        """Return the core that sends the requests of the file with its parameters as they are now.
+
+        The parameters in ``s3_additional_kwargs`` are the ``request_kwargs``
+        of a copy of the filesystem's core, so that each request receives
+        those that its operation accepts, under the fields that it sets,
+        such as the ``Range`` of a read or the ``VersionId`` of a file with
+        a version (see :meth:`S3Core.with_request_kwargs`).
 
         Returns:
-            The parameters in ``s3_additional_kwargs`` that the operation
-            accepts.
+            The copy of the core.
         """
-        return self.fs.core.operation_params(method, self.s3_additional_kwargs)
+        core = self.fs.core
+        return core.with_request_kwargs({**core.request_kwargs, **self.s3_additional_kwargs})
+
+    @override
+    def __reduce__(self) -> tuple[Any, ...]:
+        """Reopen the file, when it is unpickled, as a file of the same class.
+
+        As fsspec's file does, but the file is reopened by its class, with
+        its filesystem and ``max_workers``, instead of by the ``open()`` of
+        its filesystem, which would return an ``S3File`` for any subclass.
+        The reopened file reads the same object (see
+        :meth:`S3FileTarget.resolve`) from the same position, with the same
+        block size and parameters, and with the cache type as fsspec takes
+        it from the cache, without the cache options: ``"none"`` for a cache
+        that evaluates as false, such as a ``"bytes"`` cache that holds no
+        data yet. The parameters of the file take precedence over the
+        ``s3_additional_kwargs`` of the filesystem that reopens it, as when it
+        was opened.
+
+        Returns:
+            The reopening function and its arguments.
+
+        Raises:
+            RuntimeError: If the file is open for writing.
+        """
+        if self.mode != "rb":
+            raise RuntimeError("Pickling a writeable file is not supported")
+        options = {
+            "block_size": self.blocksize,
+            "cache_type": self.cache.name if self.cache else "none",
+            "size": self.size,
+            "max_workers": self.max_workers,
+        }
+        return type(self)._reopen, (self.fs, self.path, self.loc, options, self.kwargs)
+
+    @classmethod
+    def _reopen(
+        cls,
+        fs: S3FileSystem,
+        path: str,
+        loc: int,
+        options: dict[str, Any],
+        kwargs: dict[str, Any],
+    ) -> S3File:
+        """Open a file for reading again, as :meth:`__reduce__` returns it.
+
+        Args:
+            fs: The filesystem of the file.
+            path: The path of the file.
+            loc: The position of the file.
+            options: The block size, cache type, size, and ``max_workers`` of
+                the file.
+            kwargs: The parameters of the requests of the file.
+
+        Returns:
+            The file, at the position.
+        """
+        file = cls(fs, path, "rb", **options, **kwargs)
+        if loc > 0:
+            file.seek(loc)
+        return file
 
     def close(self) -> None:
         """Close the file, flushing any written data, and shut down its executor.
 
         In a forked child process, a file that the parent opened is only
         marked closed: its data is neither flushed nor committed, and its
-        upload is not aborted, since they belong to the parent.
+        upload is not aborted, since they belong to the parent. Called by
+        another finalizer while the cyclic garbage collector runs in this
+        thread, such as that of a ``TextIOWrapper``, the file is closed in a
+        new thread once the collection has ended (see :meth:`__del__`), and
+        this returns before that. A close handed over to another thread is
+        waited for, except during a collection or in a thread of an
+        :class:`S3ThreadPool`, where this returns without waiting.
         """
         if self._inherited():
             self.closed = True
             return
+        if not self.closed and S3File._in_collection():
+            self._close_later()
+            return
+        if self._wait_for_close_later():
+            self._close()
+
+    def _close(self) -> None:
+        """Close the file in this thread, flushing any written data, and shut down its executor."""
         try:
             super().close()
         finally:
             # The executor is shut down even if the final flush fails.
             self._executor.shutdown()
+
+    def __del__(self) -> None:
+        """Close the file when it is finalized without having been closed.
+
+        A file whose last reference is dropped in a user thread is closed
+        here. A file that the cyclic garbage collector finalizes, or that is
+        finalized in a thread of an :class:`S3ThreadPool`, is closed in a new
+        thread instead, since a wait here could last forever (T1): the
+        requests of the file may be queued behind this thread or include the
+        one that runs the collection, and this thread may hold a lock that
+        the close takes. During a collection, the thread starts once the
+        collection has ended, after the other finalizers of the collection,
+        such as that of a ``TextIOWrapper``, have written to the file.
+        """
+        if getattr(self, "closed", True) or self._inherited():
+            # The upload of a file inherited across a fork is the parent's.
+            return
+        if S3ThreadPool.in_pool_thread():
+            self._close_later()
+        else:
+            # Hands the close over itself during a collection.
+            self.close()
+
+    @staticmethod
+    def _track_collection(phase: str, info: dict[str, int]) -> None:
+        """Record whether the cyclic garbage collector runs in this thread.
+
+        Registered in ``gc.callbacks``, which the collector calls in the
+        thread that runs it. When the collection stops, the closes that it
+        handed over start.
+
+        Args:
+            phase: ``"start"`` or ``"stop"``.
+            info: The details of the collection, which are not used.
+        """
+        _collecting.active = phase == "start"
+        pending = getattr(_collecting, "pending", None)
+        if not _collecting.active and pending:
+            _collecting.pending = []
+            for file, complete in pending:
+                file._start_close(complete)
+
+    @staticmethod
+    def _in_collection() -> bool:
+        """Whether the cyclic garbage collector runs in this thread.
+
+        Returns:
+            True while a collection runs in the calling thread.
+        """
+        return getattr(_collecting, "active", False)
+
+    def _close_later(self) -> None:
+        """Close the file in a new thread, once.
+
+        The written data is copied first: the collector finalizes every
+        object that it found unreachable before it checks whether a
+        finalizer has made it reachable again, and finalizing the buffer
+        closes it. If the buffer is already closed, the data is incomplete,
+        so the write is discarded instead of committed. During a collection,
+        the thread starts once the collection has ended, so that the other
+        finalizers of the collection can still write to the file.
+        """
+        if getattr(self, "_closing_later", False):
+            return
+        self._closing_later = True
+        self._closed_later = threading.Event()
+        complete = True
+        if self.mode != "rb" and self.buffer is not None:
+            if self.buffer.closed:
+                complete = False
+            else:
+                buffer = BytesIO(self.buffer.getvalue())
+                buffer.seek(self.buffer.tell())
+                self.buffer = buffer
+        _handed_over_closes.add(self._closed_later)
+        if S3File._in_collection():
+            if not hasattr(_collecting, "pending"):
+                _collecting.pending = []
+            _collecting.pending.append((self, complete))
+        else:
+            self._start_close(complete)
+
+    def _start_close(self, complete: bool) -> None:
+        """Start the close that :meth:`_close_later` handed over.
+
+        The file is closed in a thread of the ``_thread`` module, since
+        ``Thread.start()`` takes locks of the ``threading`` module, which this
+        thread, in which a finalizer or the collector runs, may hold, and
+        waits for the new thread, which may take another. The interpreter
+        does not join such a thread, so an exit waits for the close instead
+        (see :meth:`_wait_for_handed_over_closes`). The thread runs with an
+        empty context, so that the stop scopes of the finalizing thread do
+        not stop the requests of the file. During interpreter finalization,
+        and once the exit has waited for the handed-over closes, the file is
+        closed in this thread without starting one, since no thread started
+        during finalization runs, and none started afterwards is waited for.
+        No other thread runs requests then, and the pools take no more
+        calls, so the close does not wait for a part queued behind it. If no
+        thread can be started otherwise, the file is left unclosed rather
+        than closed in this thread, where it could wait forever, until a
+        later :meth:`close`, :meth:`commit`, or :meth:`discard` closes it
+        (see :meth:`_wait_for_close_later`).
+
+        Args:
+            complete: Whether the written data is complete.
+        """
+        if self._inherited():
+            # Handed over in the parent, which forked before the collection
+            # ended. Its event, whose lock the fork may have copied held, is
+            # left alone.
+            self.closed = True
+            return
+        if sys.is_finalizing() or _handed_over_closes_waited:
+            self._close_collected(complete)
+            return
+        try:
+            _thread.start_new_thread(contextvars.Context().run, (self._close_collected, complete))
+        except Exception:
+            # Such as RuntimeError, when no more threads can be started.
+            _logger.warning(
+                f"s3://{self.bucket}/{self.key} was not closed, and no thread could be "
+                "started to close it when it was finalized; its data was not committed."
+            )
+            self._unstarted_close: bool | None = complete
+            _handed_over_closes.discard(self._closed_later)
+            # Wakes the callers that wait for it, which then close the file.
+            self._closed_later.set()
+
+    def _close_collected(self, complete: bool) -> None:
+        """Close a finalized file, logging a failure instead of raising it.
+
+        Args:
+            complete: Whether the written data is complete. If not, the
+                write is discarded instead of committed.
+        """
+        self._closer_ident = threading.get_ident()
+        try:
+            if complete:
+                self._close()
+            else:
+                _logger.warning(
+                    f"s3://{self.bucket}/{self.key} was not closed, and its buffer was "
+                    "finalized before it; its data was not committed."
+                )
+                self._close_without_commit()
+            if getattr(self, "_discard_later", False):
+                self.discard()
+        except Exception:
+            _logger.exception(f"Failed to close s3://{self.bucket}/{self.key}.")
+        finally:
+            self._end_close_later()
+
+    def _end_close_later(self) -> None:
+        """Mark the close that :meth:`_close_later` handed over as ended."""
+        _handed_over_closes.discard(self._closed_later)
+        self._closed_later.set()
+
+    @staticmethod
+    def _wait_for_handed_over_closes() -> None:
+        """Wait for the closes that run in threads of the ``_thread`` module.
+
+        Registered with :mod:`atexit`, since the interpreter does not join
+        these threads when it exits. Also waits for the closes that are
+        handed over while it waits; later ones, such as in an exit handler
+        that runs after it, are closed in the finalizing thread.
+        """
+        global _handed_over_closes_waited
+        while _handed_over_closes:
+            for closed in list(_handed_over_closes):
+                closed.wait()
+        _handed_over_closes_waited = True
+
+    def _wait_for_close_later(self) -> bool:
+        """Wait for a close that :meth:`_close_later` handed over to end.
+
+        It is not waited for in the thread that runs it, during a
+        collection, whose end starts it, or in a thread of an
+        :class:`S3ThreadPool`, since it may wait for a request queued behind
+        that thread. A close for which no thread could be started is run
+        here instead, where it can be waited for.
+
+        Returns:
+            False if a handed-over close has not ended and cannot be waited
+            for in this thread; otherwise True.
+        """
+        closed_later = getattr(self, "_closed_later", None)
+        if closed_later is None or getattr(self, "_closer_ident", None) == threading.get_ident():
+            return True
+        unsafe = S3File._in_collection() or S3ThreadPool.in_pool_thread()
+        if not closed_later.is_set():
+            if unsafe:
+                return False
+            closed_later.wait()
+        if getattr(self, "_unstarted_close", None) is not None:
+            if unsafe:
+                return False
+            unstarted, self._unstarted_close = self._unstarted_close, None
+            self._close_collected(cast(bool, unstarted))
+        return True
+
+    def _raise_unless_closed_later(self) -> None:
+        """Wait for a handed-over close to end, or raise if it cannot be waited for here.
+
+        Raises:
+            RuntimeError: If a close of the file was handed over to another
+                thread and runs, and this is called during a collection or
+                in a thread of an :class:`S3ThreadPool`.
+        """
+        if not self._wait_for_close_later():
+            raise RuntimeError(
+                f"s3://{self.bucket}/{self.key} is being closed in another thread, which "
+                "cannot be waited for during a garbage collection or in a thread of an "
+                "S3ThreadPool."
+            )
 
     def read(self, length: int = -1) -> bytes:
         """Read bytes from the file.
@@ -3277,11 +6402,14 @@ class S3File(AbstractBufferedFile):
         return data
 
     def flush(self, force: bool = False) -> None:
-        """Upload the buffered data as a part once a block is full, or all of it with ``force``.
+        """Upload the buffered data as a part once a block is full; ``force`` ends the writing.
 
         Args:
-            force: Whether to upload the remaining data and commit the file,
-                after which it cannot be written.
+            force: Whether this is the final flush, after which the file
+                cannot be written: the remaining data is uploaded as parts,
+                or kept for the PutObject of :meth:`commit` if no multipart
+                upload was needed, and the file is committed if
+                ``autocommit`` is set.
 
         Raises:
             RuntimeError: In a forked child process of the process that
@@ -3330,13 +6458,16 @@ class S3File(AbstractBufferedFile):
                 committing it.
             RuntimeError: In a forked child process of the process that
                 opened the file.
-            S3MultipartStateError: If the write was discarded.
-            ValueError: If the file is not open for writing.
+            S3MultipartStateError: If the write was committed after
+                ``flush(force=True)``.
+            ValueError: If the file is not open for writing, also after
+                :meth:`discard`.
         """
         self._check_process()
         if self._session is not None and not self.closed:
             try:
-                self._session.check()
+                with self.fs._evicting_stale(S3Path(self.bucket, self.key)):
+                    self._session.check()
             except BaseException:
                 self._close_without_commit()
                 raise
@@ -3352,14 +6483,27 @@ class S3File(AbstractBufferedFile):
         does not mask the error that the caller is handling; the upload is
         then kept, so that :meth:`discard` can abort it. The executor is shut
         down here, as fsspec does not close a closed file again when it is
-        garbage collected.
+        garbage collected. In a forked child process of the process that
+        opened the file, the buffered data is dropped and the file is marked
+        closed, without aborting anything or shutting the executor down,
+        since the upload is the parent's.
         """
         if self.buffer is None and getattr(self, "closed", False):
             return
         self.buffer = None
         self.closed = True
+        if self._inherited():
+            return
         try:
-            self.discard()
+            if self._wait_for_close_later():
+                # The abort of discard(); the file is closed above, and its
+                # executor shut down below.
+                if self._session is not None:
+                    self._abort_write()
+            else:
+                # The handed-over close, which cannot be waited for here,
+                # discards the write once it ends.
+                self._discard_later = True
         except Exception:
             upload_id = cast(S3MultipartUpload, self.multipart_upload).upload_id
             _logger.exception(
@@ -3422,21 +6566,24 @@ class S3File(AbstractBufferedFile):
             return
 
         session = cast(_S3WriteSession, self._session)
+        path = S3Path(self.bucket, self.key)
         try:
-            session.start()
-            session.wait_ready()
-            # Raises the failure of the creation.
-            session.check()
-            if self.append_block:
-                # The size of the object looked up when opening, which the
-                # part copies are conditional on.
-                size = self._append_size
-                whole_source = size <= self.fs.core.MULTIPART_UPLOAD_MAX_PART_SIZE
-                source = S3Path(self.bucket, self.key)
-                for part_number, range_ in session.iter_copy_parts(size):
-                    # The part copies count toward max_workers, as the parts do.
-                    session.wait_ready()
-                    session.submit_copy(part_number, source, None if whole_source else range_)
+            with self.fs._evicting_stale(path):
+                session.start()
+                session.wait_ready()
+                # Raises the failure of the creation.
+                session.check()
+                self.fs._invalidate_upload_listings(path)
+                if self.append_block:
+                    # The size of the object looked up when opening, which the
+                    # part copies are conditional on.
+                    size = self._append_size
+                    whole_source = size <= self.fs.core.MULTIPART_UPLOAD_MAX_PART_SIZE
+                    for part_number, range_ in session.iter_copy_parts(size):
+                        # The part copies count toward max_workers, as the
+                        # parts do.
+                        session.wait_ready()
+                        session.submit_copy(part_number, path, None if whole_source else range_)
         except BaseException:
             # A creation that has started may still create an upload, which
             # the abort waits for.
@@ -3479,7 +6626,7 @@ class S3File(AbstractBufferedFile):
         if not self.append_block and self.tell() < self.blocksize:
             # Files smaller than block size in size cannot be multipart uploaded.
             if self.autocommit and final:
-                self.commit()
+                self._commit()
             return not final
 
         session = cast(_S3WriteSession, self._session)
@@ -3488,92 +6635,178 @@ class S3File(AbstractBufferedFile):
         buffer = cast(BytesIO, self.buffer)
         buffer.seek(0)
         try:
-            for part_number, data in session.iter_parts(buffer):
-                # Otherwise the parts waiting for a worker pile up in memory.
-                session.wait_ready()
-                session.submit_part(part_number, data)
+            # A failed part is raised by a later wait or submission.
+            with self.fs._evicting_stale(S3Path(self.bucket, self.key)):
+                for part_number, data in session.iter_parts(buffer):
+                    # Otherwise the parts waiting for a worker pile up in memory.
+                    session.wait_ready()
+                    session.submit_part(part_number, data)
         except BaseException:
             self._close_without_commit()
             raise
 
         if self.autocommit and final:
-            self.commit()
+            self._commit()
         return not final
 
     def commit(self) -> None:
         """Commit the written data.
 
-        Creates an empty object if nothing was written, uploads the buffered
-        data with PutObject if no multipart upload was started, and otherwise
-        completes the multipart upload once its parts have been uploaded. A
-        failed part is raised as soon as it fails, without waiting for the
-        parts before it. If a part or the completion fails or is interrupted,
-        the file is closed without committing it, and its upload is aborted;
+        A file that is still open is closed first, which uploads the rest of
+        the written data, including the parts that an append copies (see
+        :meth:`close`); with ``autocommit``, the close commits the file
+        itself. A file flushed with ``flush(force=True)`` is committed
+        without being closed. Creates an empty object if nothing was
+        written, uploads the buffered data with PutObject if no multipart
+        upload was started, and otherwise completes the multipart upload
+        once its parts have been uploaded. A failed part is raised as soon as
+        it fails, without waiting for the parts before it. If the commit
+        fails or is interrupted, the file is closed without committing it,
+        its buffer is dropped, and its multipart upload, if any, is aborted;
         if the abort also fails, the upload is kept so that :meth:`discard`
         can abort it. Committing again after a successful commit sends no
-        request. Invalidates the cache of the path afterwards. Does nothing
-        for a file opened for reading.
+        request. Once the commit request has started to be sent, the cache
+        of the path is invalidated, also when the request fails, since a
+        request whose response is lost may have committed the object, and a
+        rejected conditional write shows that an object exists; a commit
+        refused, stopped, or ended by a failed part before its request does
+        not invalidate it itself. Does nothing for a file
+        opened for reading. Waits first for a close of the file that was
+        handed over to another thread (see :meth:`close`).
 
         Raises:
             FileExistsError: If an object was created at the path after the
                 file was opened in exclusive-create mode.
             RuntimeError: In a forked child process of the process that
-                opened the file.
+                opened the file, or if a close of the file that was handed
+                over to another thread runs and this is called during a
+                garbage collection or in a thread of an :class:`S3ThreadPool`.
             S3MultipartStateError: If the write was discarded, or the write
                 or an earlier commit failed.
         """
         self._check_process()
+        self._raise_unless_closed_later()
         if self._session is None:
             # A file opened for reading has nothing to commit.
             return
-        session = self._session
-        if not session.multipart:
-            body = None
-            if self.buffer is not None and self.tell():
-                self.buffer.seek(0)
-                body = self.buffer.read()
-            # None writes an empty object.
-            session.put(body)
-        else:
+        if not self.closed and not self.forced:
+            # The final flush of the close uploads the rest of the data, and
+            # commits the file if autocommit is set; fsspec sets forced
+            # before it, so that a commit from it does not close again.
             try:
-                session.complete()
+                self.close()
             except BaseException:
-                # Closed without the buffer, which holds only the data of the
-                # last part.
-                self._close_without_commit()
+                # As _commit() does after a failure: a failed request of the
+                # final flush, such as a part copy that finds the object
+                # changed, can show that the cached entry is stale.
+                self.fs._invalidate(S3Path(self.bucket, self.key))
                 raise
+            # A close during a garbage collection is handed over, and waited
+            # for here unless this cannot wait.
+            self._raise_unless_closed_later()
+        self._commit()
 
-        self.fs.invalidate_cache(self.path)
+    def _commit(self) -> None:
+        """Send the commit of the written data, whose upload the final flush has prepared.
+
+        The part of :meth:`commit` that the final flush of an ``autocommit``
+        file also runs. See :meth:`commit`.
+        """
+        session = cast(_S3WriteSession, self._session)
+        try:
+            with self.fs._evicting_stale(S3Path(self.bucket, self.key)):
+                if not session.multipart:
+                    body = None
+                    if self.buffer is not None and self.tell():
+                        self.buffer.seek(0)
+                        body = self.buffer.read()
+                    # None writes an empty object.
+                    session.put(body)
+                else:
+                    session.complete()
+        except BaseException:
+            # Closed without the buffer, which a failed write cannot commit
+            # again; for a multipart upload, it holds only the data of the
+            # last part.
+            self._close_without_commit()
+            raise
+        finally:
+            if session.commit_attempts != self._invalidated_commit_attempts:
+                # Once a commit request has started to be sent since the
+                # last invalidation, also after a failure, which may have
+                # committed the object, and after a 412, which shows that an
+                # object exists. A commit refused, stopped, or ended by a
+                # failed part before its request leaves the object as it
+                # was. Recorded after the invalidation, so that a later
+                # commit invalidates again if an interrupt stopped it.
+                self.fs._invalidate(S3Path(self.bucket, self.key))
+                self._invalidated_commit_attempts = session.commit_attempts
 
     def discard(self) -> None:
-        """Discard the written data, and abort the multipart upload, if any.
+        """Discard the written data, close the file, and abort the multipart upload, if any.
 
+        The buffered data is dropped and the file is closed, so that a later
+        :meth:`close`, also at the end of a ``with`` block, commits nothing.
         The part requests that have not started are cancelled, and the
         running ones make no further attempt and are waited for before the
         abort, whose own retries are not stopped. If the abort fails or is
         interrupted, the upload is kept, and calling this again retries the
         abort. Afterwards, :meth:`commit` raises
-        :class:`~pyathena.filesystem.s3_writer.S3MultipartStateError`. Does
-        nothing for a committed file or a file opened for reading.
+        :class:`~pyathena.filesystem.s3_writer.S3MultipartStateError`. A
+        committed file is only closed, and a file opened for reading is left
+        unchanged. Waits first for a close of the file that was handed over
+        to another thread (see :meth:`close`).
 
         Raises:
             RuntimeError: In a forked child process of the process that
-                opened the file.
+                opened the file, or if a close of the file that was handed
+                over to another thread runs and this is called during a
+                garbage collection or in a thread of an :class:`S3ThreadPool`.
         """
         self._check_process()
-        if self._session is not None:
-            self._session.abort()
+        self._raise_unless_closed_later()
+        if self._session is None:
+            return
+        self.buffer = None
+        self.closed = True
+        try:
+            self._abort_write()
+        finally:
+            # The abort has waited for the running parts, unless an interrupt
+            # stopped that wait, which this does not repeat.
+            self._executor.shutdown(wait=False)
+
+    def _abort_write(self) -> None:
+        """Abort the write, and invalidate the cached listings that the abort changes.
+
+        The abort of :meth:`discard`, which :meth:`_close_without_commit`
+        also runs for a file that it has closed itself.
+        """
+        session = cast(_S3WriteSession, self._session)
+        discarded = session.state is _S3WriteState.ABORTED
+        try:
+            with self.fs._evicting_stale(S3Path(self.bucket, self.key)):
+                session.abort()
+        finally:
+            # Unless the write was already discarded, or is committed
+            # instead, as the abort then sends nothing.
+            if (
+                session.multipart
+                and not discarded
+                and session.state not in (_S3WriteState.COMPLETING, _S3WriteState.COMPLETED)
+            ):
+                self.fs._invalidate_upload_listings(S3Path(self.bucket, self.key))
 
     def _lookup_kwargs(self) -> dict[str, Any]:
         """Select the parameters of the file on which the access to its object depends.
 
         Returns:
             The lookup parameters of the file (see
-            ``S3FileSystem._get_lookup_kwargs``), such as ``RequestPayer`` or
+            ``S3Core.authorization_params``), such as ``RequestPayer`` or
             the ``SSECustomer*`` parameters of an object encrypted with a
             customer-provided key.
         """
-        return self.fs._get_lookup_kwargs(self.s3_additional_kwargs)
+        return self.fs.core.authorization_params(self.s3_additional_kwargs)
 
     def url(self, expiration: int = 3600, **kwargs) -> str:
         """Generate a presigned HTTP URL to read this file (if it already exists).
@@ -3595,7 +6828,7 @@ class S3File(AbstractBufferedFile):
         params = self.fs.core.operation_params(
             kwargs.get("client_method", "get_object"), self._lookup_kwargs()
         )
-        return cast(str, self.fs.sign(self.path, expiration=expiration, **{**params, **kwargs}))
+        return cast(str, self.fs.sign(self._s3_path, expiration=expiration, **{**params, **kwargs}))
 
     def metadata(self, **kwargs) -> S3Metadata:
         """Return the metadata of the file.
@@ -3613,7 +6846,7 @@ class S3File(AbstractBufferedFile):
             user-defined metadata and exposes the system-defined metadata
             as typed properties.
         """
-        return self.fs.metadata(self.path, **{**self._lookup_kwargs(), **kwargs})
+        return self.fs.metadata(self._s3_path, **{**self._lookup_kwargs(), **kwargs})
 
     def getxattr(self, xattr_name: str, **kwargs) -> str | None:
         """Get an attribute from the user-defined metadata of the file.
@@ -3629,7 +6862,7 @@ class S3File(AbstractBufferedFile):
         Returns:
             The value of the attribute, or None if the attribute is not set.
         """
-        return self.fs.getxattr(self.path, xattr_name, **{**self._lookup_kwargs(), **kwargs})
+        return self.fs.getxattr(self._s3_path, xattr_name, **{**self._lookup_kwargs(), **kwargs})
 
     def setxattr(self, copy_kwargs: dict[str, Any] | None = None, **kwargs) -> None:
         """Set the user-defined metadata of the file.
@@ -3661,7 +6894,7 @@ class S3File(AbstractBufferedFile):
                 k: v for k, v in lookup_kwargs.items() if not k.startswith("SSECustomer")
             }
         self.fs.setxattr(
-            self.path,
+            self._s3_path,
             copy_kwargs={
                 **destination,
                 **self.fs.core.copy_from_source_params(lookup_kwargs),
@@ -3678,10 +6911,13 @@ class S3File(AbstractBufferedFile):
         object. S3 would answer the former with the whole object and a range
         starting past the end with an ``InvalidRange`` error. A range larger
         than the block size is read with parallel requests (see
+        :meth:`S3FileTarget.read_ranges` and
         :meth:`S3Executor.map() <pyathena.filesystem.s3_executor.S3Executor.map>`);
         when one fails, those that have not started are cancelled, the running
         ones make no further attempt, and its error is raised once they have
-        ended.
+        ended. Once an enclosing stop scope is stopped, such as that of a
+        batch operation after another object failed, no further request is
+        sent (see :func:`~pyathena.filesystem.s3_retry.raise_if_stopped`).
 
         Args:
             start: The offset of the first byte to read.
@@ -3689,46 +6925,119 @@ class S3File(AbstractBufferedFile):
 
         Returns:
             The bytes read, empty if the clamped range is empty.
+
+        Raises:
+            concurrent.futures.CancelledError: If an enclosing stop scope has
+                been stopped.
         """
-        end = min(end, self.size)
-        if start >= end:
+        target = cast(S3FileTarget, self._target)
+        ranges = target.read_ranges(start, end, self.blocksize, self.max_workers)
+        if not ranges:
             return b""
-        ranges = self._get_ranges(
-            start, end, max_workers=self.max_workers, worker_block_size=self.blocksize
-        )
-        path = S3Path(self.bucket, self.key, self.version_id)
-        request_kwargs = self._get_request_kwargs("get_object")
+        read = functools.partial(target.read_range, self.fs, self._request_core())
         if len(ranges) > 1:
             # Not kept by a variable of this frame, which the traceback of an
             # interrupt keeps (F5).
-            return b"".join(
-                cast(
-                    list[bytes],
-                    self._executor.map(
-                        functools.partial(self.fs.core.get_object, path, **request_kwargs),
-                        ranges,
-                    ).outcomes,
-                )
-            )
-        return self.fs.core.get_object(path, ranges[0], **request_kwargs)
+            return b"".join(cast(list[bytes], self._executor.map(read, ranges).results))
+        return read(ranges[0])
 
-    @staticmethod
-    def _get_ranges(
-        start: int, end: int, max_workers: int, worker_block_size: int
-    ) -> list[tuple[int, int]]:
-        ranges = []
-        range_size = end - start
-        if max_workers > 1 and range_size > worker_block_size:
-            range_start = start
-            while True:
-                range_end = range_start + worker_block_size
-                if range_end >= end:
-                    # Also when the size is an exact multiple of the block
-                    # size, so that no empty trailing range is generated.
-                    ranges.append((range_start, end))
-                    break
-                ranges.append((range_start, range_end))
-                range_start += worker_block_size
-        else:
-            ranges.append((start, end))
-        return ranges
+    def _download(self, outfile: Any, callback: Callback) -> None:
+        """Write the whole object into a writable file with parallel range reads.
+
+        The object is read in waves of ranges of the block size, or in one
+        range if the block size is not positive, as a read does, one wave of
+        at most ``max_workers`` ranges at a time, but no more than the request
+        pool of the filesystem runs at once, since the others would only wait
+        with their bodies held. Each wave is read with :meth:`S3Executor.map()
+        <pyathena.filesystem.s3_executor.S3Executor.map>`, and its bodies are
+        written in order, each dropped once written, before the next wave is
+        read, so that the download holds at most one wave of bodies; a thread
+        of the pool that has just returned a body drops it when its call
+        returns. The reads carry the version and the conditions of the file,
+        and each checks the stop scopes when it starts; a body read when a
+        stop came is not written. Each body is written as
+        :meth:`_write_all` writes it.
+
+        A failure or an interrupt while a wave is read is raised as
+        :meth:`S3Executor.map()` raises it. One while its bodies are written,
+        including a failure of the write or of the callback, drops the bodies
+        first, also from the completed frames of its traceback (see
+        :meth:`S3MapResult.release()
+        <pyathena.filesystem.s3_executor.S3MapResult.release>`).
+
+        Args:
+            outfile: The writable file-like object.
+            callback: Progress callback, updated with the number of bytes of
+                each write.
+
+        Raises:
+            concurrent.futures.CancelledError: If an enclosing stop scope has
+                been stopped.
+            OSError: If ``outfile`` writes no byte of a body.
+        """
+        target = cast(S3FileTarget, self._target)
+        size = cast(int, self.size)
+        # A positive block for the arithmetic of the waves; read_ranges()
+        # reads a non-positive block size in one range as well.
+        block = self.blocksize if self.blocksize > 0 else max(size, 1)
+        window = min(self.max_workers, self.fs._request_pool.max_workers)
+        wave = window * block
+        mapped: S3MapResult[bytes] | None = None
+        try:
+            for wave_start in range(0, size, wave):
+                # Assigned within the try block, so that an interrupt right
+                # after the wave was read still drops its bodies.
+                mapped = self._executor.map(
+                    # Each wave is read with the parameters as they are now.
+                    functools.partial(target.read_range, self.fs, self._request_core()),
+                    target.read_ranges(wave_start, wave_start + wave, block, window),
+                )
+                bodies = mapped.results
+                for i in range(len(bodies)):
+                    self._write_all(outfile, cast(bytes, bodies[i]), callback)
+                    # Not kept while the next one is written or read.
+                    bodies[i] = b""
+        except BaseException as e:
+            if mapped is not None:
+                mapped.release(e)
+            raise
+
+    def _write_all(self, outfile: Any, data: bytes, callback: Callback) -> None:
+        """Write data read from the object into a writable file, all of it.
+
+        The rest of the data is written again after a write that returns a
+        smaller count, as a raw file may; a write that returns None, as many
+        file-like objects do, wrote all of it, so a non-blocking raw file,
+        whose write returns None when it would block, is not supported. Once
+        an enclosing stop scope is stopped, no further write is started, so
+        that data read when the stop came is not written.
+
+        Args:
+            outfile: The writable file-like object.
+            data: The data.
+            callback: Progress callback, updated with the number of bytes of
+                each write.
+
+        Raises:
+            concurrent.futures.CancelledError: If an enclosing stop scope has
+                been stopped.
+            OSError: If a write returns 0 for data that is not empty.
+        """
+        rest: bytes | memoryview = data
+        while rest:
+            raise_if_stopped(f"write the contents of {self.path}")
+            written = outfile.write(rest)
+            if written is None:
+                written = len(rest)
+            if written <= 0:
+                raise OSError(f"The destination of {self.path} wrote no bytes.")
+            callback.relative_update(written)
+            # A view of the rest after a short write, not a copy.
+            rest = memoryview(rest)[written:] if written < len(rest) else b""
+
+
+gc.callbacks.append(S3File._track_collection)
+atexit.register(S3File._wait_for_handed_over_closes)
+if hasattr(os, "register_at_fork"):
+    # The closes of the parent do not run in a child.
+    os.register_at_fork(after_in_child=_handed_over_closes.clear)

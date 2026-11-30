@@ -12,7 +12,6 @@ from __future__ import annotations
 from collections import Counter
 from collections.abc import Collection, Sequence
 from dataclasses import dataclass
-from glob import has_magic
 
 from fsspec.implementations.local import trailing_sep
 from fsspec.utils import other_paths
@@ -27,10 +26,14 @@ class S3PathPairing:
     The sources are paired with their destinations as fsspec's ``copy()``
     pairs them, except that a path with a version ID names that version of an
     object: it is not a glob pattern, and its destination is named after its
-    key without the version. A move compares the paths by what they name
-    (see :attr:`~pyathena.filesystem.s3_path.S3Path.target`), keeping ``null``
-    versions distinct from their keys in the caller's versioning-enabled
-    buckets.
+    key without the version. A source may also be an
+    :class:`~pyathena.filesystem.s3_path.S3Path`, such as a key that a listing
+    returns, which names its bucket and key as they are, also when the key
+    ends in what looks like a version ID query, and which is never parsed
+    again (see :meth:`s3_copy_pairs`). A move compares the paths by what they
+    name (see :attr:`~pyathena.filesystem.s3_path.S3Path.target`), keeping
+    ``null`` versions distinct from their keys in the caller's
+    versioning-enabled buckets.
     :meth:`delete_paths` splits the paths of an ``rm()``.
 
     The pairing is a frozen dataclass of the paths as given, and holds no
@@ -89,18 +92,22 @@ class S3PathPairing:
         """
         return (
             isinstance(self.path1, str)
-            and not self._is_glob(self.path1)
-            and not trailing_sep(self.path1)
+            and not S3Path.is_glob(self.path1)
+            and not self.ends_with_separator(self.path1)
             and isinstance(self.path2, str)
             and not trailing_sep(self.path2)
         )
 
     def copy_pairs(
         self,
-        sources: Sequence[str] | None = None,
+        sources: Sequence[str | S3Path] | None = None,
         destination_is_dir: bool | None = None,
-    ) -> list[tuple[str, str]]:
+    ) -> list[tuple[str | S3Path, str]]:
         """Pair the sources with their destinations as fsspec's ``copy()`` does.
+
+        A source string with a version ID is named after its key without the
+        version, and an ``S3Path`` source after its bucket and key (its
+        ``name``), whose suffix the destination keeps as it is.
 
         Args:
             sources: The expansion of ``path1``, without the directories that
@@ -129,64 +136,168 @@ class S3PathPairing:
         if destination_is_dir is None and self.looks_up_destination:
             raise ValueError("destination_is_dir is needed to pair the paths.")
         source_is_str = isinstance(path1, str)
-        glob = isinstance(path1, str) and self._is_glob(path1)
+        glob = isinstance(path1, str) and S3Path.is_glob(path1)
         # As in fsspec's copy(); destination_is_dir is None only when
         # looks_up_destination is false, where the other terms decide.
         dest_is_dir = isinstance(path2, str) and (trailing_sep(path2) or bool(destination_is_dir))
+        # A trailing separator names the contents of a directory.
+        contents = isinstance(path1, str) and self.ends_with_separator(path1)
         exists = source_is_str and (
-            (glob and len(sources) == 1) or (not glob and dest_is_dir and not trailing_sep(path1))
+            (glob and len(sources) == 1) or (not glob and dest_is_dir and not contents)
         )
-        names = [S3Path.split_version_id(p)[0] for p in sources]
+        names = [
+            p.name if isinstance(p, S3Path) else S3Path.split_version_id(p)[0] for p in sources
+        ]
         destinations = other_paths(names, path2, exists=exists, flatten=not source_is_str)
         return list(zip(sources, destinations, strict=True))
 
-    def conflict_candidates(
+    def s3_copy_pairs(
         self,
-        pairs: Sequence[tuple[str, str]],
-        *,
-        versioning_enabled_buckets: Collection[str] = (),
-    ) -> list[str]:
-        """Return the sources of a move whose conflicts depend on an object at their key.
+        sources: Sequence[str | S3Path] | None = None,
+        destination_is_dir: bool | None = None,
+    ) -> list[tuple[str | S3Path, str | S3Path]]:
+        """Pair the sources with their S3 destinations, as :meth:`copy_pairs` does.
 
-        A source with another source below it may be a directory. If no object
-        exists at its key, it is not copied, so it writes no destination and
-        is left out of the conflict checks of :meth:`move_pairs`. A path with
-        a version always names an object.
+        A recursive copy whose sources are expanded leaves out the pair of a
+        bucket without a version, which has no object to copy, as
+        ``cp_file()`` skips the other directories that it pairs. The pair is
+        left out after :meth:`copy_pairs` has named the destinations from all
+        the sources, the bucket included.
+
+        A destination that :meth:`copy_pairs` names below ``path2``, when
+        ``path2`` is a string, is ``path2`` parsed, with the suffix that
+        :meth:`copy_pairs` appends to it added to its key as it is (see
+        :meth:`~pyathena.filesystem.s3_path.S3Path.with_key_suffix`). It is an
+        ``S3Path`` for an ``S3Path`` source, so that a key such as
+        ``a/x?versionId=null`` is copied to the key ``b/x?versionId=null``
+        instead of being parsed as a version, and for a string source whose
+        named destination would be parsed as another path, such as
+        ``k`` copied into ``b?versionId=/``, whose destination is the key
+        ``b?versionId=/k``. The other destinations are strings, as
+        :meth:`copy_pairs` returns them.
 
         Args:
-            pairs: The sources and destinations of the move, as
-                :meth:`copy_pairs` of this pairing returns them.
-            versioning_enabled_buckets: Buckets whose versioning is enabled.
-                Their ``null`` versions are distinct from their unversioned
-                keys. Use the same collection for :meth:`move_pairs`.
+            sources: As for :meth:`copy_pairs`.
+            destination_is_dir: As for :meth:`copy_pairs`.
 
         Returns:
-            The sources, in ``bucket/key`` form (their
-            :attr:`~pyathena.filesystem.s3_path.S3Path.target`), that have
-            another source below them and a destination that conflicts, one
-            per pair in the order of the pairs; empty if nothing needs to be
-            looked up.
+            The sources and their destinations.
+
+        Raises:
+            ValueError: If ``sources`` or ``destination_is_dir`` is needed and
+                None, or if a destination is named below ``path2`` or is
+                that of an ``S3Path`` source, and ``path2`` is not an S3 path
+                or names a version, which cannot be written. The destination
+                of a string source that is ``path2`` itself, without a
+                suffix, is not parsed here.
+        """
+        pairs = self.copy_pairs(sources, destination_is_dir)
+        if self.recursive and self.expands:
+            pairs = [(p1, p2) for p1, p2 in pairs if (s := S3Path.of(p1)).key or s.version_id]
+        path2 = self.path2
+        if not isinstance(path2, str):
+            return list(pairs)
+        # Every destination that copy_pairs() names after a source starts with
+        # path2 without its trailing slashes, followed by the suffix.
+        root_name = path2.rstrip("/")
+
+        def below(p1: str | S3Path, p2: str) -> bool:
+            """Return whether a destination is named below ``path2`` or is that of an ``S3Path``.
+
+            Args:
+                p1: The source.
+                p2: The destination that copy_pairs() names.
+
+            Returns:
+                False for a string source whose destination is ``path2``,
+                with or without its trailing slashes.
+            """
+            return isinstance(p1, S3Path) or p2 not in (path2, root_name)
+
+        if not any(below(p1, p2) for p1, p2 in pairs):
+            return list(pairs)
+        root = S3Path.parse(root_name)
+        if root.version_id:
+            raise ValueError("Cannot copy to a versioned file.")
+
+        def destination(p1: str | S3Path, p2: str) -> str | S3Path:
+            """Return the destination of a source, as the class docstring describes.
+
+            Args:
+                p1: The source.
+                p2: The destination that copy_pairs() names.
+
+            Returns:
+                The destination string, or the parsed destination path.
+            """
+            if not below(p1, p2):
+                return p2
+            named = root.with_key_suffix(p2[len(root_name) :])
+            if isinstance(p1, S3Path):
+                return named
+            try:
+                return p2 if S3Path.parse(p2) == named else named
+            except ValueError:
+                return named
+
+        return [(p1, destination(p1, p2)) for p1, p2 in pairs]
+
+    def conflict_candidates(
+        self,
+        pairs: Sequence[tuple[str | S3Path, str | S3Path]],
+        *,
+        versioning_enabled_buckets: Collection[str] = (),
+    ) -> list[str | S3Path]:
+        """Return the sources of a move or a copy whose conflicts depend on an object at their key.
+
+        A source without a version may be a directory, such as a prefix given
+        in a list or one with other sources below it. If no object exists at
+        its key, it is not copied, so it writes no destination and is left
+        out of the conflict checks of :meth:`move_pairs` and
+        :meth:`check_copy_pairs`. A path with a version always names an
+        object.
+
+        Args:
+            pairs: The sources and destinations of the move or the copy, as
+                :meth:`copy_pairs` or :meth:`s3_copy_pairs` of this pairing
+                returns them. A string is parsed; an ``S3Path`` is used as
+                it is.
+            versioning_enabled_buckets: Buckets whose versioning is enabled.
+                Their ``null`` versions are distinct from their unversioned
+                keys. Use the same collection for :meth:`move_pairs` or
+                :meth:`check_copy_pairs`.
+
+        Returns:
+            The sources without a version whose destination conflicts, one
+            per pair in the order of the pairs, as their
+            :attr:`~pyathena.filesystem.s3_path.S3Path.target`: in
+            ``bucket/key`` form for a source string, and as an ``S3Path`` for
+            an ``S3Path`` source. Empty if nothing needs to be looked up.
 
         Raises:
             TypeError: If ``versioning_enabled_buckets`` is a string.
         """
-        return self._moves(pairs, versioning_enabled_buckets)[2]
+        return [
+            pair.source if isinstance(pair.path1, S3Path) else str(pair.source)
+            for pair in self._moves(pairs, versioning_enabled_buckets)[2]
+        ]
 
     def move_pairs(
         self,
-        pairs: Sequence[tuple[str, str]],
-        missing: Collection[str] | None = None,
+        pairs: Sequence[tuple[str | S3Path, str | S3Path]],
+        missing: Collection[str | S3Path] | None = None,
         *,
         versioning_enabled_buckets: Collection[str] = (),
-    ) -> list[tuple[str, str]]:
+    ) -> list[tuple[str | S3Path, str | S3Path]]:
         """Check the pairs of a move and leave out the sources that stay in place.
 
         Args:
             pairs: The sources and destinations of the move, as
-                :meth:`copy_pairs` of this pairing returns them.
+                :meth:`copy_pairs` or :meth:`s3_copy_pairs` of this pairing
+                returns them.
             missing: The :meth:`conflict_candidates` without an object at their
-                key, in any form that names them; needed when there are
-                candidates.
+                key, as strings in any form that names them or as ``S3Path``
+                objects; needed when there are candidates.
             versioning_enabled_buckets: Buckets whose versioning is enabled.
                 Their ``null`` versions are distinct from their unversioned
                 keys. Use the same collection for :meth:`conflict_candidates`.
@@ -199,33 +310,95 @@ class S3PathPairing:
         Raises:
             ValueError: If two sources have the same destination, or a
                 destination is another source, including one left in place,
-                except for a directory with no object at its key, which is not
-                copied. Also if ``missing`` is needed and None.
+                except for a source without a version in ``missing``, which
+                writes no destination. Also if ``missing`` is needed and None.
             TypeError: If ``missing`` is a string instead of a collection.
                 Also if ``versioning_enabled_buckets`` is a string.
+        """
+        named = self._check(pairs, missing, versioning_enabled_buckets, "move")
+        return [(pair.path1, pair.path2) for pair in named if pair.source != pair.destination]
+
+    def check_copy_pairs(
+        self,
+        pairs: Sequence[tuple[str | S3Path, str | S3Path]],
+        missing: Collection[str | S3Path] | None = None,
+        *,
+        versioning_enabled_buckets: Collection[str] = (),
+    ) -> None:
+        """Check the pairs of a copy whose objects are copied in parallel.
+
+        A copy has the conflicts of a move (see :meth:`move_pairs`), since a
+        parallel copy has no order in which one pair would overwrite another
+        or read a source after another pair has written it. A pair whose
+        destination is its own source is no conflict: it rewrites the object
+        in place, such as with ``MetadataDirective="REPLACE"``.
+
+        Args:
+            pairs: The sources and destinations of the copy, as
+                :meth:`copy_pairs` or :meth:`s3_copy_pairs` of this pairing
+                returns them.
+            missing: The :meth:`conflict_candidates` without an object at their
+                key, as strings in any form that names them or as ``S3Path``
+                objects; needed when there are candidates.
+            versioning_enabled_buckets: Buckets whose versioning is enabled.
+                Use the same collection for :meth:`conflict_candidates`.
+
+        Raises:
+            ValueError: If two sources have the same destination, or a
+                destination is another source, except for a source without a
+                version in ``missing``, which writes no destination. Also if
+                ``missing`` is needed and None.
+            TypeError: If ``missing`` is a string instead of a collection.
+                Also if ``versioning_enabled_buckets`` is a string.
+        """
+        self._check(pairs, missing, versioning_enabled_buckets, "copy")
+
+    def _check(
+        self,
+        pairs: Sequence[tuple[str | S3Path, str | S3Path]],
+        missing: Collection[str | S3Path] | None,
+        versioning_enabled_buckets: Collection[str],
+        operation: str,
+    ) -> list[_NamedPair]:
+        """Raise for the conflicts of a move or a copy.
+
+        Args:
+            pairs: The sources and destinations.
+            missing: The conflict candidates without an object at their key.
+            versioning_enabled_buckets: Buckets whose versioning is enabled.
+            operation: ``"move"`` or ``"copy"``, for the error messages.
+
+        Returns:
+            The pairs as :meth:`_moves` names them.
+
+        Raises:
+            ValueError: If the pairs conflict, or ``missing`` is needed and
+                None.
+            TypeError: If ``missing`` or ``versioning_enabled_buckets`` is a
+                string.
         """
         if isinstance(missing, str):
             raise TypeError("missing is a collection of paths, not a path.")
         named, sources, candidates = self._moves(pairs, versioning_enabled_buckets)
         if missing is None and candidates:
             raise ValueError("missing is needed to check the pairs.")
-        # A directory without an object at its key writes no destination.
-        skipped = set(candidates).intersection(
-            self._target(S3Path.parse(path), versioning_enabled_buckets) for path in missing or ()
-        )
+        # A source without an object at its key, such as a directory, writes
+        # no destination.
+        skipped = {S3Path.of(path).target_for(versioning_enabled_buckets) for path in missing or ()}
         # A path with a version always names an object, so it writes its
         # destination even when the key has no current object.
         writers = Counter(
-            dest
-            for _, _, versioned, source, dest in named
-            if source != dest and (versioned or source not in skipped)
+            pair.destination
+            for pair in named
+            if pair.source != pair.destination and (pair.versioned or pair.source not in skipped)
         )
         for dest in writers:
             if writers[dest] > 1:
-                raise ValueError("Cannot move several paths to the same destination.")
+                raise ValueError(f"Cannot {operation} several paths to the same destination.")
             if dest in sources:
-                raise ValueError("Cannot move a path onto another path that is moved.")
-        return [(p1, p2) for p1, p2, _, source, dest in named if source != dest]
+                done = "moved" if operation == "move" else "copied"
+                raise ValueError(f"Cannot {operation} a path onto another path that is {done}.")
+        return named
 
     @classmethod
     def delete_paths(cls, path: str | list[str]) -> tuple[list[str], list[str]]:
@@ -242,60 +415,66 @@ class S3PathPairing:
             ValueError: If a path is a bucket.
         """
         paths = [path] if isinstance(path, str) else list(path)
-        versioned_paths, unversioned_paths = [], []
         for p in paths:
-            s3_path = S3Path.parse(p)
-            # expand_path strips the slashes of "bucket//" to the bucket.
-            if s3_path.is_bucket:
+            # expand_path strips the slashes of "bucket//" to the bucket, while
+            # a version, such as one of the key "/", is deleted as given.
+            if S3Path.parse(p).is_bucket:
                 raise ValueError("Cannot delete the bucket.")
-            if s3_path.version_id:
-                versioned_paths.append(p)
-            else:
-                unversioned_paths.append(p)
-        return versioned_paths, unversioned_paths
+        return S3Path.partition_by_version(paths)
 
     @staticmethod
-    def _is_glob(path: str) -> bool:
-        """Return whether a path is a glob pattern; a version ID query is not one.
+    def ends_with_separator(path: str) -> bool:
+        """Return whether a source path string ends with a separator, which names a directory.
+
+        As fsspec's ``trailing_sep()``, except that the slashes that end a
+        version ID (see :meth:`S3Path.split_trailing_separators`) are not
+        separators.
 
         Args:
-            path: The path.
+            path: The path string.
 
         Returns:
-            True if the path has glob characters and no version ID query.
+            Whether the path ends with a separator.
         """
-        return has_magic(path) and not S3Path.has_version_id(path)
+        return bool(
+            S3Path.split_trailing_separators(path)[1] if path.endswith("/") else trailing_sep(path)
+        )
 
-    @staticmethod
-    def _target(path: S3Path, versioning_enabled_buckets: Collection[str]) -> str:
-        """Return a move target using the caller's bucket versioning state.
+    @classmethod
+    def names_directory(cls, name: str, source: str | S3Path) -> bool:
+        """Return whether the name of an expanded source ends with a directory separator.
+
+        A listed entry (an ``S3Path``) is named after its key, whose trailing
+        slash names a directory; a path string as
+        :meth:`ends_with_separator` tells.
 
         Args:
-            path: The path of the source or destination.
-            versioning_enabled_buckets: Buckets whose versioning is enabled.
+            name: The name of the source, as the expansion names it.
+            source: The source: the path string, or the listed entry.
 
         Returns:
-            The normalized path, retaining a ``null`` version only when its
-            bucket has versioning enabled.
+            Whether the name ends with a separator.
         """
-        return str(path if path.bucket in versioning_enabled_buckets else path.target)
+        if isinstance(source, S3Path):
+            return bool(trailing_sep(name))
+        return cls.ends_with_separator(name)
 
     @staticmethod
     def _moves(
-        pairs: Sequence[tuple[str, str]],
+        pairs: Sequence[tuple[str | S3Path, str | S3Path]],
         versioning_enabled_buckets: Collection[str] = (),
-    ) -> tuple[list[tuple[str, str, bool, str, str]], set[str], list[str]]:
-        """Compare the paths of a move by what they name.
+    ) -> tuple[list[_NamedPair], set[S3Path], list[_NamedPair]]:
+        """Compare the paths of a move or a copy by what they name.
 
         Args:
-            pairs: The sources and destinations of the move.
+            pairs: The sources and destinations of the move or the copy.
             versioning_enabled_buckets: Buckets whose versioning is enabled.
 
         Returns:
             Each pair with whether its source has a version and the targets
             of its source and destination; the targets of all sources,
-            including those left in place; and the conflict candidates (see
-            :meth:`conflict_candidates`).
+            including those left in place; and the pairs of the conflict
+            candidates (see :meth:`conflict_candidates`).
 
         Raises:
             TypeError: If ``versioning_enabled_buckets`` is a string.
@@ -306,32 +485,43 @@ class S3PathPairing:
             )
         named = []
         for p1, p2 in pairs:
-            source_path = S3Path.parse(p1)
+            source_path = S3Path.of(p1)
             named.append(
-                (
+                _NamedPair(
                     p1,
                     p2,
                     bool(source_path.version_id),
-                    S3PathPairing._target(source_path, versioning_enabled_buckets),
-                    S3PathPairing._target(S3Path.parse(p2), versioning_enabled_buckets),
+                    source_path.target_for(versioning_enabled_buckets),
+                    S3Path.of(p2).target_for(versioning_enabled_buckets),
                 )
             )
         # The sources left in place count too; a copy onto one overwrites it.
-        sources = {source for _, _, _, source, _ in named}
-        # A source with another source below it may be a directory.
-        directories: set[str] = set()
-        for source in sources:
-            parent = source.rpartition("/")[0]
-            while parent and parent not in directories:
-                directories.add(parent)
-                parent = parent.rpartition("/")[0]
-        counts = Counter(dest for _, _, _, source, dest in named if source != dest)
+        sources = {pair.source for pair in named}
+        counts = Counter(pair.destination for pair in named if pair.source != pair.destination)
         candidates = [
-            source
-            for _, _, versioned, source, dest in named
-            if source != dest
-            and (counts[dest] > 1 or dest in sources)
-            and source in directories
-            and not versioned
+            pair
+            for pair in named
+            if pair.source != pair.destination
+            and (counts[pair.destination] > 1 or pair.destination in sources)
+            and not pair.versioned
         ]
         return named, sources, candidates
+
+
+@dataclass(frozen=True)
+class _NamedPair:
+    """A pair of a move or a copy with the paths that it names.
+
+    Attributes:
+        path1: The source, as given in the pairs.
+        path2: The destination, as given in the pairs.
+        versioned: Whether the source has a version.
+        source: The target of the source (see :meth:`S3Path.target_for`).
+        destination: The target of the destination.
+    """
+
+    path1: str | S3Path
+    path2: str | S3Path
+    versioned: bool
+    source: S3Path
+    destination: S3Path

@@ -18,6 +18,7 @@ Keep unrelated worktrees and changes intact.
 ## Prepare and publish
 
 1. Establish the intended behavior and affected surfaces before editing.
+   For a change to, or a refactor of, a caller-visible rule shared by more than one path, build the [differential check](#check-shared-behavior-differentially) first.
    Create one dedicated worktree per PR from the fetched `origin/master`, or from the agreed parent branch for a stacked PR.
 2. Implement and validate the change using the applicable checks below.
    Inspect the complete diff, changed paths, and deletions before committing and pushing.
@@ -38,6 +39,21 @@ Keep unrelated worktrees and changes intact.
    Keep the PR Draft while required review or validation remains incomplete, unless the user explicitly changes that requirement.
    Merging requires the user's instruction.
 
+## Resolve found defects
+
+During PR delivery, resolve a bug or problem found while working, including one that a review reports, instead of only recording it.
+First check whether an issue already tracks it, and comment what you found there; when another session works on that issue, leave the fix to that session.
+Fix it in the current PR when it lies in the code path that the PR changes, or in the PR's documentation, tests, or description, and its fix needs no new design decision.
+Otherwise, use the tracking issue or open one, and fix it in the same session through its own PR, unless the user defers it.
+Reach agreement on the approach first where [the contribution guide](../../../docs/contributing.md) requires it.
+When the current PR is not correct without that fix, keep the current PR Draft until the fix is in the current PR or in the branch it merges into.
+An issue records a problem; it does not resolve it.
+
+Before presenting a design decision to the user, consult two reviewers in parallel when they are available, and give both the same facts and options.
+One is another model of the author's family: Claude Opus and Claude Fable for each other, or the Codex models astra and sol for each other.
+The other is an agent of the other family: Codex for a Claude author, and Claude for a Codex author.
+Present each decision with both views and a recommendation; when a reviewer is unavailable, say which one, and wait for it unless the user agrees to proceed without it.
+
 ## Validate the affected behavior
 
 Run `just format` and `just lint` before committing; lint precedes tests.
@@ -54,7 +70,7 @@ Prefer existing fixtures and integration classes; do not build a parallel mock f
 | Agent skills | `just docs lint`; inspect links and walk through realistic workflow scenarios |
 | Dependency, packaging, or CI configuration | Affected build/install checks and supported Python/dependency combinations from `pyproject.toml`, `uv.lock`, and CI |
 
-The `tests/pyathena/` directory includes AWS integration tests despite the recipe's "unit tests" label.
+The `tests/pyathena/` directory includes AWS integration tests; `just test offline` runs its tests that need no AWS without credentials, and `-m aws` with a path selects the AWS tests that a change affects.
 Before a live AWS run or CI retry, inspect active Test workflows with `gh run list --workflow test.yaml` and check known local test runs.
 Separate worktrees do not isolate AWS accounts, quotas, or shared test resources.
 When runs overlap, serialize live validation and use targeted `-n 1` runs while iterating; complete the required suite coverage before Ready.
@@ -63,6 +79,20 @@ For a full recipe, use `uv run --env-file .env just test sqla` (or `sqla-async`)
 Do not cancel someone else's run or increase retry limits merely to obtain green CI.
 After a failure, identify the failing API, error, retry layer, and run before deciding whether a retry is informative.
 Markdown-only changes need no live AWS tests; inspect the actual workflow path filters when interpreting absent jobs.
+
+## Check shared behavior differentially
+
+A change to a caller-visible rule shared by more than one path, such as path normalization or parsing, path pairing, cache keys, request parameter selection, or a default shared by synchronous and asynchronous variants, needs a differential check; so does a refactor meant to leave such a rule unchanged.
+Build it before implementing, from a matrix of the inputs that the change targets and the neighboring inputs that it must leave unchanged.
+Cover the public operations that consume the rule, synchronous and asynchronous variants, and subclasses or configurations that the rule reads.
+Run the same matrix through the merge base and the branch, giving each case the same initial fake-service state and an empty request log, and compare the results, exceptions, and requests of each case.
+Run it twice on the merge base first.
+Make an order-dependent case deterministic with a fixed schedule that keeps any concurrency the contract depends on, not by serializing the code under test, and record how.
+With the agreed design, write down the expected difference of each intended row: its result, exception, and requests.
+Rerun the check after the implementation and after every repair.
+Every expected difference must appear; any other difference, including an extra one in an intended row, is a defect to fix or a design change to agree, not a review finding to wait for.
+The harness is a temporary comparison tool, not a test suite: keep it in a per-task OS temporary directory, run it without the test suite's AWS session setup (the `aws_test_schema` fixture), which creates AWS resources, record its matrix and result in the PR, and give the matrix to reviewers.
+Regression tests still follow the rules above for every behavior that the change adds, changes, or restores.
 
 ## Freeze review scope and preserve evidence
 
@@ -81,7 +111,7 @@ After rebasing, inspect upstream changes that affect those contracts even if the
 Do not substitute a tree diff between rebased heads or reset a branch to a moving base to squash it.
 When rewriting a published branch is necessary, verify the expected remote head and use an explicit `--force-with-lease=<ref>:<expected-sha>`.
 
-Record each round separately: perspective, full base/head SHAs, covered surfaces, `CLEAN` or `FINDINGS`, concrete scenarios with `file:line`, repairs, and reasoned deferrals.
+Record each round separately: perspective, full base/head SHAs, covered surfaces, `CLEAN` or `FINDINGS`, concrete scenarios with `file:line`, repairs, and the deferrals that the user decided.
 `CLEAN` means no actionable findings within the stated scope, not that unrun tests passed.
 Publish review records as inline comments on relevant diff lines through `gh api repos/OWNER/REPO/pulls/NUMBER/reviews`, using a `comments` array and an empty review body.
 Use `event: COMMENT`, not approval of your own PR, and store the JSON request in a temporary file passed with `--input`.

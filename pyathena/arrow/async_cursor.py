@@ -295,7 +295,10 @@ class AsyncArrowCursor(AsyncCursor):
             Tuple of (query_id, future) where future resolves to AthenaArrowResultSet.
 
         Raises:
-            ProgrammingError: If the cursor is closed.
+            ProgrammingError: If the cursor is closed, if the unload option is
+                used without ``s3_staging_dir``, or if a query is converted to
+                UNLOAD and its destination contains a single quote, as it does
+                when ``s3_staging_dir`` contains one.
         """
         self._ensure_open()
         self._validate_execute_kwargs(kwargs, ("block_size", "connect_timeout", "request_timeout"))
@@ -311,12 +314,11 @@ class AsyncArrowCursor(AsyncCursor):
             result_set_type_hints=result_set_type_hints,
             result_fetcher=result_fetcher,
         )
-        operation, unload_location = self._prepare_unload(operation, options.s3_staging_dir)
-        query_id = self._execute(
-            operation,
-            parameters=parameters,
-            options=options,
+        engine = self._resolve_query_engine(operation, options)
+        query, execution_parameters, unload_location = self._prepare_unload(
+            operation, parameters, options, engine
         )
+        query_id = self._execute_query(query, execution_parameters, options=options, engine=engine)
         return (
             query_id,
             self._submit_result_set(

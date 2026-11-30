@@ -19,7 +19,7 @@ from pyathena.aio.polars.cursor import AioPolarsCursor
 from pyathena.aio.s3fs.cursor import AioS3FSCursor
 from pyathena.error import OperationalError, ProgrammingError
 from pyathena.pandas.result_set import PandasDataFrameIterator
-from pyathena.util import RetryConfig
+from pyathena.util import RetryConfig, retry_api_call
 from tests.pyathena.util import EVENT_TIMEOUT, ThrottledOperation, retried
 
 _ALL_CURSOR_CLASSES = [
@@ -179,7 +179,7 @@ class TestWithAsyncFetch:
         result_set = MagicMock(is_closed=False)
         result_set.close.side_effect = close
         getattr(result_set, method).side_effect = retried(
-            operation, RetryConfig(attempt=2, multiplier=EVENT_TIMEOUT)
+            operation, RetryConfig(attempt=2, multiplier=EVENT_TIMEOUT), retry_api_call
         )
         cursor.result_set = result_set
         task = asyncio.create_task(getattr(cursor, method)(*args))
@@ -231,10 +231,10 @@ class TestWithAsyncFetch:
     @pytest.mark.parametrize("cursor_class", _ALL_CURSOR_CLASSES)
     async def test_execute_closes_previous_result_set_off_event_loop(self, cursor_class):
         cursor = cursor_class(
-            connection=MagicMock(), converter=None, formatter=None, retry_config=None
+            connection=MagicMock(), converter=None, formatter=MagicMock(), retry_config=None
         )
         cursor.result_set, closes = _result_set_closing_after_loop_responds()
-        cursor._execute = AsyncMock(side_effect=OperationalError("stop"))
+        cursor._execute_query = AsyncMock(side_effect=OperationalError("stop"))
 
         with pytest.raises(OperationalError, match="stop"):
             await cursor.execute("SELECT 1")
@@ -245,7 +245,7 @@ class TestWithAsyncFetch:
     @pytest.mark.parametrize("cursor_class", _ALL_CURSOR_CLASSES)
     async def test_execute_cancelled_during_close_leaves_cursor_reset(self, cursor_class):
         cursor = cursor_class(
-            connection=MagicMock(), converter=None, formatter=None, retry_config=None
+            connection=MagicMock(), converter=None, formatter=MagicMock(), retry_config=None
         )
         closing = threading.Event()
         released = threading.Event()
@@ -253,7 +253,7 @@ class TestWithAsyncFetch:
         result_set.close.side_effect = lambda: (closing.set(), released.wait(EVENT_TIMEOUT))
         cursor.result_set = result_set
         cursor.query_id = "previous"
-        cursor._execute = AsyncMock(side_effect=OperationalError("stop"))
+        cursor._execute_query = AsyncMock(side_effect=OperationalError("stop"))
 
         task = asyncio.create_task(cursor.execute("SELECT 1"))
         assert await asyncio.to_thread(closing.wait, EVENT_TIMEOUT)
@@ -266,7 +266,7 @@ class TestWithAsyncFetch:
         assert cursor.query_id is None
         assert cursor.rowcount == -1
         released.set()
-        cursor._execute.assert_not_called()
+        cursor._execute_query.assert_not_called()
 
     @pytest.mark.parametrize("cursor_class", _ALL_CURSOR_CLASSES)
     async def test_execute_cancelled_before_close_starts_still_closes(self, cursor_class):
@@ -278,13 +278,13 @@ class TestWithAsyncFetch:
         try:
             blocker = loop.run_in_executor(None, busy.wait, EVENT_TIMEOUT)
             cursor = cursor_class(
-                connection=MagicMock(), converter=None, formatter=None, retry_config=None
+                connection=MagicMock(), converter=None, formatter=MagicMock(), retry_config=None
             )
             closed = threading.Event()
             result_set = MagicMock(is_closed=False)
             result_set.close.side_effect = closed.set
             cursor.result_set = result_set
-            cursor._execute = AsyncMock(side_effect=OperationalError("stop"))
+            cursor._execute_query = AsyncMock(side_effect=OperationalError("stop"))
 
             task = asyncio.create_task(cursor.execute("SELECT 1"))
             await asyncio.sleep(0)
@@ -402,7 +402,9 @@ class TestWithAsyncFetch:
             connection=MagicMock(), converter=None, formatter=None, retry_config=None
         )
         operation = ThrottledOperation(block=True)
-        chunks = _Chunks(retried(operation, RetryConfig(attempt=2, multiplier=EVENT_TIMEOUT)))
+        chunks = _Chunks(
+            retried(operation, RetryConfig(attempt=2, multiplier=EVENT_TIMEOUT), retry_api_call)
+        )
         closed = threading.Event()
         result_set = MagicMock(is_closed=False)
         result_set.close.side_effect = closed.set

@@ -1,4 +1,5 @@
 import contextlib
+import dataclasses
 import random
 import re
 import string
@@ -17,6 +18,7 @@ import pandas as pd
 import pytest
 from botocore.exceptions import ClientError
 
+import pyathena
 from pyathena import (
     BINARY,
     BOOLEAN,
@@ -52,7 +54,6 @@ from pyathena.result_set import AthenaDictResultSet
 from pyathena.util import RetryConfig, stop_retries_on
 from tests import ENV
 from tests.pyathena import DUCKDB_HUGEINT_MAX, DUCKDB_HUGEINT_MIN, DUCKDB_UHUGEINT_MAX, temporal
-from tests.pyathena.conftest import connect
 from tests.pyathena.tables import TABLES, VIEWS
 from tests.pyathena.util import (
     AMBIGUOUS_TIME_ZONE_QUERY,
@@ -61,10 +62,14 @@ from tests.pyathena.util import (
     EVENT_TIMEOUT,
     QueryExecutionHistory,
     ThrottledOperation,
+    answered_requests,
     cache_search_cursor,
+    connect,
     interrupt_start_waits,
+    placeholder_connection,
     requires_duckdb,
     requires_duckdb_s3,
+    started_queries,
     succeeded_query_execution,
     succeeded_query_execution_data,
     throttle_metadata_api,
@@ -580,21 +585,13 @@ class TestCursor:
         cursor.execute("SELECT * FROM many_rows LIMIT 20")
         assert len(cursor.fetchmany()) == 5
 
-    def test_arraysize_default(self, cursor):
-        assert cursor.arraysize == Cursor.DEFAULT_FETCH_SIZE
-
-    def test_invalid_arraysize(self, cursor):
-        with pytest.raises(ProgrammingError):
-            cursor.arraysize = 10000
-        with pytest.raises(ProgrammingError):
-            cursor.arraysize = -1
-
     def test_description(self, cursor):
         cursor.execute("SELECT 1 AS foobar FROM one_row")
         assert cursor.description == [("foobar", "integer", None, None, 10, 0, "UNKNOWN")]
 
-    def test_description_initial(self, cursor):
-        assert cursor.description is None
+    def test_description_initial(self, offline_connection):
+        with offline_connection.cursor(Cursor) as cursor:
+            assert cursor.description is None
 
     def test_description_failed(self, cursor):
         with contextlib.suppress(DatabaseError):
@@ -627,10 +624,11 @@ class TestCursor:
 
         pytest.raises(DatabaseError, run)
 
-    def test_fetch_no_data(self, cursor):
-        pytest.raises(ProgrammingError, cursor.fetchone)
-        pytest.raises(ProgrammingError, cursor.fetchmany)
-        pytest.raises(ProgrammingError, cursor.fetchall)
+    def test_fetch_no_data(self, offline_connection):
+        with offline_connection.cursor(Cursor) as cursor:
+            pytest.raises(ProgrammingError, cursor.fetchone)
+            pytest.raises(ProgrammingError, cursor.fetchmany)
+            pytest.raises(ProgrammingError, cursor.fetchall)
 
     def test_query_with_parameter(self, cursor):
         cursor.execute(
@@ -650,6 +648,47 @@ class TestCursor:
             {"param": "a string"},
         )
         assert cursor.fetchall() == [("a string",)]
+
+    def test_string_parameter_in_hive_ddl_with_as(self, cursor):
+        # Athena parses CREATE EXTERNAL TABLE with Hive even when it contains STORED AS.
+        table_name = f"parameter_{uuid.uuid4().hex}"
+        table = f"{ENV.schema}.{table_name}"
+        value = "it's\\"
+        try:
+            cursor.execute(
+                f"""
+                CREATE EXTERNAL TABLE {table} (a STRING)
+                STORED AS PARQUET
+                LOCATION %(location)s
+                TBLPROPERTIES ('pyathena.value' = %(value)s)
+                """,
+                {"location": f"{ENV.s3_staging_dir}{ENV.schema}/{table_name}/", "value": value},
+            )
+            metadata = cursor.get_table_metadata(table_name, schema_name=ENV.schema)
+            assert metadata.table_properties["pyathena.value"] == value
+        finally:
+            cursor.execute(f"DROP TABLE IF EXISTS {table}")
+
+    def test_string_parameter_in_show_views(self, cursor):
+        # Athena parses SHOW VIEWS with Trino, unlike SHOW TABLES. The pattern is a
+        # regular expression whose second alternative has a quote.
+        cursor.execute(
+            f"SHOW VIEWS IN {ENV.schema} LIKE %(pattern)s", {"pattern": "view_one_row|it's"}
+        )
+        assert cursor.fetchall() == [("view_one_row",)]
+
+    def test_float_parameter(self, cursor):
+        # A float keeps its value in a sequence, and NaN and infinity are values.
+        cursor.execute(
+            "SELECT 0.1234567 IN %(xs)s, 1e-20 IN %(xs)s, is_nan(%(nan)s), %(inf)s, %(ninf)s",
+            {
+                "xs": [0.1234567, 1e-20],
+                "nan": float("nan"),
+                "inf": float("inf"),
+                "ninf": float("-inf"),
+            },
+        )
+        assert cursor.fetchall() == [(True, True, True, float("inf"), float("-inf"))]
 
     def test_query_with_parameter_qmark(self, cursor):
         cursor.execute(
@@ -671,6 +710,36 @@ class TestCursor:
             paramstyle="qmark",
         )
         assert cursor.fetchall() == [("a string",)]
+
+    @pytest.mark.parametrize(
+        ("paramstyle", "operation", "parameters", "expected"),
+        [
+            (None, "SELECT ?, '100%'", ["'a string'"], ("SELECT ?, '100%'", ["'a string'"])),
+            (
+                "pyformat",
+                "SELECT %(param)s, '100%%'",
+                {"param": "a string"},
+                ("SELECT 'a string', '100%'", None),
+            ),
+        ],
+        ids=["global", "explicit-pyformat"],
+    )
+    def test_global_qmark_applies_unless_execute_passes_paramstyle(
+        self, monkeypatch, paramstyle, operation, parameters, expected
+    ):
+        # GH-1485: an explicit pyformat formats the query under the global qmark.
+        monkeypatch.setattr(pyathena, "paramstyle", "qmark")
+        connection = placeholder_connection()
+        kwargs = {} if paramstyle is None else {"paramstyle": paramstyle}
+        try:
+            with (
+                answered_requests(connection.client) as requests,
+                pytest.raises(OperationalError),
+            ):
+                connection.cursor().execute(operation, parameters, **kwargs)
+        finally:
+            connection.close()
+        assert started_queries(requests) == [expected]
 
     def test_null_param(self, cursor):
         cursor.execute("SELECT %(param)s FROM one_row", {"param": None})
@@ -782,20 +851,23 @@ class TestCursor:
             )
         ]
 
-    def test_none_empty_query(self, cursor):
-        pytest.raises(ProgrammingError, lambda: cursor.execute(None))
-        pytest.raises(ProgrammingError, lambda: cursor.execute(""))
+    def test_none_empty_query(self, offline_connection):
+        with offline_connection.cursor(Cursor) as cursor:
+            pytest.raises(ProgrammingError, lambda: cursor.execute(None))
+            pytest.raises(ProgrammingError, lambda: cursor.execute(""))
 
-    def test_invalid_params(self, cursor):
-        pytest.raises(
-            TypeError,
-            lambda: cursor.execute("SELECT * FROM one_row", {"foo": {"bar": 1}}),
-        )
+    def test_invalid_params(self, offline_connection):
+        with offline_connection.cursor(Cursor) as cursor:
+            pytest.raises(
+                TypeError,
+                lambda: cursor.execute("SELECT * FROM one_row", {"foo": {"bar": 1}}),
+            )
 
+    @pytest.mark.usefixtures("offline_aws_config")
     def test_open_close(self):
-        with contextlib.closing(connect()):
+        with contextlib.closing(placeholder_connection(pyathena.connect)):
             pass
-        with contextlib.closing(connect()) as conn, conn.cursor():
+        with contextlib.closing(placeholder_connection(pyathena.connect)) as conn, conn.cursor():
             pass
 
     def test_closed(self, cursor):
@@ -861,32 +933,36 @@ class TestCursor:
         cursor.execute("SELECT * from one_row")
         assert cursor.output_location == f"{ENV.s3_staging_dir}{cursor.query_id}.csv"
 
-    def test_query_execution_initial(self, cursor):
-        assert not cursor.has_result_set
-        assert cursor.rownumber is None
-        assert cursor.rowcount == -1
-        assert cursor.database is None
-        assert cursor.catalog is None
-        assert cursor.query_id is None
-        assert cursor.query is None
-        assert cursor.statement_type is None
-        assert cursor.work_group is None
-        assert cursor.state is None
-        assert cursor.state_change_reason is None
-        assert cursor.submission_date_time is None
-        assert cursor.completion_date_time is None
-        assert cursor.data_scanned_in_bytes is None
-        assert cursor.engine_execution_time_in_millis is None
-        assert cursor.query_queue_time_in_millis is None
-        assert cursor.total_execution_time_in_millis is None
-        assert cursor.query_planning_time_in_millis is None
-        assert cursor.service_processing_time_in_millis is None
-        assert cursor.output_location is None
-        assert cursor.data_manifest_location is None
-        assert cursor.encryption_option is None
-        assert cursor.kms_key is None
-        assert cursor.selected_engine_version is None
-        assert cursor.effective_engine_version is None
+    def test_query_execution_initial(self, offline_connection):
+        # The work group of the connection and the cursor is not the query's
+        # until a query runs.
+        offline_connection.work_group = "primary"
+        with offline_connection.cursor(Cursor) as cursor:
+            assert not cursor.has_result_set
+            assert cursor.rownumber is None
+            assert cursor.rowcount == -1
+            assert cursor.database is None
+            assert cursor.catalog is None
+            assert cursor.query_id is None
+            assert cursor.query is None
+            assert cursor.statement_type is None
+            assert cursor.work_group is None
+            assert cursor.state is None
+            assert cursor.state_change_reason is None
+            assert cursor.submission_date_time is None
+            assert cursor.completion_date_time is None
+            assert cursor.data_scanned_in_bytes is None
+            assert cursor.engine_execution_time_in_millis is None
+            assert cursor.query_queue_time_in_millis is None
+            assert cursor.total_execution_time_in_millis is None
+            assert cursor.query_planning_time_in_millis is None
+            assert cursor.service_processing_time_in_millis is None
+            assert cursor.output_location is None
+            assert cursor.data_manifest_location is None
+            assert cursor.encryption_option is None
+            assert cursor.kms_key is None
+            assert cursor.selected_engine_version is None
+            assert cursor.effective_engine_version is None
 
     def test_temporal_types(self, cursor):
         """Temporal values convert as the contract of #1212 defines."""
@@ -1079,9 +1155,11 @@ class TestCursor:
                 ),
             )
 
-    def test_cancel_initial(self, cursor):
-        pytest.raises(ProgrammingError, cursor.cancel)
+    def test_cancel_initial(self, offline_connection):
+        with offline_connection.cursor(Cursor) as cursor:
+            pytest.raises(ProgrammingError, cursor.cancel)
 
+    @pytest.mark.usefixtures("aws_test_schema")
     def test_multiple_connection(self):
         def execute_other_thread():
             with (
@@ -1096,8 +1174,8 @@ class TestCursor:
             for f in futures.as_completed(fs):
                 assert f.result() == [(1,)]
 
-    def test_no_ops(self):
-        conn = connect()
+    def test_no_ops(self, offline_connection):
+        conn = offline_connection
         cursor = conn.cursor()
         assert cursor.rowcount == -1
         cursor.setinputsizes([])
@@ -1451,6 +1529,24 @@ class TestCursor:
         # The engine is looked up for the query's workgroup.
         cursor._connection._resolve_engine_profile.assert_called_once_with("test_work_group")
 
+    def test_execute_merges_options_once(self, offline_connection):
+        """GH-1506: the options of execute() are merged once, as in every cursor."""
+
+        @dataclasses.dataclass(frozen=True)
+        class RoutedOptions(ExecuteOptions):
+            def merge(self, **overrides):
+                merged = super().merge(**overrides)
+                return dataclasses.replace(merged, work_group=f"{merged.work_group}-routed")
+
+        with (
+            offline_connection.cursor() as cursor,
+            answered_requests(offline_connection.client) as requests,
+            pytest.raises(OperationalError),
+        ):
+            cursor.execute("SELECT 1", options=RoutedOptions(work_group="wg"))
+        assert requests[0][1]["WorkGroup"] == "wg-routed"
+
+    @pytest.mark.usefixtures("aws_test_schema")
     def test_connection_level_callback(self):
         """Test connection-level default callback."""
         callback_results = []
@@ -1473,6 +1569,7 @@ class TestCursor:
             row = cursor.fetchone()
             assert row == (3,)
 
+    @pytest.mark.usefixtures("aws_test_schema")
     def test_multiple_callbacks_invoked(self):
         """Test that both connection and execute callbacks are invoked when both are set."""
         connection_callbacks = []
@@ -1670,6 +1767,7 @@ class TestCursor:
         assert exc_info.value is raised[0]
         cancel.assert_called_once_with("query_id")
 
+    @pytest.mark.usefixtures("aws_test_schema")
     def test_on_poll_connection_level(self):
         """Connection-level on_poll fires during query execution."""
         states = []
@@ -1684,6 +1782,7 @@ class TestCursor:
             assert states[-1] == AthenaQueryExecution.STATE_SUCCEEDED
             assert cursor.fetchone() == (1,)
 
+    @pytest.mark.usefixtures("aws_test_schema")
     def test_on_poll_cursor_level(self):
         """on_poll passed via cursor() fires during query execution."""
         states = []
@@ -1887,23 +1986,27 @@ class TestCursor:
         assert cursor.connection._glue.reachable
 
     @pytest.mark.parametrize(
-        "cursor", [{"retry_config": RetryConfig(attempt=1)}], indirect=["cursor"]
+        "offline_connection",
+        [{"retry_config": RetryConfig(attempt=1)}],
+        indirect=True,
+        ids=["cursor0"],
     )
-    def test_unreachable_glue_is_not_tried_again(self, cursor, monkeypatch):
-        calls = throttle_metadata_api(cursor.connection.client, monkeypatch)
-        glue = self._unreachable_glue(cursor.connection, monkeypatch)
+    def test_unreachable_glue_is_not_tried_again(self, offline_connection, monkeypatch):
+        with offline_connection.cursor() as cursor:
+            calls = throttle_metadata_api(cursor.connection.client, monkeypatch)
+            glue = self._unreachable_glue(cursor.connection, monkeypatch)
 
-        # The Athena request runs again with its policy after Glue fails.
-        with pytest.raises(OperationalError) as caught:
-            cursor.get_table_metadata("one_row")
-        assert caught.value.__cause__.response["Error"]["Code"] == "ThrottlingException"
-        assert calls == ["get_table_metadata"] * 2
-        assert not glue.reachable
+            # The Athena request runs again with its policy after Glue fails.
+            with pytest.raises(OperationalError) as caught:
+                cursor.get_table_metadata("one_row")
+            assert caught.value.__cause__.response["Error"]["Code"] == "ThrottlingException"
+            assert calls == ["get_table_metadata"] * 2
+            assert not glue.reachable
 
-        # A later request does not wait for Glue again.
-        with pytest.raises(OperationalError):
-            cursor.get_table_metadata("one_row")
-        assert calls == ["get_table_metadata"] * 3
+            # A later request does not wait for Glue again.
+            with pytest.raises(OperationalError):
+                cursor.get_table_metadata("one_row")
+            assert calls == ["get_table_metadata"] * 3
 
     # A policy that retries every MetadataException.
     _METADATA_EXCEPTION_POLICY = RetryConfig(
@@ -1928,19 +2031,23 @@ class TestCursor:
         assert calls == ["get_table_metadata"]
 
     @pytest.mark.parametrize(
-        "cursor", [{"retry_config": _METADATA_EXCEPTION_POLICY}], indirect=["cursor"]
+        "offline_connection",
+        [{"retry_config": _METADATA_EXCEPTION_POLICY}],
+        indirect=True,
+        ids=["cursor0"],
     )
-    def test_other_metadata_exception_keeps_its_retries(self, cursor, monkeypatch):
-        calls = throttle_metadata_api(
-            cursor.connection.client,
-            monkeypatch,
-            code="MetadataException",
-            message="Unrecognized connector error",
-        )
+    def test_other_metadata_exception_keeps_its_retries(self, offline_connection, monkeypatch):
+        with offline_connection.cursor() as cursor:
+            calls = throttle_metadata_api(
+                cursor.connection.client,
+                monkeypatch,
+                code="MetadataException",
+                message="Unrecognized connector error",
+            )
 
-        with pytest.raises(OperationalError):
-            cursor.get_table_metadata("one_row")
-        assert calls == ["get_table_metadata"] * 2
+            with pytest.raises(OperationalError):
+                cursor.get_table_metadata("one_row")
+            assert calls == ["get_table_metadata"] * 2
 
     # Without the Glue fallback, a throttled page is retried, so Athena serves every page.
     @pytest.mark.parametrize("cursor", [{"glue_metadata_fallback": False}], indirect=["cursor"])
@@ -1964,55 +2071,60 @@ class TestCursor:
         assert len(set(tokens)) >= 3
 
     @pytest.mark.parametrize(
-        "cursor", [{"retry_config": RetryConfig(attempt=1)}], indirect=["cursor"]
+        "offline_connection",
+        [{"retry_config": RetryConfig(attempt=1)}],
+        indirect=True,
+        ids=["cursor0"],
     )
-    def test_listing_resumes_after_a_failed_glue_request(self, cursor, monkeypatch):
-        # A page throttled mid-listing is read again, not the pages before it.
-        # The pages are stubbed so that real throttling cannot change the requests.
-        pages = {
-            None: {"TableMetadataList": [{"Name": "t0"}, {"Name": "t1"}], "NextToken": "1"},
-            "1": {"TableMetadataList": [{"Name": "t2"}, {"Name": "t3"}], "NextToken": "2"},
-            "2": {"TableMetadataList": [{"Name": "t4"}]},
-        }
-        client = cursor.connection.client
-        requests = []
+    def test_listing_resumes_after_a_failed_glue_request(self, offline_connection, monkeypatch):
+        with offline_connection.cursor() as cursor:
+            # A page throttled mid-listing is read again, not the pages before it.
+            # The pages are stubbed so that real throttling cannot change the requests.
+            pages = {
+                None: {"TableMetadataList": [{"Name": "t0"}, {"Name": "t1"}], "NextToken": "1"},
+                "1": {"TableMetadataList": [{"Name": "t2"}, {"Name": "t3"}], "NextToken": "2"},
+                "2": {"TableMetadataList": [{"Name": "t4"}]},
+            }
+            client = cursor.connection.client
+            requests = []
 
-        def throttle_second_request_once(**kwargs):
-            token = kwargs.get("NextToken")
-            requests.append(token)
-            if len(requests) == 2:
-                raise ClientError(
-                    {"Error": {"Code": "ThrottlingException", "Message": "Rate exceeded"}},
-                    "ListTableMetadata",
-                )
-            return pages[token]
+            def throttle_second_request_once(**kwargs):
+                token = kwargs.get("NextToken")
+                requests.append(token)
+                if len(requests) == 2:
+                    raise ClientError(
+                        {"Error": {"Code": "ThrottlingException", "Message": "Rate exceeded"}},
+                        "ListTableMetadata",
+                    )
+                return pages[token]
 
-        monkeypatch.setattr(client, "list_table_metadata", throttle_second_request_once)
-        glue = self._unreachable_glue(cursor.connection, monkeypatch)
+            monkeypatch.setattr(client, "list_table_metadata", throttle_second_request_once)
+            glue = self._unreachable_glue(cursor.connection, monkeypatch)
 
-        assert [m.name for m in cursor.list_table_metadata()] == ["t0", "t1", "t2", "t3", "t4"]
-        assert requests == [None, "1", "1", "2"]
-        assert not glue.reachable
+            assert [m.name for m in cursor.list_table_metadata()] == ["t0", "t1", "t2", "t3", "t4"]
+            assert requests == [None, "1", "1", "2"]
+            assert not glue.reachable
 
     @pytest.mark.parametrize(
-        ("cursor", "catalog_name"),
+        ("offline_connection", "catalog_name"),
         [
             ({"retry_config": RetryConfig(attempt=1), "glue_metadata_fallback": False}, None),
             ({"retry_config": RetryConfig(attempt=1)}, "federated_catalog"),
         ],
-        indirect=["cursor"],
+        indirect=["offline_connection"],
         ids=["disabled", "outside-glue"],
     )
-    def test_throttled_metadata_without_glue(self, cursor, monkeypatch, catalog_name):
-        calls = throttle_metadata_api(cursor.connection.client, monkeypatch)
-        # Still reachable afterwards means no request was sent to it.
-        glue = self._unreachable_glue(cursor.connection, monkeypatch)
+    def test_throttled_metadata_without_glue(self, offline_connection, monkeypatch, catalog_name):
+        with offline_connection.cursor() as cursor:
+            calls = throttle_metadata_api(cursor.connection.client, monkeypatch)
+            # Still reachable afterwards means no request was sent to it.
+            glue = self._unreachable_glue(cursor.connection, monkeypatch)
 
-        with pytest.raises(OperationalError):
-            cursor.get_table_metadata("one_row", catalog_name=catalog_name)
+            with pytest.raises(OperationalError):
+                cursor.get_table_metadata("one_row", catalog_name=catalog_name)
 
-        assert calls == ["get_table_metadata"]
-        assert glue.reachable
+            assert calls == ["get_table_metadata"]
+            assert glue.reachable
 
 
 class TestDictCursor:

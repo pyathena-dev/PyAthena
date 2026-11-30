@@ -62,7 +62,6 @@ class AthenaAioPandasDialect(AthenaAioDialect):
             cursor_kwargs.update({"chunksize": int(opts.pop("chunksize"))})  # type: ignore[dict-item]
         if cursor_kwargs:
             opts.update({"cursor_kwargs": cursor_kwargs})
-        self._connect_options = opts
         return [[], opts]
 
     @classmethod

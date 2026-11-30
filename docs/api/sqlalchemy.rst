@@ -37,6 +37,9 @@ Type System
 .. autoclass:: pyathena.sqlalchemy.types.AthenaDate
    :members:
 
+.. autoclass:: pyathena.sqlalchemy.types.AthenaNumeric
+   :members:
+
 .. autoclass:: pyathena.sqlalchemy.types.Tinyint
    :members:
 

@@ -9,9 +9,8 @@ import threading
 import time
 import warnings
 from collections.abc import Callable, Iterable, Iterator
-from concurrent.futures import Future, wait
+from concurrent.futures import CancelledError, Future, wait
 from contextlib import contextmanager
-from contextvars import ContextVar
 from inspect import CO_VARKEYWORDS, unwrap
 from re import Pattern
 from typing import TYPE_CHECKING, Any, TypeVar
@@ -27,6 +26,12 @@ from tenacity import (
 )
 
 from pyathena import DataError
+
+# TODO Importing the filesystem's retry module runs pyathena/filesystem/__init__.py,
+# so ``import pyathena`` also loads fsspec, boto3, and the filesystem, which
+# cursors that read no files through it do not need. Revisit when the filesystem
+# becomes its own distribution (GH-1315); see GH-1388.
+from pyathena.filesystem import s3_retry
 
 _T = TypeVar("_T")
 
@@ -197,6 +202,9 @@ class RetryConfig:
         to 127 seconds plus jitter, which outlasts the metadata API throttling
         episodes observed under concurrent reflection. SDK retries configured
         on the boto3 client are a separate layer applied within each attempt.
+        The S3 filesystem also retries the transient S3 error codes with a
+        policy whose exceptions are the default ones (see
+        :class:`~pyathena.filesystem.s3_core.S3Core`).
         Recognized Glue error codes wrapped in Athena MetadataException are
         matched against exceptions in the same way as direct AWS error codes.
     """
@@ -228,19 +236,18 @@ class RetryConfig:
         self.exponential_base = exponential_base
 
 
-def _without_retries(config: RetryConfig, codes: Iterable[str]) -> RetryConfig:
-    """Copy a retry policy without retrying ``codes``.
+def _with_exceptions(config: RetryConfig, exceptions: Iterable[str]) -> RetryConfig:
+    """Copy a retry policy with other error codes to retry.
 
     Args:
         config: The retry policy to copy.
-        codes: The error codes to leave out of ``config.exceptions``.
+        exceptions: The error codes that the copy retries.
 
     Returns:
         A new policy; ``config`` is unchanged.
     """
-    excluded = set(codes)
     return RetryConfig(
-        exceptions=[c for c in config.exceptions if c not in excluded],
+        exceptions=exceptions,
         attempt=config.attempt,
         multiplier=config.multiplier,
         max_delay=config.max_delay,
@@ -299,6 +306,20 @@ def _keyword_kind(func: Callable[..., Any], name: str) -> str | None:
     return "any" if code.co_flags & CO_VARKEYWORDS else None
 
 
+def _without_retries(config: RetryConfig, codes: Iterable[str]) -> RetryConfig:
+    """Copy a retry policy without retrying ``codes``.
+
+    Args:
+        config: The retry policy to copy.
+        codes: The error codes to leave out of ``config.exceptions``.
+
+    Returns:
+        A new policy; ``config`` is unchanged.
+    """
+    excluded = set(codes)
+    return _with_exceptions(config, [c for c in config.exceptions if c not in excluded])
+
+
 def _get_error_code(ex: BaseException, unwrap_metadata: bool = False) -> str | None:
     response = getattr(ex, "response", None)
     error = response.get("Error") if isinstance(response, dict) else None
@@ -349,10 +370,6 @@ def is_retryable_error(ex: BaseException, config: RetryConfig) -> bool:
     )
 
 
-# The events of the enclosing stop scopes of retry_api_call(); see stop_retries_on().
-_RETRY_STOP_EVENTS: ContextVar[tuple[threading.Event, ...]] = ContextVar(
-    "pyathena_retry_stop_events", default=()
-)
 # The longest that a backoff wait sleeps before it checks again whether the
 # retries are stopped, unless it can wait for the single event of a scope.
 _STOP_POLL_INTERVAL = 0.1
@@ -370,17 +387,20 @@ def stop_retries_on(event: threading.Event) -> Iterator[None]:
     cooperative: a request that has been sent, and the retries of botocore
     itself, still run to their end.
 
+    The scopes are those of
+    :func:`pyathena.filesystem.s3_retry.stop_retries_on`, which the S3
+    filesystem opens too, such as for the calls of its thread pools: a scope
+    of either stops the retries of PyAthena's AWS API calls and of the
+    filesystem's requests alike.
+
     Args:
         event: The event that stops the retries.
 
     Yields:
         None.
     """
-    token = _RETRY_STOP_EVENTS.set((*_RETRY_STOP_EVENTS.get(), event))
-    try:
+    with s3_retry.stop_retries_on(event):
         yield
-    finally:
-        _RETRY_STOP_EVENTS.reset(token)
 
 
 @contextmanager
@@ -394,14 +414,49 @@ def unstoppable_retries() -> Iterator[None]:
     was cancelled, or a request that stops a query. A scope that
     :func:`stop_retries_on` opens in the block stops the retries again.
 
+    The block is one of
+    :func:`pyathena.filesystem.s3_retry.unstoppable_retries`, which the S3
+    filesystem opens too, such as for its cleanup requests: in a block of
+    either, PyAthena's AWS API calls and the filesystem's requests retry to
+    their end alike.
+
     Yields:
         None.
     """
-    token = _RETRY_STOP_EVENTS.set(())
-    try:
+    with s3_retry.unstoppable_retries():
         yield
-    finally:
-        _RETRY_STOP_EVENTS.reset(token)
+
+
+def retries_stopped() -> bool:
+    """Return whether an event of the enclosing stop scopes is set.
+
+    Returns:
+        Whether an event of the enclosing :func:`stop_retries_on` scopes,
+        apart from those that :func:`unstoppable_retries` clears, is set.
+    """
+    return s3_retry.retries_stopped()
+
+
+def raise_if_stopped(operation: str) -> None:
+    """Raise if an event of the enclosing stop scopes is set.
+
+    A writer calls this before a request that adds to or commits a write,
+    such as a part or the completion of a multipart upload, so that a write
+    whose owner has stopped, such as a batch operation after the failure of
+    another object, sends nothing more. The retries that
+    :func:`stop_retries_on` stops do not cover the first attempt of a new
+    request. The scopes that :func:`unstoppable_retries` clears do not stop
+    the writer either.
+
+    Args:
+        operation: What the caller was about to do, for the error message.
+
+    Raises:
+        concurrent.futures.CancelledError: If an event of the enclosing
+            :func:`stop_retries_on` scopes is set.
+    """
+    if retries_stopped():
+        raise CancelledError(f"Stopped before it could {operation}.")
 
 
 def wait_with_retry_stop(future: Future[_T], *, stop: threading.Event) -> _T:
@@ -424,7 +479,7 @@ def wait_with_retry_stop(future: Future[_T], *, stop: threading.Event) -> _T:
         BaseException: The exception of the work, such as the error of the last
             attempt of a call whose retries were stopped.
     """
-    events = _RETRY_STOP_EVENTS.get()
+    events = s3_retry.retry_stop_events()
     while events and not future.done():
         if any(event.is_set() for event in events):
             stop.set()
@@ -478,7 +533,7 @@ def retry_api_call(
         This includes recognized Glue error codes wrapped in MetadataException.
         Other errors are propagated without retrying.
     """
-    events = _RETRY_STOP_EVENTS.get()
+    events = s3_retry.retry_stop_events()
 
     def stopped() -> bool:
         """Whether an event of the enclosing scopes is set."""

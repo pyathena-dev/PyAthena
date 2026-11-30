@@ -455,7 +455,7 @@ class BaseCursor(metaclass=ABCMeta):
         """Reject a result fetcher that cannot serve the query, before it starts. No I/O.
 
         Args:
-            operation: The query, wrapped in ``UNLOAD`` if the cursor wraps it.
+            operation: The query, before it is formatted and wrapped in ``UNLOAD``.
             options: The execution options of the query.
 
         Raises:
@@ -468,8 +468,13 @@ class BaseCursor(metaclass=ABCMeta):
         check_result_fetcher(
             result_fetcher,
             self._result_fetchers,
-            # As AthenaUnloadResultSetMetadataReader.is_unload tells an UNLOAD result.
-            unload_query=self._unload and operation.strip().upper().startswith("UNLOAD"),
+            # As AthenaUnloadResultSetMetadataReader.is_unload tells an UNLOAD result:
+            # a query that the cursor wraps, or an UNLOAD statement as written.
+            unload_query=self._unload
+            and (
+                Formatter.wraps_in_unload(operation)
+                or operation.strip().upper().startswith("UNLOAD")
+            ),
         )
         if result_fetcher == "GetQueryResultStream" and not has_result_stream_operation(
             self._connection.client
@@ -1501,61 +1506,127 @@ class BaseCursor(metaclass=ABCMeta):
         Args:
             operation: SQL query string.
             parameters: Query parameters.
-            paramstyle: Parameter style override.
+            paramstyle: Parameter style of this call, or ``None`` to use the
+                module-level ``pyathena.paramstyle``.
             engine: The engine that the query runs on, whose formatter is used
                 unless the cursor has one.
 
         Returns:
             Tuple of (formatted_query, execution_parameters).
         """
-        if pyathena.paramstyle == "qmark" or paramstyle == "qmark":
+        if paramstyle is None:
+            paramstyle = pyathena.paramstyle
+        if paramstyle == "qmark":
             query = operation
             execution_parameters = cast(list[str] | None, parameters)
         else:
             formatter = self._formatter if self._formatter is not None else engine.formatter
             query = formatter.format(operation, cast(dict[str, Any] | None, parameters))
             execution_parameters = None
-        _logger.debug(query)
         return query, execution_parameters
+
+    def _check_query(self, operation: str, options: ExecuteOptions) -> None:
+        """Check a query before its engine is looked up. No I/O.
+
+        Args:
+            operation: SQL query string, before formatting.
+            options: The resolved execution options.
+
+        Raises:
+            ProgrammingError: If the query is empty, if UNLOAD is enabled without a
+                staging directory, or if the result fetcher cannot serve the query.
+        """
+        if not operation or not operation.strip():
+            raise ProgrammingError("Query is none or empty.")
+        if self._unload and not (options.s3_staging_dir or self._s3_staging_dir):
+            raise ProgrammingError("If the unload option is used, s3_staging_dir is required.")
+        self._check_result_fetcher(operation, options)
+
+    def _resolve_query_engine(self, operation: str, options: ExecuteOptions) -> EngineProfile:
+        """Check a query locally, then return the engine that it runs on.
+
+        The local checks of ``_check_query()`` come before the engine lookup,
+        which may send a ``GetWorkGroup`` request; see
+        ``_resolve_engine_profile()``. Formatting errors come after it, because
+        the parameters are formatted for the engine.
+
+        Args:
+            operation: SQL query string, before formatting.
+            options: The resolved execution options.
+
+        Returns:
+            The engine profile.
+
+        Raises:
+            ProgrammingError: See ``_check_query()``.
+            NotSupportedError: If the cursor has the unload option and the engine
+                has no ``UNLOAD``.
+        """
+        self._check_query(operation, options)
+        engine = self._resolve_engine_profile(options.work_group)
+        self._check_unload(engine)
+        return engine
 
     def _prepare_unload(
         self,
         operation: str,
-        s3_staging_dir: str | None,
-    ) -> tuple[str, str | None]:
-        """Wrap operation with UNLOAD if enabled. No I/O.
+        parameters: dict[str, Any] | list[str] | None,
+        options: ExecuteOptions,
+        engine: EngineProfile,
+    ) -> tuple[str, list[str] | None, str | None]:
+        """Format a query, and wrap it with UNLOAD if enabled. No I/O.
 
-        ``_execute()`` rejects the wrapped query on an engine without ``UNLOAD``,
-        once it knows the engine.
+        The query is formatted before it is wrapped, so the formatter never
+        reads the UNLOAD destination: a ``%`` in the staging directory is kept
+        as written.
 
         Args:
             operation: SQL query string.
-            s3_staging_dir: S3 location for query results.
+            parameters: Query parameters.
+            options: The resolved execution options.
+            engine: The engine that ``_resolve_query_engine()`` returned for the
+                query.
 
         Returns:
-            Tuple of (possibly-wrapped operation, unload_location or None).
+            Tuple of (query, execution_parameters, unload_location). The
+            location is ``None`` unless the query was wrapped.
+
+        Raises:
+            ProgrammingError: If the formatter rejects the query or its
+                parameters, or if the UNLOAD destination contains a single
+                quote, which Athena removes from it. Other exceptions of the
+                formatter, such as ``KeyError`` for a missing parameter,
+                propagate.
         """
-        if not self._unload:
-            return operation, None
-        s3_staging_dir = s3_staging_dir if s3_staging_dir else self._s3_staging_dir
+        # _resolve_query_engine() has checked that UNLOAD has a staging directory.
+        s3_staging_dir = (options.s3_staging_dir or self._s3_staging_dir) if self._unload else None
+        query, execution_parameters = self._prepare_query(
+            operation, parameters, options.paramstyle, engine
+        )
         if not s3_staging_dir:
-            raise ProgrammingError("If the unload option is used, s3_staging_dir is required.")
-        # UNLOAD is wrapped before the engine is known; only engine version 3 runs it.
-        formatter = self._formatter if self._formatter is not None else Formatter
-        return formatter.wrap_unload(
-            operation,
+            return query, execution_parameters, None
+        formatter = self._formatter if self._formatter is not None else engine.formatter
+        query, unload_location = formatter.wrap_unload(
+            query,
             s3_staging_dir=s3_staging_dir,
             format_=AthenaFileFormat.FILE_FORMAT_PARQUET,
             compression=AthenaCompression.COMPRESSION_SNAPPY,
         )
+        if unload_location and "'" in unload_location:
+            raise ProgrammingError(
+                "If the unload option is used, s3_staging_dir must not contain a single quote: "
+                "Athena removes it from the UNLOAD destination, so the result cannot be read."
+            )
+        return query, execution_parameters, unload_location
 
     def _call_on_start_query_execution(self, query_id: str, options: ExecuteOptions) -> None:
         """Invoke the connection-level and execute-level query-start callbacks.
 
         Both callbacks are invoked if set. Called by cursors whose execution
         model supports early access to the query ID (the synchronous and aio
-        cursors) once ``_execute()`` returns it: after the StartQueryExecution
-        API call, or with a reusable query ID found through ``cache_size``.
+        cursors) once ``_execute()`` or ``_execute_query()`` returns it: after
+        the StartQueryExecution API call, or with a reusable query ID found
+        through ``cache_size``.
         The synchronous cursors call it through ``_poll()``.
 
         Args:
@@ -1567,6 +1638,44 @@ class BaseCursor(metaclass=ABCMeta):
         if options.on_start_query_execution:
             options.on_start_query_execution(query_id)
 
+    def _execute(
+        self,
+        operation: str,
+        parameters: dict[str, Any] | list[str] | None = None,
+        *,
+        options: ExecuteOptions | None = None,
+    ) -> str:
+        """Format a query for its engine, then start it or find a previous execution to reuse.
+
+        Args:
+            operation: SQL query string.
+            parameters: Query parameters.
+            options: The execution options, used as given, or None for the
+                defaults.
+
+        Returns:
+            The query execution ID.
+
+        Raises:
+            KeyboardInterrupt: If interrupted while starting the query; see
+                ``_start_execution()``.
+            ProgrammingError: If the query is empty, the result fetcher cannot
+                serve the query, the engine rejects a request option, or the
+                formatter rejects the query or its parameters. Other exceptions
+                of the formatter, such as ``KeyError`` for a missing parameter,
+                propagate.
+            NotSupportedError: If the engine does not support the unload option
+                or execution parameters.
+            DatabaseError: If the ``StartQueryExecution`` request fails.
+        """
+        if options is None:
+            options = ExecuteOptions()
+        engine = self._resolve_query_engine(operation, options)
+        query, execution_parameters = self._prepare_query(
+            operation, parameters, options.paramstyle, engine
+        )
+        return self._execute_query(query, execution_parameters, options=options, engine=engine)
+
     def _build_execute_request(
         self,
         query: str,
@@ -1574,22 +1683,23 @@ class BaseCursor(metaclass=ABCMeta):
         options: ExecuteOptions,
         engine: EngineProfile,
     ) -> dict[str, Any]:
-        """Build the ``StartQueryExecution`` request of a prepared query. No I/O.
+        """Build the ``StartQueryExecution`` request of a formatted query. No I/O.
 
         Args:
-            query: The query that ``_prepare_query()`` formatted.
-            execution_parameters: Its ``ExecutionParameters``, for ``qmark``.
+            query: The formatted query.
+            execution_parameters: The execution parameters (``qmark``), or None.
             options: The resolved execution options.
             engine: The engine that the query runs on.
 
         Returns:
-            The request.
+            The request parameters.
 
         Raises:
             ProgrammingError: If the engine rejects a request option; see
                 ``_build_start_query_execution_request()``.
             NotSupportedError: If the engine has no execution parameters.
         """
+        _logger.debug(query)
         return self._build_start_query_execution_request(
             query=query,
             work_group=options.work_group,
@@ -1600,22 +1710,25 @@ class BaseCursor(metaclass=ABCMeta):
             engine=engine,
         )
 
-    def _execute(
+    def _execute_query(
         self,
-        operation: str,
-        parameters: dict[str, Any] | list[str] | None = None,
+        query: str,
+        execution_parameters: list[str] | None,
         *,
-        options: ExecuteOptions | None = None,
+        options: ExecuteOptions,
+        engine: EngineProfile,
     ) -> str:
-        """Start a query execution, or find a previous one to reuse.
+        """Start a formatted query, or find a previous execution to reuse.
 
         A query with execution parameters (``qmark``) always starts a new
         execution.
 
         Args:
-            operation: SQL query string.
-            parameters: Query parameters.
-            options: The execution options.
+            query: The formatted query, which is sent as is.
+            execution_parameters: The execution parameters (``qmark``), or None.
+            options: The resolved execution options.
+            engine: The engine that ``_resolve_query_engine()`` returned for the
+                query.
 
         Returns:
             The query execution ID.
@@ -1623,22 +1736,10 @@ class BaseCursor(metaclass=ABCMeta):
         Raises:
             KeyboardInterrupt: If interrupted while starting the query; see
                 ``_start_execution()``.
-            ProgrammingError: If the formatter rejects the query or its parameters, or
-                the result fetcher cannot serve the query.
+            ProgrammingError: If the engine rejects a request option.
+            NotSupportedError: If the engine has no execution parameters.
             DatabaseError: If the ``StartQueryExecution`` request fails.
         """
-        options = ExecuteOptions.resolve(options)
-        # An empty query fails before the engine lookup's request. Other
-        # formatting errors come after it, because the parameters are formatted
-        # for the engine.
-        if not operation or not operation.strip():
-            raise ProgrammingError("Query is none or empty.")
-        self._check_result_fetcher(operation, options)
-        engine = self._resolve_engine_profile(options.work_group)
-        query, execution_parameters = self._prepare_query(
-            operation, parameters, options.paramstyle, engine
-        )
-        self._check_unload(engine)
         request = self._build_execute_request(query, execution_parameters, options, engine)
         query_id = None
         # Athena does not return the ExecutionParameters of earlier executions,
