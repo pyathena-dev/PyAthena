@@ -5392,7 +5392,7 @@ class TestAioS3StreamedFile:
             close.cancel("first")
             await asyncio.sleep(0.1)
             # The abort waits for part 1.
-            close.cancel("second")
+            assert close.cancel("second")
             await asyncio.sleep(0.1)
             release.set()
             with pytest.raises(asyncio.CancelledError) as e:
@@ -5462,9 +5462,73 @@ class TestAioS3StreamedFile:
         )
         f = TrailerFile(fs, "bucket/key", "wb", block_size=S3Core.MULTIPART_UPLOAD_MIN_PART_SIZE)
         await f.write(b"data")
-        await f.close()
+        await await_bounded(f.close())
         assert calls == [True]
         assert put == [b"datatrailer"]
+
+    @pytest.mark.asyncio
+    async def test_close_cancelled_before_final_flush_aborts(self, fs):
+        # GH-1546: a close whose final flush ends before it begins, here in an
+        # override of flush() that is cancelled before it calls the base
+        # flush, aborts the upload instead of leaving it incomplete.
+        block_size = S3Core.MULTIPART_UPLOAD_MIN_PART_SIZE
+        entered = asyncio.Event()
+
+        class SlowFile(AioS3StreamedFile):
+            async def flush(self, force=False):
+                if force:
+                    entered.set()
+                    await asyncio.Event().wait()
+                await super().flush(force=force)
+
+        f = SlowFile(fs, "bucket/key", "wb", block_size=block_size)
+        await f.write(b"a" * block_size * 2)
+        await asyncio.wrap_future(f._session.settled())
+        close = asyncio.ensure_future(f.close())
+        await await_bounded(entered.wait())
+        close.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await await_bounded(close)
+        assert f.closed
+        fs.core.complete_multipart_upload.assert_not_called()
+        fs.core.abort_multipart_upload.assert_called_once()
+
+    @pytest.mark.asyncio
+    async def test_exit_after_cancelled_final_flush_keeps_first_message(self, fs):
+        # GH-1546: leaving an async with block with the cancellation of a
+        # final flush whose commit runs on, and cancelled again while the exit
+        # waits for that commit, raises the first cancellation.
+        block_size = S3Core.MULTIPART_UPLOAD_MIN_PART_SIZE
+        committing, release = threading.Event(), threading.Event()
+
+        def complete_multipart_upload(*args, **kwargs):
+            committing.set()
+            release.wait(EVENT_TIMEOUT)
+
+        fs.core.complete_multipart_upload = mock.MagicMock(side_effect=complete_multipart_upload)
+        f = await fs.open_async("s3://bucket/key", "wb", block_size=block_size)
+        await f.write(b"a" * block_size * 2)
+
+        async def flush_in_block():
+            async with f:
+                await f.flush(force=True)
+
+        task = asyncio.ensure_future(flush_in_block())
+        try:
+            assert await asyncio.to_thread(committing.wait, EVENT_TIMEOUT)
+            assert task.cancel("first")
+            await asyncio.sleep(0.1)
+            # The exit waits for the commit.
+            assert task.cancel("second")
+            await asyncio.sleep(0.1)
+            release.set()
+            with pytest.raises(asyncio.CancelledError) as e:
+                await await_bounded(task)
+            assert e.value.args == ("first",)
+        finally:
+            release.set()
+        fs.core.complete_multipart_upload.assert_called_once()
+        fs.core.abort_multipart_upload.assert_not_called()
 
     def test_close_waiting_for_flush_interrupted_while_releasing(self):
         # GH-1546: a close that waits for a write's flush, which an interrupt
