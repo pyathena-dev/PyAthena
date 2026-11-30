@@ -776,9 +776,12 @@ class S3FileSystem(AbstractFileSystem):
         file = None if refresh else self._listing_cache.get_lookup(path, lookup_kwargs)
         if file is None:
             try:
-                metadata = self.core.head_object(
-                    path, **self.core.operation_params("head_object", lookup_kwargs)
-                )
+                # Signing for a directory bucket can create an S3 Express
+                # session, which reports a missing bucket.
+                with self._evicting_stale(path):
+                    metadata = self.core.head_object(
+                        path, **self.core.operation_params("head_object", lookup_kwargs)
+                    )
             except FileNotFoundError:
                 self._listing_cache.evict_missing(path)
                 return None
@@ -1098,7 +1101,8 @@ class S3FileSystem(AbstractFileSystem):
         ``MaxKeys=1``) that checks whether it is a key prefix; a bucket path
         is looked up with HeadBucket. If these requests find a listed object
         missing, the cached listing of the parent is removed, and if they
-        find a key prefix, it is removed unless it lists the directory. With
+        find a key prefix, a cached listing of the parent that is left is
+        removed unless it lists the directory. With
         ``version_aware``, a cached file entry without a version ID is looked
         up again. With an explicit
         version, the cached entries of the path are skipped, the
@@ -1249,13 +1253,12 @@ class S3FileSystem(AbstractFileSystem):
                 **self.core.operation_params("list_objects_v2", lookup_kwargs),
             )
         if (page.key_count or 0) > 0 or page.objects or page.common_prefixes:
-            key = path.key.rstrip("/") if path.key else None
             # Nothing caches the key prefix, and the cached listing of the
             # parent may predate it.
-            self._listing_cache.evict_listing_without_directory(
-                S3Path(path.bucket, key) if key else path
+            self._listing_cache.evict_listing_without_directory(path)
+            return S3Object.directory(
+                path.bucket, path.key.rstrip("/") if path.key else None, version_id
             )
-            return S3Object.directory(path.bucket, key, version_id)
         raise FileNotFoundError(str(path))
 
     def _find(

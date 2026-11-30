@@ -817,7 +817,7 @@ metadata replacement requests with. It can also be built on a boto3 S3 client. E
 operation sends one request (one per page for the iterators and
 `list_object_annotations()`); `plan_multipart_copy()` and `copy_object_annotation()`,
 described below, send several, and `generate_presigned_url()` signs a URL locally
-without a request. The requests are sent with the retry policy (see "Retries" above). An
+without a request (botocore can create an S3 Express session for a directory bucket). The requests are sent with the retry policy (see "Retries" above). An
 operation raises `FileNotFoundError` for a missing bucket or multipart upload, or for a
 missing object or version that it reads, and caches nothing. `copy_object()` and
 `upload_part_copy()` with a source version that is a delete marker raise `OSError` with
@@ -825,8 +825,8 @@ missing object or version that it reads, and caches nothing. `copy_object()` and
 missing file.
 Requests sent through `fs.core` do not invalidate the filesystem's cache: call
 `fs.invalidate_cache()` after a change, or make it through the filesystem.
-`fs.invalidate_cache(path)` of a key keeps the cached lookup of its bucket, as writes do;
-call `fs.exists(bucket, refresh=True)` to check a bucket again.
+`fs.invalidate_cache(path)` of a key keeps the cached lookup of its bucket; call
+`fs.exists(bucket, refresh=True)` to check a bucket again.
 The keyword parameters of an operation are sent with the fields that it sets from its
 other arguments, such as the `Bucket` and `Key` of a path; a field given in both raises
 `TypeError`, except for the `CreateBucketConfiguration` of `create_bucket()`, the
@@ -917,7 +917,8 @@ core.replace_object_metadata(path, head, {**head, "attr1": "value1"})
 ```
 
 `generate_presigned_url()` signs a URL locally, for `get_object` unless another client
-method is given, and sends no request. The `request_kwargs` of the core, such as
+method is given, and sends no request, except the S3 Express session that botocore can
+create for a directory bucket. The `request_kwargs` of the core, such as
 `RequestPayer`, are not included in the signed parameters; pass them as parameters
 of `generate_presigned_url()` to sign them.
 

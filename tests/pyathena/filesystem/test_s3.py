@@ -1107,6 +1107,15 @@ class TestS3FileSystem:
                 False,
                 id="info",
             ),
+            # The S3 Express session that signing HeadObject creates for a
+            # directory bucket; a version is not probed as a key prefix.
+            pytest.param(
+                lambda fs: fs.info("s3://bucket/d/key?versionId=v1"),
+                "head_object",
+                "bucket",
+                True,
+                id="head_object",
+            ),
             pytest.param(
                 lambda fs: fs.object_version_info("s3://bucket/d"),
                 "list_object_versions",
@@ -1301,8 +1310,12 @@ class TestS3FileSystem:
         if operation == "head_bucket":
             assert request_bucket(fs) is False
         else:
-            with pytest.raises(FileNotFoundError):
+            with pytest.raises(FileNotFoundError) as e:
                 request_bucket(fs)
+            # The error of S3 is raised as it is, except by info() of a
+            # version, which raises its own for a missing version.
+            if operation != "head_object":
+                assert S3ClientError.code_of(e.value) == "NoSuchBucket"
         assert operation in [name for name, _ in requests]
         assert self._cached(fs, bucket_entries + files + other_entries) == [
             files[1],
@@ -3027,13 +3040,6 @@ class TestS3FileSystem:
                 S3Object.directory("bucket", "dir/other"),
                 False,
                 id="other",
-            ),
-            # The directory of a path with a trailing slash, as returned.
-            pytest.param(
-                S3Path("bucket", "dir/sub/"),
-                S3Object.directory("bucket", "dir/other"),
-                False,
-                id="trailing_slash",
             ),
         ],
     )

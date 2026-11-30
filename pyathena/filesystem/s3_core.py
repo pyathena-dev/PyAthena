@@ -1432,7 +1432,9 @@ class S3Core:
         """Generate a presigned URL for a request on an object.
 
         The URL is signed locally with the client's credentials; no request
-        is sent. ``request_kwargs`` are not added to the signed parameters.
+        is sent, except the CreateSession of S3 Express that botocore sends
+        for a directory bucket without a valid session. ``request_kwargs``
+        are not added to the signed parameters.
 
         Args:
             path: The path of the object, with the version ID to sign for,
