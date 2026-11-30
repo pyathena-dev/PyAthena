@@ -6004,8 +6004,9 @@ class S3File(AbstractBufferedFile):
         then kept, so that :meth:`discard` can abort it. The executor is shut
         down here, as fsspec does not close a closed file again when it is
         garbage collected. In a forked child process of the process that
-        opened the file, the file is only marked closed, as :meth:`close`
-        does, since the upload is the parent's.
+        opened the file, the buffered data is dropped and the file is marked
+        closed without aborting anything or shutting the executor down, as
+        :meth:`close` does there, since the upload is the parent's.
         """
         if self.buffer is None and getattr(self, "closed", False):
             return

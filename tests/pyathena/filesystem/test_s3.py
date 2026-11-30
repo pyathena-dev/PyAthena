@@ -11413,6 +11413,7 @@ class TestS3File:
             file.write(data)
             file.discard()
             assert file.closed
+            assert file.buffer is None
 
         fs.core.put_object.assert_not_called()
         fs.core.complete_multipart_upload.assert_not_called()
