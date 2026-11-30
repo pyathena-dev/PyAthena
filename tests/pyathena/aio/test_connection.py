@@ -79,7 +79,15 @@ async def test_cursor_execute_unknown_keyword(offline_connection, cursor_class):
 @pytest.mark.parametrize(
     ("cursor_class", "kwargs"),
     [
-        (AioArrowCursor, {"block_size": 64, "connect_timeout": 1, "request_timeout": 2}),
+        (
+            AioArrowCursor,
+            {
+                "block_size": 64,
+                "connect_timeout": 1,
+                "request_timeout": 2,
+                "s3_filesystem_kwargs": {},
+            },
+        ),
         (AioS3FSCursor, {"block_size": 64, "csv_reader": None}),
         (AioPandasCursor, {"chunksize": 10, "parse_dates": []}),
         (AioPolarsCursor, {"chunksize": 10, "separator": "|"}),

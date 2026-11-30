@@ -45,14 +45,26 @@ class TestAioArrowCursor:
         assert await aio_arrow_cursor.fetchone() is None
 
     @pytest.mark.parametrize(
-        "execute_kwargs", [{}, {"connect_timeout": 3.0, "request_timeout": 4.0}]
+        "execute_kwargs",
+        [
+            {},
+            {
+                "connect_timeout": 3.0,
+                "request_timeout": 4.0,
+                "s3_filesystem_kwargs": {"endpoint_override": "s3.internal:443"},
+            },
+        ],
     )
     async def test_read_options(self, execute_kwargs):
         """The cursor's read options reach the result set, and execute() overrides them.
 
         No AWS calls; the query and its result set are mocked.
         """
-        cursor_kwargs = {"connect_timeout": 1.0, "request_timeout": 2.0}
+        cursor_kwargs = {
+            "connect_timeout": 1.0,
+            "request_timeout": 2.0,
+            "s3_filesystem_kwargs": {"scheme": "http"},
+        }
         query_execution = MagicMock(state=AthenaQueryExecution.STATE_SUCCEEDED)
         cursor = AioArrowCursor(
             connection=MagicMock(),

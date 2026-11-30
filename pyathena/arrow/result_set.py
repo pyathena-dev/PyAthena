@@ -50,6 +50,7 @@ class AthenaArrowResultSetMetadataReader(AthenaUnloadResultSetMetadataReader):
         unload_location: str | None = None,
         connect_timeout: float | None = None,
         request_timeout: float | None = None,
+        s3_filesystem_kwargs: dict[str, Any] | None = None,
     ) -> None:
         """Initialize the reader and the filesystem of the result files; it sends no request.
 
@@ -61,6 +62,8 @@ class AthenaArrowResultSetMetadataReader(AthenaUnloadResultSetMetadataReader):
             unload_location: The S3 location of the UNLOAD output.
             connect_timeout: The connect timeout in seconds for the pyarrow S3 filesystem.
             request_timeout: The request timeout in seconds for the pyarrow S3 filesystem.
+            s3_filesystem_kwargs: Keyword arguments for the pyarrow S3 filesystem,
+                which take precedence over the timeouts.
         """
         super().__init__(
             connection,
@@ -71,6 +74,7 @@ class AthenaArrowResultSetMetadataReader(AthenaUnloadResultSetMetadataReader):
         )
         self._connect_timeout = connect_timeout
         self._request_timeout = request_timeout
+        self._s3_filesystem_kwargs = dict(s3_filesystem_kwargs or {})
         # Created on first use, so that a description of a CSV result creates none.
         self._filesystem: Any = None
         # The dataset of the Parquet files of an UNLOAD result, which read() opens; None
@@ -109,11 +113,13 @@ class AthenaArrowResultSetMetadataReader(AthenaUnloadResultSetMetadataReader):
         from pyarrow import parquet
 
         bucket, key = parse_output_location(cast(str, self._unload_location))
+        # Outside the try, so that an error creating the filesystem is raised as it is.
+        filesystem = self.filesystem
         try:
             # Athena writes timestamps as INT96, whose default unit, nanoseconds, cannot
             # hold years before 1677 or after 2262.
             self._parquet_dataset = parquet.ParquetDataset(
-                f"{bucket}/{key}", filesystem=self.filesystem, coerce_int96_timestamp_unit="us"
+                f"{bucket}/{key}", filesystem=filesystem, coerce_int96_timestamp_unit="us"
             )
             return to_column_info(self._parquet_dataset.schema)
         except Exception as e:
@@ -123,23 +129,30 @@ class AthenaArrowResultSetMetadataReader(AthenaUnloadResultSetMetadataReader):
     def _create_s3_file_system(self) -> Any:
         """Create a pyarrow ``S3FileSystem`` with the credentials of the connection's session.
 
+        The region and the credentials come from the connection, so the
+        ``s3_filesystem_kwargs`` of the reader cannot give them; its other keyword
+        arguments take precedence over the timeouts.
+
         Returns:
             The pyarrow S3 filesystem for reading the query results.
         """
         from pyarrow import fs
 
-        kwargs: dict[str, Any] = {"region": self._connection.region_name}
+        kwargs: dict[str, Any] = {}
         if self._connect_timeout is not None:
             kwargs["connect_timeout"] = self._connect_timeout
         if self._request_timeout is not None:
             kwargs["request_timeout"] = self._request_timeout
+        kwargs.update(self._s3_filesystem_kwargs)
         credentials = self._connection.session.get_credentials()
-        if credentials:
-            frozen_credentials = credentials.get_frozen_credentials()
-            kwargs["access_key"] = frozen_credentials.access_key
-            kwargs["secret_key"] = frozen_credentials.secret_key
-            kwargs["session_token"] = frozen_credentials.token
-        return fs.S3FileSystem(**kwargs)
+        frozen_credentials = credentials.get_frozen_credentials() if credentials else None
+        return fs.S3FileSystem(
+            region=self._connection.region_name,
+            access_key=frozen_credentials.access_key if frozen_credentials else None,
+            secret_key=frozen_credentials.secret_key if frozen_credentials else None,
+            session_token=frozen_credentials.token if frozen_credentials else None,
+            **kwargs,
+        )
 
 
 class AthenaArrowResultSet(AthenaResultSet):
@@ -213,6 +226,7 @@ class AthenaArrowResultSet(AthenaResultSet):
         connect_timeout: float | None = None,
         request_timeout: float | None = None,
         result_set_type_hints: dict[str | int, str] | None = None,
+        s3_filesystem_kwargs: dict[str, Any] | None = None,
         **kwargs,
     ) -> None:
         """Initialize the result set and load the query results into an Arrow Table.
@@ -234,6 +248,8 @@ class AthenaArrowResultSet(AthenaResultSet):
             request_timeout: The request timeout in seconds for the pyarrow S3 filesystem.
             result_set_type_hints: Athena type signatures for complex-type columns,
                 keyed by column name (case-insensitive) or zero-based column index.
+            s3_filesystem_kwargs: Keyword arguments for the pyarrow S3 filesystem,
+                which take precedence over the timeouts.
             **kwargs: Additional keyword arguments, which are ignored.
 
         Raises:
@@ -262,6 +278,7 @@ class AthenaArrowResultSet(AthenaResultSet):
             unload_location=unload_location,
             connect_timeout=connect_timeout,
             request_timeout=request_timeout,
+            s3_filesystem_kwargs=s3_filesystem_kwargs,
         )
         self._metadata_reader = reader
         self._fs = reader.filesystem

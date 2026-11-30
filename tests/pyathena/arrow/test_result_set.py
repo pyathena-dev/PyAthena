@@ -4,6 +4,7 @@
 # See LICENSE or https://opensource.org/licenses/MIT.
 #
 # SPDX-License-Identifier: MIT
+import io
 import sys
 from unittest.mock import MagicMock, patch
 
@@ -16,7 +17,7 @@ from pyathena.connection import Connection
 from pyathena.error import OperationalError, ProgrammingError
 from pyathena.model import AthenaQueryExecution
 from pyathena.util import RetryConfig
-from tests.pyathena.util import STSResponder
+from tests.pyathena.util import STSResponder, placeholder_connection
 
 
 class TestAthenaArrowResultSet:
@@ -151,6 +152,25 @@ class TestAthenaArrowResultSet:
         assert result_set.fetchall() == []
         assert result_set.fetchone() is None
 
+    @pytest.mark.usefixtures("offline_aws_config")
+    def test_s3_filesystem_kwargs_reach_the_filesystem(self):
+        """The result set's S3 filesystem takes its keyword arguments, and pyarrow's error.
+
+        No AWS calls; the filesystem is created before the result set reads anything.
+        """
+        with placeholder_connection() as connection, pytest.raises(TypeError):
+            AthenaArrowResultSet(
+                connection=connection,
+                converter=DefaultArrowTypeConverter(),
+                query_execution=MagicMock(
+                    state=AthenaQueryExecution.STATE_SUCCEEDED,
+                    output_location="s3://bucket/query.csv",
+                ),
+                arraysize=1,
+                retry_config=RetryConfig(),
+                s3_filesystem_kwargs={"unknown_option": 1},
+            )
+
 
 class TestAthenaArrowResultSetMetadataReader:
     @pytest.mark.parametrize(
@@ -207,3 +227,93 @@ class TestAthenaArrowResultSetMetadataReader:
             # role's session token reaches the filesystem.
             assert sts.signed_with == ["PROCESSKEY"]
             assert options["session_token"] == "session_token"
+
+    @pytest.mark.usefixtures("offline_aws_config")
+    def test_s3_filesystem_kwargs(self):
+        """The S3 filesystem takes the given keyword arguments, over the reader's timeouts.
+
+        No AWS calls; the filesystem is only created.
+        """
+        with placeholder_connection(region_name="us-west-2") as connection:
+            fs = AthenaArrowResultSetMetadataReader(
+                connection,
+                MagicMock(),
+                RetryConfig(),
+                connect_timeout=3.0,
+                request_timeout=4.0,
+                s3_filesystem_kwargs={
+                    "endpoint_override": "s3.internal:443",
+                    "scheme": "http",
+                    "proxy_options": "http://proxy:3128",
+                    "tls_ca_file_path": "/etc/ssl/ca.pem",
+                    "connect_timeout": 7.0,
+                },
+            ).filesystem
+
+        options = fs.__reduce__()[1][0]
+        assert {
+            key: options[key]
+            for key in (
+                "endpoint_override",
+                "scheme",
+                "proxy_options",
+                "tls_ca_file_path",
+                "connect_timeout",
+                "request_timeout",
+                "region",
+                "access_key",
+            )
+        } == {
+            "endpoint_override": "s3.internal:443",
+            "scheme": "http",
+            "proxy_options": {
+                "scheme": "http",
+                "host": "proxy",
+                "port": 3128,
+                "username": "",
+                "password": "",
+            },
+            "tls_ca_file_path": "/etc/ssl/ca.pem",
+            "connect_timeout": 7.0,
+            "request_timeout": 4.0,
+            "region": "us-west-2",
+            "access_key": "access_key",
+        }
+
+    @pytest.mark.parametrize("key", ["region", "access_key"])
+    @pytest.mark.usefixtures("offline_aws_config")
+    def test_s3_filesystem_kwargs_keep_connection_region_and_credentials(self, key):
+        """The region and the credentials of the S3 filesystem come from the connection."""
+        with placeholder_connection() as connection:
+            reader = AthenaArrowResultSetMetadataReader(
+                connection, MagicMock(), RetryConfig(), s3_filesystem_kwargs={key: "other"}
+            )
+            with pytest.raises(TypeError):
+                _ = reader.filesystem
+
+    @pytest.mark.usefixtures("offline_aws_config")
+    def test_unload_read_raises_filesystem_error_as_is(self):
+        """An error creating the S3 filesystem of an UNLOAD read is raised as pyarrow raised it.
+
+        No AWS calls; the data manifest is mocked.
+        """
+        with placeholder_connection() as connection:
+            reader = AthenaArrowResultSetMetadataReader(
+                connection,
+                MagicMock(
+                    output_location="s3://bucket/path/",
+                    data_manifest_location="s3://bucket/path/manifest.csv",
+                ),
+                RetryConfig(),
+                unload=True,
+                s3_filesystem_kwargs={"unknown_option": 1},
+            )
+            with (
+                patch.object(
+                    connection.s3_client,
+                    "get_object",
+                    return_value={"Body": io.BytesIO(b"s3://bucket/path/part-0.parquet")},
+                ),
+                pytest.raises(TypeError),
+            ):
+                reader.read()
