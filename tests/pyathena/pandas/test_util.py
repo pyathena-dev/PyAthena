@@ -2,7 +2,7 @@ import contextlib
 import textwrap
 import uuid
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
-from datetime import UTC, date, datetime, timedelta
+from datetime import UTC, date, datetime
 from decimal import Decimal
 from functools import partial
 from multiprocessing import get_context
@@ -577,12 +577,18 @@ def test_to_sql_session_credentials_and_s3_config(monkeypatch, executor_class, c
     resource = Session.resource
     sts = None
     if "role_arn" in connect_kwargs:
-        # AssumeRole is answered locally with the credentials of the environment.
-        sts = STSResponder(
-            [(credentials.access_key, datetime.now(UTC) + timedelta(hours=1))],
-            secret_key=credentials.secret_key,
-            session_token=credentials.token or "",
-        )
+        # AssumeRole is answered locally, and its parsed response is given the
+        # credentials of the environment, which the response body leaves out.
+        sts = STSResponder()
+
+        def environment_credentials(parsed, **_):
+            parsed["Credentials"].update(
+                AccessKeyId=credentials.access_key,
+                SecretAccessKey=credentials.secret_key,
+                SessionToken=credentials.token,
+            )
+
+        sts.botocore_session.register("after-call.sts.AssumeRole", environment_credentials)
         connect_kwargs = {**connect_kwargs, "botocore_session": sts.botocore_session}
     else:
         connect_kwargs = {**connect_kwargs, "session": session}
