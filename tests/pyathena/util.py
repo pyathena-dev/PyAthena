@@ -8,6 +8,7 @@
 import asyncio
 import dis
 import gc
+import inspect
 import io
 import os
 import re
@@ -1100,8 +1101,9 @@ def record_client_arguments(
 ) -> dict[str, list[dict[str, Any]]]:
     """Record arguments of the clients that boto3 sessions create.
 
-    ``boto3.session.Session.client()`` keeps working; only the named keyword
-    arguments of each call are recorded.
+    ``boto3.session.Session.client()`` keeps working; only the named
+    arguments of each call are recorded, whether passed by keyword or by
+    position.
 
     Args:
         monkeypatch: The pytest monkeypatch fixture.
@@ -1109,18 +1111,19 @@ def record_client_arguments(
 
     Returns:
         The recorded arguments of each client, in order, by service name,
-        filled in as clients are created. An argument that a call does not
-        pass by keyword is not recorded.
+        filled in as clients are created. An argument that a call leaves out
+        is not recorded.
     """
     recorded: dict[str, list[dict[str, Any]]] = {}
     client = boto3.session.Session.client
+    signature = inspect.signature(client)
 
-    def recording_client(
-        self: boto3.session.Session, service_name: str, *args: Any, **kwargs: Any
-    ) -> Any:
-        arguments = {name: kwargs[name] for name in names if name in kwargs}
-        recorded.setdefault(service_name, []).append(arguments)
-        return client(self, service_name, *args, **kwargs)
+    def recording_client(self: boto3.session.Session, *args: Any, **kwargs: Any) -> Any:
+        arguments = signature.bind(self, *args, **kwargs).arguments
+        recorded.setdefault(arguments["service_name"], []).append(
+            {name: arguments[name] for name in names if name in arguments}
+        )
+        return client(self, *args, **kwargs)
 
     monkeypatch.setattr(boto3.session.Session, "client", recording_client)
     return recorded

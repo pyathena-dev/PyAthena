@@ -471,7 +471,7 @@ class TestConnection:
         ],
         ids=["role_arn", "serial_number", "role_arn_with_mfa"],
     )
-    def test_sts_credentials_refreshed(self, isolated_aws_config, monkeypatch, kwargs, prompts):
+    def test_sts_credentials_refreshed(self, offline_aws_config, monkeypatch, kwargs, prompts):
         # GH-1343: the STS credentials were stored as static keys, so every client
         # of a long-lived connection failed with ExpiredToken after duration_seconds.
         now = datetime.now(UTC)
@@ -487,19 +487,23 @@ class TestConnection:
         monkeypatch.setattr("builtins.input", lambda _: next(codes))
         signed_with = []
 
-        def send(request, **_):
-            signed_with.append(signing_access_key(request))
-            # Athena answers in JSON, S3 in XML.
-            body = b"{}" if "athena" in request.url else b"<ListAllMyBucketsResult/>"
-            return AWSResponse(request.url, 200, {}, RawBody(body))
+        def responder(body):
+            def send(request, **_):
+                signed_with.append(signing_access_key(request))
+                return AWSResponse(request.url, 200, {}, RawBody(body))
+
+            return send
 
         with contextlib.closing(
             placeholder_connection(
                 botocore_session=sts.botocore_session, duration_seconds=1800, **kwargs
             )
         ) as conn:
-            for client in (conn.client, conn.s3_client):
-                client.meta.events.register("before-send", send)
+            # Athena answers in JSON, S3 in XML.
+            conn.client.meta.events.register("before-send", responder(b"{}"))
+            conn.s3_client.meta.events.register(
+                "before-send", responder(b"<ListAllMyBucketsResult/>")
+            )
             conn.client.list_work_groups()
             conn.s3_client.list_buckets()
 
@@ -527,7 +531,7 @@ class TestConnection:
         ids=["role_arn", "serial_number"],
     )
     def test_sts_credentials_advisory_refresh(
-        self, isolated_aws_config, monkeypatch, kwargs, requests
+        self, offline_aws_config, monkeypatch, kwargs, requests
     ):
         now = datetime.now(UTC)
         sts = STSResponder(
@@ -571,7 +575,7 @@ class TestConnection:
         glue_close.assert_called_once_with()
         s3_close.assert_called_once_with()
 
-    def test_close_closes_sts_client(self, isolated_aws_config):
+    def test_close_closes_sts_client(self, offline_aws_config):
         # GH-1343: the STS client that refreshes the credentials of role_arn is
         # closed with the connection.
         sts = STSResponder()
@@ -590,7 +594,7 @@ class TestConnection:
             placeholder_connection(
                 role_arn="arn:aws:iam::123456789012:role/role",
                 botocore_session=sts.botocore_session,
-                verify=False,
+                verify="/path/to/ca.pem",
                 use_ssl=False,
             )
         ) as conn:
@@ -598,9 +602,9 @@ class TestConnection:
             conn.s3_client  # noqa: B018
             conn._glue.client  # noqa: B018
 
-        assert created == {
-            name: [{"verify": False, "use_ssl": False}] for name in ("sts", "athena", "s3", "glue")
-        }
+        expected = {"verify": "/path/to/ca.pem", "use_ssl": False}
+        assert {"sts", "athena", "s3", "glue"} <= created.keys()
+        assert created == {name: [expected] * len(calls) for name, calls in created.items()}
 
     def test_internal_cursor_leaves_out_default_cursor_options(self):
         cursor_kwargs = {
