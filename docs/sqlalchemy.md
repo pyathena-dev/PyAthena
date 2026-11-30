@@ -226,7 +226,7 @@ location
 
   Without this option, the location is `<base>/<schema>/<table>/`.
   `<base>` is the `location` connection option or, when that option is not set, the dialect's `default_s3_staging_dir`.
-  Once the dialect is initialized, `default_s3_staging_dir` is the S3 staging directory of the connection that initialized it, which the connection's `cursor_kwargs` override; the connection read `AWS_ATHENA_S3_STAGING_DIR` when it was created.
+  Once the dialect is initialized, `default_s3_staging_dir` is the S3 staging directory of the connection that initialized it, which the connection's `cursor_kwargs` override; a PyAthena connection created without `s3_staging_dir` read `AWS_ATHENA_S3_STAGING_DIR` when it was created.
   This includes a connection that `creator=`, `pool=`, or a `do_connect` event handler returns.
   Before the dialect is initialized, it comes from the `s3_staging_dir` option of the connection string, otherwise the `AWS_ATHENA_S3_STAGING_DIR` environment variable when the statement is compiled.
   `<schema>` is the table's schema after the connection's `schema_translate_map` execution option is applied; for a table left without one, or mapped to `None`, it is the default schema described in [Reflection and identifiers](#reflection-and-identifiers).
