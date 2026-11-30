@@ -114,6 +114,23 @@ class TestAthenaNumeric:
         assert result == expected
 
 
+@pytest.mark.parametrize("type_", [types.Numeric(10, 2), types.Float()])
+@pytest.mark.parametrize("value", [5, "1 OR 1=1"])
+def test_other_literal_values_render_as_sqlalchemy(type_, value):
+    # Values that are neither a Decimal nor a real number take SQLAlchemy's own
+    # literal processor, which checks that the value is a number from 2.1.
+    dialect = AthenaRestDialect()
+
+    def outcome(processor):
+        try:
+            return processor(value)
+        except Exception as e:
+            return type(e)
+
+    adapted = type_.dialect_impl(dialect).literal_processor(dialect)
+    assert outcome(adapted) == outcome(type_.literal_processor(dialect))
+
+
 class TestAthenaFloat:
     @pytest.mark.parametrize("type_", [types.Float(), types.Double(), types.REAL()])
     @pytest.mark.parametrize(

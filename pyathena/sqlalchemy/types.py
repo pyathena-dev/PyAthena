@@ -67,7 +67,7 @@ class AthenaNumeric(types.Numeric):  # type: ignore[type-arg]
 
         A ``Decimal`` renders as a DECIMAL literal with ``decimal_literal()``, a
         float as a DOUBLE with ``double_literal()``, and other values, such as
-        an ``int``, with ``str()``.
+        an ``int``, with the literal processor of SQLAlchemy's ``Numeric``.
 
         Args:
             dialect: The dialect rendering the value.
@@ -75,13 +75,14 @@ class AthenaNumeric(types.Numeric):  # type: ignore[type-arg]
         Returns:
             The processor.
         """
+        fallback: _LiteralProcessorType[Any] = super().literal_processor(dialect)
 
         def process(value: Any) -> str:
             if isinstance(value, Decimal):
                 return decimal_literal(value)
             if isinstance(value, float):
                 return double_literal(value)
-            return str(value)
+            return fallback(value)
 
         return process
 
@@ -100,8 +101,10 @@ class AthenaFloat(types.Float):  # type: ignore[type-arg]
         A float, including a subclass such as ``numpy.float64``, renders as the
         ``repr()`` of its value, which reads back as the same double. NaN and
         infinity, also of another real number or a ``Decimal``, render as
-        ``nan()``, ``infinity()``, and ``-infinity()``. Other values, such as an
-        ``int`` or a finite ``Decimal``, render with ``str()``.
+        ``nan()``, ``infinity()``, and ``-infinity()``, and another finite real
+        number, such as ``numpy.float32``, with ``str()``. Other values, such as
+        an ``int`` or a finite ``Decimal``, render with the literal processor of
+        SQLAlchemy's ``Float``.
 
         Args:
             dialect: The dialect rendering the value.
@@ -109,6 +112,7 @@ class AthenaFloat(types.Float):  # type: ignore[type-arg]
         Returns:
             The processor.
         """
+        fallback: _LiteralProcessorType[Any] = super().literal_processor(dialect)
 
         def process(value: Any) -> str:
             if isinstance(value, float):
@@ -124,9 +128,8 @@ class AthenaFloat(types.Float):  # type: ignore[type-arg]
                     number = float(value)
                 except OverflowError:
                     return str(value)
-                if not math.isfinite(number):
-                    return double_literal(number)
-            return str(value)
+                return str(value) if math.isfinite(number) else double_literal(number)
+            return fallback(value)
 
         return process
 
