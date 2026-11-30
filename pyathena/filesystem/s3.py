@@ -1472,7 +1472,7 @@ class S3FileSystem(AbstractFileSystem):
             return directory
         if not page.is_truncated:
             # The probe lists the prefix of the directory, which has no keys.
-            self._listing_cache.put_listing(directory.name, "/", [], since)
+            self._listing_cache.put_listing(directory.name, "/", [], since, below=False)
         raise FileNotFoundError(str(path))
 
     def _find(

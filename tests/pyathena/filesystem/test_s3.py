@@ -3703,6 +3703,25 @@ class TestS3FileSystem:
         assert fs.ls(f"s3://{bucket}/dir", refresh=True) == [f"{bucket}/dir/sub"]
         assert fs.info(f"s3://{bucket}/dir").type == S3ObjectType.S3_OBJECT_TYPE_DIRECTORY
 
+    def test_listing_without_upload_prefix_evicts_listing_below_of_directory_bucket(self):
+        # GH-1525: in a directory bucket, a listing with the delimiter "/"
+        # that no longer shows a directory, whose upload was aborted, shows
+        # that the cached listing of that directory is stale.
+        fs = self._make_fs()
+        bucket = "bucket--usw2-az1--x-s3"
+        uploads = ["p/d/e/part"]
+        requests = self._record_requests(
+            fs, exists=False, responses=self._store_responses({"p/f": (1, '"f"')}, uploads)
+        )
+        assert fs.ls(f"s3://{bucket}/p/d") == [f"{bucket}/p/d/e"]
+        uploads.clear()
+
+        assert fs.ls(f"s3://{bucket}/p", refresh=True) == [f"{bucket}/p/f"]
+        requests.clear()
+        with pytest.raises(FileNotFoundError):
+            fs.ls(f"s3://{bucket}/p/d")
+        assert [name for name, _ in requests][:1] == ["list_objects_v2"]
+
     @pytest.mark.parametrize("with_parameters", [False, True], ids=["plain", "parameters"])
     @pytest.mark.parametrize("key", ["dir/new", "dir/a"], ids=["created", "changed"])
     def test_lookup_evicts_contradicted_listings(self, with_parameters, key):
