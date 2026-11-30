@@ -2896,22 +2896,8 @@ OUTPUTFORMAT 'org.apache.hadoop.hive.ql.io.HiveIgnoreKeyTextOutputFormat'
             == "INPUTFORMAT 'org.apache.hadoop.hive.ql.io.avro.AvroContainerInputFormat' "
             "OUTPUTFORMAT 'org.apache.hadoop.hive.ql.io.avro.AvroContainerOutputFormat'"
         )
-        # The line breaks are stored as given, and Athena stores a run of spaces as
-        # one space.
-        assert dialect_opts["serdeproperties"]["avro.schema.literal"] == textwrap.dedent(
-            """
-                {
-                 "type" : "record",
-                 "name" : "test_create_table_avro",
-                 "namespace" : "default",
-                 "fields" : [ {
-                 "name" : "col",
-                 "type" : [ "null", "string" ],
-                 "default" : null
-                 } ]
-                }
-                """
-        )
+        # GH-1604: the line breaks and the runs of spaces are stored as given.
+        assert dialect_opts["serdeproperties"]["avro.schema.literal"] == avro_schema
         assert dialect_opts["tblproperties"] is not None
 
     def test_create_table_with_comments(self, engine):
@@ -2950,8 +2936,7 @@ OUTPUTFORMAT 'org.apache.hadoop.hive.ql.io.HiveIgnoreKeyTextOutputFormat'
         )
         assert actual.c[column_name].comment == column_comment
         # Written as \n, the line breaks, including the blank line, are stored as
-        # given. Written raw, Athena stored the blank line and the line breaks
-        # around it as one space.
+        # given.
         assert actual.comment == table_comment
 
     def test_create_table_with_special_character_comments(self, engine):

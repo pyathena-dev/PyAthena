@@ -182,7 +182,11 @@ class AthenaQueryExecution:
 
     @property
     def catalog(self) -> str | None:
-        """The ``Catalog`` of the query execution context."""
+        """The ``Catalog`` of the query execution context.
+
+        None when the context names no catalog, as for a ``catalog_name`` of
+        ``awsdatacatalog``.
+        """
         return self._catalog
 
     @property

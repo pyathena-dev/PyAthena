@@ -156,7 +156,8 @@ class TestCursor:
         assert cursor.rownumber == 1
         assert cursor.fetchone() is None
         assert cursor.database == ENV.schema
-        assert cursor.catalog
+        # The execution context names no catalog for awsdatacatalog.
+        assert cursor.catalog is None
         assert cursor.query_id
         assert cursor.query
         assert cursor.statement_type == AthenaQueryExecution.STATEMENT_TYPE_DML
@@ -376,13 +377,16 @@ class TestCursor:
         schema = "this_schema"
 
         def execution(catalog):
+            context = {"Database": schema}
+            if catalog is not None:
+                context["Catalog"] = catalog
             return AthenaQueryExecution(
                 {
                     "QueryExecution": {
                         "QueryExecutionId": f"query_id_{catalog}",
                         "Query": query,
                         "StatementType": AthenaQueryExecution.STATEMENT_TYPE_DML,
-                        "QueryExecutionContext": {"Database": schema, "Catalog": catalog},
+                        "QueryExecutionContext": context,
                         "Status": {
                             "State": AthenaQueryExecution.STATE_SUCCEEDED,
                             "CompletionDateTime": datetime.now(UTC),
@@ -406,6 +410,12 @@ class TestCursor:
                 cursor._find_previous_query_id(query, None, cache_size=100)
                 == "query_id_awsdatacatalog"
             )
+        # GH-1604: a context without a catalog is AwsDataCatalog, as in Athena.
+        with patch.object(Cursor, "_list_query_executions", return_value=(None, [execution(None)])):
+            cursor._catalog_name = "AwsDataCatalog"
+            assert cursor._find_previous_query_id(query, None, cache_size=100) == "query_id_None"
+            cursor._catalog_name = "other_catalog"
+            assert cursor._find_previous_query_id(query, None, cache_size=100) is None
 
     def test_cache_search_stops_at_expired_execution(self):
         query = "SELECT * FROM one_row"
@@ -658,6 +668,28 @@ class TestCursor:
         finally:
             connection.close()
         assert started_queries(requests) == [expected]
+
+    @pytest.mark.parametrize(
+        ("catalog_name", "context"),
+        [
+            ("awsdatacatalog", {"Database": "this_schema"}),
+            ("AwsDataCatalog", {"Database": "this_schema"}),
+            ("other_catalog", {"Database": "this_schema", "Catalog": "other_catalog"}),
+        ],
+    )
+    def test_execution_context_names_catalog_other_than_default(self, catalog_name, context):
+        # GH-1604: with AwsDataCatalog named in the context, Athena stores a run
+        # of spaces in a Hive DDL string literal as one space.
+        connection = placeholder_connection(catalog_name=catalog_name, schema_name="this_schema")
+        try:
+            with (
+                answered_requests(connection.client) as requests,
+                pytest.raises(OperationalError),
+            ):
+                connection.cursor().execute("SELECT 1")
+        finally:
+            connection.close()
+        assert dict(requests)["StartQueryExecution"]["QueryExecutionContext"] == context
 
     def test_null_param(self, cursor):
         cursor.execute("SELECT %(param)s FROM one_row", {"param": None})

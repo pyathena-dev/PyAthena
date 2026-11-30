@@ -149,7 +149,8 @@ class TestAsyncPandasCursor:
         query_execution = future.result()
 
         assert query_execution.database == ENV.schema
-        assert query_execution.catalog
+        # The execution context names no catalog for awsdatacatalog.
+        assert query_execution.catalog is None
         assert query_execution.query_id
         if async_pandas_cursor._unload:
             assert query_execution.query.startswith("UNLOAD")

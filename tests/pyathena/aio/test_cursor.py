@@ -123,7 +123,8 @@ class TestAioCursor:
         assert aio_cursor.rownumber == 1
         assert await aio_cursor.fetchone() is None
         assert aio_cursor.database == ENV.schema
-        assert aio_cursor.catalog
+        # The execution context names no catalog for awsdatacatalog.
+        assert aio_cursor.catalog is None
         assert aio_cursor.query_id
         assert aio_cursor.query
         assert aio_cursor.statement_type == AthenaQueryExecution.STATEMENT_TYPE_DML

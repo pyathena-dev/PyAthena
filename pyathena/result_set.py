@@ -477,7 +477,11 @@ class AthenaResultSet(CursorIterator):
 
     @property
     def catalog(self) -> str | None:
-        """The data catalog in the ``QueryExecutionContext`` of the query."""
+        """The data catalog in the ``QueryExecutionContext`` of the query.
+
+        None when the context names no catalog, as for a ``catalog_name`` of
+        ``awsdatacatalog``.
+        """
         if not self._query_execution:
             return None
         return self._query_execution.catalog
@@ -1435,7 +1439,11 @@ class WithResultSet:
 
     @property
     def catalog(self) -> str | None:
-        """The data catalog in the ``QueryExecutionContext`` of the query."""
+        """The data catalog in the ``QueryExecutionContext`` of the query.
+
+        None when the context names no catalog, as for a ``catalog_name`` of
+        ``awsdatacatalog``.
+        """
         if not self.result_set:
             return None
         return self.result_set.catalog

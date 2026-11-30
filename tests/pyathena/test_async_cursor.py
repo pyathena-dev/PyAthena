@@ -50,7 +50,8 @@ class TestAsyncCursor:
         query_execution = future.result()
 
         assert query_execution.database == ENV.schema
-        assert query_execution.catalog
+        # The execution context names no catalog for awsdatacatalog.
+        assert query_execution.catalog is None
         assert query_execution.query_id
         assert query_execution.query == query
         assert query_execution.statement_type == AthenaQueryExecution.STATEMENT_TYPE_DML

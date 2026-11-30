@@ -252,7 +252,10 @@ class Connection(Generic[ConnectionCursor]):
                 query result storage enabled.
             region_name: AWS region name. Uses default region if not specified.
             schema_name: Default database/schema name. Defaults to "default".
-            catalog_name: Data catalog name. Defaults to "awsdatacatalog".
+            catalog_name: Data catalog name. Defaults to "awsdatacatalog". A
+                query's execution context names it unless it is
+                ``awsdatacatalog`` (case-insensitive), the catalog that Athena
+                uses when the context names none.
             work_group: Athena workgroup name. Can substitute for s3_staging_dir
                 if workgroup has result location configured.
                 None uses the ``AWS_ATHENA_WORK_GROUP`` environment variable.
