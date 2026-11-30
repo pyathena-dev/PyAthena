@@ -939,6 +939,40 @@ class TestAthenaStatementCompiler:
             "\nFROM events_archive FOR VERSION AS OF 1"
         )
 
+    def test_time_travel_hint_of_dml_target_aliased_by_hook(self):
+        # A compiler hook that renders a DML target table with an alias. The
+        # hint keeps SQLAlchemy's placement after the target.
+        class AliasingHooks(SQLCompiler):
+            def visit_table(self, table, iscrud=False, **kw):
+                text = super().visit_table(table, iscrud=iscrud, **kw)
+                return f"{text} AS t" if iscrud else text
+
+        class HookedCompiler(self.dialect.statement_compiler, AliasingHooks):
+            pass
+
+        table = Table("events", MetaData(), Column("id", Integer))
+        statement = update(table).values(id=1).with_hint("FOR VERSION AS OF 1")
+        assert HookedCompiler(self.dialect, statement).string.startswith(
+            "UPDATE events AS t FOR VERSION AS OF 1 SET "
+        )
+
+    def test_time_travel_hint_precedes_generated_alias_of_hook(self):
+        # A compiler hook that renders every alias with a lower-case AS and a
+        # trailing comment, including the alias that SQLAlchemy generates.
+        class AliasSuffixHooks(SQLCompiler):
+            def get_render_as_alias_suffix(self, alias_name_text):
+                return f" as {alias_name_text} /* alias */"
+
+        class HookedCompiler(self.dialect.statement_compiler, AliasSuffixHooks):
+            pass
+
+        table = Table("events", MetaData(), Column("id", Integer))
+        other = Table("events", MetaData(), Column("id", Integer), schema="db")
+        statement = select(table.c.id, other.c.id).with_hint(table, "FOR VERSION AS OF 1")
+        assert HookedCompiler(self.dialect, statement).string.endswith(
+            "\nFROM events FOR VERSION AS OF 1 as events_1 /* alias */, db.events"
+        )
+
     def test_time_travel_hint_of_alias_applies_schema_translate_map(self):
         engine, calls = recording_engine()
         alias = Table("events", MetaData(schema="logical"), Column("id", Integer)).alias("a")
