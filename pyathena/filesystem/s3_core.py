@@ -1018,9 +1018,9 @@ class S3Core:
         read with GetObjectTagging, and the ``Tagging`` of ``params`` is
         ignored. REPLACE uses the values of ``params`` instead. With the COPY
         annotation directive (the default), the annotations are listed with
-        ListObjectAnnotations, unless the source is encrypted with SSE-C or
-        is in a directory bucket or an access point of one, which cannot have
-        annotations; an object there has no tags either. The requests that read the
+        ListObjectAnnotations, unless the source is encrypted with SSE-C. A
+        source in a directory bucket or an access point of one has neither
+        tags nor annotations, and neither request is sent. The requests that read the
         source receive ``RequestPayer``, and the source's expected bucket
         owner and SSE-C parameters (``ExpectedSourceBucketOwner`` and
         ``CopySourceSSECustomer*``) under their names in those requests.

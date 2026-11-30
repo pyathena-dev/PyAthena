@@ -5057,9 +5057,9 @@ class S3FileSystem(AbstractFileSystem):
         """Invalidate the cached listings that the creation or abort of a multipart upload changes.
 
         A delimited listing of a directory bucket, or of an access point of
-        one, includes the prefix of a multipart upload in progress, which its
-        creation adds and its abort removes, so the path and the directories
-        above it are invalidated.
+        one, includes the prefix of a multipart upload in progress, so its
+        creation can add a prefix and its abort can remove one; the path and
+        the directories above it are invalidated.
         The listings of a general purpose bucket do not show uploads.
 
         Args:
