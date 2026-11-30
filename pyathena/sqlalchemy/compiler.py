@@ -1410,15 +1410,13 @@ class AthenaDDLCompiler(DDLCompiler):
 
     @preparer.setter
     def preparer(self, value: IdentifierPreparer) -> None:
-        """Keep the preparer that quotes identifiers for the statement's parser.
+        """Keep the assigned preparer for a statement in ``_TRINO_STATEMENTS``.
 
-        ``Compiler.__init__`` assigns the dialect's DML preparer and then, for a
-        ``schema_translate_map``, a copy of the current preparer that renders
-        schema placeholders. A statement that Athena parses with Trino keeps
-        them, so its names and translated schemas use double quotes. Any other
-        statement keeps a DDL preparer and replaces any other preparer with
-        one, so its names and translated schemas use backticks and the DDL
-        reserved words.
+        Any other statement replaces a preparer that is not an
+        ``AthenaDDLIdentifierPreparer`` with one. ``Compiler.__init__`` assigns
+        the dialect's DML preparer and then, for a ``schema_translate_map``, a
+        copy of the current preparer that renders schema placeholders, so
+        translated schemas are quoted like the statement's other names.
 
         Args:
             value: The preparer to use.
