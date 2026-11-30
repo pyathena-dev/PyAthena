@@ -1284,8 +1284,9 @@ class AthenaStatementCompiler(SQLCompiler):
             # with what a subclass hook appended.
             and not (element is table and iscrud)
             # A hint that is not a string, unlike SQLAlchemy's annotation, is
-            # not read.
-            and isinstance(hint, str)
+            # not read. The type itself, not isinstance(), which a proxy can
+            # satisfy.
+            and issubclass(type(hint), str)
             and self._TIME_TRAVEL_HINT_PATTERN.match(hint.upper())
         ):
             try:
