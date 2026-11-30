@@ -1318,9 +1318,8 @@ class BaseCursor(metaclass=ABCMeta):
         Raises:
             ProgrammingError: If UNLOAD is enabled without a staging directory,
                 if the formatter rejects the query or its parameters, or if
-                the query is wrapped and the staging directory contains a
-                single quote, which Athena removes from the UNLOAD
-                destination.
+                the UNLOAD destination contains a single quote, which Athena
+                removes from it.
         """
         unload = getattr(self, "_unload", False)
         s3_staging_dir = (options.s3_staging_dir or self._s3_staging_dir) if unload else None

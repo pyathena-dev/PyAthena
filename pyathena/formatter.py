@@ -154,7 +154,10 @@ class Formatter(metaclass=ABCMeta):
               compression are written with ``trino_string_literal()``, so the
               statement must not be formatted again: a ``%`` in them is kept
               as written.
-            - S3 location where results will be stored (None if not SELECT/WITH)
+            - S3 location where results will be stored (None if not SELECT/WITH).
+              Athena (engine version 3) removes a single quote from the UNLOAD
+              destination, so with one in ``s3_staging_dir`` the results are
+              stored elsewhere.
 
         Example:
             >>> query = "SELECT * FROM sales WHERE year = 2023"

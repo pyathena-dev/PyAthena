@@ -738,10 +738,14 @@ def test_trino_quoted_identifier(value, expected):
 
 def test_wrap_unload_returns_the_destination_as_written():
     # The statement quotes the destination, and the reader gets it unquoted.
-    operation, location = Formatter.wrap_unload("SELECT 1", "s3://bucket/it's 100%/")
+    operation, location = Formatter.wrap_unload(
+        "SELECT 1", "s3://bucket/it's 100%/", format_="f'x", compression="c'x"
+    )
     assert re.fullmatch(r"s3://bucket/it's 100%/unload/\d{8}/[0-9a-f-]{36}/", location)
     suffix = location.removeprefix("s3://bucket/it's 100%/")
     assert f"TO 's3://bucket/it''s 100%/{suffix}'" in operation
+    assert "format = 'f''x'" in operation
+    assert "compression = 'c''x'" in operation
 
 
 @pytest.mark.parametrize(

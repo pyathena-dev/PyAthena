@@ -342,7 +342,9 @@ class AsyncPandasCursor(AsyncCursor):
             Tuple of (query_id, future) where future resolves to AthenaPandasResultSet.
 
         Raises:
-            ProgrammingError: If the cursor is closed.
+            ProgrammingError: If the cursor is closed, if the unload option is
+                used without ``s3_staging_dir``, or if a query is converted to
+                UNLOAD while ``s3_staging_dir`` contains a single quote.
         """
         self._ensure_open()
         options = ExecuteOptions.resolve(
