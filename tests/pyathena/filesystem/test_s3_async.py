@@ -5152,8 +5152,14 @@ class TestAioS3StreamedFile:
         await f.write(b"a")
         try:
             assert await asyncio.to_thread(started.wait, EVENT_TIMEOUT)
+
+            async def flush_and_check():
+                await f.flush(force=True)
+                # Closed by the flush, before the waiting close resumes.
+                return f.closed
+
             # Waits for part 1 before it submits the last byte.
-            flush = asyncio.ensure_future(f.flush(force=True))
+            flush = asyncio.ensure_future(flush_and_check())
             await asyncio.sleep(0.1)
             close = asyncio.ensure_future(f.close())
             await asyncio.sleep(0.1)
@@ -5166,7 +5172,7 @@ class TestAioS3StreamedFile:
                 with pytest.raises(asyncio.CancelledError):
                     await await_bounded(flush)
             else:
-                await await_bounded(flush)
+                assert await await_bounded(flush)
             await await_bounded(close)
         finally:
             release.set()
@@ -5203,7 +5209,8 @@ class TestAioS3StreamedFile:
             results = await await_bounded(asyncio.gather(flush, close, return_exceptions=True))
         finally:
             release.set()
-        assert [type(r) for r in results] == [PermissionError, PermissionError]
+        assert results[0] is results[1]
+        assert isinstance(results[0], PermissionError)
         assert f.closed
 
     @pytest.mark.parametrize("exit_", ["during the abort", "afterwards"])
@@ -5237,6 +5244,7 @@ class TestAioS3StreamedFile:
                 assert await asyncio.to_thread(aborting.wait, EVENT_TIMEOUT)
                 exit_task = asyncio.ensure_future(fail())
                 await asyncio.sleep(0.1)
+                assert not exit_task.done()
                 release.set()
             with pytest.raises(OSError, match="complete failed"):
                 await await_bounded(flush)
@@ -5359,6 +5367,44 @@ class TestAioS3StreamedFile:
             fs.core.complete_multipart_upload.assert_called_once()
 
     @pytest.mark.asyncio
+    async def test_close_waiting_for_write_cancelled_twice_keeps_first_message(self, fs):
+        # GH-1546: a close cancelled while it waits for a write in another
+        # task, and again while it aborts the upload, raises the first
+        # cancellation.
+        block_size = S3Core.MULTIPART_UPLOAD_MIN_PART_SIZE
+        started, release = threading.Event(), threading.Event()
+
+        def upload_part(**kwargs):
+            started.set()
+            release.wait(EVENT_TIMEOUT)
+            return S3MultipartUploadPart(kwargs["part_number"], {"ETag": '"e"'})
+
+        fs.core.upload_part = mock.MagicMock(side_effect=upload_part)
+        f = await fs.open_async("s3://bucket/key", "wb", block_size=block_size, max_workers=1)
+        await f.write(b"a" * block_size)
+        try:
+            assert await asyncio.to_thread(started.wait, EVENT_TIMEOUT)
+            # Waits for part 1 before it submits part 2.
+            write = asyncio.ensure_future(f.write(b"b" * block_size))
+            await asyncio.sleep(0.1)
+            close = asyncio.ensure_future(f.close())
+            await asyncio.sleep(0.1)
+            close.cancel("first")
+            await asyncio.sleep(0.1)
+            # The abort waits for part 1.
+            close.cancel("second")
+            await asyncio.sleep(0.1)
+            release.set()
+            with pytest.raises(asyncio.CancelledError) as e:
+                await await_bounded(close)
+            assert e.value.args == ("first",)
+            with pytest.raises(S3MultipartStateError):
+                await await_bounded(write)
+        finally:
+            release.set()
+        fs.core.abort_multipart_upload.assert_called_once()
+
+    @pytest.mark.asyncio
     async def test_write_cancelled_while_close_waits_for_it(self, fs):
         # GH-1546: a write cancelled while a close in another task waits for
         # it closes the file without committing it: the close, which then
@@ -5396,6 +5442,84 @@ class TestAioS3StreamedFile:
         fs.core.complete_multipart_upload.assert_not_called()
         fs.core.abort_multipart_upload.assert_called_once()
 
+    @pytest.mark.asyncio
+    async def test_close_runs_final_flush_through_flush(self, fs):
+        # GH-1546: close() runs the final flush through flush(force=True), as
+        # fsspec's close does, so that a subclass that overrides flush() takes
+        # part in it.
+        calls = []
+
+        class TrailerFile(AioS3StreamedFile):
+            async def flush(self, force=False):
+                if force:
+                    calls.append(force)
+                    await self.write(b"trailer")
+                await super().flush(force=force)
+
+        put = []
+        fs.core.put_object = mock.MagicMock(
+            side_effect=lambda path, body=None, **kwargs: put.append(body)
+        )
+        f = TrailerFile(fs, "bucket/key", "wb", block_size=S3Core.MULTIPART_UPLOAD_MIN_PART_SIZE)
+        await f.write(b"data")
+        await f.close()
+        assert calls == [True]
+        assert put == [b"datatrailer"]
+
+    def test_close_waiting_for_flush_interrupted_while_releasing(self):
+        # GH-1546: a close that waits for a write's flush, which an interrupt
+        # ends while it releases its record, ends once the event loop runs
+        # again, instead of waiting forever for that flush.
+        block_size = S3Core.MULTIPART_UPLOAD_MIN_PART_SIZE
+
+        def case(interrupt):
+            fs = AioS3FileSystem(client=mock_client(), skip_instance_cache=True)
+            core = fs._sync_fs.core
+            release = threading.Event()
+
+            def upload_part(**kwargs):
+                if kwargs["part_number"] == 1:
+                    release.wait(EVENT_TIMEOUT)
+                return S3MultipartUploadPart(kwargs["part_number"], {"ETag": '"e"'})
+
+            core.create_multipart_upload = mock.MagicMock(
+                return_value=S3MultipartUpload(
+                    {"Bucket": "bucket", "Key": "key", "UploadId": "uploadid"}
+                )
+            )
+            core.upload_part = mock.MagicMock(side_effect=upload_part)
+            core.complete_multipart_upload = mock.MagicMock()
+            core.abort_multipart_upload = mock.MagicMock()
+            core.operation_params = mock.MagicMock(side_effect=lambda method, params: dict(params))
+            loop = asyncio.new_event_loop()
+            try:
+                f = loop.run_until_complete(
+                    fs.open_async("s3://bucket/key", "wb", block_size=block_size, max_workers=1)
+                )
+                loop.run_until_complete(f.write(b"a" * block_size))
+                # Waits for part 1 before it submits part 2.
+                write = loop.create_task(f.write(b"b" * block_size))
+                close = loop.create_task(f.close())
+                loop.run_until_complete(asyncio.sleep(0.1))
+                assert not close.done()
+                release.set()
+                # An interrupt ends the event loop, and the task that it hits.
+                interrupt(loop.run_until_complete, write)
+                done, _ = loop.run_until_complete(asyncio.wait({close}, timeout=EVENT_TIMEOUT))
+                assert done
+                # The outcomes depend on where the interrupt hit; retrieved,
+                # since run_until_complete() never returns for a task that
+                # an interrupt ended.
+                assert write.done()
+                for task in (write, close):
+                    if not task.cancelled():
+                        task.exception()
+            finally:
+                release.set()
+                loop.close()
+
+        assert interrupt_each_opcode(AioS3StreamedFile._end_walk, case) > 0
+
     @pytest.mark.parametrize("other", ["close", "force flush", "flush"])
     @pytest.mark.asyncio
     async def test_flush_while_write_uploads(self, fs, other):
@@ -5429,9 +5553,13 @@ class TestAioS3StreamedFile:
             else:
                 task = asyncio.ensure_future(f.flush())
             await asyncio.sleep(0.1)
+            # A flush that is not final leaves the buffer to the write.
+            assert task.done() == (other == "flush")
             release.set()
             await await_bounded(write)
             await await_bounded(task)
+            if other != "flush":
+                fs.core.complete_multipart_upload.assert_called_once()
             await await_bounded(f.close())
         finally:
             release.set()
