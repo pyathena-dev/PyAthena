@@ -25,7 +25,7 @@ from pyathena.filesystem.s3_object import (
     S3PutObject,
 )
 from pyathena.filesystem.s3_path import S3Path
-from pyathena.filesystem.s3_retry import raise_if_stopped, stop_retries_on
+from pyathena.filesystem.s3_retry import raise_if_stopped, stop_retries_on, unstoppable_retries
 
 T = TypeVar("T")
 
@@ -564,9 +564,17 @@ class _S3WriteSession:
         """Block until another part may be submitted; see :meth:`ready`.
 
         The requests are checked again every second, in case the done callback
-        of one was stopped before it resolved the wait.
+        of one was stopped before it resolved the wait, and so are the
+        enclosing stop scopes, so that a stopped write does not wait for a
+        queued request to start only to refuse it.
+
+        Raises:
+            concurrent.futures.CancelledError: If an enclosing stop scope has
+                been stopped (see
+                :func:`~pyathena.filesystem.s3_retry.raise_if_stopped`).
         """
         while True:
+            raise_if_stopped(f"wait for the requests of the multipart upload to {self._path.uri}")
             waiter = self.ready()
             try:
                 waiter.result(_RECHECK_INTERVAL)
@@ -1036,6 +1044,11 @@ class _S3WriteSession:
     def _complete_parts(self) -> S3CompleteMultipartUpload:
         """Complete the upload once its part requests have settled.
 
+        A stop of an enclosing stop scope before the request raises instead
+        of sending it; once it has been sent, the request keeps its retries,
+        since a completion that fails would leave the upload to be aborted
+        with all of its parts.
+
         Returns:
             The result of the completion.
 
@@ -1047,6 +1060,9 @@ class _S3WriteSession:
         with self._lock:
             self._consume_finished()
             while self._requests and self._failure_summary is None:
+                # Also every second, so that a stopped write does not wait
+                # for a queued request to start only to refuse it.
+                raise_if_stopped(f"complete the multipart upload to {self._path.uri}")
                 self._changed.wait(_RECHECK_INTERVAL)
                 self._consume_finished()
             self._refuse_unless(_S3WriteState.COMPLETING, operation="commit")
@@ -1061,11 +1077,12 @@ class _S3WriteSession:
         # the caller to abort.
         raise_if_stopped(f"complete the multipart upload to {self._path.uri}")
         self._commit_attempts += 1
-        return self._request_core().complete_multipart_upload(
-            cast(S3MultipartUpload, self._upload),
-            parts,
-            **self._params("complete_multipart_upload"),
-        )
+        with unstoppable_retries():
+            return self._request_core().complete_multipart_upload(
+                cast(S3MultipartUpload, self._upload),
+                parts,
+                **self._params("complete_multipart_upload"),
+            )
 
     def _on_created(self, creation: Future[S3MultipartUpload]) -> None:
         """Consume the finished creation; the done callback of its future.

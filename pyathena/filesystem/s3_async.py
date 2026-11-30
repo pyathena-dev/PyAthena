@@ -18,7 +18,7 @@ import os
 import threading
 import warnings
 from collections.abc import Awaitable, Callable, Iterable
-from concurrent.futures import CancelledError, Future, wait
+from concurrent.futures import CancelledError, Future
 from io import BytesIO, UnsupportedOperation
 from typing import IO, TYPE_CHECKING, Any, ClassVar, NoReturn, cast
 
@@ -44,16 +44,14 @@ from pyathena.filesystem.s3 import (
 from pyathena.filesystem.s3_core import S3Core
 from pyathena.filesystem.s3_executor import ItemT, S3Executor, S3MapResult, S3ThreadPool, T
 from pyathena.filesystem.s3_object import (
-    S3CompleteMultipartUpload,
     S3DeleteResult,
     S3Metadata,
     S3MultipartUpload,
     S3Object,
-    S3ObjectType,
     S3ObjectVersion,
 )
 from pyathena.filesystem.s3_path import S3Path
-from pyathena.filesystem.s3_retry import retries_stopped, unstoppable_retries
+from pyathena.filesystem.s3_retry import retries_stopped
 from pyathena.filesystem.s3_writer import _S3WriteSession, _S3WriteState
 from pyathena.filesystem.util import create_in_thread, override
 
@@ -142,7 +140,8 @@ class _S3TransactionWrite:
     coroutine for the write includes the discard. The coroutine calls
     :meth:`cancel` once the cancellation has been raised, which drops the
     file from the transaction also when the write had ended before it was
-    stopped, and then discards it.
+    stopped, and then attempts to discard it, unless the filesystem refuses
+    to schedule the discard.
 
     Args:
         fs: The filesystem, which is in a transaction.
@@ -557,13 +556,18 @@ class AioS3FileSystem(AsyncFileSystem):
     async def _write_in_transaction(self, write: Callable[[Callable[..., S3File]], None]) -> None:
         """Run a write of a file of this filesystem's transaction in a thread of the filesystem.
 
-        A cancellation keeps the file out of the transaction, which would
-        otherwise commit it, and discards it: a write whose last part was
-        running when it was cancelled has nothing left that its stop would
-        skip. A write that the cancellation stops discards its file before
-        it ends, which the cancellation waits for; the file of a write that
-        ended before is discarded in a thread of the filesystem without
-        being waited for. See :class:`_S3TransactionWrite`.
+        A cancellation, or an interrupt such as ``KeyboardInterrupt`` raised
+        in the waiting task, keeps the file out of the transaction, which
+        would otherwise commit it, and attempts to discard it: a write whose
+        last part was running when it was cancelled has no later part for its
+        stop to skip. A write that the cancellation stops attempts to
+        discard its file before it ends, which a first cancellation waits
+        for; a repeated one ends that wait. The discard of the file of a
+        write that ended before is attempted in a thread of the filesystem
+        without being waited for; if scheduling it raises ``RuntimeError``,
+        such as when the thread pool of the filesystem has been shut down,
+        the error is logged and no other discard is attempted, with the file
+        out of the transaction. See :class:`_S3TransactionWrite`.
 
         Args:
             write: The write, which opens its file with the callable that it
@@ -572,9 +576,19 @@ class AioS3FileSystem(AsyncFileSystem):
         transaction_write = _S3TransactionWrite(self, write)
         try:
             await self._thread_pool.run(transaction_write.run)
-        except asyncio.CancelledError:
+        except BaseException as e:
+            if isinstance(e, Exception):
+                # An error of the write itself.
+                raise
+            # A cancellation, or an interrupt such as KeyboardInterrupt,
+            # which stops the write as a cancellation does.
             if transaction_write.cancel():
-                self._thread_pool.submit(transaction_write.discard)
+                try:
+                    self._thread_pool.submit(transaction_write.discard)
+                except RuntimeError:
+                    # Logged instead of raised, so that the cancellation or
+                    # the interrupt is raised.
+                    _logger.exception("Failed to schedule the discard of a stopped write.")
             raise
 
     async def _put_file(
@@ -1414,10 +1428,10 @@ class AioS3FileSystem(AsyncFileSystem):
         on_error=None,
         **kwargs,
     ) -> None:
-        """Copy an S3 object, using async parallel multipart upload for large files.
+        """Copy an S3 object, as :meth:`S3FileSystem.cp_file` does, in a thread of the filesystem.
 
-        A directory ``path1``, which recursive ``copy()`` passes along with
-        the files under it, is skipped.
+        See :meth:`_copy_file`. A directory ``path1``, which recursive
+        ``copy()`` passes along with the files under it, is skipped.
 
         Args:
             path1: Source S3 path (s3://bucket/key), or an ``S3Path``, as
@@ -1442,6 +1456,20 @@ class AioS3FileSystem(AsyncFileSystem):
     async def _copy_file(self, path1: str | S3Path, path2: str | S3Path, **kwargs) -> bool:
         """Copy an S3 object as :meth:`_cp_file` does.
 
+        Runs :meth:`S3FileSystem._copy_file` in a thread of the filesystem,
+        which it holds for the whole copy, also for a multipart copy, whose
+        part copies run in the request pool of the internal
+        ``S3FileSystem``. A cancellation stops the copy as
+        :meth:`~pyathena.filesystem.s3_executor.S3Executor.run` stops a call:
+        a request that has not been sent is not sent, the running requests
+        make no further attempt, and a multipart upload whose completion has
+        not been sent is aborted; a completion that has been sent keeps its
+        retries, and once the upload has completed, every annotation is
+        still attempted. The cancellation is raised once the copy
+        has ended, which then invalidates the cached entries of the
+        destination; a repeated cancellation stops that wait, and the copy
+        ends in the thread.
+
         Args:
             path1: Source S3 path (s3://bucket/key), or an ``S3Path``.
             path2: Destination S3 path (s3://bucket/key), or an ``S3Path``.
@@ -1454,189 +1482,7 @@ class AioS3FileSystem(AsyncFileSystem):
         Raises:
             ValueError: If trying to copy to a versioned file or copy buckets.
         """
-        # Parameters of the multipart copy, not of the S3 requests.
-        block_size = kwargs.pop("block_size", None)
-        max_workers = kwargs.pop("max_workers", None)
-        source = S3Path.of(path1)
-        destination = S3Path.of(path2)
-        if destination.version_id:
-            raise ValueError("Cannot copy to a versioned file.")
-        if not source.key or not destination.key:
-            raise ValueError("Cannot copy buckets.")
-
-        # See S3FileSystem._copy_file.
-        source_kwargs = self.core.copy_source_params(kwargs)
-        info1 = await self._thread_pool.run(self._sync_fs._info_entry, source, **source_kwargs)
-        if info1.get("type") == S3ObjectType.S3_OBJECT_TYPE_DIRECTORY:
-            # Recursive copy() passes the directories too; see
-            # S3FileSystem.cp_file.
-            return False
-        size1 = info1.get("size", 0)
-        try:
-            # See S3FileSystem._copy_file.
-            with self._evicting_stale(source, other_bucket=destination.bucket):
-                if size1 <= self.core.MULTIPART_UPLOAD_MAX_PART_SIZE:
-                    try:
-                        await self._thread_pool.run(
-                            self.core.copy_object, source, destination, **kwargs
-                        )
-                        return True
-                    except OSError as e:
-                        if not await self._thread_pool.run(
-                            self._sync_fs._copy_source_outgrown, e, source, source_kwargs
-                        ):
-                            raise
-                await self._copy_object_with_multipart_upload(
-                    source,
-                    destination,
-                    max_workers=max_workers,
-                    block_size=block_size,
-                    **kwargs,
-                )
-        finally:
-            # See S3FileSystem._copy_file.
-            self._sync_fs._invalidate(destination)
-        return True
-
-    async def _copy_object_with_multipart_upload(
-        self,
-        source: S3Path,
-        destination: S3Path,
-        max_workers: int | None = None,
-        block_size: int | None = None,
-        **kwargs,
-    ) -> None:
-        """Copy an object with a multipart upload of its byte ranges.
-
-        See :meth:`S3FileSystem._copy_object_with_multipart_upload`. The part
-        copies run in the request pool of the internal ``S3FileSystem``, which
-        bounds the requests of all its copies and files together, with at most
-        ``max_workers`` of them in flight; each one is sent once an earlier
-        one has finished, and the upload is completed once all of them have.
-        The annotation copies then run in parallel, at most ``max_workers``
-        at once, in the same pool, and a failure or a cancellation stops them
-        as :meth:`~pyathena.filesystem.s3_executor.S3Executor.map_async` does.
-        On a cancellation, the requests that have not started, including the
-        completion, are cancelled, the running ones are waited for in a thread
-        of the filesystem, the upload is aborted if it was created and has not
-        completed, and the cancellation is re-raised. On a failure or
-        cancellation, the running part copies make no further attempt. This
-        also holds when the shutdown of the event loop, such as at the end of
-        ``asyncio.run()``, cancels the copy, also after its cleanup has
-        started. A repeated cancellation returns without stopping
-        this cleanup. A failed abort is logged with the upload ID.
-
-        Args:
-            source: Source S3 path, with the version ID to copy, if any.
-            destination: Destination S3 path.
-            max_workers: Maximum number of parallel requests.
-            block_size: Size in bytes of the copied ranges.
-            **kwargs: The CopyObject parameters of the copy; each request
-                receives those that it accepts.
-
-        Raises:
-            ValueError: If ``block_size`` is out of the part size limits, a
-                directive has an invalid value, or HeadObject reports no
-                size.
-        """
-        max_workers = max_workers if max_workers else self._sync_fs.max_workers
-        plan = await self._thread_pool.run(
-            self.core.plan_multipart_copy, source, destination, block_size, **kwargs
-        )
-        # See S3FileSystem._copy_object_with_multipart_upload.
-        core = self.core.with_request_kwargs(plan.request_kwargs)
-        if plan.fits_single_request:
-            await self._thread_pool.run(core.copy_object, plan.source, plan.destination, **kwargs)
-            return
-
-        # The requests run in the request pool, not as tasks, which the
-        # shutdown of the event loop would cancel while the requests keep
-        # running. The completion and the abort, which wait for them, run in
-        # the threads of the filesystem.
-        session = _S3WriteSession(
-            core,
-            plan.destination,
-            self._sync_fs._create_executor(max_workers=max_workers),
-            block_size=block_size if block_size else self.core.MULTIPART_UPLOAD_MAX_PART_SIZE,
-            max_workers=max_workers,
-            prepared_params={
-                "create_multipart_upload": plan.create_params,
-                "upload_part_copy": plan.part_params,
-                "complete_multipart_upload": plan.complete_params,
-                "abort_multipart_upload": plan.abort_params,
-            },
-        )
-        # Created before it is scheduled, so that an interrupt while it is
-        # being scheduled still lets the cleanup cancel it or wait for it.
-        completion: Future[S3CompleteMultipartUpload] = Future()
-
-        def _abort() -> None:
-            """Abort the upload, if any, once its requests have ended.
-
-            Runs in a thread of the filesystem, so that neither a repeated
-            cancellation nor the shutdown of the event loop stops it. See
-            :meth:`_S3WriteSession.abort`. A failure is logged instead of
-            raised, so that the error that made the copy fail is raised.
-            """
-            if not completion.cancelled():
-                # A completion that has started runs to its end, and the
-                # upload is aborted only if it failed.
-                wait([completion])
-            try:
-                session.abort()
-            except Exception:
-                upload = cast(S3MultipartUpload, session.upload)
-                _logger.exception(
-                    f"Failed to abort multipart upload {upload.upload_id} "
-                    f"to s3://{upload.bucket}/{upload.key}."
-                )
-
-        try:
-            session.start()
-            for part_number, range_ in enumerate(plan.ranges, 1):
-                # A cancellation of this task cancels only its wait.
-                await asyncio.wrap_future(session.ready())
-                session.submit_copy(part_number, plan.source, range_)
-            # Here, not in the thread of the completion, so that a failed
-            # part stops the others at once.
-            await asyncio.wrap_future(session.settled())
-            # Reserved before it is queued, so that a cancellation of this
-            # task can still cancel a completion that has not started.
-            session.begin_complete()
-            self._thread_pool.submit_to(completion, session.complete)
-            # A cancellation of this task leaves the completion to the
-            # cleanup, which waits for a started completion.
-            completed = await self._thread_pool.wait_shielded(completion)
-        except BaseException:
-            # Also on cancellation, as S3FileSystem._copy_object_with_multipart_upload
-            # does on an interrupt. A completion that never runs, as it has
-            # not started or was never scheduled, gives back its reservation.
-            if completion.cancel():
-                session.withdraw_complete()
-            # Here, so that the creation and the running parts stop even
-            # while they hold every thread that the cleanup waits for.
-            session.begin_abort()
-            # A repeated cancellation of this task returns without stopping
-            # the cleanup.
-            await self._thread_pool.run_shielded(_abort)
-            raise
-
-        # At most max_workers copies at once in the request pool. The
-        # destination is committed, so, as in S3FileSystem, an enclosing stop
-        # scope does not stop its annotation copies.
-        with unstoppable_retries():
-            await self._map_async(
-                lambda name: core.copy_object_annotation(
-                    name,
-                    plan.source,
-                    plan.destination,
-                    completed.version_id,
-                    completed.etag,
-                    **kwargs,
-                ),
-                plan.annotations,
-                max_workers=max_workers,
-            )
+        return await self._thread_pool.run(self._sync_fs._copy_file, path1, path2, **kwargs)
 
     async def _find(
         self,

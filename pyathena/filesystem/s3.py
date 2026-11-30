@@ -37,7 +37,7 @@ from fsspec.spec import AbstractBufferedFile
 from fsspec.utils import check_contained, isfilelike, other_paths, stringify_path, tokenize
 
 from pyathena.filesystem.s3_cache import S3ListingCache
-from pyathena.filesystem.s3_core import S3Core
+from pyathena.filesystem.s3_core import S3Core, S3MultipartCopyPlan
 from pyathena.filesystem.s3_errors import S3ClientError
 from pyathena.filesystem.s3_executor import (
     ItemT,
@@ -48,6 +48,7 @@ from pyathena.filesystem.s3_executor import (
     _S3PoolScope,
 )
 from pyathena.filesystem.s3_object import (
+    S3CompleteMultipartUpload,
     S3DeleteBatch,
     S3DeleteResult,
     S3Metadata,
@@ -3670,6 +3671,8 @@ class S3FileSystem(AbstractFileSystem):
         if not source.key or not destination.key:
             raise ValueError("Cannot copy buckets.")
 
+        # A stopped copy sends nothing, also not the lookup of its source.
+        raise_if_stopped(f"copy {source.uri} to {destination.uri}")
         # The object that is copied, looked up with the parameters that
         # authorize the access to it, such as its customer-provided key.
         source_kwargs = self.core.copy_source_params(kwargs)
@@ -3724,6 +3727,8 @@ class S3FileSystem(AbstractFileSystem):
         """
         if S3ClientError.code_of(error) != "InvalidRequest":
             return False
+        # A stopped copy does not look the source up again.
+        raise_if_stopped(f"look up {source.uri} again")
         try:
             info = self._info_entry(source, refresh=True, **lookup_kwargs)
         except Exception:
@@ -3745,18 +3750,20 @@ class S3FileSystem(AbstractFileSystem):
         parts are copied in parallel with UploadPartCopy, ``max_workers`` at
         a time, each one sent once an earlier one has finished, and the
         annotations are copied onto the destination after the upload
-        completes. A failed part or completion aborts the upload, and so does
-        an interrupt, after the creation of the upload and the running part
-        copies, which then make no further attempt, have finished. A further
-        interrupt while the creation is waited for does not stop that wait,
-        and is raised once the upload is aborted; one while the part copies
-        are waited for or the upload is aborted stops the cleanup, and the
-        upload ID is logged. A failed annotation copy is
-        raised and leaves the destination in place. The annotations are
-        copied, retries included, also once an enclosing stop scope, such as
-        that of a batch operation, has been stopped, since the destination is
-        committed; until then, a stop sends no further part or completion
-        and the upload is aborted. If HeadObject reports a
+        completes (see :meth:`_copy_annotations`). Once the upload has been
+        created, the listings above it are invalidated, which show it in a
+        directory bucket. A failed part or completion aborts the upload, and
+        so does an interrupt, after the creation of the upload and the running
+        part copies, which then make no further attempt, have finished. A
+        further interrupt while the creation is waited for does not stop that
+        wait, and is raised once the upload is aborted; one while the part
+        copies are waited for or the upload is aborted stops the cleanup
+        without waiting for the part copies that still run, and the upload ID
+        is logged. A stop of an enclosing stop scope, such as that of a batch
+        operation, sends no further part or completion, and the upload is
+        aborted; a completion that has been sent keeps its retries, the
+        annotations of the destination that it commits are attempted, and
+        the stop is then raised. If HeadObject reports a
         size that fits in a single CopyObject request, the reported version is
         copied with CopyObject instead.
 
@@ -3774,6 +3781,8 @@ class S3FileSystem(AbstractFileSystem):
                 size.
         """
         max_workers = max_workers if max_workers else self.max_workers
+        # Its lookups are not sent by a stopped copy either.
+        raise_if_stopped(f"copy {source.uri} to {destination.uri}")
         plan = self.core.plan_multipart_copy(source, destination, block_size, **kwargs)
         # The requests of the plan are sent with its defaults, which already
         # applied the directives, instead of those of the core.
@@ -3785,9 +3794,12 @@ class S3FileSystem(AbstractFileSystem):
             raise_if_stopped(f"copy {plan.source.uri} to {plan.destination.uri}")
             core.copy_object(plan.source, plan.destination, **kwargs)
             return
-        with self._create_executor(max_workers=max_workers) as executor:
-            # The requests run on the executor, so that an interrupt lets the
-            # running ones finish and the upload be aborted.
+        # The requests run on the executor, so that an interrupt lets the
+        # running ones finish and the upload be aborted. It is shut down
+        # without another wait, since the completion or the abort has waited
+        # for its requests, unless a further interrupt stopped that wait.
+        executor = self._create_executor(max_workers=max_workers)
+        try:
             session = _S3WriteSession(
                 core,
                 plan.destination,
@@ -3803,6 +3815,10 @@ class S3FileSystem(AbstractFileSystem):
             )
             try:
                 session.start()
+                session.wait_ready()
+                # Raises the failure of the creation.
+                session.check()
+                self._invalidate_upload_listings(plan.destination)
                 for part_number, range_ in enumerate(plan.ranges, 1):
                     session.wait_ready()
                     session.submit_copy(part_number, plan.source, range_)
@@ -3826,10 +3842,56 @@ class S3FileSystem(AbstractFileSystem):
                         f"to s3://{upload.bucket}/{upload.key}."
                     )
                 raise
-        # The destination is committed, so its annotations are copied to the
-        # end also when an enclosing batch has stopped.
-        with unstoppable_retries():
-            for name in plan.annotations:
+        finally:
+            executor.shutdown(wait=False)
+        self._copy_annotations(core, plan, completed, max_workers, **kwargs)
+
+    def _copy_annotations(
+        self,
+        core: S3Core,
+        plan: S3MultipartCopyPlan,
+        completed: S3CompleteMultipartUpload,
+        max_workers: int,
+        **kwargs,
+    ) -> None:
+        """Copy the annotations of a committed multipart copy, then raise a stop of its scope.
+
+        The destination is committed, so every annotation is attempted, at
+        most ``max_workers`` at once in the request pool, each with its
+        retries, also after another has failed and once an enclosing stop
+        scope, such as that of a batch operation or of the cancellation of an
+        ``AioS3FileSystem`` coroutine, has been stopped. Once all of them
+        have ended, the first failure in the order of the annotations is
+        raised, with the other failures logged by name, or, if an enclosing
+        stop scope has been stopped, the stop, with the failures logged by
+        name; the stop is raised also when there is no annotation to copy.
+        An interrupt, such as
+        ``KeyboardInterrupt``, stops them as :meth:`S3Executor.map()
+        <pyathena.filesystem.s3_executor.S3Executor.map>` does and is raised,
+        with the failures logged by name.
+
+        Args:
+            core: The core that sends the requests of the copy, with the
+                defaults of its plan.
+            plan: The plan of the copy.
+            completed: The result of the completion of the upload.
+            max_workers: Maximum number of parallel requests.
+            **kwargs: The CopyObject parameters of the copy.
+
+        Raises:
+            BaseException: The first failure of an annotation copy.
+            concurrent.futures.CancelledError: If an enclosing stop scope has
+                been stopped.
+        """
+        failures: dict[str, BaseException] = {}
+
+        def copy_annotation(name: str) -> None:
+            """Copy an annotation, and record its failure.
+
+            Args:
+                name: The name of the annotation.
+            """
+            try:
                 core.copy_object_annotation(
                     name,
                     plan.source,
@@ -3838,6 +3900,49 @@ class S3FileSystem(AbstractFileSystem):
                     completed.etag,
                     **kwargs,
                 )
+            except BaseException as e:
+                failures[name] = e
+                raise
+
+        failure: BaseException | None = None
+        try:
+            if plan.annotations:
+                with unstoppable_retries():
+                    mapped = self._map(
+                        copy_annotation,
+                        plan.annotations,
+                        max_workers=max_workers,
+                        stop_on_failure=False,
+                    )
+                # Also those that did not run, such as those that a shut
+                # down pool refused.
+                for name, result in zip(plan.annotations, mapped.results, strict=True):
+                    if isinstance(result, BaseException):
+                        failures.setdefault(name, result)
+                # Not kept by this frame, which the traceback of the error
+                # keeps.
+                del mapped, result
+            # Also without annotations, so that a committed copy reports the
+            # stop whatever annotations its source has.
+            raise_if_stopped(f"finish the copy to {plan.destination.uri}, which is committed")
+            first = next((name for name in plan.annotations if name in failures), None)
+            if first is not None:
+                raise failures.pop(first)
+        except BaseException:
+            # Whatever is raised, the failures that are not are logged, in the
+            # order of the annotations.
+            for name in plan.annotations:
+                if (failure := failures.get(name)) is not None:
+                    _logger.error(
+                        f"Failed to copy annotation {name} of {plan.source.uri} "
+                        f"to {plan.destination.uri}.",
+                        exc_info=failure,
+                    )
+            raise
+        finally:
+            # Not kept by this frame, which the traceback of the error keeps.
+            failures.clear()
+            failure = None
 
     def pipe(self, path, value=None, batch_size=None, **kwargs) -> None:
         """Write bytes into one or more paths.

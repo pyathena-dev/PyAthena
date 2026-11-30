@@ -135,8 +135,8 @@ When a transfer fails, no further transfer starts, the retries of the running on
 and the error is raised once they have ended. A running multipart upload or copy sends
 no further part and is aborted instead of being completed, and a running download reads
 and writes no further block. A request already sent, such as the PutObject of a small
-object, runs to its end; a multipart copy that has been completed still copies its
-annotations. The transfers that ended before the failure stay done, and their number is
+object, runs to its end, and a CompleteMultipartUpload request that has been sent keeps
+its retries; a multipart copy that has been completed still attempts every annotation. The transfers that ended before the failure stay done, and their number is
 not bounded by `batch_size`. `mv` deletes the sources only once every copy has
 succeeded. `on_error` of `cat`, `cat_ranges`, and `cp` keeps its fsspec meaning; with
 `on_error="omit"` or `"return"` of `cat`, `"return"` of `cat_ranges`, or `"ignore"` of
@@ -357,18 +357,24 @@ replaced fails the copy and aborts its multipart upload. A `CopySourceIfMatch` o
 `CopySourceIfUnmodifiedSince` given as a keyword argument is sent instead. The tags are
 read and the annotations listed before anything is written; each annotation is read from
 the source and copied after the upload completes, so the destination exists without them until the last one is
-written. If an annotation fails to copy, the error is raised and the destination is
-kept. A failed part copy aborts the multipart upload. So does an interrupt, or the
+written. Once the upload has completed, every annotation is attempted, at most
+`max_workers` at once, also after another has failed, and the first failure in the order of the annotations is raised once all of them have
+ended; the destination is kept. A stop of an enclosing batch, or the cancellation of an
+`AioS3FileSystem` copy, that reaches a copy whose upload has completed is raised once its
+annotations, if any, have ended, with their failures logged by name; an interrupt, such as Ctrl+C, stops the annotation
+copies that have not started and is raised with the failures logged. A failed part
+copy aborts the multipart upload. So does a stop of an enclosing batch, or the
 cancellation of an `AioS3FileSystem` copy, including one by the shutdown of the event
-loop at the end of `asyncio.run()`, unless the upload has already completed. A
-CreateMultipartUpload request and the part copies in flight finish first, without a
-further attempt. The CompleteMultipartUpload request of an `AioS3FileSystem` copy
-also finishes first, with its retries; the requests of an `AioS3FileSystem` copy that
-have not started are cancelled. A further interrupt
-while the CreateMultipartUpload request is waited for does not stop that wait, and it is
-raised once the upload is aborted. One while the part
-copies are waited for or the upload is aborted stops the cleanup, and the upload ID is
-logged.
+loop at the end of `asyncio.run()`, unless the CompleteMultipartUpload request has been
+sent, and so does an interrupt of the thread that runs the copy, such as Ctrl+C, also
+during that request or its retries, unless S3 has already completed the upload, which
+then stays committed without its annotations. A CreateMultipartUpload request and the part copies
+in flight finish first, without a further attempt, and the requests that have not been
+sent are not sent. A CompleteMultipartUpload request that has been sent when a stop or
+a cancellation arrives finishes first, with its retries, as the commit of a file does. A further interrupt while the CreateMultipartUpload request
+is waited for does not stop that wait, and it is raised once the upload is aborted. One
+while the part copies are waited for or the upload is aborted stops the cleanup without
+waiting for the part copies that still run, and the upload ID is logged.
 
 Every method of the filesystems also accepts paths as `os.PathLike` objects, such as
 `pathlib.PurePosixPath("YOUR_S3_BUCKET/dir/key")`, and uses them as their strings.
