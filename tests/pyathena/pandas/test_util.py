@@ -1056,15 +1056,31 @@ def test_to_sql_without_repair_table_writes_any_partition_value():
     assert not [query for query in queries if query.startswith("ALTER")]
 
 
-def test_to_sql_partition_value_and_prefix_share_text():
-    df = pd.DataFrame({"col": np.int64([1]), "p": pd.array([0.1], dtype="Float32")})
+class _WestStr(str):
+    def __format__(self, format_spec):
+        return "west"
+
+
+class _EastKey:
+    def __format__(self, format_spec):
+        return _WestStr("east")
+
+
+@pytest.mark.parametrize(
+    ("values", "text"),
+    [
+        # The f-string text of the float32 group key, which str() writes as 0.1.
+        (pd.array([0.1], dtype="Float32"), "0.10000000149011612"),
+        # The text that the key's __format__ returns, formatted once.
+        (pd.array([_EastKey()], dtype=object), "east"),
+    ],
+)
+def test_to_sql_partition_value_and_prefix_share_text(values, text):
+    df = pd.DataFrame({"col": np.int64([1]), "p": values})
     requests = []
     _record_to_sql(df, "existing", "default", requests, partitions=["p"], if_exists="append")
-    # The f-string text of the float32 group key, which str() writes as 0.1.
-    assert ("upload", "data/p=0.10000000149011612/") in requests
-    assert requests[-1][1].endswith(
-        "(`p` = '0.10000000149011612') LOCATION 's3://bucket/data/p=0.10000000149011612/'"
-    )
+    assert ("upload", f"data/p={text}/") in requests
+    assert requests[-1][1].endswith(f"(`p` = '{text}') LOCATION 's3://bucket/data/p={text}/'")
 
 
 def test_to_sql_partition_column_named_like_index_level():
@@ -1083,9 +1099,13 @@ def test_to_sql_partition_column_named_like_index_level():
 
 def test_to_sql_partitions_keep_groups_that_compare_equal():
     # pandas groups -0.0 apart from 0.0, and NaN is not a null in an Arrow array.
-    # The rows are not in key order, and the index is reset before the upload.
+    # The rows are not in key order, and the index, whose labels are not
+    # positions, is reset before the upload.
     values = pa.array([float("nan"), 0.0, -0.0])
-    df = pd.DataFrame({"col": np.int64([1, 2, 3]), "p": pd.arrays.ArrowExtensionArray(values)})
+    df = pd.DataFrame(
+        {"col": np.int64([1, 2, 3]), "p": pd.arrays.ArrowExtensionArray(values)},
+        index=pd.Index([2, 0, 1]),
+    )
     requests, rows = [], []
     _record_to_sql(
         df, "existing", "default", requests, rows, partitions=["p"], if_exists="append", index=True
