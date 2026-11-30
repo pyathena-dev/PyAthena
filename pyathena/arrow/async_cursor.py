@@ -110,8 +110,8 @@ class AsyncArrowCursor(AsyncCursor):
             s3_filesystem_kwargs: Keyword arguments for the pyarrow ``S3FileSystem``
                 that reads the results, such as ``endpoint_override``, ``scheme``,
                 ``proxy_options`` or ``tls_ca_file_path``. They take precedence over
-                ``connect_timeout`` and ``request_timeout``; the region and the
-                credentials come from the connection.
+                ``connect_timeout`` and ``request_timeout``; the region, access key,
+                secret key, and session token come from the connection.
             **kwargs: Additional connection parameters.
 
         Example:
@@ -141,7 +141,9 @@ class AsyncArrowCursor(AsyncCursor):
         self._unload = unload
         self._connect_timeout = connect_timeout
         self._request_timeout = request_timeout
-        self._s3_filesystem_kwargs = s3_filesystem_kwargs
+        self._s3_filesystem_kwargs = (
+            dict(s3_filesystem_kwargs) if s3_filesystem_kwargs is not None else None
+        )
 
     @staticmethod
     @override

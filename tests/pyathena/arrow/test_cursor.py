@@ -979,6 +979,32 @@ class TestArrowCursor:
         assert arrow_cursor.fetchall() == [(1, datetime(2017, 1, 1, 1, 2, 3).time())]
         assert arrow_cursor.as_arrow().column_names == ["a\nb", "a\nb"]
 
+    def test_s3_filesystem_kwargs_copied(self):
+        """The cursor keeps a copy of ``s3_filesystem_kwargs``, not the caller's dict.
+
+        No AWS calls; the query and its result set are mocked.
+        """
+        s3_filesystem_kwargs = {"scheme": "http"}
+        cursor = ArrowCursor(
+            connection=MagicMock(),
+            converter=MagicMock(),
+            formatter=MagicMock(),
+            retry_config=RetryConfig(),
+            s3_filesystem_kwargs=s3_filesystem_kwargs,
+        )
+        s3_filesystem_kwargs["scheme"] = "https"
+        with (
+            patch.object(ArrowCursor, "_execute", return_value="query_id"),
+            patch.object(
+                ArrowCursor,
+                "_poll",
+                return_value=MagicMock(state=AthenaQueryExecution.STATE_SUCCEEDED),
+            ),
+            patch("pyathena.arrow.cursor.AthenaArrowResultSet") as result_set_class,
+        ):
+            cursor.execute("SELECT 1")
+        assert result_set_class.call_args.kwargs["s3_filesystem_kwargs"] == {"scheme": "http"}
+
     @pytest.mark.parametrize(
         "execute_kwargs",
         [

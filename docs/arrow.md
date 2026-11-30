@@ -302,8 +302,8 @@ use the connection's boto3 client and its botocore configuration.
 `s3_filesystem_kwargs` passes keyword arguments to the [`pyarrow.fs.S3FileSystem`](https://arrow.apache.org/docs/python/generated/pyarrow.fs.S3FileSystem.html) that reads the result files.
 Give it to the cursor, in `cursor_kwargs`, or to `execute()`, where it replaces the cursor's value.
 Its keys take precedence over `connect_timeout` and `request_timeout`.
-The region and the credentials come from the connection; `region`, `access_key`, `secret_key`, or `session_token` in `s3_filesystem_kwargs` raises `TypeError`.
-PyArrow reports other invalid arguments when the filesystem is created, before the result set reads the results.
+The region, access key, secret key, and session token come from the connection; `region`, `access_key`, `secret_key`, or `session_token` in `s3_filesystem_kwargs` raises `TypeError`.
+PyArrow reports other invalid arguments, such as `role_arn` with the connection's keys, when the filesystem is created, after the query has run and before the result set reads the results.
 
 The filesystem does not use the connection's `verify`, `use_ssl`, `s3_config`, or S3 endpoint settings.
 These keyword arguments of `S3FileSystem` set the same things:
@@ -315,7 +315,7 @@ These keyword arguments of `S3FileSystem` set the same things:
 | S3 endpoint, such as `AWS_ENDPOINT_URL_S3` | `"endpoint_override": "host:port"` |
 | Proxies in `s3_config` | `"proxy_options": "http://proxy.example.com:3128"` |
 
-`verify=False` has no equivalent in `S3FileSystem`.
+`verify=False` has no equivalent in `S3FileSystem`, and Arrow notes that `tls_ca_file_path` may be ignored on Windows and macOS.
 
 ```python
 from pyathena import connect
@@ -336,6 +336,7 @@ cursor = connect(
 ```
 
 With SQLAlchemy, pass it in `connect_args={"cursor_kwargs": {"s3_filesystem_kwargs": {...}}}`.
+These `cursor_kwargs` replace those that the dialect sets from the URL, so include `"unload": True` in them for an `unload=true` URL.
 
 (async-arrow-cursor)=
 

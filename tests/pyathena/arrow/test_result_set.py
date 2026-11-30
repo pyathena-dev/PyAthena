@@ -171,6 +171,26 @@ class TestAthenaArrowResultSet:
                 s3_filesystem_kwargs={"unknown_option": 1},
             )
 
+    @pytest.mark.usefixtures("offline_aws_config")
+    def test_failed_query_keeps_its_state(self):
+        """The result set of a failed query creates no S3 filesystem, so it keeps its state.
+
+        No AWS calls; nothing is read for a failed query.
+        """
+        with placeholder_connection() as connection:
+            result_set = AthenaArrowResultSet(
+                connection=connection,
+                converter=DefaultArrowTypeConverter(),
+                query_execution=MagicMock(
+                    state=AthenaQueryExecution.STATE_FAILED,
+                    output_location="s3://bucket/query.csv",
+                ),
+                arraysize=1,
+                retry_config=RetryConfig(),
+                s3_filesystem_kwargs={"unknown_option": 1},
+            )
+        assert result_set.state == AthenaQueryExecution.STATE_FAILED
+
 
 class TestAthenaArrowResultSetMetadataReader:
     @pytest.mark.parametrize(

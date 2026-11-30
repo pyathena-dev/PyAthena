@@ -281,9 +281,11 @@ class AthenaArrowResultSet(AthenaResultSet):
             s3_filesystem_kwargs=s3_filesystem_kwargs,
         )
         self._metadata_reader = reader
-        self._fs = reader.filesystem
-        self._load_metadata()
         succeeded = self.state == AthenaQueryExecution.STATE_SUCCEEDED
+        # Only a succeeded query reads result files, so an error creating the
+        # filesystem does not replace the state of a failed one.
+        self._fs: Any = reader.filesystem if succeeded else None
+        self._load_metadata()
         # The UNLOAD output location that the reader found, given or derived.
         self._unload_location = reader.unload_location
         if succeeded and self.output_location:
