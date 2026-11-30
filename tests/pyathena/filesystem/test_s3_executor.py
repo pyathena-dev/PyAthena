@@ -2227,16 +2227,19 @@ class TestS3Executor:
         release = threading.Event()
         both_started = threading.Barrier(2, timeout=EVENT_TIMEOUT)
         latch = _S3Batch._latch
-        # The future of the end of the batch, once the failure has stopped it.
+        # The future of the end of the batch, once a failure stops it.
         stopped = []
         ended = []
+        # The calls that have ended when the map raises.
+        raised = []
         waits = []
         pool = S3ThreadPool(2)
         scope = _S3PoolScope(pool, 2)
 
         def watched_latch(self, error):
-            latch(self, error)
+            # Before the failure wakes the map.
             stopped.append(self._ended)
+            latch(self, error)
 
         def call(i):
             both_started.wait()
@@ -2257,14 +2260,21 @@ class TestS3Executor:
                 release.set()
             return wait(futures, **kwargs)
 
+        def map_():
+            try:
+                return scope.map(call, range(2))
+            except KeyboardInterrupt:
+                raised.append(list(ended))
+                raise
+
         try:
             with (
                 mock.patch.object(_S3Batch, "_latch", watched_latch),
                 mock.patch("pyathena.filesystem.s3_executor.wait", interrupted_wait),
                 pytest.raises(KeyboardInterrupt) as info,
             ):
-                call_bounded(scope.map, call, range(2))
-            assert ended == [1]
+                call_bounded(map_)
+            assert raised == [[1]]
             assert isinstance(info.value.__context__, ValueError)
         finally:
             release.set()
@@ -2309,7 +2319,8 @@ class TestS3Executor:
             try:
                 await scope.map_async(call, range(2))
             except asyncio.CancelledError as e:
-                cancelled.append(e)
+                # The calls that have ended when the map raises.
+                cancelled.append((e, list(ended)))
                 raise
 
         try:
@@ -2319,8 +2330,9 @@ class TestS3Executor:
                 task.cancel()
                 with pytest.raises(asyncio.CancelledError):
                     await await_bounded(task)
-            assert ended == [1]
-            assert isinstance(cancelled[0].__context__, ValueError)
+            ((error, ended_when_raised),) = cancelled
+            assert ended_when_raised == [1]
+            assert isinstance(error.__context__, ValueError)
         finally:
             release.set()
             await asyncio.to_thread(shutdown_bounded, scope)
