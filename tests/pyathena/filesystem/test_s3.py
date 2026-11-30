@@ -435,8 +435,10 @@ class TestS3FileSystem:
             ("s3://bucket/d/key?versionId=null", None, "null", "bucket/d/key", "null"),
             # Without a reported version, the requested one is recorded.
             ("s3://bucket/d/key?versionId=v1", None, None, "bucket/d/key?versionId=v1", "v1"),
+            # The name comes from the request, the version from the response.
+            ("s3://bucket/d/key?versionId=v1", None, "v2", "bucket/d/key?versionId=v1", "v2"),
         ],
-        ids=["path-version", "version_id", "null-version", "unreported"],
+        ids=["path-version", "version_id", "null-version", "unreported", "reported-first"],
     )
     def test_info_names_an_explicit_version(self, path, version_id, reported, name, recorded):
         # GH-1529: info() names an explicitly requested version other than
@@ -10906,7 +10908,9 @@ class TestS3FileSystem:
         assert info.storage_class == S3StorageClass.S3_STORAGE_CLASS_STANDARD
         # GH-1529: the version that HeadObject reports, if the bucket is
         # versioned.
-        assert info.version_id == fs.core.head_object(s3_path).version_id
+        assert info.version_id == fs.core.client.head_object(
+            Bucket=s3_path.bucket, Key=s3_path.key
+        ).get("VersionId")
 
     def test_find(self, fs):
         dir_ = f"s3://{ENV.s3_staging_bucket}/{ENV.s3_staging_key}{ENV.schema}/filesystem/test_find"
