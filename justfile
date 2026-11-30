@@ -36,8 +36,9 @@ license-headers:
     uv run python scripts/check_license_headers.py
 
 # Run tests: just test (pyathena|offline|offline-sqla [min|latest|VERSION]|sqla|sqla-async)
+[positional-arguments]
 test target="help" *args:
-    @just _test-{{ if target =~ "^-" { "help" } else { target } }} {{args}}
+    @shift && just _test-{{ if target =~ "^-" { "help" } else { target } }} "$@"
 
 _test-help:
     @echo "Usage: just test <target>"
@@ -93,8 +94,14 @@ _test-offline:
 _test-offline-sqla version="min":
     #!/usr/bin/env bash
     set -euo pipefail
-    # The runs inside _offline read the packages from uv's cache.
-    unset UV_NO_CACHE
+    # The runs inside _offline read the packages from uv's cache, so a caller
+    # that disables the cache gets a temporary one for this recipe.
+    if [ -n "${UV_NO_CACHE:-}" ]; then
+      UV_CACHE_DIR=$(mktemp -d)
+      export UV_CACHE_DIR
+      trap 'rm -rf "$UV_CACHE_DIR"' EXIT
+      unset UV_NO_CACHE
+    fi
     resolve() {
       uv pip compile pyproject.toml --extra sqlalchemy --extra aiosqlalchemy \
         --resolution "$1" --no-deps --no-header --no-annotate --quiet \
