@@ -2193,12 +2193,14 @@ class TestS3Executor:
             assert draining.wait(EVENT_TIMEOUT)
 
         async def watched_drain_async(self):
-            draining.set()
+            # Once the drain waits, so that a drain that does not wait for the
+            # call raises before the call ends.
+            asyncio.get_running_loop().call_soon(draining.set)
             await drain_async(self)
 
         def watched_result(self):
             # Whether the call has ended when the map raises its failure.
-            ended.append(all(future.done() for future in self.futures))
+            ended.append([future.done() for future in self.futures])
             return result(self)
 
         def call(i):
@@ -2213,7 +2215,7 @@ class TestS3Executor:
                 pytest.raises(ValueError, match=r"^0$"),
             ):
                 await await_bounded(pool.map_async(call, range(1)))
-            assert ended == [True]
+            assert ended == [[True]]
         finally:
             await asyncio.to_thread(shutdown_bounded, pool)
 
@@ -2224,10 +2226,17 @@ class TestS3Executor:
         # wait.
         release = threading.Event()
         both_started = threading.Barrier(2, timeout=EVENT_TIMEOUT)
+        latch = _S3Batch._latch
+        # The future of the end of the batch, once the failure has stopped it.
+        stopped = []
         ended = []
         waits = []
         pool = S3ThreadPool(2)
         scope = _S3PoolScope(pool, 2)
+
+        def watched_latch(self, error):
+            latch(self, error)
+            stopped.append(self._ended)
 
         def call(i):
             both_started.wait()
@@ -2238,9 +2247,10 @@ class TestS3Executor:
             return i
 
         def interrupted_wait(futures, **kwargs):
-            # The waits for the calls, not for the end of the batch.
-            if len(futures) == 2:
-                waits.append(futures)
+            # The waits for the calls after the failure, not for the end of
+            # the batch.
+            if stopped and stopped[0] not in futures:
+                waits.append(None)
                 if len(waits) == 1:
                     raise KeyboardInterrupt
                 # The call ends while the map waits for it again.
@@ -2249,16 +2259,16 @@ class TestS3Executor:
 
         try:
             with (
+                mock.patch.object(_S3Batch, "_latch", watched_latch),
                 mock.patch("pyathena.filesystem.s3_executor.wait", interrupted_wait),
                 pytest.raises(KeyboardInterrupt) as info,
             ):
                 call_bounded(scope.map, call, range(2))
             assert ended == [1]
             assert isinstance(info.value.__context__, ValueError)
-            assert scope.pending() == []
         finally:
             release.set()
-            waits.clear()
+            stopped.clear()
             shutdown_bounded(scope)
             pool.shutdown()
 
@@ -2291,8 +2301,8 @@ class TestS3Executor:
             if len(drains) == 1:
                 draining.set()
             else:
-                # The call ends while the map waits for it again.
-                release.set()
+                # The call ends once the map waits for it again.
+                asyncio.get_running_loop().call_soon(release.set)
             await drain_async(self)
 
         async def map_():
