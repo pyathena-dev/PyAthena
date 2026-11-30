@@ -102,8 +102,11 @@ async def aio_spark_cursor(request, aws_test_schema):
         cursor_class=AioSparkCursor,
         **{**getattr(request, "param", {}), "work_group": ENV.spark_work_group},
     )
-    cursor = await AioSparkCursor.create(conn)
     try:
-        yield cursor
+        cursor = await AioSparkCursor.create(conn)
+        try:
+            yield cursor
+        finally:
+            await cursor.close()
     finally:
-        await cursor.close()
+        conn.close()
