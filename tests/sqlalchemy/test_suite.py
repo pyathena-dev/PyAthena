@@ -1276,6 +1276,20 @@ class CompoundSelectTest(_InsertFixtureRowsOnce, _CompoundSelectTest):
     pass
 
 
+if hasattr(sa_suite, "NameDenormalizeTest"):  # SQLAlchemy 2.1 and later
+
+    class NameDenormalizeTest(_InsertFixtureRowsOnce, sa_suite.NameDenormalizeTest):
+        @functools.wraps(sa_suite.NameDenormalizeTest.test_cols_driver_cols)
+        def test_cols_driver_cols(self, **kwargs):
+            # SQLAlchemy's variations also pass exclusion arguments. A core
+            # select maps the columns by position; the other statements read
+            # the names from the result, which Athena returns in lowercase,
+            # including quoted names.
+            if not kwargs["stmt_type"].core_select:
+                pytest.skip("Athena returns column names in lowercase.")
+            super().test_cols_driver_cols(**kwargs)
+
+
 if hasattr(sa_suite, "DeprecatedCompoundSelectTest"):
     # SQLAlchemy 2.1 removed this test class.
 

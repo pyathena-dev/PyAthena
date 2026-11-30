@@ -63,6 +63,7 @@ Choose coverage based on the affected behavior, including synchronous and asynch
 SQLAlchemy dialect changes require the relevant PyAthena dialect tests under `tests/pyathena/sqlalchemy/` as well as the SQLAlchemy compliance suite (`just test sqla`).
 Changes affecting async dialects also require the relevant tests under `tests/pyathena/aio/sqlalchemy/` and `just test sqla-async`.
 The PyAthena dialect tests are included in `just test pyathena`; they are not run by the two compliance-suite commands.
+`just test offline-sqla min` and `just test offline-sqla latest` run those dialect tests on the lowest and the highest SQLAlchemy release that PyAthena allows, without AWS.
 Exercise the regression on the version before the fix where practical, and record the before/after result.
 Documentation-only changes need documentation checks; changes limited to logic independent of AWS need appropriate tests for that logic.
 `just test offline` runs the tests that need no AWS without AWS credentials; the testing guide describes when a change also needs the AWS tests.
