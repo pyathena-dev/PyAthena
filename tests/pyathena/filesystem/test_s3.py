@@ -128,6 +128,7 @@ class TestS3FileSystem:
         fs.max_workers = 4
         fs._request_pool = S3ThreadPool(fs.max_workers)
         fs.default_block_size = S3FileSystem.DEFAULT_BLOCK_SIZE
+        fs.default_cache_type = "bytes"
         fs.allow_bucket_creation = False
         fs.allow_bucket_deletion = False
         fs.s3_additional_kwargs = {}
@@ -3403,6 +3404,65 @@ class TestS3FileSystem:
                 },
             ),
         ]
+
+    @pytest.mark.parametrize("create", ["open", "S3File"])
+    def test_file_takes_filesystem_defaults(self, create):
+        # GH-1454: a file takes the block size, cache type, max_workers, and
+        # s3_additional_kwargs of the filesystem for the arguments that are not
+        # given, whether open() or the class creates it. A file that the class
+        # created used constants, and its requests dropped the parameters of
+        # the filesystem other than the authorization ones.
+        fs = self._make_fs()
+        fs.default_block_size = 6 * 2**20
+        fs.default_cache_type = "readahead"
+        fs.max_workers = 3
+        fs.s3_additional_kwargs = {"ServerSideEncryption": "AES256", "StorageClass": "STANDARD"}
+        fs._info_entry = mock.MagicMock(
+            return_value=S3Object(
+                init={"ContentLength": 3, "ETag": '"e"'},
+                type=S3ObjectType.S3_OBJECT_TYPE_FILE,
+                bucket="bucket",
+                key="key",
+            )
+        )
+        requests = self._record_requests(fs)
+        open_file = fs.open if create == "open" else functools.partial(S3File, fs)
+
+        with open_file("s3://bucket/key", "rb") as f:
+            assert (f.blocksize, f.cache.name, f.max_workers) == (6 * 2**20, "readahead", 3)
+            assert f.s3_additional_kwargs == {**fs.s3_additional_kwargs, "IfMatch": '"e"'}
+            reopen, args = f.__reduce__()
+            # A reopened file has the same parameters.
+            with reopen(*args) as g:
+                assert g.s3_additional_kwargs == f.s3_additional_kwargs
+        with open_file(
+            "s3://bucket/key", "wb", s3_additional_kwargs={"StorageClass": "GLACIER_IR"}
+        ) as f:
+            f.write(b"x")
+
+        assert requests == [
+            (
+                "put_object",
+                {
+                    "Bucket": "bucket",
+                    "Key": "key",
+                    "Body": b"x",
+                    "ServerSideEncryption": "AES256",
+                    "StorageClass": "GLACIER_IR",
+                },
+            )
+        ]
+
+    def test_open_rejects_executor(self):
+        # GH-1454: open() takes no executor, since a file shuts its executor
+        # down when it closes, which would stop one that the caller shares.
+        fs = self._make_fs()
+        executor = S3ThreadPool(1)
+
+        with pytest.raises(TypeError):
+            fs.open("s3://bucket/key", "wb", executor=executor)
+        assert executor.submit(int).result(timeout=EVENT_TIMEOUT) == 0
+        executor.shutdown()
 
     @pytest.mark.parametrize("transaction", [False, True])
     def test_pipe_file_buffered_s3_parameters(self, transaction):
@@ -11332,6 +11392,11 @@ class TestS3File:
         fs._create_executor.side_effect = lambda max_workers: _S3PoolScope(
             fs._request_pool, max_workers
         )
+        # The defaults that the files take, as those of a filesystem
+        # created without arguments.
+        fs.default_block_size = S3FileSystem.DEFAULT_BLOCK_SIZE
+        fs.default_cache_type = "bytes"
+        fs.s3_additional_kwargs = {}
         return fs
 
     @staticmethod

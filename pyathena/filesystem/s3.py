@@ -3561,7 +3561,8 @@ class S3FileSystem(AbstractFileSystem):
             Whether a version is requested.
         """
         file_kwargs = file_kwargs or {}
-        # The request parameters of the file, as open() merges them.
+        # The request parameters of the file, as S3FileTarget.resolve() merges
+        # them.
         params = {
             **self.s3_additional_kwargs,
             **(file_kwargs.get("s3_additional_kwargs") or {}),
@@ -5328,32 +5329,18 @@ class S3FileSystem(AbstractFileSystem):
         cache_options: dict[Any, Any] | None = None,
         **kwargs,
     ) -> S3File:
-        if block_size is None:
-            block_size = self.default_block_size
-        if cache_type is None:
-            cache_type = self.default_cache_type
-        max_workers = kwargs.pop("max_workers", None)
-        if max_workers is None:
-            # None takes the default of the filesystem.
-            max_workers = self.max_workers
-        # The parameters of the call take precedence over those of the
-        # filesystem; the caller's dictionary is not modified.
-        s3_additional_kwargs = {
-            **self.s3_additional_kwargs,
-            **(kwargs.pop("s3_additional_kwargs", None) or {}),
-        }
-
+        # The file takes the defaults of the filesystem for the arguments
+        # that are None. It creates its own executor, which it shuts down when
+        # it closes, so that an executor given to open() raises TypeError.
         return S3File(
             self,
             path,
             mode,
-            max_workers=max_workers,
-            executor=self._create_executor(max_workers=max_workers),
+            executor=None,
             block_size=block_size,
             cache_type=cache_type,
             autocommit=autocommit,
             cache_options=cache_options,
-            s3_additional_kwargs=s3_additional_kwargs,
             **kwargs,
         )
 
@@ -5460,11 +5447,13 @@ class S3FileTarget:
                 the path if both are given. A version cannot be given, in
                 either form, for writing or appending.
             size: The size of the object to read, if known.
-            request_kwargs: The parameters of the S3 requests of the file. A
-                copy is kept. When reading, a non-empty ``VersionId`` among
-                them names the version to read, as ``version_id`` does, and
-                must match ``version_id`` and the version ID in the path if
-                they are given; the write requests drop it.
+            request_kwargs: The parameters of the S3 requests of the file,
+                which take precedence over the ``s3_additional_kwargs`` of
+                the filesystem; a merged copy is kept. When reading, a
+                non-empty ``VersionId`` among them names the version to read,
+                as ``version_id`` does, and must match ``version_id`` and the
+                version ID in the path if they are given; the write requests
+                drop it.
 
         Returns:
             The resolved target.
@@ -5484,8 +5473,9 @@ class S3FileTarget:
         if mode not in {"rb", "wb", "ab", "xb"}:
             # As fsspec's file initializer rejects it, but before the lookups.
             raise NotImplementedError("File mode not supported")
-        # A new dictionary, so that the caller's is not modified.
-        kwargs: dict[str, Any] = dict(request_kwargs or {})
+        # A new dictionary, so that neither the caller's nor the filesystem's
+        # is modified.
+        kwargs: dict[str, Any] = {**fs.s3_additional_kwargs, **(request_kwargs or {})}
         # The path as it is looked up: a path string as a string, and an
         # S3Path by its bucket, key and version.
         target = path
@@ -5708,8 +5698,8 @@ class S3File(AbstractBufferedFile):
         version_id: str | None = None,
         max_workers: int | None = None,
         executor: S3Executor | None = None,
-        block_size: int = S3FileSystem.DEFAULT_BLOCK_SIZE,
-        cache_type: str = "bytes",
+        block_size: int | None = None,
+        cache_type: str | None = None,
         autocommit: bool = True,
         cache_options: dict[Any, Any] | None = None,
         size: int | None = None,
@@ -5745,9 +5735,11 @@ class S3File(AbstractBufferedFile):
                 ``max_workers`` parts, including the part copies of an append,
                 in flight, waiting for one of them to finish before it submits
                 another. If None, the ``max_workers`` of the filesystem.
-            executor: The executor for parallel operations. If None, one on
-                the request pool of the filesystem (``fs._create_executor()``).
-            block_size: The block size for reads and writes. Must be between
+            executor: The executor for parallel operations, which the file
+                shuts down when it closes. If None, one on the request pool of
+                the filesystem (``fs._create_executor()``).
+            block_size: The block size for reads and writes. If None, the
+                ``default_block_size`` of the filesystem. Must be between
                 ``S3Core.MULTIPART_UPLOAD_MIN_PART_SIZE`` and
                 ``S3Core.MULTIPART_UPLOAD_MAX_PART_SIZE``, inclusive, unless
                 reading. A read with a block size that is not positive reads
@@ -5756,15 +5748,18 @@ class S3File(AbstractBufferedFile):
                 the ``"blockcache"``, ``"mmap"``, and ``"background"`` caches
                 need a positive block size.
             cache_type: The fsspec cache type for reads; see
-                ``S3FileSystem.__init__()``.
+                ``S3FileSystem.__init__()``. If None, the
+                ``default_cache_type`` of the filesystem.
             autocommit: Whether to commit the written data when the file is
                 closed. If False, :meth:`commit` must be called.
             cache_options: Options for the fsspec cache.
             size: The size of the object, if known. Passed to
                 ``fsspec.spec.AbstractBufferedFile``.
             s3_additional_kwargs: Additional parameters for the S3 requests of
-                the file, such as ``ContentType`` or ``RequestPayer``. Each
-                request receives those that its operation accepts.
+                the file, such as ``ContentType`` or ``RequestPayer``, which
+                take precedence over the ``s3_additional_kwargs`` of the
+                filesystem. Each request receives those that its operation
+                accepts.
             **kwargs: Additional parameters for the S3 requests of the file,
                 which take precedence over ``s3_additional_kwargs``.
 
@@ -5785,6 +5780,10 @@ class S3File(AbstractBufferedFile):
             max_workers = fs.max_workers
         if max_workers <= 0:
             raise ValueError("max_workers must be greater than 0")
+        if block_size is None:
+            block_size = fs.default_block_size
+        if cache_type is None:
+            cache_type = fs.default_cache_type
         # The process that opened the file; a forked child rejects it.
         self._pid = os.getpid()
         self.max_workers = max_workers
@@ -5890,7 +5889,9 @@ class S3File(AbstractBufferedFile):
         block size and parameters, and with the cache type as fsspec takes
         it from the cache, without the cache options: ``"none"`` for a cache
         that evaluates as false, such as a ``"bytes"`` cache that holds no
-        data yet.
+        data yet. The parameters of the file take precedence over the
+        ``s3_additional_kwargs`` of the filesystem that reopens it, as when it
+        was opened.
 
         Returns:
             The reopening function and its arguments.
