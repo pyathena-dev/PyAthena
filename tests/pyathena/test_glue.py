@@ -76,12 +76,12 @@ class TestGlueMetadataClient:
             finally:
                 cursor.execute(f"DROP TABLE IF EXISTS {schema}.{table}")
 
-    def test_keeps_going_after_a_request_it_rejects(self, cursor):
+    def test_keeps_going_after_a_request_it_rejects(self, offline_connection):
         # botocore rejects the request before sending it; Glue stays in use.
-        glue = cursor.connection._glue
+        glue = offline_connection._glue
 
         with pytest.raises(ParamValidationError):
-            glue.get_table(cursor.connection.catalog_name, None, "one_row")
+            glue.get_table(offline_connection.catalog_name, None, "one_row")
 
         assert glue.reachable
 

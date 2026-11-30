@@ -30,14 +30,16 @@ class TestAsyncCursor:
         result_set = future.result()
         assert len(result_set.fetchmany()) == 5
 
-    def test_arraysize_default(self, async_cursor):
-        assert async_cursor.arraysize == AthenaResultSet.DEFAULT_FETCH_SIZE
+    def test_arraysize_default(self, offline_connection):
+        with offline_connection.cursor(AsyncCursor) as async_cursor:
+            assert async_cursor.arraysize == AthenaResultSet.DEFAULT_FETCH_SIZE
 
-    def test_invalid_arraysize(self, async_cursor):
-        with pytest.raises(ProgrammingError):
-            async_cursor.arraysize = 10000
-        with pytest.raises(ProgrammingError):
-            async_cursor.arraysize = -1
+    def test_invalid_arraysize(self, offline_connection):
+        with offline_connection.cursor(AsyncCursor) as async_cursor:
+            with pytest.raises(ProgrammingError):
+                async_cursor.arraysize = 10000
+            with pytest.raises(ProgrammingError):
+                async_cursor.arraysize = -1
 
     def test_description(self, async_cursor):
         query_id, future = async_cursor.execute("SELECT 1 AS foobar FROM one_row")
@@ -179,8 +181,9 @@ class TestAsyncCursor:
         cursor.close()
         conn.close()
 
-    def test_closed(self, async_cursor):
+    def test_closed(self, offline_connection):
         """GH-1207: a closed cursor rejects operations."""
+        async_cursor = offline_connection.cursor(AsyncCursor)
         async_cursor.close()
 
         with pytest.raises(ProgrammingError):

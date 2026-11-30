@@ -77,14 +77,16 @@ class TestAsyncPandasCursor:
         result_set = future.result()
         assert len(result_set.fetchmany()) == 5
 
-    def test_arraysize_default(self, async_pandas_cursor):
-        assert async_pandas_cursor.arraysize == AthenaResultSet.DEFAULT_FETCH_SIZE
+    def test_arraysize_default(self, offline_connection):
+        with offline_connection.cursor(AsyncPandasCursor) as async_pandas_cursor:
+            assert async_pandas_cursor.arraysize == AthenaResultSet.DEFAULT_FETCH_SIZE
 
-    def test_invalid_arraysize(self, async_pandas_cursor):
-        async_pandas_cursor.arraysize = 10000
-        assert async_pandas_cursor.arraysize == 10000
-        with pytest.raises(ProgrammingError):
-            async_pandas_cursor.arraysize = -1
+    def test_invalid_arraysize(self, offline_connection):
+        with offline_connection.cursor(AsyncPandasCursor) as async_pandas_cursor:
+            async_pandas_cursor.arraysize = 10000
+            assert async_pandas_cursor.arraysize == 10000
+            with pytest.raises(ProgrammingError):
+                async_pandas_cursor.arraysize = -1
 
     @pytest.mark.parametrize(
         ("async_pandas_cursor", "parquet_engine", "chunksize"),
@@ -393,8 +395,9 @@ class TestAsyncPandasCursor:
         """GH-1281: description() reads only the metadata of a CSV result (no AWS)."""
         assert_description_reads_only_metadata(AsyncPandasCursor)
 
-    def test_closed(self, async_pandas_cursor):
+    def test_closed(self, offline_connection):
         """GH-1207: a closed cursor rejects execute()."""
+        async_pandas_cursor = offline_connection.cursor(AsyncPandasCursor)
         async_pandas_cursor.close()
 
         with pytest.raises(ProgrammingError):
