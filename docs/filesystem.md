@@ -363,13 +363,14 @@ ended; the destination is kept. A stop of an enclosing batch, or the cancellatio
 `AioS3FileSystem` copy, that reaches a copy whose upload has completed is raised once its
 annotations, if any, have ended, with their failures logged by name; an interrupt, such as Ctrl+C, stops the annotation
 copies that have not started and is raised with the failures logged. A failed part
-copy aborts the multipart upload. So does an interrupt, a stop of an enclosing batch,
-or the cancellation of an `AioS3FileSystem` copy, including one by the shutdown of the
-event loop at the end of `asyncio.run()`, unless the CompleteMultipartUpload request has
-been sent. A CreateMultipartUpload request and the part copies in flight finish first,
-without a further attempt, and the requests that have not been sent are not sent. A
-CompleteMultipartUpload request that has been sent finishes first, with its retries, as
-the commit of a file does. A further interrupt while the CreateMultipartUpload request
+copy aborts the multipart upload. So does a stop of an enclosing batch, or the
+cancellation of an `AioS3FileSystem` copy, including one by the shutdown of the event
+loop at the end of `asyncio.run()`, unless the CompleteMultipartUpload request has been
+sent, and so does an interrupt of the thread that runs the copy, such as Ctrl+C, also
+during that request or its retries. A CreateMultipartUpload request and the part copies
+in flight finish first, without a further attempt, and the requests that have not been
+sent are not sent. A CompleteMultipartUpload request that has been sent when a stop or
+a cancellation arrives finishes first, with its retries, as the commit of a file does. A further interrupt while the CreateMultipartUpload request
 is waited for does not stop that wait, and it is raised once the upload is aborted. One
 while the part copies are waited for or the upload is aborted stops the cleanup without
 waiting for the part copies that still run, and the upload ID is logged.

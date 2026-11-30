@@ -1446,9 +1446,10 @@ class AioS3FileSystem(AsyncFileSystem):
         ``S3FileSystem``. A cancellation stops the copy as
         :meth:`~pyathena.filesystem.s3_executor.S3Executor.run` stops a call:
         a request that has not been sent is not sent, the running requests
-        make no further attempt, and a multipart upload that has not
-        completed is aborted; once the upload has completed, every
-        annotation is still attempted. The cancellation is raised once the copy
+        make no further attempt, and a multipart upload whose completion has
+        not been sent is aborted; a completion that has been sent keeps its
+        retries, and once the upload has completed, every annotation is
+        still attempted. The cancellation is raised once the copy
         has ended, which then invalidates the cached entries of the
         destination; a repeated cancellation stops that wait, and the copy
         ends in the thread.

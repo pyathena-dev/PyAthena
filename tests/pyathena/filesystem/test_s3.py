@@ -59,7 +59,13 @@ from pyathena.filesystem.s3 import (
 )
 from pyathena.filesystem.s3_core import S3Core, S3DeleteBatch, S3MultipartCopyPlan
 from pyathena.filesystem.s3_errors import S3ClientError
-from pyathena.filesystem.s3_executor import S3Executor, S3ThreadPool, _S3Batch, _S3PoolScope
+from pyathena.filesystem.s3_executor import (
+    S3Executor,
+    S3MapResult,
+    S3ThreadPool,
+    _S3Batch,
+    _S3PoolScope,
+)
 from pyathena.filesystem.s3_object import S3MultipartUpload, S3Object, S3ObjectType, S3StorageClass
 from pyathena.filesystem.s3_path import S3Path
 from pyathena.filesystem.s3_retry import raise_if_stopped
@@ -5420,10 +5426,17 @@ class TestS3FileSystem:
         fs = self._make_fs()
         plan = self._committing_copy(fs, ("a1", "a2", "a3"))
         attempted = []
+        a3_failed = threading.Event()
 
         def copy_object_annotation(name, *args, **kwargs):
             attempted.append(name)
+            if name == "a1" and "a3" in failing and max_workers > 1:
+                # a3 fails first, so that the order of the annotations, not
+                # that of the failures, selects the error.
+                assert a3_failed.wait(EVENT_TIMEOUT)
             if name in failing:
+                if name == "a3":
+                    a3_failed.set()
                 raise PermissionError(name)
 
         fs.core.copy_object_annotation = copy_object_annotation
@@ -5481,6 +5494,36 @@ class TestS3FileSystem:
         assert [r.getMessage() for r in caplog.records if r.levelno == logging.ERROR] == [
             "Failed to copy annotation a1 of s3://bucket/src to s3://bucket/dst."
         ]
+
+    def test_multipart_copy_refused_annotation_is_raised(self):
+        # GH-1520: an annotation copy that the request pool refuses, which
+        # never runs, fails the copy as a failed one does; it used to be
+        # dropped.
+        fs = self._make_fs()
+        plan = self._committing_copy(fs, ("a1", "a2"))
+        copied = []
+        fs.core.copy_object_annotation = lambda name, *args, **kwargs: copied.append(name)
+
+        def refusing_map(fn, items, **kwargs):
+            # a2 is refused, as by a pool that has been shut down.
+            fn("a1")
+            return S3MapResult([None, RuntimeError("refused")], None)
+
+        fs._map = refusing_map
+        with pytest.raises(RuntimeError, match="refused"):
+            fs._copy_object_with_multipart_upload(plan.source, plan.destination)
+        assert copied == ["a1"]
+
+    def test_multipart_copy_stopped_sends_no_lookup(self):
+        # GH-1520: a stopped multipart copy sends none of the lookups of its
+        # plan.
+        fs = self._make_fs()
+        fs.core.plan_multipart_copy = mock.MagicMock()
+        stop = threading.Event()
+        stop.set()
+        with stop_retries_on(stop), pytest.raises(CancelledError):
+            fs._copy_object_with_multipart_upload(S3Path("bucket", "src"), S3Path("bucket", "dst"))
+        fs.core.plan_multipart_copy.assert_not_called()
 
     def test_multipart_copy_without_annotations_raises_stop(self):
         # GH-1520: a multipart copy that an enclosing stop scope stops once

@@ -452,6 +452,30 @@ class TestS3WriteSession:
             (0, 0) if stopped in ("start", "queued_creation") else (1, 1)
         )
 
+    def test_stopped_completion_does_not_wait_for_queued_parts(self):
+        # GH-1520: a stop while the completion waits for its parts raises
+        # within the second in which the stop scopes are checked, also while
+        # a part waits for a thread that another part holds. The wait used
+        # to last until the queued part started and refused to send.
+        stop = threading.Event()
+        gate = threading.Event()
+        with S3ThreadPool(max_workers=1) as executor, stop_retries_on(stop):
+            session, requests = _make_session(executor, max_workers=2, gate=gate)
+            _start(session)
+            session.submit_part(1, b"abcd")
+            poll_until(lambda: requests.parts == [1], "part 1 did not start")
+            # Waits for the thread that part 1 holds.
+            session.submit_part(2, b"efgh")
+            threading.Timer(0.1, stop.set).start()
+            try:
+                with pytest.raises(CancelledError):
+                    session.complete()
+                assert not gate.is_set()
+            finally:
+                gate.set()
+            session.abort()
+        assert (requests.parts, requests.completed, requests.aborts) == ([1], [], 1)
+
     def test_sent_completion_keeps_its_retries(self):
         # GH-1520: a completion that has been sent keeps its retries once an
         # enclosing stop scope stops, since a completion that fails leaves

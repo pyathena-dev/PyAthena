@@ -1654,6 +1654,71 @@ class TestAioS3FileSystem:
         sync_fs.core.create_multipart_upload.assert_not_called()
         sync_fs.core.abort_multipart_upload.assert_not_called()
 
+    def test_copy_interrupted_while_scheduled_does_not_run(self):
+        # GH-1520: an interrupt of the event loop, such as KeyboardInterrupt,
+        # while a copy waits for a thread of the filesystem keeps the copy
+        # from running afterward, as the removed copy driver kept its
+        # completion from running (GH-1230).
+        fs = AioS3FileSystem(client=mock_client(), max_workers=1, skip_instance_cache=True)
+        copy_file = mock.MagicMock(return_value=True)
+        fs._sync_fs._copy_file = copy_file
+        release = threading.Event()
+        held = fs._thread_pool.submit(release.wait, EVENT_TIMEOUT)
+        submit_to = S3ThreadPool.submit_to
+
+        def interrupt_after_queueing(pool, future, fn, *args, **kwargs):
+            submit_to(pool, future, fn, *args, **kwargs)
+            raise KeyboardInterrupt
+
+        async def copy():
+            await fs._copy_file("bucket/src", "bucket/dst")
+
+        try:
+            with (
+                mock.patch.object(
+                    S3ThreadPool, "submit_to", autospec=True, side_effect=interrupt_after_queueing
+                ),
+                pytest.raises(KeyboardInterrupt),
+            ):
+                asyncio.run(copy())
+        finally:
+            release.set()
+        held.result(EVENT_TIMEOUT)
+        shutdown_bounded(fs._thread_pool)
+        copy_file.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_copy_cancelled_during_lookup_sends_no_further_request(self):
+        # GH-1520: a copy cancelled while it looks up its source, whose size
+        # needs a multipart copy, sends none of the lookups of the plan.
+        fs = AioS3FileSystem(client=mock_client(), skip_instance_cache=True)
+        sync_fs = fs._sync_fs
+        started, release = threading.Event(), threading.Event()
+        info = S3Object(
+            init={"ContentLength": S3Core.MULTIPART_UPLOAD_MAX_PART_SIZE + 1},
+            type=S3ObjectType.S3_OBJECT_TYPE_FILE,
+            bucket="bucket",
+            key="src",
+        )
+
+        def info_entry(*args, **kwargs):
+            started.set()
+            release.wait(EVENT_TIMEOUT)
+            return info
+
+        sync_fs._info_entry = info_entry
+        sync_fs.core.call = mock.MagicMock()
+        task = asyncio.ensure_future(fs._copy_file("bucket/src", "bucket/dst"))
+        try:
+            assert await asyncio.to_thread(started.wait, EVENT_TIMEOUT)
+            task.cancel()
+            await asyncio.sleep(0.1)
+        finally:
+            release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await await_bounded(task)
+        sync_fs.core.call.assert_not_called()
+
     @pytest.mark.asyncio
     async def test_copy_invalidates_destination_after_second_cancellation(self):
         # GH-1520: after a second cancellation, which ends the wait, the copy
@@ -2002,13 +2067,13 @@ class TestAioS3FileSystem:
     @pytest.mark.asyncio
     async def test_copy_object_with_multipart_upload_annotations_retry_after_stop(self):
         # GH-1472: as in S3FileSystem, the annotations of a committed
-        # multipart copy are copied to the end also once an enclosing stop
-        # scope has stopped, retries included. GH-1520: the stop is raised
-        # once they have been copied.
+        # multipart copy are copied to the end, retries included. GH-1520:
+        # also when the coroutine is cancelled during an annotation copy,
+        # whose retries the cancellation does not stop; the cancellation is
+        # raised once they have been copied.
         fs = AioS3FileSystem(client=mock_client(), skip_instance_cache=True)
         sync_fs = fs._sync_fs
         self._large_source(sync_fs)
-        stop = threading.Event()
         plan = S3MultipartCopyPlan(
             source=S3Path("bucket", "src"),
             destination=S3Path("bucket", "dst"),
@@ -2024,19 +2089,23 @@ class TestAioS3FileSystem:
             side_effect=lambda **kw: SimpleNamespace(etag='"e"', part_number=kw["part_number"])
         )
 
-        def complete(*args, **kwargs):
-            # The scope stops once the object is committed.
-            stop.set()
-            return SimpleNamespace(version_id="v1", etag='"e"')
-
-        sync_fs.core.complete_multipart_upload = mock.MagicMock(side_effect=complete)
-        operation = ThrottledOperation(failures=1, operation_name="PutObjectAnnotation")
+        sync_fs.core.complete_multipart_upload = mock.MagicMock(
+            return_value=SimpleNamespace(version_id="v1", etag='"e"')
+        )
+        # The first attempt is held until the coroutine is cancelled.
+        operation = ThrottledOperation(block=True, failures=1, operation_name="PutObjectAnnotation")
         sync_fs.core.copy_object_annotation = retried(
             operation, RetryConfig(attempt=2, multiplier=0)
         )
-        # The stop of the call reaches the coroutine as asyncio's cancellation.
-        with stop_retries_on(stop), pytest.raises(asyncio.CancelledError, match="finish the copy"):
-            await await_bounded(fs._copy_file(plan.source, plan.destination))
+        task = asyncio.ensure_future(fs._copy_file(plan.source, plan.destination))
+        try:
+            assert await asyncio.to_thread(operation.started.wait, EVENT_TIMEOUT)
+            task.cancel()
+            await asyncio.sleep(0.1)
+        finally:
+            operation.release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await await_bounded(task)
         assert operation.calls == 2
 
     @pytest.mark.asyncio

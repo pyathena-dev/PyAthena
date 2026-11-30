@@ -3752,6 +3752,8 @@ class S3FileSystem(AbstractFileSystem):
                 size.
         """
         max_workers = max_workers if max_workers else self.max_workers
+        # Its lookups are not sent by a stopped copy either.
+        raise_if_stopped(f"copy {source.uri} to {destination.uri}")
         plan = self.core.plan_multipart_copy(source, destination, block_size, **kwargs)
         # The requests of the plan are sent with its defaults, which already
         # applied the directives, instead of those of the core.
@@ -3886,12 +3888,18 @@ class S3FileSystem(AbstractFileSystem):
         try:
             if plan.annotations:
                 with unstoppable_retries():
-                    self._map(
+                    mapped = self._map(
                         copy_annotation,
                         plan.annotations,
                         max_workers=max_workers,
                         stop_on_failure=False,
                     )
+                # Also those that did not run, such as those that a shut
+                # down pool refused.
+                for name, result in zip(plan.annotations, mapped.results, strict=True):
+                    if isinstance(result, BaseException):
+                        failures.setdefault(name, result)
+                mapped.results.clear()
             # Also without annotations, so that a committed copy reports the
             # stop whatever annotations its source has.
             raise_if_stopped(f"finish the copy to {plan.destination.uri}, which is committed")
