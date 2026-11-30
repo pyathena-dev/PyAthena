@@ -592,7 +592,7 @@ or `table_name$history` metadata. Again the hint goes after the select statement
 ```
 
 To query an aliased table, pass the alias to `with_hint()`. The hint is rendered between the table name and the alias.
-When a SELECT uses a table without a schema and an unaliased table of the same name with a schema, SQLAlchemy gives
+When a SELECT uses a table without a schema and an unaliased table of the same name with a schema, SQLAlchemy can give
 the table without a schema an alias such as `events_1`. Pass that table to `with_hint()`.
 
 ```python
