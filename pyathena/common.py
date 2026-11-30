@@ -369,7 +369,7 @@ class BaseCursor(metaclass=ABCMeta):
         }
         if self._schema_name:
             request["QueryExecutionContext"].update({"Database": self._schema_name})
-        if self._catalog_name and self._catalog_name.lower() != _DEFAULT_CATALOG:
+        if (self._catalog_name or _DEFAULT_CATALOG).lower() != _DEFAULT_CATALOG:
             request["QueryExecutionContext"].update({"Catalog": self._catalog_name})
         result_configuration: dict[str, Any] = {}
         if self._s3_staging_dir or s3_staging_dir:
@@ -1226,6 +1226,7 @@ class BaseCursor(metaclass=ABCMeta):
             The matching query ID or None, and whether the check reached an
             expired execution.
         """
+        catalog = (self._catalog_name or _DEFAULT_CATALOG).lower()
         for execution in sorted(
             (
                 e
@@ -1246,8 +1247,7 @@ class BaseCursor(metaclass=ABCMeta):
             if (
                 execution.query == query
                 and execution.database == self._schema_name
-                and (execution.catalog or _DEFAULT_CATALOG).lower()
-                == (self._catalog_name or _DEFAULT_CATALOG).lower()
+                and (execution.catalog or _DEFAULT_CATALOG).lower() == catalog
             ):
                 return execution.query_id, False
         return None, False

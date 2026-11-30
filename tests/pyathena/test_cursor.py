@@ -377,22 +377,8 @@ class TestCursor:
         schema = "this_schema"
 
         def execution(catalog):
-            context = {"Database": schema}
-            if catalog is not None:
-                context["Catalog"] = catalog
-            return AthenaQueryExecution(
-                {
-                    "QueryExecution": {
-                        "QueryExecutionId": f"query_id_{catalog}",
-                        "Query": query,
-                        "StatementType": AthenaQueryExecution.STATEMENT_TYPE_DML,
-                        "QueryExecutionContext": context,
-                        "Status": {
-                            "State": AthenaQueryExecution.STATE_SUCCEEDED,
-                            "CompletionDateTime": datetime.now(UTC),
-                        },
-                    }
-                }
+            return succeeded_query_execution(
+                f"query_id_{catalog}", query, datetime.now(UTC), schema, catalog
             )
 
         cursor = Cursor.__new__(Cursor)

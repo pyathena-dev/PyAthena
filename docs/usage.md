@@ -17,6 +17,7 @@ print(cursor.fetchall())
 Closing a cursor, for example at the end of a `with` block, also closes its result set.
 After that, `execute()`, `executemany()`, the fetch methods, and the other methods of the cursor raise `ProgrammingError`, as DB API 2.0 requires.
 The `query_id` property keeps the ID of the last query.
+The `database` and `catalog` properties report the query's execution context; a query's context names the connection's `catalog_name` only when it is not `awsdatacatalog`, so `catalog` is `None` for that catalog.
 A closed result set, such as one that an `AsyncCursor` future returned, also raises `ProgrammingError` from its fetch methods and from `as_pandas()`, `as_arrow()`, `as_polars()`, and `iter_chunks()`.
 An iterator that `iter_chunks()` returned before the close raises `ProgrammingError` from its next read.
 
@@ -391,7 +392,7 @@ cursor.execute("SELECT * FROM one_row", cache_size=100, cache_expiration_time=36
 ```
 
 Results will only be re-used from a succeeded DML query (the assumption being that you always want to re-run queries like `CREATE TABLE` and `DROP TABLE`)
-whose query string (with `pyformat` parameters substituted) matches *exactly*, and that ran with the same schema and catalog as the cursor.
+whose query string (with `pyformat` parameters substituted) matches *exactly*, and that ran with the same schema and catalog as the cursor, where a query whose execution context names no catalog ran in `AwsDataCatalog`.
 The cache is not used for a `qmark` query with parameters.
 With `unload=True` on the pandas, Arrow, and Polars cursors, a query that is wrapped in `UNLOAD` is written to a new location each time, so the cache never matches it.
 
