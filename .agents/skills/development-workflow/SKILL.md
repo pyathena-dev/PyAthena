@@ -39,6 +39,21 @@ Keep unrelated worktrees and changes intact.
    Keep the PR Draft while required review or validation remains incomplete, unless the user explicitly changes that requirement.
    Merging requires the user's instruction.
 
+## Resolve found defects
+
+During PR delivery, resolve a bug or problem found while working, including one that a review reports, instead of only recording it.
+First check whether an issue already tracks it, and comment what you found there; when another session works on that issue, leave the fix to that session.
+Fix it in the current PR when it lies in the code path that the PR changes, or in the PR's documentation, tests, or description, and its fix needs no new design decision.
+Otherwise, use the tracking issue or open one, and fix it in the same session through its own PR, unless the user defers it.
+Reach agreement on the approach first where [the contribution guide](../../../docs/contributing.md) requires it.
+When the current PR is not correct without that fix, keep the current PR Draft until the fix is in the current PR or in the branch it merges into.
+An issue records a problem; it does not resolve it.
+
+Before presenting a design decision to the user, consult two reviewers in parallel when they are available, and give both the same facts and options.
+One is another model of the author's family: Claude Opus and Claude Fable for each other, or the Codex models astra and sol for each other.
+The other is an agent of the other family: Codex for a Claude author, and Claude for a Codex author.
+Present each decision with both views and a recommendation; when a reviewer is unavailable, say which one, and wait for it unless the user agrees to proceed without it.
+
 ## Validate the affected behavior
 
 Run `just format` and `just lint` before committing; lint precedes tests.
@@ -96,7 +111,7 @@ After rebasing, inspect upstream changes that affect those contracts even if the
 Do not substitute a tree diff between rebased heads or reset a branch to a moving base to squash it.
 When rewriting a published branch is necessary, verify the expected remote head and use an explicit `--force-with-lease=<ref>:<expected-sha>`.
 
-Record each round separately: perspective, full base/head SHAs, covered surfaces, `CLEAN` or `FINDINGS`, concrete scenarios with `file:line`, repairs, and reasoned deferrals.
+Record each round separately: perspective, full base/head SHAs, covered surfaces, `CLEAN` or `FINDINGS`, concrete scenarios with `file:line`, repairs, and the deferrals that the user decided.
 `CLEAN` means no actionable findings within the stated scope, not that unrun tests passed.
 Publish review records as inline comments on relevant diff lines through `gh api repos/OWNER/REPO/pulls/NUMBER/reviews`, using a `comments` array and an empty review body.
 Use `event: COMMENT`, not approval of your own PR, and store the JSON request in a temporary file passed with `--input`.
