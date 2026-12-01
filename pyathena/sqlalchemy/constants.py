@@ -144,8 +144,12 @@ DDL_RESERVED_WORDS: set[str] = {
 }
 
 # https://docs.aws.amazon.com/athena/latest/ug/reserved-words.html#list-of-reserved-words-sql-select
+# plus the Trino reserved keywords that the list lacks and that Athena engine v3 rejects
+# unquoted: alter, json_array, json_exists, json_object, json_query, json_table,
+# json_value, listagg, skip, and trim.
 SELECT_STATEMENT_RESERVED_WORDS: set[str] = {
     "all",
+    "alter",
     "and",
     "any",
     "array",
@@ -207,11 +211,18 @@ SELECT_STATEMENT_RESERVED_WORDS: set[str] = {
     "into",
     "is",
     "join",
+    "json_array",
+    "json_exists",
+    "json_object",
+    "json_query",
+    "json_table",
+    "json_value",
     "last",
     "lateral",
     "leading",
     "left",
     "like",
+    "listagg",
     "localtime",
     "localtimestamp",
     "natural",
@@ -236,12 +247,14 @@ SELECT_STATEMENT_RESERVED_WORDS: set[str] = {
     "row",
     "rows",
     "select",
+    "skip",
     "some",
     "system",
     "table",
     "tablesample",
     "then",
     "trailing",
+    "trim",
     "true",
     "uescape",
     "unbounded",
