@@ -850,6 +850,18 @@ class AthenaStatementCompiler(SQLCompiler):
             )
             variable, *outside = self._array_lambda_names(binary, 3 if moved else 1)
             predicate = binary._clone()
+            if isinstance(predicate, FunctionAsBinary):
+                # The left and right of a function used as a comparison are
+                # entries of the function's argument list, which the clone
+                # shares with the caller's expression. Copy the list, not the
+                # arguments, so that setting them leaves the caller's function
+                # as it was, and drop the argument list that an annotated
+                # function memoizes.
+                sql_function = predicate.sql_function
+                predicate.sql_function = visitors.cloned_traverse(
+                    sql_function, {"stop_on": set(sql_function.clauses)}, {}
+                )
+                predicate.sql_function._reset_memoizations()
             item_type = _ArrayTypeInspector.item_type(array_type)
             if aggregate_on_left:
                 predicate.left = Column(variable, item_type)
