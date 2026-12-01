@@ -6242,21 +6242,21 @@ class S3File(AbstractBufferedFile):
     def discard(self) -> None:
         """Discard the written data, close the file, and abort the multipart upload, if any.
 
-        The write is discarded before the buffered data is dropped and the
+        Waits first for a close of the file that was handed over to another
+        thread (see :meth:`close`). A file that is committed by then is only
+        closed, and a file opened for reading is left unchanged. Otherwise,
+        the write is discarded before the buffered data is dropped and the
         file is closed. Once it is discarded, also when the abort then fails
         or is interrupted, a later :meth:`close`, also at the end of a
         ``with`` block, commits nothing, and :meth:`commit` raises
         :class:`~pyathena.filesystem.s3_writer.S3MultipartStateError`, or first
         the error of a request of the write that failed and has not been
-        raised yet; an interrupt before leaves the write and its data
-        unchanged. The part requests that have not started are cancelled,
-        and the running ones make no further attempt and are waited for
-        before the abort, whose own retries are not stopped. If the abort
-        fails or is interrupted, the upload is kept, and calling this again
-        retries the abort. Waits first for a close of the file that was
-        handed over to another thread (see :meth:`close`). A file that is
-        committed by then is only closed, and a file opened for reading is
-        left unchanged.
+        raised yet; an interrupt after the wait and before the write is
+        discarded leaves the write and its data unchanged. The part requests
+        that have not started are cancelled, and the running ones make no
+        further attempt and are waited for before the abort, whose own
+        retries are not stopped. If the abort fails or is interrupted, the
+        upload is kept, and calling this again retries the abort.
 
         Raises:
             RuntimeError: In a forked child process of the process that
