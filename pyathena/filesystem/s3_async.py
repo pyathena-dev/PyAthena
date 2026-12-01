@@ -48,7 +48,7 @@ from pyathena.filesystem.s3_object import (
 )
 from pyathena.filesystem.s3_path import S3Path
 from pyathena.filesystem.s3_retry import retries_stopped
-from pyathena.filesystem.s3_writer import S3WriteSession, S3WriteState
+from pyathena.filesystem.s3_writer import _RECHECK_INTERVAL, S3WriteSession, S3WriteState
 from pyathena.filesystem.util import create_in_thread, override
 
 if TYPE_CHECKING:
@@ -3346,12 +3346,26 @@ class AioS3StreamedFile(AbstractAsyncStreamedFile):
     async def _wait_ready(self) -> None:
         """Wait until another part may be submitted, without blocking the event loop.
 
-        A cancellation of the waiting task cancels only its own wait. See
-        :meth:`S3WriteSession.ready`.
+        A cancellation of the waiting task cancels only its own wait. The
+        write is checked again every second, as
+        :meth:`S3WriteSession.wait_ready` does, in case an interrupt stopped
+        the change that would have resolved the wait before it resolved it.
+        See :meth:`S3WriteSession.ready`.
         """
-        waiter = cast(S3WriteSession, self._session).ready()
-        if not waiter.done():
-            await asyncio.wrap_future(waiter)
+        session = cast(S3WriteSession, self._session)
+        while True:
+            waiter = session.ready()
+            if waiter.done():
+                return
+            wait = asyncio.wrap_future(waiter)
+            try:
+                done, _ = await asyncio.wait([wait], timeout=_RECHECK_INTERVAL)
+            finally:
+                # Cancels the waiter unless it has resolved, also when this
+                # task is cancelled.
+                wait.cancel()
+            if done:
+                return
 
     async def _commit(self) -> None:
         """Commit the written data in a thread of the file.

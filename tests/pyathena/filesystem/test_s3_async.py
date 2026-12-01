@@ -49,7 +49,7 @@ from pyathena.filesystem.s3_object import (
 )
 from pyathena.filesystem.s3_path import S3Path
 from pyathena.filesystem.s3_retry import raise_if_stopped, retries_stopped
-from pyathena.filesystem.s3_writer import S3WriteStateError
+from pyathena.filesystem.s3_writer import S3WriteSession, S3WriteStateError
 from pyathena.fs import s3_filesystem
 from pyathena.util import RetryConfig, stop_retries_on
 from tests import ENV
@@ -6443,6 +6443,56 @@ class TestAioS3StreamedFile:
             core.abort_multipart_upload.assert_called_once()
 
         assert interrupt_each_opcode(AioS3StreamedFile._end_walk, case) > 0
+
+    def test_write_waiting_for_part_ends_after_interrupted_abort(self):
+        # GH-1638: an interrupt of the abort that a close without commit
+        # begins, after it took the waits of the parts and before it resolved
+        # them, left a write that waited to submit a part waiting forever.
+        # The write checks the session again, and ends.
+        block_size = S3Core.MULTIPART_UPLOAD_MIN_PART_SIZE
+
+        def case(interrupt):
+            fs = AioS3FileSystem(client=mock_client(), skip_instance_cache=True)
+            core = fs._sync_fs.core
+            release = threading.Event()
+
+            def upload_part(**kwargs):
+                release.wait(EVENT_TIMEOUT)
+                return S3MultipartUploadPart(kwargs["part_number"], {"ETag": '"e"'})
+
+            core.create_multipart_upload = mock.MagicMock(
+                return_value=S3MultipartUpload(
+                    {"Bucket": "bucket", "Key": "key", "UploadId": "uploadid"}
+                )
+            )
+            core.upload_part = mock.MagicMock(side_effect=upload_part)
+            core.complete_multipart_upload = mock.MagicMock()
+            core.abort_multipart_upload = mock.MagicMock()
+            core.operation_params = mock.MagicMock(side_effect=lambda method, params: dict(params))
+            loop = asyncio.new_event_loop()
+            try:
+                f = loop.run_until_complete(
+                    fs.open_async("s3://bucket/key", "wb", block_size=block_size, max_workers=1)
+                )
+                loop.run_until_complete(f.write(b"a" * block_size))
+                # Waits for part 1 before it submits part 2.
+                write = loop.create_task(f.write(b"b" * block_size))
+                loop.run_until_complete(asyncio.sleep(0.1))
+                assert not write.done()
+                # Part 1 ends while the close waits for it.
+                threading.Timer(0.1, release.set).start()
+                # An interrupt ends the event loop, and the task that it hits.
+                interrupt(loop.run_until_complete, f.__aexit__(RuntimeError, RuntimeError(), None))
+                done, _ = loop.run_until_complete(asyncio.wait({write}, timeout=EVENT_TIMEOUT))
+                assert done
+                if not write.cancelled():
+                    write.exception()
+            finally:
+                release.set()
+                loop.close()
+            core.complete_multipart_upload.assert_not_called()
+
+        assert interrupt_each_opcode(S3WriteSession.begin_abort, case) > 0
 
     @pytest.mark.parametrize("other", ["close", "force flush", "flush"])
     @pytest.mark.asyncio
