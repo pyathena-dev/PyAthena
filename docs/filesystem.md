@@ -877,9 +877,9 @@ What a trailing slash names depends on the method:
 
 | Methods | `s3://YOUR_S3_BUCKET/dir/` | `s3://YOUR_S3_BUCKET//` |
 | --- | --- | --- |
-| Single-object methods: `cat_file`, `get_file`, `pipe_file`, `put_file`, `rm_file`, `touch`, `cp_file` (source and destination), `sign`, `metadata`, `getxattr`, `setxattr`, `get_tags`, `put_tags`, `object_version_info`, `list_multipart_uploads`, and a non-recursive `chmod` | The key `dir/`, such as a folder marker | The key `/` |
-| Lookups and listings: `info`, `exists`, `isfile`, `isdir`, `size`, `checksum`, `created`, `modified`, `open`, `ls`, `find`, `walk`, `du`, `tree`, `mkdir`, and `rmdir` | `dir`: the object `dir` if it exists, and otherwise the directory `dir` | The bucket |
-| Batch methods: `cat`, `rm`, `copy`, `mv`, `get`, `put`, `pipe`, `expand_path`, `glob`, and a recursive `chmod` | As in fsspec: a source is `dir`, as for the lookups, and a destination of `copy`, `mv`, `get`, or `put` is the directory `dir` | The bucket |
+| Single-object methods: `cat_file`, `get_file`, `pipe_file`, `put_file`, `rm_file`, `touch`, `cp_file` (source and destination), `sign`, `metadata`, `getxattr`, `setxattr`, `get_tags`, `put_tags`, and a non-recursive `chmod` | The key `dir/`, such as a folder marker | The key `/` |
+| Lookups and listings: `info`, `exists`, `isfile`, `isdir`, `size`, `checksum`, `created`, `modified`, `open`, `ls`, `find`, `walk`, `du`, `tree`, `mkdir`, and `rmdir` | `dir`: `info`, `isfile`, and `open` find the object `dir` if it exists, and otherwise the directory `dir`; the listings list the directory `dir` | The bucket |
+| Batch methods: `cat`, `rm`, `copy`, `mv`, `get`, `put`, `pipe`, `expand_path`, `glob`, and a recursive `chmod` | As in fsspec: a source is `dir`, as for the lookups, and a single destination of `copy`, `mv`, `get`, or `put` is the directory `dir` | The bucket |
 
 The lookups and listings normalize paths as fsspec does, dropping the trailing slashes
 (except the slashes that end a version ID, as described under Versioning). An object
@@ -896,7 +896,7 @@ downloads a folder marker `dir/`.
 
 A recursive `chmod()` of `s3://YOUR_S3_BUCKET//` changes the ACLs of the objects that
 `find()` lists, including the key `/`, and not the ACL of the bucket. With a `version_id`
-argument, the single-object methods address that version of the key `/`, while `info()`
+argument, `cat_file()` and `get_file()` read that version of the key `/`, while `info()`
 of `s3://YOUR_S3_BUCKET//` looks up the bucket and raises `ValueError`, because a bucket
 has no versions. A version in the path, as in `s3://YOUR_S3_BUCKET//?versionId=v1`, is a
 version of the key `/`, also for `info()`, as described under Versioning.

@@ -4232,6 +4232,40 @@ class TestAioS3FileSystem:
         await fs._pipe_file("s3://bucket/dir/", b"x")
         assert store == {"dir", "dir/"}
 
+    @pytest.mark.parametrize("intrans", [False, True])
+    def test_object_methods_subclass_protocol(self, tmp_path, intrans):
+        # GH-1511: pipe_file(), put_file() and get_file() parse the path with
+        # the protocols of the class, which the internal S3FileSystem does
+        # not have in a subclass with other protocols, also in a
+        # transaction, whose writer used to remove them.
+
+        class Other(AioS3FileSystem):
+            protocol = ("other",)
+
+        fs = Other(key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True)
+        store, _ = serve_s3_keys(fs._sync_fs, {"k"})
+        local = tmp_path / "data"
+        local.write_bytes(b"a")
+
+        with fs.transaction if intrans else contextlib.nullcontext():
+            fs.pipe_file("other://bucket/p/", b"x")
+            fs.put_file(str(local), "other://bucket/u/")
+        assert store == {"k", "p/", "u/"}
+        fs.get_file("other://bucket/k", str(tmp_path / "out"))
+        assert (tmp_path / "out").read_bytes() == b"aa"
+
+    def test_get_file_outfile_without_local_path(self):
+        # GH-1511: as S3FileSystem.get_file(), the local path is not needed
+        # with an outfile.
+        fs = AioS3FileSystem(
+            key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
+        )
+        serve_s3_keys(fs._sync_fs, {"k"})
+        out = io.BytesIO()
+
+        fs.get_file("s3://bucket/k", outfile=out)
+        assert out.getvalue() == b"aa"
+
     @pytest.mark.asyncio
     async def test_put_checks_directories_in_thread(self, tmp_path):
         # GH-1427: the local directories are left out in the thread that

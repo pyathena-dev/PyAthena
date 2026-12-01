@@ -4430,9 +4430,11 @@ class S3FileSystem(AbstractFileSystem):
                 core.put_object(s3_path, value, **kwargs)
         finally:
             # Also after a failure, which may have written the object, and
-            # after a 412, which shows that an object exists. As a file
-            # invalidates the key that it writes.
-            self._invalidate(s3_path)
+            # after a 412, which shows that an object exists. Through the
+            # public method, by the name that a file of the path invalidates
+            # when it closes, which is invalidated with and without its
+            # trailing slashes.
+            self.invalidate_cache(str(s3_path))
 
     def cat(self, path, recursive=False, on_error="raise", batch_size=None, **kwargs):
         """Read the contents of one or more paths.
@@ -4985,11 +4987,12 @@ class S3FileSystem(AbstractFileSystem):
             FileExistsError: As in :meth:`put_file`.
             ValueError: As in :meth:`put_file`.
         """
+        # Parsed first, as AioS3FileSystem parses it before it delegates.
+        s3_path = self._object_path(rpath)
         if os.path.isdir(lpath):
             # No support for directory uploads.
             return
 
-        s3_path = self._object_path(rpath)
         if not s3_path.key:
             # No support for bucket copy.
             return

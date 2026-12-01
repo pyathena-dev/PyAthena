@@ -506,6 +506,9 @@ class AioS3FileSystem(AsyncFileSystem):
         mode: str = "overwrite",
         **kwargs,
     ) -> None:
+        # Parsed with the protocols of this class, which the internal
+        # S3FileSystem does not have in a subclass with other protocols.
+        path = self._object_path(path)
         if self._intrans:
             # The transaction belongs to this filesystem, not to the internal
             # S3FileSystem, so write through open() to defer the commit to it.
@@ -561,6 +564,8 @@ class AioS3FileSystem(AsyncFileSystem):
         mode: str = "overwrite",
         **kwargs,
     ) -> None:
+        # See _pipe_file.
+        rpath = self._object_path(rpath)
         if self._intrans:
             # See _pipe_file.
             await self._write_in_transaction(
@@ -576,7 +581,7 @@ class AioS3FileSystem(AsyncFileSystem):
     async def _get_file(
         self,
         rpath: str | os.PathLike[str] | S3Path,
-        lpath: str | os.PathLike[str] | IO[bytes] | None,
+        lpath: str | os.PathLike[str] | IO[bytes] | None = None,
         callback=_DEFAULT_CALLBACK,
         **kwargs,
     ) -> None:
@@ -593,6 +598,8 @@ class AioS3FileSystem(AsyncFileSystem):
             **kwargs: Passed to :meth:`S3FileSystem.get_file`, such as
                 ``outfile``.
         """
+        # See _pipe_file.
+        rpath = self._object_path(rpath)
         await self._thread_pool.run(
             self._sync_fs.get_file, rpath, lpath, callback=callback, **kwargs
         )
@@ -1840,6 +1847,26 @@ class AioS3FileSystem(AsyncFileSystem):
         if isinstance(path, list):
             return [cls._strip_protocol(p) for p in path]
         return S3Path.strip_protocol(stringify_path(path), cls.protocol) or cls.root_marker
+
+    @classmethod
+    def _object_path(cls, path: str | os.PathLike[str] | S3Path) -> S3Path:
+        """Parse the path of a single-object method, as :meth:`S3FileSystem._object_path` does.
+
+        With the protocols of this class.
+
+        Args:
+            path: The path, an ``os.PathLike``, or an ``S3Path``, which is
+                returned as it is.
+
+        Returns:
+            The path.
+
+        Raises:
+            ValueError: If the path is not a valid S3 path.
+        """
+        if isinstance(path, S3Path):
+            return path
+        return S3Path.parse(stringify_path(path), cls.protocol)
 
     @classmethod
     def _parent(cls, path):
