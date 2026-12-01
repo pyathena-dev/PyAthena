@@ -889,14 +889,14 @@ SQLAlchemy gives a quotient its own type, which can differ from the type that At
 | Operands | SQLAlchemy type | Athena type |
 |---|---|---|
 | `Integer` and `Integer` | `Numeric()` | `DOUBLE` |
-| A `DECIMAL` dividend, such as a reflected decimal column | `DECIMAL()`, without a precision | `DOUBLE` with a `Float` divisor, else `DECIMAL` with the larger scale |
-| A `Numeric` dividend and a `Float` divisor | `Float()` with SQLAlchemy 2.0, the dividend's type with SQLAlchemy 2.1 | `DOUBLE` |
+| A `DECIMAL` or `NUMERIC` dividend, such as a reflected decimal column | `DECIMAL()` or `NUMERIC()`, without a precision | `DOUBLE` with a `Float` divisor, else `DECIMAL` with the larger scale |
+| A `Numeric` dividend and a `Float` divisor | The divisor's type with SQLAlchemy 2.0, the dividend's type with SQLAlchemy 2.1 | `DOUBLE` |
 | A `Numeric` dividend and a `Numeric` divisor | The divisor's type | `DECIMAL` with the larger scale |
 
 With the default `asdecimal` of each type, a result column of a `DOUBLE` quotient returns a `float` whatever its SQLAlchemy type.
 In an ARRAY of a quotient, such as one built with `func.array_agg()`, the SQLAlchemy type applies to the elements.
 A `Numeric` type returns them as `Decimal`, and casts a list concatenated with `concat()` to `ARRAY(DECIMAL(p, s))` with its precision and scale, which rounds `0.255` to `0.26` for `DECIMAL(10, 2)`, or raises `CompileError` if it has no precision.
-A `Float` type casts such a list to `ARRAY(REAL)`, which keeps about seven significant digits.
+A `Float` type other than `Double` casts such a list to `ARRAY(REAL)`, which keeps about seven significant digits.
 Use `type_coerce()` with the type that Athena computes, such as `Double` for a `DOUBLE` quotient:
 
 ```python
