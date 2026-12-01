@@ -6309,7 +6309,9 @@ class S3File(AbstractBufferedFile):
     def close(self) -> None:
         """Close the file, flushing any written data, and shut down its executor.
 
-        In a forked child process, a file that the parent opened is only
+        A file whose write has been discarded, which an interrupt of
+        :meth:`discard` can leave open, is closed without committing it. In
+        a forked child process, a file that the parent opened is only
         marked closed: its data is neither flushed nor committed, and its
         upload is not aborted, since they belong to the parent. Called by
         another finalizer while the cyclic garbage collector runs in this
@@ -6329,7 +6331,21 @@ class S3File(AbstractBufferedFile):
             self._close()
 
     def _close(self) -> None:
-        """Close the file in this thread, flushing any written data, and shut down its executor."""
+        """Close the file in this thread, flushing any written data, and shut down its executor.
+
+        A file that is still open after an interrupt stopped :meth:`discard`
+        once the write was discarded is closed without committing it, which
+        finishes the abort.
+        """
+        session = self._session
+        if (
+            not self.closed
+            and session is not None
+            and session.state
+            in (S3WriteState.ABORTING, S3WriteState.ABORTED, S3WriteState.ABORT_FAILED)
+        ):
+            self._close_without_commit()
+            return
         try:
             super().close()
         finally:
