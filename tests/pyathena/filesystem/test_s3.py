@@ -13505,7 +13505,7 @@ class TestS3File:
             pytest.param("open_discard", 3, S3File._discard_write, id="open_discard"),
             pytest.param(
                 "open_discard",
-                S3Core.MULTIPART_UPLOAD_MIN_PART_SIZE + 1,
+                S3Core.MULTIPART_UPLOAD_MIN_PART_SIZE + 3,
                 S3File._discard_write,
                 id="open_discard_multipart",
             ),
@@ -13537,7 +13537,10 @@ class TestS3File:
 
         def write_and_discard(file):
             with file:
-                file.write(data)
+                # One block at a time, so that a multipart write keeps a
+                # buffered tail after its first part.
+                for start in range(0, len(data), file.blocksize):
+                    file.write(data[start : start + file.blocksize])
                 file.discard()
 
         def case(interrupt):
@@ -13579,6 +13582,10 @@ class TestS3File:
                     assert committed == (None if raised else data)
             finally:
                 fs.close()
+                # The traceback of the interrupt holds the file in a cycle,
+                # which a later collection would finalize in another test.
+                interrupt.error = None
+                gc.collect()
 
         try:
             for target in (caller, _S3WriteSession.begin_abort, S3File._abort_write):
