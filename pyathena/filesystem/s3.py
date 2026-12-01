@@ -97,9 +97,10 @@ _CONNECTION_REMOVED_MESSAGE = (
 # files that it handed over (S3File._track_collection).
 _collecting = threading.local()
 
-# The ends of the closes that run in threads of the _thread module, which an
-# exit waits for (S3File._wait_for_handed_over_closes), and whether it has.
-_handed_over_closes: set[threading.Event] = set()
+# The ends of the closes that run in threads of the _thread module, with the
+# files that they close, which an exit waits for
+# (S3File._wait_for_handed_over_closes), and whether it has.
+_handed_over_closes: dict[threading.Event, S3File] = {}
 _handed_over_closes_waited = False
 
 # The keyword arguments of the expansion of paths, which are not request
@@ -6705,11 +6706,15 @@ class S3File(AbstractBufferedFile):
         closes it. If the buffer is already closed, the data is incomplete,
         so the write is discarded instead of committed. During a collection,
         the thread starts once the collection has ended, so that the other
-        finalizers of the collection can still write to the file.
+        finalizers of the collection can still write to the file. The
+        threads that claim the close are recorded first, so that a waiter
+        can start a close that an interrupt kept from being handed over (see
+        :meth:`_start_unclaimed_close`).
         """
-        if getattr(self, "_closing_later", False):
+        if getattr(self, "_close_claims", None) is not None:
             return
-        self._closing_later = True
+        # The first thread recorded runs the close (see _close_collected).
+        self._close_claims: list[int] = []
         self._closed_later = threading.Event()
         complete = True
         if self.mode != "rb" and self.buffer is not None:
@@ -6719,7 +6724,7 @@ class S3File(AbstractBufferedFile):
                 buffer = BytesIO(self.buffer.getvalue())
                 buffer.seek(self.buffer.tell())
                 self.buffer = buffer
-        _handed_over_closes.add(self._closed_later)
+        _handed_over_closes[self._closed_later] = self
         if S3File._in_collection():
             if not hasattr(_collecting, "pending"):
                 _collecting.pending = []
@@ -6769,19 +6774,27 @@ class S3File(AbstractBufferedFile):
                 "started to close it when it was finalized; its data was not committed."
             )
             self._unstarted_close: bool | None = complete
-            _handed_over_closes.discard(self._closed_later)
+            _handed_over_closes.pop(self._closed_later, None)
             # Wakes the callers that wait for it, which then close the file.
             self._closed_later.set()
 
     def _close_collected(self, complete: bool) -> None:
         """Close a finalized file, logging a failure instead of raising it.
 
+        Runs once: the first thread that claims the close runs it, and the
+        others return.
+
         Args:
             complete: Whether the written data is complete. If not, the
                 write is discarded instead of committed.
         """
-        self._closer_ident = threading.get_ident()
+        claims = self._close_claims
+        ident = threading.get_ident()
         try:
+            claims.append(ident)
+            if claims[0] != ident:
+                return
+            self._closer_ident = ident
             if complete:
                 self._close()
             else:
@@ -6795,12 +6808,27 @@ class S3File(AbstractBufferedFile):
         except Exception:
             _logger.exception(f"Failed to close s3://{self.bucket}/{self.key}.")
         finally:
-            self._end_close_later()
+            if claims[0] == ident:
+                self._end_close_later()
 
     def _end_close_later(self) -> None:
         """Mark the close that :meth:`_close_later` handed over as ended."""
-        _handed_over_closes.discard(self._closed_later)
+        _handed_over_closes.pop(self._closed_later, None)
         self._closed_later.set()
+
+    def _start_unclaimed_close(self) -> None:
+        """Start the handed-over close unless a thread has claimed it.
+
+        An interrupt can stop :meth:`_close_later`, or the start of the
+        closes at the end of a collection, before the close is started;
+        nothing would end it then. A close that is started again runs once
+        (see :meth:`_close_collected`).
+        """
+        if not self._close_claims:
+            # The data is incomplete if the collection has finalized the
+            # buffer, which _close_later() did not copy.
+            buffer = self.buffer
+            self._start_close(not (self.mode != "rb" and buffer is not None and buffer.closed))
 
     @staticmethod
     def _wait_for_handed_over_closes() -> None:
@@ -6809,11 +6837,14 @@ class S3File(AbstractBufferedFile):
         Registered with :mod:`atexit`, since the interpreter does not join
         these threads when it exits. Also waits for the closes that are
         handed over while it waits; later ones, such as in an exit handler
-        that runs after it, are closed in the finalizing thread.
+        that runs after it, are closed in the finalizing thread. A close
+        that an interrupt kept from being started is started here.
         """
         global _handed_over_closes_waited
         while _handed_over_closes:
-            for closed in list(_handed_over_closes):
+            for closed, file in list(_handed_over_closes.items()):
+                if not closed.is_set():
+                    file._start_unclaimed_close()
                 closed.wait()
         _handed_over_closes_waited = True
 
@@ -6823,8 +6854,9 @@ class S3File(AbstractBufferedFile):
         It is not waited for in the thread that runs it, during a
         collection, whose end starts it, or in a thread of an
         :class:`S3ThreadPool`, since it may wait for a request queued behind
-        that thread. A close for which no thread could be started is run
-        here instead, where it can be waited for.
+        that thread. A close that an interrupt kept from being started is
+        started here, and a close for which no thread could be started is
+        run here instead, where it can be waited for.
 
         Returns:
             False if a handed-over close has not ended and cannot be waited
@@ -6837,6 +6869,7 @@ class S3File(AbstractBufferedFile):
         if not closed_later.is_set():
             if unsafe:
                 return False
+            self._start_unclaimed_close()
             closed_later.wait()
         if getattr(self, "_unstarted_close", None) is not None:
             if unsafe:

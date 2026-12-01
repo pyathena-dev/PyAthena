@@ -16195,6 +16195,53 @@ class TestS3File:
         )
         fs.core.complete_multipart_upload.assert_not_called()
 
+    @pytest.mark.parametrize("held", [True, False], ids=["held", "garbage"])
+    @pytest.mark.usefixtures("handed_over_closes_end")
+    # The injected interrupts, which finalizers and callbacks of the collector
+    # report as unraisable.
+    @pytest.mark.filterwarnings("ignore::pytest.PytestUnraisableExceptionWarning")
+    def test_interrupted_close_hand_over(self, held):
+        # GH-1638: an interrupt while a collection handed over the close of
+        # a file, or while its end started the handed-over closes, left a
+        # close that nothing started, which the exit, and a later close of a
+        # file that the caller still holds, waited for forever. They start
+        # it, and it runs once. An interrupt in a finalizer or in a callback
+        # of the collector does not reach the caller.
+        def case(interrupt):
+            fs = S3FileSystem(
+                key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
+            )
+            objects, _ = store_s3_objects(fs)
+            gc.disable()
+            try:
+                file = S3File(fs, "s3://bucket/key", "wb")
+                if held:
+                    # Its text wrapper closes the file when it is finalized.
+                    wrapper = io.TextIOWrapper(file, encoding="utf-8")
+                    wrapper.write("abc")
+                    wrapper.cycle = wrapper
+                    del wrapper
+                else:
+                    file.write(b"abc")
+                    file.cycle = file
+                    del file
+                with mock.patch("pyathena.filesystem.s3._handed_over_closes_waited", False):
+                    interrupt(gc.collect)
+                    # Also ends a collection that the interrupt left running.
+                    gc.collect()
+                    if held:
+                        call_bounded(file.close)
+                    call_bounded(S3File._wait_for_handed_over_closes)
+                assert objects.get("key") in (None, b"abc")
+                if held:
+                    assert file.closed
+            finally:
+                gc.enable()
+                fs.close()
+
+        for target in (S3File._close_later, S3File._track_collection, S3File._start_close):
+            assert interrupt_each_opcode(target, case) > 0
+
     @pytest.mark.parametrize("autocommit", [True, False])
     def test_upload_chunk_multipart(self, autocommit):
         # A file larger than the block size is uploaded in parts and completed
