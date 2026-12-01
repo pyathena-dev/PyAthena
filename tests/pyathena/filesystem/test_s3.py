@@ -7660,7 +7660,10 @@ class TestS3FileSystem:
             return f.closed and len(requests) == sent
 
         try:
-            assert run_in_forked_child(child) == 0
+            # Held across the fork, as by another thread of the parent, so
+            # that a close that touches the write in the child hangs there.
+            with f._session._lock:
+                assert run_in_forked_child(child) == 0
         finally:
             f._close_without_commit()
 
