@@ -889,22 +889,24 @@ class AthenaStatementCompiler(SQLCompiler):
                         )
                     )
             function = "any_match" if aggregate.operator is operators.any_op else "all_match"
-            if moved and binary.operator in (operators.between_op, operators.not_between_op):
+            if moved:
                 operand_variable, array_variable = outside
-                low, high = operand.clauses
-                predicate.right = predicate.left.between(
-                    literal_column(f"{operand_variable}[1]", low.type),
-                    literal_column(f"{operand_variable}[2]", high.type),
-                ).right
-                value = f"ROW({self.process(low, **kw)}, {self.process(high, **kw)})"
-            elif moved:
-                operand_variable, array_variable = outside
-                placeholder: Column[Any] = Column(operand_variable, operand.type)
-                if aggregate_on_left:
-                    predicate.right = placeholder
+                if binary.operator in (operators.between_op, operators.not_between_op):
+                    low, high = operand.clauses
+                    bounds = operand._clone()
+                    bounds.clauses = (
+                        literal_column(f"{operand_variable}[1]", low.type),
+                        literal_column(f"{operand_variable}[2]", high.type),
+                    )
+                    predicate.right = bounds
+                    value = f"ROW({self.process(low, **kw)}, {self.process(high, **kw)})"
                 else:
-                    predicate.left = placeholder
-                value = self.process(operand, **kw)
+                    placeholder: Column[Any] = Column(operand_variable, operand.type)
+                    if aggregate_on_left:
+                        predicate.right = placeholder
+                    else:
+                        predicate.left = placeholder
+                    value = self.process(operand, **kw)
             sql = super().visit_binary(predicate, override_operator=override_operator, **kw)
             array = self.process(aggregate.element, **kw)
             if not moved:

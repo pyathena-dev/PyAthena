@@ -609,9 +609,12 @@ class ArrayExpressionTest(fixtures.TestBase):
                     largest < all_(items),
                     any_(items).between(largest, largest + 1),
                     all_(items).between(largest + 1, largest + 2),
+                    ~all_(items).between(largest + 1, largest + 2),
+                    any_(items).between(largest, None),
+                    any_(items).between(largest, literal(Decimal("9.5"), types.Numeric(2, 1))),
                 )
             ).one(),
-            (True, False, True, False),
+            (True, False, True, False, False, None, True),
         )
 
 
