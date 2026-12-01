@@ -16175,6 +16175,7 @@ class TestS3File:
 
         fs.core.upload_part.side_effect = fail_part
         fs.core.call.side_effect = lambda *args, **kwargs: aborted.set()
+        written = []
 
         class Writer:
             def __init__(self, file):
@@ -16185,7 +16186,7 @@ class TestS3File:
                 # Hands the close over, then writes another part.
                 self.file.close()
                 try:
-                    self.file.write(b"fghij")
+                    written.append(self.file.write(b"fghij"))
                 except OSError as e:
                     errors.append(e)
 
@@ -16202,6 +16203,7 @@ class TestS3File:
             gc.enable()
             shutdown_bounded(fs._request_pool)
         assert not errors
+        assert written == [5]
         fs.core.call.assert_called_once_with(
             S3_CLIENT.abort_multipart_upload, Bucket="bucket", Key="key.txt", UploadId="uploadid"
         )
@@ -16209,8 +16211,12 @@ class TestS3File:
 
     @pytest.mark.parametrize("operation", ["commit", "discard", "write"])
     @pytest.mark.usefixtures("handed_over_closes_end")
-    # The refused writes raise in the finalizer.
-    @pytest.mark.filterwarnings("ignore::pytest.PytestUnraisableExceptionWarning")
+    # The refused writes raise in the finalizer; any other error there fails
+    # the test. The outer mark takes precedence.
+    @pytest.mark.filterwarnings(
+        r"ignore:(?s).*\nValueError\b:pytest.PytestUnraisableExceptionWarning"
+    )
+    @pytest.mark.filterwarnings("error::pytest.PytestUnraisableExceptionWarning")
     def test_collected_text_wrapper_writes_to_busy_file(self, operation):
         # GH-1638: a text wrapper of the file that the collector finalizes
         # writes its remaining text to the file in the thread that runs the
@@ -16242,6 +16248,13 @@ class TestS3File:
             gc.collect()
             return submit_part(session, part_number, body)
 
+        close_later = S3File._close_later
+        handed_over = []
+
+        def record_close_later(file):
+            handed_over.append(file)
+            close_later(file)
+
         gc.disable()
         try:
             file = S3File(fs, "s3://bucket/key", "wb", block_size=block_size, autocommit=False)
@@ -16263,9 +16276,13 @@ class TestS3File:
             else:
                 with (
                     mock.patch.object(S3WriteSession, "submit_part", collect_and_submit_part),
+                    mock.patch.object(S3File, "_close_later", record_close_later),
                     pytest.raises(ValueError, match="garbage collection"),
                 ):
                     call_bounded(file.write, b"x" * block_size)
+                # The close of the wrapper is left to the flush, which closed
+                # the file, instead of to another thread meanwhile.
+                assert not handed_over
                 with pytest.raises(S3WriteStateError):
                     file.commit()
         finally:
@@ -16274,6 +16291,89 @@ class TestS3File:
         # The text was written after the forced flush, to a discarded write,
         # or while the buffer was uploaded.
         assert objects.get("key") == (b"abc" if operation == "commit" else None)
+
+    def test_flush_after_final_flush_uploads_nothing(self):
+        # GH-1638: a flush without force after flush(force=True), which keeps
+        # the buffer for commit(), uploaded the buffer again when it held a
+        # block, as a write during a garbage collection, which only buffers
+        # its data, can leave it: the object held that data twice. It does
+        # nothing.
+        block_size = S3Core.MULTIPART_UPLOAD_MIN_PART_SIZE
+        fs = S3FileSystem(
+            key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
+        )
+        objects, _ = store_s3_objects(fs)
+
+        class Writer:
+            def __init__(self, file):
+                self.file = file
+                self.cycle = self
+
+            def __del__(self):
+                self.file.write(b"y" * 10)
+
+        gc.disable()
+        try:
+            file = S3File(fs, "s3://bucket/key", "wb", block_size=block_size, autocommit=False)
+            file.write(b"x" * (block_size - 5))
+            Writer(file)
+            gc.collect()
+            file.flush(force=True)
+            file.flush()
+            file.commit()
+        finally:
+            gc.enable()
+            fs.close()
+        assert objects["key"] == b"x" * (block_size - 5) + b"y" * 10
+
+    # The injected interrupts, which finalizers report as unraisable; any
+    # other error there fails the test. The outer mark takes precedence.
+    @pytest.mark.filterwarnings(
+        r"ignore:(?s).*\nKeyboardInterrupt\b:pytest.PytestUnraisableExceptionWarning"
+    )
+    @pytest.mark.filterwarnings("error::pytest.PytestUnraisableExceptionWarning")
+    def test_interrupted_collected_write_is_discarded(self):
+        # GH-1638: a write during a garbage collection, which only buffers
+        # its data, interrupted after it added the data to the buffer and
+        # before it counted it, made a later flush drop the buffer, as for a
+        # write outside a collection. The next flush closes the file without
+        # committing it, outside the collection.
+        block_size = S3Core.MULTIPART_UPLOAD_MIN_PART_SIZE
+        data = b"x" * (block_size - 1)
+
+        class Writer:
+            def __init__(self, file):
+                self.file = file
+                self.cycle = self
+
+            def __del__(self):
+                self.file.write(b"y")
+
+        def case(interrupt):
+            fs = S3FileSystem(
+                key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
+            )
+            objects, _ = store_s3_objects(fs)
+            gc.disable()
+            try:
+                file = S3File(fs, "s3://bucket/key", "wb", block_size=block_size, autocommit=False)
+                file.write(data)
+                Writer(file)
+                interrupt(gc.collect)
+                raised = False
+                try:
+                    file.flush()
+                    file.close()
+                    file.commit()
+                except (S3WriteStateError, ValueError):
+                    raised = True
+                assert objects.get("key") in ((None,) if raised else (data, data + b"y"))
+            finally:
+                gc.collect()
+                gc.enable()
+                fs.close()
+
+        assert interrupt_each_opcode(S3File.write, case) > 0
 
     def test_interrupted_append_open_keeps_object(self):
         # GH-1638: opening an object of less than a block for appending

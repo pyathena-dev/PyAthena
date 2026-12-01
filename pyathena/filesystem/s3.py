@@ -6473,9 +6473,10 @@ class S3File(AbstractBufferedFile):
                 fs.core, self._executor, block_size=block_size, max_workers=max_workers
             )
         # Whether a flush uploads the buffer, and whether a write during a
-        # garbage collection was refused meanwhile (see write()).
+        # garbage collection was refused or interrupted, which the next flush
+        # discards (see write()).
         self._flushing = False
-        self._refused_collected_write = False
+        self._collected_write_failed = False
         negative_read_block = mode == "rb" and isinstance(block_size, int) and block_size < 0
         super().__init__(
             fs=fs,
@@ -6623,6 +6624,10 @@ class S3File(AbstractBufferedFile):
             self.closed = True
             return
         if not self.closed and S3File._in_collection():
+            if getattr(self, "_flushing", False):
+                # The flush that the collection interrupted owns the file,
+                # which a close in another thread would flush meanwhile.
+                return
             self._close_later()
             return
         if self._wait_for_close_later():
@@ -6965,7 +6970,8 @@ class S3File(AbstractBufferedFile):
         """Upload the buffered data as a part once a block is full; ``force`` ends the writing.
 
         If the flush of a file opened for writing fails or is interrupted,
-        the file is closed without committing it, as after a failed write.
+        the file is closed without committing it, as after a failed write. A
+        flush without ``force`` after the final flush does nothing.
 
         Args:
             force: Whether this is the final flush, after which the file
@@ -6981,13 +6987,19 @@ class S3File(AbstractBufferedFile):
                 opened the file.
             ValueError: If the file is closed, or if ``force`` is given again
                 after a forced flush; or, after which the file is closed
-                without committing it, if the file was written during a
-                garbage collection while this uploaded the buffer.
+                without committing it, if a write during a garbage collection
+                was refused or interrupted (see :meth:`write`).
         """
         self._check_process()
-        if not force and not self.closed and S3File._in_collection():
-            # See write(); the close that the collection hands over uploads
-            # the buffered data.
+        if (
+            not force
+            and not self.closed
+            # fsspec sets forced for a file opened for writing only.
+            and (getattr(self, "forced", False) or S3File._in_collection())
+        ):
+            # The final flush has uploaded the buffer, which it keeps for
+            # commit(). During a collection, see write(): the close that the
+            # collection hands over uploads the buffered data.
             return
         if self._session is None or self.closed or (force and self.forced):
             # Nothing to upload, or fsspec raises ValueError, which leaves the
@@ -6997,11 +7009,12 @@ class S3File(AbstractBufferedFile):
         # Refuses the writes of a collection meanwhile (see write()).
         self._flushing = True
         try:
-            super().flush(force=force)
-            if self._refused_collected_write:
+            if not self._collected_write_failed:
+                super().flush(force=force)
+            if self._collected_write_failed:
                 raise ValueError(
                     f"s3://{self.bucket}/{self.key} was written during a garbage collection "
-                    "while it was flushed; its write is discarded."
+                    "that refused or interrupted the write; its write is discarded."
                 )
         except BaseException:
             # Also for an interrupt outside the cleanup of the steps, such as
@@ -7048,7 +7061,9 @@ class S3File(AbstractBufferedFile):
         hands over uploads (see :meth:`close`), or the next write or flush
         outside a collection. If the collection runs while a flush of the
         file uploads the buffer, the data is refused, and that flush closes
-        the file without committing it.
+        the file without committing it; so does the next flush after a
+        write during a collection that is interrupted after it added data
+        to the buffer.
 
         Args:
             data: The bytes to write.
@@ -7086,13 +7101,23 @@ class S3File(AbstractBufferedFile):
             if self._flushing:
                 # The flush reads the buffer from its position, and replaces
                 # it once it has read it.
-                self._refused_collected_write = True
+                self._collected_write_failed = True
                 raise ValueError(
                     f"s3://{self.bucket}/{self.key} cannot be written during a garbage "
                     "collection while a flush of the file uploads its buffer."
                 )
-            buffered = cast(BytesIO, self.buffer).write(data)
-            self.loc += buffered
+            buffer = cast(BytesIO, self.buffer)
+            position = buffer.tell()
+            try:
+                buffered = buffer.write(data)
+                self.loc += buffered
+            except BaseException:
+                if buffer.tell() != position:
+                    # As below; discarded by the next flush, outside the
+                    # collection, whose thread may hold the lock that the
+                    # discard takes.
+                    self._collected_write_failed = True
+                raise
             return buffered
         try:
             with self.fs._evicting_stale(S3Path(self.bucket, self.key)):
