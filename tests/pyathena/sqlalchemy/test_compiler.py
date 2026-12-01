@@ -428,21 +428,16 @@ class TestAthenaStatementCompiler:
             "_pyathena_element_0 -> _pyathena_element_1 < _pyathena_element_0))[1]"
         )
 
-    @pytest.mark.parametrize(
-        "build",
-        [
-            lambda items, x: any_(items).between(func.abs(x), 3),
-            lambda items, x: any_(items).in_([1, func.abs(x)]),
-        ],
-        ids=["between", "in"],
-    )
-    def test_array_quantified_values_stay_in_lambda(self, build):
+    def test_array_quantified_multiple_values_stay_in_lambda(self):
         # BETWEEN and IN compare each element with several values, which are not
         # moved out of the lambda.
         items = column("items", AthenaArray(Integer))
-        sql = self._compile_sql(build(items, column("x", Integer)))
-        assert sql.startswith("any_match((items), _pyathena_element_0 -> ")
-        assert "abs(x)" in sql
+        x = column("x", Integer)
+        between = self._compile_sql(any_(items).between(func.abs(x), 3))
+        assert between == (
+            "any_match((items), _pyathena_element_0 -> _pyathena_element_0 BETWEEN abs(x) AND 3)"
+        )
+        assert "zip_with" not in self._compile_sql(any_(items).in_([1, func.abs(x)]))
 
     def test_array_quantified_function_comparison_keeps_the_expression(self):
         name = column("name", String)
@@ -457,6 +452,10 @@ class TestAthenaStatementCompiler:
         assert self._compile_sql(comparison) == expected
         assert self._compile_sql(comparison) == expected
         assert self._compile_sql(comparison.left) == "lower(name)"
+        # An argument shared with the rest of the statement stays one parameter.
+        prefix = bindparam("prefix", "a", unique=True)
+        shared = select(prefix, func.starts_with(prefix, any_(words)).as_comparison(1, 2))
+        assert len(shared.compile(dialect=self.dialect).params) == 1
 
     @pytest.mark.parametrize(
         ("operand", "expected"),

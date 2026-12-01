@@ -812,8 +812,12 @@ class AthenaStatementCompiler(SQLCompiler):
             predicate = binary._clone()
             if isinstance(predicate, FunctionAsBinary):
                 # Its sides are arguments of the function, which a shallow clone
-                # shares with the caller's expression.
-                predicate.sql_function = visitors.cloned_traverse(predicate.sql_function, {}, {})
+                # shares with the caller's expression. Copy the function and its
+                # argument list, but not the arguments themselves.
+                function_ = predicate.sql_function
+                predicate.sql_function = visitors.cloned_traverse(
+                    function_, {"stop_on": set(function_.clauses.clauses)}, {}
+                )
             item_type = _ArrayTypeInspector.item_type(array_type)
             if aggregate_on_left:
                 predicate.left = Column(variable, item_type)
