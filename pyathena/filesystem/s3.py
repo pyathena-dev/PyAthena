@@ -3856,6 +3856,10 @@ class S3FileSystem(AbstractFileSystem):
             True if the error is ``InvalidRequest`` and the source is now
             larger than a single CopyObject request copies; False otherwise,
             also if the lookup fails, so that the error of CopyObject is raised.
+
+        Raises:
+            CancelledError: If an enclosing stop scope has stopped, before or
+                during the lookup.
         """
         if S3ClientError.code_of(error) != "InvalidRequest":
             return False

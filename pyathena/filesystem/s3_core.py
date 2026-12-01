@@ -1193,10 +1193,12 @@ class S3Core:
         the copy. A ``CopySourceIfMatch`` of ``params`` or ``request_kwargs``
         is sent instead. HeadObject receives a given ``CopySourceIfMatch`` as
         ``IfMatch`` and a given ``CopySourceIfUnmodifiedSince`` as
-        ``IfUnmodifiedSince``, so that the plan reads an object that the
-        conditions of the parts accept, and fails with 412 otherwise; with a
+        ``IfUnmodifiedSince``, so that the plan reads an object that these two
+        conditions accept, and fails with 412 for one that they reject; other
+        conditions on the source, such as ``CopySourceIfNoneMatch``, are
+        checked by the part copies only. With a
         ``CopySourceIfUnmodifiedSince``, the parts are still bound to the ETag
-        of that object. The tags are read and the annotations listed now;
+        of the object that HeadObject read. The tags are read and the annotations listed now;
         :meth:`copy_object_annotation` reads each annotation after the upload
         completes. If the reported size fits in a single
         CopyObject request, nothing else is read and the plan says so.

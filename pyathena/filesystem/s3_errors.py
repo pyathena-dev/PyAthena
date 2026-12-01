@@ -188,8 +188,11 @@ class S3ClientError:
         CopyObject and UploadPartCopy name the failed
         ``x-amz-copy-source-If-Match`` condition, compared without regard to
         case. The 412 of the HeadObject that reads the source of a multipart
-        copy on ``IfMatch`` has no body, so its code is ``412``; another
-        operation's 412 without a body is not one. A 412 of
+        copy on ``IfMatch`` has no body, so its code is ``412``, and it is
+        taken for one; another operation's 412 without a body is not. A
+        HeadObject that also sent ``IfUnmodifiedSince`` gives the same 412
+        when that condition fails, so its caller tells the two apart by the
+        conditions that it sent. A 412 of
         another condition, such as ``x-amz-copy-source-If-None-Match`` or
         ``If-None-Match`` on the destination, names that condition.
 
