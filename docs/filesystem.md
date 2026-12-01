@@ -1203,6 +1203,7 @@ with S3ThreadPool(max_workers=4) as executor:
 After `start()`, `commit()` completes the upload once its parts have been uploaded, and rejects a non-empty `body`.
 A successful commit returns its result again without another request.
 `ready()` returns a future, and `wait_ready()` blocks, until another part may be submitted.
+An interrupt in the thread that changes the session can leave a future of `ready()` unresolved; wait for it with a timeout and call `ready()` again, as `wait_ready()` does.
 `check()` raises the first failure of a request; after it, the operations that the failure prevents raise `S3WriteStateError`, which is also available under its former name `S3MultipartStateError`.
 `state` returns an `S3WriteState`, such as `ACTIVE`, `COMMITTING`, `COMMITTED`, or `ABORT_FAILED`.
 

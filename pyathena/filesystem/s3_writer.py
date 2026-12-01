@@ -601,7 +601,10 @@ class S3WriteSession:
         part requests are in flight, or when the write can no longer submit
         parts, such as after a failure, which the next operation raises. Each
         call returns a new future, which the caller may cancel, for example
-        through ``asyncio.wrap_future()``, without affecting the session.
+        through ``asyncio.wrap_future()``, without affecting the session. An
+        interrupt in the thread that changes the session can leave the
+        future unresolved, so a caller waits for it with a timeout and calls
+        this again, as :meth:`wait_ready` does.
 
         Returns:
             A future whose result is None.
