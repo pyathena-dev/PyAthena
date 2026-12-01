@@ -6450,7 +6450,7 @@ class TestAioS3StreamedFile:
         finally:
             release.set()
             write.cancel()
-            loop.run_until_complete(asyncio.wait({write}))
+            loop.run_until_complete(asyncio.wait({write}, timeout=EVENT_TIMEOUT))
             loop.close()
         core.complete_multipart_upload.assert_called_once()
 
@@ -6574,6 +6574,14 @@ class TestAioS3StreamedFile:
             core.complete_multipart_upload = mock.MagicMock()
             core.abort_multipart_upload = mock.MagicMock()
             core.operation_params = mock.MagicMock(side_effect=lambda method, params: dict(params))
+            abort = S3WriteSession.abort
+
+            def release_and_abort(session):
+                # Part 1 ends once the abort, which begin_abort() began, waits
+                # for it.
+                release.set()
+                abort(session)
+
             loop = asyncio.new_event_loop()
             try:
                 f = loop.run_until_complete(
@@ -6584,10 +6592,13 @@ class TestAioS3StreamedFile:
                 write = loop.create_task(f.write(b"b" * block_size))
                 loop.run_until_complete(asyncio.sleep(0.1))
                 assert not write.done()
-                # Part 1 ends while the close waits for it.
-                threading.Timer(0.1, release.set).start()
+                # Also once an interrupt kept the abort from running.
+                threading.Timer(1.0, release.set).start()
                 # An interrupt ends the event loop, and the task that it hits.
-                interrupt(loop.run_until_complete, f.__aexit__(RuntimeError, RuntimeError(), None))
+                with mock.patch.object(S3WriteSession, "abort", release_and_abort):
+                    interrupt(
+                        loop.run_until_complete, f.__aexit__(RuntimeError, RuntimeError(), None)
+                    )
                 done, _ = loop.run_until_complete(asyncio.wait({write}, timeout=EVENT_TIMEOUT))
                 assert done
                 if not write.cancelled():

@@ -39,6 +39,7 @@ from pyathena.filesystem.s3_writer import (
 )
 from pyathena.util import RetryConfig, stop_retries_on
 from tests.pyathena.util import (
+    EVENT_TIMEOUT,
     ThrottledOperation,
     call_bounded,
     forking,
@@ -773,6 +774,22 @@ class TestS3WriteSession:
             assert str(info.value) == "interrupt"
             assert session.state is S3WriteState.ABORTED
             assert session.upload is None
+
+    def test_part_interrupted_before_it_is_scheduled_frees_its_slot(self):
+        # GH-1638: an interrupt after submit_part() tracked a part and before
+        # it scheduled the part left a request that never runs in a slot of
+        # max_workers. Unless the write was aborted, which a second interrupt
+        # can stop, ready() never resolved. The interrupt is recorded as the
+        # failure of the write instead, so that ready() resolves, and the
+        # next operation raises it.
+        def case(interrupter):
+            with S3ThreadPool(max_workers=1) as executor:
+                session, _ = _make_session(executor)
+                _start(session)
+                interrupter(session.submit_part, 1, b"abcd")
+                assert session.ready().result(EVENT_TIMEOUT) is None
+
+        assert interrupt_each_opcode(S3WriteSession._submit, case) > 0
 
     # The code whose interrupt points take the second interrupt.
     @forking

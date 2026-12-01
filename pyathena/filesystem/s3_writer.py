@@ -1092,27 +1092,34 @@ class S3WriteSession:
         # Added first, so that a cancellation of the tracked request always
         # stops tracking it.
         request.add_done_callback(self._on_part_done)
-        with self._lock:
-            self._consume_finished()
-            self._refuse_unless(S3WriteState.ACTIVE, operation="upload a part")
-            if len(self._requests) >= self._max_workers:
-                raise RuntimeError(
-                    f"{self._max_workers} part requests are in flight; wait for ready() first."
-                )
-            if kwargs["part_number"] != self._next_part_number:
-                raise ValueError(
-                    f"Expected part number {self._next_part_number}, got {kwargs['part_number']}."
-                )
-            # Tracked before it is scheduled, so that an interrupt while it is
-            # being scheduled still lets abort() cancel it or wait for it.
-            self._requests.add(request)
-            self._next_part_number += 1
         try:
+            with self._lock:
+                self._consume_finished()
+                self._refuse_unless(S3WriteState.ACTIVE, operation="upload a part")
+                if len(self._requests) >= self._max_workers:
+                    raise RuntimeError(
+                        f"{self._max_workers} part requests are in flight; wait for ready() first."
+                    )
+                if kwargs["part_number"] != self._next_part_number:
+                    raise ValueError(
+                        f"Expected part number {self._next_part_number}, "
+                        f"got {kwargs['part_number']}."
+                    )
+                # Tracked before it is scheduled, so that an interrupt while it
+                # is being scheduled still lets abort() cancel it or wait for it.
+                self._requests.add(request)
+                self._next_part_number += 1
             with stop_retries_on(self._stop):
                 self._executor.submit_to(request, self._send_part, method, **kwargs)
         except BaseException as e:
-            # Recorded before the cancellation, which would record its own.
             with self._lock:
+                if request not in self._requests:
+                    # Refused before it was tracked, or already settled.
+                    raise
+                # Recorded before the cancellation, which would record its
+                # own. Also for an interrupt after the request was tracked
+                # and before it was scheduled, which would otherwise hold a
+                # slot of max_workers that ready() waits for forever.
                 self._fail(e, raised=True)
                 waiters = self._publish()
             self._notify(waiters)
