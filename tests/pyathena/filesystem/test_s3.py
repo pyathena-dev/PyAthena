@@ -15279,14 +15279,15 @@ class TestS3File:
             finally:
                 fs.close()
 
-        for target in (
+        targets = (
             AbstractBufferedFile.write,
             AbstractBufferedFile.flush,
             AbstractBufferedFile.close,
             S3File._initiate_upload,
             S3File._upload_chunk,
-        ):
-            interrupt_each_opcode(target, case)
+        )
+        # Each operation reaches some of them.
+        assert sum(interrupt_each_opcode(target, case) for target in targets) > 0
 
     def test_interrupted_discard_close_stops_waiting(self):
         # GH-1628: the close of a file that an interrupt of discard() left
