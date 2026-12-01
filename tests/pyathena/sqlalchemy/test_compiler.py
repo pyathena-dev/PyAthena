@@ -31,6 +31,7 @@ from sqlalchemy import (
     create_engine,
     exc,
     func,
+    over,
     select,
     table,
     text,
@@ -39,6 +40,7 @@ from sqlalchemy import (
     update,
 )
 from sqlalchemy import schema as sa_schema
+from sqlalchemy import values as sql_values
 from sqlalchemy.engine.url import URL, make_url
 from sqlalchemy.ext.compiler import compiles
 from sqlalchemy.orm import aliased, declarative_base
@@ -46,6 +48,7 @@ from sqlalchemy.sql import ddl as sql_ddl
 from sqlalchemy.sql import literal, literal_column, operators
 from sqlalchemy.sql.compiler import FROM_LINTING, SQLCompiler
 from sqlalchemy.sql.ddl import CreateTable, DropTable
+from sqlalchemy.sql.elements import BinaryExpression
 
 from pyathena.formatter import DefaultParameterFormatter
 from pyathena.sqlalchemy.base import AthenaDialect
@@ -518,6 +521,74 @@ class TestAthenaStatementCompiler:
         # has no statement of its own.
         compiler = self.dialect.ddl_compiler(self.dialect, None).sql_compiler
         return compiler.process(expression, literal_binds=True)
+
+    @pytest.mark.parametrize(
+        ("operand", "expected"),
+        [
+            (select(column("y", Integer)).scalar_subquery(), "(SELECT y)"),
+            (sql_values(column("n", Integer)).data([(7,)]).scalar_values(), "(VALUES (7))"),
+            (func.max(column("id", Integer)), "max(id)"),
+            (func.abs(column("x", Integer)) + 1, "abs(x) + 1"),
+            (
+                over(literal_column("row_number()"), order_by=column("id", Integer)),
+                "row_number() OVER (ORDER BY id)",
+            ),
+        ],
+    )
+    def test_array_quantified_operand_outside_lambda(self, operand, expected):
+        # Athena rejects a lambda that contains a subquery, an aggregate, or a
+        # window function.
+        items = column("items", AthenaArray(Integer))
+        sql = self._compile_sql(operand < all_(items))
+        assert sql == (
+            f"zip_with(ARRAY[{expected}], ARRAY[(items)], "
+            "(_pyathena_element_1, _pyathena_element_2) -> all_match(_pyathena_element_2, "
+            "_pyathena_element_0 -> _pyathena_element_1 < _pyathena_element_0))[1]"
+        )
+
+    def test_array_quantified_multiple_values_stay_in_lambda(self):
+        # BETWEEN and IN compare each element with several values, which are not
+        # moved out of the lambda.
+        items = column("items", AthenaArray(Integer))
+        x = column("x", Integer)
+        between = self._compile_sql(any_(items).between(func.abs(x), 3))
+        assert between == (
+            "any_match((items), _pyathena_element_0 -> _pyathena_element_0 BETWEEN abs(x) AND 3)"
+        )
+        in_ = self._compile_sql(any_(items).in_([1, func.abs(x)]))
+        assert in_.startswith("any_match((items), _pyathena_element_0 -> ")
+        assert "(1, abs(x))" in in_
+
+    def test_array_quantified_function_comparison_stays_in_lambda(self):
+        # The arguments of a function used as a comparison are not moved.
+        words = column("words", AthenaArray(String))
+        comparison = func.starts_with(func.lower(column("name", String)), any_(words))
+        assert self._compile_sql(comparison.as_comparison(1, 2)) == (
+            "any_match((words), _pyathena_element_0 -> "
+            "starts_with(lower(name), _pyathena_element_0))"
+        )
+
+    @pytest.mark.parametrize(
+        ("operand", "expected"),
+        [
+            (
+                column("x", Integer),
+                "all_match((items), _pyathena_element_0 -> _pyathena_element_0 < x)",
+            ),
+            (
+                func.max(column("x", Integer)),
+                "zip_with(ARRAY[max(x)], ARRAY[(items)], "
+                "(_pyathena_element_1, _pyathena_element_2) -> all_match(_pyathena_element_2, "
+                "_pyathena_element_0 -> _pyathena_element_0 < _pyathena_element_1))[1]",
+            ),
+        ],
+    )
+    def test_array_quantifier_on_the_left(self, operand, expected):
+        # SQLAlchemy operators put the quantifier on the right; a directly built
+        # comparison can keep it on the left.
+        items = column("items", AthenaArray(Integer))
+        comparison = BinaryExpression(all_(items), operand, operators.lt)
+        assert self._compile_sql(comparison) == expected
 
     @pytest.mark.parametrize(("aggregate", "function"), [(any_, "any_match"), (all_, "all_match")])
     @pytest.mark.parametrize(

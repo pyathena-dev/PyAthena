@@ -1367,6 +1367,8 @@ SQLAlchemy can rewrite negation into an element-wise comparison before dialect c
 For example, SQLAlchemy 2.0 turns `~(any_(flags) == True)` into an element-wise `!= True` comparison, and older 2.0 releases also rewrite non-boolean comparisons this way; SQLAlchemy 2.1 negates the whole match instead.
 To negate the whole match, always explicitly group the comparison first: `~(any_(flags) == True).self_group()`.
 Quantifiers over subqueries retain their usual SQL compilation.
+When the other operand's expression contains a subquery or a function call, including an aggregate or a window function, it is evaluated once outside the lambda and passed in with `zip_with()`, in the form `zip_with(ARRAY[<operand>], ARRAY[<array>], (o, a) -> any_match(a, v -> o = v))[1]`.
+SQL that `text()`, `literal_column()`, or a type's `bind_expression()` renders does not move an operand by itself, and when the quantified comparison is BETWEEN, IN, or a function used with `as_comparison()`, its values and arguments stay inside the lambda, where Athena rejects subqueries, aggregates, and window functions.
 The lambda variable of `any_match` and `all_match` is named `_pyathena_element_<n>`, and PyAthena picks a name that does not occur, ignoring case, in the names and `text()` SQL it finds in the comparison and the statement.
 PyAthena does not find every name, such as the columns that `select(table)` expands to, a string ORDER BY label, a `filter()` lambda given as a bind parameter, or a schema name from `schema_translate_map`, so do not start names in the statement with `_pyathena_element`.
 
