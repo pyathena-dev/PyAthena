@@ -7092,7 +7092,9 @@ class S3File(AbstractBufferedFile):
                 opened the file.
             S3WriteStateError: If the write was committed while the file
                 stayed open: by ``flush(force=True)`` with ``autocommit``, or
-                by :meth:`commit` after ``flush(force=True)``.
+                by :meth:`commit` after ``flush(force=True)``; or discarded
+                while it stayed open, as an interrupt of :meth:`discard` can
+                leave it.
             ValueError: If the file is not open for writing, also after
                 :meth:`discard` or a :meth:`commit` that closed it, if it
                 was flushed with ``flush(force=True)`` and not committed, or
@@ -7421,8 +7423,9 @@ class S3File(AbstractBufferedFile):
         discarded leaves the write and its data unchanged. The part requests
         that have not started are cancelled, and the running ones make no
         further attempt and are waited for before the abort, whose own
-        retries are not stopped. If the abort fails or is interrupted, the
-        upload is kept, and calling this again retries the abort.
+        retries are not stopped. If the abort fails, or an interrupt stops
+        it before S3 aborted the upload, the upload is kept, and calling this
+        again retries the abort.
 
         Raises:
             RuntimeError: In a forked child process of the process that
