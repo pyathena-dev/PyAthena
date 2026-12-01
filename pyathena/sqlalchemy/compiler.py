@@ -20,6 +20,7 @@ from sqlalchemy.sql.compiler import (
 from sqlalchemy.sql.elements import (
     BindParameter,
     Cast,
+    ClauseList,
     CollectionAggregate,
     Null,
     Slice,
@@ -782,10 +783,17 @@ class AthenaStatementCompiler(SQLCompiler):
             from_linter=from_linter,
             lateral_from_linter=lateral_from_linter,
         )
-        aggregate = binary.right
-        aggregate_on_left = isinstance(binary.left, CollectionAggregate)
-        if aggregate_on_left:
-            aggregate = binary.left
+        if isinstance(binary, FunctionAsBinary):
+            # Reading the left and right of a function used as a comparison
+            # memoizes the function's argument list on the caller's expression,
+            # which a later copy of an annotated function keeps even after its
+            # arguments are replaced, so read the arguments themselves.
+            arguments = cast(ClauseList, binary.sql_function.clause_expr.element).clauses
+            left, right = arguments[binary.left_index - 1], arguments[binary.right_index - 1]
+        else:
+            left, right = binary.left, binary.right
+        aggregate_on_left = isinstance(left, CollectionAggregate)
+        aggregate = left if aggregate_on_left else right
         array_type = (
             self._array_type_inspector.array_type(aggregate.element.type)
             if isinstance(aggregate, CollectionAggregate)
@@ -796,15 +804,11 @@ class AthenaStatementCompiler(SQLCompiler):
             variable = self._array_lambda_name(binary)
             predicate = binary._clone()
             if isinstance(predicate, FunctionAsBinary):
-                # The left and right of a function used as a comparison are
-                # entries of the function's argument list, which the clone
-                # shares with the caller's expression. Copy the list, not the
-                # arguments, so that setting them leaves the caller's function
-                # as it was, and drop the argument list that an annotated
-                # function memoizes.
-                sql_function = predicate.sql_function
+                # Its left and right are entries of the function's argument list,
+                # which the clone shares with the caller. Copy the list, not the
+                # arguments, and drop the list that an annotated function memoizes.
                 predicate.sql_function = visitors.cloned_traverse(
-                    sql_function, {"stop_on": set(sql_function.clauses)}, {}
+                    predicate.sql_function, {"stop_on": set(arguments)}, {}
                 )
                 predicate.sql_function._reset_memoizations()
             item_type = _ArrayTypeInspector.item_type(array_type)
@@ -825,15 +829,15 @@ class AthenaStatementCompiler(SQLCompiler):
                     enclosing = [kw["enclosing_lateral"]]
                     lateral_from_linter.edges.update(
                         product(
-                            self._original_froms(binary.left._from_objects + enclosing),
-                            self._original_froms(binary.right._from_objects + enclosing),
+                            self._original_froms(left._from_objects + enclosing),
+                            self._original_froms(right._from_objects + enclosing),
                         )
                     )
                 else:
                     from_linter.edges.update(
                         product(
-                            self._original_froms(binary.left._from_objects),
-                            self._original_froms(binary.right._from_objects),
+                            self._original_froms(left._from_objects),
+                            self._original_froms(right._from_objects),
                         )
                     )
             sql = super().visit_binary(predicate, override_operator=override_operator, **kw)
