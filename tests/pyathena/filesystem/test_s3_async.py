@@ -6444,6 +6444,41 @@ class TestAioS3StreamedFile:
 
         assert interrupt_each_opcode(AioS3StreamedFile._end_walk, case) > 0
 
+    # An interrupt after a step's coroutine was created and before it was
+    # awaited drops the coroutine.
+    @pytest.mark.filterwarnings("ignore:coroutine .* was never awaited:RuntimeWarning")
+    def test_interrupted_write_flush_is_not_uploaded_again(self):
+        # GH-1638: an interrupt of the flush of a write after it submitted a
+        # part and before it reset the buffer left the buffer to the next
+        # flush, which uploaded the same data again. Wherever the flush is
+        # interrupted, the close either commits all the data, or commits
+        # nothing.
+        block_size = S3Core.MULTIPART_UPLOAD_MIN_PART_SIZE
+        data = b"x" * (block_size - 5)
+        extra = b"z" * 10
+
+        def case(interrupt):
+            fs = AioS3FileSystem(
+                key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
+            )
+            objects, _ = store_s3_objects(fs._sync_fs)
+            loop = asyncio.new_event_loop()
+            try:
+                f = loop.run_until_complete(
+                    fs.open_async("s3://bucket/key", "wb", block_size=block_size)
+                )
+                loop.run_until_complete(f.write(data))
+                # An interrupt ends the event loop, and the task that it hits.
+                interrupt(loop.run_until_complete, f.write(extra))
+                with contextlib.suppress(S3WriteStateError):
+                    loop.run_until_complete(f.close())
+                assert objects.get("key") in (None, data, data + extra)
+            finally:
+                loop.close()
+                fs._sync_fs.close()
+
+        assert interrupt_each_opcode(AioS3StreamedFile.flush, case) > 0
+
     def test_write_waiting_for_part_ends_after_interrupted_abort(self):
         # GH-1638: an interrupt of the abort that a close without commit
         # begins, after it took the waits of the parts and before it resolved

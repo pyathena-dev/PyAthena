@@ -2868,13 +2868,16 @@ class AioS3StreamedFile(AbstractAsyncStreamedFile):
         write, before it uploads the buffer. Unless a close waits for it, it
         leaves the file open. A flush that is not forced does nothing while
         the final flush or another flush is in progress, which uploads the
-        buffer.
+        buffer. If a flush fails or is interrupted, the written data is not
+        committed: the file is closed without committing it, then or by the
+        next write or close.
 
         Args:
             force: Whether this is the final flush of the file, after which
                 the written data is committed.
 
         Raises:
+            BaseException: The error that stopped the flush.
             RuntimeError: In a forked child process of the process that
                 opened the file.
             ValueError: If the file is closed, or force-flushed twice.
@@ -2907,6 +2910,12 @@ class AioS3StreamedFile(AbstractAsyncStreamedFile):
             if await self._upload_chunk() is not False:
                 self.offset += cast(BytesIO, self.buffer).seek(0, 2)
                 self.buffer = BytesIO()
+        except BaseException:
+            # Also for an interrupt outside the cleanup of the steps, such as
+            # after a part was submitted and before the buffer was reset,
+            # which the next flush would upload again.
+            self._seal()
+            raise
         finally:
             self._end_walk(walk)
 
