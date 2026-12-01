@@ -895,9 +895,11 @@ when no object has the key as written and the path is a directory: `get_file` of
 downloads a folder marker `dir/`.
 
 A recursive `chmod()` of `s3://YOUR_S3_BUCKET//` changes the ACLs of the objects that
-`find()` lists, including the key `/`, and not the ACL of the bucket. A version given
-with `s3://YOUR_S3_BUCKET//` is a version of the key `/` for the single-object methods,
-while `info()` raises `ValueError`, because a bucket has no versions.
+`find()` lists, including the key `/`, and not the ACL of the bucket. With a `version_id`
+argument, the single-object methods address that version of the key `/`, while `info()`
+of `s3://YOUR_S3_BUCKET//` looks up the bucket and raises `ValueError`, because a bucket
+has no versions. A version in the path, as in `s3://YOUR_S3_BUCKET//?versionId=v1`, is a
+version of the key `/`, also for `info()`, as described under Versioning.
 
 ## Bucket lifecycle
 
