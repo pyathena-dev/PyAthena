@@ -299,8 +299,10 @@ when it commits, and fsspec discards the files of the transaction that are not
 committed yet.
 
 `discard()` of an `S3File` opened for writing drops the buffered data, closes the file,
-and aborts its multipart upload, so that a later `close()`, also at the end of a `with`
-block, commits nothing.
+and aborts the multipart upload of an uncommitted write, so that a later `close()`, also
+at the end of a `with` block, commits nothing. A write that is already committed, such
+as by `flush(force=True)` with autocommit, stays committed, and `discard()` aborts
+nothing.
 
 The block size for writing, given by the `block_size` argument of `open` or by the
 filesystem's `default_block_size`, must be between 5 MiB and 5 GiB, inclusive, the part
