@@ -15417,6 +15417,47 @@ class TestS3File:
             release.set()
             shutdown_bounded(fs._request_pool)
 
+    def test_interrupted_listing_invalidation_after_abort(self):
+        # GH-1638: an interrupt of the invalidation of the cached listings
+        # after the abort of a multipart write left them stale, as a later
+        # discard() found the write discarded and skipped the invalidation.
+        # It invalidates them again.
+        fs = TestS3FileSystem._make_fs()
+        fs.core.create_multipart_upload = mock.MagicMock(
+            return_value=S3MultipartUpload({"Bucket": "bucket", "Key": "key", "UploadId": "id"})
+        )
+        fs.core.upload_part = mock.MagicMock(
+            side_effect=lambda part_number, **kwargs: S3MultipartUploadPart(
+                {"PartNumber": part_number, "ETag": '"e"'}
+            )
+        )
+        fs.core.abort_multipart_upload = mock.MagicMock()
+        block_size = S3Core.MULTIPART_UPLOAD_MIN_PART_SIZE
+        file = S3File(fs, "s3://bucket/key", "wb", block_size=block_size)
+        invalidations = []
+        invalidate = fs._invalidate_upload_listings
+
+        def interrupted_once(path):
+            invalidations.append(path)
+            if len(invalidations) == 1:
+                raise KeyboardInterrupt
+            invalidate(path)
+
+        try:
+            file.write(b"x" * block_size)
+            with (
+                mock.patch.object(fs, "_invalidate_upload_listings", interrupted_once),
+                pytest.raises(KeyboardInterrupt),
+            ):
+                file.discard()
+            fs.core.abort_multipart_upload.assert_called_once()
+            with mock.patch.object(fs, "_invalidate_upload_listings", interrupted_once):
+                file.discard()
+            assert len(invalidations) == 2
+            fs.core.abort_multipart_upload.assert_called_once()
+        finally:
+            shutdown_bounded(fs._request_pool)
+
     @pytest.mark.parametrize("abort_fails", [False, True])
     def test_commit_failure_and_discard(self, abort_fails):
         # GH-1014: an interrupted completion is aborted by commit(), so a

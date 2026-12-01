@@ -5935,6 +5935,9 @@ class S3FileTarget:
     # The commit requests of the write session counted when the cache of the
     # path was last invalidated after a commit (see commit()).
     _invalidated_commit_attempts: int = field(default=0, init=False, repr=False, compare=False)
+    # Whether an abort may have changed the listings above the upload since
+    # they were last invalidated (see abort()).
+    _abort_listings_stale: bool = field(default=False, init=False, repr=False, compare=False)
 
     @classmethod
     def resolve(
@@ -6313,9 +6316,10 @@ class S3FileTarget:
 
         A failure of the abort that reaches this method, and that shows a
         cached entry to be stale, evicts it. The listings above a multipart
-        upload of a directory bucket are invalidated unless the write was
-        already discarded or is committed instead, as the abort then sends
-        nothing.
+        upload of a directory bucket are invalidated unless the write is
+        committed instead, or was already discarded and its listings
+        invalidated since, as the abort then sends nothing; an interrupt of
+        that invalidation leaves it to the next abort.
 
         Args:
             fs: The filesystem, which caches the object.
@@ -6325,17 +6329,18 @@ class S3FileTarget:
                 :meth:`S3WriteSession.abort_or_log`.
         """
         path = S3Path(self.bucket, self.key)
-        discarded = session.state is S3WriteState.ABORTED
+        if session.multipart and session.state is not S3WriteState.ABORTED:
+            self._abort_listings_stale = True
         try:
             with fs._evicting_stale(path):
                 abort()
         finally:
-            if (
-                session.multipart
-                and not discarded
-                and session.state not in (S3WriteState.COMMITTING, S3WriteState.COMMITTED)
+            if self._abort_listings_stale and session.state not in (
+                S3WriteState.COMMITTING,
+                S3WriteState.COMMITTED,
             ):
                 fs._invalidate_upload_listings(path)
+                self._abort_listings_stale = False
 
 
 class S3File(AbstractBufferedFile):
