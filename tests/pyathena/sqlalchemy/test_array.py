@@ -86,9 +86,18 @@ class TupleArray(types.TypeDecorator):
         return tuple(value) if value is not None else None
 
 
+class _DialectDouble(types.Double):
+    """The implementation that ``RawDouble`` loads for a dialect."""
+
+
 class RawDouble(types.TypeDecorator):
     impl = types.Double(asdecimal=True, decimal_return_scale=2)
     cache_ok = True
+
+    def load_dialect_impl(self, dialect):
+        # 4.x maps no Double to a dialect type, so a distinct class shows that
+        # the declared decorator is resolved for the dialect.
+        return _DialectDouble(asdecimal=True, decimal_return_scale=2)
 
     def result_processor(self, dialect, coltype):
         return lambda value: ("raw", type(self.impl).__name__, type(value), value)
@@ -576,7 +585,7 @@ class TestArrayValueProcessor:
     @pytest.mark.parametrize(
         ("item_type", "implementation"),
         [
-            (RawDouble(), "Double"),
+            (RawDouble(), "_DialectDouble"),
             (OffsetInteger().with_variant(RawDouble(), "awsathena"), "Double"),
         ],
     )
