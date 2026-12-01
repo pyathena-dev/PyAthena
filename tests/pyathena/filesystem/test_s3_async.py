@@ -4285,6 +4285,10 @@ class TestAioS3FileSystem:
         assert store == set()
         fs.pipe("other://bucket/k", b"a")
         assert store == {"k"}
+        # The protocols of the internal S3FileSystem are not those of the
+        # subclass.
+        with pytest.raises(ValueError, match="Invalid S3 path"):
+            fs.pipe("s3://bucket/k", b"a")
 
     def test_get_file_outfile_without_local_path(self):
         # GH-1511: as S3FileSystem.get_file(), the local path is not needed

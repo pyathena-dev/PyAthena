@@ -4259,15 +4259,16 @@ class S3FileSystem(AbstractFileSystem):
                 an ``items()`` method, or a single path, a string or an
                 ``os.PathLike`` object.
             value: The value of a single path.
-            strip: Removes the protocol and the trailing slashes from a
-                path; None for :meth:`_strip_protocol`. ``AioS3FileSystem``
-                passes its own, with the protocols of its class.
+            strip: Normalizes a path as :meth:`_strip_protocol` does; None
+                for :meth:`_strip_protocol`. ``AioS3FileSystem`` passes its
+                own, with the protocols of its class.
 
         Returns:
-            The paths and their values, without the protocol and the
-            trailing slashes, as ``pipe()`` names its destinations, unlike
-            ``pipe_file()``, which writes the key as written; and whether
-            ``path`` is a mapping.
+            The paths and their values, normalized as ``_strip_protocol()``
+            normalizes them (without the protocol and the trailing slashes,
+            except those that end a version ID), as ``pipe()`` names its
+            destinations, unlike ``pipe_file()``, which writes the key as
+            written; and whether ``path`` is a mapping.
 
         Raises:
             ValueError: If ``path`` is neither a path nor a mapping, or two
