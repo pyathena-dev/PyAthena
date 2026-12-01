@@ -8277,6 +8277,20 @@ class TestS3FileSystem:
         fs.pipe_file("s3://bucket/dir/", b"a")
         assert invalidated == ["bucket/dir/"]
 
+    @pytest.mark.parametrize(("source", "data"), [("dir", b"payload"), ("dir/", b"")])
+    def test_get_paired_source_as_written(self, tmp_path, source, data):
+        # GH-1511: a source in a list paired with a list of destinations is
+        # downloaded at its key as written, as get_file() and paired copy()
+        # read it: "dir/" is the folder marker, while "dir" is the object.
+        fs = S3FileSystem(
+            key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
+        )
+        store_s3_objects(fs, {"dir": b"payload", "dir/": b""})
+        out = tmp_path / "out"
+
+        fs.get([f"s3://bucket/{source}"], [str(out)])
+        assert out.read_bytes() == data
+
     def test_get_file_marker_missing_after_listing(self, tmp_path):
         # GH-1511: a folder marker that a cached listing of its directory
         # does not hold is looked up, so get_file() of "dir/" creates the

@@ -879,7 +879,7 @@ What a trailing slash names depends on the method:
 | --- | --- | --- |
 | Single-object methods: `cat_file`, `get_file`, `pipe_file`, `put_file`, `rm_file`, `touch`, `cp_file` (source and destination), `sign`, `metadata`, `getxattr`, `setxattr`, `get_tags`, `put_tags`, and a non-recursive `chmod` | The key `dir/`, such as a folder marker | The key `/` |
 | Lookups and listings: `info`, `exists`, `isfile`, `isdir`, `size`, `checksum`, `created`, `modified`, `open`, `ls`, `find`, `walk`, `du`, `tree`, `mkdir`, and `rmdir` | `dir`: `info`, `isfile`, and `open` find the object `dir` if it exists, and otherwise the directory `dir`; the listings list the directory `dir` | The bucket |
-| Batch methods: `cat`, `rm`, `copy`, `mv`, `get`, `put`, `pipe`, `expand_path`, `glob`, and a recursive `chmod` | As in fsspec: a source is `dir`, as for the lookups, and a single destination of `copy`, `mv`, `get`, or `put` is the directory `dir` | The bucket |
+| Batch methods: `cat`, `rm`, `copy`, `mv`, `get`, `put`, `pipe`, `expand_path`, `glob`, and a recursive `chmod` | As in fsspec: a source that the method expands is `dir`, as for the lookups, and a single destination of `copy`, `mv`, `get`, or `put` is the directory `dir`; a source in a list paired with a list of destinations is the key `dir/`, as below | The bucket |
 
 The lookups and listings normalize paths as fsspec does, dropping the trailing slashes
 (except the slashes that end a version ID, as described under Versioning). An object
@@ -888,8 +888,10 @@ opening `dir/` for reading reads the object `dir` or raises `FileNotFoundError`,
 opening it for writing, and `pipe`, write the object `dir`, while `pipe_file` and
 `put_file` write the object `dir/`. A path with a `?versionId=` suffix keeps the slash
 and refers to the object. `find`, and `ls` of the directory, list the object as a file
-entry, and `copy` and `mv` with lists of both sources and destinations copy it at its
-key as written. `cat_file` sizes a range that needs the size of the object, such as one
+entry, and `copy`, `mv`, and `get` with lists of both sources and destinations copy or
+download it at its key as written, as `cp_file` and `get_file` do:
+`get(["s3://YOUR_S3_BUCKET/dir/"], ["out"])` downloads the folder marker `dir/`, and
+`get(["s3://YOUR_S3_BUCKET/dir"], ["out"])` the object `dir`. `cat_file` sizes a range that needs the size of the object, such as one
 with a negative `end`, by the key as written. `get_file` creates a local directory only
 when no object has the key as written and the path is a directory: `get_file` of `dir/`
 downloads a folder marker `dir/`.

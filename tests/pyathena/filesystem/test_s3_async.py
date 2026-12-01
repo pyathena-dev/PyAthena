@@ -4254,6 +4254,20 @@ class TestAioS3FileSystem:
         fs.get_file("other://bucket/k", str(tmp_path / "out"))
         assert (tmp_path / "out").read_bytes() == b"aa"
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(("source", "data"), [("dir", b"payload"), ("dir/", b"")])
+    async def test_get_paired_source_as_written(self, tmp_path, source, data):
+        # GH-1511: as in S3FileSystem.get(), a source in a list paired with a
+        # list of destinations is downloaded at its key as written.
+        fs = AioS3FileSystem(
+            key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
+        )
+        store_s3_objects(fs._sync_fs, {"dir": b"payload", "dir/": b""})
+        out = tmp_path / "out"
+
+        await fs._get([f"s3://bucket/{source}"], [str(out)])
+        assert out.read_bytes() == data
+
     def test_get_file_outfile_without_local_path(self):
         # GH-1511: as S3FileSystem.get_file(), the local path is not needed
         # with an outfile.
