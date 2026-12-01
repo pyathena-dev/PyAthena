@@ -878,8 +878,8 @@ What a trailing slash names depends on the method:
 | Methods | `s3://YOUR_S3_BUCKET/dir/` | `s3://YOUR_S3_BUCKET//` |
 | --- | --- | --- |
 | Single-object methods: `cat_file`, `get_file`, `pipe_file`, `put_file`, `rm_file`, `touch`, `cp_file` (source and destination), `sign`, `metadata`, `getxattr`, `setxattr`, `get_tags`, `put_tags`, and a non-recursive `chmod` | The key `dir/`, such as a folder marker | The key `/` |
-| Lookups and listings: `info`, `exists`, `isfile`, `isdir`, `size`, `checksum`, `created`, `modified`, `open`, `ls`, `find`, `walk`, `du`, `tree`, `mkdir`, and `rmdir` | `dir`: `info`, `isfile`, and `open` find the object `dir` if it exists, and otherwise the directory `dir`; the listings list the directory `dir` | The bucket |
-| Batch methods: `cat`, `rm`, `copy`, `mv`, `get`, `put`, `pipe`, `expand_path`, `glob`, and a recursive `chmod` | As in fsspec: a source that the method expands is `dir`, as for the lookups, and a single destination of `copy`, `mv`, `get`, or `put` is the directory `dir`; a source in a list paired with a list of destinations is the key `dir/`, as below | The bucket |
+| Lookups and listings: `info`, `exists`, `isfile`, `isdir`, `size`, `checksum`, `created`, `modified`, `open`, `ls`, `find`, `walk`, `du`, `tree`, `mkdir`, and `rmdir` | `dir`: `info` describes the object `dir` if it exists, and otherwise the directory `dir`; `isfile` and `open` take only the object `dir`; the listings list the directory `dir` | The bucket |
+| Batch methods: `cat`, `rm`, `copy`, `mv`, `get`, `put`, `pipe`, `expand_path`, `glob`, and a recursive `chmod` | As in fsspec: a source that the method expands is `dir`, as for the lookups, and a single destination of `copy`, `mv`, `get`, or `put` is the directory `dir`; a source in a list paired with a list of destinations is the key `dir/`, as below | The bucket; the key `/` for a source paired as below |
 
 The lookups and listings normalize paths as fsspec does, dropping the trailing slashes
 (except the slashes that end a version ID, as described under Versioning). An object

@@ -1320,7 +1320,9 @@ class S3FileSystem(AbstractFileSystem):
         returned, the entry of the path in a cached listing of its parent is
         returned, preferring an object to a key prefix of the same name as
         HeadObject does, and a cached listing of its parent without it means
-        it does not exist.
+        it does not exist, except for an ``S3Path`` whose key ends in a slash,
+        such as the folder marker ``dir/``, which is listed in the listing of
+        ``dir`` and is looked up when it is missing from it.
         The cached bucket listing holds only the buckets that the caller owns,
         so a bucket missing from it is looked up with HeadBucket.
         Otherwise, a key path is looked up with HeadObject and, if no object
@@ -1502,7 +1504,8 @@ class S3FileSystem(AbstractFileSystem):
                 max_keys=1,
                 **self.core.operation_params("list_objects_v2", lookup_kwargs),
             )
-        directory = S3Object.directory(path.bucket, path.key.rstrip("/") if path.key else None)
+        directory_key = path.key.rstrip("/") if path.key else None
+        directory = S3Object.directory(path.bucket, directory_key)
         # The page lists the directory as _ls_prefix() does, and lists all
         # of it unless it is truncated.
         listed = [
@@ -1515,9 +1518,14 @@ class S3FileSystem(AbstractFileSystem):
         )
         if (page.key_count or 0) > 0 or listed:
             # Nothing caches the key prefix, and the cached listing of the
-            # parent may predate it.
+            # parent may predate it. A key that ends in a slash, such as dir/,
+            # names the directory dir, which the listing of the parent of dir
+            # holds, not the listing of dir itself.
             self._listing_cache.evict_listing_without_directory(
-                path, directory.name, listed, complete
+                S3Path(path.bucket, directory_key) if directory_key else path,
+                directory.name,
+                listed,
+                complete,
             )
             return directory
         if complete:
@@ -3725,10 +3733,11 @@ class S3FileSystem(AbstractFileSystem):
         Returns:
             True if the source has no version and is a directory.
         """
-        path = rpath if isinstance(rpath, S3Path) else S3Path.parse(self._strip_protocol(rpath))
+        # The key as written, as get_file() reads it.
+        path = self._object_path(rpath)
         if path.version_id or self._requests_version(file_kwargs):
             return False
-        return bool(self.isdir(rpath))
+        return bool(self.isdir(path))
 
     def _requests_version(self, file_kwargs: Mapping[str, Any] | None) -> bool:
         """Return whether the arguments of ``get_file()`` request a version.
@@ -4239,7 +4248,9 @@ class S3FileSystem(AbstractFileSystem):
 
         self._run_batch(pipe_item, items, concurrency)
 
-    def _pipe_items(self, path: Any, value: Any = None) -> tuple[list[tuple[str, Any]], bool]:
+    def _pipe_items(
+        self, path: Any, value: Any = None, strip: Callable[[Any], str] | None = None
+    ) -> tuple[list[tuple[str, Any]], bool]:
         """Return the paths and values that ``pipe()`` writes.
 
         Args:
@@ -4248,6 +4259,9 @@ class S3FileSystem(AbstractFileSystem):
                 an ``items()`` method, or a single path, a string or an
                 ``os.PathLike`` object.
             value: The value of a single path.
+            strip: Removes the protocol and the trailing slashes from a
+                path; None for :meth:`_strip_protocol`. ``AioS3FileSystem``
+                passes its own, with the protocols of its class.
 
         Returns:
             The paths and their values, without the protocol and the
@@ -4263,8 +4277,8 @@ class S3FileSystem(AbstractFileSystem):
             path = stringify_path(path)
             if not isinstance(path, str):
                 raise ValueError("path must be a str or a mapping")
-            return [(self._strip_protocol(path), value)], False
-        items = [(self._strip_protocol(k), v) for k, v in path.items()]
+            return [((strip or self._strip_protocol)(path), value)], False
+        items = [((strip or self._strip_protocol)(k), v) for k, v in path.items()]
         if len({k for k, _ in items}) != len(items):
             raise ValueError("Cannot pipe several values to the same destination.")
         return items, True
@@ -4952,8 +4966,9 @@ class S3FileSystem(AbstractFileSystem):
 
         Note:
             Directories are not supported for upload. If lpath is a directory,
-            the method returns without performing any operation. Bucket-only
-            destinations (without key) are also not supported.
+            the method returns without performing any operation once rpath
+            is parsed, which raises ``ValueError`` for an invalid path.
+            Bucket-only destinations (without key) are also not supported.
         """
         self._put_file_with_opener(lpath, rpath, callback, mode, self._open_path, **kwargs)
 

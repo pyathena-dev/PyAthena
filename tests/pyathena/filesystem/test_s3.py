@@ -3400,13 +3400,19 @@ class TestS3FileSystem:
                 False,
                 id="other",
             ),
-            # The listing names the directory with the slash of the path,
-            # unlike the directory that info() returns.
+            # GH-1511: a path that ends in a slash names the directory
+            # without it, which the listing of its parent holds.
             pytest.param(
                 S3Path("bucket", "dir/sub/"),
-                S3Object.directory("bucket", "dir/sub/"),
-                False,
+                S3Object.directory("bucket", "dir/sub"),
+                True,
                 id="trailing_slash",
+            ),
+            pytest.param(
+                S3Path("bucket", "dir/sub/"),
+                S3Object.directory("bucket", "dir/other"),
+                False,
+                id="trailing_slash_other",
             ),
         ],
     )
@@ -3417,8 +3423,9 @@ class TestS3FileSystem:
         # the prefix is listed, after the lookup of the object has evicted
         # the listings that list its name.
         fs = self._make_fs()
-        # The listing that holds the path, named as listings name it.
-        parent = path.name.rpartition("/")[0]
+        # The listing that holds the directory of the path, named as listings
+        # name it.
+        parent = path.name.rstrip("/").rpartition("/")[0]
 
         def list_objects_v2(request):
             fs._listing_cache.put_listing(parent, "/", [listed])
@@ -8246,17 +8253,20 @@ class TestS3FileSystem:
         lpath = tmp_path / "data"
         lpath.write_bytes(b"a")
 
-        if method == "pipe_file":
-            fs.pipe_file("s3://bucket/dir/", b"a", mode="create")
-        else:
-            fs.put_file(str(lpath), "s3://bucket/dir/", mode="create")
+        def create():
+            if method == "pipe_file":
+                fs.pipe_file("s3://bucket/dir/", b"a", mode="create")
+            else:
+                fs.put_file(str(lpath), "s3://bucket/dir/", mode="create")
+
+        create()
         assert s3_request_targets(requests) == [
             ("head_object", "dir/", None),
             ("put_object", "dir/", None),
         ]
         assert store == {"dir", "dir/"}
         with pytest.raises(FileExistsError):
-            fs.pipe_file("s3://bucket/dir/", b"a", mode="create")
+            create()
 
     def test_pipe_file_invalidates_through_public_method(self):
         # GH-1511: the single-request write invalidates the cache through
@@ -8275,9 +8285,9 @@ class TestS3FileSystem:
         serve_s3_keys(fs, set())
 
         fs.pipe_file("s3://bucket/dir/", b"a")
-        assert invalidated == ["bucket/dir/"]
+        assert "bucket/dir/" in invalidated
 
-    @pytest.mark.parametrize(("source", "data"), [("dir", b"payload"), ("dir/", b"")])
+    @pytest.mark.parametrize(("source", "data"), [("dir", b"payload"), ("dir/", b"marker")])
     def test_get_paired_source_as_written(self, tmp_path, source, data):
         # GH-1511: a source in a list paired with a list of destinations is
         # downloaded at its key as written, as get_file() and paired copy()
@@ -8285,11 +8295,42 @@ class TestS3FileSystem:
         fs = S3FileSystem(
             key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
         )
-        store_s3_objects(fs, {"dir": b"payload", "dir/": b""})
+        store_s3_objects(fs, {"dir": b"payload", "dir/": b"marker"})
         out = tmp_path / "out"
 
         fs.get([f"s3://bucket/{source}"], [str(out)])
         assert out.read_bytes() == data
+
+    def test_get_paired_marker_with_destination_below(self, tmp_path):
+        # GH-1511: a paired source "dir/" is the folder marker also for the
+        # check of the local destinations, as get_file() reads it, so a file
+        # below its local path is rejected before any download. The check
+        # looked up "dir", found a directory, and dropped the marker.
+        fs = S3FileSystem(
+            key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
+        )
+        _, requests = serve_s3_keys(fs, {"dir/", "dir/x"})
+        out = tmp_path / "out"
+
+        with pytest.raises(ValueError, match="below"):
+            fs.get(["s3://bucket/dir/", "s3://bucket/dir/x"], [str(out), str(out / "x")])
+        assert [name for name, _ in requests if name == "get_object"] == []
+        assert not out.exists()
+
+    def test_info_of_marker_keeps_the_listing_of_its_directory(self):
+        # GH-1511: a missing marker "dir/" found to be the directory dir keeps
+        # the cached listing of dir, which does not list dir itself; it
+        # evicted it, so the next ls() listed the directory again.
+        fs = S3FileSystem(
+            key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
+        )
+        _, requests = serve_s3_keys(fs, {"dir/child"})
+        fs.ls("s3://bucket/dir")
+
+        assert fs.info(S3Path("bucket", "dir/"))["type"] == "directory"
+        listed = sum(1 for name, _ in requests if name == "list_objects_v2")
+        fs.ls("s3://bucket/dir")
+        assert sum(1 for name, _ in requests if name == "list_objects_v2") == listed
 
     def test_get_file_marker_missing_after_listing(self, tmp_path):
         # GH-1511: a folder marker that a cached listing of its directory

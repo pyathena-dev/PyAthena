@@ -4250,23 +4250,41 @@ class TestAioS3FileSystem:
         with fs.transaction if intrans else contextlib.nullcontext():
             fs.pipe_file("other://bucket/p/", b"x")
             fs.put_file(str(local), "other://bucket/u/")
+            # A write of a transaction is committed with it.
+            assert store == ({"k"} if intrans else {"k", "p/", "u/"})
         assert store == {"k", "p/", "u/"}
         fs.get_file("other://bucket/k", str(tmp_path / "out"))
         assert (tmp_path / "out").read_bytes() == b"aa"
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize(("source", "data"), [("dir", b"payload"), ("dir/", b"")])
+    @pytest.mark.parametrize(("source", "data"), [("dir", b"payload"), ("dir/", b"marker")])
     async def test_get_paired_source_as_written(self, tmp_path, source, data):
         # GH-1511: as in S3FileSystem.get(), a source in a list paired with a
         # list of destinations is downloaded at its key as written.
         fs = AioS3FileSystem(
             key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
         )
-        store_s3_objects(fs._sync_fs, {"dir": b"payload", "dir/": b""})
+        store_s3_objects(fs._sync_fs, {"dir": b"payload", "dir/": b"marker"})
         out = tmp_path / "out"
 
         await fs._get([f"s3://bucket/{source}"], [str(out)])
         assert out.read_bytes() == data
+
+    def test_pipe_spellings_of_one_object_subclass_protocol(self):
+        # GH-1511: _pipe() finds two spellings of a path of a subclass with
+        # other protocols to name the same object, as it does for s3.
+
+        class Other(AioS3FileSystem):
+            protocol = ("other",)
+
+        fs = Other(key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True)
+        store, _ = serve_s3_keys(fs._sync_fs, set())
+
+        with pytest.raises(ValueError, match="same destination"):
+            fs.pipe({"other://bucket/k": b"a", "other::bucket/k": b"b"})
+        assert store == set()
+        fs.pipe("other://bucket/k", b"a")
+        assert store == {"k"}
 
     def test_get_file_outfile_without_local_path(self):
         # GH-1511: as S3FileSystem.get_file(), the local path is not needed
@@ -4278,6 +4296,10 @@ class TestAioS3FileSystem:
         out = io.BytesIO()
 
         fs.get_file("s3://bucket/k", outfile=out)
+        assert out.getvalue() == b"aa"
+        # Positionally, as S3FileSystem.get_file() takes it.
+        out = io.BytesIO()
+        fs.get_file("s3://bucket/k", None, Callback(), out)
         assert out.getvalue() == b"aa"
 
     @pytest.mark.asyncio

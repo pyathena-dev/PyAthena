@@ -583,6 +583,7 @@ class AioS3FileSystem(AsyncFileSystem):
         rpath: str | os.PathLike[str] | S3Path,
         lpath: str | os.PathLike[str] | IO[bytes] | None = None,
         callback=_DEFAULT_CALLBACK,
+        outfile: IO[bytes] | None = None,
         **kwargs,
     ) -> None:
         """Download an S3 file to a local path or a file-like object.
@@ -595,13 +596,14 @@ class AioS3FileSystem(AsyncFileSystem):
             lpath: Local destination path, or a file-like object to write to;
                 ignored, and may be None, with ``outfile``.
             callback: Progress callback.
-            **kwargs: Passed to :meth:`S3FileSystem.get_file`, such as
-                ``outfile``.
+            outfile: A file-like object to write to instead of ``lpath``, as
+                in :meth:`S3FileSystem.get_file`.
+            **kwargs: Passed to :meth:`S3FileSystem.get_file`.
         """
         # See _pipe_file.
         rpath = self._object_path(rpath)
         await self._thread_pool.run(
-            self._sync_fs.get_file, rpath, lpath, callback=callback, **kwargs
+            self._sync_fs.get_file, rpath, lpath, callback=callback, outfile=outfile, **kwargs
         )
 
     async def _mkdir(
@@ -1367,7 +1369,9 @@ class AioS3FileSystem(AsyncFileSystem):
                 request.
         """
         limit = self._sync_fs._batch_limit(batch_size)
-        items, _ = self._sync_fs._pipe_items(path, value)
+        # With the protocols of this class, so that two spellings of a path
+        # are found to name the same object.
+        items, _ = self._sync_fs._pipe_items(path, value, self._strip_protocol)
         concurrency = min(limit, len(items))
         pipe_kwargs = self._sync_fs._batch_kwargs(concurrency, kwargs)
 
