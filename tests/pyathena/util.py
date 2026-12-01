@@ -2555,8 +2555,9 @@ def store_s3_objects(fs, objects=None):
     A PutObject stores its body; a multipart upload stores its parts, also
     those that a part copy copies from an object of the bucket, in the order
     that its completion lists them. Each upload has an ID of its own; an
-    aborted upload drops its parts, and a request of an aborted or unknown
-    upload, or of another key, raises ``NoSuchUpload``, as S3 does. A
+    aborted upload drops its parts, and a request of an aborted, completed,
+    or unknown upload, or of another key, raises ``NoSuchUpload``, as S3
+    does. A
     write with ``IfNoneMatch`` of a key that exists raises
     ``FileExistsError``. The requests may come
     from several threads at once. They are answered as the core sends them
@@ -2573,10 +2574,10 @@ def store_s3_objects(fs, objects=None):
     """
     objects = dict(objects or {})
     # The key of each upload ID, the parts by upload ID and part number, and
-    # the aborted upload IDs.
+    # the aborted or completed upload IDs.
     upload_keys: dict[str, str] = {}
     parts: dict[tuple[str, int], bytes] = {}
-    aborted: set[str] = set()
+    ended: set[str] = set()
     uploads = itertools.count(1)
     requests: list[str] = []
     lock = threading.Lock()
@@ -2586,9 +2587,7 @@ def store_s3_objects(fs, objects=None):
         upload_id = request.get("UploadId")
         with lock:
             requests.append(name)
-            if upload_id is not None and (
-                upload_id in aborted or upload_keys.get(upload_id) != key
-            ):
+            if upload_id is not None and (upload_id in ended or upload_keys.get(upload_id) != key):
                 raise ClientError({"Error": {"Code": "NoSuchUpload", "Message": key}}, name)
             if name in {"put_object", "complete_multipart_upload"} and (
                 request.get("IfNoneMatch") == "*" and key in objects
@@ -2602,7 +2601,7 @@ def store_s3_objects(fs, objects=None):
                 upload_keys[upload_id] = key
                 return {"Bucket": "bucket", "Key": key, "UploadId": upload_id}
             elif name == "abort_multipart_upload":
-                aborted.add(upload_id)
+                ended.add(upload_id)
                 for part in [part for part in parts if part[0] == upload_id]:
                     del parts[part]
                 return {}
@@ -2619,6 +2618,7 @@ def store_s3_objects(fs, objects=None):
             elif name == "complete_multipart_upload":
                 numbers = [p["PartNumber"] for p in request["MultipartUpload"]["Parts"]]
                 objects[key] = b"".join(parts[(upload_id, number)] for number in numbers)
+                ended.add(upload_id)
                 return {"Bucket": "bucket", "Key": key, "ETag": '"e"'}
             elif name in {"head_object", "get_object"}:
                 if key not in objects:

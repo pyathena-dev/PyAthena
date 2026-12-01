@@ -15367,10 +15367,11 @@ class TestS3File:
     @pytest.mark.parametrize("during", ["write", "commit"])
     def test_collected_end_of_write_during_operation_is_refused(self, operation, during):
         # GH-1638: a finalizer that commits, discards, or force-flushes the
-        # file during a collection that interrupted a flush or a commit of
-        # the file in the same thread raced that operation: a commit during
-        # the flush of a write completed the upload with the parts uploaded
-        # so far. It raises, and the interrupted operation goes on.
+        # file during a collection that interrupted a flush of a write, or a
+        # commit before its final flush, in the same thread raced that
+        # operation: a commit during the flush of a write completed the
+        # upload with the parts uploaded so far. It raises, and the
+        # interrupted operation goes on.
         block_size = S3Core.MULTIPART_UPLOAD_MIN_PART_SIZE
         fs = S3FileSystem(
             key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
@@ -15393,6 +15394,7 @@ class TestS3File:
                     refused.append(e)
 
         submit_part = S3WriteSession.submit_part
+        close = S3File.close
         collected = []
 
         def collect_and_submit_part(session, part_number, body):
@@ -15402,19 +15404,27 @@ class TestS3File:
                 gc.collect()
             return submit_part(session, part_number, body)
 
+        def collect_and_close(file):
+            # A collection on entry to the close of the commit, before its
+            # final flush.
+            if not collected:
+                collected.append(file)
+                gc.collect()
+            close(file)
+
         gc.disable()
         try:
             file = S3File(fs, "s3://bucket/key", "wb", block_size=block_size, autocommit=False)
             file.write(b"x" * block_size)
             Ender(file)
-            with mock.patch.object(S3WriteSession, "submit_part", collect_and_submit_part):
-                if during == "write":
+            if during == "write":
+                with mock.patch.object(S3WriteSession, "submit_part", collect_and_submit_part):
                     file.write(b"y" * block_size)
-                    file.write(b"z" * 3)
-                    file.commit()
-                else:
-                    # The final flush of the commit submits part 2.
-                    file.write(b"y" * 3)
+                file.write(b"z" * 3)
+                file.commit()
+            else:
+                file.write(b"y" * 3)
+                with mock.patch.object(S3File, "close", collect_and_close):
                     file.commit()
         finally:
             gc.enable()
@@ -15561,8 +15571,10 @@ class TestS3File:
                 Closer(f)
                 gc.collect()
                 release.set()
-                # The thread has tried to claim the close.
+                # The thread has tried to claim the close, which the
+                # fallback holds, so that it did not close the file.
                 assert thread_ended.wait(EVENT_TIMEOUT)
+                assert not f.closed
                 call_bounded(f.close)
         finally:
             release.set()
