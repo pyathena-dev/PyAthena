@@ -6010,6 +6010,11 @@ class S3File(AbstractBufferedFile):
         """
         if self.buffer is None and getattr(self, "closed", False):
             return
+        if not self._inherited() and self._session is not None:
+            # Before the buffer is dropped, so that an interrupt from here on
+            # leaves the write refusing its commit, not committable without
+            # its data.
+            self._session.begin_abort()
         self.buffer = None
         self.closed = True
         if self._inherited():
@@ -6223,7 +6228,8 @@ class S3File(AbstractBufferedFile):
         running ones make no further attempt and are waited for before the
         abort, whose own retries are not stopped. If the abort fails or is
         interrupted, the upload is kept, and calling this again retries the
-        abort. Afterwards, :meth:`commit` raises
+        abort. Afterwards, also when the abort failed or was interrupted,
+        :meth:`commit` raises
         :class:`~pyathena.filesystem.s3_writer.S3MultipartStateError`. A
         committed file is only closed, and a file opened for reading is left
         unchanged. Waits first for a close of the file that was handed over
@@ -6239,6 +6245,8 @@ class S3File(AbstractBufferedFile):
         self._raise_unless_closed_later()
         if self._session is None:
             return
+        # Before the buffer is dropped, as in _close_without_commit().
+        self._session.begin_abort()
         self.buffer = None
         self.closed = True
         try:
