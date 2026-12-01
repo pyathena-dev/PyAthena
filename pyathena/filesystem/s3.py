@@ -6922,7 +6922,9 @@ class S3File(AbstractBufferedFile):
         interrupted, the upload is kept, and calling this again retries the
         abort. Afterwards, also when the abort failed or was interrupted,
         :meth:`commit` raises
-        :class:`~pyathena.filesystem.s3_writer.S3WriteStateError`. A
+        :class:`~pyathena.filesystem.s3_writer.S3WriteStateError`, or first
+        the error of a request of the write that failed and has not been
+        raised yet. A
         committed file is only closed, and a file opened for reading is left
         unchanged. Waits first for a close of the file that was handed over
         to another thread (see :meth:`close`).
