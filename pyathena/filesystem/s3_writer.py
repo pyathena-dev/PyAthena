@@ -1113,8 +1113,9 @@ class S3WriteSession:
                 self._executor.submit_to(request, self._send_part, method, **kwargs)
         except BaseException as e:
             with self._lock:
-                if request not in self._requests:
-                    # Refused before it was tracked, or already settled.
+                if request not in self._requests and not request.done():
+                    # Refused before it was tracked: a tracked request stays
+                    # tracked until it settles.
                     raise
                 # Recorded before the cancellation, which would record its
                 # own. Also for an interrupt after the request was tracked
