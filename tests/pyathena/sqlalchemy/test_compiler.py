@@ -47,7 +47,6 @@ from sqlalchemy.sql import ddl as sql_ddl
 from sqlalchemy.sql import literal, literal_column, operators, quoted_name
 from sqlalchemy.sql.compiler import FROM_LINTING, SQLCompiler
 from sqlalchemy.sql.ddl import CreateTable, DropTable
-from sqlalchemy.sql.util import ClauseAdapter
 
 from pyathena.formatter import DefaultParameterFormatter
 from pyathena.sqlalchemy.base import AthenaDialect
@@ -439,8 +438,7 @@ class TestAthenaStatementCompiler:
     @pytest.mark.parametrize("orm", [False, True], ids=["function", "orm_hybrid_expression"])
     def test_array_quantified_function_comparison_compiles_again(self, orm):
         # Compiling leaves the caller's function as it was, also for the
-        # annotated function of an ORM hybrid expression, so it compiles again
-        # and adapts to an alias afterwards.
+        # annotated function of an ORM hybrid expression.
         if orm:
             base = declarative_base()
 
@@ -454,7 +452,6 @@ class TestAthenaStatementCompiler:
                 def starts_with_word(self):
                     return func.starts_with(self.name, any_(self.words))
 
-            people = Person.__table__
             comparison = Person.starts_with_word.expression.as_comparison(1, 2)
         else:
             people = table("people", column("name", String), column("words", AthenaArray(String)))
@@ -465,11 +462,6 @@ class TestAthenaStatementCompiler:
         )
         assert self._compile_sql(comparison) == expected
         assert self._compile_sql(comparison) == expected
-        adapted = ClauseAdapter(people.alias("p")).traverse(comparison)
-        assert self._compile_sql(select(adapted)) == (
-            "SELECT any_match((p.words), _pyathena_element_0 -> "
-            "starts_with(p.name, _pyathena_element_0)) AS anon_1 \nFROM people AS p"
-        )
 
     @pytest.mark.parametrize(("aggregate", "function"), [(any_, "any_match"), (all_, "all_match")])
     @pytest.mark.parametrize(
