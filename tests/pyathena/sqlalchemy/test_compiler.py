@@ -41,7 +41,7 @@ from sqlalchemy import (
 from sqlalchemy.engine.url import make_url
 from sqlalchemy.ext.compiler import compiles
 from sqlalchemy.orm import aliased, declarative_base
-from sqlalchemy.sql import literal, literal_column, operators
+from sqlalchemy.sql import literal, literal_column, operators, quoted_name
 from sqlalchemy.sql.compiler import FROM_LINTING, SQLCompiler
 from sqlalchemy.sql.ddl import CreateTable, DropTable
 
@@ -1207,6 +1207,14 @@ class TestAthenaStatementCompiler:
                 "UPDATE events -- audit\n SET id=2 WHERE events.id = 1",
             ),
             (
+                # Recognition reads the hint as given: quoted_name keeps the
+                # case of quote=True in upper(), so the hint follows the alias.
+                "alias",
+                quoted_name("for version as of 1 -- audit", True),
+                "SELECT count(*) AS count_1 \n"
+                "FROM events AS a for version as of 1 -- audit\n, other",
+            ),
+            (
                 "two_froms",
                 "FOR VERSION AS OF 1 -- audit\r",
                 "SELECT count(*) AS count_1 \nFROM events FOR VERSION AS OF 1 -- audit\r\n, other",
@@ -1231,6 +1239,7 @@ class TestAthenaStatementCompiler:
             "subquery",
             "delete",
             "update",
+            "quoted_name_keeps_recognition",
             "comment_before_carriage_return",
             "ended_by_line_break",
             "comment_on_earlier_line",

@@ -1209,7 +1209,9 @@ class AthenaStatementCompiler(SQLCompiler):
         Returns:
             The FROM element with the hint.
         """
-        hint = self._end_line_comment(hint)
+        # The time-travel recognition reads the hint as given: a quoted_name
+        # keeps its own upper().
+        ended = self._end_line_comment(hint)
         element = table
         while isinstance(element, FromClauseAlias):
             element = element.element
@@ -1231,8 +1233,8 @@ class AthenaStatementCompiler(SQLCompiler):
                 parts = None
             if parts is not None:
                 prefix, suffix = parts
-                return super().format_from_hint_text(prefix, table, hint, iscrud) + suffix
-        return super().format_from_hint_text(sqltext, table, hint, iscrud)
+                return super().format_from_hint_text(prefix, table, ended, iscrud) + suffix
+        return super().format_from_hint_text(sqltext, table, ended, iscrud)
 
     @override
     def get_statement_hint_text(self, hint_texts):
@@ -1254,9 +1256,9 @@ class AthenaStatementCompiler(SQLCompiler):
     def _end_line_comment(self, hint):
         """End a hint's trailing line comment with a line break.
 
-        SQLAlchemy renders what follows a hint on the hint's line, such as an
-        alias, another FROM element, a JOIN, a WHERE clause, a UNION, or a
-        closing parenthesis. A line comment at the end of the hint would turn
+        What follows a hint is rendered on the hint's line, such as an alias,
+        another FROM element, a JOIN, the WHERE clause of a DELETE, a UNION, or
+        a closing parenthesis. A line comment at the end of the hint would turn
         that text into a comment. A hint whose last line contains ``--`` gets a
         line break, even when the ``--`` is not a comment, such as one in a
         string literal; the line break does not change what the statement does.
