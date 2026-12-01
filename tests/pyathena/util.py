@@ -2276,7 +2276,9 @@ def store_s3_objects(fs, objects=None):
         of the requests.
     """
     objects = dict(objects or {})
-    # The parts by upload ID and part number, and the aborted upload IDs.
+    # The key of each upload ID, the parts by upload ID and part number, and
+    # the aborted upload IDs.
+    upload_keys: dict[str, str] = {}
     parts: dict[tuple[str, int], bytes] = {}
     aborted: set[str] = set()
     uploads = itertools.count(1)
@@ -2289,12 +2291,14 @@ def store_s3_objects(fs, objects=None):
         upload_id = request.get("UploadId")
         with lock:
             requests.append(name)
-            if upload_id in aborted:
+            if upload_id is not None and (upload_id in aborted or upload_keys[upload_id] != key):
                 raise ClientError({"Error": {"Code": "NoSuchUpload", "Message": key}}, name)
             if name == "put_object":
                 objects[key] = bytes(request.get("Body") or b"")
             elif name == "create_multipart_upload":
-                return {"Bucket": "bucket", "Key": key, "UploadId": f"uploadid{next(uploads)}"}
+                upload_id = f"uploadid{next(uploads)}"
+                upload_keys[upload_id] = key
+                return {"Bucket": "bucket", "Key": key, "UploadId": upload_id}
             elif name == "abort_multipart_upload":
                 aborted.add(upload_id)
                 for part in [part for part in parts if part[0] == upload_id]:

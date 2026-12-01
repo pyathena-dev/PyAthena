@@ -3965,8 +3965,11 @@ class S3FileSystem(AbstractFileSystem):
             try:
                 file._write_and_close(value)
             except BaseException:
-                # Also for an interrupt on entry to the call.
-                file._close_without_commit()
+                if not file.closed:
+                    # Also for an interrupt on entry to the call. A failed
+                    # close has closed the file without committing it, unless
+                    # its final flush ended, which leaves the write complete.
+                    file._close_without_commit()
                 raise
             return
         s3_path = S3Path.parse(path)
@@ -4546,8 +4549,11 @@ class S3FileSystem(AbstractFileSystem):
             try:
                 file._write_file_and_close(local, callback)
             except BaseException:
-                # Also for an interrupt on entry to the call.
-                file._close_without_commit()
+                if not file.closed:
+                    # Also for an interrupt on entry to the call. A failed
+                    # close has closed the file without committing it, unless
+                    # its final flush ended, which leaves the write complete.
+                    file._close_without_commit()
                 raise
 
     def get_file(
@@ -6033,7 +6039,9 @@ class S3File(AbstractBufferedFile):
             # does not repeat, or the invalidation of the listings after its
             # abort.
             self._executor.shutdown(wait=False)
-            if session is not None:
+            if session is not None and session.state is _S3WriteState.ABORTED:
+                # Not while an abort runs, such as one that a collection
+                # interrupted in this thread, which invalidates them itself.
                 self._invalidate_aborted_listings()
             return
         flushed = False
@@ -6052,8 +6060,9 @@ class S3File(AbstractBufferedFile):
         finally:
             # The executor is shut down even if the final flush fails. The
             # abort of a failed one has waited for the running parts, unless
-            # an interrupt stopped that wait, which this does not repeat.
-            self._executor.shutdown(wait=flushed)
+            # an interrupt stopped that wait, which this does not repeat; the
+            # range reads of a file opened for reading are waited for.
+            self._executor.shutdown(wait=flushed or self._session is None)
 
     def __del__(self) -> None:
         """Close the file when it is finalized without having been closed.
@@ -6374,12 +6383,17 @@ class S3File(AbstractBufferedFile):
                 file is closed without committing it.
             RuntimeError: In a forked child process of the process that
                 opened the file.
+            RuntimeError: Also with ``force`` during a garbage collection
+                that interrupted a flush, commit, or discard of the file in
+                this thread.
             ValueError: If the file is closed, or if ``force`` is given again
                 after a forced flush; or, after which the file is closed
                 without committing it, if a write during a garbage collection
                 was refused or interrupted (see :meth:`write`).
         """
         self._check_process()
+        if force:
+            self._raise_if_operating_in_collection()
         if (
             not force
             and not self.closed
@@ -6587,8 +6601,9 @@ class S3File(AbstractBufferedFile):
         """Write the whole value and close the file.
 
         Unlike a ``with`` block, the caller closes the file without committing
-        it if this raises, also for an interrupt on entry, so the existing
-        object is left unchanged.
+        it if the write raises, also for an interrupt on entry, so that the
+        existing object is left unchanged; a failed close is handled by
+        :meth:`close`.
 
         Args:
             value: The bytes to write.
@@ -6604,7 +6619,8 @@ class S3File(AbstractBufferedFile):
 
         Unlike a ``with`` block, the caller closes the file without committing
         it if a read, write, or progress update raises, also for an
-        interrupt on entry, so the existing object is left unchanged.
+        interrupt on entry, so that the existing object is left unchanged; a
+        failed close is handled by :meth:`close`.
 
         Args:
             local: The local file to read from.
@@ -6784,7 +6800,10 @@ class S3File(AbstractBufferedFile):
                 self._invalidated_commit_attempts = session.commit_attempts
 
     def _raise_if_operating_in_collection(self) -> None:
-        """Refuse a commit or discard during a collection that interrupted one of this file.
+        """Refuse to end the write during a collection that interrupted an operation of the file.
+
+        For a commit, a discard, or a final flush, which the interrupted
+        flush, commit, or discard of the file in this thread would race.
 
         Raises:
             RuntimeError: If this is called during a garbage collection that
@@ -6795,7 +6814,7 @@ class S3File(AbstractBufferedFile):
             raise RuntimeError(
                 f"s3://{self.bucket}/{self.key} is being flushed, committed, or discarded "
                 "in this thread, which a garbage collection interrupted; it cannot be "
-                "committed or discarded during the collection."
+                "committed, discarded, or force-flushed during the collection."
             )
 
     def discard(self) -> None:
