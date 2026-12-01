@@ -301,7 +301,8 @@ uploads.
 
 A file returned by `open` whose write, flush, or commit has failed, also in the final
 flush of `close()`, or which has been discarded, cannot be committed: its `commit()`
-raises `S3MultipartStateError`. An interrupt that stops a flush, also the final flush of
+raises `S3MultipartStateError`, or first the error of a request of the write that failed and
+has not been raised yet. An interrupt that stops a flush, also the final flush of
 `close()` or `commit()`, or a write after it added data to the buffer, does the same as
 a failure. Inside a
 transaction, a write error that the caller catches therefore makes the transaction fail
@@ -312,7 +313,10 @@ committed yet.
 and aborts the multipart upload of an uncommitted write, so that a later `close()`, also
 at the end of a `with` block, commits nothing. A write that is already committed, such
 as by `flush(force=True)` with autocommit, or by a close handed over to another thread
-that `discard()` waits for first, stays committed, and `discard()` aborts nothing.
+that `discard()` waits for first, stays committed, and `discard()` aborts nothing. A file
+that an interrupt of `discard()` leaves open raises `S3MultipartStateError` from `write()`,
+and its `close()` commits nothing. Closing a file again does not wait again for the
+running requests whose wait an interrupt stopped.
 
 The block size for writing, given by the `block_size` argument of `open` or by the
 filesystem's `default_block_size`, must be between 5 MiB and 5 GiB, inclusive, the part
