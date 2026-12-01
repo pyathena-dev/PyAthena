@@ -40,7 +40,7 @@ from pyathena.sqlalchemy.types import (
     AthenaStruct,
     AthenaTimestamp,
 )
-from tests.pyathena.util import executed_sql, fetched_scalar
+from tests.pyathena.util import executed_sql, fetched_scalar, recording_engine
 
 
 class Color(Enum):
@@ -200,6 +200,99 @@ class TestAthenaArray:
         assert isinstance(type_, types.NullType)
 
 
+@pytest.mark.parametrize(
+    "type_",
+    [AthenaArray(Integer), AthenaMap(String, Integer), AthenaStruct(("a", Integer))],
+)
+@pytest.mark.parametrize(
+    ("negate", "expected"),
+    [(False, "c IN (NULL) AND (1 != 1)"), (True, "(c NOT IN (NULL) OR (1 = 1))")],
+)
+@pytest.mark.xfail(
+    reason="SQLAlchemy renders a bind expression around the empty-set expression of an empty IN",
+    strict=True,
+)
+def test_empty_in(type_, negate, expected):
+    value = column("c", type_)
+    condition = value.not_in([]) if negate else value.in_([])
+    assert executed_sql(select(column("x")).where(condition)) == f"SELECT x \nWHERE {expected}"
+
+
+@pytest.mark.parametrize(
+    ("type_", "values", "expected"),
+    [
+        (AthenaArray(Integer), [[1, 2]], "c IN (CAST(ARRAY[1, 2] AS ARRAY(INTEGER)))"),
+        (
+            AthenaMap(String, Integer),
+            [{"k": 1}, {}],
+            "c IN (CAST(MAP(ARRAY['k'], ARRAY[1]) AS MAP(VARCHAR, INTEGER)), "
+            "CAST(MAP(ARRAY[], ARRAY[]) AS MAP(VARCHAR, INTEGER)))",
+        ),
+        (AthenaStruct(("a", Integer)), [(1,)], "c IN (CAST(ROW(1) AS ROW(a INTEGER)))"),
+    ],
+)
+@pytest.mark.parametrize("bound", [True, False])
+def test_in_casts_each_value(type_, values, expected, bound):
+    statement = select(column("x")).where(column("c", type_).in_(values))
+    sql = (
+        executed_sql(statement)
+        if bound
+        else str(statement.compile(dialect=AthenaDialect(), compile_kwargs={"literal_binds": True}))
+    )
+    assert sql == f"SELECT x \nWHERE {expected}"
+
+
+@pytest.mark.parametrize("bound", [True, False])
+def test_null_value_is_typed(bound):
+    statement = select(literal(None, AthenaArray(Integer)))
+    sql = (
+        executed_sql(statement)
+        if bound
+        else str(statement.compile(dialect=AthenaDialect(), compile_kwargs={"literal_binds": True}))
+    )
+    assert "transform(CAST(null AS ARRAY(INTEGER))" in sql.replace("NULL", "null")
+
+
+@pytest.mark.xfail(
+    reason="SQLAlchemy splits a literal-execute IN value at ', ' to apply a bind expression",
+    strict=True,
+)
+def test_literal_execute_in():
+    parameter = bindparam("values", expanding=True, literal_execute=True)
+    statement = select(column("x")).where(column("c", AthenaArray(Integer)).in_(parameter))
+    assert executed_sql(statement, {"values": [[1, 2]]}) == (
+        "SELECT x \nWHERE c IN (CAST(ARRAY[1, 2] AS ARRAY(INTEGER)))"
+    )
+
+
+def test_in_resolves_decorators_once():
+    class Counted(types.TypeDecorator):
+        impl = Integer
+        cache_ok = True
+        loads = 0
+
+        def load_dialect_impl(self, dialect):
+            type(self).loads += 1
+            return Integer()
+
+    value = column("c", AthenaMap(String, Counted()))
+    statement = select(column("x")).where(value.in_([{"k": 1}]))
+    engine, calls = recording_engine()
+    with engine.connect() as conn:
+        conn.execute(statement)
+        loads = Counted.loads
+        for _ in range(5):
+            conn.execute(statement)
+    assert len(calls) == 6
+    assert Counted.loads == loads
+
+
+def test_in_requires_numeric_precision():
+    statement = select(column("x")).where(column("c", AthenaArray(types.Numeric())).in_([[1]]))
+    with pytest.raises(sa_exc.CompileError, match="require explicit Numeric precision"):
+        executed_sql(statement)
+
+
 class TestAthenaArrayComparator:
     @staticmethod
     def _compile_sql(expression):
@@ -310,6 +403,21 @@ class TestArrayTypeInspector:
         assert untyped.result_processor(dialect, None)('[1,{"x":2},[3]]') == [1, {"x": 2}, [3]]
         with pytest.raises(sa_exc.CompileError, match="explicit element type"):
             select(literal([1], untyped)).compile(dialect=dialect)
+
+    @pytest.mark.parametrize(
+        "item_type",
+        [
+            AthenaMap(String, types.NullType()),
+            AthenaStruct(("a", Integer), ("b", types.NullType())),
+        ],
+    )
+    def test_unknown_nested_element_skips_the_json_projection(self, item_type):
+        sql = str(select(Column("items", AthenaArray(item_type))).compile(dialect=AthenaDialect()))
+        assert "json_format" not in sql
+
+    def test_struct_element_without_fields_keeps_its_value(self):
+        processor = AthenaArray(AthenaStruct()).result_processor(AthenaDialect(), None)
+        assert processor('{"_pyathena_array": [{"a": "1"}]}') == [{"a": "1"}]
 
     def test_unknown_array_does_not_rewrite_ordering(self):
         table = Table("arrays", MetaData(), Column("items", AthenaArray(types.NullType())))
@@ -554,6 +662,19 @@ class TestArrayValueProcessor:
         assert array.literal_processor(dialect)([value]) == sql
         assert array.result_processor(dialect, None)(json.dumps([encoded])) == [value]
         assert projection in str(select(column("items", array)).compile(dialect=dialect))
+
+    def test_unhashable_decorator_elements(self):
+        class UnhashableInteger(types.TypeDecorator):
+            impl = Integer
+            cache_ok = True
+            __hash__ = None  # type: ignore[assignment]
+
+        dialect = AthenaDialect()
+        array = AthenaArray(UnhashableInteger())
+        bind = array.bind_processor(dialect)([1])
+        assert DefaultParameterFormatter().format("SELECT %(v)s", {"v": bind}) == "SELECT ARRAY[1]"
+        assert array.literal_processor(dialect)([1]) == "ARRAY[1]"
+        assert array.result_processor(dialect, None)('["1"]') == [1]
 
     def test_array_pickle_type_uses_overridden_processors(self):
         dialect = AthenaDialect(dbapi=SimpleNamespace(Binary=bytes, paramstyle="pyformat"))

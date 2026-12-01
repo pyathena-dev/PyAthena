@@ -922,6 +922,23 @@ Reflected STRUCT and ROW columns use `AthenaStruct` with their field names and t
 A field type that the dialect does not recognize is reflected as `NullType` with a warning.
 Selecting such a column returns the value from the cursor, as described under Data format support below; SQLAlchemy does not convert it to the reflected field types.
 
+#### STRUCT values in statements
+
+A `dict` or a tuple compared with, or written to, an `AthenaStruct` or `STRUCT` column is rendered as a ROW constructor cast to the declared type, bound or inline.
+A `dict` must have exactly the declared field names, and the values follow the declared field order; a tuple is matched by position.
+A MAP or ROW whose types are not known, such as a ROW without fields, binds its value without the cast.
+In an executed statement, `in_()` on an ARRAY, MAP, or ROW column of known types renders invalid SQL when the list is empty; check for an empty list before calling `in_()`.
+With `literal_execute=True`, SQLAlchemy splits the rendered values at `, `, which can render invalid SQL or silently change a value that contains `, `; use an ordinary bound parameter for these columns.
+
+```python
+from sqlalchemy import Integer, String, column, select
+from pyathena.sqlalchemy.types import AthenaStruct
+
+profile = column("profile", AthenaStruct(("name", String), ("age", Integer)))
+select(profile).where(profile == {"age": 30, "name": "John"})
+# ... WHERE profile = CAST(ROW('John', 30) AS ROW(name VARCHAR, age INTEGER))
+```
+
 #### Querying STRUCT data
 
 PyAthena automatically converts STRUCT data between different formats:
@@ -1070,6 +1087,20 @@ CREATE TABLE products (
 Reflected MAP columns use `AthenaMap` with their key and value types.
 A key or value type that the dialect does not recognize is reflected as `NullType` with a warning.
 Selecting such a column returns the value from the cursor, as described under Data format support below; SQLAlchemy does not convert it to the reflected key and value types.
+
+#### MAP values in statements
+
+A `dict` compared with, or written to, an `AthenaMap` or `MAP` column is rendered as `MAP(ARRAY[keys], ARRAY[values])` cast to the declared type, bound or inline; an empty `dict` keeps the declared key and value types.
+As in ARRAY values, a `Numeric` key or value needs a precision.
+
+```python
+from sqlalchemy import Integer, String, column, select
+from pyathena.sqlalchemy.types import AthenaMap
+
+settings = column("settings", AthenaMap(String, Integer))
+select(settings).where(settings == {"retries": 3})
+# ... WHERE settings = CAST(MAP(ARRAY['retries'], ARRAY[3]) AS MAP(VARCHAR, INTEGER))
+```
 
 #### Querying MAP data
 
