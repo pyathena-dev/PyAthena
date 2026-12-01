@@ -718,8 +718,8 @@ class AthenaStatementCompiler(SQLCompiler):
         """
         return _ArrayUpdateCompiler(self).process(expression, **kw)
 
-    def _array_lambda_name(self, comparison: BinaryExpression[Any]) -> str:
-        """Return a lambda variable name for an ARRAY quantified comparison.
+    def _array_lambda_names(self, comparison: BinaryExpression[Any], count: int) -> list[str]:
+        """Return lambda variable names for an ARRAY quantified comparison.
 
         The comparison becomes the body of the lambda, so the name avoids the
         names in the comparison and in the statement: element names, textual
@@ -733,10 +733,11 @@ class AthenaStatementCompiler(SQLCompiler):
 
         Args:
             comparison: The comparison with an ``any_()`` or ``all_()`` operand.
+            count: The number of names to return.
 
         Returns:
-            A ``_pyathena_element_<n>`` name that none of these names contains
-            and that this compiler has not returned before.
+            ``count`` ``_pyathena_element_<n>`` names that none of these names
+            contains and that this compiler has not returned before.
         """
         scopes: list[ClauseElement] = [comparison]
         if self.statement is not None:
@@ -757,11 +758,15 @@ class AthenaStatementCompiler(SQLCompiler):
                 if name is not None:
                     names.add(str(name).lower())
         index = getattr(self, "_array_lambda_index", 0)
-        # Textual SQL can embed a column name inside a larger expression.
-        while any(f"_pyathena_element_{index}" in name for name in names):
+        variables = []
+        for _ in range(count):
+            # Textual SQL can embed a column name inside a larger expression.
+            while any(f"_pyathena_element_{index}" in name for name in names):
+                index += 1
+            variables.append(f"_pyathena_element_{index}")
             index += 1
-        self._array_lambda_index = index + 1
-        return f"_pyathena_element_{index}"
+        self._array_lambda_index = index
+        return variables
 
     @override
     def visit_binary(
@@ -778,10 +783,10 @@ class AthenaStatementCompiler(SQLCompiler):
             from_linter=from_linter,
             lateral_from_linter=lateral_from_linter,
         )
-        aggregate = binary.right
         aggregate_on_left = isinstance(binary.left, CollectionAggregate)
-        if aggregate_on_left:
-            aggregate = binary.left
+        aggregate, operand = (
+            (binary.left, binary.right) if aggregate_on_left else (binary.right, binary.left)
+        )
         array_type = (
             self._array_type_inspector.array_type(aggregate.element.type)
             if isinstance(aggregate, CollectionAggregate)
@@ -789,10 +794,16 @@ class AthenaStatementCompiler(SQLCompiler):
             else None
         )
         if array_type is not None:
-            variable = self._array_lambda_name(binary)
+            # Athena rejects a lambda that contains a subquery, an aggregate, or a
+            # window function, so an operand with a SELECT, a function call, or a
+            # window is evaluated outside the lambda and passed in through zip_with().
+            moved = any(
+                isinstance(element, (SelectBase, FunctionElement, Over))
+                for element in visitors.iterate(operand)
+            )
+            variable, *outside = self._array_lambda_names(binary, 3 if moved else 1)
             predicate = binary._clone()
             item_type = _ArrayTypeInspector.item_type(array_type)
-            operand = binary.right if aggregate_on_left else binary.left
             if aggregate_on_left:
                 predicate.left = Column(variable, item_type)
             else:
@@ -822,16 +833,8 @@ class AthenaStatementCompiler(SQLCompiler):
                         )
                     )
             function = "any_match" if aggregate.operator is operators.any_op else "all_match"
-            # Athena rejects a lambda that contains a subquery, an aggregate, or a
-            # window function, so an operand with a SELECT, a function call, or a
-            # window is evaluated outside the lambda and passed in through zip_with().
-            moved = any(
-                isinstance(element, (SelectBase, FunctionElement, Over))
-                for element in visitors.iterate(operand)
-            )
             if moved:
-                operand_variable = self._array_lambda_name(binary)
-                array_variable = self._array_lambda_name(binary)
+                operand_variable, array_variable = outside
                 placeholder: Column[Any] = Column(operand_variable, operand.type)
                 if aggregate_on_left:
                     predicate.right = placeholder
@@ -842,10 +845,10 @@ class AthenaStatementCompiler(SQLCompiler):
             array = self.process(aggregate.element, **kw)
             if not moved:
                 return f"{function}({array}, {variable} -> {sql})"
+            match = f"{function}({array_variable}, {variable} -> {sql})"
             return (
                 f"zip_with(ARRAY[{value}], ARRAY[{array}], "
-                f"({operand_variable}, {array_variable}) -> "
-                f"{function}({array_variable}, {variable} -> {sql}))[1]"
+                f"({operand_variable}, {array_variable}) -> {match})[1]"
             )
         return super().visit_binary(binary, override_operator=override_operator, **kw)
 

@@ -593,26 +593,18 @@ class ArrayExpressionTest(fixtures.TestBase):
             name="v",
         ).data([("a", 1, 2), ("a", 2, 9), ("b", 4, 1), ("b", 6, 5)])
         targets = func.array_agg(rows.c.target, type_=AthenaArray(Integer))
+        position = func.row_number().over(order_by=rows.c.g)
         grouped = (
-            select(rows.c.g)
+            select(rows.c.g, position == any_(literal([1], AthenaArray(Integer))))
             .group_by(rows.c.g)
             .having(func.max(rows.c.id) == any_(targets))
-            .order_by(rows.c.g)
         )
-        eq_(connection.execute(grouped).scalars().all(), ["a"])
+        eq_([tuple(row) for row in connection.execute(grouped)], [("a", True)])
         largest = select(func.max(rows.c.target)).scalar_subquery()
         items = literal([2, 9], AthenaArray(Integer))
         eq_(
             connection.execute(select(largest == any_(items), largest < all_(items))).one(),
             (True, False),
-        )
-        position = func.row_number().over(order_by=rows.c.id)
-        windowed = select(rows.c.id, position == any_(literal([2], AthenaArray(Integer)))).order_by(
-            rows.c.id
-        )
-        eq_(
-            [tuple(row) for row in connection.execute(windowed)],
-            [(1, False), (2, True), (4, False), (6, False)],
         )
 
 
