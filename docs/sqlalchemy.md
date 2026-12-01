@@ -566,6 +566,9 @@ or `table_name$history` metadata. Again the hint goes after the select statement
 ```
 
 To query an aliased table, pass the alias to `with_hint()`. The hint is rendered between the table name and the alias.
+When a SELECT uses a table without a schema and an unaliased table of the same name with a schema, SQLAlchemy can give
+the table without a schema an alias such as `events_1`. When the SELECT uses that table itself, pass the table to
+`with_hint()`; when it uses an alias of the table, pass the alias.
 
 ```python
     snapshot = table.alias("snapshot")
@@ -574,6 +577,24 @@ To query an aliased table, pass the alias to `with_hint()`. The hint is rendered
 
 ```sql
     SELECT snapshot.id FROM table_name FOR VERSION AS OF 949530903748831860 AS snapshot
+```
+
+For a statement with a time-travel hint on an alias, pass the parameters to `execute()`, not to `Select.params()` or
+`Select.unique_params()`. Those methods can drop the hint without an error, for example when the alias itself is
+given to the statement as in `select(snapshot)`, `select_from(snapshot)` or `join(snapshot, ...)`, and the query then
+reads the current snapshot of the table instead of the requested version. On SQLAlchemy 2.0 both methods can drop the
+hint; on SQLAlchemy 2.1, `Select.unique_params()` can.
+
+```python
+from sqlalchemy import bindparam, select
+
+snapshot = table.alias("snapshot")
+query = (
+    select(snapshot)
+    .where(snapshot.c.id == bindparam("id"))
+    .with_hint(snapshot, "FOR VERSION AS OF 949530903748831860")
+)
+connection.execute(query, {"id": 1})
 ```
 
 (sqlalchemy-query-execution-callback)=
