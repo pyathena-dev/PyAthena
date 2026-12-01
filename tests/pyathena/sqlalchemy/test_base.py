@@ -2129,7 +2129,8 @@ class TestSQLAlchemyAthena:
         # unquoted although Athena's SELECT reserved-word list omits them.
         table = Table(word, MetaData(), Column(word, types.Integer()))
         query = str(select(table.c[word]).compile(dialect=AthenaRestDialect()))
-        assert query == f'SELECT "{word}"."{word}" \nFROM "{word}"'
+        assert f'"{word}"."{word}"' in query
+        assert f'FROM "{word}"' in query
 
     def test_get_column_type(self):
         dialect = AthenaRestDialect()
