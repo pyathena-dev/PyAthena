@@ -5,20 +5,22 @@
 #
 # SPDX-License-Identifier: MIT
 
-"""Athena STRUCT/ROW types."""
+"""Athena STRUCT (ROW) types."""
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import Any
 
 from sqlalchemy.sql import sqltypes
 from sqlalchemy.sql.type_api import TypeEngine
 
+from pyathena.sqlalchemy.array import _CompositeValueType, _DecodeType
 from pyathena.sqlalchemy.util import COMPARISON_OPERATOR_CLASSES
 from pyathena.util import override
 
 
-class AthenaStruct(TypeEngine[dict[str, Any]]):
+class AthenaStruct(_CompositeValueType, TypeEngine[dict[str, Any]]):
     """SQLAlchemy type for Athena STRUCT/ROW complex type.
 
     STRUCT represents a record with named fields, similar to a database row
@@ -48,6 +50,7 @@ class AthenaStruct(TypeEngine[dict[str, Any]]):
     """
 
     __visit_name__ = "struct"
+    _constructor = "ROW"
 
     operator_classes = COMPARISON_OPERATOR_CLASSES
 
@@ -88,6 +91,49 @@ class AthenaStruct(TypeEngine[dict[str, Any]]):
             type(self),
             tuple((name, type_._static_cache_key) for name, type_ in self.fields.items()),
         )
+
+    @override
+    def _element_types(self) -> list[TypeEngine[Any]]:
+        return list(self.fields.values())
+
+    @override
+    def _elements(self, value: Any) -> list[tuple[Any, TypeEngine[Any]]]:
+        if isinstance(value, Mapping):
+            if set(value) != set(self.fields):
+                raise ValueError("ROW value fields must match the declared fields.")
+            values = [value[name] for name in self.fields]
+        elif isinstance(value, (list, tuple)) and len(value) == len(self.fields):
+            values = list(value)
+        else:
+            raise TypeError("ROW values must match the declared fields.")
+        return list(zip(values, self.fields.values(), strict=True))
+
+    @override
+    def _decode_value(self, value: Any, decode: _DecodeType, as_tuple: bool) -> Any:
+        if not self.fields:
+            return value
+        return {
+            name: decode(value[name], field_type, as_tuple)
+            for name, field_type in self.fields.items()
+        }
+
+    @override
+    def adapt(self, cls, **kw):
+        """Return a copy of this type as ``cls`` with the same fields.
+
+        SQLAlchemy's copy cannot pass the fields to the variadic constructor,
+        so a dialect implementation would have none.
+
+        Args:
+            cls: The type class to adapt to.
+            **kw: Adaptation keyword arguments.
+
+        Returns:
+            The adapted type.
+        """
+        adapted = super().adapt(cls, **kw)
+        adapted.fields = dict(self.fields)
+        return adapted
 
     @property
     @override
