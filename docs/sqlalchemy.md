@@ -884,19 +884,11 @@ statement = select(cast(orders.c.quantity, Numeric(10, 2)) / orders.c.boxes)
 statement = select(cast(orders.c.amount / orders.c.boxes, Numeric(10, 2)))
 ```
 
-SQLAlchemy gives a quotient its own type, which can differ from the type that Athena computes:
-
-| Operands | SQLAlchemy type | Athena type |
-|---|---|---|
-| `Integer` and `Integer` | `Numeric()` | `DOUBLE` |
-| A `DECIMAL` or `NUMERIC` dividend, such as a reflected decimal column | `DECIMAL()` or `NUMERIC()`, without a precision | `DOUBLE` with a `Float` divisor, else `DECIMAL` with the larger scale |
-| A `Numeric` dividend and a `Float` divisor | The divisor's type with SQLAlchemy 2.0, the dividend's type with SQLAlchemy 2.1 | `DOUBLE` |
-| A `Numeric` dividend and a `Numeric` divisor | The divisor's type | `DECIMAL` with the larger scale |
-
-With the default `asdecimal` of each type, a result column of a `DOUBLE` quotient returns a `float` whatever its SQLAlchemy type.
-In an ARRAY of a quotient, such as one built with `func.array_agg()`, the SQLAlchemy type applies to the elements.
-A `Numeric` type returns them as `Decimal`, and casts a list concatenated with `concat()` to `ARRAY(DECIMAL(p, s))` with its precision and scale, which rounds `0.255` to `0.26` for `DECIMAL(10, 2)`, or raises `CompileError` if it has no precision.
-A `Float` type other than `Double` casts such a list to `ARRAY(REAL)`, which keeps about seven significant digits.
+SQLAlchemy gives a quotient its own type when the expression is built, which can differ from the type that Athena computes.
+For example, SQLAlchemy types `Integer / Integer` as `Numeric()`, and a `DECIMAL(10, 2)` column, such as a reflected decimal column, divided by a `Float` as `DECIMAL()`, while Athena computes both quotients as `DOUBLE`.
+SQLAlchemy 2.1 also types `Numeric(10, 2) / Float()` as `Numeric(10, 2)`, where SQLAlchemy 2.0 types it as `Float()`.
+The quotient type applies to an ARRAY built from the quotient, such as with `func.array_agg()`, and to a list concatenated to that ARRAY with `concat()`.
+A `Numeric` type with the default `asdecimal` returns the elements as `Decimal` and casts the list to an ARRAY of its DECIMAL type, which rounds `0.255` to `0.26` for `Numeric(10, 2)`, or raises `CompileError` if the type has no precision.
 Use `type_coerce()` with the type that Athena computes, such as `Double` for a `DOUBLE` quotient:
 
 ```python
