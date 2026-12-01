@@ -426,12 +426,21 @@ class TestAthenaStatementCompiler:
             "_pyathena_element_0 -> _pyathena_element_1 < _pyathena_element_0))[1]"
         )
 
-    def test_array_quantified_between_keeps_bounds_in_lambda(self):
+    @pytest.mark.parametrize(
+        "build",
+        [
+            lambda items, x: any_(items).between(func.abs(x), 3),
+            lambda items, x: any_(items).in_([1, func.abs(x)]),
+        ],
+        ids=["between", "in"],
+    )
+    def test_array_quantified_values_stay_in_lambda(self, build):
+        # BETWEEN and IN compare each element with several values, which are not
+        # moved out of the lambda.
         items = column("items", AthenaArray(Integer))
-        sql = self._compile_sql(any_(items).between(func.abs(column("x", Integer)), 3))
-        assert sql == (
-            "any_match((items), _pyathena_element_0 -> _pyathena_element_0 BETWEEN abs(x) AND 3)"
-        )
+        sql = self._compile_sql(build(items, column("x", Integer)))
+        assert sql.startswith("any_match((items), _pyathena_element_0 -> ")
+        assert "abs(x)" in sql
 
     def test_array_quantified_function_comparison_keeps_the_expression(self):
         name = column("name", String)

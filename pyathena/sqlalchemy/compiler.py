@@ -798,10 +798,12 @@ class AthenaStatementCompiler(SQLCompiler):
             # Athena rejects a lambda that contains a subquery, an aggregate, or a
             # window function, so an operand with a subquery, a function call, or
             # a window is evaluated outside the lambda and passed in through
-            # zip_with(). The two bounds of BETWEEN stay inside the lambda.
+            # zip_with(). The several values of BETWEEN and IN stay inside it.
             moved = binary.operator not in (
                 operators.between_op,
                 operators.not_between_op,
+                operators.in_op,
+                operators.not_in_op,
             ) and any(
                 isinstance(element, (SelectBase, ScalarValues, FunctionElement, Over))
                 for element in visitors.iterate(operand)
