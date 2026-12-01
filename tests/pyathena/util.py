@@ -2551,8 +2551,9 @@ def serve_s3_keys(fs, keys):
 def store_s3_objects(fs, objects=None):
     """Store the objects of "bucket" that a filesystem writes, and serve their reads.
 
-    A PutObject stores its body; a multipart upload stores its parts in
-    the order that its completion lists them. A write with ``IfNoneMatch``
+    A PutObject stores its body; a multipart upload stores its parts, also
+    those that a part copy copies from an object of the bucket, in the order
+    that its completion lists them. A write with ``IfNoneMatch``
     of a key that exists raises ``FileExistsError``. The requests may come
     from several threads at once. They are answered as the core sends them
     to the client, with the request_kwargs of the core that sends them (see
@@ -2587,6 +2588,13 @@ def store_s3_objects(fs, objects=None):
             elif name == "upload_part":
                 parts[(key, request["PartNumber"])] = bytes(request["Body"])
                 return {"ETag": f'"{request["PartNumber"]}"'}
+            elif name == "upload_part_copy":
+                data = objects[request["CopySource"]["Key"]]
+                if "CopySourceRange" in request:
+                    start, _, end = request["CopySourceRange"].removeprefix("bytes=").partition("-")
+                    data = data[int(start) : int(end) + 1]
+                parts[(key, request["PartNumber"])] = data
+                return {"CopyPartResult": {"ETag": f'"{request["PartNumber"]}"'}}
             elif name == "complete_multipart_upload":
                 numbers = [p["PartNumber"] for p in request["MultipartUpload"]["Parts"]]
                 objects[key] = b"".join(parts[(key, number)] for number in numbers)

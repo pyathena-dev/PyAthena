@@ -6588,7 +6588,11 @@ class S3File(AbstractBufferedFile):
     def close(self) -> None:
         """Close the file, flushing any written data, and shut down its executor.
 
-        A file whose write has been discarded, which an interrupt of
+        If the close of a file opened for writing fails or is interrupted,
+        the file is closed without committing it, as after a failed write,
+        so that a later :meth:`commit` raises
+        :class:`~pyathena.filesystem.s3_writer.S3WriteStateError`. A file
+        whose write has been discarded, which an interrupt of
         :meth:`discard` can leave open, is closed without committing it, as
         :meth:`discard` closes it. In
         a forked child process, a file that the parent opened is only
@@ -6629,6 +6633,15 @@ class S3File(AbstractBufferedFile):
             return
         try:
             super().close()
+        except BaseException:
+            if self._session is not None:
+                # fsspec marks the file closed also when the close fails or
+                # is interrupted, so that commit() would skip the close and
+                # commit the write without the data that the final flush did
+                # not upload. Also for an interrupt outside the cleanup of the
+                # steps of the flush, and around the flush.
+                self._close_without_commit()
+            raise
         finally:
             # The executor is shut down even if the final flush fails.
             self._executor.shutdown()
@@ -6868,6 +6881,9 @@ class S3File(AbstractBufferedFile):
     def flush(self, force: bool = False) -> None:
         """Upload the buffered data as a part once a block is full; ``force`` ends the writing.
 
+        If the flush of a file opened for writing fails or is interrupted,
+        the file is closed without committing it, as after a failed write.
+
         Args:
             force: Whether this is the final flush, after which the file
                 cannot be written: the remaining data is uploaded as parts,
@@ -6876,12 +6892,28 @@ class S3File(AbstractBufferedFile):
                 ``autocommit`` is set.
 
         Raises:
+            BaseException: The error that stopped the flush, after which the
+                file is closed without committing it.
             RuntimeError: In a forked child process of the process that
                 opened the file.
-            ValueError: If ``force`` is given again after a forced flush.
+            ValueError: If the file is closed, or if ``force`` is given again
+                after a forced flush.
         """
         self._check_process()
-        super().flush(force=force)
+        if self._session is None or self.closed or (force and self.forced):
+            # Nothing to upload, or fsspec raises ValueError, which leaves the
+            # write unchanged.
+            super().flush(force=force)
+            return
+        try:
+            super().flush(force=force)
+        except BaseException:
+            # Also for an interrupt outside the cleanup of the steps, such as
+            # after a part was submitted and before fsspec reset the buffer,
+            # which the next flush would upload again, or after fsspec marked
+            # the flush forced and before it uploaded the rest of the data.
+            self._close_without_commit()
+            raise
 
     def _inherited(self) -> bool:
         """Whether this process is a forked child of the process that opened the file.
