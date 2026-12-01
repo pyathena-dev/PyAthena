@@ -11,6 +11,7 @@ import dis
 import gc
 import inspect
 import io
+import itertools
 import os
 import re
 import signal
@@ -2553,8 +2554,9 @@ def store_s3_objects(fs, objects=None):
 
     A PutObject stores its body; a multipart upload stores its parts, also
     those that a part copy copies from an object of the bucket, in the order
-    that its completion lists them. An aborted upload drops its parts, and a
-    part, completion, or abort of it raises ``NoSuchUpload``, as S3 does. A
+    that its completion lists them. Each upload has an ID of its own; an
+    aborted upload drops its parts, and a part, completion, or abort of it
+    raises ``NoSuchUpload``, as S3 does. A
     write with ``IfNoneMatch`` of a key that exists raises
     ``FileExistsError``. The requests may come
     from several threads at once. They are answered as the core sends them
@@ -2570,21 +2572,19 @@ def store_s3_objects(fs, objects=None):
         of the requests.
     """
     objects = dict(objects or {})
+    # The parts by upload ID and part number, and the aborted upload IDs.
     parts: dict[tuple[str, int], bytes] = {}
     aborted: set[str] = set()
+    uploads = itertools.count(1)
     requests: list[str] = []
     lock = threading.Lock()
 
     def answer(name, request):
         key = request.get("Key")
+        upload_id = request.get("UploadId")
         with lock:
             requests.append(name)
-            if key in aborted and name in {
-                "upload_part",
-                "upload_part_copy",
-                "complete_multipart_upload",
-                "abort_multipart_upload",
-            }:
+            if upload_id in aborted:
                 raise ClientError({"Error": {"Code": "NoSuchUpload", "Message": key}}, name)
             if name in {"put_object", "complete_multipart_upload"} and (
                 request.get("IfNoneMatch") == "*" and key in objects
@@ -2594,26 +2594,25 @@ def store_s3_objects(fs, objects=None):
             if name == "put_object":
                 objects[key] = bytes(request.get("Body") or b"")
             elif name == "create_multipart_upload":
-                aborted.discard(key)
-                return {"Bucket": "bucket", "Key": key, "UploadId": "uploadid"}
+                return {"Bucket": "bucket", "Key": key, "UploadId": f"uploadid{next(uploads)}"}
             elif name == "abort_multipart_upload":
-                aborted.add(key)
-                for part in [part for part in parts if part[0] == key]:
+                aborted.add(upload_id)
+                for part in [part for part in parts if part[0] == upload_id]:
                     del parts[part]
                 return {}
             elif name == "upload_part":
-                parts[(key, request["PartNumber"])] = bytes(request["Body"])
+                parts[(upload_id, request["PartNumber"])] = bytes(request["Body"])
                 return {"ETag": f'"{request["PartNumber"]}"'}
             elif name == "upload_part_copy":
                 data = objects[request["CopySource"]["Key"]]
                 if "CopySourceRange" in request:
                     start, _, end = request["CopySourceRange"].removeprefix("bytes=").partition("-")
                     data = data[int(start) : int(end) + 1]
-                parts[(key, request["PartNumber"])] = data
+                parts[(upload_id, request["PartNumber"])] = data
                 return {"CopyPartResult": {"ETag": f'"{request["PartNumber"]}"'}}
             elif name == "complete_multipart_upload":
                 numbers = [p["PartNumber"] for p in request["MultipartUpload"]["Parts"]]
-                objects[key] = b"".join(parts[(key, number)] for number in numbers)
+                objects[key] = b"".join(parts[(upload_id, number)] for number in numbers)
                 return {"Bucket": "bucket", "Key": key, "ETag": '"e"'}
             elif name in {"head_object", "get_object"}:
                 if key not in objects:
