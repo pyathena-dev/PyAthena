@@ -2263,9 +2263,9 @@ def store_s3_objects(fs, objects=None):
     A PutObject stores its body; a multipart upload stores its parts, also
     those that a part copy copies from an object of the bucket, in the order
     that its completion lists them. Each upload has an ID of its own; an
-    aborted upload drops its parts, and a part, completion, or abort of it
-    raises ``NoSuchUpload``, as S3 does. The requests may come from several
-    threads at once.
+    aborted upload drops its parts, and a request of an aborted or unknown
+    upload, or of another key, raises ``NoSuchUpload``, as S3 does. The
+    requests may come from several threads at once.
 
     Args:
         fs: The ``S3FileSystem``.
@@ -2291,7 +2291,9 @@ def store_s3_objects(fs, objects=None):
         upload_id = request.get("UploadId")
         with lock:
             requests.append(name)
-            if upload_id is not None and (upload_id in aborted or upload_keys[upload_id] != key):
+            if upload_id is not None and (
+                upload_id in aborted or upload_keys.get(upload_id) != key
+            ):
                 raise ClientError({"Error": {"Code": "NoSuchUpload", "Message": key}}, name)
             if name == "put_object":
                 objects[key] = bytes(request.get("Body") or b"")

@@ -3966,9 +3966,9 @@ class S3FileSystem(AbstractFileSystem):
                 file._write_and_close(value)
             except BaseException:
                 if not file.closed:
-                    # Also for an interrupt on entry to the call. A failed
-                    # close has closed the file without committing it, unless
-                    # its final flush ended, which leaves the write complete.
+                    # For an interrupt on entry to the call. A failed close
+                    # has closed the file without committing it, unless its
+                    # final flush ended, which leaves the write complete.
                     file._close_without_commit()
                 raise
             return
@@ -4550,9 +4550,9 @@ class S3FileSystem(AbstractFileSystem):
                 file._write_file_and_close(local, callback)
             except BaseException:
                 if not file.closed:
-                    # Also for an interrupt on entry to the call. A failed
-                    # close has closed the file without committing it, unless
-                    # its final flush ended, which leaves the write complete.
+                    # For an interrupt on entry to the call. A failed close
+                    # has closed the file without committing it, unless its
+                    # final flush ended, which leaves the write complete.
                     file._close_without_commit()
                 raise
 
@@ -6600,35 +6600,44 @@ class S3File(AbstractBufferedFile):
     def _write_and_close(self, value: bytes | bytearray | memoryview) -> None:
         """Write the whole value and close the file.
 
-        Unlike a ``with`` block, the caller closes the file without committing
-        it if the write raises, also for an interrupt on entry, so that the
-        existing object is left unchanged; a failed close is handled by
+        Unlike a ``with`` block, a failed write closes the file without
+        committing it, so the existing object is left unchanged; the caller
+        does so for an interrupt on entry, and a failed close is handled by
         :meth:`close`.
 
         Args:
             value: The bytes to write.
         """
-        if isinstance(value, memoryview) and not value.c_contiguous:
-            # The buffer of the file cannot write a non-contiguous memoryview.
-            value = value.tobytes()
-        self.write(value)
+        try:
+            if isinstance(value, memoryview) and not value.c_contiguous:
+                # The buffer of the file cannot write a non-contiguous memoryview.
+                value = value.tobytes()
+            self.write(value)
+        except BaseException:
+            self._close_without_commit()
+            raise
         self.close()
 
     def _write_file_and_close(self, local: BinaryIO, callback: Callback) -> None:
         """Write the rest of a local file and close the file.
 
-        Unlike a ``with`` block, the caller closes the file without committing
-        it if a read, write, or progress update raises, also for an
-        interrupt on entry, so that the existing object is left unchanged; a
-        failed close is handled by :meth:`close`.
+        Unlike a ``with`` block, a failed read, write, or progress update
+        closes the file without committing it, also when it closed the file
+        itself, so the existing object is left unchanged; the caller does so
+        for an interrupt on entry, and a failed close is handled by
+        :meth:`close`.
 
         Args:
             local: The local file to read from.
             callback: Progress callback, updated with the size of each block.
         """
-        while data := local.read(self.blocksize):
-            self.write(data)
-            callback.relative_update(len(data))
+        try:
+            while data := local.read(self.blocksize):
+                self.write(data)
+                callback.relative_update(len(data))
+        except BaseException:
+            self._close_without_commit()
+            raise
         self.close()
 
     @property
