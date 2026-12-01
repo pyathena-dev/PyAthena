@@ -6346,10 +6346,7 @@ class S3File(AbstractBufferedFile):
             and session.state
             in (S3WriteState.ABORTING, S3WriteState.ABORTED, S3WriteState.ABORT_FAILED)
         ):
-            # As discard(), which does not wait for the running parts again
-            # after an interrupt of the abort.
-            with session._logging_abort_failure():
-                self.discard()
+            self._discard_write(log_abort_failure=True)
             return
         try:
             super().close()
@@ -6943,14 +6940,31 @@ class S3File(AbstractBufferedFile):
         """
         self._check_process()
         self._raise_unless_closed_later()
-        if self._session is None:
-            return
+        if self._session is not None:
+            self._discard_write(log_abort_failure=False)
+
+    def _discard_write(self, *, log_abort_failure: bool) -> None:
+        """Discard the write, drop the buffered data, close the file, and abort the upload.
+
+        The part of :meth:`discard` after its checks, which :meth:`_close`
+        also runs for a file that an interrupt of :meth:`discard` left open.
+
+        Args:
+            log_abort_failure: Whether a failure of the abort is logged
+                instead of raised, with the upload kept for a later
+                :meth:`discard`. An interrupt is raised either way.
+        """
+        session = cast(S3WriteSession, self._session)
         # Before the buffer is dropped, as in _close_without_commit().
-        self._session.begin_abort()
+        session.begin_abort()
         self.buffer = None
         self.closed = True
         try:
-            self._target.abort(self.fs, self._session, self._session.abort)
+            # Logged outside the eviction, which the failure reaches first.
+            with (
+                session._logging_abort_failure() if log_abort_failure else contextlib.nullcontext()
+            ):
+                self._target.abort(self.fs, session, session.abort)
         finally:
             # The abort has waited for the running parts, unless an interrupt
             # stopped that wait, which this does not repeat.
