@@ -1462,8 +1462,9 @@ class TestAthenaStatementCompiler:
             ),
             (
                 "two_froms",
-                "-- audit\nFOR VERSION AS OF 1",
-                "SELECT count(*) AS count_1 \nFROM events -- audit\nFOR VERSION AS OF 1, other",
+                "FOR VERSION AS OF 1 -- audit\n/* note */",
+                "SELECT count(*) AS count_1 \n"
+                "FROM events FOR VERSION AS OF 1 -- audit\n/* note */, other",
             ),
         ],
         ids=[
@@ -1474,7 +1475,7 @@ class TestAthenaStatementCompiler:
             "subquery",
             "delete",
             "update",
-            "carriage_return_is_not_a_line_end",
+            "comment_before_carriage_return",
             "ended_by_line_break",
             "comment_on_earlier_line",
         ],
@@ -1482,26 +1483,26 @@ class TestAthenaStatementCompiler:
     def test_hint_ending_with_line_comment_ends_its_line(self, shape, hint, expected):
         events = Table("events", MetaData(), Column("id", Integer))
         other = Table("other", MetaData(), Column("id", Integer))
-        if shape == "two_froms":
-            statement = select(func.count()).select_from(events, other).with_hint(events, hint)
-        elif shape == "join":
-            statement = (
-                select(events.c.id).join(other, events.c.id == other.c.id).with_hint(events, hint)
-            )
-        elif shape == "alias":
-            alias = events.alias("a")
-            statement = select(func.count()).select_from(alias, other).with_hint(alias, hint)
-        elif shape == "generated_alias":
+        alias = events.alias("a")
+        statements = {
+            "two_froms": lambda: select(func.count())
+            .select_from(events, other)
+            .with_hint(events, hint),
+            "join": lambda: select(events.c.id)
+            .join(other, events.c.id == other.c.id)
+            .with_hint(events, hint),
+            "alias": lambda: select(func.count()).select_from(alias, other).with_hint(alias, hint),
             # SQLAlchemy aliases a table without a schema that shares its name
             # with a table with a schema.
-            events_with_schema = Table("events", MetaData(), Column("id", Integer), schema="db")
-            statement = select(events.c.id, events_with_schema.c.id).with_hint(events, hint)
-        elif shape == "subquery":
-            statement = select(events.c.id).with_hint(events, hint).subquery().select()
-        elif shape == "delete":
-            statement = delete(events).where(events.c.id == 1).with_hint(hint)
-        else:
-            statement = update(events).values(id=2).where(events.c.id == 1).with_hint(hint)
+            "generated_alias": lambda: select(
+                events.c.id,
+                Table("events", MetaData(), Column("id", Integer), schema="db").c.id,
+            ).with_hint(events, hint),
+            "subquery": lambda: select(events.c.id).with_hint(events, hint).subquery().select(),
+            "delete": lambda: delete(events).where(events.c.id == 1).with_hint(hint),
+            "update": lambda: update(events).values(id=2).where(events.c.id == 1).with_hint(hint),
+        }
+        statement = statements[shape]()
         assert self._compile_sql(statement) == expected
 
     @pytest.mark.parametrize(
