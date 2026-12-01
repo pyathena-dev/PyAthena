@@ -80,6 +80,7 @@ from tests.pyathena.util import (
     s3_request_targets,
     s3_uri,
     serve_s3_keys,
+    serve_s3_objects,
     shutdown_bounded,
     store_s3_objects,
     stub_move_with_source_params,
@@ -4182,9 +4183,8 @@ class TestAioS3FileSystem:
         serve_s3_keys(fs._sync_fs, {f"src/{i}" for i in range(count)})
         windows = []
 
-        async def copy_file(path1, path2, **copy_kwargs):
+        async def copy_file(path1, path2, match_source=False, **copy_kwargs):
             windows.append(copy_kwargs.get("max_workers"))
-            return True
 
         def pipe_file(path, value, **pipe_kwargs):
             windows.append(pipe_kwargs.get("max_workers"))
@@ -4919,15 +4919,15 @@ class TestAioS3FileSystem:
         started = asyncio.Event()
         copies = []
 
-        async def copy_file(path1, path2, **kwargs):
+        async def copy_file(path1, path2, match_source, **kwargs):
             if path1 == "s3://bucket/d":
-                return False
+                return None
             copies.append((path1, path2, kwargs))
             if len(copies) == 2:
                 started.set()
             # Both copies start before either finishes.
             await asyncio.wait_for(started.wait(), 1)
-            return True
+            return S3Path.of(path1), None
 
         fs._copy_file = copy_file
         fs.core.call = mock.MagicMock(return_value={})
@@ -4946,6 +4946,20 @@ class TestAioS3FileSystem:
             Bucket="bucket",
             Delete={"Objects": [{"Key": "a"}, {"Key": "c"}], "Quiet": True},
         )
+
+    @pytest.mark.asyncio
+    async def test_mv_keeps_a_replaced_source(self):
+        # GH-1521: as in S3FileSystem.mv(), the source is deleted only if it
+        # still has the ETag of its copy. A replacement used to be deleted.
+        fs = AioS3FileSystem(
+            key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
+        )
+        objects, requests = serve_s3_objects(fs._sync_fs, {"src": '"old"'}, "replace")
+        with pytest.raises(OSError, match="bucket/src \\(PreconditionFailed"):
+            await fs._mv("s3://bucket/src", "s3://bucket/dst")
+        assert objects == {"src": '"new"', "dst": '"copied"'}
+        deletes = [r["Delete"]["Objects"] for name, r in requests if name == "delete_objects"]
+        assert deletes == [[{"Key": "src", "ETag": '"old"'}]]
 
     @pytest.mark.asyncio
     async def test_mv_batch_size(self):
@@ -4984,7 +4998,7 @@ class TestAioS3FileSystem:
         started = asyncio.Event()
         cancelled = []
 
-        async def copy_file(path1, path2, **kwargs):
+        async def copy_file(path1, path2, match_source, **kwargs):
             if path1 == "s3://bucket/a":
                 await started.wait()
                 raise OSError("copy failed")
@@ -5014,7 +5028,7 @@ class TestAioS3FileSystem:
         fs = AioS3FileSystem(client=mock_client(), skip_instance_cache=True)
         started = []
 
-        async def copy_file(path1, path2, **kwargs):
+        async def copy_file(path1, path2, match_source, **kwargs):
             started.append(path1)
             if path1 == "s3://bucket/a":
                 raise OSError("copy failed")

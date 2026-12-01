@@ -1230,6 +1230,34 @@ class TestS3Core:
             errors=(S3DeleteError(S3Path("bucket", "b", "v1"), "AccessDenied", "Denied"),),
         )
 
+    def test_delete_objects_etags(self):
+        # GH-1521: an object with an ETag is deleted on that condition.
+        core, stubber = _make_core()
+        stubber.add_response(
+            "delete_objects",
+            {},
+            {
+                "Bucket": "bucket",
+                "Delete": {
+                    "Objects": [
+                        {"Key": "a", "ETag": '"e"'},
+                        {"Key": "b", "VersionId": "v1"},
+                        # An empty ETag is sent as given, for S3 to judge.
+                        {"Key": "c", "ETag": ""},
+                    ],
+                    "Quiet": True,
+                },
+            },
+        )
+        batch = S3DeleteBatch(
+            "bucket",
+            (S3Path("bucket", "a"), S3Path("bucket", "b", "v1"), S3Path("bucket", "c")),
+            etags=('"e"', None, ""),
+        )
+        with stubber:
+            core.delete_objects(batch)
+        stubber.assert_no_pending_responses()
+
     def test_delete_objects_quiet(self):
         core, stubber = _make_core()
         stubber.add_response(
@@ -1813,6 +1841,9 @@ class TestS3Core:
                 "Metadata": {"owner": "etl"},
                 "VersionId": "v-src",
             },
+            # GH-1521: the source condition reaches HeadObject, so that the
+            # plan reads the object that the parts copy.
+            IfMatch='"src"',
             **source_params,
         )
         source = {"Bucket": "bucket", "Key": "src", "VersionId": "v-src", **source_params}
@@ -1903,11 +1934,10 @@ class TestS3Core:
     @pytest.mark.parametrize(
         ("condition", "added"),
         [
-            ({"CopySourceIfMatch": '"given"'}, {}),
-            # S3 ignores CopySourceIfUnmodifiedSince when CopySourceIfMatch
-            # holds, so it is not combined with the ETag condition,
-            ({"CopySourceIfUnmodifiedSince": MODIFIED}, {}),
-            # unlike the conditions that it does not override.
+            ({"CopySourceIfMatch": '"e"'}, {}),
+            # GH-1521: HeadObject checks CopySourceIfUnmodifiedSince, so the
+            # parts are bound to the object that it read as well.
+            ({"CopySourceIfUnmodifiedSince": MODIFIED}, {"CopySourceIfMatch": '"e"'}),
             ({"CopySourceIfNoneMatch": '"other"'}, {"CopySourceIfMatch": '"e"'}),
             ({"CopySourceIfModifiedSince": MODIFIED}, {"CopySourceIfMatch": '"e"'}),
         ],
@@ -1915,12 +1945,20 @@ class TestS3Core:
     def test_plan_multipart_copy_source_condition(self, condition, added, given_by):
         # GH-1522: a condition given for the source, with the copy or as a
         # default of the core, is sent as given, with the ETag condition of an
-        # unversioned source unless S3 would let one override the other.
+        # unversioned source unless one is given.
         core, stubber = _make_core(
             request_kwargs=condition if given_by == "request_kwargs" else None
         )
+        # GH-1521: HeadObject checks the conditions that S3 evaluates on the
+        # object of the parts.
         self._stub_head(
-            stubber, {"ContentLength": core.MULTIPART_UPLOAD_MAX_PART_SIZE + 1, "ETag": '"e"'}
+            stubber,
+            {"ContentLength": core.MULTIPART_UPLOAD_MAX_PART_SIZE + 1, "ETag": '"e"'},
+            **{
+                name: condition[f"CopySource{name}"]
+                for name in ("IfMatch", "IfUnmodifiedSince")
+                if f"CopySource{name}" in condition
+            },
         )
         with stubber:
             plan = core.plan_multipart_copy(
@@ -1933,6 +1971,9 @@ class TestS3Core:
             )
         stubber.assert_no_pending_responses()
         assert plan.part_params == {**(condition if given_by == "params" else {}), **added}
+        # A condition of the core reaches the parts through the requests of
+        # the plan's core.
+        assert plan.request_kwargs == (condition if given_by == "request_kwargs" else {})
 
     @pytest.mark.parametrize("size", [0, S3Core.MULTIPART_UPLOAD_MAX_PART_SIZE])
     def test_plan_multipart_copy_fits_single_request(self, size):
@@ -2587,6 +2628,26 @@ class TestS3DeleteBatch:
         mixed = [S3Path("b1", "a"), S3Path("b1")]
         with pytest.raises(ValueError):  # noqa: PT011
             S3DeleteBatch.from_paths(mixed)
+
+    def test_from_paths_etags(self):
+        # GH-1521: the ETags follow their paths into the batches.
+        paths = [S3Path("b1", f"k{i}") for i in range(S3DeleteBatch.MAX_KEYS + 1)]
+        paths.insert(1, S3Path("b2", "a"))
+        last = S3Path("b1", f"k{S3DeleteBatch.MAX_KEYS}")
+        etags = {S3Path("b1", "k0"): '"0"', S3Path("b2", "a"): '"a"', last: '"last"'}
+
+        batches = S3DeleteBatch.from_paths(paths, etags=etags)
+        assert batches[0].etags == ('"0"',) + (None,) * (S3DeleteBatch.MAX_KEYS - 1)
+        assert batches[1].etags == ('"last"',)
+        assert batches[2].etags == ('"a"',)
+        # Without ETags, the batches have none.
+        assert all(b.etags == () for b in S3DeleteBatch.from_paths(paths))
+
+    @pytest.mark.parametrize("etags", [('"e"',), ('"e"', None, None)])
+    def test_invalid_etags(self, etags):
+        # GH-1521: one ETag or None per object.
+        with pytest.raises(ValueError, match="ETags"):
+            S3DeleteBatch("bucket", (S3Path("bucket", "a"), S3Path("bucket", "b")), etags=etags)
 
     @pytest.mark.parametrize(
         "objects",

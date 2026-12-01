@@ -102,6 +102,7 @@ from tests.pyathena.util import (
     s3_request_targets,
     s3_uri,
     serve_s3_keys,
+    serve_s3_objects,
     shutdown_bounded,
     sigint_when,
     store_s3_objects,
@@ -4706,6 +4707,270 @@ class TestS3FileSystem:
         assert [c["MetadataDirective"] for c in copies] == ["REPLACE"]
 
     @pytest.mark.parametrize(
+        ("after_copy", "error", "expected"),
+        [
+            (None, None, {"dst": '"copied"'}),
+            # Another client replaces the source after its copy: it is kept.
+            ("replace", "PreconditionFailed", {"src": '"new"', "dst": '"copied"'}),
+            # Another client deletes the source after its copy: it is gone, as
+            # the move wanted.
+            ("delete", None, {"dst": '"copied"'}),
+        ],
+        ids=["unchanged", "replaced", "deleted"],
+    )
+    def test_mv_deletes_only_the_copied_source(self, after_copy, error, expected):
+        # GH-1521: the source is copied on the ETag of its lookup and deleted
+        # only if it still has it. A replacement used to be deleted.
+        fs = self._make_fs()
+        objects, requests = serve_s3_objects(fs, {"src": '"old"'}, after_copy)
+        if error:
+            with pytest.raises(OSError, match=f"bucket/src \\({error}"):
+                fs.mv("s3://bucket/src", "s3://bucket/dst")
+        else:
+            fs.mv("s3://bucket/src", "s3://bucket/dst")
+        assert objects == expected
+        sent = dict(requests)
+        assert sent["copy_object"]["CopySourceIfMatch"] == '"old"'
+        assert sent["delete_objects"]["Delete"]["Objects"] == [{"Key": "src", "ETag": '"old"'}]
+
+    def test_mv_copies_again_after_a_stale_etag(self):
+        # GH-1521: a cached ETag that another client made stale fails the
+        # conditional copy; the source is looked up again and copied once
+        # more, and deleted on its current ETag.
+        fs = self._make_fs()
+        objects, requests = serve_s3_objects(fs, {"src": '"old"'})
+        fs.ls("s3://bucket/")
+        objects["src"] = '"new"'
+        requests.clear()
+
+        fs.mv("s3://bucket/src", "s3://bucket/dst")
+        assert objects == {"dst": '"copied"'}
+        assert [
+            (name, request.get("CopySourceIfMatch") or request.get("Delete"))
+            for name, request in requests
+        ] == [
+            ("copy_object", '"old"'),
+            ("head_object", None),
+            ("copy_object", '"new"'),
+            (
+                "delete_objects",
+                {"Objects": [{"Key": "src", "ETag": '"new"'}], "Quiet": True},
+            ),
+        ]
+
+    def test_mv_multipart_copy_again_after_a_stale_etag(self):
+        # GH-1521: the HeadObject of a multipart copy fails on a stale cached
+        # ETag before anything is written; the source is looked up again,
+        # copied in parts on its current ETag, and deleted on it.
+        fs = self._make_fs()
+        objects, requests = serve_s3_objects(
+            fs, {"src": '"old"'}, size=S3Core.MULTIPART_UPLOAD_MAX_PART_SIZE + 1
+        )
+        fs.ls("s3://bucket/")
+        objects["src"] = '"new"'
+        requests.clear()
+
+        fs.mv(
+            "s3://bucket/src",
+            "s3://bucket/dst",
+            MetadataDirective="REPLACE",
+            TaggingDirective="REPLACE",
+            AnnotationDirective="EXCLUDE",
+        )
+        assert objects == {"dst": '"copied"'}
+        assert [
+            (name, request.get("IfMatch") or request.get("CopySourceIfMatch"))
+            for name, request in requests
+            if name != "delete_objects"
+        ] == [
+            ("head_object", '"old"'),
+            ("head_object", None),
+            ("head_object", '"new"'),
+            ("create_multipart_upload", None),
+            ("upload_part_copy", '"new"'),
+            ("upload_part_copy", '"new"'),
+            ("complete_multipart_upload", None),
+        ]
+        deletes = [r["Delete"]["Objects"] for name, r in requests if name == "delete_objects"]
+        assert deletes == [[{"Key": "src", "ETag": '"new"'}]]
+
+    def test_lookup_stopped_during_head_sends_no_listing(self):
+        # GH-1521: a lookup whose HeadObject finds no object does not list the
+        # keys below the path once an enclosing stop scope has stopped.
+        fs = self._make_fs()
+        _, requests = serve_s3_objects(fs, {})
+        stop = threading.Event()
+        head = fs.core.client.head_object
+
+        def head_object(**request):
+            stop.set()
+            return head(**request)
+
+        fs.core.client.head_object = head_object
+        with stop_retries_on(stop), pytest.raises(CancelledError):
+            fs.info("s3://bucket/missing")
+        assert [name for name, _ in requests] == ["head_object"]
+
+    def test_mv_source_replaced_during_the_retry(self):
+        # GH-1521: a source replaced again after it was looked up once more
+        # fails the move, and its cached entry is invalidated, so that the
+        # next lookup sends a request.
+        fs = self._make_fs()
+        objects, requests = serve_s3_objects(fs, {"src": '"old"'})
+        fs.ls("s3://bucket/")
+        objects["src"] = '"new"'
+        head = fs.core.client.head_object
+
+        def head_object(**request):
+            response = head(**request)
+            # Another client replaces the source after the lookup.
+            objects["src"] = '"newer"'
+            return response
+
+        fs.core.client.head_object = head_object
+        with pytest.raises(OSError):  # noqa: PT011
+            fs.mv("s3://bucket/src", "s3://bucket/dst")
+        assert objects == {"src": '"newer"'}
+        requests.clear()
+        assert fs.info("s3://bucket/src")["etag"] == '"newer"'
+        assert [name for name, _ in requests] == ["head_object"]
+
+    @pytest.mark.parametrize("prefix", [True, False], ids=["key-prefix", "gone"])
+    def test_mv_source_gone_during_the_retry(self, prefix):
+        # GH-1521: a source that is no object with an ETag when it is looked
+        # up again fails the move without another copy: a key prefix that
+        # replaced it with the 412 of its copy, and a deleted one with
+        # FileNotFoundError.
+        fs = self._make_fs()
+        objects, requests = serve_s3_objects(fs, {"src": '"old"'})
+        fs.ls("s3://bucket/")
+        objects["src"] = '"new"'
+        head = fs.core.client.head_object
+
+        def head_object(**request):
+            # Another client deletes the object, or replaces it with keys
+            # below it.
+            objects.pop("src", None)
+            if prefix:
+                objects["src/child"] = '"child"'
+            return head(**request)
+
+        fs.core.client.head_object = head_object
+        with pytest.raises(OSError) as exc_info:  # noqa: PT011
+            fs.mv("s3://bucket/src", "s3://bucket/dst")
+        if prefix:
+            assert S3ClientError.is_copy_source_precondition_failed(exc_info.value)
+        else:
+            assert type(exc_info.value) is FileNotFoundError
+        assert [name for name, _ in requests].count("copy_object") == 1
+        assert "dst" not in objects
+
+    def test_mv_stopped_after_a_stale_etag_invalidates_the_source(self):
+        # GH-1521: the cached entry whose ETag failed the copy is invalidated
+        # also when a stop ends the move before the source is looked up again.
+        fs = self._make_fs()
+        # The source is listed in a directory that the copy does not write.
+        objects, requests = serve_s3_objects(fs, {"a/src": '"old"'})
+        fs.ls("s3://bucket/a/")
+        objects["a/src"] = '"new"'
+        stop = threading.Event()
+        copy = fs.core.client.copy_object
+
+        def copy_object(**request):
+            stop.set()
+            return copy(**request)
+
+        fs.core.client.copy_object = copy_object
+        with stop_retries_on(stop), pytest.raises(CancelledError):
+            fs.mv("s3://bucket/a/src", "s3://bucket/b/dst")
+        requests.clear()
+        assert fs.info("s3://bucket/a/src")["etag"] == '"new"'
+        assert [name for name, _ in requests] == ["head_object"]
+
+    def test_cp_file_stopped_during_the_lookup_of_a_grown_source(self):
+        # GH-1521: a stop during the lookup that follows an InvalidRequest of
+        # CopyObject is raised, not replaced by that error.
+        fs = self._make_fs()
+        objects, requests = serve_s3_objects(fs, {"src": '"e"'})
+        stop = threading.Event()
+        head = fs.core.client.head_object
+        heads = []
+
+        def head_object(**request):
+            heads.append(request)
+            if len(heads) == 2:
+                # The lookup after the InvalidRequest finds no object.
+                stop.set()
+                objects.pop("src", None)
+            return head(**request)
+
+        def copy_object(**request):
+            raise s3_client_error("InvalidRequest", 400)
+
+        fs.core.client.head_object = head_object
+        fs.core.client.copy_object = copy_object
+        with stop_retries_on(stop), pytest.raises(CancelledError):
+            fs.cp_file("s3://bucket/src", "s3://bucket/dst")
+        assert "list_objects_v2" not in [name for name, _ in requests]
+
+    def test_mv_destination_condition_is_not_retried(self):
+        # GH-1521: a 412 of a condition on the destination fails the move
+        # without another lookup of the source or another copy.
+        fs = self._make_fs()
+        objects, requests = serve_s3_objects(fs, {"src": '"old"', "dst": '"other"'})
+        with pytest.raises(FileExistsError):
+            fs.mv("s3://bucket/src", "s3://bucket/dst", IfNoneMatch="*")
+        assert objects == {"src": '"old"', "dst": '"other"'}
+        names = [name for name, _ in requests]
+        assert names[names.index("copy_object") :] == ["copy_object"]
+
+    @pytest.mark.parametrize(
+        ("path1", "kwargs", "copy_condition", "delete"),
+        [
+            # A CopySourceIfMatch of the caller is sent as given, in one copy,
+            # and is the ETag that the source is deleted on, not that of the
+            # stale lookup.
+            (
+                "s3://bucket/src",
+                {"CopySourceIfMatch": '"new"'},
+                {"CopySourceIfMatch": '"new"'},
+                {"Key": "src", "ETag": '"new"'},
+            ),
+            # CopySourceIfMatch would override CopySourceIfUnmodifiedSince, so
+            # none is added; the source is deleted on the ETag of a lookup
+            # that does not use the stale cache.
+            (
+                "s3://bucket/src",
+                {"CopySourceIfUnmodifiedSince": datetime(2030, 1, 1, tzinfo=UTC)},
+                {"CopySourceIfUnmodifiedSince": datetime(2030, 1, 1, tzinfo=UTC)},
+                {"Key": "src", "ETag": '"new"'},
+            ),
+            # A version is deleted by its ID, which S3 does not combine with
+            # an ETag.
+            (
+                "s3://bucket/src?versionId=v1",
+                {},
+                {},
+                {"Key": "src", "VersionId": "v1"},
+            ),
+        ],
+        ids=["caller-if-match", "caller-if-unmodified-since", "version"],
+    )
+    def test_mv_source_conditions(self, path1, kwargs, copy_condition, delete):
+        # GH-1521: the cache holds an ETag that another client made stale.
+        fs = self._make_fs()
+        objects, requests = serve_s3_objects(fs, {"src": '"old"'})
+        fs.ls("s3://bucket/")
+        objects["src"] = '"new"'
+        fs.mv(path1, "s3://bucket/dst", **kwargs)
+        assert [
+            {k: v for k, v in request.items() if k.startswith("CopySourceIf")}
+            for name, request in requests
+            if name == "copy_object"
+        ] == [copy_condition]
+        assert dict(requests)["delete_objects"]["Delete"]["Objects"] == [delete]
+
+    @pytest.mark.parametrize(
         ("keys", "path1", "path2", "expected"),
         [
             # The directory itself, which find() includes, is not copied.
@@ -5508,7 +5773,7 @@ class TestS3FileSystem:
         failed = threading.Event()
         succeeded = []
 
-        def copy_file(path1, path2, **kwargs):
+        def copy_file(path1, path2, match_source, **kwargs):
             both.wait()
             if path1 == "s3://bucket/src/0":
                 failed.set()
@@ -5518,7 +5783,7 @@ class TestS3FileSystem:
             with pytest.raises(CancelledError):
                 poll_until(lambda: raise_if_stopped("end") or False, "the batch did not stop")
             succeeded.append(path1)
-            return True
+            return S3Path.of(path1), None
 
         fs._copy_file = copy_file
         with pytest.raises(PermissionError):

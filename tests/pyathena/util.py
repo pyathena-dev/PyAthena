@@ -555,7 +555,7 @@ def interrupt_each_opcode(target, case, limit=2000):
             return n - 1
 
 
-def s3_client_error(code, status, condition=None, bucket_name=None):
+def s3_client_error(code, status, condition=None, bucket_name=None, operation="operation"):
     """Return the error that ``S3Core.call`` raises for an S3 error response.
 
     Args:
@@ -565,6 +565,8 @@ def s3_client_error(code, status, condition=None, bucket_name=None):
             for a write that must not replace an object, if any.
         bucket_name: The ``BucketName`` of the error, such as the missing
             bucket of ``NoSuchBucket``, if any.
+        operation: The name of the operation that failed, such as
+            ``HeadObject``.
 
     Returns:
         The translated ``OSError``, raised from the botocore ``ClientError``,
@@ -576,7 +578,7 @@ def s3_client_error(code, status, condition=None, bucket_name=None):
     if bucket_name:
         error_info["BucketName"] = bucket_name
     error = ClientError(
-        {"Error": error_info, "ResponseMetadata": {"HTTPStatusCode": status}}, "operation"
+        {"Error": error_info, "ResponseMetadata": {"HTTPStatusCode": status}}, operation
     )
     os_error = S3ClientError(error).os_error
     os_error.__cause__ = error
@@ -1986,7 +1988,8 @@ def stub_multipart_copy(
             "Metadata": {"owner": "etl"},
             "VersionId": "v-src",
         },
-        source,
+        # The source condition reaches HeadObject too (GH-1521).
+        {**source, "IfMatch": '"src"'},
     )
     # The version that HeadObject reports is read from then on.
     source = {**source, "VersionId": "v-src"}
@@ -2357,6 +2360,98 @@ def record_core_requests(core):
 
     core.with_request_kwargs = deriving(core)
     return requests
+
+
+def serve_s3_objects(fs, objects, after_copy=None, size=2):
+    """Answer the requests of a move from objects of "bucket" with ETags.
+
+    HeadObject and ListObjectsV2 report the ETag of each object; CopyObject,
+    UploadPartCopy and HeadObject evaluate ``CopySourceIfMatch`` and
+    ``IfMatch`` against it, as S3 does (the 412 of HeadObject has no body),
+    CopyObject ``IfNoneMatch="*"`` against its destination, and
+    DeleteObjects the ``ETag`` of each object: an object whose ETag differs
+    is kept and reported as ``PreconditionFailed``, and a key that does not
+    exist as ``NoSuchKey``. An object with a version ID is deleted by its
+    key. A copy gets an ETag of its own, ``'"copied"'``.
+
+    Args:
+        fs: The ``S3FileSystem``.
+        objects: The ETag of each key of "bucket".
+        after_copy: What another client does to the source after each
+            single-request copy (CopyObject):
+            ``"replace"`` it with an object whose ETag is ``'"new"'``, or
+            ``"delete"`` it.
+        size: The size of every object; above 5 GiB, a copy is a multipart
+            copy, whose requests are answered too.
+
+    Returns:
+        The objects, which the requests change, and the list of the
+        operation name and the parameters of each request.
+    """
+    requests = []
+
+    def answer(name, request):
+        requests.append((name, request))
+        key = request.get("Key")
+        if name == "head_object":
+            if key not in objects:
+                raise FileNotFoundError(key)
+            if request.get("IfMatch", objects[key]) != objects[key]:
+                # The 412 of a HEAD request has no body.
+                raise s3_client_error("412", 412, operation="HeadObject")
+            return {"ContentLength": size, "ETag": objects[key]}
+        if name == "list_objects_v2":
+            prefix = request.get("Prefix", "")
+            files = sorted(
+                k for k in objects if k.startswith(prefix) and "/" not in k[len(prefix) :]
+            )
+            return {
+                "Contents": [{"Key": k, "Size": size, "ETag": objects[k]} for k in files],
+                "KeyCount": len(files),
+            }
+        if name == "copy_object":
+            source = request["CopySource"]["Key"]
+            if source not in objects:
+                raise FileNotFoundError(source)
+            if request.get("CopySourceIfMatch", objects[source]) != objects[source]:
+                raise s3_client_error("PreconditionFailed", 412, "x-amz-copy-source-If-Match")
+            if request.get("IfNoneMatch") == "*" and key in objects:
+                raise s3_client_error("PreconditionFailed", 412, "If-None-Match")
+            # A copy has an ETag of its own, as one of a multipart-uploaded
+            # or encrypted source has.
+            objects[key] = '"copied"'
+            if after_copy == "replace":
+                objects[source] = '"new"'
+            elif after_copy == "delete":
+                del objects[source]
+            return {"CopyObjectResult": {"ETag": objects[key]}}
+        if name == "create_multipart_upload":
+            return {"Bucket": request["Bucket"], "Key": key, "UploadId": "u"}
+        if name == "upload_part_copy":
+            source = request["CopySource"]["Key"]
+            if request.get("CopySourceIfMatch", objects.get(source)) != objects.get(source):
+                raise s3_client_error("PreconditionFailed", 412, "x-amz-copy-source-If-Match")
+            return {"CopyPartResult": {"ETag": f'"p{request["PartNumber"]}"'}}
+        if name == "complete_multipart_upload":
+            objects[key] = '"copied"'
+            return {"Bucket": request["Bucket"], "Key": key, "ETag": objects[key]}
+        if name == "abort_multipart_upload":
+            return {}
+        if name == "delete_objects":
+            errors = []
+            for object_ in request["Delete"]["Objects"]:
+                key = object_["Key"]
+                if "ETag" in object_ and key not in objects:
+                    errors.append({"Key": key, "Code": "NoSuchKey"})
+                elif object_.get("ETag", objects.get(key)) != objects.get(key):
+                    errors.append({"Key": key, "Code": "PreconditionFailed"})
+                else:
+                    objects.pop(key, None)
+            return {"Errors": errors}
+        raise AssertionError(f"Unexpected request: {name}")
+
+    answer_s3_requests(fs, answer)
+    return objects, requests
 
 
 def serve_s3_keys(fs, keys):
