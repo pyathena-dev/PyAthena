@@ -300,8 +300,8 @@ closed is closed when it is finalized, which commits its written data unless
   new thread that starts once the collection has ended. When it is finalized in a
   thread of an `S3ThreadPool`, such as the request pool of a filesystem, it is closed
   in a new thread. The interpreter waits for these closes when it exits, and starts
-  one that an interrupt kept from starting. If no thread can be started, the file is
-  left unclosed and its multipart upload incomplete.
+  one that an interrupt kept from starting once it was handed over. If no thread can
+  be started, the file is left unclosed and its multipart upload incomplete.
 - When its last reference is dropped elsewhere, it is closed before that returns.
 - During interpreter finalization, or after the exit has waited for the closes in new
   threads, it is closed in the finalizing thread instead of a new thread. The request

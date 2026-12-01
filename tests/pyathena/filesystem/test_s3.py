@@ -15706,10 +15706,10 @@ class TestS3File:
         started_by_finalizer = []
         resolved = threading.Semaphore(0)
 
-        def count_close(file, complete):
+        def count_close(file, complete, attempt):
             closes.append(file)
             resolved.release()
-            close_collected(file, complete)
+            close_collected(file, complete, attempt)
 
         def record_start(file, complete):
             started_in_collection.append(S3File._in_collection())
@@ -15930,9 +15930,9 @@ class TestS3File:
         waiting = threading.Event()
         close_collected = S3File._close_collected
 
-        def close_when_released(file, complete):
+        def close_when_released(file, complete, attempt):
             assert release.wait(EVENT_TIMEOUT)
-            close_collected(file, complete)
+            close_collected(file, complete, attempt)
 
         gc.disable()
         try:
@@ -15997,9 +15997,9 @@ class TestS3File:
         errors = []
         close_collected = S3File._close_collected
 
-        def close_when_released(file, complete):
+        def close_when_released(file, complete, attempt):
             assert release.wait(EVENT_TIMEOUT)
-            close_collected(file, complete)
+            close_collected(file, complete, attempt)
 
         def close_and_commit(file):
             try:
@@ -16271,47 +16271,107 @@ class TestS3File:
         # or while the buffer was uploaded.
         assert objects.get("key") == (b"abc" if operation == "commit" else None)
 
-    @pytest.mark.parametrize("held", [True, False], ids=["held", "garbage"])
+    @pytest.mark.usefixtures("handed_over_closes_end")
+    def test_close_handed_over_in_another_thread_waits_for_its_collection(self):
+        # GH-1638: a later close(), commit(), or discard() of a file whose
+        # close a collection in another thread handed over starts the close
+        # itself only if nothing has started it after a recheck, so that the
+        # later finalizers of that collection still write to the file first.
+        fs = S3FileSystem(
+            key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
+        )
+        objects, _ = store_s3_objects(fs)
+        handed_over = threading.Event()
+
+        class Writer:
+            def __init__(self, file):
+                self.file = file
+                self.cycle = self
+
+            def __del__(self):
+                self.file.close()
+                handed_over.set()
+                # As a later finalizer of the collection.
+                time.sleep(0.3)
+                self.file.write(b"more")
+
+        gc.disable()
+        try:
+            file = S3File(fs, "s3://bucket/key", "wb", autocommit=False)
+            file.write(b"abc")
+            Writer(file)
+            # A daemon thread, so that a collection that waits forever fails
+            # the test instead of hanging it.
+            collector = threading.Thread(target=gc.collect, daemon=True)
+            collector.start()
+            assert handed_over.wait(EVENT_TIMEOUT)
+            call_bounded(file.commit)
+            collector.join(EVENT_TIMEOUT)
+            assert not collector.is_alive()
+        finally:
+            gc.enable()
+            fs.close()
+        assert objects["key"] == b"abcmore"
+
+    @pytest.mark.parametrize("held", ["write", "read", None], ids=["held", "held_read", "garbage"])
     @pytest.mark.usefixtures("handed_over_closes_end")
     # The injected interrupts, which finalizers and callbacks of the collector
-    # report as unraisable.
-    @pytest.mark.filterwarnings("ignore::pytest.PytestUnraisableExceptionWarning")
+    # report as unraisable; any other error there fails the test. The outer
+    # mark takes precedence.
+    @pytest.mark.filterwarnings(
+        r"ignore:(?s).*\nKeyboardInterrupt\b:pytest.PytestUnraisableExceptionWarning"
+    )
+    @pytest.mark.filterwarnings("error::pytest.PytestUnraisableExceptionWarning")
     def test_interrupted_close_hand_over(self, held):
         # GH-1638: an interrupt while a collection handed over the close of
         # a file, or while its end started the handed-over closes, left a
         # close that nothing started, which the exit, and a later close of a
         # file that the caller still holds, waited for forever. They start
         # it, and it runs once. An interrupt in a finalizer or in a callback
-        # of the collector does not reach the caller.
+        # of the collector does not reach the caller, and one on entry to
+        # the callback that ends the collection leaves the next close of the
+        # thread to the exit.
         def case(interrupt):
             fs = S3FileSystem(
                 key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
             )
-            objects, _ = store_s3_objects(fs)
+            objects, requests = store_s3_objects(fs, {"key": b"old"} if held == "read" else None)
             gc.disable()
             try:
-                file = S3File(fs, "s3://bucket/key", "wb")
-                if held:
+                if held == "read":
+                    file = S3File(fs, "s3://bucket/key", "rb")
                     # Its text wrapper closes the file when it is finalized.
                     wrapper = io.TextIOWrapper(file, encoding="utf-8")
+                elif held:
+                    file = S3File(fs, "s3://bucket/key", "wb")
+                    wrapper = io.TextIOWrapper(file, encoding="utf-8")
                     wrapper.write("abc")
-                    wrapper.cycle = wrapper
-                    del wrapper
                 else:
+                    file = S3File(fs, "s3://bucket/key", "wb")
                     file.write(b"abc")
                     file.cycle = file
                     del file
+                if held:
+                    wrapper.cycle = wrapper
+                    del wrapper
                 with mock.patch("pyathena.filesystem.s3._handed_over_closes_waited", False):
                     interrupt(gc.collect)
-                    # Also ends a collection that the interrupt left running.
-                    gc.collect()
                     if held:
                         call_bounded(file.close)
                     call_bounded(S3File._wait_for_handed_over_closes)
-                assert objects.get("key") in (None, b"abc")
+                if held == "read":
+                    assert objects["key"] == b"old"
+                elif held:
+                    # Its buffer is not finalized, so its data is complete.
+                    assert objects["key"] == b"abc"
+                else:
+                    assert objects.get("key") in (None, b"abc")
+                assert requests.count("put_object") <= 1
                 if held:
                     assert file.closed
             finally:
+                # Ends a collection that the interrupt left running.
+                gc.collect()
                 gc.enable()
                 fs.close()
 
