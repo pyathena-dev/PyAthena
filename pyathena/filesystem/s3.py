@@ -2950,9 +2950,10 @@ class S3FileSystem(AbstractFileSystem):
         ``CopySourceIfMatch`` of the caller, and deleted only if it still has
         that ETag, so that an object with another ETag that replaces it after
         its copy is kept; a source that another client deleted is no error.
-        With only a ``CopySourceIfUnmodifiedSince`` of the caller, the copy
-        is not bound to an ETag, and the source is deleted on the ETag of a
-        lookup without the cache (see :meth:`_copy_file`). A source with a
+        With only a ``CopySourceIfUnmodifiedSince`` of the caller, a
+        CopyObject is not bound to an ETag (a multipart copy is bound to that
+        of its HeadObject), and the source is deleted on the ETag of a lookup
+        without the cache (see :meth:`_copy_file`). A source with a
         version ID is deleted by its version ID.
 
         Args:
