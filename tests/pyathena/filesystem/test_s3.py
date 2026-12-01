@@ -15234,9 +15234,13 @@ class TestS3File:
         # commits all the data.
         block_size = S3Core.MULTIPART_UPLOAD_MIN_PART_SIZE
         existing = b"e" * (block_size + 1) if operation == "append" else None
-        written = [b"x" * (block_size - 5)] if operation == "write" else [b"x" * (block_size + 3)]
-        if operation != "write":
-            written.append(b"y" * 10)
+        if operation == "write":
+            written = [b"x" * (block_size - 5)]
+        elif operation == "append":
+            # Less than a block, so that the final flush copies the object.
+            written = [b"new"]
+        else:
+            written = [b"x" * (block_size + 3), b"y" * 10]
         extra = b"z" * 10 if operation == "write" else b""
 
         def case(interrupt):
@@ -16270,6 +16274,32 @@ class TestS3File:
         # The text was written after the forced flush, to a discarded write,
         # or while the buffer was uploaded.
         assert objects.get("key") == (b"abc" if operation == "commit" else None)
+
+    def test_interrupted_append_open_keeps_object(self):
+        # GH-1638: opening an object of less than a block for appending
+        # writes it to the buffer of the file. An interrupt on entry to that
+        # write left an open file with an empty buffer, which its close at
+        # its finalization committed in place of the object. Wherever the
+        # write is interrupted, the file is closed without committing it.
+        def case(interrupt):
+            fs = S3FileSystem(
+                key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
+            )
+            objects, _ = store_s3_objects(fs, {"key": b"old"})
+            try:
+                file = interrupt(S3File, fs, "s3://bucket/key", "ab")
+                if file is not None:
+                    file.close()
+                else:
+                    # The traceback holds the file; finalizes it.
+                    assert interrupt.error is not None
+                    interrupt.error = None
+                    gc.collect()
+                assert objects["key"] == b"old"
+            finally:
+                fs.close()
+
+        assert interrupt_each_opcode(S3File.write, case) > 0
 
     @pytest.mark.usefixtures("handed_over_closes_end")
     def test_close_handed_over_in_another_thread_waits_for_its_collection(self):

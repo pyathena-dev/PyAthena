@@ -6503,7 +6503,14 @@ class S3File(AbstractBufferedFile):
         self.append_block = False
         if target.appended is not None:
             if target.append_data is not None:
-                self.write(target.append_data)
+                try:
+                    self.write(target.append_data)
+                except BaseException:
+                    # Also for an interrupt on entry to the write, which would
+                    # leave an empty buffer that the close of the file, at its
+                    # finalization, commits in place of the object.
+                    self._close_without_commit()
+                    raise
                 # Not kept twice while the file is open: the target is.
                 target.append_data = None
             else:
@@ -6593,10 +6600,12 @@ class S3File(AbstractBufferedFile):
     def close(self) -> None:
         """Close the file, flushing any written data, and shut down its executor.
 
-        If the close of a file opened for writing fails or is interrupted
-        before it committed the write, the file is closed without committing
-        it, as after a failed write, so that a later :meth:`commit` raises
-        :class:`~pyathena.filesystem.s3_writer.S3WriteStateError`. A file
+        If the final flush of a file opened for writing, or fsspec's close
+        around it, fails or is interrupted, the file is closed without
+        committing it, as after a failed write, so that a later
+        :meth:`commit` raises
+        :class:`~pyathena.filesystem.s3_writer.S3WriteStateError`, unless
+        the flush has committed it with ``autocommit``. A file
         whose write has been discarded, which an interrupt of
         :meth:`discard` can leave open, is closed without committing it, as
         :meth:`discard` closes it. In
