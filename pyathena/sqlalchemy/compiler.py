@@ -798,26 +798,24 @@ class AthenaStatementCompiler(SQLCompiler):
             # Athena rejects a lambda that contains a subquery, an aggregate, or a
             # window function, so an operand with a subquery, a function call, or
             # a window is evaluated outside the lambda and passed in through
-            # zip_with(). The several values of BETWEEN and IN stay inside it.
-            moved = binary.operator not in (
-                operators.between_op,
-                operators.not_between_op,
-                operators.in_op,
-                operators.not_in_op,
-            ) and any(
-                isinstance(element, (SelectBase, ScalarValues, FunctionElement, Over))
-                for element in visitors.iterate(operand)
+            # zip_with(). The several values of BETWEEN and IN, and the arguments
+            # of a function used as a comparison, stay inside it.
+            moved = (
+                not isinstance(binary, FunctionAsBinary)
+                and binary.operator
+                not in (
+                    operators.between_op,
+                    operators.not_between_op,
+                    operators.in_op,
+                    operators.not_in_op,
+                )
+                and any(
+                    isinstance(element, (SelectBase, ScalarValues, FunctionElement, Over))
+                    for element in visitors.iterate(operand)
+                )
             )
             variable, *outside = self._array_lambda_names(binary, 3 if moved else 1)
             predicate = binary._clone()
-            if isinstance(predicate, FunctionAsBinary):
-                # Its sides are arguments of the function, which a shallow clone
-                # shares with the caller's expression. Copy the function and its
-                # argument list, but not the arguments themselves.
-                function_ = predicate.sql_function
-                predicate.sql_function = visitors.cloned_traverse(
-                    function_, {"stop_on": set(function_.clauses.clauses)}, {}
-                )
             item_type = _ArrayTypeInspector.item_type(array_type)
             if aggregate_on_left:
                 predicate.left = Column(variable, item_type)

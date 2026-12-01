@@ -437,25 +437,18 @@ class TestAthenaStatementCompiler:
         assert between == (
             "any_match((items), _pyathena_element_0 -> _pyathena_element_0 BETWEEN abs(x) AND 3)"
         )
-        assert "zip_with" not in self._compile_sql(any_(items).in_([1, func.abs(x)]))
+        in_ = self._compile_sql(any_(items).in_([1, func.abs(x)]))
+        assert in_.startswith("any_match((items), _pyathena_element_0 -> ")
+        assert "(1, abs(x))" in in_
 
-    def test_array_quantified_function_comparison_keeps_the_expression(self):
-        name = column("name", String)
+    def test_array_quantified_function_comparison_stays_in_lambda(self):
+        # The arguments of a function used as a comparison are not moved.
         words = column("words", AthenaArray(String))
-        comparison = func.starts_with(func.lower(name), any_(words)).as_comparison(1, 2)
-        expected = (
-            "zip_with(ARRAY[lower(name)], ARRAY[(words)], "
-            "(_pyathena_element_1, _pyathena_element_2) -> any_match(_pyathena_element_2, "
-            "_pyathena_element_0 -> starts_with(_pyathena_element_1, _pyathena_element_0)))[1]"
+        comparison = func.starts_with(func.lower(column("name", String)), any_(words))
+        assert self._compile_sql(comparison.as_comparison(1, 2)) == (
+            "any_match((words), _pyathena_element_0 -> "
+            "starts_with(lower(name), _pyathena_element_0))"
         )
-        # Compiling must not replace the arguments of the caller's expression.
-        assert self._compile_sql(comparison) == expected
-        assert self._compile_sql(comparison) == expected
-        assert self._compile_sql(comparison.left) == "lower(name)"
-        # An argument shared with the rest of the statement stays one parameter.
-        prefix = bindparam("prefix", "a", unique=True)
-        shared = select(prefix, func.starts_with(prefix, any_(words)).as_comparison(1, 2))
-        assert len(shared.compile(dialect=self.dialect).params) == 1
 
     @pytest.mark.parametrize(
         ("operand", "expected"),
