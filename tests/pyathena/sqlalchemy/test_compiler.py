@@ -408,6 +408,7 @@ class TestAthenaStatementCompiler:
         [
             (select(column("y", Integer)).scalar_subquery(), "(SELECT y)"),
             (func.max(column("id", Integer)), "max(id)"),
+            (func.abs(column("x", Integer)) + 1, "abs(x) + 1"),
             (
                 over(literal_column("row_number()"), order_by=column("id", Integer)),
                 "row_number() OVER (ORDER BY id)",
@@ -424,6 +425,27 @@ class TestAthenaStatementCompiler:
             "(_pyathena_element_1, _pyathena_element_2) -> all_match(_pyathena_element_2, "
             "_pyathena_element_0 -> _pyathena_element_1 < _pyathena_element_0))[1]"
         )
+
+    def test_array_quantified_between_keeps_bounds_in_lambda(self):
+        items = column("items", AthenaArray(Integer))
+        sql = self._compile_sql(any_(items).between(func.abs(column("x", Integer)), 3))
+        assert sql == (
+            "any_match((items), _pyathena_element_0 -> _pyathena_element_0 BETWEEN abs(x) AND 3)"
+        )
+
+    def test_array_quantified_function_comparison_keeps_the_expression(self):
+        name = column("name", String)
+        words = column("words", AthenaArray(String))
+        comparison = func.starts_with(func.lower(name), any_(words)).as_comparison(1, 2)
+        expected = (
+            "zip_with(ARRAY[lower(name)], ARRAY[(words)], "
+            "(_pyathena_element_1, _pyathena_element_2) -> any_match(_pyathena_element_2, "
+            "_pyathena_element_0 -> starts_with(_pyathena_element_1, _pyathena_element_0)))[1]"
+        )
+        # Compiling must not replace the arguments of the caller's expression.
+        assert self._compile_sql(comparison) == expected
+        assert self._compile_sql(comparison) == expected
+        assert self._compile_sql(comparison.left) == "lower(name)"
 
     @pytest.mark.parametrize(
         ("operand", "expected"),

@@ -30,12 +30,13 @@ from sqlalchemy.sql.elements import (
     _label_reference,
     _textual_label_reference,
 )
-from sqlalchemy.sql.functions import FunctionElement
+from sqlalchemy.sql.functions import FunctionAsBinary, FunctionElement
 from sqlalchemy.sql.schema import Column
 from sqlalchemy.sql.selectable import (
     CompoundSelect,
     FromClauseAlias,
     ScalarSelect,
+    ScalarValues,
     SelectBase,
     TableClause,
 )
@@ -795,14 +796,22 @@ class AthenaStatementCompiler(SQLCompiler):
         )
         if array_type is not None:
             # Athena rejects a lambda that contains a subquery, an aggregate, or a
-            # window function, so an operand with a SELECT, a function call, or a
-            # window is evaluated outside the lambda and passed in through zip_with().
-            moved = any(
-                isinstance(element, (SelectBase, FunctionElement, Over))
+            # window function, so an operand with a subquery, a function call, or
+            # a window is evaluated outside the lambda and passed in through
+            # zip_with(). The two bounds of BETWEEN stay inside the lambda.
+            moved = binary.operator not in (
+                operators.between_op,
+                operators.not_between_op,
+            ) and any(
+                isinstance(element, (SelectBase, ScalarValues, FunctionElement, Over))
                 for element in visitors.iterate(operand)
             )
             variable, *outside = self._array_lambda_names(binary, 3 if moved else 1)
             predicate = binary._clone()
+            if isinstance(predicate, FunctionAsBinary):
+                # Its sides are arguments of the function, which a shallow clone
+                # shares with the caller's expression.
+                predicate.sql_function = visitors.cloned_traverse(predicate.sql_function, {}, {})
             item_type = _ArrayTypeInspector.item_type(array_type)
             if aggregate_on_left:
                 predicate.left = Column(variable, item_type)

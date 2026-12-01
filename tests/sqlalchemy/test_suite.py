@@ -601,7 +601,7 @@ class ArrayExpressionTest(fixtures.TestBase):
         )
         eq_([tuple(row) for row in connection.execute(grouped)], [("a", True)])
         largest = select(func.max(rows.c.target)).scalar_subquery()
-        items = literal([2, 9], AthenaArray(Integer))
+        items = literal([9, 10], AthenaArray(Integer))
         eq_(
             connection.execute(select(largest == any_(items), largest < all_(items))).one(),
             (True, False),
