@@ -20,6 +20,7 @@ from sqlalchemy.sql.compiler import (
 from sqlalchemy.sql.elements import (
     BindParameter,
     Cast,
+    ClauseList,
     CollectionAggregate,
     ColumnClause,
     Null,
@@ -850,6 +851,19 @@ class AthenaStatementCompiler(SQLCompiler):
             )
             variable, *outside = self._array_lambda_names(binary, 3 if moved else 1)
             predicate = binary._clone()
+            if isinstance(predicate, FunctionAsBinary):
+                # Its left and right are entries of the function's argument list,
+                # which the clone shares with the caller. Copy the function, its
+                # grouping, and the list, not the arguments; an annotated function
+                # copies the list that it memoizes, so drop that.
+                sql_function = predicate.sql_function._clone()
+                grouping = sql_function.clause_expr._clone()
+                arguments = cast(ClauseList, grouping.element)._clone()
+                arguments.clauses = list(arguments.clauses)
+                grouping.element = arguments
+                sql_function.clause_expr = grouping
+                sql_function._reset_memoizations()
+                predicate.sql_function = sql_function
             item_type = _ArrayTypeInspector.item_type(array_type)
             if aggregate_on_left:
                 predicate.left = Column(variable, item_type)
