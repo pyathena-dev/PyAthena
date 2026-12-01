@@ -3,10 +3,10 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from datetime import date, datetime
 from decimal import Decimal
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, ClassVar
 
 from sqlalchemy import cast, exc, types, util
 from sqlalchemy.sql import operators, sqltypes
@@ -16,8 +16,6 @@ from sqlalchemy.sql.type_api import TypeEngine
 from sqlalchemy.sql.visitors import InternalTraversal
 
 from pyathena.formatter import _ComplexParameter, varbinary_literal
-from pyathena.sqlalchemy.map import AthenaMap
-from pyathena.sqlalchemy.struct import AthenaStruct
 from pyathena.sqlalchemy.temporal import AthenaDate, AthenaTimestamp
 from pyathena.util import override
 
@@ -26,8 +24,71 @@ if TYPE_CHECKING:
     from sqlalchemy.sql.type_api import _ResultProcessorType
 
     _ArrayComparatorBase = sqltypes.ARRAY.Comparator[Any]
+    # Type-checked as the TypeEngine that each subclass also derives from.
+    _CompositeValueTypeBase = TypeEngine[dict[str, Any]]
 else:
     _ArrayComparatorBase = sqltypes.ARRAY.Comparator
+    _CompositeValueTypeBase = object
+
+_DecodeType = Callable[[Any, TypeEngine[Any], bool], Any]
+
+
+class _CompositeValueType(_CompositeValueTypeBase):
+    """Base of the MAP and ROW types, whose values the ARRAY value processor handles.
+
+    The processor binds, renders, and decodes these values and ARRAY elements
+    recursively. Each type supplies its constructor name, its element types,
+    and how to split and decode a value.
+    """
+
+    _constructor: ClassVar[str]
+
+    def _element_types(self) -> list[TypeEngine[Any]]:
+        """Return the declared types of the elements, such as the key and value types.
+
+        Returns:
+            The element types; none for a ROW without fields.
+        """
+        raise NotImplementedError
+
+    def _elements(self, value: Any) -> list[tuple[Any, TypeEngine[Any]]]:
+        """Split a value into the arguments of its constructor, each with its type.
+
+        Args:
+            value: The Python value.
+
+        Returns:
+            The constructor arguments and their types.
+        """
+        raise NotImplementedError
+
+    def _decode_value(self, value: Any, decode: _DecodeType, as_tuple: bool) -> Any:
+        """Decode a fetched value, decoding each element with ``decode``.
+
+        Args:
+            value: The value as JSON decoded it.
+            decode: The processor's decoder of an element with its type.
+            as_tuple: Whether the ARRAY elements become tuples.
+
+        Returns:
+            The Python value.
+        """
+        raise NotImplementedError
+
+    @override
+    def bind_expression(self, bindvalue):
+        """Cast a bound value to its declared Athena type."""
+        return _ArrayTypeInspector.bind_cast(bindvalue, self)
+
+    @override
+    def bind_processor(self, dialect):
+        """Return a processor that passes a value as an Athena constructor."""
+        return _ArrayValueProcessor(self, dialect).bind
+
+    @override
+    def literal_processor(self, dialect):
+        """Return a processor that renders an Athena constructor literal."""
+        return _ArrayValueProcessor(self, dialect).literal
 
 
 class AthenaArray(sqltypes.ARRAY[Any]):
@@ -113,8 +174,7 @@ class AthenaArray(sqltypes.ARRAY[Any]):
     @override
     def bind_expression(self, bindvalue):
         """Cast a bound ARRAY value to its declared Athena element type."""
-        # The cast also gives empty arrays and NULL-only arrays their element type.
-        return cast(bindvalue, self)._annotate({"_pyathena_array_bind": True})
+        return _ArrayTypeInspector.bind_cast(bindvalue, self)
 
     @override
     def bind_processor(self, dialect):
@@ -201,6 +261,8 @@ class _ArrayTypeInspector:
 
     def __init__(self, dialect: Any) -> None:
         self.dialect = dialect
+        # Keyed by id(), with the type kept alive, because a type need not be hashable.
+        self._decorator_impls: dict[int, tuple[TypeEngine[Any], TypeEngine[Any]]] = {}
 
     def array_type(self, type_: TypeEngine[Any]) -> sqltypes.ARRAY[Any] | None:
         """Resolve the dialect's ARRAY implementation through variants and decorators."""
@@ -232,10 +294,26 @@ class _ArrayTypeInspector:
         return type_._variant_mapping.get(self.dialect.name)
 
     def decorator_impl(self, type_: types.TypeDecorator[Any]) -> TypeEngine[Any]:
-        variant = self.variant(type_)
-        if variant is not None:
-            return variant
-        return type_.load_dialect_impl(self.dialect)
+        """Return the implementation of a TypeDecorator, resolved once per decorator.
+
+        ``load_dialect_impl()`` may return a new type on each call, so resolving
+        it once keeps the types of its elements, and their cached processors
+        and native types, the same across values and executions.
+
+        Args:
+            type_: The declared TypeDecorator.
+
+        Returns:
+            Its implementation for this dialect.
+        """
+        entry = self._decorator_impls.get(id(type_))
+        if entry is None:
+            variant = self.variant(type_)
+            implementation = (
+                variant if variant is not None else type_.load_dialect_impl(self.dialect)
+            )
+            entry = self._decorator_impls[id(type_)] = (type_, implementation)
+        return entry[1]
 
     def dialect_type(self, type_: TypeEngine[Any]) -> TypeEngine[Any]:
         """Resolve the type this dialect uses for a SQLAlchemy type.
@@ -259,16 +337,48 @@ class _ArrayTypeInspector:
                 return type_
 
     @staticmethod
+    def bind_cast(bindvalue: BindParameter[Any], type_: TypeEngine[Any]) -> ColumnElement[Any]:
+        """Cast a bound ARRAY, MAP, or ROW value to its declared type.
+
+        The cast also gives an empty or NULL-only value its declared types.
+
+        Args:
+            bindvalue: The bound parameter.
+            type_: The declared type.
+
+        Returns:
+            The cast parameter.
+        """
+        return cast(bindvalue, type_)._annotate({"_pyathena_array_bind": True})
+
+    def has_unknown_type(self, type_: TypeEngine[Any]) -> bool:
+        """Return whether this dialect cannot name a type, so a value cannot be cast to it.
+
+        The type is unknown when it, or one of its elements, resolves to
+        ``NullType``, or when it is a ROW without fields.
+
+        Args:
+            type_: The declared type.
+
+        Returns:
+            True if the type or one of its elements is unknown.
+        """
+        type_ = self.dialect_type(type_)
+        if isinstance(type_, sqltypes.ARRAY):
+            return self.has_unknown_type(self.item_type(type_))
+        if isinstance(type_, _CompositeValueType):
+            element_types = type_._element_types()
+            # A ROW without fields cannot be cast either.
+            return not element_types or any(self.has_unknown_type(item) for item in element_types)
+        return isinstance(type_, types.NullType)
+
+    @staticmethod
     def has_unknown_element(type_: TypeEngine[Any]) -> bool:
         if isinstance(type_, sqltypes.ARRAY):
             return _ArrayTypeInspector.has_unknown_element(type_.item_type)
-        if isinstance(type_, AthenaMap):
-            return _ArrayTypeInspector.has_unknown_element(
-                type_.key_type
-            ) or _ArrayTypeInspector.has_unknown_element(type_.value_type)
-        if isinstance(type_, AthenaStruct):
+        if isinstance(type_, _CompositeValueType):
             return any(
-                _ArrayTypeInspector.has_unknown_element(field) for field in type_.fields.values()
+                _ArrayTypeInspector.has_unknown_element(item) for item in type_._element_types()
             )
         return isinstance(type_, types.NullType)
 
@@ -286,7 +396,6 @@ class _ArrayValueProcessor:
         self.dialect = dialect
         self._type_inspector = _ArrayTypeInspector(dialect)
         # Keyed by id(), with the type kept alive, because a type need not be hashable.
-        self._decorator_impls: dict[int, tuple[TypeEngine[Any], TypeEngine[Any]]] = {}
         self._result_processors: dict[
             int, tuple[TypeEngine[Any], _ResultProcessorType[Any] | None]
         ] = {}
@@ -322,23 +431,8 @@ class _ArrayValueProcessor:
                 raise TypeError("ARRAY values must be lists or tuples.")
             item_type = _ArrayTypeInspector.item_type(type_)
             return "ARRAY", [(item, item_type) for item in value]
-        if isinstance(type_, AthenaMap):
-            if not isinstance(value, Mapping):
-                raise TypeError("MAP values must be mappings.")
-            return "MAP", [
-                (list(value), AthenaArray(type_.key_type)),
-                (list(value.values()), AthenaArray(type_.value_type)),
-            ]
-        if isinstance(type_, AthenaStruct):
-            if isinstance(value, Mapping):
-                if set(value) != set(type_.fields):
-                    raise ValueError("ROW value fields must match the declared fields.")
-                values = [value[name] for name in type_.fields]
-            elif isinstance(value, (list, tuple)) and len(value) == len(type_.fields):
-                values = list(value)
-            else:
-                raise TypeError("ROW values must match the declared fields.")
-            return "ROW", list(zip(values, type_.fields.values(), strict=True))
+        if isinstance(type_, _CompositeValueType):
+            return type_._constructor, type_._elements(value)
         return None
 
     def _bind(self, value: Any, type_: TypeEngine[Any]) -> Any:
@@ -354,6 +448,10 @@ class _ArrayValueProcessor:
             return self._bind(value, self._type_inspector.decorator_impl(type_))
         if value is None:
             return None
+        if isinstance(type_, _CompositeValueType) and not type_._element_types():
+            # A ROW without fields, such as a reflected one, passes its value
+            # to the cursor as it is.
+            return value
         complex_values = self._complex_values(value, type_)
         if complex_values is not None:
             constructor, items = complex_values
@@ -407,27 +505,6 @@ class _ArrayValueProcessor:
             raise exc.CompileError(f"No ARRAY element literal processor for {type_!r}.")
         return str(processor(value))
 
-    def _decorator_impl(self, type_: types.TypeDecorator[Any]) -> TypeEngine[Any]:
-        """Return the implementation of a TypeDecorator, resolved once per decorator.
-
-        ``load_dialect_impl()`` may return a new type on each call, so resolving
-        it once keeps the types of its elements, and their cached processors,
-        the same across values.
-
-        Args:
-            type_: The declared TypeDecorator.
-
-        Returns:
-            Its implementation for this dialect.
-        """
-        entry = self._decorator_impls.get(id(type_))
-        if entry is None:
-            entry = self._decorator_impls[id(type_)] = (
-                type_,
-                self._type_inspector.decorator_impl(type_),
-            )
-        return entry[1]
-
     def _is_float(self, type_: TypeEngine[Any]) -> bool:
         """Return whether a type resolves to a Float type through variants and decorators.
 
@@ -442,7 +519,7 @@ class _ArrayValueProcessor:
             if variant is not None:
                 type_ = variant
             elif isinstance(type_, types.TypeDecorator):
-                type_ = self._decorator_impl(type_)
+                type_ = self._type_inspector.decorator_impl(type_)
             else:
                 return isinstance(type_, types.Float)
 
@@ -478,7 +555,7 @@ class _ArrayValueProcessor:
         if variant is not None:
             return self._decode(value, variant, as_tuple)
         if isinstance(type_, types.TypeDecorator):
-            value = self._decode(value, self._decorator_impl(type_), as_tuple)
+            value = self._decode(value, self._type_inspector.decorator_impl(type_), as_tuple)
             if type(type_).result_processor is not types.TypeDecorator.result_processor:
                 processor = type_.result_processor(self.dialect, None)
                 return processor(value) if processor else value
@@ -491,19 +568,8 @@ class _ArrayValueProcessor:
             item_type = _ArrayTypeInspector.item_type(type_)
             items = [self._decode(item, item_type, as_tuple) for item in value]
             return tuple(items) if as_tuple else items
-        if isinstance(type_, AthenaMap):
-            map_items = value.items() if isinstance(value, dict) else value
-            return {
-                self._decode(key, type_.key_type): self._decode(item, type_.value_type, as_tuple)
-                for key, item in map_items
-            }
-        if isinstance(type_, AthenaStruct):
-            if not type_.fields:
-                return value
-            return {
-                name: self._decode(value[name], field_type, as_tuple)
-                for name, field_type in type_.fields.items()
-            }
+        if isinstance(type_, _CompositeValueType):
+            return type_._decode_value(value, self._decode, as_tuple)
         if isinstance(type_, types.JSON):
             return value
         if isinstance(type_, types.Boolean):

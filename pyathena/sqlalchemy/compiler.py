@@ -435,7 +435,7 @@ class AthenaDMLTypeCompiler(GenericTypeCompiler):
             and resolved.precision is None
         ):
             raise exc.CompileError(
-                "ARRAY decimal values require explicit Numeric precision; "
+                "ARRAY, MAP, and ROW decimal values require explicit Numeric precision; "
                 "specify precision and scale to avoid implicit rounding"
             )
         # Dispatch the declared type so a compilation rule registered for a
@@ -1183,9 +1183,18 @@ class AthenaStatementCompiler(SQLCompiler):
         Raises:
             CompileError: For a type that cannot be cast.
         """
-        type_clause = self._dml_type_compiler.process(
-            cast.type, require_precision=cast._annotations.get("_pyathena_array_bind", False)
-        )
+        bound_value = cast._annotations.get("_pyathena_array_bind", False)
+        if (
+            bound_value
+            and isinstance(
+                self._array_type_inspector.dialect_type(cast.type), (AthenaMap, AthenaStruct)
+            )
+            and self._array_type_inspector.has_unknown_type(cast.type)
+        ):
+            # A MAP or ROW whose types are not known, such as a reflected one,
+            # binds its value without the cast.
+            return self.process(cast.clause, **kwargs)
+        type_clause = self._dml_type_compiler.process(cast.type, require_precision=bound_value)
         return f"CAST({self.process(cast.clause, **kwargs)} AS {type_clause})"
 
     def visit_athena_array_json_projection(self, expression, **kw):
