@@ -197,17 +197,16 @@ raises an `OSError` that lists it with `PreconditionFailed`. A source that anoth
 client deleted after its copy, including one whose current version is a delete marker,
 is no error. A `CopySourceIfMatch` given as a keyword argument is sent instead, and the
 source is deleted on that ETag. With a `CopySourceIfUnmodifiedSince` given as a keyword
-argument, and no `CopySourceIfMatch` given or in the defaults of the filesystem, no
-`CopySourceIfMatch` is added to a CopyObject request, and the source is looked up
-without the cache and deleted on the ETag of that lookup, which the copy is not bound
-to: a source replaced between that lookup and its copy fails the deletion with
-`PreconditionFailed` unless it has that ETag again when it is deleted. A 412 of another
-condition, such as `IfNoneMatch="*"` on the destination, fails the move without another
-copy. A source with a `?versionId=` suffix, including `null`, is deleted by its version
-ID without an ETag, which S3 does not accept together with a version ID, so a write that
-replaces a `null` version after its copy is deleted. In a bucket with versioning
-enabled, the deletion of a key adds a delete marker. Deleting on an ETag needs
-`s3:GetObject` on the source in addition to `s3:DeleteObject`.
+argument, and no `CopySourceIfMatch`, no `CopySourceIfMatch` is added to a CopyObject
+request, and the source is looked up without the cache and deleted on the ETag of that
+lookup, which the copy is not bound to: a source replaced between that lookup and its
+copy fails the deletion with `PreconditionFailed` unless it has that ETag again when it
+is deleted. A 412 of another condition, such as `IfNoneMatch="*"` on the destination,
+fails the move without another copy. A source with a `?versionId=` suffix, including
+`null`, is deleted by its version ID without an ETag, which S3 does not accept together
+with a version ID, so a write that replaces a `null` version after its copy is deleted.
+In a bucket with versioning enabled, the deletion of a key adds a delete marker.
+Deleting on an ETag needs `s3:GetObject` on the source in addition to `s3:DeleteObject`.
 
 `get` and `get_file` download each object in waves of parallel range reads of the block
 size: at most `max_workers` ranges at a time, and no more than the request pool runs at

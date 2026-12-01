@@ -2946,10 +2946,13 @@ class S3FileSystem(AbstractFileSystem):
         The files are copied in parallel as ``copy()`` copies them, and are
         deleted once every copy has succeeded; nothing is deleted after a
         failed copy. A source without a version ID is copied with
-        ``CopySourceIfMatch`` on the ETag of its lookup and deleted only if
-        it still has that ETag, so that an object with another ETag that
-        replaces it after its copy is kept (see :meth:`_copy_file`); a
-        source that another client deleted is no error. A source with a
+        ``CopySourceIfMatch`` on the ETag of its lookup, or on a
+        ``CopySourceIfMatch`` of the caller, and deleted only if it still has
+        that ETag, so that an object with another ETag that replaces it after
+        its copy is kept; a source that another client deleted is no error.
+        With only a ``CopySourceIfUnmodifiedSince`` of the caller, the copy
+        is not bound to an ETag, and the source is deleted on the ETag of a
+        lookup without the cache (see :meth:`_copy_file`). A source with a
         version ID is deleted by its version ID.
 
         Args:
