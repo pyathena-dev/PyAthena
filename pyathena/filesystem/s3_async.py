@@ -2822,9 +2822,9 @@ class AioS3StreamedFile(AbstractAsyncStreamedFile):
     async def write(self, data: bytes) -> int:
         """Write data to the buffer, uploading each full block as a part.
 
-        If the write is interrupted after it added data to the buffer, the
-        written data is not committed: the next write or close closes the
-        file without committing it.
+        If the write is interrupted after it added data to the buffer and
+        before it counted the data, the written data is not committed: the
+        next write or close closes the file without committing it.
 
         Args:
             data: The bytes to write.

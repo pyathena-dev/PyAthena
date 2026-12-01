@@ -325,8 +325,10 @@ A file opened in text mode is closed by its text wrapper when the wrapper is fin
 The wrapper writes its remaining text to the file in the thread that finalizes it, and
 then closes the file there, or as above during a collection. During a collection, that
 write only adds the text to the buffer of the file, which the close that the collection
-hands over uploads; if the collection runs while a flush of the same file uploads the
-buffer, the text is refused, and that flush closes the file without committing it.
+hands over uploads; if the collection runs while a flush of the same file that is not
+its final flush uploads the buffer, the text is refused, and that flush closes the file
+without committing it. Text written once the final flush has begun raises `ValueError`,
+as fsspec does after `flush(force=True)`, and is not committed.
 Otherwise, the write waits as any write does, so in a thread of an `S3ThreadPool` it can
 wait forever for a part of the file that is queued behind that thread.
 
@@ -348,8 +350,8 @@ uploads.
 
 A file returned by `open` whose write, flush, or commit has failed, also in the final
 flush of `close()`, or which has been discarded, cannot be committed: its `commit()`
-raises `S3WriteStateError`, or first the error of a request of the write that failed and
-has not been raised yet. An interrupt that stops a flush, also the final flush of
+raises `S3WriteStateError`, or first an error of the write that has not been raised yet,
+such as that of a failed request. An interrupt that stops a flush, also the final flush of
 `close()` or `commit()`, or a write after it added data to the buffer, does the same as
 a failure. Inside a
 transaction, a write error that the caller catches therefore makes the transaction fail
@@ -367,8 +369,8 @@ and aborts the multipart upload of an uncommitted write, so that a later `close(
 at the end of a `with` block, commits nothing. A write that is already committed, such
 as by `flush(force=True)` with autocommit, or by a close handed over to another thread
 that `discard()` waits for first, stays committed, and `discard()` aborts nothing. A file
-that an interrupt of `discard()` leaves open raises `S3WriteStateError` from `write()`,
-and its `close()` commits nothing. Closing a file again does not wait again for the
+that an interrupt of `discard()` leaves open after it discarded the write raises
+`S3WriteStateError` from `write()`, and its `close()` commits nothing. Closing a file again does not wait again for the
 running requests whose wait an interrupt stopped.
 
 The block size for writing, given by the `block_size` argument of `open`, `put`, and
