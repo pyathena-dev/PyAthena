@@ -191,8 +191,8 @@ class S3ClientError:
         copy on ``IfMatch`` has no body, so its code is ``412``, and it is
         taken for one; another operation's 412 without a body is not. A
         HeadObject that also sent ``IfUnmodifiedSince`` gives the same 412
-        when that condition fails, so its caller tells the two apart by the
-        conditions that it sent. A 412 of
+        when that condition fails, which this method cannot tell apart; a
+        move consults it only for the ``IfMatch`` that it sent alone. A 412 of
         another condition, such as ``x-amz-copy-source-If-None-Match`` or
         ``If-None-Match`` on the destination, names that condition.
 

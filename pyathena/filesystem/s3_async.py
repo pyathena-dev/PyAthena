@@ -885,8 +885,9 @@ class AioS3FileSystem(AsyncFileSystem):
         most ``batch_size`` at once as tasks (see :meth:`_run_batch`), and the
         sources are deleted in the request pool once every copy has
         succeeded, as in :meth:`S3FileSystem.mv`: a source without a version
-        ID only if it still has the ETag of its copy, and a source with one
-        by its version ID. A failed copy starts no further one,
+        ID only if it still has the ETag of its lookup, which the copy is
+        bound to unless the caller gives a condition on the source, and a
+        source with one by its version ID. A failed copy starts no further one,
         cancels the running ones, and is raised once they have ended; nothing
         is deleted. Each multipart copy gets its share of ``max_workers``, as
         in :meth:`S3FileSystem.mv`.

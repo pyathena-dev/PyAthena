@@ -3858,8 +3858,9 @@ class S3FileSystem(AbstractFileSystem):
             also if the lookup fails, so that the error of CopyObject is raised.
 
         Raises:
-            CancelledError: If an enclosing stop scope has stopped, before or
-                during the lookup.
+            CancelledError: If an enclosing stop scope has stopped before
+                the lookup, or the lookup raises it, such as before the
+                listing that follows a HeadObject 404.
         """
         if S3ClientError.code_of(error) != "InvalidRequest":
             return False

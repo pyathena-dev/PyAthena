@@ -1196,7 +1196,7 @@ class S3Core:
         ``IfUnmodifiedSince``, so that the plan reads an object that these two
         conditions accept, and fails with 412 for one that they reject; other
         conditions on the source, such as ``CopySourceIfNoneMatch``, are
-        checked by the part copies only. With a
+        checked only by the requests that copy it. With a
         ``CopySourceIfUnmodifiedSince``, the parts are still bound to the ETag
         of the object that HeadObject read. The tags are read and the annotations listed now;
         :meth:`copy_object_annotation` reads each annotation after the upload

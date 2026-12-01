@@ -197,9 +197,10 @@ raises an `OSError` that lists it with `PreconditionFailed`. A source that anoth
 client deleted after its copy, including one whose current version is a delete marker,
 is no error. A `CopySourceIfMatch` given as a keyword argument is sent instead, and the
 source is deleted on that ETag. With a `CopySourceIfUnmodifiedSince` given as a keyword
-argument, no `CopySourceIfMatch` is added to a CopyObject request, and the source is
-looked up without the cache and deleted on the ETag of that lookup, which the copy is
-not bound to: a source replaced between that lookup and its copy fails the deletion with
+argument, and no `CopySourceIfMatch` given or in the defaults of the filesystem, no
+`CopySourceIfMatch` is added to a CopyObject request, and the source is looked up
+without the cache and deleted on the ETag of that lookup, which the copy is not bound
+to: a source replaced between that lookup and its copy fails the deletion with
 `PreconditionFailed` unless it has that ETag again when it is deleted. A 412 of another
 condition, such as `IfNoneMatch="*"` on the destination, fails the move without another
 copy. A source with a `?versionId=` suffix, including `null`, is deleted by its version
