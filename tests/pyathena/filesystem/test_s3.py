@@ -11449,14 +11449,24 @@ class TestS3File:
         assert file.multipart_upload is None
         fs.core.complete_multipart_upload.assert_not_called()
 
-    @pytest.mark.parametrize("cleanup", ["discard", "failed_put_file"])
-    def test_interrupted_abort_refuses_commit(self, cleanup, tmp_path):
+    @pytest.mark.parametrize(
+        ("cleanup", "caller"),
+        [
+            pytest.param("discard", S3File.discard, id="discard"),
+            pytest.param("open_discard", S3File.discard, id="open_discard"),
+            pytest.param("failed_put_file", S3File._close_without_commit, id="failed_put_file"),
+        ],
+    )
+    def test_interrupted_discard(self, cleanup, caller, tmp_path):
         # GH-1628: discard(), and the cleanup of a failed write, dropped the
         # buffered data before the abort changed the state of the write, so
         # that after an interrupt on entry to the abort, a later commit(),
         # such as the one of a transaction, sent PutObject without a body and
-        # replaced the object with an empty one. Wherever the abort is
-        # interrupted, the write is already discarded, and commit() raises.
+        # replaced the object with an empty one. Wherever the discard is
+        # interrupted, a later commit either raises, or commits all the data
+        # of a write that was not discarded yet. The close at the end of a
+        # with block closes a file whose write was discarded without
+        # committing it, instead of raising.
         local = tmp_path / "local"
         local.write_bytes(b"abc")
 
@@ -11464,35 +11474,44 @@ class TestS3File:
             def relative_update(self, inc=1):
                 raise OSError("callback failed")
 
+        def put_file(fs):
+            with contextlib.suppress(OSError):
+                fs.put_file(str(local), "s3://bucket/key", callback=Failing())
+
         def case(interrupt):
             fs = S3FileSystem(
                 key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
             )
             _, requests = serve_s3_keys(fs, set())
             try:
-                if cleanup == "discard":
-                    file = S3File(fs, "s3://bucket/key", "wb", autocommit=False)
-                    file.write(b"abc")
-                    file.close()
-                    interrupt(file.discard)
-                    with pytest.raises(S3MultipartStateError, match="has been discarded"):
+                raised = False
+                try:
+                    if cleanup == "discard":
+                        file = S3File(fs, "s3://bucket/key", "wb", autocommit=False)
+                        file.write(b"abc")
+                        file.close()
+                        interrupt(file.discard)
                         file.commit()
+                    elif cleanup == "open_discard":
+                        with S3File(fs, "s3://bucket/key", "wb") as file:
+                            file.write(b"abc")
+                            interrupt(file.discard)
+                    else:
+                        with fs.transaction:
+                            interrupt(put_file, fs)
+                except S3MultipartStateError:
+                    raised = True
+                bodies = [request.get("Body") for name, request in requests if name == "put_object"]
+                if cleanup == "open_discard":
+                    assert not raised
+                    assert bodies in ([], [b"abc"])
                 else:
-
-                    def put_file():
-                        with contextlib.suppress(OSError):
-                            fs.put_file(str(local), "s3://bucket/key", callback=Failing())
-
-                    with (
-                        pytest.raises(S3MultipartStateError, match="has been discarded"),
-                        fs.transaction,
-                    ):
-                        interrupt(put_file)
-                assert "put_object" not in [name for name, _ in requests]
+                    assert bodies == ([] if raised else [b"abc"])
             finally:
                 fs.close()
 
-        assert interrupt_each_opcode(S3File._abort_write, case) > 0
+        for target in (caller, _S3WriteSession.begin_abort, S3File._abort_write):
+            assert interrupt_each_opcode(target, case) > 0
 
     @pytest.mark.parametrize("abort_fails", [False, True])
     def test_commit_failure_and_discard(self, abort_fails):
