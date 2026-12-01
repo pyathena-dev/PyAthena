@@ -42,6 +42,7 @@ from sqlalchemy import schema as sa_schema
 from sqlalchemy.engine.url import URL, make_url
 from sqlalchemy.ext.compiler import compiles
 from sqlalchemy.orm import aliased, declarative_base
+from sqlalchemy.sql import ddl as sql_ddl
 from sqlalchemy.sql import literal, literal_column, operators
 from sqlalchemy.sql.compiler import FROM_LINTING, SQLCompiler
 from sqlalchemy.sql.ddl import CreateTable, DropTable
@@ -88,11 +89,23 @@ DIFFICULT_PARAMETER_NAMES = [
 ]
 
 
-# SQLAlchemy 2.1 adds CreateView and Select.into().
+# SQLAlchemy 2.1 adds CreateView and Select.into(), and makes the private
+# _DropView of SQLAlchemy 2.0 public as DropView.
 CreateView = getattr(sa_schema, "CreateView", None)
+DropView = getattr(sa_schema, "DropView", None) or sql_ddl._DropView
 requires_create_view = pytest.mark.skipif(
     CreateView is None, reason="CreateView and Select.into() require SQLAlchemy 2.1"
 )
+
+# Names that the Trino (DML) and Hive (DDL) preparers quote differently, and
+# their Trino quoting.
+TRINO_QUOTED_NAMES = [
+    ("select", '"select"'),
+    ("unnest", '"unnest"'),
+    ("date", "date"),
+    ("_events", "_events"),
+    ('a"b', '"a""b"'),
+]
 
 
 class _StrProxy:
@@ -1326,7 +1339,8 @@ class TestAthenaDDLCompiler:
     """Compile-only (no AWS) tests for the DDL compiler.
 
     Covers column type rendering in CREATE TABLE, where STRUCT and nested MAP
-    types use Hive syntax, and S3 Tables support.
+    types use Hive syntax, S3 Tables support, and identifier quoting, which
+    follows Trino for views and CREATE TABLE AS.
 
     S3 Tables are queried by setting the connection ``catalog_name`` to
     ``s3tablescatalog/<table-bucket>`` and using the namespace as the table
@@ -1377,6 +1391,49 @@ class TestAthenaDDLCompiler:
         assert f"CREATE EXTERNAL TABLE {expected_table} (" in create
         assert f"LOCATION 's3://bucket/path/{expected_location}/events/'" in create
         assert drop.strip() == f"DROP TABLE {expected_table}"
+
+    @requires_create_view
+    @pytest.mark.parametrize(("name", "expected"), TRINO_QUOTED_NAMES)
+    def test_trino_ddl_quotes_names_with_double_quotes(self, name, expected):
+        # Athena parses CREATE VIEW and CREATE TABLE AS with Trino, which
+        # rejects backticks.
+        statement = select(Table("source", MetaData(), Column("id", Integer)).c.id)
+        dialect = AthenaDialect()
+        view = CreateView(statement, name)
+        assert str(view.compile(dialect=dialect)).startswith(f"CREATE VIEW {expected} AS ")
+        ctas = statement.into(name)
+        assert str(ctas.compile(dialect=dialect)).startswith(f"CREATE TABLE {expected} AS ")
+
+    @pytest.mark.parametrize(("name", "expected"), TRINO_QUOTED_NAMES)
+    def test_trino_drop_view_quotes_names_with_double_quotes(self, name, expected):
+        # Athena parses DROP VIEW with Trino, which rejects backticks.
+        view = Table(name, MetaData(), Column("id", Integer))
+        sql = str(DropView(view).compile(dialect=AthenaDialect()))
+        assert sql.strip() == f"DROP VIEW {expected}"
+
+    @requires_create_view
+    def test_trino_ddl_applies_schema_translate_map(self):
+        engine, calls = recording_engine()
+        source = Table("source", MetaData(schema="src"), Column("id", Integer))
+        view = CreateView(select(source.c.id), "events", schema="dst")
+        translate_map = {"src": "my src", "dst": "my-dst"}
+        with engine.connect().execution_options(schema_translate_map=translate_map) as conn:
+            conn.execute(view)
+            conn.execute(select(source.c.id).into("copy", schema="dst"))
+
+        create_view, create_ctas = (sql.strip() for _, sql, _ in calls)
+        body = 'SELECT "my src".source.id \nFROM "my src".source'
+        assert create_view == f'CREATE VIEW "my-dst".events AS {body}'
+        assert create_ctas == f'CREATE TABLE "my-dst".copy AS {body}'
+
+    def test_trino_drop_view_applies_schema_translate_map(self):
+        engine, calls = recording_engine()
+        view = Table("events", MetaData(schema="dst"), Column("id", Integer))
+        with engine.connect().execution_options(schema_translate_map={"dst": "my-dst"}) as conn:
+            conn.execute(DropView(view))
+
+        ((_, drop_view, _),) = calls
+        assert drop_view.strip() == 'DROP VIEW "my-dst".events'
 
     @pytest.mark.parametrize(
         ("schema", "schema_translate_map", "cursor_kwargs", "expected_table", "expected_location"),
