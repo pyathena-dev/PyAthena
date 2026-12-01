@@ -579,11 +579,11 @@ the table without a schema an alias such as `events_1`. When the SELECT uses tha
     SELECT snapshot.id FROM table_name FOR VERSION AS OF 949530903748831860 AS snapshot
 ```
 
-When the alias itself, not only its columns, is given to the statement, for example with `select(snapshot)`,
-`select_from(snapshot)` or `join(snapshot, ...)`, parameter methods can drop its hint without an error, and the query
-then reads the current snapshot of the table instead of the requested version: on SQLAlchemy 2.0,
-`Select.params()` and `Select.unique_params()`, also when `with_hint(snapshot, ...)` is called after them; on
-SQLAlchemy 2.1, `Select.unique_params()`. Pass the parameters to `execute()` instead.
+For a statement with a time-travel hint on an alias, pass the parameters to `execute()`, not to `Select.params()` or
+`Select.unique_params()`. Those methods can drop the hint without an error, for example when the alias itself is
+given to the statement as in `select(snapshot)`, `select_from(snapshot)` or `join(snapshot, ...)`, and the query then
+reads the current snapshot of the table instead of the requested version. On SQLAlchemy 2.0 both methods can drop the
+hint; on SQLAlchemy 2.1, `Select.unique_params()` can.
 
 ```python
 from sqlalchemy import bindparam, select
