@@ -2930,6 +2930,11 @@ class AioS3StreamedFile(AbstractAsyncStreamedFile):
             self._seal()
             raise
         finally:
+            if self._walk is not None and self._walk[0] is walk:
+                # Released before the call below, which an interrupt can stop
+                # on entry, so that a close that waits for this flush checks
+                # it again and goes on, also while this task runs on.
+                self._walk = None
             self._end_walk(walk)
 
     async def _final_flush(self) -> None:

@@ -6389,6 +6389,71 @@ class TestAioS3StreamedFile:
 
         assert interrupt_each_opcode(AioS3StreamedFile._end_walk, case) > 0
 
+    def test_close_waiting_for_flush_interrupted_while_releasing_task_runs_on(self):
+        # GH-1638: a close that waited for the flush of a write, which an
+        # interrupt stopped on entry to the release of its record, waited
+        # until the task of the write ended, which catches the interrupt and
+        # runs on here. It goes on once it checks the flush again.
+        block_size = S3Core.MULTIPART_UPLOAD_MIN_PART_SIZE
+        fs = AioS3FileSystem(client=mock_client(), skip_instance_cache=True)
+        core = fs._sync_fs.core
+        release = threading.Event()
+
+        def upload_part(**kwargs):
+            if kwargs["part_number"] == 1:
+                release.wait(EVENT_TIMEOUT)
+            return S3MultipartUploadPart(kwargs["part_number"], {"ETag": '"e"'})
+
+        core.create_multipart_upload = mock.MagicMock(
+            return_value=S3MultipartUpload(
+                {"Bucket": "bucket", "Key": "key", "UploadId": "uploadid"}
+            )
+        )
+        core.upload_part = mock.MagicMock(side_effect=upload_part)
+        core.complete_multipart_upload = mock.MagicMock()
+        core.abort_multipart_upload = mock.MagicMock()
+        core.operation_params = mock.MagicMock(side_effect=lambda method, params: dict(params))
+        end_walk = AioS3StreamedFile._end_walk
+        interrupted = []
+
+        def end_walk_interrupted_once(file, walk):
+            if not interrupted:
+                # An interrupt on entry.
+                interrupted.append(walk)
+                raise KeyboardInterrupt
+            end_walk(file, walk)
+
+        async def write_and_run_on(f):
+            try:
+                await f.write(b"b" * block_size)
+            except KeyboardInterrupt:
+                await asyncio.sleep(2 * EVENT_TIMEOUT)
+
+        loop = asyncio.new_event_loop()
+        try:
+            f = loop.run_until_complete(
+                fs.open_async("s3://bucket/key", "wb", block_size=block_size, max_workers=1)
+            )
+            loop.run_until_complete(f.write(b"a" * block_size))
+            with mock.patch.object(AioS3StreamedFile, "_end_walk", end_walk_interrupted_once):
+                # Waits for part 1 before it submits part 2.
+                write = loop.create_task(write_and_run_on(f))
+                close = loop.create_task(f.close())
+                loop.run_until_complete(asyncio.sleep(0.1))
+                assert not close.done()
+                release.set()
+                done, _ = loop.run_until_complete(asyncio.wait({close}, timeout=EVENT_TIMEOUT))
+            assert done
+            assert interrupted
+            assert not write.done()
+            close.result()
+        finally:
+            release.set()
+            write.cancel()
+            loop.run_until_complete(asyncio.wait({write}))
+            loop.close()
+        core.complete_multipart_upload.assert_called_once()
+
     def test_cancelled_write_interrupted_while_releasing_is_not_committed(self):
         # GH-1546: a write cancelled while a close waits for it, and
         # interrupted while its cleanup releases the record that the close
