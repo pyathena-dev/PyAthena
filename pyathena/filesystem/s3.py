@@ -6593,9 +6593,9 @@ class S3File(AbstractBufferedFile):
     def close(self) -> None:
         """Close the file, flushing any written data, and shut down its executor.
 
-        If the close of a file opened for writing fails or is interrupted,
-        the file is closed without committing it, as after a failed write,
-        so that a later :meth:`commit` raises
+        If the close of a file opened for writing fails or is interrupted
+        before it committed the write, the file is closed without committing
+        it, as after a failed write, so that a later :meth:`commit` raises
         :class:`~pyathena.filesystem.s3_writer.S3WriteStateError`. A file
         whose write has been discarded, which an interrupt of
         :meth:`discard` can leave open, is closed without committing it, as
