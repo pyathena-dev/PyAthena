@@ -1207,9 +1207,10 @@ class TestAthenaStatementCompiler:
         [
             ("events", None, "events_archive"),
             ("events", None, "events_archive AS events"),
-            # SQLCompiler cannot render these tables: a schema name with square
-            # brackets under schema_translate_map (CompileError), an empty name
-            # (IndexError on SQLAlchemy 2.0), and an int name (AttributeError).
+            # SQLCompiler cannot render a schema name with square brackets under
+            # schema_translate_map (CompileError) or an int name (AttributeError).
+            # It cannot render an empty name on SQLAlchemy 2.0 (IndexError), and
+            # renders it as "" on 2.1, which the hooked text does not start with.
             ("events", "tenant[1]", '"events AS archive"'),
             ("", None, "events AS archive"),
             (1, None, "events AS archive"),
