@@ -1197,7 +1197,8 @@ class AthenaStatementCompiler(SQLCompiler):
         hint goes between the table and the alias, so the table keeps its
         quoting and schema translation. Other hints, tables without an alias,
         unaliased DML target tables, and subqueries keep SQLAlchemy's placement
-        after the text.
+        after the text. Any hint that ends with a line comment also ends with a
+        line break, as ``_end_line_comment()`` describes.
 
         Args:
             sqltext: The rendered FROM element.
@@ -1208,6 +1209,9 @@ class AthenaStatementCompiler(SQLCompiler):
         Returns:
             The FROM element with the hint.
         """
+        # The time-travel recognition reads the hint as given: a quoted_name
+        # keeps its own upper().
+        ended = self._end_line_comment(hint)
         element = table
         while isinstance(element, FromClauseAlias):
             element = element.element
@@ -1229,8 +1233,47 @@ class AthenaStatementCompiler(SQLCompiler):
                 parts = None
             if parts is not None:
                 prefix, suffix = parts
-                return super().format_from_hint_text(prefix, table, hint, iscrud) + suffix
-        return super().format_from_hint_text(sqltext, table, hint, iscrud)
+                return super().format_from_hint_text(prefix, table, ended, iscrud) + suffix
+        return super().format_from_hint_text(sqltext, table, ended, iscrud)
+
+    @override
+    def get_statement_hint_text(self, hint_texts):
+        """Join the statement hints of a SELECT.
+
+        Each hint that ends with a line comment also ends with a line break, as
+        ``_end_line_comment()`` describes.
+
+        Args:
+            hint_texts: The statement hint texts for this dialect.
+
+        Returns:
+            The statement hint text.
+        """
+        return super().get_statement_hint_text(
+            [self._end_line_comment(text) for text in hint_texts]
+        )
+
+    def _end_line_comment(self, hint):
+        """End a hint's trailing line comment with a line break.
+
+        What follows a hint is rendered on the hint's line, such as an alias,
+        another FROM element, a JOIN, the WHERE clause of a DELETE, a UNION, or
+        a closing parenthesis. A line comment at the end of the hint would turn
+        that text into a comment. A hint whose last line contains ``--`` gets a
+        line break, even when the ``--`` is not a comment, such as one in a
+        string literal that the hint closes; a line break between tokens does
+        not change what the statement does.
+
+        Args:
+            hint: A FROM hint or a statement hint.
+
+        Returns:
+            The hint, with a line break when it needs one.
+        """
+        # The type itself, not isinstance(), which a proxy can satisfy.
+        if issubclass(type(hint), str) and "--" in hint.rpartition("\n")[2]:
+            return hint + "\n"
+        return hint
 
     def _split_alias(self, sqltext, table, is_table):
         """Split the rendered text of a FROM element before its alias.

@@ -28,18 +28,20 @@ from sqlalchemy import (
     cast,
     column,
     create_engine,
+    delete,
     exc,
     func,
     select,
     table,
     text,
     types,
+    union_all,
     update,
 )
 from sqlalchemy.engine.url import make_url
 from sqlalchemy.ext.compiler import compiles
 from sqlalchemy.orm import aliased, declarative_base
-from sqlalchemy.sql import literal, literal_column, operators
+from sqlalchemy.sql import literal, literal_column, operators, quoted_name
 from sqlalchemy.sql.compiler import FROM_LINTING, SQLCompiler
 from sqlalchemy.sql.ddl import CreateTable, DropTable
 
@@ -1092,6 +1094,7 @@ class TestAthenaStatementCompiler:
         # A mock that isinstance() takes for a str is not read as a hint.
         hint = MagicMock(spec=str)
         hint.upper.side_effect = AssertionError("the hint was read")
+        hint.rpartition.side_effect = AssertionError("the hint was read")
         alias = Table("events", MetaData(), Column("id", Integer)).alias("a")
         statement = update(alias).values(id=1).with_hint(hint)
         assert self._compile_sql(statement).startswith("UPDATE events AS a ")
@@ -1161,6 +1164,137 @@ class TestAthenaStatementCompiler:
         assert " ".join(operation.split()) == (
             "SELECT a.id FROM tenant.events FOR VERSION AS OF 1 AS a"
         )
+
+    @pytest.mark.parametrize(
+        ("shape", "hint", "expected"),
+        [
+            (
+                "two_froms",
+                "FOR VERSION AS OF 1\n-- audit",
+                "SELECT count(*) AS count_1 \nFROM events FOR VERSION AS OF 1\n-- audit\n, other",
+            ),
+            (
+                "join",
+                "FOR VERSION AS OF 1 -- audit",
+                "SELECT events.id \nFROM events FOR VERSION AS OF 1 -- audit\n "
+                "JOIN other ON events.id = other.id",
+            ),
+            (
+                "alias",
+                "FOR VERSION AS OF 1 -- audit",
+                "SELECT count(*) AS count_1 \n"
+                "FROM events FOR VERSION AS OF 1 -- audit\n AS a, other",
+            ),
+            (
+                "generated_alias",
+                "FOR VERSION AS OF 1 -- audit",
+                "SELECT events_1.id, db.events.id AS id_1 \n"
+                "FROM events FOR VERSION AS OF 1 -- audit\n AS events_1, db.events",
+            ),
+            (
+                "subquery",
+                "FOR VERSION AS OF 1 -- audit",
+                "SELECT anon_1.id \nFROM (SELECT events.id AS id \n"
+                "FROM events FOR VERSION AS OF 1 -- audit\n) AS anon_1",
+            ),
+            (
+                "delete",
+                "-- audit",
+                "DELETE FROM events -- audit\n WHERE events.id = 1",
+            ),
+            (
+                "update",
+                "-- audit",
+                "UPDATE events -- audit\n SET id=2 WHERE events.id = 1",
+            ),
+            (
+                # Recognition reads the hint as given: quoted_name keeps the
+                # case of quote=True in upper(), so the hint follows the alias.
+                "alias",
+                quoted_name("for version as of 1 -- audit", True),
+                "SELECT count(*) AS count_1 \n"
+                "FROM events AS a for version as of 1 -- audit\n, other",
+            ),
+            (
+                "two_froms",
+                "FOR VERSION AS OF 1 -- audit\r",
+                "SELECT count(*) AS count_1 \nFROM events FOR VERSION AS OF 1 -- audit\r\n, other",
+            ),
+            (
+                "two_froms",
+                "FOR VERSION AS OF 1 -- audit\n",
+                "SELECT count(*) AS count_1 \nFROM events FOR VERSION AS OF 1 -- audit\n, other",
+            ),
+            (
+                "two_froms",
+                "FOR VERSION AS OF 1 -- audit\n/* note */",
+                "SELECT count(*) AS count_1 \n"
+                "FROM events FOR VERSION AS OF 1 -- audit\n/* note */, other",
+            ),
+        ],
+        ids=[
+            "two_froms",
+            "join",
+            "alias",
+            "generated_alias",
+            "subquery",
+            "delete",
+            "update",
+            "quoted_name_keeps_recognition",
+            "comment_before_carriage_return",
+            "ended_by_line_break",
+            "comment_on_earlier_line",
+        ],
+    )
+    def test_hint_ending_with_line_comment_ends_its_line(self, shape, hint, expected):
+        events = Table("events", MetaData(), Column("id", Integer))
+        other = Table("other", MetaData(), Column("id", Integer))
+        alias = events.alias("a")
+        statements = {
+            "two_froms": lambda: select(func.count())
+            .select_from(events, other)
+            .with_hint(events, hint),
+            "join": lambda: select(events.c.id)
+            .join(other, events.c.id == other.c.id)
+            .with_hint(events, hint),
+            "alias": lambda: select(func.count()).select_from(alias, other).with_hint(alias, hint),
+            # SQLAlchemy aliases a table without a schema that shares its name
+            # with a table with a schema.
+            "generated_alias": lambda: select(
+                events.c.id,
+                Table("events", MetaData(), Column("id", Integer), schema="db").c.id,
+            ).with_hint(events, hint),
+            "subquery": lambda: select(events.c.id).with_hint(events, hint).subquery().select(),
+            "delete": lambda: delete(events).where(events.c.id == 1).with_hint(hint),
+            "update": lambda: update(events).values(id=2).where(events.c.id == 1).with_hint(hint),
+        }
+        statement = statements[shape]()
+        assert self._compile_sql(statement) == expected
+
+    @pytest.mark.parametrize(
+        ("hints", "expected"),
+        [
+            (
+                ["-- first", "-- second"],
+                "SELECT events.id \nFROM events -- first\n -- second\n "
+                "UNION ALL SELECT other.id \nFROM other",
+            ),
+            (
+                ["/* first */", "-- second"],
+                "SELECT events.id \nFROM events /* first */ -- second\n "
+                "UNION ALL SELECT other.id \nFROM other",
+            ),
+        ],
+        ids=["line_comments", "block_comment_then_line_comment"],
+    )
+    def test_statement_hint_ending_with_line_comment_ends_its_line(self, hints, expected):
+        events = Table("events", MetaData(), Column("id", Integer))
+        other = Table("other", MetaData(), Column("id", Integer))
+        first = select(events.c.id)
+        for hint in hints:
+            first = first.with_statement_hint(hint)
+        statement = union_all(first, select(other.c.id))
+        assert self._compile_sql(statement) == expected
 
 
 class TestAthenaDDLCompiler:
