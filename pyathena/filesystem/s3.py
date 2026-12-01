@@ -6639,7 +6639,8 @@ class S3File(AbstractBufferedFile):
         A file that is still open after an interrupt stopped :meth:`discard`
         once the write was discarded is closed without committing it: the
         discard runs again, logging a failure of the abort instead of raising
-        it.
+        it. A file that is closed already is not waited for again: an
+        interrupt may have stopped the wait for its running requests.
         """
         session = self._session
         if (
@@ -6649,6 +6650,12 @@ class S3File(AbstractBufferedFile):
             in (S3WriteState.ABORTING, S3WriteState.ABORTED, S3WriteState.ABORT_FAILED)
         ):
             self._discard_write(log_abort_failure=True)
+            return
+        if self.closed:
+            # Closed without committing it, or closed already: an interrupt
+            # may have stopped the wait for its running requests, which this
+            # does not repeat.
+            self._executor.shutdown(wait=False)
             return
         try:
             super().close()
@@ -7177,7 +7184,10 @@ class S3File(AbstractBufferedFile):
                 # discards the write once it ends.
                 self._discard_later = True
         finally:
-            self._executor.shutdown()
+            # The abort has waited for the running parts, unless an interrupt
+            # stopped that wait, which this does not repeat, or it cannot
+            # wait here.
+            self._executor.shutdown(wait=False)
 
     def _write_and_close(self, value: bytes | bytearray | memoryview) -> None:
         """Write the whole value and close the file.
