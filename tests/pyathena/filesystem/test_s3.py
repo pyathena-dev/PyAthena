@@ -16156,7 +16156,9 @@ class TestS3File:
         # GH-1364: when a write fails during the collection that handed over
         # the close of its file, as a text wrapper writes when it is
         # finalized, the handed-over close discards the write, which the
-        # failing write cannot wait for.
+        # failing write cannot wait for. GH-1638: the write during the
+        # collection only buffers its data, and the handed-over close finds
+        # the failure.
         fs = self._make_append_fs(b"")
         failed = threading.Event()
         aborted = threading.Event()
@@ -16194,11 +16196,79 @@ class TestS3File:
         finally:
             gc.enable()
             shutdown_bounded(fs._request_pool)
-        assert len(errors) == 1
+        assert not errors
         fs.core.call.assert_called_once_with(
             S3_CLIENT.abort_multipart_upload, Bucket="bucket", Key="key.txt", UploadId="uploadid"
         )
         fs.core.complete_multipart_upload.assert_not_called()
+
+    @pytest.mark.parametrize("operation", ["commit", "discard", "write"])
+    @pytest.mark.usefixtures("handed_over_closes_end")
+    # The refused writes raise in the finalizer.
+    @pytest.mark.filterwarnings("ignore::pytest.PytestUnraisableExceptionWarning")
+    def test_collected_text_wrapper_writes_to_busy_file(self, operation):
+        # GH-1638: a text wrapper of the file that the collector finalizes
+        # writes its remaining text to the file in the thread that runs the
+        # collection. When the collection ran while that thread held the
+        # lock of the write session, such as in commit() of a file flushed
+        # with flush(force=True), or in discard(), which seals the write
+        # first, the write took the lock again and waited for itself; when
+        # it ran while a write of the file uploaded the buffer, the text was
+        # written into the part being read. During a collection, the write
+        # takes no lock of the session, and is refused while the buffer is
+        # uploaded, which discards the write of the file.
+        block_size = S3Core.MULTIPART_UPLOAD_MIN_PART_SIZE
+        fs = S3FileSystem(
+            key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
+        )
+        objects, _ = store_s3_objects(fs)
+        take_waiters = S3WriteSession._take_waiters
+        submit_part = S3WriteSession.submit_part
+
+        def collect_and_take_waiters(session):
+            # A collection while the session holds its lock, in a state in
+            # which a write takes the lock to raise.
+            if session.state in (S3WriteState.COMMITTING, S3WriteState.ABORTING):
+                gc.collect()
+            return take_waiters(session)
+
+        def collect_and_submit_part(session, part_number, body):
+            # A collection while the buffer is read for the parts.
+            gc.collect()
+            return submit_part(session, part_number, body)
+
+        gc.disable()
+        try:
+            file = S3File(fs, "s3://bucket/key", "wb", block_size=block_size, autocommit=False)
+            if operation == "commit":
+                file.write(b"abc")
+            elif operation == "discard":
+                file.write(b"x" * block_size)
+            wrapper = io.TextIOWrapper(file, encoding="utf-8")
+            wrapper.write("text")
+            wrapper.cycle = wrapper
+            del wrapper
+            if operation == "commit":
+                file.flush(force=True)
+                with mock.patch.object(S3WriteSession, "_take_waiters", collect_and_take_waiters):
+                    call_bounded(file.commit)
+            elif operation == "discard":
+                with mock.patch.object(S3WriteSession, "_take_waiters", collect_and_take_waiters):
+                    call_bounded(file.discard)
+            else:
+                with (
+                    mock.patch.object(S3WriteSession, "submit_part", collect_and_submit_part),
+                    pytest.raises(ValueError, match="garbage collection"),
+                ):
+                    call_bounded(file.write, b"x" * block_size)
+                with pytest.raises(S3WriteStateError):
+                    file.commit()
+        finally:
+            gc.enable()
+            fs.close()
+        # The text was written after the forced flush, to a discarded write,
+        # or while the buffer was uploaded.
+        assert objects.get("key") == (b"abc" if operation == "commit" else None)
 
     @pytest.mark.parametrize("held", [True, False], ids=["held", "garbage"])
     @pytest.mark.usefixtures("handed_over_closes_end")
