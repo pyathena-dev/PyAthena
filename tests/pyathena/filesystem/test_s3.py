@@ -3538,7 +3538,7 @@ class TestS3FileSystem:
                 response["Contents"] = (
                     [] if response["CommonPrefixes"] else response["Contents"][:1]
                 )
-                response["KeyCount"] = 1
+                response["KeyCount"] = len(response["CommonPrefixes"]) + len(response["Contents"])
                 response["IsTruncated"] = True
             return response
 
@@ -3928,16 +3928,21 @@ class TestS3FileSystem:
         assert [name for name, _ in requests] == ["head_object"]
 
     @pytest.mark.parametrize(
-        ("own", "sent"),
+        ("own", "sent", "unlisted"),
         [
             # A listing does not check a customer-provided key, so a lookup
-            # that gives one is sent once, and then answered from its result.
-            ({"SSECustomerAlgorithm": "AES256", "SSECustomerKey": "k" * 32}, ["head_object"]),
-            ({"RequestPayer": "requester"}, []),
+            # that gives one is sent once, and then answered from its result,
+            # also without the parameters.
+            (
+                {"SSECustomerAlgorithm": "AES256", "SSECustomerKey": "k" * 32},
+                ["head_object"],
+                [],
+            ),
+            ({"RequestPayer": "requester"}, [], ["head_object"]),
         ],
         ids=["sse_c", "requester_pays"],
     )
-    def test_lookup_with_filesystem_parameters_uses_cache(self, own, sent):
+    def test_lookup_with_filesystem_parameters_uses_cache(self, own, sent, unlisted):
         # GH-1525: a lookup with the filesystem's own authorization
         # parameters sends what one without them sends, so it uses the same
         # cached results, also the listings where they check the parameters.
@@ -3954,6 +3959,11 @@ class TestS3FileSystem:
         assert fs.info("s3://bucket/dir/a", **own).size == 1
         assert fs.info("s3://bucket/dir/a").size == 1
         assert [name for name, _ in requests] == sent
+        # Without the listing, the lookup of the key answers if one was sent.
+        fs.invalidate_cache("s3://bucket/dir")
+        requests.clear()
+        assert fs.info("s3://bucket/dir/a").size == 1
+        assert [name for name, _ in requests] == unlisted
         requests.clear()
         other = {"ExpectedBucketOwner": "111122223333"}
         fs.info("s3://bucket/dir/a", **other)
@@ -3991,6 +4001,19 @@ class TestS3FileSystem:
         assert fs.exists("s3://bucket", SSECustomerAlgorithm="AES256", SSECustomerKey="k" * 32)
         assert requests == []
 
+    def test_exists_ignores_other_keywords_for_listings(self):
+        # GH-1525: exists() ignores keywords that are not request
+        # parameters on which the authorization depends, also in deciding
+        # whether the cached listings answer.
+        fs = self._make_fs()
+        fs.version_aware = True
+        requests = self._record_requests(fs, responses=self._store_responses({"dir/a": (1, '"a"')}))
+        fs.ls("s3://bucket/dir")
+        requests.clear()
+
+        assert fs.exists("s3://bucket/dir/a", SSECustomerKeyMd5="ignored")
+        assert requests == []
+
     def test_bucket_lookup_with_owner_does_not_use_bucket_listing(self):
         # GH-1525: ListBuckets does not check ExpectedBucketOwner, so a
         # bucket lookup that gives it, even the filesystem's own, sends
@@ -4010,8 +4033,10 @@ class TestS3FileSystem:
 
         assert fs.exists("s3://bucket")
         assert requests == []
-        assert fs.info("s3://bucket", **owner)["name"] == "bucket"
+        assert fs.exists("s3://bucket", **owner)
         assert requests == [("head_bucket", {"Bucket": "bucket", **owner})]
+        assert fs.info("s3://bucket", **owner)["name"] == "bucket"
+        assert len(requests) == 1
 
     @pytest.mark.parametrize(
         ("change", "cached"),
@@ -4075,11 +4100,13 @@ class TestS3FileSystem:
         fs.ls("s3://bucket/dir")
         assert [name for name, _ in requests] == ["list_objects_v2"]
 
-    def test_lookup_interrupted_after_its_store_is_not_cached(self):
+    @pytest.mark.parametrize("with_params", [False, True], ids=["plain", "with_params"])
+    def test_lookup_interrupted_after_its_store_is_not_cached(self, with_params):
         # GH-1525: a lookup whose bucket is invalidated between its check and
-        # its store, as by a write of another thread, is removed again even
-        # if an interrupt follows the store.
+        # its store, as by a write of another thread to another key, is
+        # removed again even if an interrupt follows the store.
         fs = self._make_fs()
+        lookup_kwargs = self.LOOKUP_KWARGS if with_params else {}
         path = "s3://bucket/dir/a"
 
         class InterruptingDirCache(DirCache):
@@ -4088,7 +4115,7 @@ class TestS3FileSystem:
             def __setitem__(self, key, value):
                 armed, self.armed = self.armed, False
                 if armed:
-                    fs.invalidate_cache(path)
+                    fs.invalidate_cache("s3://bucket/dir/other")
                 super().__setitem__(key, value)
                 if armed:
                     raise KeyboardInterrupt
@@ -4101,9 +4128,9 @@ class TestS3FileSystem:
         )
         cache.armed = True
         with pytest.raises(KeyboardInterrupt):
-            fs.info(path)
+            fs.info(path, **lookup_kwargs)
         requests.clear()
-        fs.info(path)
+        fs.info(path, **lookup_kwargs)
         assert [name for name, _ in requests] == ["head_object"]
 
     def test_result_answered_before_an_eviction_leaves_fresh_answers(self):
