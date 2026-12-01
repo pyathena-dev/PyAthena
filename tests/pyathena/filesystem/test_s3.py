@@ -46,6 +46,7 @@ from fsspec.dircache import DirCache
 from fsspec.implementations.dirfs import DirFileSystem
 from fsspec.implementations.local import LocalFileSystem
 from fsspec.implementations.memory import MemoryFileSystem
+from fsspec.spec import AbstractBufferedFile
 
 import pyathena
 from pyathena.filesystem import register_s3_filesystem, s3_path_pairing
@@ -13665,6 +13666,73 @@ class TestS3File:
             assert objects["key"] == data
         finally:
             fs.close()
+
+    @pytest.mark.parametrize("operation", ["close", "force_flush", "append", "write"])
+    def test_interrupted_flush(self, operation):
+        # GH-1638: fsspec marks the file closed also when its final flush is
+        # interrupted, and a forced flush marks the file forced before it
+        # uploads the data, so that an interrupt of the flush outside the
+        # cleanup of its steps left the write committable without the data
+        # that the flush did not upload: a retried commit() completed the
+        # upload without the buffered tail, or replaced an appended object
+        # with the appended bytes only. An interrupt after a write submitted
+        # a part and before fsspec reset the buffer uploaded the data again.
+        # Wherever the flush is interrupted, a later commit either raises, or
+        # commits all the data.
+        block_size = S3Core.MULTIPART_UPLOAD_MIN_PART_SIZE
+        existing = b"e" * (block_size + 1) if operation == "append" else None
+        written = [b"x" * (block_size - 5)] if operation == "write" else [b"x" * (block_size + 3)]
+        if operation != "write":
+            written.append(b"y" * 10)
+        extra = b"z" * 10 if operation == "write" else b""
+
+        def case(interrupt):
+            fs = S3FileSystem(
+                key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
+            )
+            objects, _ = store_s3_objects(fs, {"key": existing} if existing else None)
+            try:
+                file = S3File(
+                    fs,
+                    "s3://bucket/key",
+                    "ab" if operation == "append" else "wb",
+                    block_size=block_size,
+                    autocommit=False,
+                )
+                for data in written:
+                    file.write(data)
+                if operation == "force_flush":
+                    interrupt(file.flush, force=True)
+                elif operation == "write":
+                    interrupt(file.write, extra)
+                else:
+                    # On 4.x, commit() does not close an open file first, so
+                    # the final flush is that of close().
+                    interrupt(file.close)
+                # The interrupt reaches the caller.
+                assert not interrupt.fired or interrupt.error is not None
+                raised = False
+                try:
+                    file.close()
+                    file.commit()
+                except S3MultipartStateError:
+                    raised = True
+                data = (existing or b"") + b"".join(written)
+                committed = objects.get("key", None)
+                if raised:
+                    assert committed == existing
+                else:
+                    assert committed in (data, data + extra)
+            finally:
+                fs.close()
+
+        for target in (
+            AbstractBufferedFile.flush,
+            AbstractBufferedFile.close,
+            S3File._initiate_upload,
+            S3File._upload_chunk,
+        ):
+            interrupt_each_opcode(target, case)
 
     def test_interrupted_discard_close_stops_waiting(self):
         # GH-1628: the close of a file that an interrupt of discard() left
