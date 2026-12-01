@@ -603,8 +603,15 @@ class ArrayExpressionTest(fixtures.TestBase):
         largest = select(func.max(rows.c.target)).scalar_subquery()
         items = literal([9, 10], AthenaArray(Integer))
         eq_(
-            connection.execute(select(largest == any_(items), largest < all_(items))).one(),
-            (True, False),
+            connection.execute(
+                select(
+                    largest == any_(items),
+                    largest < all_(items),
+                    any_(items).between(largest, largest + 1),
+                    all_(items).between(largest + 1, largest + 2),
+                )
+            ).one(),
+            (True, False, True, False),
         )
 
 

@@ -9,7 +9,7 @@ from itertools import chain, product
 from typing import TYPE_CHECKING, Any, ClassVar, cast
 
 from sqlalchemy import exc, select, type_coerce, types, util
-from sqlalchemy.sql import operators, visitors
+from sqlalchemy.sql import literal_column, operators, visitors
 from sqlalchemy.sql import util as sql_util
 from sqlalchemy.sql.compiler import (
     DDLCompiler,
@@ -833,17 +833,12 @@ class AthenaStatementCompiler(SQLCompiler):
             # Athena rejects a lambda that contains a subquery, an aggregate, or a
             # window function, so an operand with a subquery, a function call, or
             # a window is evaluated outside the lambda and passed in through
-            # zip_with(). The several values of BETWEEN and IN, and the arguments
-            # of a function used as a comparison, stay inside it.
+            # zip_with(); both bounds of BETWEEN are passed in one ROW. The values
+            # of IN and the arguments of a function used as a comparison stay
+            # inside it.
             moved = (
                 not isinstance(binary, FunctionAsBinary)
-                and binary.operator
-                not in (
-                    operators.between_op,
-                    operators.not_between_op,
-                    operators.in_op,
-                    operators.not_in_op,
-                )
+                and binary.operator not in (operators.in_op, operators.not_in_op)
                 and any(
                     isinstance(element, (SelectBase, ScalarValues, FunctionElement, Over))
                     for element in visitors.iterate(operand)
@@ -894,7 +889,15 @@ class AthenaStatementCompiler(SQLCompiler):
                         )
                     )
             function = "any_match" if aggregate.operator is operators.any_op else "all_match"
-            if moved:
+            if moved and binary.operator in (operators.between_op, operators.not_between_op):
+                operand_variable, array_variable = outside
+                low, high = operand.clauses
+                predicate.right = predicate.left.between(
+                    literal_column(f"{operand_variable}[1]", low.type),
+                    literal_column(f"{operand_variable}[2]", high.type),
+                ).right
+                value = f"ROW({self.process(low, **kw)}, {self.process(high, **kw)})"
+            elif moved:
                 operand_variable, array_variable = outside
                 placeholder: Column[Any] = Column(operand_variable, operand.type)
                 if aggregate_on_left:

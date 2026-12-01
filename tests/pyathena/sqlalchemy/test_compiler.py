@@ -549,18 +549,38 @@ class TestAthenaStatementCompiler:
             "_pyathena_element_0 -> _pyathena_element_1 < _pyathena_element_0))[1]"
         )
 
-    def test_array_quantified_multiple_values_stay_in_lambda(self):
-        # BETWEEN and IN compare each element with several values, which are not
-        # moved out of the lambda.
-        items = column("items", AthenaArray(Integer))
-        x = column("x", Integer)
-        between = self._compile_sql(any_(items).between(func.abs(x), 3))
-        assert between == (
-            "any_match((items), _pyathena_element_0 -> _pyathena_element_0 BETWEEN abs(x) AND 3)"
-        )
-        in_ = self._compile_sql(any_(items).in_([1, func.abs(x)]))
-        assert in_.startswith("any_match((items), _pyathena_element_0 -> ")
-        assert "(1, abs(x))" in in_
+    @pytest.mark.parametrize(
+        ("comparison", "expected"),
+        [
+            (
+                any_(column("items", AthenaArray(Integer))).between(
+                    func.abs(column("x", Integer)), 3
+                ),
+                "zip_with(ARRAY[ROW(abs(x), 3)], ARRAY[(items)], "
+                "(_pyathena_element_1, _pyathena_element_2) -> any_match(_pyathena_element_2, "
+                "_pyathena_element_0 -> _pyathena_element_0 BETWEEN "
+                "_pyathena_element_1[1] AND _pyathena_element_1[2]))[1]",
+            ),
+            (
+                ~all_(column("items", AthenaArray(Integer))).between(
+                    1, func.max(column("x", Integer))
+                ),
+                "zip_with(ARRAY[ROW(1, max(x))], ARRAY[(items)], "
+                "(_pyathena_element_1, _pyathena_element_2) -> all_match(_pyathena_element_2, "
+                "_pyathena_element_0 -> _pyathena_element_0 NOT BETWEEN "
+                "_pyathena_element_1[1] AND _pyathena_element_1[2]))[1]",
+            ),
+            (
+                any_(column("items", AthenaArray(Integer))).between(column("x", Integer), 3),
+                "any_match((items), _pyathena_element_0 -> _pyathena_element_0 BETWEEN x AND 3)",
+            ),
+        ],
+        ids=["lower_bound", "upper_bound_negated", "column_bounds"],
+    )
+    def test_array_quantified_between_bounds(self, comparison, expected):
+        # When either bound has to be evaluated outside the lambda, both bounds
+        # are passed in one ROW.
+        assert self._compile_sql(comparison) == expected
 
     def test_array_quantified_function_comparison_stays_in_lambda(self):
         # The arguments of a function used as a comparison are not moved.
