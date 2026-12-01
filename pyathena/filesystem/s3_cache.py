@@ -727,9 +727,12 @@ class S3ListingCache:
             since: The generation taken before the request of the entry (see
                 :meth:`generation`), or None.
         """
-        self.dircache[key] = value
-        if not self._kept(since, bucket) and self._stored(self.dircache).get(key) is value:
-            self._evict(key)
+        try:
+            self.dircache[key] = value
+        finally:
+            # Also when an interrupt follows the store.
+            if not self._kept(since, bucket) and self._stored(self.dircache).get(key) is value:
+                self._evict(key)
 
     @staticmethod
     def _bucket_of(key: Any) -> str:
@@ -975,13 +978,16 @@ class S3ListingCache:
                     lookups.pop(lookup_id, None)
         lookup_id = self._lookup_id(lookup_kwargs)
         entry = (now, file)
-        lookups[lookup_id] = entry
-        # Set again so that the expiry time of the entry is renewed.
-        dircache[(key, self.LOOKUPS_KEY)] = lookups
-        if not self._kept(since, bucket) and lookups.get(lookup_id) is entry:
-            lookups.pop(lookup_id, None)
-            if not lookups:
-                self._evict_lookups_with_parameters(key)
+        try:
+            lookups[lookup_id] = entry
+            # Set again so that the expiry time of the entry is renewed.
+            dircache[(key, self.LOOKUPS_KEY)] = lookups
+        finally:
+            # Also when an interrupt follows the store.
+            if not self._kept(since, bucket) and lookups.get(lookup_id) is entry:
+                lookups.pop(lookup_id, None)
+                if not lookups:
+                    self._evict_lookups_with_parameters(key)
 
     def _current_lookups(
         self, dircache: DirCache, key: str | tuple[str, str, str]
@@ -1067,9 +1073,7 @@ class S3ListingCache:
                 without caching it.
         """
         key, files = self._parent_listing(path)
-        if files is not None and not any(
-            f.name == name and f.type == S3ObjectType.S3_OBJECT_TYPE_DIRECTORY for f in files
-        ):
+        if files is not None and name not in _Listing.index_of(files).directories:
             self._evict(key)
         observation: _Observation
         if complete:
@@ -1373,7 +1377,10 @@ class S3ListingCache:
 
     def clear(self) -> None:
         """Remove every cached entry."""
+        # No generation taken before the new epoch matches, so the tokens of
+        # the buckets are dropped with the entries.
         self._epoch = object()
+        self._invalidations = {}
         self._lookups.clear()
         self.dircache.clear()
 
@@ -1448,12 +1455,17 @@ class S3ListingCache:
             name: The name of the bucket, the directory or the object.
         """
         given = name
+        # The walk ends at the bucket, whose name can contain slashes, as an
+        # access point ARN does.
+        bucket = self._bucket_of(name)
         while name:
             parent = name.rpartition("/")[0]
             self.evict_listing(name, "/")
             self.evict_listing(name, "")
-            if parent or name == given:
+            if name != bucket or name == given:
                 self._evict_lookup(name)
+            if name == bucket:
+                break
             name = parent
 
     def _evict_lookup(self, key: str | tuple[str, str, str]) -> None:

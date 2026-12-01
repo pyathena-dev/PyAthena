@@ -907,6 +907,27 @@ class S3FileSystem(AbstractFileSystem):
         merged = {**own, **core.operation_params(method, core.authorization_params(params))}
         return {} if merged == own else merged
 
+    @staticmethod
+    def _listings_check(params: Mapping[str, Any], path: S3Path) -> bool:
+        """Tell whether the cached listings check what a lookup asks to be checked.
+
+        A listing of objects (ListObjectsV2) does not check a customer-provided
+        key, and the bucket listing (ListBuckets) does not check
+        ``ExpectedBucketOwner``, so a lookup that gives one of these answers
+        only from the lookups of the path, also when the value is the
+        filesystem's own.
+
+        Args:
+            params: The parameters of the call.
+            path: The path that is looked up.
+
+        Returns:
+            True if the cached listings may answer the lookup.
+        """
+        if path.key:
+            return not any(k.startswith("SSECustomer") for k in params)
+        return "ExpectedBucketOwner" not in params
+
     def _head_bucket(
         self,
         bucket,
@@ -1318,11 +1339,13 @@ class S3FileSystem(AbstractFileSystem):
         encrypted with a customer-provided key), each request receives those
         that its operation accepts, over those of the filesystem
         (``request_kwargs``). A lookup whose parameters are then the
-        filesystem's own uses the cache as a lookup without them, also the
-        cached listings, which do not check a customer-provided key, and
-        one with other values uses only the cached HeadObject or HeadBucket
-        results of lookups with the same values; HeadBucket sends, and is
-        cached by, only ``ExpectedBucketOwner``.
+        filesystem's own uses the cached results of lookups without them,
+        and the cached listings unless it gives the ``SSECustomer*``
+        parameters of a key or the ``ExpectedBucketOwner`` of a bucket, which
+        the listings do not check; one with other values uses only
+        the cached HeadObject or HeadBucket results of lookups with the same
+        values. HeadBucket sends, and is cached by, only
+        ``ExpectedBucketOwner``.
 
         Args:
             path: S3 path (e.g., "s3://bucket" or "s3://bucket/key"), or an
@@ -1406,13 +1429,15 @@ class S3FileSystem(AbstractFileSystem):
             FileNotFoundError: If the path does not exist.
         """
         version_id = path.version_id
-        lookup_kwargs = self._lookup_params(lookup_kwargs or {}, path)
+        lookup_kwargs = lookup_kwargs or {}
+        use_listings = self._listings_check(lookup_kwargs, path)
+        lookup_kwargs = self._lookup_params(lookup_kwargs, path)
         name = path.name
         # Cached entries describe the current version of a path as looked up
         # without lookup parameters, so an explicit version or lookup
         # parameters use only the HeadObject cache of that version and those
         # parameters.
-        if not refresh and not version_id and not lookup_kwargs:
+        if not refresh and not version_id and not lookup_kwargs and use_listings:
             caches: list[S3Object] | S3Object | None = self._ls_from_cache(path)
             if caches is not None:
                 if isinstance(caches, list):
@@ -1440,6 +1465,11 @@ class S3FileSystem(AbstractFileSystem):
                     else:
                         return cache
         if path.key:
+            if self.version_aware and not version_id and not refresh:
+                # Also a cached lookup, as with other parameters, may lack
+                # the version to pin.
+                cached = self._listing_cache.get_lookup(path, lookup_kwargs)
+                refresh = cached is not None and not cached.version_id
             object_info = self._head_object(path, refresh=refresh, lookup_kwargs=lookup_kwargs)
             if object_info:
                 return object_info
@@ -2369,9 +2399,9 @@ class S3FileSystem(AbstractFileSystem):
                 ExpectedBucketOwner, RequestPayer, SSECustomerAlgorithm,
                 SSECustomerKey, SSECustomerKeyMD5: The request parameters
                 on which the authorization of the requests depends, as
-                described in :meth:`info`. With values other than the
-                filesystem's own, cached listings are not used. Other
-                request parameters are ignored.
+                described in :meth:`info`, which also tells when cached
+                listings are not used. Other request parameters are
+                ignored.
 
         Returns:
             True if the path exists, False otherwise. A bucket that HeadBucket
@@ -2393,14 +2423,19 @@ class S3FileSystem(AbstractFileSystem):
             # The root always exists.
             return True
         s3_path = S3Path.parse(path)
+        listed = self._listings_check(kwargs, s3_path)
         lookup_kwargs = self._lookup_params(kwargs, s3_path)
         # The cached listings are made with the filesystem's own parameters.
-        use_listings = not refresh and not lookup_kwargs
+        use_listings = not refresh and not lookup_kwargs and listed
         if s3_path.key:
             try:
                 if use_listings and self._ls_from_cache(s3_path):
                     return True
-                info = self._info_entry(path, refresh=refresh, **lookup_kwargs)
+                # The call's own parameters, which tell whether the listings
+                # may answer.
+                info = self._info_entry(
+                    path, refresh=refresh, **self.core.authorization_params(kwargs)
+                )
                 return bool(info)
             except FileNotFoundError:
                 return False
