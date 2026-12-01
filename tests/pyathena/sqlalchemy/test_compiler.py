@@ -47,6 +47,7 @@ from sqlalchemy.sql import ddl as sql_ddl
 from sqlalchemy.sql import literal, literal_column, operators, quoted_name
 from sqlalchemy.sql.compiler import FROM_LINTING, SQLCompiler
 from sqlalchemy.sql.ddl import CreateTable, DropTable
+from sqlalchemy.sql.util import ClauseAdapter
 
 from pyathena.formatter import DefaultParameterFormatter
 from pyathena.sqlalchemy.base import AthenaDialect
@@ -438,7 +439,8 @@ class TestAthenaStatementCompiler:
     @pytest.mark.parametrize("orm", [False, True], ids=["function", "orm_hybrid_expression"])
     def test_array_quantified_function_comparison_compiles_again(self, orm):
         # Compiling leaves the caller's function as it was, also for the
-        # annotated function of an ORM hybrid expression.
+        # annotated function of an ORM hybrid expression, so it compiles again
+        # and adapts to an alias afterwards.
         if orm:
             base = declarative_base()
 
@@ -450,26 +452,24 @@ class TestAthenaStatementCompiler:
 
                 @hybrid_property
                 def starts_with_word(self):
-                    return None
+                    return func.starts_with(self.name, any_(self.words))
 
-                @starts_with_word.inplace.expression
-                @classmethod
-                def _starts_with_word(cls):
-                    return func.starts_with(cls.name, any_(cls.words))
-
+            people = Person.__table__
             comparison = Person.starts_with_word.expression.as_comparison(1, 2)
-            prefix = "people."
         else:
-            words = column("words", AthenaArray(String))
-            comparison = func.starts_with(column("name", String), any_(words)).as_comparison(1, 2)
-            prefix = ""
+            people = table("people", column("name", String), column("words", AthenaArray(String)))
+            comparison = func.starts_with(people.c.name, any_(people.c.words)).as_comparison(1, 2)
         expected = (
-            f"any_match(({prefix}words), _pyathena_element_0 -> "
-            f"starts_with({prefix}name, _pyathena_element_0))"
+            "any_match((people.words), _pyathena_element_0 -> "
+            "starts_with(people.name, _pyathena_element_0))"
         )
         assert self._compile_sql(comparison) == expected
         assert self._compile_sql(comparison) == expected
-        assert self._compile_sql(comparison.right) == f"ANY ({prefix}words)"
+        adapted = ClauseAdapter(people.alias("p")).traverse(comparison)
+        assert self._compile_sql(select(adapted)) == (
+            "SELECT any_match((p.words), _pyathena_element_0 -> "
+            "starts_with(p.name, _pyathena_element_0)) AS anon_1 \nFROM people AS p"
+        )
 
     @pytest.mark.parametrize(("aggregate", "function"), [(any_, "any_match"), (all_, "all_match")])
     @pytest.mark.parametrize(
