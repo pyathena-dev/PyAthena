@@ -881,6 +881,58 @@ class S3FileSystem(AbstractFileSystem):
             **{k: v for k, v in client_kwargs.items() if k in self._CLIENT_PASSING_ARGS},
         )
 
+    def _lookup_params(self, params: Mapping[str, Any], path: S3Path) -> dict[str, Any]:
+        """Select the lookup parameters by which a lookup is sent and cached.
+
+        A request carries the authorization parameters of the call over
+        those of the filesystem (``request_kwargs``), as far as its
+        operation accepts them. A lookup whose parameters, merged so, are
+        the filesystem's own is sent and cached as a lookup without
+        parameters; whether the cached listings may also answer it is told
+        by :meth:`_listings_check`.
+
+        Args:
+            params: The parameters of the call; those that are not
+                authorization parameters are ignored.
+            path: The path that is looked up: a key path with HeadObject,
+                and a bucket path with HeadBucket, which sends only
+                ``ExpectedBucketOwner``.
+
+        Returns:
+            An empty dictionary if the merged parameters are the
+            filesystem's own, and otherwise all of them.
+        """
+        core = self.core
+        method = "head_object" if path.key else "head_bucket"
+        own = core.operation_params(method, core.authorization_params(core.request_kwargs))
+        merged = {**own, **core.operation_params(method, core.authorization_params(params))}
+        return {} if merged == own else merged
+
+    def _listings_check(self, params: Mapping[str, Any], path: S3Path) -> bool:
+        """Tell whether the cached listings check what a lookup asks to be checked.
+
+        A listing of objects (ListObjectsV2) does not check a customer-provided
+        key, and the bucket listing (ListBuckets) does not check
+        ``ExpectedBucketOwner``, so a lookup that gives one of these answers
+        only from the lookups of the path, also when the value is the
+        filesystem's own.
+
+        Args:
+            params: The parameters of the call; those that are not
+                authorization parameters are ignored.
+            path: The path that is looked up.
+
+        Returns:
+            True unless the lookup gives parameters that its request sends
+            and the listings do not check; the listings answer only a lookup
+            whose merged parameters are also the filesystem's own (see
+            :meth:`_lookup_params`).
+        """
+        params = self.core.authorization_params(params)
+        if path.key:
+            return not any(k.startswith("SSECustomer") for k in params)
+        return "ExpectedBucketOwner" not in params
+
     def _head_bucket(
         self,
         bucket,
@@ -903,10 +955,11 @@ class S3FileSystem(AbstractFileSystem):
         Returns:
             The bucket object, or None if the bucket does not exist.
         """
-        lookup_kwargs = lookup_kwargs or {}
         path = S3Path(bucket)
+        lookup_kwargs = self._lookup_params(lookup_kwargs or {}, path)
         file = None if refresh else self._listing_cache.get_lookup(path, lookup_kwargs)
         if file is None:
+            since = self._listing_cache.generation(bucket)
             try:
                 # Signing for a directory bucket or access point can create an
                 # S3 Express session, which names the bucket that is missing.
@@ -920,7 +973,7 @@ class S3FileSystem(AbstractFileSystem):
                     self._listing_cache.evict_missing(path)
                 return None
             file = S3Object.from_bucket(bucket_entry)
-            self._listing_cache.put_lookup(path, lookup_kwargs, file)
+            self._listing_cache.put_lookup(path, lookup_kwargs, file, since)
         return file
 
     def _head_object(
@@ -951,9 +1004,10 @@ class S3FileSystem(AbstractFileSystem):
         Returns:
             The object, or None if it does not exist.
         """
-        lookup_kwargs = lookup_kwargs or {}
+        lookup_kwargs = self._lookup_params(lookup_kwargs or {}, path)
         file = None if refresh else self._listing_cache.get_lookup(path, lookup_kwargs)
         if file is None:
+            since = self._listing_cache.generation(path.bucket)
             try:
                 # Signing for a directory bucket can create an S3 Express
                 # session, which reports a missing bucket.
@@ -969,7 +1023,7 @@ class S3FileSystem(AbstractFileSystem):
             file = S3Object.from_metadata(metadata)
             # Cached under the path as looked up, apart from the lookups of
             # the key and of its other versions.
-            self._listing_cache.put_lookup(path, lookup_kwargs, file)
+            self._listing_cache.put_lookup(path, lookup_kwargs, file, since)
         return file
 
     def _ls_buckets(self, refresh: bool = False) -> list[S3Object]:
@@ -985,10 +1039,11 @@ class S3FileSystem(AbstractFileSystem):
         """
         buckets = None if refresh else self._listing_cache.get_buckets()
         if buckets is None:
+            since = self._listing_cache.generation("")
             buckets = [
                 S3Object.from_bucket(b) for page in self.core.list_buckets() for b in page.buckets
             ]
-            self._listing_cache.put_buckets(buckets)
+            self._listing_cache.put_buckets(buckets, since)
         return buckets
 
     def _ls_dirs(
@@ -1065,6 +1120,7 @@ class S3FileSystem(AbstractFileSystem):
             return cached
 
         files: list[S3Object] = []
+        since = self._listing_cache.generation(bucket)
         with self._evicting_stale(S3Path(bucket)):
             for page in self.core.list_objects(
                 bucket,
@@ -1076,7 +1132,7 @@ class S3FileSystem(AbstractFileSystem):
                 )
                 files.extend(S3Object.from_summary(o) for o in page.objects)
         if use_cache:
-            self._listing_cache.put_listing(name, delimiter, files)
+            self._listing_cache.put_listing(name, delimiter, files, since)
         return files
 
     def ls(
@@ -1270,10 +1326,12 @@ class S3FileSystem(AbstractFileSystem):
         Otherwise, a key path is looked up with HeadObject and, if no object
         exists, with a ListObjectsV2 request (``Delimiter="/"``,
         ``MaxKeys=1``) that checks whether it is a key prefix; a bucket path
-        is looked up with HeadBucket. If these requests find a listed object
-        missing, the cached listing of the parent is removed, and if they
-        find a key prefix, a cached listing of the parent that is left is
-        removed unless it lists the directory. With
+        is looked up with HeadBucket. A result removes the cached entries
+        that it contradicts (see :class:`S3ListingCache`): an object found
+        missing removes the cached listings that list it as a file, an
+        object found removes those that do not list it as it is, and a key
+        prefix found removes the cached listings above it that do not show
+        it. With
         ``version_aware``, a cached file entry without a version ID is looked
         up again. With an explicit
         version, the cached entries of the path are skipped, the
@@ -1284,9 +1342,15 @@ class S3FileSystem(AbstractFileSystem):
         authorization of the requests depends (``ExpectedBucketOwner``,
         ``RequestPayer``, and the ``SSECustomer*`` parameters of an object
         encrypted with a customer-provided key), each request receives those
-        that its operation accepts, and only the cached HeadObject or
-        HeadBucket results of lookups with the same values of these
-        parameters are used.
+        that its operation accepts, over those of the filesystem
+        (``request_kwargs``). A lookup whose parameters are then the
+        filesystem's own uses the cached results of lookups without them,
+        and the cached listings unless it gives the ``SSECustomer*``
+        parameters of a key or the ``ExpectedBucketOwner`` of a bucket, which
+        the listings do not check; one with other values uses only
+        the cached HeadObject or HeadBucket results of lookups with the same
+        values. HeadBucket sends, and is cached by, only
+        ``ExpectedBucketOwner``.
 
         Args:
             path: S3 path (e.g., "s3://bucket" or "s3://bucket/key"), or an
@@ -1371,12 +1435,14 @@ class S3FileSystem(AbstractFileSystem):
         """
         version_id = path.version_id
         lookup_kwargs = lookup_kwargs or {}
+        use_listings = self._listings_check(lookup_kwargs, path)
+        lookup_kwargs = self._lookup_params(lookup_kwargs, path)
         name = path.name
         # Cached entries describe the current version of a path as looked up
         # without lookup parameters, so an explicit version or lookup
         # parameters use only the HeadObject cache of that version and those
         # parameters.
-        if not refresh and not version_id and not lookup_kwargs:
+        if not refresh and not version_id and not lookup_kwargs and use_listings:
             caches: list[S3Object] | S3Object | None = self._ls_from_cache(path)
             if caches is not None:
                 if isinstance(caches, list):
@@ -1404,7 +1470,15 @@ class S3FileSystem(AbstractFileSystem):
                     else:
                         return cache
         if path.key:
-            object_info = self._head_object(path, refresh=refresh, lookup_kwargs=lookup_kwargs)
+            object_info = None
+            if self.version_aware and not version_id and not refresh:
+                # A version-aware lookup uses a cached lookup, as with other
+                # parameters, only if it has the version to pin.
+                cached = self._listing_cache.get_lookup(path, lookup_kwargs)
+                object_info = cached if cached is not None and cached.version_id else None
+                refresh = True
+            if object_info is None:
+                object_info = self._head_object(path, refresh=refresh, lookup_kwargs=lookup_kwargs)
             if object_info:
                 return object_info
             if version_id:
@@ -1419,6 +1493,7 @@ class S3FileSystem(AbstractFileSystem):
 
         # A stopped lookup does not list the keys below the path either.
         raise_if_stopped(f"look up {path.uri}")
+        since = self._listing_cache.generation(path.bucket)
         with self._evicting_stale(S3Path(path.bucket)):
             page = self.core.list_objects_page(
                 path.bucket,
@@ -1427,12 +1502,27 @@ class S3FileSystem(AbstractFileSystem):
                 max_keys=1,
                 **self.core.operation_params("list_objects_v2", lookup_kwargs),
             )
-        if (page.key_count or 0) > 0 or page.objects or page.common_prefixes:
-            directory = S3Object.directory(path.bucket, path.key.rstrip("/") if path.key else None)
+        directory = S3Object.directory(path.bucket, path.key.rstrip("/") if path.key else None)
+        # The page lists the directory as _ls_prefix() does, and lists all
+        # of it unless it is truncated.
+        listed = [
+            *(S3Object.directory(path.bucket, c.prefix[:-1]) for c in page.common_prefixes),
+            *(S3Object.from_summary(o) for o in page.objects),
+        ]
+        # A page that counts keys without naming them lists nothing whole.
+        complete = not (page.is_truncated or page.next_continuation_token) and (
+            bool(listed) or not page.key_count
+        )
+        if (page.key_count or 0) > 0 or listed:
             # Nothing caches the key prefix, and the cached listing of the
             # parent may predate it.
-            self._listing_cache.evict_listing_without_directory(path, directory.name)
+            self._listing_cache.evict_listing_without_directory(
+                path, directory.name, listed, complete
+            )
             return directory
+        if complete:
+            # The probe lists the prefix of the directory, which has no keys.
+            self._listing_cache.put_listing(directory.name, "/", [], since, below=False)
         raise FileNotFoundError(str(path))
 
     def _find(
@@ -2317,8 +2407,9 @@ class S3FileSystem(AbstractFileSystem):
                 ExpectedBucketOwner, RequestPayer, SSECustomerAlgorithm,
                 SSECustomerKey, SSECustomerKeyMD5: The request parameters
                 on which the authorization of the requests depends, as
-                described in :meth:`info`. With them, cached listings are
-                not used. Other request parameters are ignored.
+                described in :meth:`info`, which also tells when cached
+                listings are not used. Other request parameters are
+                ignored.
 
         Returns:
             True if the path exists, False otherwise. A bucket that HeadBucket
@@ -2340,14 +2431,19 @@ class S3FileSystem(AbstractFileSystem):
             # The root always exists.
             return True
         s3_path = S3Path.parse(path)
-        lookup_kwargs = self.core.authorization_params(kwargs)
-        # The cached listings are made without lookup parameters.
-        use_listings = not refresh and not lookup_kwargs
+        listed = self._listings_check(kwargs, s3_path)
+        lookup_kwargs = self._lookup_params(kwargs, s3_path)
+        # The cached listings are made with the filesystem's own parameters.
+        use_listings = not refresh and not lookup_kwargs and listed
         if s3_path.key:
             try:
                 if use_listings and self._ls_from_cache(s3_path):
                     return True
-                info = self._info_entry(path, refresh=refresh, **lookup_kwargs)
+                # The call's own parameters, which tell whether the listings
+                # may answer.
+                info = self._info_entry(
+                    path, refresh=refresh, **self.core.authorization_params(kwargs)
+                )
                 return bool(info)
             except FileNotFoundError:
                 return False
@@ -5064,6 +5160,9 @@ class S3FileSystem(AbstractFileSystem):
             path: S3 path (s3://bucket/key) to get metadata for, or an
                 ``S3Path``, whose bucket, key and version are used as they are.
             **kwargs: Additional parameters passed to the HeadObject API.
+                A request with only the lookup parameters of :meth:`info`
+                is a lookup, whose result the listing cache compares with its
+                entries and keeps, as for ``info()``.
 
         Returns:
             S3Metadata, which behaves as a read-only mapping of the
@@ -5076,10 +5175,23 @@ class S3FileSystem(AbstractFileSystem):
             raise ValueError("Cannot get metadata of a bucket.")
         _logger.debug(f"Head object metadata: {s3_path.uri}")
         # A VersionId parameter names the version that is looked up.
-        with self._evicting_stale(
-            s3_path.with_version_id(s3_path.version_id or kwargs.get("VersionId") or None)
-        ):
-            return self.core.head_object(s3_path, **kwargs)
+        looked_up = s3_path.with_version_id(s3_path.version_id or kwargs.get("VersionId") or None)
+        lookup_kwargs = self.core.authorization_params(kwargs)
+        since = self._listing_cache.generation(s3_path.bucket)
+        with self._evicting_stale(looked_up):
+            metadata = self.core.head_object(s3_path, **kwargs)
+        if kwargs.keys() <= lookup_kwargs.keys():
+            # The request is a lookup, whose result the cache compares and
+            # keeps; other parameters, such as PartNumber, ResponseContentType
+            # or a VersionId that the path does not name, change what it
+            # returns or how it is named.
+            self._listing_cache.put_lookup(
+                looked_up,
+                self._lookup_params(lookup_kwargs, looked_up),
+                S3Object.from_metadata(metadata),
+                since,
+            )
+        return metadata
 
     def getxattr(
         self, path: str | os.PathLike[str] | S3Path, attr_name: str, **kwargs

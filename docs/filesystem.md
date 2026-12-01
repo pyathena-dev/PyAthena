@@ -502,8 +502,17 @@ with fs.open("s3://YOUR_S3_BUCKET/path/to/data.csv", "wb", ContentType="text/csv
 `SSECustomer*` parameters of an object encrypted with a customer-provided key (SSE-C)
 as keyword arguments, and ignore other request parameters. The lookups of the object
 by `open`, and the existence checks of `"xb"`, `mode="create"` and
-`touch(truncate=False)`, send these parameters of the file or the write. A lookup with them uses only the cached results of lookups with the same
-values, not cached listings. The existence checks do not use the listing cache.
+`touch(truncate=False)`, send these parameters of the file or the write. A lookup
+whose parameters, over those of `s3_additional_kwargs` and `requester_pays`, are the
+filesystem's own uses the cached results of lookups without them. It also uses the cached
+listings, except that a lookup that gives the `SSECustomer*` parameters does not use the
+listings of objects, which do not check a customer-provided key, and a bucket lookup that
+gives `ExpectedBucketOwner` does not use the bucket listing (ListBuckets), which does not
+check it.
+A lookup with other values uses only the cached results of lookups with the same values,
+not cached listings. HeadBucket sends only `ExpectedBucketOwner`, so a bucket lookup uses
+the cached results of lookups with the same `ExpectedBucketOwner`. The existence checks
+do not use the listing cache.
 
 ```python
 sse_c = {"SSECustomerAlgorithm": "AES256", "SSECustomerKey": YOUR_32_BYTE_KEY}
