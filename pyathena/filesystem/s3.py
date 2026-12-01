@@ -888,7 +888,8 @@ class S3FileSystem(AbstractFileSystem):
         those of the filesystem (``request_kwargs``), as far as its
         operation accepts them. A lookup whose parameters, merged so, are
         the filesystem's own is sent and cached as a lookup without
-        parameters, which the cached listings, made with them, also answer.
+        parameters; whether the cached listings may also answer it is told
+        by :meth:`_listings_check`.
 
         Args:
             params: The parameters of the call; those that are not
@@ -907,8 +908,7 @@ class S3FileSystem(AbstractFileSystem):
         merged = {**own, **core.operation_params(method, core.authorization_params(params))}
         return {} if merged == own else merged
 
-    @staticmethod
-    def _listings_check(params: Mapping[str, Any], path: S3Path) -> bool:
+    def _listings_check(self, params: Mapping[str, Any], path: S3Path) -> bool:
         """Tell whether the cached listings check what a lookup asks to be checked.
 
         A listing of objects (ListObjectsV2) does not check a customer-provided
@@ -918,12 +918,14 @@ class S3FileSystem(AbstractFileSystem):
         filesystem's own.
 
         Args:
-            params: The parameters of the call.
+            params: The parameters of the call; those that are not
+                authorization parameters are ignored.
             path: The path that is looked up.
 
         Returns:
             True if the cached listings may answer the lookup.
         """
+        params = self.core.authorization_params(params)
         if path.key:
             return not any(k.startswith("SSECustomer") for k in params)
         return "ExpectedBucketOwner" not in params
@@ -1465,12 +1467,15 @@ class S3FileSystem(AbstractFileSystem):
                     else:
                         return cache
         if path.key:
+            object_info = None
             if self.version_aware and not version_id and not refresh:
-                # Also a cached lookup, as with other parameters, may lack
-                # the version to pin.
+                # A version-aware lookup uses a cached lookup, as with other
+                # parameters, only if it has the version to pin.
                 cached = self._listing_cache.get_lookup(path, lookup_kwargs)
-                refresh = cached is not None and not cached.version_id
-            object_info = self._head_object(path, refresh=refresh, lookup_kwargs=lookup_kwargs)
+                object_info = cached if cached is not None and cached.version_id else None
+                refresh = True
+            if object_info is None:
+                object_info = self._head_object(path, refresh=refresh, lookup_kwargs=lookup_kwargs)
             if object_info:
                 return object_info
             if version_id:

@@ -639,7 +639,8 @@ class S3ListingCache:
     The cache adds no lock: a result whose request started before an
     invalidation of its bucket through the cache (see :meth:`generation`)
     does not stay cached, though it can be read in the moment between its
-    store and its removal, and no other order is kept, so that of the
+    store and its removal, or until it is invalidated or expires if an
+    interrupt stops that removal, and no other order is kept, so that of the
     results of overlapping requests an older one can stay cached until it is
     invalidated, a later result contradicts it, or it expires. The probe of
     ``info()`` compares only the listings of the directory and those above
@@ -1378,9 +1379,10 @@ class S3ListingCache:
     def clear(self) -> None:
         """Remove every cached entry."""
         # No generation taken before the new epoch matches, so the tokens of
-        # the buckets are dropped with the entries.
-        self._epoch = object()
+        # the buckets are dropped with the entries; dropped first, so that a
+        # token that an invalidation sets after the new epoch is kept.
         self._invalidations = {}
+        self._epoch = object()
         self._lookups.clear()
         self.dircache.clear()
 
