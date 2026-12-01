@@ -1,8 +1,21 @@
 import warnings
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 
+import pandas as pd
 import pytest
-from sqlalchemy import column, exc, literal_column, types
+from sqlalchemy import (
+    Column,
+    MetaData,
+    Table,
+    cast,
+    column,
+    exc,
+    literal,
+    literal_column,
+    select,
+    types,
+)
+from sqlalchemy.schema import CreateTable
 from sqlalchemy.sql import operators
 
 from pyathena.sqlalchemy.base import AthenaDialect
@@ -10,6 +23,7 @@ from pyathena.sqlalchemy.types import (
     AthenaDate,
     AthenaTimestamp,
 )
+from tests.pyathena.util import executed_sql, fetched_scalar
 
 
 class TestAthenaDate:
@@ -155,3 +169,87 @@ class TestAthenaTimestamp:
     def test_string_match_warns(self):
         with pytest.warns(exc.SADeprecationWarning):
             column("c", AthenaTimestamp()).like("x")
+
+
+class TestAthenaInterval:
+    @pytest.mark.parametrize(
+        ("type_", "delta", "interval"),
+        [
+            (types.DateTime, timedelta(days=1, hours=2), "1 02:00:00.000"),
+            (AthenaTimestamp, timedelta(days=1, hours=2), "1 02:00:00.000"),
+            # Athena adds only whole days to a DATE.
+            (types.Date, timedelta(days=2), "2 00:00:00.000"),
+            (AthenaDate, timedelta(days=2), "2 00:00:00.000"),
+        ],
+    )
+    @pytest.mark.parametrize("bound", [True, False])
+    def test_timedelta_operand(self, type_, delta, interval, bound):
+        statement = select(column("c", type_()) + delta)
+        sql = (
+            executed_sql(statement)
+            if bound
+            else str(
+                statement.compile(dialect=AthenaDialect(), compile_kwargs={"literal_binds": True})
+            )
+        )
+        assert sql == f"SELECT c + INTERVAL '{interval}' DAY TO SECOND AS anon_1"
+
+    @pytest.mark.parametrize(
+        ("value", "interval"),
+        [
+            (pd.Timedelta(hours=2), "0 02:00:00.000"),
+            # Truncated toward zero, as a timedelta is.
+            (pd.Timedelta(-999_999, unit="ns"), "0 00:00:00.000"),
+            (pd.Timedelta(hours=-2, nanoseconds=-1), "-0 02:00:00.000"),
+        ],
+    )
+    def test_timedelta_subclass(self, value, interval):
+        statement = select(literal(value, types.Interval()))
+        expected = f"SELECT INTERVAL '{interval}' DAY TO SECOND AS anon_1"
+        assert executed_sql(statement) == expected
+        assert (
+            str(statement.compile(dialect=AthenaDialect(), compile_kwargs={"literal_binds": True}))
+            == expected
+        )
+
+    def test_string_literal(self):
+        statement = select(literal("1 02:00:00", types.Interval()))
+        assert (
+            str(statement.compile(dialect=AthenaDialect(), compile_kwargs={"literal_binds": True}))
+            == "SELECT INTERVAL '1 02:00:00' DAY TO SECOND AS anon_1"
+        )
+
+    def test_cast(self):
+        statement = select(cast(column("x"), types.Interval()))
+        assert str(statement.compile(dialect=AthenaDialect())) == (
+            "SELECT CAST(x AS INTERVAL DAY TO SECOND) AS x"
+        )
+
+    @pytest.mark.parametrize(
+        ("value", "expected"),
+        [
+            ("-1 02:03:04.005", -timedelta(days=1, hours=2, minutes=3, seconds=4, milliseconds=5)),
+            ("-0 00:00:00.001", -timedelta(milliseconds=1)),
+            (None, None),
+        ],
+    )
+    def test_result(self, value, expected):
+        assert fetched_scalar(select(column("i", types.Interval())), value) == expected
+
+    def test_interval_column_is_rejected_in_ddl(self):
+        table = Table(
+            "t", MetaData(), Column("i", types.Interval()), awsathena_location="s3://b/t/"
+        )
+        with pytest.raises(exc.CompileError, match="native=False"):
+            CreateTable(table).compile(dialect=AthenaDialect())
+
+    def test_emulated_interval_keeps_timestamp(self):
+        interval = types.Interval(native=False)
+        table = Table("t", MetaData(), Column("i", interval), awsathena_location="s3://b/t/")
+        assert "i TIMESTAMP" in str(CreateTable(table).compile(dialect=AthenaDialect()))
+        assert executed_sql(select(literal(timedelta(hours=1), interval))) == (
+            "SELECT TIMESTAMP '1970-01-01 01:00:00.000' AS anon_1"
+        )
+        assert fetched_scalar(select(column("i", interval)), datetime(1970, 1, 1, 1)) == timedelta(
+            hours=1
+        )

@@ -7,7 +7,7 @@
 
 import re
 import textwrap
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 
 import pytest
@@ -22,6 +22,7 @@ from pyathena.formatter import (
     hive_partition_value,
     hive_quoted_identifier,
     hive_string_literal,
+    interval_literal,
     timestamp_literal,
     trino_quoted_identifier,
     trino_string_literal,
@@ -166,6 +167,16 @@ class TestDefaultParameterFormatter:
             {"param": None},
         )
         assert actual == expected
+
+    def test_format_timedelta(self, formatter):
+        actual = formatter.format(
+            "SELECT * FROM test_table WHERE col_timestamp > %(start)s - %(window)s",
+            {"start": datetime(2017, 1, 2), "window": timedelta(hours=6)},
+        )
+        assert actual == (
+            "SELECT * FROM test_table WHERE col_timestamp > "
+            "TIMESTAMP '2017-01-02 00:00:00.000' - INTERVAL '0 06:00:00.000' DAY TO SECOND"
+        )
 
     def test_format_datetime(self, formatter):
         expected = textwrap.dedent(
@@ -856,6 +867,21 @@ def test_hive_partition_value_rejects_value_without_quoting(value):
 )
 def test_temporal_and_double_literals(function, args, kwargs, expected):
     assert function(*args, **kwargs) == expected
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        (timedelta(days=1, hours=2, milliseconds=3), "INTERVAL '1 02:00:00.003' DAY TO SECOND"),
+        (-timedelta(days=1, hours=2), "INTERVAL '-1 02:00:00.000' DAY TO SECOND"),
+        # Athena truncates digits below a millisecond toward zero.
+        (timedelta(microseconds=123789), "INTERVAL '0 00:00:00.123' DAY TO SECOND"),
+        (-timedelta(microseconds=1500), "INTERVAL '-0 00:00:00.001' DAY TO SECOND"),
+        (-timedelta(microseconds=1), "INTERVAL '0 00:00:00.000' DAY TO SECOND"),
+    ],
+)
+def test_interval_literal(value, expected):
+    assert interval_literal(value) == expected
 
 
 class _DisplayDecimal(Decimal):

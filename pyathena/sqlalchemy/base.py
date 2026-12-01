@@ -44,6 +44,7 @@ from pyathena.sqlalchemy.types import (
     AthenaDate,
     AthenaDouble,
     AthenaFloat,
+    AthenaInterval,
     AthenaJSON,
     AthenaMap,
     AthenaNumeric,
@@ -253,6 +254,7 @@ class AthenaDialect(DefaultDialect):
         types.DateTime: AthenaTimestamp,
         types.Double: AthenaDouble,
         types.Float: AthenaFloat,
+        types.Interval: AthenaInterval,
         types.JSON: AthenaJSON,
         types.Numeric: AthenaNumeric,
     }

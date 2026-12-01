@@ -848,10 +848,24 @@ Athena parses DDL statements such as `CREATE TABLE` with Hive type syntax, and q
 | `AthenaStruct` | `STRUCT<name:type, ...>` | `ROW(name type, ...)` |
 | `AthenaMap` | `MAP<key, value>` | `MAP(key, value)` |
 | `AthenaArray`, `ARRAY` | `ARRAY<item>` | `ARRAY(item)` |
+| `Interval` | Raises `CompileError` | `INTERVAL DAY TO SECOND` |
+| `Interval(native=False)` | `TIMESTAMP` | `TIMESTAMP(6)` |
 
 Complex types apply the same syntax to their nested types.
 An `AthenaStruct` without fields raises `CompileError` in both.
 `NullType`, including an unrecognized type that reflection reports as `NullType`, raises `CompileError` in DDL at any depth.
+
+## Interval values
+
+The dialect adapts `Interval` to `AthenaInterval`.
+A `timedelta`, such as the operand of `column + timedelta(hours=2)` for a `DateTime` or `AthenaTimestamp` column, or of `column + timedelta(days=2)` for a `Date` or `AthenaDate` column, is rendered as an `INTERVAL ... DAY TO SECOND` literal with `interval_literal()`, bound or inline, and in an ARRAY.
+An interval result, such as that of `DateTime - DateTime`, is returned as a `timedelta`.
+Athena keeps milliseconds in a day-to-second interval, and adds only whole days to a `DATE`.
+`AthenaTimestamp - AthenaTimestamp` is typed `AthenaTimestamp`; use `type_coerce(a - b, Interval())` to receive a `timedelta`.
+
+Athena tables have no interval column type, so an `Interval()` column raises `CompileError` in DDL.
+`Interval(native=False)` keeps SQLAlchemy's emulation, which stores a `timedelta` as a `TIMESTAMP` after 1970-01-01; an existing `Interval()` column that stores such values needs `Interval(native=False)`.
+A `timedelta` compared with such a column is typed `Interval()` by SQLAlchemy and renders as an INTERVAL; bind `literal(value, column.type)` to compare it as a stored value.
 
 ## Floating-point types
 
@@ -1003,6 +1017,23 @@ Reflected STRUCT and ROW columns use `AthenaStruct` with their field names and t
 A field type that the dialect does not recognize is reflected as `NullType` with a warning.
 Selecting such a column returns the value from the cursor, as described under Data format support below; SQLAlchemy does not convert it to the reflected field types.
 
+#### STRUCT values in statements
+
+A `dict` or a tuple compared with, or written to, an `AthenaStruct` or `STRUCT` column is rendered as a ROW constructor cast to the declared type, bound or inline.
+A `dict` must have exactly the declared field names, and the values follow the declared field order; a tuple is matched by position.
+A MAP or ROW whose types are not known, such as a ROW without fields, binds its value without the cast.
+In an executed statement, `in_()` on an ARRAY, MAP, or ROW column of known types renders invalid SQL when the list is empty; check for an empty list before calling `in_()`.
+With `literal_execute=True`, SQLAlchemy splits the rendered values at `, `, which can render invalid SQL or silently change a value that contains `, `; use an ordinary bound parameter for these columns.
+
+```python
+from sqlalchemy import Integer, String, column, select
+from pyathena.sqlalchemy.types import AthenaStruct
+
+profile = column("profile", AthenaStruct(("name", String), ("age", Integer)))
+select(profile).where(profile == {"age": 30, "name": "John"})
+# ... WHERE profile = CAST(ROW('John', 30) AS ROW(name VARCHAR, age INTEGER))
+```
+
 #### Querying STRUCT data
 
 PyAthena automatically converts STRUCT data between different formats:
@@ -1151,6 +1182,20 @@ CREATE TABLE products (
 Reflected MAP columns use `AthenaMap` with their key and value types.
 A key or value type that the dialect does not recognize is reflected as `NullType` with a warning.
 Selecting such a column returns the value from the cursor, as described under Data format support below; SQLAlchemy does not convert it to the reflected key and value types.
+
+#### MAP values in statements
+
+A `dict` compared with, or written to, an `AthenaMap` or `MAP` column is rendered as `MAP(ARRAY[keys], ARRAY[values])` cast to the declared type, bound or inline; an empty `dict` keeps the declared key and value types.
+As in ARRAY values, a `Numeric` key or value needs a precision.
+
+```python
+from sqlalchemy import Integer, String, column, select
+from pyathena.sqlalchemy.types import AthenaMap
+
+settings = column("settings", AthenaMap(String, Integer))
+select(settings).where(settings == {"retries": 3})
+# ... WHERE settings = CAST(MAP(ARRAY['retries'], ARRAY[3]) AS MAP(VARCHAR, INTEGER))
+```
 
 #### Querying MAP data
 

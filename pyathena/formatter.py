@@ -10,7 +10,7 @@ from abc import ABCMeta, abstractmethod
 from collections.abc import Callable
 from copy import deepcopy
 from dataclasses import dataclass
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from typing import Any, Literal
 
@@ -528,6 +528,36 @@ def _format_datetime(formatter: Formatter, escaper: Callable[[str], str], val: A
     return timestamp_literal(val)
 
 
+def interval_literal(value: timedelta) -> str:
+    """Render a timedelta as an Athena ``INTERVAL ... DAY TO SECOND`` literal.
+
+    Athena keeps milliseconds in a day-to-second interval, so digits below a
+    millisecond are truncated toward zero, as Athena truncates them. The sign
+    applies to the whole value, such as ``INTERVAL '-1 02:00:00.000' DAY TO
+    SECOND`` for ``-timedelta(days=1, hours=2)``.
+
+    Args:
+        value: The timedelta to render.
+
+    Returns:
+        The INTERVAL DAY TO SECOND literal.
+    """
+    milliseconds = abs(value) // timedelta(milliseconds=1)
+    sign = "-" if value < timedelta(0) and milliseconds else ""
+    seconds, millis = divmod(milliseconds, 1000)
+    minutes, seconds = divmod(seconds, 60)
+    hours, minutes = divmod(minutes, 60)
+    days, hours = divmod(hours, 24)
+    return (
+        f"INTERVAL '{sign}{days} {hours:02d}:{minutes:02d}:{seconds:02d}.{millis:03d}' "
+        "DAY TO SECOND"
+    )
+
+
+def _format_timedelta(formatter: Formatter, escaper: Callable[[str], str], val: Any) -> Any:
+    return interval_literal(val)
+
+
 def _format_bool(formatter: Formatter, escaper: Callable[[str], str], val: Any) -> Any:
     return str(val)
 
@@ -636,6 +666,7 @@ _DEFAULT_FORMATTERS: dict[type[Any], Callable[[Formatter, Callable[[str], str], 
     type(None): _format_none,
     date: _format_date,
     datetime: _format_datetime,
+    timedelta: _format_timedelta,
     int: _format_default,
     float: _format_float,
     Decimal: _format_decimal,
@@ -663,6 +694,7 @@ class DefaultParameterFormatter(Formatter):
         - Binary data: bytes, bytearray, memoryview as hexadecimal literals
         - Numbers: int, float, Decimal
         - Dates and timestamps: date (DATE literal), datetime (TIMESTAMP literal)
+        - Intervals: timedelta (INTERVAL ... DAY TO SECOND literal)
         - Booleans: Converted to SQL boolean literals
         - Sequences: list, tuple, set (for IN clauses)
 

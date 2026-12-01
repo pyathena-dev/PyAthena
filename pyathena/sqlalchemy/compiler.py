@@ -184,6 +184,21 @@ class AthenaTypeCompiler(GenericTypeCompiler):
     def visit_DATE(self, type_: types.Date, **kw: Any) -> str:
         return "DATE"
 
+    def visit_INTERVAL(self, type_: TypeEngine[Any], **kw: Any) -> str:
+        """Reject an interval column, which Athena tables do not have.
+
+        Args:
+            type_: The interval type.
+            **kw: Compilation keyword arguments.
+
+        Raises:
+            CompileError: Always; ``Interval(native=False)`` stores a TIMESTAMP.
+        """
+        raise exc.CompileError(
+            f"Data type `{type_}` is not supported in Athena tables; "
+            "use Interval(native=False) to store an interval as a TIMESTAMP"
+        )
+
     @override
     def visit_TIME(self, type_: types.Time, **kw: Any) -> str:
         raise exc.CompileError(f"Data type `{type_}` is not supported")
@@ -439,7 +454,7 @@ class AthenaDMLTypeCompiler(GenericTypeCompiler):
             and resolved.precision is None
         ):
             raise exc.CompileError(
-                "ARRAY decimal values require explicit Numeric precision; "
+                "ARRAY, MAP, and ROW decimal values require explicit Numeric precision; "
                 "specify precision and scale to avoid implicit rounding"
             )
         # Dispatch the declared type so a compilation rule registered for a
@@ -503,6 +518,18 @@ class AthenaDMLTypeCompiler(GenericTypeCompiler):
         if isinstance(type_, AthenaTimestamp) and type_.precision is not None:
             return f"TIMESTAMP({type_.precision})"
         return "TIMESTAMP(6)"
+
+    def visit_INTERVAL(self, type_: TypeEngine[Any], **kw: Any) -> str:
+        """Return Athena's day-to-second interval type.
+
+        Args:
+            type_: The interval type.
+            **kw: Compilation keyword arguments.
+
+        Returns:
+            ``INTERVAL DAY TO SECOND``.
+        """
+        return "INTERVAL DAY TO SECOND"
 
     @override
     def visit_TIME(self, type_: types.Time, **kw: Any) -> str:
@@ -1252,9 +1279,18 @@ class AthenaStatementCompiler(SQLCompiler):
         Raises:
             CompileError: For a type that cannot be cast.
         """
-        type_clause = self._dml_type_compiler.process(
-            cast.type, require_precision=cast._annotations.get("_pyathena_array_bind", False)
-        )
+        bound_value = cast._annotations.get("_pyathena_array_bind", False)
+        if (
+            bound_value
+            and isinstance(
+                self._array_type_inspector.dialect_type(cast.type), (AthenaMap, AthenaStruct)
+            )
+            and self._array_type_inspector.has_unknown_type(cast.type)
+        ):
+            # A MAP or ROW whose types are not known, such as a reflected one,
+            # binds its value without the cast.
+            return self.process(cast.clause, **kwargs)
+        type_clause = self._dml_type_compiler.process(cast.type, require_precision=bound_value)
         return f"CAST({self.process(cast.clause, **kwargs)} AS {type_clause})"
 
     def visit_athena_array_json_projection(self, expression, **kw):

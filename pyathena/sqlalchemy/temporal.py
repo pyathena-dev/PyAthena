@@ -2,22 +2,33 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Callable
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from functools import partial
 from typing import TYPE_CHECKING, Any
 
 from sqlalchemy import types
-from sqlalchemy.sql.type_api import TypeEngine
+from sqlalchemy.sql import sqltypes
+from sqlalchemy.sql.type_api import NativeForEmulated, TypeEngine
 
-from pyathena.formatter import date_literal, timestamp_literal, trino_string_literal
+from pyathena.formatter import (
+    date_literal,
+    interval_literal,
+    timestamp_literal,
+    trino_string_literal,
+)
 from pyathena.sqlalchemy.util import DATETIME_OPERATOR_CLASSES
 from pyathena.util import override
 
 if TYPE_CHECKING:
     from sqlalchemy import Dialect
     from sqlalchemy.sql.operators import OperatorType
-    from sqlalchemy.sql.type_api import _BindProcessorType, _LiteralProcessorType
+    from sqlalchemy.sql.type_api import (
+        _BindProcessorType,
+        _LiteralProcessorType,
+        _ResultProcessorType,
+    )
 
 
 class AthenaTimestamp(TypeEngine[datetime]):
@@ -202,6 +213,128 @@ class AthenaDate(TypeEngine[date]):
             A function rendering a value as a DATE literal.
         """
         return partial(self.process, quote=_string_quote(dialect))
+
+
+_INTERVAL_DAY_TO_SECOND = re.compile(r"(-?)(\d+) (\d+):(\d+):(\d+)(?:\.(\d+))?")
+
+
+class AthenaInterval(NativeForEmulated, sqltypes._AbstractInterval):  # type: ignore[misc]
+    """SQLAlchemy type for Athena ``INTERVAL DAY TO SECOND`` values.
+
+    The dialect adapts ``Interval`` to this type, so a ``timedelta`` operand,
+    such as in ``column + timedelta(hours=2)``, renders as an INTERVAL with
+    ``interval_literal()``, and an interval result is returned as a
+    ``timedelta``. Athena has no interval column type: an ``Interval()`` column
+    in DDL raises ``CompileError``. ``Interval(native=False)`` keeps
+    SQLAlchemy's emulation, which stores a ``timedelta`` as a TIMESTAMP after
+    the epoch.
+    """
+
+    __visit_name__ = "INTERVAL"
+    native = True
+
+    @property
+    @override
+    def python_type(self) -> type[timedelta]:
+        """The Python type of interval values.
+
+        Returns:
+            ``timedelta``.
+        """
+        return timedelta
+
+    @override
+    def bind_processor(self, dialect: Dialect) -> _BindProcessorType[timedelta] | None:
+        """Return a processor passing a timedelta subclass as a timedelta.
+
+        The DB API formatter renders a ``timedelta`` as an INTERVAL, but not a
+        subclass of it, such as ``pandas.Timedelta``.
+
+        Args:
+            dialect: The dialect binding the value.
+
+        Returns:
+            The processor.
+        """
+
+        def process(value: timedelta | Any | None) -> timedelta | Any | None:
+            if isinstance(value, timedelta) and type(value) is not timedelta:
+                # Truncate toward zero, as interval_literal() does, before
+                # dropping the precision that the subclass may have.
+                microseconds = timedelta(microseconds=abs(value) // timedelta(microseconds=1))
+                return -microseconds if value < timedelta(0) else microseconds
+            return value
+
+        return process
+
+    @staticmethod
+    def process(value: timedelta | Any, quote: Callable[[str], str] = trino_string_literal) -> str:
+        """Render a value as an Athena ``INTERVAL ... DAY TO SECOND`` literal.
+
+        Args:
+            value: A timedelta, or any other value rendered with ``str()``.
+            quote: The function quoting a value that is not a timedelta.
+
+        Returns:
+            The INTERVAL literal.
+        """
+        if isinstance(value, timedelta):
+            return interval_literal(value)
+        return f"INTERVAL {quote(str(value))} DAY TO SECOND"
+
+    @override
+    def literal_processor(self, dialect: Dialect) -> _LiteralProcessorType[timedelta] | None:
+        """Return the literal renderer for the dialect.
+
+        Args:
+            dialect: The dialect compiling the statement.
+
+        Returns:
+            A function rendering a value as an INTERVAL literal.
+        """
+        return partial(self.process, quote=_string_quote(dialect))
+
+    @override
+    def result_processor(
+        self, dialect: Dialect, coltype: object
+    ) -> _ResultProcessorType[timedelta] | None:
+        """Return a processor that reads an Athena interval as a ``timedelta``.
+
+        Args:
+            dialect: The dialect fetching the value.
+            coltype: The Athena type name from the cursor description.
+
+        Returns:
+            A function parsing ``[-]D HH:MM:SS.fff`` into a ``timedelta``.
+        """
+        return self.parse
+
+    def parse(self, value: Any) -> timedelta | None:
+        """Parse an Athena ``INTERVAL DAY TO SECOND`` value.
+
+        Athena returns such a value as text, for example ``-0 00:00:00.001``.
+        The sign applies to the whole value.
+
+        Args:
+            value: The text of the interval, a ``timedelta``, or None.
+
+        Returns:
+            The ``timedelta``, or None for None.
+        """
+        if value is None or isinstance(value, timedelta):
+            return value
+        match = _INTERVAL_DAY_TO_SECOND.fullmatch(value)
+        if match is None:
+            raise ValueError(f"Invalid INTERVAL DAY TO SECOND value: {value!r}")
+        sign, days, hours, minutes, seconds, fraction = match.groups()
+        interval = timedelta(
+            days=int(days),
+            hours=int(hours),
+            minutes=int(minutes),
+            seconds=int(seconds),
+            microseconds=int((fraction or "").ljust(6, "0")[:6]),
+        )
+        return -interval if sign else interval
 
 
 def _string_quote(dialect: Dialect) -> Callable[[str], str]:
