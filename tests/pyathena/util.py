@@ -2187,9 +2187,13 @@ def serve_s3_keys(fs, keys):
             }
         if name == "copy_object" and request["CopySource"]["Key"] not in store:
             raise FileNotFoundError(request["CopySource"]["Key"])
-        if name in {"put_object", "copy_object"}:
+        if name in {"put_object", "copy_object", "complete_multipart_upload"}:
             store.add(key)
             return {"ETag": '"e"'}
+        if name == "create_multipart_upload":
+            return {"Bucket": request["Bucket"], "Key": key, "UploadId": "u"}
+        if name == "upload_part":
+            return {"ETag": f'"p{request["PartNumber"]}"'}
         if name == "delete_object":
             store.discard(key)
         if name == "delete_objects":

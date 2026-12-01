@@ -11453,25 +11453,32 @@ class TestS3File:
         fs.core.complete_multipart_upload.assert_not_called()
 
     @pytest.mark.parametrize(
-        ("cleanup", "caller"),
+        ("cleanup", "size", "caller"),
         [
-            pytest.param("discard", S3File.discard, id="discard"),
-            pytest.param("open_discard", S3File.discard, id="open_discard"),
-            pytest.param("failed_put_file", S3File._close_without_commit, id="failed_put_file"),
+            pytest.param("discard", 3, S3File.discard, id="discard"),
+            pytest.param("open_discard", 3, S3File.discard, id="open_discard"),
+            pytest.param(
+                "open_discard",
+                S3Core.MULTIPART_UPLOAD_MIN_PART_SIZE + 1,
+                S3File.discard,
+                id="open_discard_multipart",
+            ),
+            pytest.param("failed_put_file", 3, S3File._close_without_commit, id="failed_put_file"),
         ],
     )
-    def test_interrupted_discard(self, cleanup, caller, tmp_path):
+    def test_interrupted_discard(self, cleanup, size, caller, tmp_path):
         # GH-1628: discard(), and the cleanup of a failed write, dropped the
         # buffered data before the abort changed the state of the write, so
         # that after an interrupt on entry to the abort, a later commit(),
         # such as the one of a transaction, sent PutObject without a body and
         # replaced the object with an empty one. Wherever the discard is
         # interrupted, a later commit either raises, or commits all the data
-        # of a write that was not discarded yet. The close at the end of a
-        # with block closes a file whose write was discarded without
-        # committing it, instead of raising.
+        # of a write that was not discarded yet. The end of a with block
+        # closes a file whose write was discarded without committing it, and
+        # the interrupt reaches the caller.
+        data = b"x" * size
         local = tmp_path / "local"
-        local.write_bytes(b"abc")
+        local.write_bytes(data)
 
         class Failing(Callback):
             def relative_update(self, inc=1):
@@ -11480,6 +11487,11 @@ class TestS3File:
         def put_file(fs):
             with contextlib.suppress(OSError):
                 fs.put_file(str(local), "s3://bucket/key", callback=Failing())
+
+        def write_and_discard(file):
+            with file:
+                file.write(data)
+                file.discard()
 
         def case(interrupt):
             fs = S3FileSystem(
@@ -11491,25 +11503,37 @@ class TestS3File:
                 try:
                     if cleanup == "discard":
                         file = S3File(fs, "s3://bucket/key", "wb", autocommit=False)
-                        file.write(b"abc")
+                        file.write(data)
                         file.close()
                         interrupt(file.discard)
                         file.commit()
                     elif cleanup == "open_discard":
-                        with S3File(fs, "s3://bucket/key", "wb") as file:
-                            file.write(b"abc")
-                            interrupt(file.discard)
+                        file = S3File(
+                            fs,
+                            "s3://bucket/key",
+                            "wb",
+                            block_size=S3Core.MULTIPART_UPLOAD_MIN_PART_SIZE,
+                        )
+                        interrupt(write_and_discard, file)
                     else:
                         with fs.transaction:
                             interrupt(put_file, fs)
                 except S3MultipartStateError:
                     raised = True
-                bodies = [request.get("Body") for name, request in requests if name == "put_object"]
+                completed = any(name == "complete_multipart_upload" for name, _ in requests)
+                # The data that a commit wrote: the body of a PutObject, or
+                # the parts of a completed upload.
+                committed = [
+                    request.get("Body", b"")
+                    for name, request in requests
+                    if name == "put_object" or (completed and name == "upload_part")
+                ]
                 if cleanup == "open_discard":
                     assert not raised
-                    assert bodies in ([], [b"abc"])
+                    assert file.closed
+                    assert committed in ([], [data])
                 else:
-                    assert bodies == ([] if raised else [b"abc"])
+                    assert committed == ([] if raised else [data])
             finally:
                 fs.close()
 
