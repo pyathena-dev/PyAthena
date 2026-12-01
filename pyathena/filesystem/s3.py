@@ -923,7 +923,9 @@ class S3FileSystem(AbstractFileSystem):
             path: The path that is looked up.
 
         Returns:
-            True if the cached listings may answer the lookup.
+            True unless the lookup gives parameters that the listings do not
+            check; the listings answer only a lookup whose merged parameters
+            are also the filesystem's own (see :meth:`_lookup_params`).
         """
         params = self.core.authorization_params(params)
         if path.key:

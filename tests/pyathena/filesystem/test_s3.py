@@ -4187,8 +4187,12 @@ class TestS3FileSystem:
         assert requests == []
         assert fs.exists("s3://bucket", **owner)
         assert requests == [("head_bucket", {"Bucket": "bucket", **owner})]
+        # Only the bucket listing cached again, which the lookup of the
+        # bucket does not remove.
+        fs.invalidate_cache("s3://bucket")
+        requests.clear()
         assert fs.info("s3://bucket", **owner)["name"] == "bucket"
-        assert len(requests) == 1
+        assert requests == [("head_bucket", {"Bucket": "bucket", **owner})]
 
     @pytest.mark.parametrize(
         ("change", "cached"),

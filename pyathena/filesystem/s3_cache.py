@@ -661,7 +661,7 @@ class S3ListingCache:
     # string, can equal.
     VERSION_KEY: ClassVar[str] = "versionId"
 
-    __slots__ = ("_epoch", "_invalidations", "_lookups", "dircache")
+    __slots__ = ("_invalidations", "_lookups", "dircache")
 
     def __init__(self, dircache: DirCache) -> None:
         """Create a cache that stores its entries in a ``DirCache``.
@@ -684,8 +684,9 @@ class S3ListingCache:
         # invalidated, by bucket name ("" for the bucket listing), and one of
         # the last clear() (see generation()). Tokens are compared by
         # identity, so that one never comes back.
+        # The tokens of the invalidated buckets; the dictionary, which
+        # clear() replaces, is the generation of every bucket.
         self._invalidations: dict[str, object] = {}
-        self._epoch = object()
 
     def generation(self, bucket: str) -> tuple[object, object]:
         """Return the generation of the cached entries of a bucket, taken before a request.
@@ -706,7 +707,8 @@ class S3ListingCache:
         Returns:
             An opaque value to pass as ``since``.
         """
-        return self._epoch, self._invalidations.get(bucket)
+        invalidations = self._invalidations
+        return invalidations, invalidations.get(bucket)
 
     def _invalidating(self, bucket: str) -> None:
         """Change the generation of a bucket before its entries are invalidated.
@@ -768,8 +770,8 @@ class S3ListingCache:
         """
         if since is None:
             return True
-        epoch, invalidation = self.generation(bucket)
-        return epoch is since[0] and invalidation is since[1]
+        invalidations, invalidation = self.generation(bucket)
+        return invalidations is since[0] and invalidation is since[1]
 
     @staticmethod
     def _stored(dircache: DirCache) -> dict[Any, Any]:
@@ -1378,11 +1380,9 @@ class S3ListingCache:
 
     def clear(self) -> None:
         """Remove every cached entry."""
-        # No generation taken before the new epoch matches, so the tokens of
-        # the buckets are dropped with the entries; dropped first, so that a
-        # token that an invalidation sets after the new epoch is kept.
+        # A new dictionary of tokens, which no generation taken before
+        # matches, replaces the old one in a single assignment.
         self._invalidations = {}
-        self._epoch = object()
         self._lookups.clear()
         self.dircache.clear()
 
