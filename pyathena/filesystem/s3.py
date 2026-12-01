@@ -5695,6 +5695,9 @@ class S3File(AbstractBufferedFile):
     #: The commit requests of the write session counted when the cache of
     #: the path was last invalidated after a commit.
     _invalidated_commit_attempts = 0
+    #: Whether an abort may have changed the listings above the upload
+    #: since they were last invalidated (see _abort_write()).
+    _abort_listings_stale = False
 
     fs: S3FileSystem
     buffer: BytesIO | None
@@ -6810,22 +6813,25 @@ class S3File(AbstractBufferedFile):
         """Abort the write, and invalidate the cached listings that the abort changes.
 
         The abort of :meth:`discard`, which :meth:`_close_without_commit`
-        also runs for a file that it has closed itself.
+        also runs for a file that it has closed itself. The listings above a
+        multipart upload of a directory bucket are invalidated unless the
+        write is committed instead, or was already discarded and its
+        listings invalidated since, as the abort then sends nothing; an
+        interrupt of that invalidation leaves it to the next abort.
         """
         session = cast(_S3WriteSession, self._session)
-        discarded = session.state is _S3WriteState.ABORTED
+        if session.multipart and session.state is not _S3WriteState.ABORTED:
+            self._abort_listings_stale = True
         try:
             with self.fs._evicting_stale(S3Path(self.bucket, self.key)):
                 session.abort()
         finally:
-            # Unless the write was already discarded, or is committed
-            # instead, as the abort then sends nothing.
-            if (
-                session.multipart
-                and not discarded
-                and session.state not in (_S3WriteState.COMPLETING, _S3WriteState.COMPLETED)
+            if self._abort_listings_stale and session.state not in (
+                _S3WriteState.COMPLETING,
+                _S3WriteState.COMPLETED,
             ):
                 self.fs._invalidate_upload_listings(S3Path(self.bucket, self.key))
+                self._abort_listings_stale = False
 
     def _lookup_kwargs(self) -> dict[str, Any]:
         """Select the parameters of the file on which the access to its object depends.
