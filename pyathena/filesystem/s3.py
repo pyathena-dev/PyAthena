@@ -6625,10 +6625,12 @@ class S3File(AbstractBufferedFile):
                 committing it.
             RuntimeError: In a forked child process of the process that
                 opened the file.
-            S3WriteStateError: If the write was committed after
-                ``flush(force=True)``.
+            S3WriteStateError: If the write was committed while the file
+                stayed open: by ``flush(force=True)`` with ``autocommit``, or
+                by :meth:`commit` after ``flush(force=True)``.
             ValueError: If the file is not open for writing, also after
-                :meth:`discard`.
+                :meth:`discard` or a :meth:`commit` that closed it, or if it
+                was flushed with ``flush(force=True)`` and not committed.
         """
         self._check_process()
         if self._session is not None and not self.closed:
