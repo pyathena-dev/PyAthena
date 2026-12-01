@@ -13682,12 +13682,12 @@ class TestS3File:
     @pytest.mark.parametrize(
         ("cleanup", "size", "caller"),
         [
-            pytest.param("discard", 3, S3File.discard, id="discard"),
-            pytest.param("open_discard", 3, S3File.discard, id="open_discard"),
+            pytest.param("discard", 3, S3File._discard_write, id="discard"),
+            pytest.param("open_discard", 3, S3File._discard_write, id="open_discard"),
             pytest.param(
                 "open_discard",
                 S3Core.MULTIPART_UPLOAD_MIN_PART_SIZE + 1,
-                S3File.discard,
+                S3File._discard_write,
                 id="open_discard_multipart",
             ),
             pytest.param("failed_put_file", 3, S3File._close_without_commit, id="failed_put_file"),
@@ -13804,20 +13804,26 @@ class TestS3File:
             assert not file.closed
 
             with (
-                pytest.raises(KeyboardInterrupt),
+                pytest.raises(KeyboardInterrupt) as info,
                 # Once the abort of the close waits for the part.
-                sigint_when(lambda: file._session._abort_owner is not None),
+                sigint_when(lambda: bool(file._session._changed._waiters)),
             ):
                 file.close()
-            # The close returned while the part still runs.
+            # Raised in the wait of the abort, and the close returned while
+            # the part still runs.
+            assert any(
+                entry.frame.code.raw.co_qualname == "S3WriteSession.abort"
+                for entry in info.traceback
+            )
             assert not ended.is_set()
             assert file.closed
             fs.core.abort_multipart_upload.assert_not_called()
+            release.set()
+            call_bounded(file.discard)
+            fs.core.abort_multipart_upload.assert_called_once()
         finally:
             release.set()
-        file.discard()
-        fs.core.abort_multipart_upload.assert_called_once()
-        fs._request_pool.shutdown()
+            shutdown_bounded(fs._request_pool)
 
     @pytest.mark.parametrize("abort_fails", [False, True])
     def test_commit_failure_and_discard(self, abort_fails):
