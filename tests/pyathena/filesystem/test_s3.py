@@ -13671,6 +13671,51 @@ class TestS3File:
         assert file.multipart_upload is None
         fs.core.complete_multipart_upload.assert_not_called()
 
+    @pytest.mark.parametrize("cleanup", ["discard", "failed_put_file"])
+    def test_interrupted_abort_refuses_commit(self, cleanup, tmp_path):
+        # GH-1628: discard(), and the cleanup of a failed write, dropped the
+        # buffered data before the abort changed the state of the write, so
+        # that after an interrupt on entry to the abort, a later commit(),
+        # such as the one of a transaction, sent PutObject without a body and
+        # replaced the object with an empty one. Wherever the abort is
+        # interrupted, the write is already discarded, and commit() raises.
+        local = tmp_path / "local"
+        local.write_bytes(b"abc")
+
+        class Failing(Callback):
+            def relative_update(self, inc=1):
+                raise OSError("callback failed")
+
+        def case(interrupt):
+            fs = S3FileSystem(
+                key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
+            )
+            _, requests = serve_s3_keys(fs, set())
+            try:
+                if cleanup == "discard":
+                    file = S3File(fs, "s3://bucket/key", "wb", autocommit=False)
+                    file.write(b"abc")
+                    file.close()
+                    interrupt(file.discard)
+                    with pytest.raises(S3WriteStateError, match="has been discarded"):
+                        file.commit()
+                else:
+
+                    def put_file():
+                        with contextlib.suppress(OSError):
+                            fs.put_file(str(local), "s3://bucket/key", callback=Failing())
+
+                    with (
+                        pytest.raises(S3WriteStateError, match="has been discarded"),
+                        fs.transaction,
+                    ):
+                        interrupt(put_file)
+                assert "put_object" not in [name for name, _ in requests]
+            finally:
+                fs.close()
+
+        assert interrupt_each_opcode(S3FileTarget.abort, case) > 0
+
     @pytest.mark.parametrize("abort_fails", [False, True])
     def test_commit_failure_and_discard(self, abort_fails):
         # GH-1014: an interrupted completion is aborted by commit(), so a
