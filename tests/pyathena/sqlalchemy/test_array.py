@@ -1,6 +1,6 @@
 import json
 import pickle
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from decimal import Decimal
 from enum import Enum
 from types import SimpleNamespace
@@ -56,6 +56,17 @@ class OffsetInteger(types.TypeDecorator):
 
     def process_result_value(self, value, dialect):
         return value + 1 if value is not None else None
+
+
+class DelegatingInterval(types.TypeDecorator):
+    impl = types.Interval
+    cache_ok = True
+
+    def bind_processor(self, dialect):
+        return super().bind_processor(dialect)
+
+    def result_processor(self, dialect, coltype):
+        return super().result_processor(dialect, coltype)
 
 
 class DecoratedTimestamp(types.TypeDecorator):
@@ -472,6 +483,16 @@ class TestArrayValueProcessor:
                 "ARRAY[TIMESTAMP '2025-01-02 03:04:05.123456']",
             ),
             (AthenaArray(types.BINARY), [b"\x00\xff"], "ARRAY[X'00ff']"),
+            (
+                AthenaArray(types.Interval()),
+                [timedelta(hours=1)],
+                "ARRAY[INTERVAL '0 01:00:00.000' DAY TO SECOND]",
+            ),
+            (
+                AthenaArray(types.Interval(native=False)),
+                [timedelta(hours=1)],
+                "ARRAY[TIMESTAMP '1970-01-01 01:00:00.000']",
+            ),
             (AthenaArray(Integer), [], "ARRAY[]"),
             (AthenaArray(Integer), None, "NULL"),
         ],
@@ -556,6 +577,11 @@ class TestArrayValueProcessor:
                 ],
             ),
             (AthenaArray(types.BINARY), '["00FF",""]', [b"\x00\xff", b""]),
+            (
+                AthenaArray(types.Interval()),
+                '["-0 00:00:00.001",null]',
+                [-timedelta(milliseconds=1), None],
+            ),
             (AthenaArray(types.JSON), '[{"fraction":0.1}]', [{"fraction": 0.1}]),
             (
                 AthenaArray(AthenaMap(Integer, String)),
@@ -666,6 +692,15 @@ class TestArrayValueProcessor:
         assert array.literal_processor(dialect)([value]) == sql
         assert array.result_processor(dialect, None)(json.dumps([encoded])) == [value]
         assert projection in str(select(column("items", array)).compile(dialect=dialect))
+
+    def test_decorator_processors_use_native_interval(self):
+        dialect = AthenaDialect()
+        array = AthenaArray(DelegatingInterval())
+        bind = array.bind_processor(dialect)([timedelta(minutes=2)])
+        assert DefaultParameterFormatter().format("SELECT %(v)s", {"v": bind}) == (
+            "SELECT ARRAY[INTERVAL '0 00:02:00.000' DAY TO SECOND]"
+        )
+        assert array.result_processor(dialect, None)('["0 00:02:00.000"]') == [timedelta(minutes=2)]
 
     def test_unhashable_decorator_elements(self):
         class UnhashableInteger(types.TypeDecorator):

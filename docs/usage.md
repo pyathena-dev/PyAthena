@@ -199,6 +199,9 @@ cursor.execute("SELECT %(a)s, %(b)s",
 # SELECT TIMESTAMP '2024-01-01 12:00:00.789', TIMESTAMP '2024-01-01 12:00:00.789012'
 ```
 
+A `timedelta` parameter is rendered as an `INTERVAL ... DAY TO SECOND` literal with milliseconds, such as `INTERVAL '-1 02:00:00.000' DAY TO SECOND` for `-timedelta(days=1, hours=2)`.
+Digits below a millisecond are truncated toward zero, as Athena truncates them.
+
 Athena pads a `timestamp(3)` value with zeros when it meets a `timestamp(6)` value, and truncates a value written to a lower precision.
 Iceberg `TIMESTAMP` columns store microseconds, while Hive `TIMESTAMP` columns store milliseconds and truncate sub-millisecond digits on write.
 A `timestamp(6)` value with a sub-millisecond part therefore does not equal the value stored in a Hive column.

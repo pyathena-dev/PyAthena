@@ -16,7 +16,7 @@ from sqlalchemy.sql.type_api import TypeEngine
 from sqlalchemy.sql.visitors import InternalTraversal
 
 from pyathena.formatter import _ComplexParameter, varbinary_literal
-from pyathena.sqlalchemy.temporal import AthenaDate, AthenaTimestamp
+from pyathena.sqlalchemy.temporal import AthenaDate, AthenaInterval, AthenaTimestamp
 from pyathena.util import override
 
 # SQLAlchemy 2.0.0's ARRAY comparator is not generic at runtime.
@@ -263,6 +263,7 @@ class _ArrayTypeInspector:
         self.dialect = dialect
         # Keyed by id(), with the type kept alive, because a type need not be hashable.
         self._decorator_impls: dict[int, tuple[TypeEngine[Any], TypeEngine[Any]]] = {}
+        self._native_implementations: dict[int, tuple[TypeEngine[Any], TypeEngine[Any] | None]] = {}
 
     def array_type(self, type_: TypeEngine[Any]) -> sqltypes.ARRAY[Any] | None:
         """Resolve the dialect's ARRAY implementation through variants and decorators."""
@@ -283,15 +284,28 @@ class _ArrayTypeInspector:
         return type_.item_type
 
     def variant(self, type_: TypeEngine[Any]) -> TypeEngine[Any] | None:
-        """Return the type's ``with_variant()`` type for this dialect.
+        """Return the type that replaces a declared type for this dialect.
+
+        That is the type's ``with_variant()`` type, or the native type that the
+        dialect uses for an emulated ``Interval()``, ``AthenaInterval``.
 
         Args:
             type_: The declared type.
 
         Returns:
-            The variant type, or None when the type has no variant for this dialect.
+            The replacing type, or None when the dialect uses the declared type.
         """
-        return type_._variant_mapping.get(self.dialect.name)
+        replacement = type_._variant_mapping.get(self.dialect.name)
+        if replacement is not None or not isinstance(type_, types.Interval):
+            return replacement
+        # Declared types, and implementations resolved once per decorator, are
+        # the same for every value, so each Interval is adapted once.
+        entry = self._native_implementations.get(id(type_))
+        if entry is None:
+            implementation = self.dialect.type_descriptor(type_)
+            native = None if isinstance(implementation, types.TypeDecorator) else implementation
+            entry = self._native_implementations[id(type_)] = (type_, native)
+        return entry[1]
 
     def decorator_impl(self, type_: types.TypeDecorator[Any]) -> TypeEngine[Any]:
         """Return the implementation of a TypeDecorator, resolved once per decorator.
@@ -441,7 +455,8 @@ class _ArrayValueProcessor:
             return self._bind(value, variant)
         if isinstance(type_, types.TypeDecorator):
             if type(type_).bind_processor is not types.TypeDecorator.bind_processor:
-                processor = type_.bind_processor(self.dialect)
+                # The dialect's copy of the decorator uses its native implementation.
+                processor = type_.dialect_impl(self.dialect).bind_processor(self.dialect)
                 return processor(value) if processor else value
             if type_._has_bind_processor:
                 value = type_.process_bind_param(value, self.dialect)
@@ -476,13 +491,17 @@ class _ArrayValueProcessor:
             return self._literal(value, variant)
         if isinstance(type_, types.TypeDecorator):
             if type(type_).literal_processor is not types.TypeDecorator.literal_processor:
-                literal_override = type_.literal_processor(self.dialect)
+                literal_override = type_.dialect_impl(self.dialect).literal_processor(self.dialect)
                 if literal_override is not None:
                     return literal_override(value)
             if type_._has_literal_processor:
                 value = type_.process_literal_param(value, self.dialect)
             elif type_._has_bind_processor:
                 value = type_.process_bind_param(value, self.dialect)
+            elif isinstance(type_, types.Interval):
+                # The emulated Interval converts a timedelta in bind_processor().
+                interval_processor = type_.bind_processor(self.dialect)
+                value = interval_processor(value) if interval_processor else value
             return self._literal(value, self._type_inspector.decorator_impl(type_))
         if value is None:
             return "NULL"
@@ -557,7 +576,7 @@ class _ArrayValueProcessor:
         if isinstance(type_, types.TypeDecorator):
             value = self._decode(value, self._type_inspector.decorator_impl(type_), as_tuple)
             if type(type_).result_processor is not types.TypeDecorator.result_processor:
-                processor = type_.result_processor(self.dialect, None)
+                processor = type_.dialect_impl(self.dialect).result_processor(self.dialect, None)
                 return processor(value) if processor else value
             if type_._has_result_processor:
                 return type_.process_result_value(value, self.dialect)
@@ -580,6 +599,8 @@ class _ArrayValueProcessor:
             return Decimal(value) if type_.asdecimal else float(value)
         if isinstance(type_, (types.DateTime, AthenaTimestamp)):
             return value if isinstance(value, datetime) else datetime.fromisoformat(value)
+        if isinstance(type_, AthenaInterval):
+            return type_.parse(value)
         if isinstance(type_, (types.Date, AthenaDate)):
             return value if isinstance(value, date) else date.fromisoformat(value)
         if isinstance(type_, (types.LargeBinary, types.BINARY, types.VARBINARY)):

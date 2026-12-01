@@ -52,6 +52,8 @@ The string literal, identifier, and partition value functions do not double ``%`
 
 .. autofunction:: pyathena.formatter.timestamp_literal
 
+.. autofunction:: pyathena.formatter.interval_literal
+
 .. autofunction:: pyathena.formatter.double_literal
 
 .. autofunction:: pyathena.formatter.decimal_literal

@@ -180,6 +180,21 @@ class AthenaTypeCompiler(GenericTypeCompiler):
     def visit_DATE(self, type_: types.Date, **kw: Any) -> str:
         return "DATE"
 
+    def visit_INTERVAL(self, type_: TypeEngine[Any], **kw: Any) -> str:
+        """Reject an interval column, which Athena tables do not have.
+
+        Args:
+            type_: The interval type.
+            **kw: Compilation keyword arguments.
+
+        Raises:
+            CompileError: Always; ``Interval(native=False)`` stores a TIMESTAMP.
+        """
+        raise exc.CompileError(
+            f"Data type `{type_}` is not supported in Athena tables; "
+            "use Interval(native=False) to store an interval as a TIMESTAMP"
+        )
+
     @override
     def visit_TIME(self, type_: types.Time, **kw: Any) -> str:
         raise exc.CompileError(f"Data type `{type_}` is not supported")
@@ -499,6 +514,18 @@ class AthenaDMLTypeCompiler(GenericTypeCompiler):
         if isinstance(type_, AthenaTimestamp) and type_.precision is not None:
             return f"TIMESTAMP({type_.precision})"
         return "TIMESTAMP(6)"
+
+    def visit_INTERVAL(self, type_: TypeEngine[Any], **kw: Any) -> str:
+        """Return Athena's day-to-second interval type.
+
+        Args:
+            type_: The interval type.
+            **kw: Compilation keyword arguments.
+
+        Returns:
+            ``INTERVAL DAY TO SECOND``.
+        """
+        return "INTERVAL DAY TO SECOND"
 
     @override
     def visit_TIME(self, type_: types.Time, **kw: Any) -> str:

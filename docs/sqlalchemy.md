@@ -826,10 +826,24 @@ Athena parses DDL statements such as `CREATE TABLE` with Hive type syntax, and q
 | `AthenaStruct` | `STRUCT<name:type, ...>` | `ROW(name type, ...)` |
 | `AthenaMap` | `MAP<key, value>` | `MAP(key, value)` |
 | `AthenaArray`, `ARRAY` | `ARRAY<item>` | `ARRAY(item)` |
+| `Interval` | Raises `CompileError` | `INTERVAL DAY TO SECOND` |
+| `Interval(native=False)` | `TIMESTAMP` | `TIMESTAMP(6)` |
 
 Complex types apply the same syntax to their nested types.
 An `AthenaStruct` without fields raises `CompileError` in both.
 `NullType`, including an unrecognized type that reflection reports as `NullType`, raises `CompileError` in DDL at any depth.
+
+## Interval values
+
+The dialect adapts `Interval` to `AthenaInterval`.
+A `timedelta`, such as the operand of `column + timedelta(hours=2)` for a `DateTime` or `AthenaTimestamp` column, or of `column + timedelta(days=2)` for a `Date` or `AthenaDate` column, is rendered as an `INTERVAL ... DAY TO SECOND` literal with `interval_literal()`, bound or inline, and in an ARRAY.
+An interval result, such as that of `DateTime - DateTime`, is returned as a `timedelta`.
+Athena keeps milliseconds in a day-to-second interval, and adds only whole days to a `DATE`.
+`AthenaTimestamp - AthenaTimestamp` is typed `AthenaTimestamp`; use `type_coerce(a - b, Interval())` to receive a `timedelta`.
+
+Athena tables have no interval column type, so an `Interval()` column raises `CompileError` in DDL.
+`Interval(native=False)` keeps SQLAlchemy's emulation, which stores a `timedelta` as a `TIMESTAMP` after 1970-01-01; an existing `Interval()` column that stores such values needs `Interval(native=False)`.
+A `timedelta` compared with such a column is typed `Interval()` by SQLAlchemy and renders as an INTERVAL; bind `literal(value, column.type)` to compare it as a stored value.
 
 ## Floating-point types
 
