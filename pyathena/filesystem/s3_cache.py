@@ -636,12 +636,13 @@ class S3ListingCache:
     before it, even if a lookup that was running stores the dictionary
     again.
 
-    The cache adds no lock: a result whose request started before an
+    The cache adds no lock. A result whose request started before an
     invalidation of its bucket through the cache (see :meth:`generation`)
-    does not stay cached, though it can be read in the moment between its
-    store and its removal, or until it is invalidated or expires if an
-    interrupt stops that removal, and no other order is kept, so that of the
-    results of overlapping requests an older one can stay cached until it is
+    does not stay cached if the invalidation changes the generation before
+    the result is checked after its store. It can still be read between its
+    store and its removal, and, if an interrupt stops that removal, until it
+    is invalidated or expires. No other order is kept: of the results of
+    overlapping requests, an older one can stay cached until it is
     invalidated, a later result contradicts it, or it expires. The probe of
     ``info()`` compares only the listings of the directory and those above
     it, also the listing that holds the path as it was given, and the
