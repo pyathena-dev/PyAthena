@@ -199,9 +199,10 @@ is no error. A `CopySourceIfMatch` given as a keyword argument is sent instead, 
 source is deleted on that ETag. With a `CopySourceIfUnmodifiedSince` given as a keyword
 argument, and no `CopySourceIfMatch`, no `CopySourceIfMatch` is added to a CopyObject
 request, and the source is looked up without the cache and deleted on the ETag of that
-lookup, which that request is not bound to (a multipart copy is bound to the ETag of its
-HeadObject): a source replaced between that lookup and its copy fails the deletion with
-`PreconditionFailed` unless it has that ETag again when it is deleted. A 412 of another
+lookup, which that request is not bound to (the parts of a multipart copy are bound to
+the ETag of its HeadObject): a source replaced between that lookup and its copy fails
+the copy, if the HeadObject of a multipart copy rejects it, or else the deletion with
+`PreconditionFailed`, unless it has that ETag again when it is deleted. A 412 of another
 condition, such as `IfNoneMatch="*"` on the destination, fails the move without another
 copy. A source with a `?versionId=` suffix, including `null`, is deleted by its version
 ID without an ETag, which S3 does not accept together with a version ID, so a write that
