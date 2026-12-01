@@ -15141,13 +15141,14 @@ class TestS3File:
             pytest.param("open_discard", 3, S3File._discard_write, id="open_discard"),
             pytest.param(
                 "open_discard",
-                S3Core.MULTIPART_UPLOAD_MIN_PART_SIZE + 1,
+                S3Core.MULTIPART_UPLOAD_MIN_PART_SIZE + 3,
                 S3File._discard_write,
                 id="open_discard_multipart",
             ),
             pytest.param("failed_put_file", 3, S3File._close_without_commit, id="failed_put_file"),
         ],
     )
+    @pytest.mark.usefixtures("handed_over_closes_end")
     def test_interrupted_discard(self, cleanup, size, caller, tmp_path):
         # GH-1628: discard(), and the cleanup of a failed write, dropped the
         # buffered data before the abort changed the state of the write, so
@@ -15172,7 +15173,10 @@ class TestS3File:
 
         def write_and_discard(file):
             with file:
-                file.write(data)
+                # One block at a time, so that a multipart write keeps a
+                # buffered tail after its first part.
+                for start in range(0, len(data), file.blocksize):
+                    file.write(data[start : start + file.blocksize])
                 file.discard()
 
         def case(interrupt):
@@ -15214,6 +15218,10 @@ class TestS3File:
                     assert committed == (None if raised else data)
             finally:
                 fs.close()
+                # The traceback of the interrupt holds the file in a cycle,
+                # which a later collection would finalize in another test.
+                interrupt.error = None
+                gc.collect()
 
         for target in (caller, S3WriteSession.begin_abort, S3FileTarget.abort):
             assert interrupt_each_opcode(target, case) > 0
