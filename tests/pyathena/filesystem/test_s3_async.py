@@ -6447,12 +6447,14 @@ class TestAioS3StreamedFile:
     # An interrupt after a step's coroutine was created and before it was
     # awaited drops the coroutine.
     @pytest.mark.filterwarnings("ignore:coroutine .* was never awaited:RuntimeWarning")
-    def test_interrupted_write_flush_is_not_uploaded_again(self):
+    def test_interrupted_write_commits_all_or_nothing(self):
         # GH-1638: an interrupt of the flush of a write after it submitted a
         # part and before it reset the buffer left the buffer to the next
-        # flush, which uploaded the same data again. Wherever the flush is
-        # interrupted, the close either commits all the data, or commits
-        # nothing.
+        # flush, which uploaded the same data again, and one after a write
+        # added its data to the buffer and before it counted the data made a
+        # later flush drop the buffer. Wherever the write or its flush is
+        # interrupted, a later flush and close either commit all the data,
+        # or commit nothing.
         block_size = S3Core.MULTIPART_UPLOAD_MIN_PART_SIZE
         data = b"x" * (block_size - 5)
         extra = b"z" * 10
@@ -6471,13 +6473,16 @@ class TestAioS3StreamedFile:
                 # An interrupt ends the event loop, and the task that it hits.
                 interrupt(loop.run_until_complete, f.write(extra))
                 with contextlib.suppress(S3WriteStateError):
+                    if not f.closed:
+                        loop.run_until_complete(f.flush())
                     loop.run_until_complete(f.close())
                 assert objects.get("key") in (None, data, data + extra)
             finally:
                 loop.close()
                 fs._sync_fs.close()
 
-        assert interrupt_each_opcode(AioS3StreamedFile.flush, case) > 0
+        for target in (AioS3StreamedFile.write, AioS3StreamedFile.flush):
+            assert interrupt_each_opcode(target, case) > 0
 
     def test_write_waiting_for_part_ends_after_interrupted_abort(self):
         # GH-1638: an interrupt of the abort that a close without commit

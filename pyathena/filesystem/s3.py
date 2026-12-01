@@ -6975,6 +6975,10 @@ class S3File(AbstractBufferedFile):
     def write(self, data: bytes | bytearray | memoryview) -> int:
         """Write data to the buffer, uploading each full block as a part.
 
+        If the write fails or is interrupted after it added data to the
+        buffer, the file is closed without committing it, as after a failed
+        flush.
+
         Args:
             data: The bytes to write.
 
@@ -6983,8 +6987,9 @@ class S3File(AbstractBufferedFile):
 
         Raises:
             BaseException: The error of a request of the write that failed
-                since the last write, after which the file is closed without
-                committing it.
+                since the last write, or the error that stopped the write
+                after it added data to the buffer, after which the file is
+                closed without committing it.
             RuntimeError: In a forked child process of the process that
                 opened the file.
             S3WriteStateError: If the write was committed while the file
@@ -6995,14 +7000,26 @@ class S3File(AbstractBufferedFile):
                 was flushed with ``flush(force=True)`` and not committed.
         """
         self._check_process()
-        if self._session is not None and not self.closed:
-            try:
-                with self.fs._evicting_stale(S3Path(self.bucket, self.key)):
-                    self._session.check()
-            except BaseException:
+        if self._session is None or self.closed:
+            # fsspec raises ValueError.
+            return cast(int, super().write(data))
+        try:
+            with self.fs._evicting_stale(S3Path(self.bucket, self.key)):
+                self._session.check()
+        except BaseException:
+            self._close_without_commit()
+            raise
+        buffer = cast(BytesIO, self.buffer)
+        position = buffer.tell()
+        try:
+            written: int = super().write(data)
+        except BaseException:
+            if self.buffer is not buffer or buffer.tell() != position:
+                # Also for an interrupt after fsspec added the data to the
+                # buffer and before it counted the data, which the choice of
+                # an upload reads, as tell().
                 self._close_without_commit()
-                raise
-        written: int = super().write(data)
+            raise
         return written
 
     def _close_without_commit(self) -> None:

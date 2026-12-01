@@ -15227,8 +15227,10 @@ class TestS3File:
         # that the flush did not upload: a retried commit() completed the
         # upload without the buffered tail, or replaced an appended object
         # with the appended bytes only. An interrupt after a write submitted
-        # a part and before fsspec reset the buffer uploaded the data again.
-        # Wherever the flush is interrupted, a later commit either raises, or
+        # a part and before fsspec reset the buffer uploaded the data again,
+        # and one after a write added its data to the buffer and before
+        # fsspec counted it made a later flush drop the buffer. Wherever the
+        # write or the flush is interrupted, a later commit either raises, or
         # commits all the data.
         block_size = S3Core.MULTIPART_UPLOAD_MIN_PART_SIZE
         existing = b"e" * (block_size + 1) if operation == "append" else None
@@ -15262,6 +15264,8 @@ class TestS3File:
                 assert not interrupt.fired or interrupt.error is not None
                 raised = False
                 try:
+                    if operation == "write" and not file.closed:
+                        file.flush()
                     file.close()
                     file.commit()
                 except S3WriteStateError:
@@ -15276,6 +15280,7 @@ class TestS3File:
                 fs.close()
 
         for target in (
+            AbstractBufferedFile.write,
             AbstractBufferedFile.flush,
             AbstractBufferedFile.close,
             S3File._initiate_upload,
