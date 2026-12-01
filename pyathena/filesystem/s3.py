@@ -5694,7 +5694,7 @@ class S3File(AbstractBufferedFile):
         A file that is still open after an interrupt stopped :meth:`discard`
         once the write was discarded is closed without committing it: the
         discard runs again, logging a failure of the abort instead of raising
-        it, so that the upload is kept for a later :meth:`discard`.
+        it.
         """
         session = self._session
         if (
@@ -6277,8 +6277,7 @@ class S3File(AbstractBufferedFile):
 
         Args:
             log_abort_failure: Whether a failure of the abort is logged
-                instead of raised, with the upload kept for a later
-                :meth:`discard`. An interrupt is raised either way.
+                instead of raised; an interrupt is raised either way.
         """
         session = cast(_S3WriteSession, self._session)
         # Before the buffer is dropped, as in _close_without_commit().
