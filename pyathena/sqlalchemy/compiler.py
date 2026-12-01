@@ -1392,7 +1392,8 @@ class AthenaStatementCompiler(SQLCompiler):
         a closing parenthesis. A line comment at the end of the hint would turn
         that text into a comment. A hint whose last line contains ``--`` gets a
         line break, even when the ``--`` is not a comment, such as one in a
-        string literal; the line break does not change what the statement does.
+        string literal that the hint closes; a line break between tokens does
+        not change what the statement does.
 
         Args:
             hint: A FROM hint or a statement hint.
