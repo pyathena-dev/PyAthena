@@ -6310,7 +6310,8 @@ class S3File(AbstractBufferedFile):
         """Close the file, flushing any written data, and shut down its executor.
 
         A file whose write has been discarded, which an interrupt of
-        :meth:`discard` can leave open, is closed without committing it. In
+        :meth:`discard` can leave open, is closed without committing it, as
+        :meth:`discard` closes it. In
         a forked child process, a file that the parent opened is only
         marked closed: its data is neither flushed nor committed, and its
         upload is not aborted, since they belong to the parent. Called by
@@ -6334,8 +6335,9 @@ class S3File(AbstractBufferedFile):
         """Close the file in this thread, flushing any written data, and shut down its executor.
 
         A file that is still open after an interrupt stopped :meth:`discard`
-        once the write was discarded is closed without committing it, which
-        finishes the abort.
+        once the write was discarded is closed without committing it: the
+        discard runs again, logging a failure of the abort instead of raising
+        it, so that the upload is kept for a later :meth:`discard`.
         """
         session = self._session
         if (
@@ -6344,7 +6346,10 @@ class S3File(AbstractBufferedFile):
             and session.state
             in (S3WriteState.ABORTING, S3WriteState.ABORTED, S3WriteState.ABORT_FAILED)
         ):
-            self._close_without_commit()
+            # As discard(), which does not wait for the running parts again
+            # after an interrupt of the abort.
+            with session._logging_abort_failure():
+                self.discard()
             return
         try:
             super().close()
