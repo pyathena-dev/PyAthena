@@ -501,7 +501,7 @@ class AioS3FileSystem(AsyncFileSystem):
 
     async def _pipe_file(
         self,
-        path: str | os.PathLike[str],
+        path: str | os.PathLike[str] | S3Path,
         value: bytes | bytearray | memoryview,
         mode: str = "overwrite",
         **kwargs,

@@ -439,19 +439,8 @@ is paired in order with a list or tuple of destinations.
 protocol or a trailing slash needs to be a string. On Windows, `pathlib.Path` joins
 its parts with backslashes, so S3 paths need `PurePosixPath`.
 
-Paths are normalized as in fsspec, which drops a trailing slash (except the slashes
-that end a version ID, as described under Versioning), so `info`, `isfile`,
-and `open` treat `s3://YOUR_S3_BUCKET/dir/` as `s3://YOUR_S3_BUCKET/dir`: the object
-`dir` if it exists, and otherwise the directory `dir`. An object whose key ends in a
-slash, such as a folder marker, is therefore not a file for these methods. Opening
-`dir/` for reading reads the object `dir` or raises `FileNotFoundError`. Opening it for
-writing, `pipe`, `pipe_file`, and `put_file` write the object `dir`. A path with a
-`?versionId=` suffix keeps the slash and refers to the object. `find`, and `ls` of the directory, list the object as a file
-entry. `cp_file`, and `copy` and `mv` with lists of both sources and destinations, copy
-the object at the key as written, such as a folder marker `dir/`. `cat_file` uses the
-key as written. Without a `?versionId=` suffix, it reads
-such an object without a range, with a non-empty range of non-negative offsets, or with
-a negative `start` and no `end`, and raises `FileNotFoundError` for other ranges.
+A trailing slash names a key, a directory, or a destination directory, depending on
+the method, as described under Trailing slashes in Path addressing.
 
 A directory is named after its key prefix without the last slash. A key with an empty
 segment, such as `dir//x`, therefore lies in the directory `dir/`, which `ls` of `dir`
@@ -882,14 +871,33 @@ key as its `path`. Its `url()`, `metadata()`, `getxattr()` and `setxattr()` addr
 bucket, key and version, and a pickled copy of the file reopens its `path`, which names
 the version.
 
-### Bucket paths with a trailing double slash
+### Trailing slashes
 
-`s3://YOUR_S3_BUCKET//` names the key `/` for `cat_file()`, `rm_file()`, the source of
-`cp_file()` and a non-recursive `chmod()`, and the bucket for `info()` and the listings,
-such as `ls()` and `find()`, which remove trailing slashes. A recursive `chmod()` of it
-changes the ACLs of the objects that `find()` lists, including the key `/`, and not the
-ACL of the bucket. `touch()` and the destination of `cp_file()` write the key `/`,
-while `pipe_file()` and `put_file()` raise `ValueError`.
+What a trailing slash names depends on the method:
+
+| Methods | `s3://YOUR_S3_BUCKET/dir/` | `s3://YOUR_S3_BUCKET//` |
+| --- | --- | --- |
+| Single-object methods: `cat_file`, `get_file`, `pipe_file`, `put_file`, `rm_file`, `touch`, `cp_file` (source and destination), `sign`, `metadata`, `getxattr`, `setxattr`, `get_tags`, `put_tags`, `object_version_info`, `list_multipart_uploads`, and a non-recursive `chmod` | The key `dir/`, such as a folder marker | The key `/` |
+| Lookups and listings: `info`, `exists`, `isfile`, `isdir`, `size`, `checksum`, `created`, `modified`, `open`, `ls`, `find`, `walk`, `du`, `tree`, `mkdir`, and `rmdir` | `dir`: the object `dir` if it exists, and otherwise the directory `dir` | The bucket |
+| Batch methods: `cat`, `rm`, `copy`, `mv`, `get`, `put`, `pipe`, `expand_path`, `glob`, and a recursive `chmod` | As in fsspec: a source is `dir`, as for the lookups, and a destination of `copy`, `mv`, `get`, or `put` is the directory `dir` | The bucket |
+
+The lookups and listings normalize paths as fsspec does, dropping the trailing slashes
+(except the slashes that end a version ID, as described under Versioning). An object
+whose key ends in a slash, such as a folder marker, is therefore not a file for them:
+opening `dir/` for reading reads the object `dir` or raises `FileNotFoundError`, and
+opening it for writing, and `pipe`, write the object `dir`, while `pipe_file` and
+`put_file` write the object `dir/`. A path with a `?versionId=` suffix keeps the slash
+and refers to the object. `find`, and `ls` of the directory, list the object as a file
+entry, and `copy` and `mv` with lists of both sources and destinations copy it at its
+key as written. `cat_file` sizes a range that needs the size of the object, such as one
+with a negative `end`, by the key as written. `get_file` creates a local directory only
+when no object has the key as written and the path is a directory: `get_file` of `dir/`
+downloads a folder marker `dir/`.
+
+A recursive `chmod()` of `s3://YOUR_S3_BUCKET//` changes the ACLs of the objects that
+`find()` lists, including the key `/`, and not the ACL of the bucket. A version given
+with `s3://YOUR_S3_BUCKET//` is a version of the key `/` for the single-object methods,
+while `info()` raises `ValueError`, because a bucket has no versions.
 
 ## Bucket lifecycle
 

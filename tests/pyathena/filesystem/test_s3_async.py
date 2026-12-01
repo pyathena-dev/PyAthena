@@ -2590,9 +2590,7 @@ class TestAioS3FileSystem:
         ("path", "compression"),
         [
             ("s3://bucket/key", "gzip"),
-            # Inferred from the path without the trailing slash, as open()
-            # does.
-            ("s3://bucket/key.gz/", "infer"),
+            ("s3://bucket/key.gz", "infer"),
         ],
     )
     def test_transaction_pipe_file_compression(self, path, compression):
@@ -4673,7 +4671,7 @@ class TestAioS3FileSystem:
 
         assert fs._open.call_args_list == [
             mock.call(
-                "bucket/key",
+                S3Path("bucket", "key"),
                 open_mode,
                 autocommit=False,
                 block_size=S3Core.MULTIPART_UPLOAD_MIN_PART_SIZE,
@@ -4681,7 +4679,7 @@ class TestAioS3FileSystem:
                 s3_additional_kwargs={"StorageClass": "STANDARD_IA", "ContentType": "text/csv"},
             ),
             mock.call(
-                "bucket/key",
+                S3Path("bucket", "key"),
                 open_mode,
                 autocommit=False,
                 block_size=fs._sync_fs.default_block_size,
