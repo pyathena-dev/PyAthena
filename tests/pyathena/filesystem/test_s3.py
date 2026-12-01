@@ -132,6 +132,7 @@ class TestS3FileSystem:
         fs.max_workers = 4
         fs._request_pool = S3ThreadPool(fs.max_workers)
         fs.default_block_size = S3FileSystem.DEFAULT_BLOCK_SIZE
+        fs.default_cache_type = "bytes"
         fs.allow_bucket_creation = False
         fs.allow_bucket_deletion = False
         fs.s3_additional_kwargs = {}
@@ -13804,6 +13805,68 @@ class TestS3File:
             release.set()
             call_bounded(file.discard)
             fs.core.abort_multipart_upload.assert_called_once()
+        finally:
+            release.set()
+            shutdown_bounded(fs._request_pool)
+
+    @pytest.mark.parametrize("cleanup", ["with", "failed_put_file"])
+    def test_interrupted_abort_wait_is_not_repeated(self, cleanup, tmp_path):
+        # GH-1638: discard() and the cleanup of a failed write close the
+        # file before the abort waits for a running part. After an interrupt
+        # of that wait, the cleanup of the failed write shut its executor
+        # down waiting for the part, and so did the close of the closed file
+        # at the end of a with block: the interrupt was raised only once the
+        # part ended. Neither waits again.
+        fs = TestS3FileSystem._make_fs()
+        fs.core.create_multipart_upload = mock.MagicMock(
+            return_value=S3MultipartUpload({"Bucket": "bucket", "Key": "key", "UploadId": "id"})
+        )
+        fs.core.abort_multipart_upload = mock.MagicMock()
+        running = threading.Event()
+        release = threading.Event()
+        ended = threading.Event()
+        aborting = threading.Event()
+
+        def upload_part(part_number, **kwargs):
+            running.set()
+            release.wait(EVENT_TIMEOUT)
+            ended.set()
+            return S3MultipartUploadPart({"PartNumber": part_number, "ETag": '"e"'})
+
+        fs.core.upload_part = upload_part
+        abort = _S3WriteSession.abort
+
+        def observed_abort(session):
+            aborting.set()
+            abort(session)
+
+        class Failing(Callback):
+            def relative_update(self, inc=1):
+                raise OSError("callback failed")
+
+        block_size = S3Core.MULTIPART_UPLOAD_MIN_PART_SIZE
+        local = tmp_path / "local"
+        local.write_bytes(b"x" * (2 * block_size))
+
+        def write_and_clean_up():
+            if cleanup == "with":
+                with fs.open("s3://bucket/key", "wb", block_size=block_size) as file:
+                    file.write(b"x" * block_size)
+                    assert running.wait(EVENT_TIMEOUT)
+                    file.discard()
+            else:
+                fs.put_file(str(local), "s3://bucket/key", callback=Failing())
+
+        try:
+            with (
+                mock.patch.object(_S3WriteSession, "abort", observed_abort),
+                pytest.raises(KeyboardInterrupt),
+                # Once the abort, which waits for the running part, began.
+                sigint_when(aborting.is_set),
+            ):
+                write_and_clean_up()
+            # The part still runs.
+            assert not ended.is_set()
         finally:
             release.set()
             shutdown_bounded(fs._request_pool)
