@@ -13820,8 +13820,9 @@ class TestS3File:
     @pytest.mark.parametrize("during", ["write", "close"])
     def test_collected_end_of_write_during_operation_is_refused(self, operation, during):
         # GH-1638: a finalizer that commits, discards, or force-flushes the
-        # file during a collection that interrupted a flush or a commit of
-        # the file in the same thread raced that operation: a commit during
+        # file during a collection that interrupted a flush of a write, or
+        # the final flush of a close on 4.x, whose commit() does not close
+        # the file, in the same thread raced that operation: a commit during
         # the flush of a write completed the upload with the parts uploaded
         # so far. It raises, and the interrupted operation goes on.
         block_size = S3Core.MULTIPART_UPLOAD_MIN_PART_SIZE
@@ -13975,8 +13976,10 @@ class TestS3File:
                 Closer(f)
                 gc.collect()
                 release.set()
-                # The thread has tried to claim the close.
+                # The thread has tried to claim the close, which the
+                # fallback holds, so that it did not close the file.
                 assert thread_ended.wait(EVENT_TIMEOUT)
+                assert not f.closed
                 call_bounded(f.close)
         finally:
             release.set()
