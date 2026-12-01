@@ -34,6 +34,7 @@ from sqlalchemy import (
     select,
     table,
     text,
+    type_coerce,
     types,
     update,
 )
@@ -59,7 +60,7 @@ from pyathena.sqlalchemy.types import (
     AthenaTimestamp,
 )
 from tests import ENV
-from tests.pyathena.util import decorated, executed_sql, recording_engine
+from tests.pyathena.util import decorated, executed_sql, fetched_scalar, recording_engine
 
 # Bind parameter names from SQLAlchemy's DifficultParametersTest.
 DIFFICULT_PARAMETER_NAMES = [
@@ -263,6 +264,16 @@ class _NestedDecoratedDateTime(types.TypeDecorator):
     cache_ok = True
 
 
+class _DialectNumericFloat(types.TypeDecorator):
+    """A FLOAT whose Athena implementation is a scale-0 NUMERIC."""
+
+    impl = Float
+    cache_ok = True
+
+    def load_dialect_impl(self, dialect):
+        return dialect.type_descriptor(Numeric(10, 0))
+
+
 class TestAthenaStatementCompiler:
     """Test cases for Athena statement compiler functionality."""
 
@@ -414,6 +425,49 @@ class TestAthenaStatementCompiler:
                 literal_column("5.52", type_=Float()) / literal_column("2.4", type_=Float()),
                 "SELECT CAST(5.52 AS DOUBLE) / CAST(2.4 AS DOUBLE) AS anon_1",
             ),
+            # A TypeDecorator operand divides as its impl type.
+            (
+                literal_column("15", type_=Integer())
+                / literal_column("2.4", type_=decorated(decorated(Float()))),
+                "SELECT CAST(15 AS DOUBLE) / CAST(2.4 AS DOUBLE) AS anon_1",
+            ),
+            (
+                literal_column("15", type_=decorated(Integer()))
+                / literal_column("10", type_=Integer()),
+                "SELECT 15 / CAST(10 AS DOUBLE) AS anon_1",
+            ),
+            (
+                literal_column("5.52", type_=decorated(Numeric(10, 2)))
+                / literal_column("2", type_=Integer()),
+                "SELECT CAST(5.52 AS DECIMAL(38, 2)) / 2 AS anon_1",
+            ),
+            (
+                # SQLAlchemy 2.1 types the product as the TypeDecorator, 2.0 as FLOAT.
+                (column("x", type_=decorated(Float())) * column("y", type_=Integer()))
+                / column("z", type_=Integer()),
+                "SELECT CAST((x * y) AS DOUBLE) / CAST(z AS DOUBLE) AS anon_1",
+            ),
+            (
+                # Neither a variant of the impl nor load_dialect_impl() is read.
+                literal_column("5", type_=Integer())
+                / literal_column(
+                    "2", type_=decorated(Float().with_variant(Numeric(10, 0), "awsathena"))
+                ),
+                "SELECT CAST(5 AS DOUBLE) / CAST(2 AS DOUBLE) AS anon_1",
+            ),
+            (
+                literal_column("5", type_=Integer())
+                / literal_column("2", type_=_DialectNumericFloat()),
+                "SELECT CAST(5 AS DOUBLE) / CAST(2 AS DOUBLE) AS anon_1",
+            ),
+            (
+                # The statement cache key does not include a variant, so it is not read.
+                literal_column(
+                    "5.52", type_=decorated(Float()).with_variant(Integer(), "awsathena")
+                )
+                / literal_column("2", type_=Integer()),
+                "SELECT CAST(5.52 AS DOUBLE) / CAST(2 AS DOUBLE) AS anon_1",
+            ),
         ],
     )
     def test_visit_truediv_binary(self, expression, expected):
@@ -430,6 +484,17 @@ class TestAthenaStatementCompiler:
         assert executed_sql(statement) == (
             "SELECT CAST(5.52 AS DECIMAL(38, 2)) / DECIMAL '1.2345' AS anon_1"
         )
+
+    def test_visit_truediv_binary_double_quotient_in_array(self):
+        # The documented way to give an INTEGER quotient, which SQLAlchemy types
+        # NUMERIC, the DOUBLE type that Athena computes.
+        quotient = column("i", type_=Integer()) / column("j", type_=Integer())
+        double = func.array_agg(type_coerce(quotient, types.Double()))
+        sql = executed_sql(select(double.concat([0.25])))
+        assert "array_agg(i / CAST(j AS DOUBLE)) || CAST(ARRAY[0.25] AS ARRAY(DOUBLE))" in sql
+        (element,) = fetched_scalar(select(double), '{"_pyathena_array":["0.125"]}')
+        assert type(element) is float
+        assert element == 0.125
 
     def _compile_sql(self, expression):
         return str(expression.compile(dialect=self.dialect, compile_kwargs={"literal_binds": True}))

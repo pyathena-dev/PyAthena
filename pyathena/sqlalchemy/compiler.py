@@ -1117,6 +1117,7 @@ class AthenaStatementCompiler(SQLCompiler):
         ``DECIMAL(38, scale)`` with its own scale, since Athena reads a decimal
         literal as DOUBLE; the widest precision keeps the cast from overflowing.
         An INTEGER divisor of an INTEGER dividend is made DOUBLE.
+        A ``TypeDecorator`` operand is classified by its declared ``impl`` type.
 
         Args:
             binary: The division expression.
@@ -1126,8 +1127,8 @@ class AthenaStatementCompiler(SQLCompiler):
         Returns:
             The division SQL.
         """
-        left_type = binary.left.type
-        right_type = binary.right.type
+        left_type = self._division_operand_type(binary.left)
+        right_type = self._division_operand_type(binary.right)
 
         if isinstance(left_type, types.Float) or isinstance(right_type, types.Float):
             division_type: TypeEngine[Any] = types.DOUBLE()
@@ -1139,9 +1140,9 @@ class AthenaStatementCompiler(SQLCompiler):
 
         if isinstance(left_type, types.Numeric) or isinstance(right_type, types.Numeric):
             return (
-                self.process(self._cast_decimal_literal_column(binary.left), **kw)
+                self.process(self._cast_decimal_literal_column(binary.left, left_type), **kw)
                 + " / "
-                + self.process(self._cast_decimal_literal_column(binary.right), **kw)
+                + self.process(self._cast_decimal_literal_column(binary.right, right_type), **kw)
             )
 
         if isinstance(left_type, types.Integer) and isinstance(right_type, types.Integer):
@@ -1153,7 +1154,25 @@ class AthenaStatementCompiler(SQLCompiler):
 
         return super().visit_truediv_binary(binary, operator, **kw)
 
-    def _cast_decimal_literal_column(self, operand):
+    def _division_operand_type(self, operand):
+        """Return the type that classifies an operand of a division.
+
+        A ``TypeDecorator`` is read as its declared ``impl``, without
+        ``load_dialect_impl()``. A ``with_variant()`` type is read as its base type,
+        since the statement cache key does not include the variants.
+
+        Args:
+            operand: An operand of a division.
+
+        Returns:
+            The operand type, with any ``TypeDecorator`` replaced by its ``impl`` type.
+        """
+        type_ = operand.type
+        while isinstance(type_, types.TypeDecorator):
+            type_ = type_.impl_instance
+        return type_
+
+    def _cast_decimal_literal_column(self, operand, operand_type):
         """Cast a ``literal_column()`` typed DECIMAL with a precision to ``DECIMAL(38, scale)``.
 
         Athena reads a decimal literal such as ``5.52`` as DOUBLE, so a literal column
@@ -1161,12 +1180,13 @@ class AthenaStatementCompiler(SQLCompiler):
         the cast from overflowing.
 
         Args:
-            operand: An operand of an arithmetic expression.
+            operand: An operand of a division.
+            operand_type: The type that classifies the operand, from
+                ``_division_operand_type()``.
 
         Returns:
             The cast operand, or the operand itself if it is not such a literal column.
         """
-        operand_type = operand.type
         if (
             isinstance(operand, ColumnClause)
             and operand.is_literal

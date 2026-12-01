@@ -868,9 +868,14 @@ The `/` operator performs true division.
 | A `Float` operand | `CAST(a AS DOUBLE) / CAST(b AS DOUBLE)` |
 | Otherwise, a `Numeric` operand | `a / b`, with each `literal_column()` typed `Numeric(p, s)` or `DECIMAL(p, s)` cast to `DECIMAL(38, s)` |
 
+An operand of a `TypeDecorator` divides as its declared `impl` type, and an operand of a type made with `with_variant()` as the type that `with_variant()` was called on.
+
 In a `Numeric` division, Athena types the operands.
 Columns, expressions, aggregates, and `cast()` keep their Athena types, and a bind parameter takes its type from its value, such as `DECIMAL '1.2345'` for a `Decimal`.
 Athena reads a decimal literal such as `5.52` as `DOUBLE`, so a `literal_column()` with a precision is cast, and `literal_column("5.52", Numeric())`, without a precision, divides as `DOUBLE`.
+The cast gives the DECIMAL type, not the digits of the text: Athena converts the `DOUBLE` value, which keeps about 15 to 17 significant digits.
+For example, `literal_column("5.02797279921331664759", Numeric(22, 20)) / literal_column("0.71828182845904523537", Numeric(22, 20))` returns `7.00000000000000083533`, not `7`.
+To keep every digit, bind a `Decimal`, which is written as a DECIMAL literal, or write a DECIMAL literal in the text, such as `literal_column("DECIMAL '5.02797279921331664759'", Numeric(22, 20))`.
 A quotient of two DECIMAL operands has the larger scale of the two, and a quotient of two operands with scale 0, such as `DECIMAL '5' / DECIMAL '2'`, is rounded to an integer.
 A `Numeric` type that is not in the SQL, such as one given by `type_coerce()` or a column type that differs from the table's Athena type, leaves the operands to Athena, so two integer operands divide as integers.
 Use `cast()` on an operand to divide with its precision and scale, and on the quotient to get a given result type:
@@ -880,6 +885,20 @@ from sqlalchemy import Numeric, cast, select
 
 statement = select(cast(orders.c.quantity, Numeric(10, 2)) / orders.c.boxes)
 statement = select(cast(orders.c.amount / orders.c.boxes, Numeric(10, 2)))
+```
+
+SQLAlchemy gives a quotient its own type when the expression is built, which can differ from the type that Athena computes.
+For example, SQLAlchemy types `Integer / Integer` as `Numeric()`, and a `DECIMAL(10, 2)` column, such as a reflected decimal column, divided by a `Float` as `DECIMAL()`, while Athena computes both quotients as `DOUBLE`.
+SQLAlchemy 2.1 also types `Numeric(10, 2) / Float()` as `Numeric(10, 2)`, where SQLAlchemy 2.0 types it as `Float()`.
+The quotient type applies to an ARRAY built from the quotient, such as with `func.array_agg()`, and to a list concatenated to that ARRAY with `concat()`.
+A `Numeric` type with the default `asdecimal` returns the elements as `Decimal` and casts the list to an ARRAY of its DECIMAL type, which rounds `0.255` to `0.26` for `Numeric(10, 2)`, or raises `CompileError` if the type has no precision.
+Use `type_coerce()` with the type that Athena computes, such as `Double` for a `DOUBLE` quotient:
+
+```python
+from sqlalchemy import Double, func, select, type_coerce
+
+quotient = type_coerce(orders.c.quantity / orders.c.boxes, Double())
+statement = select(func.array_agg(quotient).concat([0.25]))
 ```
 
 ## Bulk inserts
