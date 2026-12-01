@@ -7632,11 +7632,13 @@ class TestS3FileSystem:
         fs.close()
 
     @forking
-    def test_file_inherited_across_fork(self):
+    @pytest.mark.parametrize("cleanup", ["close", "close_without_commit"])
+    def test_file_inherited_across_fork(self, cleanup):
         # GH-1332: in a forked child, a file that the parent opened raises on
         # use, and closing it, also at garbage collection, only marks it
         # closed, without uploading or aborting anything: the upload belongs
-        # to the parent.
+        # to the parent. GH-1628: each close runs on a handle of its own, so
+        # that neither hides a regression of the other.
         fs = self._make_fs()
         fs.default_cache_type = "bytes"
         requests = self._record_requests(fs)
@@ -7650,9 +7652,11 @@ class TestS3FileSystem:
                 with pytest.raises(RuntimeError, match="parent of this forked process"):
                     use()
             sent = len(requests)
-            # As after a failed write, such as in a callback of put_file().
-            f._close_without_commit()
-            f.close()
+            if cleanup == "close":
+                f.close()
+            else:
+                # As after a failed write, such as in a callback of put_file().
+                f._close_without_commit()
             return f.closed and len(requests) == sent
 
         try:
@@ -13647,7 +13651,8 @@ class TestS3File:
         assert [c.args[0] for c in fs.core.call.call_args_list] == [
             S3_CLIENT.abort_multipart_upload
         ] * (len(data) >= 4)
-        with pytest.raises(ValueError, match="not in write mode"):
+        # The type is the contract; the message is fsspec's.
+        with pytest.raises(ValueError):  # noqa: PT011
             file.write(b"y")
 
     def test_discard_open_file_abort_retry(self):
