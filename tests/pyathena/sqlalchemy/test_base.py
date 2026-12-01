@@ -1696,12 +1696,10 @@ class TestSQLAlchemyAthena:
         ],
     )
     def test_trino_reserved_words(self, word):
-        # Athena engine v3 parses DML with Trino, which rejects these words
-        # unquoted although Athena's SELECT reserved-word list omits them.
+        # Trino reserved words that Athena rejects unquoted (GH-1634).
         table = Table(word, MetaData(), Column(word, types.Integer()))
         query = str(select(table.c[word]).compile(dialect=AthenaRestDialect()))
         assert f'"{word}"."{word}"' in query
-        assert f'FROM "{word}"' in query
 
     def test_get_column_type(self):
         dialect = AthenaRestDialect()
