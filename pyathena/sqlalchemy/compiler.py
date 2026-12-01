@@ -28,6 +28,7 @@ from sqlalchemy.sql.elements import (
     _label_reference,
     _textual_label_reference,
 )
+from sqlalchemy.sql.functions import FunctionAsBinary
 from sqlalchemy.sql.schema import Column
 from sqlalchemy.sql.selectable import (
     CompoundSelect,
@@ -794,6 +795,18 @@ class AthenaStatementCompiler(SQLCompiler):
         if array_type is not None:
             variable = self._array_lambda_name(binary)
             predicate = binary._clone()
+            if isinstance(predicate, FunctionAsBinary):
+                # The left and right of a function used as a comparison are
+                # entries of the function's argument list, which the clone
+                # shares with the caller's expression. Copy the list, not the
+                # arguments, so that setting them leaves the caller's function
+                # as it was, and drop the argument list that an annotated
+                # function memoizes.
+                sql_function = predicate.sql_function
+                predicate.sql_function = visitors.cloned_traverse(
+                    sql_function, {"stop_on": set(sql_function.clauses)}, {}
+                )
+                predicate.sql_function._reset_memoizations()
             item_type = _ArrayTypeInspector.item_type(array_type)
             if aggregate_on_left:
                 predicate.left = Column(variable, item_type)

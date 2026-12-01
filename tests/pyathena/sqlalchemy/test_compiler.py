@@ -41,6 +41,7 @@ from sqlalchemy import (
 from sqlalchemy import schema as sa_schema
 from sqlalchemy.engine.url import make_url
 from sqlalchemy.ext.compiler import compiles
+from sqlalchemy.ext.hybrid import hybrid_property
 from sqlalchemy.orm import aliased, declarative_base
 from sqlalchemy.sql import ddl as sql_ddl
 from sqlalchemy.sql import literal, literal_column, operators, quoted_name
@@ -433,6 +434,42 @@ class TestAthenaStatementCompiler:
         # has no statement of its own.
         compiler = self.dialect.ddl_compiler(self.dialect, None).sql_compiler
         return compiler.process(expression, literal_binds=True)
+
+    @pytest.mark.parametrize("orm", [False, True], ids=["function", "orm_hybrid_expression"])
+    def test_array_quantified_function_comparison_compiles_again(self, orm):
+        # Compiling leaves the caller's function as it was, also for the
+        # annotated function of an ORM hybrid expression.
+        if orm:
+            base = declarative_base()
+
+            class Person(base):
+                __tablename__ = "people"
+                id = Column(Integer, primary_key=True)
+                name = Column(String)
+                words = Column(AthenaArray(String))
+
+                @hybrid_property
+                def starts_with_word(self):
+                    return None
+
+                @starts_with_word.inplace.expression
+                @classmethod
+                def _starts_with_word(cls):
+                    return func.starts_with(cls.name, any_(cls.words))
+
+            comparison = Person.starts_with_word.expression.as_comparison(1, 2)
+            prefix = "people."
+        else:
+            words = column("words", AthenaArray(String))
+            comparison = func.starts_with(column("name", String), any_(words)).as_comparison(1, 2)
+            prefix = ""
+        expected = (
+            f"any_match(({prefix}words), _pyathena_element_0 -> "
+            f"starts_with({prefix}name, _pyathena_element_0))"
+        )
+        assert self._compile_sql(comparison) == expected
+        assert self._compile_sql(comparison) == expected
+        assert self._compile_sql(comparison.right) == f"ANY ({prefix}words)"
 
     @pytest.mark.parametrize(("aggregate", "function"), [(any_, "any_match"), (all_, "all_match")])
     @pytest.mark.parametrize(
