@@ -1094,6 +1094,7 @@ class TestAthenaStatementCompiler:
         # A mock that isinstance() takes for a str is not read as a hint.
         hint = MagicMock(spec=str)
         hint.upper.side_effect = AssertionError("the hint was read")
+        hint.rpartition.side_effect = AssertionError("the hint was read")
         alias = Table("events", MetaData(), Column("id", Integer)).alias("a")
         statement = update(alias).values(id=1).with_hint(hint)
         assert self._compile_sql(statement).startswith("UPDATE events AS a ")
@@ -1169,8 +1170,8 @@ class TestAthenaStatementCompiler:
         [
             (
                 "two_froms",
-                "FOR VERSION AS OF 1 -- audit",
-                "SELECT count(*) AS count_1 \nFROM events FOR VERSION AS OF 1 -- audit\n, other",
+                "FOR VERSION AS OF 1\n-- audit",
+                "SELECT count(*) AS count_1 \nFROM events FOR VERSION AS OF 1\n-- audit\n, other",
             ),
             (
                 "join",
