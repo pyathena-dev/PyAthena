@@ -37,6 +37,7 @@ from sqlalchemy import (
     update,
 )
 from sqlalchemy import schema as sa_schema
+from sqlalchemy import values as sql_values
 from sqlalchemy.engine.url import URL, make_url
 from sqlalchemy.ext.compiler import compiles
 from sqlalchemy.orm import aliased, declarative_base
@@ -407,6 +408,7 @@ class TestAthenaStatementCompiler:
         ("operand", "expected"),
         [
             (select(column("y", Integer)).scalar_subquery(), "(SELECT y)"),
+            (sql_values(column("n", Integer)).data([(7,)]).scalar_values(), "(VALUES (7))"),
             (func.max(column("id", Integer)), "max(id)"),
             (func.abs(column("x", Integer)) + 1, "abs(x) + 1"),
             (
