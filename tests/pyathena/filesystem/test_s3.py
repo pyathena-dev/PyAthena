@@ -11599,12 +11599,13 @@ class TestS3File:
         interrupted = []
 
         def interrupted_setter(file, value):
-            if value and not interrupted:
+            # Only for this file, not for one that a finalizer closes.
+            if value and file is target and not interrupted:
                 interrupted.append(file)
                 raise KeyboardInterrupt
             closed.fset(file, value)
 
-        file = S3File(
+        file = target = S3File(
             fs,
             "s3://bucket/key",
             "wb",
