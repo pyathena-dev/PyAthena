@@ -315,10 +315,13 @@ of the file is not committed, and its multipart upload is aborted.
 finalizer, closes the file in the same way, in a new thread that starts once the
 collection has ended, and returns before the file is closed. A later `close()`,
 `commit()`, or `discard()` of the file waits for that close to end, and starts it if an
-interrupt kept it from starting. A `close()` during a collection that interrupted a
+interrupt kept it from starting. One in another thread also starts it once it is still
+not started after a second, so a collection whose finalizers take longer than that can
+see the file closed before it ends. A `close()` during a collection that interrupted a
 flush, commit, or discard of the file in the same thread is left to that operation
 instead, and the file stays open if the operation leaves it open, until it is closed or
-finalized; a `commit()`, `discard()`, or `flush(force=True)` then raises `RuntimeError`. During a collection
+finalized; a `commit()`, `discard()`, or `flush(force=True)` then raises `RuntimeError`.
+During a collection
 or in a thread of an `S3ThreadPool`, `close()` returns without waiting instead, and
 `commit()` and `discard()` raise `RuntimeError`. If no thread could be started for that
 close, a later `close()`, `commit()`, or `discard()` of the file elsewhere closes it

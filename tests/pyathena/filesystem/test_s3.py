@@ -15363,11 +15363,14 @@ class TestS3File:
             release.set()
             shutdown_bounded(fs._request_pool)
 
-    def test_collected_commit_during_flush_is_refused(self):
-        # GH-1638: a finalizer that commits the file during a collection that
-        # interrupted a flush of the file in the same thread completed the
-        # upload with the parts uploaded so far, as the close of the commit
-        # was left to the flush. It raises, and the flush goes on.
+    @pytest.mark.parametrize("operation", ["commit", "discard", "force_flush"])
+    @pytest.mark.parametrize("during", ["write", "commit"])
+    def test_collected_end_of_write_during_operation_is_refused(self, operation, during):
+        # GH-1638: a finalizer that commits, discards, or force-flushes the
+        # file during a collection that interrupted a flush or a commit of
+        # the file in the same thread raced that operation: a commit during
+        # the flush of a write completed the upload with the parts uploaded
+        # so far. It raises, and the interrupted operation goes on.
         block_size = S3Core.MULTIPART_UPLOAD_MIN_PART_SIZE
         fs = S3FileSystem(
             key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
@@ -15375,14 +15378,17 @@ class TestS3File:
         objects, _ = store_s3_objects(fs)
         refused = []
 
-        class Committer:
+        class Ender:
             def __init__(self, file):
                 self.file = file
                 self.cycle = self
 
             def __del__(self):
                 try:
-                    self.file.commit()
+                    if operation == "force_flush":
+                        self.file.flush(force=True)
+                    else:
+                        getattr(self.file, operation)()
                 except RuntimeError as e:
                     refused.append(e)
 
@@ -15400,16 +15406,22 @@ class TestS3File:
         try:
             file = S3File(fs, "s3://bucket/key", "wb", block_size=block_size, autocommit=False)
             file.write(b"x" * block_size)
-            Committer(file)
+            Ender(file)
             with mock.patch.object(S3WriteSession, "submit_part", collect_and_submit_part):
-                file.write(b"y" * block_size)
-            file.write(b"z" * 3)
-            file.commit()
+                if during == "write":
+                    file.write(b"y" * block_size)
+                    file.write(b"z" * 3)
+                    file.commit()
+                else:
+                    # The final flush of the commit submits part 2.
+                    file.write(b"y" * 3)
+                    file.commit()
         finally:
             gc.enable()
             fs.close()
         assert len(refused) == 1
-        assert objects["key"] == b"x" * block_size + b"y" * block_size + b"z" * 3
+        tail = b"y" * block_size + b"z" * 3 if during == "write" else b"y" * 3
+        assert objects["key"] == b"x" * block_size + tail
 
     @pytest.mark.usefixtures("handed_over_closes_end")
     def test_collected_commit_of_idle_file_is_handed_over(self):
@@ -15441,6 +15453,8 @@ class TestS3File:
             file.write(b"y" * 3)
             Committer(file)
             gc.collect()
+            # The handed-over close ends without committing the file.
+            poll_until(lambda: file.closed, "the handed-over close did not end")
             assert "key" not in objects
             file.commit()
         finally:
@@ -15449,11 +15463,13 @@ class TestS3File:
         assert len(refused) == 1
         assert objects["key"] == b"x" * block_size + b"y" * 3
 
-    def test_put_file_interrupted_after_its_final_flush_stays_committable(self, tmp_path):
-        # GH-1638: put_file() closes the file without committing it when the
-        # write raises, but not after the final flush of the close ended: the
-        # write is then complete, and the transaction commits it, instead of
-        # aborting the upload, whose abort would wait for the parts again.
+    def test_put_file_interrupted_after_its_close_stays_committable(self, tmp_path):
+        # GH-1638: put_file() closes the file without committing it for an
+        # interrupt on entry to its write, but not after the close of the
+        # file ended, as when an interrupt stops the wait for the parts
+        # after it: the write is complete, and the transaction commits it,
+        # instead of aborting the upload, whose abort would wait for the
+        # parts again.
         local = tmp_path / "local"
         local.write_bytes(b"data")
         fs = S3FileSystem(
@@ -15489,6 +15505,7 @@ class TestS3File:
         fs = self._make_append_fs(b"")
         start_new_thread = _thread.start_new_thread
         release = threading.Event()
+        thread_ended = threading.Event()
 
         def start_and_raise(function, args):
             if not isinstance(getattr(function, "__self__", None), contextvars.Context):
@@ -15497,7 +15514,10 @@ class TestS3File:
             def run_once_released(*args):
                 # After the fallback has claimed the close.
                 assert release.wait(EVENT_TIMEOUT)
-                function(*args)
+                try:
+                    function(*args)
+                finally:
+                    thread_ended.set()
 
             start_new_thread(run_once_released, args)
             raise MemoryError
@@ -15541,15 +15561,47 @@ class TestS3File:
                 Closer(f)
                 gc.collect()
                 release.set()
-                call_bounded(f.close)
                 # The thread has tried to claim the close.
-                poll_until(lambda: f.closed, "the file was not closed")
-                time.sleep(0.2)
+                assert thread_ended.wait(EVENT_TIMEOUT)
+                call_bounded(f.close)
         finally:
             release.set()
             gc.enable()
             shutdown_bounded(fs._request_pool)
         assert len(runs) == 1
+
+    def test_put_file_closed_by_its_callback_commits_nothing(self, tmp_path):
+        # GH-1638: a progress callback that closes the destination after the
+        # first block, inside a transaction, makes the next write raise. The
+        # transfer closes the file without committing it, so that the
+        # transaction does not publish the first block.
+        block_size = S3Core.MULTIPART_UPLOAD_MIN_PART_SIZE
+        local = tmp_path / "local"
+        local.write_bytes(b"x" * (2 * block_size))
+        fs = S3FileSystem(
+            key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
+        )
+        objects, _ = store_s3_objects(fs, {"key": b"old"})
+
+        class ClosingDestination(Callback):
+            def relative_update(self, inc=1):
+                fs.transaction.files[-1].close()
+
+        def put_in_transaction():
+            with fs.transaction, contextlib.suppress(ValueError):
+                fs.put_file(
+                    str(local),
+                    "s3://bucket/key",
+                    callback=ClosingDestination(),
+                    block_size=block_size,
+                )
+
+        try:
+            with pytest.raises(S3WriteStateError):
+                put_in_transaction()
+        finally:
+            fs.close()
+        assert objects["key"] == b"old"
 
     def test_interrupted_put_file_in_transaction_commits_nothing(self, tmp_path):
         # GH-1638: put_file() adds the remote file to the transaction before

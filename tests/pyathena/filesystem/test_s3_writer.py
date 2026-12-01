@@ -801,8 +801,9 @@ class TestS3WriteSession:
             assert session.ready().result(EVENT_TIMEOUT) is None
             if interrupter.fired and requests.parts:
                 # The part was sent although submit_part() raised.
-                with pytest.raises(BaseException):  # noqa: B017, PT011
+                with pytest.raises(S3WriteStateError):
                     session.commit()
+                assert requests.completed == []
 
         with S3ThreadPool(max_workers=1) as executor:
             assert (
