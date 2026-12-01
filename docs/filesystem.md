@@ -891,10 +891,11 @@ and refers to the object. `find`, and `ls` of the directory, list the object as 
 entry, and `copy`, `mv`, and `get` with lists of both sources and destinations copy or
 download it at its key as written, as `cp_file` and `get_file` do:
 `get(["s3://YOUR_S3_BUCKET/dir/"], ["out"])` downloads the folder marker `dir/`, and
-`get(["s3://YOUR_S3_BUCKET/dir"], ["out"])` the object `dir`. `cat_file` sizes a range that needs the size of the object, such as one
-with a negative `end`, by the key as written. `get_file` creates a local directory only
-when no object has the key as written and the path is a directory: `get_file` of `dir/`
-downloads a folder marker `dir/`.
+`get(["s3://YOUR_S3_BUCKET/dir"], ["out"])` the object `dir`. `cat_file` sizes a range
+that needs the size of the object, such as one with a negative `end`, by the key as
+written. `get_file` creates a local directory only when no object has the key as
+written and the path is a directory: `get_file` of `dir/` downloads a folder marker
+`dir/`.
 
 A recursive `chmod()` of `s3://YOUR_S3_BUCKET//` changes the ACLs of the objects that
 `find()` lists, including the key `/`, and not the ACL of the bucket. With a `version_id`
