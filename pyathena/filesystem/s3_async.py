@@ -1360,8 +1360,6 @@ class AioS3FileSystem(AsyncFileSystem):
                 request.
         """
         limit = self._sync_fs._batch_limit(batch_size)
-        # A single path as given, with its protocol, as fsspec's _pipe()
-        # passes it.
         items, _ = self._sync_fs._pipe_items(path, value)
         concurrency = min(limit, len(items))
         pipe_kwargs = self._sync_fs._batch_kwargs(concurrency, kwargs)

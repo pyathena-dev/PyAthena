@@ -3422,9 +3422,9 @@ class TestAioS3FileSystem:
     @pytest.mark.asyncio
     async def test_transfer_arguments_reach_the_calls(self, tmp_path):
         # GH-1456: keyword arguments of _put() named as the internal
-        # arguments of its batch reach each upload, and _pipe() passes a
-        # single path to _pipe_file() as it is given, as fsspec's _pipe()
-        # does.
+        # arguments of its batch reach each upload. GH-1511: _pipe() passes a
+        # single path to _pipe_file() without the protocol, as it passes the
+        # paths of a mapping and as S3FileSystem.pipe() passes it.
         fs = AioS3FileSystem(client=mock_client(), skip_instance_cache=True)
         calls = []
 
@@ -3441,7 +3441,7 @@ class TestAioS3FileSystem:
         await fs._pipe("s3://bucket/b", b"b")
         assert calls[0]["limit"] == 1
         assert calls[0]["pairs"] == "x"
-        assert calls[1] == "s3://bucket/b"
+        assert calls[1] == "bucket/b"
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
@@ -4216,6 +4216,21 @@ class TestAioS3FileSystem:
 
         await fs._pipe(target, b"x")
         assert store == {"key"}
+
+    @pytest.mark.asyncio
+    async def test_pipe_single_path_trailing_slash(self):
+        # GH-1511: _pipe() of a single path names its destination as fsspec
+        # does, without the trailing slash, as S3FileSystem.pipe() does,
+        # while _pipe_file() writes the key as written.
+        fs = AioS3FileSystem(
+            key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
+        )
+        store, _ = serve_s3_keys(fs._sync_fs, set())
+
+        await fs._pipe("s3://bucket/dir/", b"x")
+        assert store == {"dir"}
+        await fs._pipe_file("s3://bucket/dir/", b"x")
+        assert store == {"dir", "dir/"}
 
     @pytest.mark.asyncio
     async def test_put_checks_directories_in_thread(self, tmp_path):

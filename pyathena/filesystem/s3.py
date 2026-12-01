@@ -4224,7 +4224,7 @@ class S3FileSystem(AbstractFileSystem):
         call_kwargs = self._batch_kwargs(concurrency, kwargs)
         if not mapping:
             # A single path, which is written without a batch.
-            self.pipe_file(self._strip_protocol(items[0][0]), value, **call_kwargs)
+            self.pipe_file(items[0][0], value, **call_kwargs)
             return
         if not items:
             return
@@ -4250,9 +4250,10 @@ class S3FileSystem(AbstractFileSystem):
             value: The value of a single path.
 
         Returns:
-            The paths and their values, those of a mapping without the
-            protocol and a single path as a string as it is given; and
-            whether ``path`` is a mapping.
+            The paths and their values, without the protocol and the
+            trailing slashes, as ``pipe()`` names its destinations, unlike
+            ``pipe_file()``, which writes the key as written; and whether
+            ``path`` is a mapping.
 
         Raises:
             ValueError: If ``path`` is neither a path nor a mapping, or two
@@ -4262,7 +4263,7 @@ class S3FileSystem(AbstractFileSystem):
             path = stringify_path(path)
             if not isinstance(path, str):
                 raise ValueError("path must be a str or a mapping")
-            return [(path, value)], False
+            return [(self._strip_protocol(path), value)], False
         items = [(self._strip_protocol(k), v) for k, v in path.items()]
         if len({k for k, _ in items}) != len(items):
             raise ValueError("Cannot pipe several values to the same destination.")
