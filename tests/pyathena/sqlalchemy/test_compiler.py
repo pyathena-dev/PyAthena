@@ -29,6 +29,7 @@ from sqlalchemy import (
     create_engine,
     exc,
     func,
+    over,
     select,
     table,
     text,
@@ -42,6 +43,7 @@ from sqlalchemy.orm import aliased, declarative_base
 from sqlalchemy.sql import literal, literal_column, operators
 from sqlalchemy.sql.compiler import FROM_LINTING, SQLCompiler
 from sqlalchemy.sql.ddl import CreateTable, DropTable
+from sqlalchemy.sql.elements import BinaryExpression
 
 from pyathena.formatter import DefaultParameterFormatter
 from pyathena.sqlalchemy.base import AthenaDialect
@@ -414,17 +416,36 @@ class TestAthenaStatementCompiler:
                 "row_number() OVER (ORDER BY id)",
             ),
             (func.abs(column("x", Integer)), "abs(x)"),
+            (
+                over(literal_column("row_number()"), order_by=column("id", Integer)),
+                "row_number() OVER (ORDER BY id)",
+            ),
         ],
     )
-    def test_array_quantified_operand_outside_lambda(self, operand, expected):
+    @pytest.mark.parametrize(
+        ("quantifier_on_left", "body"),
+        [
+            (False, "_pyathena_element_1 < _pyathena_element_0"),
+            (True, "_pyathena_element_0 < _pyathena_element_1"),
+        ],
+    )
+    def test_array_quantified_operand_outside_lambda(
+        self, operand, expected, quantifier_on_left, body
+    ):
         # Athena rejects a lambda that contains a subquery, an aggregate, or a
         # window function.
         items = column("items", AthenaArray(Integer))
-        sql = self._compile_sql(operand < all_(items))
+        if quantifier_on_left:
+            # SQLAlchemy operators put the quantifier on the right; a directly
+            # built comparison can keep it on the left.
+            comparison = BinaryExpression(all_(items), operand, operators.lt)
+        else:
+            comparison = operand < all_(items)
+        sql = self._compile_sql(comparison)
         assert sql == (
             f"zip_with(ARRAY[{expected}], ARRAY[(items)], "
             "(_pyathena_element_1, _pyathena_element_2) -> all_match(_pyathena_element_2, "
-            "_pyathena_element_0 -> _pyathena_element_1 < _pyathena_element_0))[1]"
+            f"_pyathena_element_0 -> {body}))[1]"
         )
 
     @pytest.mark.parametrize(("aggregate", "function"), [(any_, "any_match"), (all_, "all_match")])

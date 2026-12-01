@@ -23,6 +23,7 @@ from sqlalchemy.sql.elements import (
     CollectionAggregate,
     ColumnClause,
     Null,
+    Over,
     Slice,
     TextClause,
     UnaryExpression,
@@ -822,12 +823,13 @@ class AthenaStatementCompiler(SQLCompiler):
                     )
             function = "any_match" if aggregate.operator is operators.any_op else "all_match"
             # Athena rejects a lambda that contains a subquery, an aggregate, or a
-            # window function, so an operand with a SELECT or a function call is
-            # evaluated outside the lambda and passed in through zip_with().
-            if any(
-                isinstance(element, (SelectBase, FunctionElement))
+            # window function, so an operand with a SELECT, a function call, or a
+            # window is evaluated outside the lambda and passed in through zip_with().
+            moved = any(
+                isinstance(element, (SelectBase, FunctionElement, Over))
                 for element in visitors.iterate(operand)
-            ):
+            )
+            if moved:
                 operand_variable = self._array_lambda_name(binary)
                 array_variable = self._array_lambda_name(binary)
                 placeholder: Column[Any] = Column(operand_variable, operand.type)
@@ -836,16 +838,15 @@ class AthenaStatementCompiler(SQLCompiler):
                 else:
                     predicate.left = placeholder
                 value = self.process(operand, **kw)
-                array = self.process(aggregate.element, **kw)
-                sql = super().visit_binary(predicate, override_operator=override_operator, **kw)
-                return (
-                    f"zip_with(ARRAY[{value}], ARRAY[{array}], "
-                    f"({operand_variable}, {array_variable}) -> "
-                    f"{function}({array_variable}, {variable} -> {sql}))[1]"
-                )
             sql = super().visit_binary(predicate, override_operator=override_operator, **kw)
             array = self.process(aggregate.element, **kw)
-            return f"{function}({array}, {variable} -> {sql})"
+            if not moved:
+                return f"{function}({array}, {variable} -> {sql})"
+            return (
+                f"zip_with(ARRAY[{value}], ARRAY[{array}], "
+                f"({operand_variable}, {array_variable}) -> "
+                f"{function}({array_variable}, {variable} -> {sql}))[1]"
+            )
         return super().visit_binary(binary, override_operator=override_operator, **kw)
 
     def visit_getitem_binary(self, binary, operator, **kw):
