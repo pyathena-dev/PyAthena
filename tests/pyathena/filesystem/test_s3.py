@@ -9,6 +9,7 @@ import errno
 import functools
 import gc
 import gzip
+import inspect
 import io
 import itertools
 import logging
@@ -11473,6 +11474,7 @@ class TestS3File:
             pytest.param("failed_put_file", 3, S3File._close_without_commit, id="failed_put_file"),
         ],
     )
+    @pytest.mark.usefixtures("handed_over_closes_end")
     def test_interrupted_discard(self, cleanup, size, caller, tmp_path):
         # GH-1628: discard(), and the cleanup of a failed write, dropped the
         # buffered data before the abort changed the state of the write, so
@@ -11542,6 +11544,74 @@ class TestS3File:
 
         for target in (caller, _S3WriteSession.begin_abort, S3File._abort_write):
             assert interrupt_each_opcode(target, case) > 0
+        # A file that an interrupt left open is kept in a cycle by the
+        # traceback of the interrupt; it is finalized here, not in a later
+        # test.
+        gc.collect()
+
+    def test_failed_write_abort_failure_without_upload(self, tmp_path, caplog):
+        # The cleanup of a failed write logs a failure of the abort instead of
+        # raising it, also when the write has no multipart upload, so that the
+        # error of the write reaches the caller in place of an AttributeError.
+        fs = S3FileSystem(
+            key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
+        )
+        store_s3_objects(fs)
+        local = tmp_path / "local"
+        local.write_bytes(b"abc")
+        callback = Callback()
+        callback.relative_update = mock.MagicMock(side_effect=OSError("callback failed"))
+        try:
+            with (
+                mock.patch.object(S3File, "_abort_write", side_effect=RuntimeError("abort failed")),
+                pytest.raises(OSError, match="callback failed"),
+            ):
+                fs.put_file(str(local), "s3://bucket/key", callback=callback)
+            assert "Failed to abort the write to s3://bucket/key." in caplog.messages
+        finally:
+            fs.close()
+
+    def test_interrupted_discard_of_committed_open_file(self):
+        # commit() of an open file commits the write and leaves the file open.
+        # An interrupt of a later discard() after it dropped the buffered data,
+        # in the setter of closed, left the file open without its buffer, and
+        # the end of the with block raised AttributeError in place of the
+        # interrupt. The file is closed instead, and the commit kept.
+        fs = S3FileSystem(
+            key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
+        )
+        objects, _ = store_s3_objects(fs)
+        data = b"x" * (S3Core.MULTIPART_UPLOAD_MIN_PART_SIZE + 1)
+        closed = inspect.getattr_static(S3File, "closed")
+
+        def interrupted_setter(file, value):
+            if value and file.buffer is None:
+                raise KeyboardInterrupt
+            closed.fset(file, value)
+
+        file = S3File(
+            fs,
+            "s3://bucket/key",
+            "wb",
+            autocommit=False,
+            block_size=S3Core.MULTIPART_UPLOAD_MIN_PART_SIZE,
+        )
+
+        def write_commit_and_discard():
+            with file:
+                file.write(data)
+                file.commit()
+                assert not file.closed
+                with mock.patch.object(S3File, "closed", property(closed.fget, interrupted_setter)):
+                    file.discard()
+
+        try:
+            with pytest.raises(KeyboardInterrupt):
+                write_commit_and_discard()
+            assert file.closed
+            assert objects["key"] == data
+        finally:
+            fs.close()
 
     def test_interrupted_discard_close_stops_waiting(self):
         # GH-1628: the close of a file that an interrupt of discard() left
@@ -11562,7 +11632,7 @@ class TestS3File:
             running.set()
             release.wait(EVENT_TIMEOUT)
             ended.set()
-            return S3MultipartUploadPart({"PartNumber": part_number, "ETag": '"e"'})
+            return S3MultipartUploadPart(part_number, {"ETag": '"e"'})
 
         fs.core.upload_part = upload_part
         begin_abort = _S3WriteSession.begin_abort

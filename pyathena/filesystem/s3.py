@@ -5692,16 +5692,22 @@ class S3File(AbstractBufferedFile):
         """Close the file in this thread, flushing any written data, and shut down its executor.
 
         A file that is still open after an interrupt stopped :meth:`discard`
-        once the write was discarded is closed without committing it: the
-        discard runs again, logging a failure of the abort instead of raising
-        it.
+        once the write was discarded, or once the buffered data of a write
+        that :meth:`commit` committed was dropped, is closed without
+        committing it: the discard runs again, logging a failure of the abort
+        instead of raising it.
         """
         session = self._session
         if (
             not self.closed
             and session is not None
-            and session.state
-            in (_S3WriteState.ABORTING, _S3WriteState.ABORTED, _S3WriteState.ABORT_FAILED)
+            and (
+                # Also a file that commit() committed and left open, whose
+                # discard() an interrupt stopped after it dropped the buffer.
+                self.buffer is None
+                or session.state
+                in (_S3WriteState.ABORTING, _S3WriteState.ABORTED, _S3WriteState.ABORT_FAILED)
+            )
         ):
             self._discard_write(log_abort_failure=True)
             return
@@ -6050,10 +6056,7 @@ class S3File(AbstractBufferedFile):
                 # discards the write once it ends.
                 self._discard_later = True
         except Exception:
-            upload_id = cast(S3MultipartUpload, self.multipart_upload).upload_id
-            _logger.exception(
-                f"Failed to abort multipart upload {upload_id} to s3://{self.bucket}/{self.key}."
-            )
+            self._log_abort_failure()
         finally:
             self._executor.shutdown()
 
@@ -6289,15 +6292,21 @@ class S3File(AbstractBufferedFile):
         except Exception:
             if not log_abort_failure:
                 raise
-            if (upload := self.multipart_upload) is not None:
-                _logger.exception(
-                    f"Failed to abort multipart upload {upload.upload_id} "
-                    f"to s3://{self.bucket}/{self.key}."
-                )
+            self._log_abort_failure()
         finally:
             # The abort has waited for the running parts, unless an interrupt
             # stopped that wait, which this does not repeat.
             self._executor.shutdown(wait=False)
+
+    def _log_abort_failure(self) -> None:
+        """Log the failure of the abort that is being handled, with its upload, if any."""
+        if (upload := self.multipart_upload) is not None:
+            _logger.exception(
+                f"Failed to abort multipart upload {upload.upload_id} "
+                f"to s3://{self.bucket}/{self.key}."
+            )
+        else:
+            _logger.exception(f"Failed to abort the write to s3://{self.bucket}/{self.key}.")
 
     def _abort_write(self) -> None:
         """Abort the write, and invalidate the cached listings that the abort changes.
