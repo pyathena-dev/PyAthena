@@ -13,7 +13,7 @@ from decimal import Decimal
 import pytest
 
 from pyathena.error import ProgrammingError
-from pyathena.formatter import Formatter, _trino_quoted_identifier
+from pyathena.formatter import Formatter
 
 # A value whose single quote must not be allowed to terminate the string
 # literal. Trino and Athena do not treat a backslash as an escape character
@@ -606,21 +606,11 @@ def test_backslash_before_quote_stays_literal_in_trino_statement(formatter):
 
 
 @pytest.mark.parametrize(
-    ("value", "expected"),
-    [
-        ('a"b', '"a""b"'),
-        ("it's 100%", '"it\'s 100%"'),
-        ("a.b", '"a.b"'),
-    ],
-)
-def test_trino_quoted_identifier(value, expected):
-    assert _trino_quoted_identifier(value) == expected
-
-
-@pytest.mark.parametrize(
     ("operation", "embedded"),
     [
         ("-- c\nSELECT 1", "-- c\nSELECT 1"),
+        ("-- c\rSELECT 1", "-- c\rSELECT 1"),
+        ("-- c\rEXPLAIN\nSELECT 1", None),
         (
             "/* c */ WITH t AS (SELECT 1) SELECT * FROM t",
             "/* c */ WITH t AS (SELECT 1) SELECT * FROM t",

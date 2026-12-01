@@ -624,6 +624,7 @@ class TestAthenaDialect:
         [
             ('s"x', 'a"b', 'SHOW CREATE VIEW "s""x"."a""b";'),
             ("s%x", "100%", 'SHOW CREATE VIEW "s%x"."100%";'),
+            ("it's", "a.b", 'SHOW CREATE VIEW "it\'s"."a.b";'),
         ],
     )
     def test_get_view_definition_quotes_names(self, schema, view_name, expected):

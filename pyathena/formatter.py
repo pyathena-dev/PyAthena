@@ -185,7 +185,7 @@ class Formatter(metaclass=ABCMeta):
             raise ProgrammingError("Query is none or empty.")
 
         query = operation.strip()
-        if not _UNLOAD_QUERY_PATTERN.match(_strip_leading_comments(query)):
+        if not _UNLOAD_QUERY_PATTERN.match(_UNLOAD_LEADING_COMMENT_PATTERN.sub("", query, 1)):
             return operation, None
         # A statement terminator would end the query inside the parentheses.
         query = query.removesuffix(";").rstrip()
@@ -258,6 +258,12 @@ _HIVE_STATEMENT_PATTERN = re.compile(
 
 # A query that wrap_unload() converts, after its leading comments.
 _UNLOAD_QUERY_PATTERN = re.compile(r"(?ai:SELECT|WITH)\b")
+
+# The whitespace and comments before a query that wrap_unload() reads. A block
+# comment ends at its first */, and a line comment at a carriage return or a
+# line feed, as in the Trino lexer. The possessive quantifier keeps a failed
+# match from trying other splits of the comments.
+_UNLOAD_LEADING_COMMENT_PATTERN = re.compile(r"^(?:\s|/\*.*?\*/|--[^\r\n]*)++", re.DOTALL)
 
 
 def _strip_leading_comments(operation: str) -> str:
