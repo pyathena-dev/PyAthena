@@ -29,6 +29,7 @@ from sqlalchemy import (
     cast,
     column,
     create_engine,
+    delete,
     exc,
     func,
     over,
@@ -37,6 +38,7 @@ from sqlalchemy import (
     text,
     type_coerce,
     types,
+    union_all,
     update,
 )
 from sqlalchemy import schema as sa_schema
@@ -1405,6 +1407,127 @@ class TestAthenaStatementCompiler:
         assert " ".join(operation.split()) == (
             "SELECT a.id FROM tenant.events FOR VERSION AS OF 1 AS a"
         )
+
+    @pytest.mark.parametrize(
+        ("shape", "hint", "expected"),
+        [
+            (
+                "two_froms",
+                "FOR VERSION AS OF 1 -- audit",
+                "SELECT count(*) AS count_1 \nFROM events FOR VERSION AS OF 1 -- audit\n, other",
+            ),
+            (
+                "join",
+                "FOR VERSION AS OF 1 -- audit",
+                "SELECT events.id \nFROM events FOR VERSION AS OF 1 -- audit\n "
+                "JOIN other ON events.id = other.id",
+            ),
+            (
+                "alias",
+                "FOR VERSION AS OF 1 -- audit",
+                "SELECT count(*) AS count_1 \n"
+                "FROM events FOR VERSION AS OF 1 -- audit\n AS a, other",
+            ),
+            (
+                "generated_alias",
+                "FOR VERSION AS OF 1 -- audit",
+                "SELECT events_1.id, db.events.id AS id_1 \n"
+                "FROM events FOR VERSION AS OF 1 -- audit\n AS events_1, db.events",
+            ),
+            (
+                "subquery",
+                "FOR VERSION AS OF 1 -- audit",
+                "SELECT anon_1.id \nFROM (SELECT events.id AS id \n"
+                "FROM events FOR VERSION AS OF 1 -- audit\n) AS anon_1",
+            ),
+            (
+                "delete",
+                "-- audit",
+                "DELETE FROM events -- audit\n WHERE events.id = 1",
+            ),
+            (
+                "update",
+                "-- audit",
+                "UPDATE events -- audit\n SET id=2 WHERE events.id = 1",
+            ),
+            (
+                "two_froms",
+                "FOR VERSION AS OF 1 -- audit\r",
+                "SELECT count(*) AS count_1 \nFROM events FOR VERSION AS OF 1 -- audit\r\n, other",
+            ),
+            (
+                "two_froms",
+                "FOR VERSION AS OF 1 -- audit\n",
+                "SELECT count(*) AS count_1 \nFROM events FOR VERSION AS OF 1 -- audit\n, other",
+            ),
+            (
+                "two_froms",
+                "-- audit\nFOR VERSION AS OF 1",
+                "SELECT count(*) AS count_1 \nFROM events -- audit\nFOR VERSION AS OF 1, other",
+            ),
+        ],
+        ids=[
+            "two_froms",
+            "join",
+            "alias",
+            "generated_alias",
+            "subquery",
+            "delete",
+            "update",
+            "carriage_return_is_not_a_line_end",
+            "ended_by_line_break",
+            "comment_on_earlier_line",
+        ],
+    )
+    def test_hint_ending_with_line_comment_ends_its_line(self, shape, hint, expected):
+        events = Table("events", MetaData(), Column("id", Integer))
+        other = Table("other", MetaData(), Column("id", Integer))
+        if shape == "two_froms":
+            statement = select(func.count()).select_from(events, other).with_hint(events, hint)
+        elif shape == "join":
+            statement = (
+                select(events.c.id).join(other, events.c.id == other.c.id).with_hint(events, hint)
+            )
+        elif shape == "alias":
+            alias = events.alias("a")
+            statement = select(func.count()).select_from(alias, other).with_hint(alias, hint)
+        elif shape == "generated_alias":
+            # SQLAlchemy aliases a table without a schema that shares its name
+            # with a table with a schema.
+            events_with_schema = Table("events", MetaData(), Column("id", Integer), schema="db")
+            statement = select(events.c.id, events_with_schema.c.id).with_hint(events, hint)
+        elif shape == "subquery":
+            statement = select(events.c.id).with_hint(events, hint).subquery().select()
+        elif shape == "delete":
+            statement = delete(events).where(events.c.id == 1).with_hint(hint)
+        else:
+            statement = update(events).values(id=2).where(events.c.id == 1).with_hint(hint)
+        assert self._compile_sql(statement) == expected
+
+    @pytest.mark.parametrize(
+        ("hints", "expected"),
+        [
+            (
+                ["-- first", "-- second"],
+                "SELECT events.id \nFROM events -- first\n -- second\n "
+                "UNION ALL SELECT other.id \nFROM other",
+            ),
+            (
+                ["/* first */", "-- second"],
+                "SELECT events.id \nFROM events /* first */ -- second\n "
+                "UNION ALL SELECT other.id \nFROM other",
+            ),
+        ],
+        ids=["line_comments", "block_comment_then_line_comment"],
+    )
+    def test_statement_hint_ending_with_line_comment_ends_its_line(self, hints, expected):
+        events = Table("events", MetaData(), Column("id", Integer))
+        other = Table("other", MetaData(), Column("id", Integer))
+        first = select(events.c.id)
+        for hint in hints:
+            first = first.with_statement_hint(hint)
+        statement = union_all(first, select(other.c.id))
+        assert self._compile_sql(statement) == expected
 
 
 class TestAthenaDDLCompiler:
