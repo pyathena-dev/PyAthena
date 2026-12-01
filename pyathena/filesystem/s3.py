@@ -6433,7 +6433,10 @@ class S3File(AbstractBufferedFile):
     def close(self) -> None:
         """Close the file, flushing any written data, and shut down its executor.
 
-        In a forked child process, a file that the parent opened is only
+        A file whose write has been discarded, which an interrupt of
+        :meth:`discard` can leave open, is closed without committing it, as
+        :meth:`discard` closes it. In
+        a forked child process, a file that the parent opened is only
         marked closed: its data is neither flushed nor committed, and its
         upload is not aborted, since they belong to the parent. Called by
         another finalizer while the cyclic garbage collector runs in this
@@ -6453,7 +6456,22 @@ class S3File(AbstractBufferedFile):
             self._close()
 
     def _close(self) -> None:
-        """Close the file in this thread, flushing any written data, and shut down its executor."""
+        """Close the file in this thread, flushing any written data, and shut down its executor.
+
+        A file that is still open after an interrupt stopped :meth:`discard`
+        once the write was discarded is closed without committing it: the
+        discard runs again, logging a failure of the abort instead of raising
+        it.
+        """
+        session = self._session
+        if (
+            not self.closed
+            and session is not None
+            and session.state
+            in (S3WriteState.ABORTING, S3WriteState.ABORTED, S3WriteState.ABORT_FAILED)
+        ):
+            self._discard_write(log_abort_failure=True)
+            return
         try:
             super().close()
         finally:
@@ -6749,10 +6767,12 @@ class S3File(AbstractBufferedFile):
                 committing it.
             RuntimeError: In a forked child process of the process that
                 opened the file.
-            S3WriteStateError: If the write was committed after
-                ``flush(force=True)``.
+            S3WriteStateError: If the write was committed while the file
+                stayed open: by ``flush(force=True)`` with ``autocommit``, or
+                by :meth:`commit` after ``flush(force=True)``.
             ValueError: If the file is not open for writing, also after
-                :meth:`discard`.
+                :meth:`discard` or a :meth:`commit` that closed it, or if it
+                was flushed with ``flush(force=True)`` and not committed.
         """
         self._check_process()
         if self._session is not None and not self.closed:
@@ -6781,6 +6801,11 @@ class S3File(AbstractBufferedFile):
         """
         if self.buffer is None and getattr(self, "closed", False):
             return
+        if not self._inherited() and self._session is not None:
+            # Before the buffer is dropped, so that an interrupt from here on
+            # leaves the write refusing its commit, not committable without
+            # its data.
+            self._session.begin_abort()
         self.buffer = None
         self.closed = True
         if self._inherited():
@@ -7015,17 +7040,21 @@ class S3File(AbstractBufferedFile):
     def discard(self) -> None:
         """Discard the written data, close the file, and abort the multipart upload, if any.
 
-        The buffered data is dropped and the file is closed, so that a later
-        :meth:`close`, also at the end of a ``with`` block, commits nothing.
-        The part requests that have not started are cancelled, and the
-        running ones make no further attempt and are waited for before the
-        abort, whose own retries are not stopped. If the abort fails or is
-        interrupted, the upload is kept, and calling this again retries the
-        abort. Afterwards, :meth:`commit` raises
-        :class:`~pyathena.filesystem.s3_writer.S3WriteStateError`. A
-        committed file is only closed, and a file opened for reading is left
-        unchanged. Waits first for a close of the file that was handed over
-        to another thread (see :meth:`close`).
+        Waits first for a close of the file that was handed over to another
+        thread (see :meth:`close`). A file that is committed by then is only
+        closed, and a file opened for reading is left unchanged. Otherwise,
+        the write is discarded before the buffered data is dropped and the
+        file is closed. Once it is discarded, also when the abort then fails
+        or is interrupted, a later :meth:`close`, also at the end of a
+        ``with`` block, commits nothing, and :meth:`commit` raises
+        :class:`~pyathena.filesystem.s3_writer.S3WriteStateError`, or first
+        the error of a request of the write that failed and has not been
+        raised yet; an interrupt after the wait and before the write is
+        discarded leaves the write and its data unchanged. The part requests
+        that have not started are cancelled, and the running ones make no
+        further attempt and are waited for before the abort, whose own
+        retries are not stopped. If the abort fails or is interrupted, the
+        upload is kept, and calling this again retries the abort.
 
         Raises:
             RuntimeError: In a forked child process of the process that
@@ -7035,12 +7064,30 @@ class S3File(AbstractBufferedFile):
         """
         self._check_process()
         self._raise_unless_closed_later()
-        if self._session is None:
-            return
+        if self._session is not None:
+            self._discard_write(log_abort_failure=False)
+
+    def _discard_write(self, *, log_abort_failure: bool) -> None:
+        """Discard the write, drop the buffered data, close the file, and abort the upload.
+
+        The part of :meth:`discard` after its checks, which :meth:`_close`
+        also runs for a file that an interrupt of :meth:`discard` left open.
+
+        Args:
+            log_abort_failure: Whether a failure of the abort is logged
+                instead of raised; an interrupt is raised either way.
+        """
+        session = cast(S3WriteSession, self._session)
+        # Before the buffer is dropped, as in _close_without_commit().
+        session.begin_abort()
         self.buffer = None
         self.closed = True
         try:
-            self._target.abort(self.fs, self._session, self._session.abort)
+            # Logged outside the eviction, which the failure reaches first.
+            with (
+                session._logging_abort_failure() if log_abort_failure else contextlib.nullcontext()
+            ):
+                self._target.abort(self.fs, session, session.abort)
         finally:
             # The abort has waited for the running parts, unless an interrupt
             # stopped that wait, which this does not repeat.

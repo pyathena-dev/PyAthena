@@ -7897,11 +7897,13 @@ class TestS3FileSystem:
         fs.close()
 
     @forking
-    def test_file_inherited_across_fork(self):
+    @pytest.mark.parametrize("cleanup", ["close", "close_without_commit"])
+    def test_file_inherited_across_fork(self, cleanup):
         # GH-1332: in a forked child, a file that the parent opened raises on
         # use, and closing it, also at garbage collection, only marks it
         # closed, without uploading or aborting anything: the upload belongs
-        # to the parent.
+        # to the parent. GH-1628: each close runs on a handle of its own, so
+        # that neither hides a regression of the other.
         fs = self._make_fs()
         fs.default_cache_type = "bytes"
         requests = self._record_requests(fs)
@@ -7915,13 +7917,18 @@ class TestS3FileSystem:
                 with pytest.raises(RuntimeError, match="parent of this forked process"):
                     use()
             sent = len(requests)
-            # As after a failed write, such as in a callback of put_file().
-            f._close_without_commit()
-            f.close()
+            if cleanup == "close":
+                f.close()
+            else:
+                # As after a failed write, such as in a callback of put_file().
+                f._close_without_commit()
             return f.closed and len(requests) == sent
 
         try:
-            assert run_in_forked_child(child) == 0
+            # Held across the fork, as by another thread of the parent, so
+            # that a close that touches the write in the child hangs there.
+            with f._session._lock:
+                assert run_in_forked_child(child) == 0
         finally:
             f._close_without_commit()
 
@@ -13912,7 +13919,8 @@ class TestS3File:
         assert [c.args[0] for c in fs.core.call.call_args_list] == [
             S3_CLIENT.abort_multipart_upload
         ] * (len(data) >= 4)
-        with pytest.raises(ValueError, match="not in write mode"):
+        # The type is the contract; the message is fsspec's.
+        with pytest.raises(ValueError):  # noqa: PT011
             file.write(b"y")
 
     def test_discard_open_file_abort_retry(self):
@@ -13935,6 +13943,152 @@ class TestS3File:
         ] * 2
         assert file.multipart_upload is None
         fs.core.complete_multipart_upload.assert_not_called()
+
+    @pytest.mark.parametrize(
+        ("cleanup", "size", "caller"),
+        [
+            pytest.param("discard", 3, S3File._discard_write, id="discard"),
+            pytest.param("open_discard", 3, S3File._discard_write, id="open_discard"),
+            pytest.param(
+                "open_discard",
+                S3Core.MULTIPART_UPLOAD_MIN_PART_SIZE + 1,
+                S3File._discard_write,
+                id="open_discard_multipart",
+            ),
+            pytest.param("failed_put_file", 3, S3File._close_without_commit, id="failed_put_file"),
+        ],
+    )
+    def test_interrupted_discard(self, cleanup, size, caller, tmp_path):
+        # GH-1628: discard(), and the cleanup of a failed write, dropped the
+        # buffered data before the abort changed the state of the write, so
+        # that after an interrupt on entry to the abort, a later commit(),
+        # such as the one of a transaction, sent PutObject without a body and
+        # replaced the object with an empty one. Wherever the discard is
+        # interrupted, a later commit either raises, or commits all the data
+        # of a write that was not discarded yet. The end of a with block
+        # closes a file whose write was discarded without committing it, and
+        # the interrupt reaches the caller.
+        data = b"x" * size
+        local = tmp_path / "local"
+        local.write_bytes(data)
+
+        class Failing(Callback):
+            def relative_update(self, inc=1):
+                raise OSError("callback failed")
+
+        def put_file(fs):
+            with contextlib.suppress(OSError):
+                fs.put_file(str(local), "s3://bucket/key", callback=Failing())
+
+        def write_and_discard(file):
+            with file:
+                file.write(data)
+                file.discard()
+
+        def case(interrupt):
+            fs = S3FileSystem(
+                key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
+            )
+            objects, _ = store_s3_objects(fs)
+            try:
+                raised = False
+                try:
+                    if cleanup == "discard":
+                        file = S3File(fs, "s3://bucket/key", "wb", autocommit=False)
+                        file.write(data)
+                        file.close()
+                        interrupt(file.discard)
+                        file.commit()
+                    elif cleanup == "open_discard":
+                        file = S3File(
+                            fs,
+                            "s3://bucket/key",
+                            "wb",
+                            block_size=S3Core.MULTIPART_UPLOAD_MIN_PART_SIZE,
+                        )
+                        interrupt(write_and_discard, file)
+                    else:
+                        with fs.transaction:
+                            interrupt(put_file, fs)
+                except S3WriteStateError:
+                    raised = True
+                # The interrupt reaches the caller.
+                assert not interrupt.fired or interrupt.error is not None
+                # None if nothing was committed.
+                committed = objects.get("key")
+                if cleanup == "open_discard":
+                    assert not raised
+                    assert file.closed
+                    assert committed in (None, data)
+                else:
+                    assert committed == (None if raised else data)
+            finally:
+                fs.close()
+
+        for target in (caller, S3WriteSession.begin_abort, S3FileTarget.abort):
+            assert interrupt_each_opcode(target, case) > 0
+
+    def test_interrupted_discard_close_stops_waiting(self):
+        # GH-1628: the close of a file that an interrupt of discard() left
+        # open with its write discarded aborts the write as discard() does.
+        # An interrupt of its wait for a running part stops the wait, and the
+        # close returns without waiting for the part again; the upload is
+        # kept, and a later discard() aborts it.
+        fs = TestS3FileSystem._make_fs()
+        fs.core.create_multipart_upload = mock.MagicMock(
+            return_value=S3MultipartUpload({"Bucket": "bucket", "Key": "key", "UploadId": "id"})
+        )
+        fs.core.abort_multipart_upload = mock.MagicMock()
+        running = threading.Event()
+        release = threading.Event()
+        ended = threading.Event()
+
+        def upload_part(part_number, **kwargs):
+            running.set()
+            release.wait(EVENT_TIMEOUT)
+            ended.set()
+            return S3MultipartUploadPart({"PartNumber": part_number, "ETag": '"e"'})
+
+        fs.core.upload_part = upload_part
+        begin_abort = S3WriteSession.begin_abort
+
+        def interrupted_begin_abort(session):
+            begin_abort(session)
+            raise KeyboardInterrupt
+
+        block_size = S3Core.MULTIPART_UPLOAD_MIN_PART_SIZE
+        file = fs.open("s3://bucket/key", "wb", block_size=block_size, cache_type="none")
+        try:
+            file.write(b"x" * (block_size + 1))
+            assert running.wait(EVENT_TIMEOUT)
+            with (
+                mock.patch.object(S3WriteSession, "begin_abort", interrupted_begin_abort),
+                pytest.raises(KeyboardInterrupt),
+            ):
+                file.discard()
+            assert not file.closed
+
+            with (
+                pytest.raises(KeyboardInterrupt) as info,
+                # Once the abort of the close waits for the part.
+                sigint_when(lambda: bool(file._session._changed._waiters)),
+            ):
+                file.close()
+            # Raised in the wait of the abort, and the close returned while
+            # the part still runs.
+            assert any(
+                entry.frame.code.raw.co_qualname == "S3WriteSession.abort"
+                for entry in info.traceback
+            )
+            assert not ended.is_set()
+            assert file.closed
+            fs.core.abort_multipart_upload.assert_not_called()
+            release.set()
+            call_bounded(file.discard)
+            fs.core.abort_multipart_upload.assert_called_once()
+        finally:
+            release.set()
+            shutdown_bounded(fs._request_pool)
 
     @pytest.mark.parametrize("abort_fails", [False, True])
     def test_commit_failure_and_discard(self, abort_fails):
