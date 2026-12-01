@@ -1150,9 +1150,9 @@ class AthenaStatementCompiler(SQLCompiler):
     def _division_operand_type(self, operand):
         """Return the type that classifies an operand of a division.
 
-        A ``TypeDecorator`` is read as its declared ``impl``, as SQLAlchemy reads it to
-        type the quotient. A ``with_variant()`` type is read as its base type, since the
-        statement cache key does not include the variants.
+        A ``TypeDecorator`` is read as its declared ``impl``, without
+        ``load_dialect_impl()``. A ``with_variant()`` type is read as its base type,
+        since the statement cache key does not include the variants.
 
         Args:
             operand: An operand of a division.

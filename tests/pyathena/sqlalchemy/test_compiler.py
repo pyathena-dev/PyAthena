@@ -224,6 +224,16 @@ class _NestedDecoratedDateTime(types.TypeDecorator):
     cache_ok = True
 
 
+class _DialectNumericFloat(types.TypeDecorator):
+    """A FLOAT whose Athena implementation is a scale-0 NUMERIC."""
+
+    impl = Float
+    cache_ok = True
+
+    def load_dialect_impl(self, dialect):
+        return dialect.type_descriptor(Numeric(10, 0))
+
+
 class TestAthenaStatementCompiler:
     """Test cases for Athena statement compiler functionality."""
 
@@ -396,6 +406,19 @@ class TestAthenaStatementCompiler:
                 (column("x", type_=decorated(Float())) * column("y", type_=Integer()))
                 / column("z", type_=Integer()),
                 "SELECT CAST((x * y) AS DOUBLE) / CAST(z AS DOUBLE) AS anon_1",
+            ),
+            (
+                # Neither a variant of the impl nor load_dialect_impl() is read.
+                literal_column("5", type_=Integer())
+                / literal_column(
+                    "2", type_=decorated(Float().with_variant(Numeric(10, 0), "awsathena"))
+                ),
+                "SELECT CAST(5 AS DOUBLE) / CAST(2 AS DOUBLE) AS anon_1",
+            ),
+            (
+                literal_column("5", type_=Integer())
+                / literal_column("2", type_=_DialectNumericFloat()),
+                "SELECT CAST(5 AS DOUBLE) / CAST(2 AS DOUBLE) AS anon_1",
             ),
             (
                 # The statement cache key does not include a variant, so it is not read.
