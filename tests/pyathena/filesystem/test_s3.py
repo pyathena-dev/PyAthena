@@ -15363,6 +15363,59 @@ class TestS3File:
             release.set()
             shutdown_bounded(fs._request_pool)
 
+    @pytest.mark.usefixtures("handed_over_closes_end")
+    def test_interrupted_close_run_by_discard_is_not_committed(self):
+        # GH-1638: discard() runs a handed-over close for which no thread
+        # could be started in the calling thread. An interrupt on entry to
+        # its final flush left the file closed and its multipart write
+        # committable, so that a commit(), as that of a transaction,
+        # completed the upload with the uploaded part only. The file is
+        # closed without committing it.
+        block_size = S3Core.MULTIPART_UPLOAD_MIN_PART_SIZE
+        fs = S3FileSystem(
+            key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
+        )
+        objects, _ = store_s3_objects(fs)
+        upload_chunk = S3File._upload_chunk
+
+        def final_flush_interrupted(file, final=False):
+            if final:
+                raise KeyboardInterrupt
+            return upload_chunk(file, final)
+
+        class Closer:
+            def __init__(self, file):
+                self.file = file
+                self.cycle = self
+
+            def __del__(self):
+                # Hands the close over.
+                self.file.close()
+
+        gc.disable()
+        try:
+            file = S3File(fs, "s3://bucket/key", "wb", block_size=block_size, autocommit=False)
+            file.write(b"x" * (block_size + 3))
+            file.write(b"y" * 10)
+            with mock.patch.object(
+                _thread,
+                "start_new_thread",
+                self._start_new_thread_unless_closing(_thread.start_new_thread),
+            ):
+                Closer(file)
+                gc.collect()
+            with (
+                mock.patch.object(S3File, "_upload_chunk", final_flush_interrupted),
+                pytest.raises(KeyboardInterrupt),
+            ):
+                file.discard()
+            with pytest.raises(S3WriteStateError):
+                file.commit()
+        finally:
+            gc.enable()
+            fs.close()
+        assert "key" not in objects
+
     @pytest.mark.parametrize("cleanup", ["with", "failed_put_file"])
     def test_interrupted_abort_wait_is_not_repeated(self, cleanup, tmp_path):
         # GH-1638: discard() and the cleanup of a failed write close the
