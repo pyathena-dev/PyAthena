@@ -5704,7 +5704,8 @@ class S3File(AbstractBufferedFile):
             and (
                 # Also a file that commit() committed and left open, whose
                 # discard() an interrupt stopped after it dropped the buffer.
-                self.buffer is None
+                # Not set on a writer whose opening was interrupted.
+                getattr(self, "buffer", None) is None
                 or session.state
                 in (_S3WriteState.ABORTING, _S3WriteState.ABORTED, _S3WriteState.ABORT_FAILED)
             )
@@ -6005,7 +6006,7 @@ class S3File(AbstractBufferedFile):
                 opened the file.
             S3MultipartStateError: If the write was committed while the file
                 stayed open: by ``flush(force=True)`` with ``autocommit``, or
-                by :meth:`commit` after ``flush(force=True)``.
+                by :meth:`commit`.
             ValueError: If the file is not open for writing, also after
                 :meth:`discard` or a :meth:`commit` that closed it, or if it
                 was flushed with ``flush(force=True)`` and not committed.
