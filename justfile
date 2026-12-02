@@ -48,6 +48,13 @@ test *args:
     target="${1-help}"
     if [[ "$target" == -* ]]; then target=help; fi
     if (( $# > 0 )); then shift; fi
+    # The nested just would run arguments that the target does not take as
+    # more recipes. offline-sqla takes a series or version; the others none.
+    if [[ "$target" == offline-sqla ]]; then takes=1; else takes=0; fi
+    if (( $# > takes )); then
+      echo "error: unexpected arguments after \`just test $target\`: ${*:takes+1}" >&2
+      exit 1
+    fi
     # Bash before 4.1 (macOS's /bin/bash) takes an empty "$@" as unbound under
     # set -u; ${1+"$@"} expands to nothing there instead.
     just "_test-$target" ${1+"$@"}
