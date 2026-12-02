@@ -2370,7 +2370,8 @@ class S3FileSystem(AbstractFileSystem):
         trailing slashes as fsspec does. The string is checked before any
         request: a literal path must be an S3 path, and the bucket of a glob
         pattern, unless it has glob characters itself, a bucket name. The
-        root path is kept, for the methods that decide what it means. An
+        root path is returned for the methods that decide what it means: as
+        given, or as ``""`` if it has a protocol that only the class reads. An
         ``S3Path`` is returned as it is, and names its bucket, key and version
         as they are (see :meth:`_lookup_path`).
 
@@ -2395,11 +2396,16 @@ class S3FileSystem(AbstractFileSystem):
             return raw
         name = S3Path.remove_protocol(raw, cls.protocol)
         stripped = cls._strip_protocol(name)
+        if not stripped:
+            # The root as given, which the method names in its errors, where
+            # the default protocols, those of the internal S3FileSystem of
+            # AioS3FileSystem, read it as the root too.
+            return raw if not S3Path.strip_protocol(raw) else name
         if has_magic(stripped) if pattern else S3Path.is_glob(stripped):
             bucket = stripped.partition("/")[0]
             if bucket and not has_magic(bucket):
                 S3Path.parse(bucket, ())
-        elif stripped:
+        else:
             S3Path.parse(stripped, ())
         return name
 
