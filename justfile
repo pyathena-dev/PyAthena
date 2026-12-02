@@ -48,7 +48,9 @@ test *args:
     target="${1-help}"
     if [[ "$target" == -* ]]; then target=help; fi
     if (( $# > 0 )); then shift; fi
-    just "_test-$target" "$@"
+    # Bash before 4.1 (macOS's /bin/bash) takes an empty "$@" as unbound under
+    # set -u; ${1+"$@"} expands to nothing there instead.
+    just "_test-$target" ${1+"$@"}
 
 _test-help:
     @echo "Usage: just test <target>"
