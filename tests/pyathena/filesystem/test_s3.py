@@ -2982,6 +2982,150 @@ class TestS3FileSystem:
             fs.mv(["s3://bucket/key?versionId="], "s3://bucket/?versionId=v1")
         assert store == {"key?versionId="}
 
+    @pytest.mark.parametrize(
+        ("keys", "path1", "path2", "recursive", "copied", "kept"),
+        [
+            (
+                {"src", "dir"},
+                "s3://bucket/src/",
+                "s3://bucket/dir/",
+                False,
+                [("src", None, "dir/src")],
+                {"dir", "dir/src"},
+            ),
+            (
+                {"src", "dir"},
+                "s3://bucket/src/",
+                "s3://bucket/dir/",
+                True,
+                [("src", None, "dir/src")],
+                {"dir", "dir/src"},
+            ),
+            (
+                {"src", "dir"},
+                "s3://bucket/src//",
+                "s3://bucket/dir/",
+                False,
+                [("src", None, "dir/src")],
+                {"dir", "dir/src"},
+            ),
+            (
+                {"a/src", "dir"},
+                "s3://bucket/a/src/",
+                "s3://bucket/dir/",
+                False,
+                [("a/src", None, "dir/src")],
+                {"dir", "dir/src"},
+            ),
+            (
+                {"src", "dir/existing"},
+                "s3://bucket/src/",
+                "s3://bucket/dir",
+                False,
+                [("src", None, "dir/src")],
+                {"dir/existing", "dir/src"},
+            ),
+            (
+                {"src", "dir"},
+                "s3://bucket/src/",
+                "s3://bucket/dir",
+                False,
+                [("src", None, "dir")],
+                {"dir"},
+            ),
+            (
+                {"src/a", "dir"},
+                "s3://bucket/src/",
+                "s3://bucket/dir/",
+                True,
+                [("src/a", None, "dir/a")],
+                {"dir", "dir/a"},
+            ),
+            (
+                {"src/a", "dir"},
+                "s3://bucket/src/",
+                "s3://bucket/dir/",
+                False,
+                [],
+                {"src/a", "dir"},
+            ),
+            (
+                {"src/", "dir"},
+                "s3://bucket/src/",
+                "s3://bucket/dir/",
+                False,
+                [],
+                {"src/", "dir"},
+            ),
+        ],
+    )
+    @pytest.mark.parametrize("method", ["copy", "mv"])
+    def test_copy_trailing_slash_object_into_directory(
+        self, method, keys, path1, path2, recursive, copied, kept
+    ):
+        # GH-1655: a trailing-slash source that resolves to an object pairs by
+        # that object's name so it enters a directory destination instead of
+        # replacing an object of the directory's name.
+        fs = S3FileSystem(
+            key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
+        )
+        store, requests = serve_s3_keys(fs, keys)
+
+        getattr(fs, method)(path1, path2, recursive=recursive)
+        assert s3_copy_targets(requests) == copied
+        if method == "copy":
+            assert store == keys | kept
+        else:
+            assert store == (keys | kept) - {src for src, _, _ in copied}
+
+    @pytest.mark.parametrize(
+        ("keys", "rpath", "create_dir", "lpath_suffix", "kwargs", "expected"),
+        [
+            ({"src"}, "s3://bucket/src/", False, "out/", {}, ["out/src"]),
+            ({"src"}, "s3://bucket/src/", False, "out/", {"recursive": True}, ["out/src"]),
+            ({"src"}, "s3://bucket/src/", True, "out", {}, ["out/src"]),
+            ({"src"}, "s3://bucket/src/", False, "out", {}, ["out"]),
+            ({"src/a"}, "s3://bucket/src/", False, "out/", {"recursive": True}, ["out/a"]),
+            (
+                {"src/a"},
+                "s3://bucket/src/",
+                False,
+                "out/",
+                {"recursive": True, "prefix": "z"},
+                ["out/"],
+            ),
+        ],
+    )
+    def test_get_trailing_slash_object_into_directory(
+        self, tmp_path, keys, rpath, create_dir, lpath_suffix, kwargs, expected
+    ):
+        # GH-1655: get() of a trailing-slash source that resolves to an object
+        # places it inside a directory destination rather than writing to the
+        # directory path itself.
+        fs = S3FileSystem(
+            key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
+        )
+        serve_s3_keys(fs, keys)
+        if create_dir:
+            (tmp_path / "out").mkdir()
+
+        fs.get(rpath, f"{tmp_path}/{lpath_suffix}", **kwargs)
+        actual = sorted(
+            p.relative_to(tmp_path).as_posix() + ("/" if p.is_dir() else "")
+            for p in tmp_path.rglob("*")
+            if p.is_file() or (p.is_dir() and not any(p.iterdir()))
+        )
+        assert actual == expected
+
+    def test_get_trailing_slash_version_of_a_prefix(self, tmp_path):
+        # GH-1655: a requested version of a trailing-slash prefix pairs by the
+        # object's name so it lands inside a directory destination.
+        fs = self._make_version_of_a_prefix_fs({})
+        (tmp_path / "out").mkdir()
+
+        fs.get("s3://bucket/key/", f"{tmp_path}/out/", version_id="v1")
+        assert (tmp_path / "out" / "key").read_bytes() == b"data"
+
     def test_lookups_keep_versions_apart_from_listed_keys(self):
         # GH-1402: the lookup of a version is cached apart from that of a key
         # whose name ends in the same version ID query.

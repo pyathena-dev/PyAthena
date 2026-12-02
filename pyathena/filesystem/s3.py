@@ -17,7 +17,7 @@ import warnings
 from collections.abc import Callable, Generator, Iterable, Iterator, Mapping
 from concurrent.futures import CancelledError
 from copy import deepcopy
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from glob import has_magic
 from io import BufferedIOBase, BufferedRandom, BufferedReader, BufferedWriter, BytesIO, FileIO
@@ -3284,6 +3284,25 @@ class S3FileSystem(AbstractFileSystem):
                 )
             )
         ]
+        if (
+            isinstance(pairing.path1, str)
+            and not S3Path.is_glob(pairing.path1)
+            and S3PathPairing.ends_with_separator(pairing.path1)
+            and len(sources) == 1
+            and isinstance(sources[0], str)
+            and sources[0] == self._strip_protocol(pairing.path1)
+        ):
+            # A trailing-slash source that resolved to a single object pairs
+            # by that object's name so it enters a directory destination
+            # instead of replacing an object of the directory's name.
+            try:
+                is_object_key = not S3Path.of(sources[0]).is_bucket
+            except ValueError:
+                is_object_key = False
+            if is_object_key and (
+                pairing.skips_directories or versioned or not self.isdir(sources[0])
+            ):
+                pairing = replace(pairing, path1=sources[0])
         isdir = LocalFileSystem().isdir if local else self.isdir
         destination_is_dir = (
             # A string, as looks_up_destination checks.

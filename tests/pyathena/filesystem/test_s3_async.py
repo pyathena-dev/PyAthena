@@ -4993,6 +4993,34 @@ class TestAioS3FileSystem:
         assert fs._get_file.await_args.kwargs["version_id"] == "v1"
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("method", ["_copy", "_mv"])
+    async def test_copy_trailing_slash_object_into_directory(self, method):
+        # GH-1655: as with S3FileSystem, a trailing-slash source that resolves
+        # to an object pairs by that object's name so it enters a directory
+        # destination instead of replacing an object of the directory's name.
+        fs = AioS3FileSystem(
+            key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
+        )
+        store, requests = serve_s3_keys(fs._sync_fs, {"src", "dir"})
+
+        await getattr(fs, method)("s3://bucket/src/", "s3://bucket/dir/")
+        assert s3_copy_targets(requests) == [("src", None, "dir/src")]
+        expected_store = {"src", "dir", "dir/src"} if method == "_copy" else {"dir", "dir/src"}
+        assert store == expected_store
+
+    @pytest.mark.asyncio
+    async def test_get_trailing_slash_object_into_directory(self, tmp_path):
+        # GH-1655: as with S3FileSystem.get(), a trailing-slash source that
+        # resolves to an object downloads into a directory destination.
+        fs = AioS3FileSystem(
+            key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
+        )
+        serve_s3_keys(fs._sync_fs, {"src"})
+
+        await fs._get("s3://bucket/src/", f"{tmp_path}/out/")
+        assert (tmp_path / "out" / "src").read_bytes() == b"aa"
+
+    @pytest.mark.asyncio
     async def test_mv(self):
         # GH-1008: the files are copied in parallel, the directories are
         # skipped, and only the copied sources are deleted. GH-1427: each
