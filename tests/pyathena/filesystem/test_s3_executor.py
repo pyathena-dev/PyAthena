@@ -1817,7 +1817,8 @@ class TestS3Executor:
     def test_map_raises_items_error_after_failure(self):
         # GH-1472: an error raised by iterating the items is raised, as an
         # interrupt of the waiting thread is, also when the failure of a
-        # call has stopped the batch while the next item was being taken.
+        # call has stopped the batch while the next item was being taken,
+        # with that failure as its context (GH-1613).
         pool = S3ThreadPool(1)
         taking = threading.Event()
         recorded = threading.Event()
@@ -1842,9 +1843,10 @@ class TestS3Executor:
         try:
             with (
                 mock.patch.object(_S3Batch, "_record", recording),
-                pytest.raises(LookupError, match="items"),
+                pytest.raises(LookupError, match="items") as info,
             ):
                 call_bounded(pool.map, call, items())
+            assert isinstance(info.value.__context__, ValueError)
         finally:
             pool.shutdown()
 
@@ -2142,6 +2144,170 @@ class TestS3Executor:
             assert logged == []
         finally:
             loop.set_exception_handler(previous)
+            await asyncio.to_thread(shutdown_bounded, scope)
+            pool.shutdown()
+
+    @pytest.mark.asyncio
+    async def test_map_async_failure_seen_before_its_thread_leaves_it(self):
+        # GH-1613: a call records its failure, which wakes the waiting task,
+        # before its thread clears the frames of the traceback of the
+        # failure. The map raises the failure once that thread has left it;
+        # on Python 3.11 and 3.12, clearing the suspended frame of the map
+        # would close it, and its task would never end.
+        draining = threading.Event()
+        latch = _S3Batch._latch
+        drain_async = _S3Batch.drain_async
+        result = _S3Batch.result
+        ended = []
+
+        def late_latch(self, error):
+            latch(self, error)
+            # Leaves the call only once the waiting task has seen the failure.
+            assert draining.wait(EVENT_TIMEOUT)
+
+        async def watched_drain_async(self):
+            # Once the drain waits, so that a drain that does not wait for the
+            # call raises before the call ends.
+            asyncio.get_running_loop().call_soon(draining.set)
+            await drain_async(self)
+
+        def watched_result(self):
+            # Whether the call has ended when the map raises its failure.
+            ended.append([future.done() for future in self.futures])
+            return result(self)
+
+        def call(i):
+            raise ValueError(i)
+
+        pool = S3ThreadPool(1)
+        try:
+            with (
+                mock.patch.object(_S3Batch, "_latch", late_latch),
+                mock.patch.object(_S3Batch, "drain_async", watched_drain_async),
+                mock.patch.object(_S3Batch, "result", watched_result),
+                pytest.raises(ValueError, match=r"^0$"),
+            ):
+                await await_bounded(pool.map_async(call, range(1)))
+            assert ended == [[True]]
+        finally:
+            await asyncio.to_thread(shutdown_bounded, pool)
+
+    def test_map_interrupted_after_failure(self):
+        # GH-1613: an interrupt of the wait for the running calls after a
+        # failure has stopped the batch is raised once they have ended, with
+        # the failure as its context; only a further interrupt stops that
+        # wait.
+        release = threading.Event()
+        both_started = threading.Barrier(2, timeout=EVENT_TIMEOUT)
+        latch = _S3Batch._latch
+        # The future of the end of the batch, once a failure stops it.
+        stopped = []
+        ended = []
+        # The calls that have ended when the map raises.
+        raised = []
+        waits = []
+        pool = S3ThreadPool(2)
+        scope = _S3PoolScope(pool, 2)
+
+        def watched_latch(self, error):
+            # Before the failure wakes the map.
+            stopped.append(self._ended)
+            latch(self, error)
+
+        def call(i):
+            both_started.wait()
+            if i == 0:
+                raise ValueError(i)
+            assert release.wait(EVENT_TIMEOUT)
+            ended.append(i)
+            return i
+
+        def interrupted_wait(futures, **kwargs):
+            # The waits for the calls after the failure, not for the end of
+            # the batch.
+            if stopped and stopped[0] not in futures:
+                waits.append(None)
+                if len(waits) == 1:
+                    raise KeyboardInterrupt
+                # The call ends while the map waits for it again.
+                release.set()
+            return wait(futures, **kwargs)
+
+        def map_():
+            try:
+                return scope.map(call, range(2))
+            except KeyboardInterrupt:
+                raised.append(list(ended))
+                raise
+
+        try:
+            with (
+                mock.patch.object(_S3Batch, "_latch", watched_latch),
+                mock.patch("pyathena.filesystem.s3_executor.wait", interrupted_wait),
+                pytest.raises(KeyboardInterrupt) as info,
+            ):
+                call_bounded(map_)
+            assert raised == [[1]]
+            assert isinstance(info.value.__context__, ValueError)
+        finally:
+            release.set()
+            stopped.clear()
+            shutdown_bounded(scope)
+            pool.shutdown()
+
+    @pytest.mark.asyncio
+    async def test_map_async_cancelled_after_failure(self):
+        # GH-1613: a cancellation while the map waits for the running calls
+        # after a failure has stopped the batch, such as the one of
+        # asyncio.run() at the end of the event loop, is raised once they have
+        # ended, with the failure as its context.
+        release = threading.Event()
+        both_started = threading.Barrier(2, timeout=EVENT_TIMEOUT)
+        draining = asyncio.Event()
+        drain_async = _S3Batch.drain_async
+        drains = []
+        ended = []
+        cancelled = []
+        pool = S3ThreadPool(2)
+        scope = _S3PoolScope(pool, 2)
+
+        def call(i):
+            both_started.wait()
+            if i == 0:
+                raise ValueError(i)
+            assert release.wait(EVENT_TIMEOUT)
+            ended.append(i)
+            return i
+
+        async def watched_drain_async(self):
+            drains.append(None)
+            if len(drains) == 1:
+                draining.set()
+            else:
+                # The call ends once the map waits for it again.
+                asyncio.get_running_loop().call_soon(release.set)
+            await drain_async(self)
+
+        async def map_():
+            try:
+                await scope.map_async(call, range(2))
+            except asyncio.CancelledError as e:
+                # The calls that have ended when the map raises.
+                cancelled.append((e, list(ended)))
+                raise
+
+        try:
+            with mock.patch.object(_S3Batch, "drain_async", watched_drain_async):
+                task = asyncio.ensure_future(map_())
+                await await_bounded(draining.wait())
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await await_bounded(task)
+            ((error, ended_when_raised),) = cancelled
+            assert ended_when_raised == [1]
+            assert isinstance(error.__context__, ValueError)
+        finally:
+            release.set()
             await asyncio.to_thread(shutdown_bounded, scope)
             pool.shutdown()
 
