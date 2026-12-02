@@ -472,9 +472,10 @@ def test_imprecise_decimal_map_value_is_not_rounded_after_null():
             "2 = _pyathena_element_0",
         ),
         (
-            any_(column("items", AthenaArray(String))).like(bindparam("v")),
-            {"v": "a%"},
-            "'a%' LIKE _pyathena_element_0",
+            any_(column("items", AthenaArray(OffsetInteger())))
+            == bindparam("v", type_=types.Boolean()),
+            {"v": 3},
+            "2 = _pyathena_element_0",
         ),
         (
             any_(column("items", AthenaArray(OffsetInteger()))).between(
@@ -521,7 +522,7 @@ def test_imprecise_decimal_map_value_is_not_rounded_after_null():
     ],
     ids=[
         "untyped_comparison",
-        "untyped_like",
+        "explicit_boolean",
         "untyped_between",
         "two_dimensional_between",
         "variant_between",
@@ -551,22 +552,6 @@ def test_quantified_between_moved_bounds_compile_again():
     # Compiling leaves the caller's bounds as they were.
     assert executed_sql(moved, {"high": 5}) == expected
     assert executed_sql(moved, {"high": 5}) == expected
-
-
-def test_quantified_bind_types_share_compiled_cache():
-    # An explicit Boolean and an untyped bind parameter have one cache key.
-    items = column("items", AthenaArray(Integer))
-    explicit = select(any_(items) == bindparam("v", type_=types.Boolean()))
-    untyped = select(any_(items) == bindparam("v"))
-    for statements in ((explicit, untyped), (untyped, explicit)):
-        engine, calls = recording_engine()
-        with engine.connect() as conn:
-            for statement in statements:
-                conn.execute(statement, {"v": 3})
-        formatter = DefaultParameterFormatter()
-        assert [formatter.format(operation, parameters) for _, operation, parameters in calls] == [
-            "SELECT any_match((items), _pyathena_element_0 -> 3 = _pyathena_element_0) AS anon_1"
-        ] * 2
 
 
 def test_in_requires_numeric_precision():

@@ -866,23 +866,28 @@ class AthenaStatementCompiler(SQLCompiler):
     def _compared_as_element(
         self,
         operand: Any,
-        binary: BinaryExpression[Any],
         aggregate: CollectionAggregate[Any],
         item_type: TypeEngine[Any],
+        in_lambda: bool,
     ) -> Any:
         """Give a bind parameter compared with an ARRAY quantifier the element type.
 
         The lambda of ``any_match()`` and ``all_match()`` compares the operand
         with an element, while SQLAlchemy types a bind parameter for the
         comparison with the quantifier: an untyped one gets the quantifier's
-        BOOLEAN type, and a value gets the array's scalar item type. A bind
-        parameter with another type keeps it, as one compared with a column does.
+        BOOLEAN type, and a value gets the array's scalar item type, or the
+        declared type of a column that is an array only in this dialect. The
+        values of IN and the arguments of a function used as a comparison keep
+        BOOLEAN, and a bind parameter with another type keeps it, as one
+        compared with a column does.
 
         Args:
             operand: An operand compared with the quantifier.
-            binary: The comparison.
             aggregate: The ``any_()`` or ``all_()`` of the comparison.
             item_type: The array's element type in this dialect.
+            in_lambda: Whether the comparison is rendered inside the lambda as
+                an element comparison, which IN and a function used as a
+                comparison are not.
 
         Returns:
             The operand, or a copy of the bind parameter with the element type.
@@ -894,10 +899,9 @@ class AthenaStatementCompiler(SQLCompiler):
                 and operand.type._type_affinity is not types.ARRAY
             )
             or (
-                type(operand.type) is types.Boolean
+                in_lambda
+                and type(operand.type) is types.Boolean
                 and item_type._type_affinity is not types.Boolean
-                and not isinstance(binary, FunctionAsBinary)
-                and binary.operator not in (operators.in_op, operators.not_in_op)
             )
         ):
             return operand._with_binary_element_type(item_type)
@@ -930,8 +934,12 @@ class AthenaStatementCompiler(SQLCompiler):
         )
         if array_type is not None:
             item_type = _ArrayTypeInspector.item_type(array_type)
+            in_lambda = not isinstance(binary, FunctionAsBinary) and binary.operator not in (
+                operators.in_op,
+                operators.not_in_op,
+            )
             if not aggregate_on_left:
-                operand = self._compared_as_element(operand, binary, aggregate, item_type)
+                operand = self._compared_as_element(operand, aggregate, item_type, in_lambda)
             elif binary.operator in (
                 operators.between_op,
                 operators.not_between_op,
@@ -939,7 +947,7 @@ class AthenaStatementCompiler(SQLCompiler):
                 # Replace the bounds in a copy, not in the caller's list.
                 bounds = operand._clone()
                 bounds.clauses = tuple(
-                    self._compared_as_element(bound, binary, aggregate, item_type)
+                    self._compared_as_element(bound, aggregate, item_type, in_lambda)
                     for bound in operand.clauses
                 )
                 operand = bounds
