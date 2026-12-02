@@ -1322,6 +1322,8 @@ SQLAlchemy can rewrite negation into an element-wise comparison before dialect c
 For example, SQLAlchemy 2.0 turns `~(any_(flags) == True)` into an element-wise `!= True` comparison, and older 2.0 releases also rewrite non-boolean comparisons this way; SQLAlchemy 2.1 negates the whole match instead.
 To negate the whole match, always explicitly group the comparison first: `~(any_(flags) == True).self_group()`.
 Quantifiers over subqueries retain their usual SQL compilation.
+A bind parameter compared with the quantifier, including each bound of `between()`, gets the element type when it is BOOLEAN and the element is not (SQLAlchemy types an untyped bind parameter written after the quantifier, such as `any_(array) == bindparam("v")`, as BOOLEAN), when the array is multidimensional, or when its type is the declared type of a column that is an array only on Athena (`with_variant()`).
+Other bind parameters keep their type, including the type of a value such as `bindparam("v", 3)`, and an untyped bind parameter written before the quantifier, such as `bindparam("v") == any_(array)`, is sent without processing.
 The lambda variable of `any_match` and `all_match` is named `_pyathena_element_<n>`, and PyAthena picks a name that does not occur, ignoring case, in the names and `text()` SQL it finds in the comparison and the statement.
 PyAthena does not find every name, such as the columns that `select(table)` expands to, a string ORDER BY label, a `filter()` lambda given as a bind parameter, or a schema name from `schema_translate_map`, so do not start names in the statement with `_pyathena_element`.
 
