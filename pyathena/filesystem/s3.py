@@ -3913,22 +3913,27 @@ class S3FileSystem(AbstractFileSystem):
             # lists them in a directory, where a key that ends in a slash
             # names a local directory as the other listed keys do.
             given = pairing.path1 if isinstance(pairing.path1, list) else [pairing.path1]
-            literals = (
-                {p for p in given if isinstance(p, S3Path)}
-                if not (pairing.expands and pairing.recursive)
-                else set()
-            )
+            # A version names one object, also in a recursive get().
+            literals = {
+                p
+                for p in given
+                if isinstance(p, S3Path)
+                and (p.version_id or not (pairing.expands and pairing.recursive))
+            }
             if pairing.expands and literals and isinstance(pairing.path2, str):
-                # A local path named after a key that ends in a slash names a
-                # file without the slash, as the key dir/ is written to dir in
-                # a directory.
+                # A local path named after a key that ends in a slash, below
+                # the destination, names a file without the slash, as the key
+                # dir/ is written to dir in a directory. The destination
+                # itself is kept as given.
+                root = pairing.path2.rstrip("/")
                 pairs = [
-                    (rp, lp.rstrip("/") or lp)
+                    (rp, lp.rstrip("/"))
                     if isinstance(rp, S3Path)
                     and rp in literals
                     and rp.name.endswith("/")
                     and isinstance(lp, str)
                     and lp.endswith("/")
+                    and lp.rstrip("/") not in (root, "")
                     else (rp, lp)
                     for rp, lp in pairs
                 ]

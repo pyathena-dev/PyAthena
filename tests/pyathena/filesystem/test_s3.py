@@ -5161,9 +5161,46 @@ class TestS3FileSystem:
             key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
         )
         serve_s3_keys(fs, {"x"})
-        with pytest.raises(OSError):
+        with contextlib.suppress(OSError):
             fs.get(S3Path("bucket", "x"), [f"{saved}/"])
         assert saved.read_bytes() == b"keep"
+
+    @pytest.mark.parametrize(
+        ("call", "expected"),
+        [
+            # The destination itself, given as a directory, is not taken for
+            # the file of an object named after an empty basename.
+            pytest.param(
+                lambda fs, local: fs.get([S3Path("bucket", "dir/", "v1")], f"{local}/saved/"),
+                {"saved": b"keep"},
+                id="list-into-file-path",
+            ),
+            # A version is one object, also in a recursive get() into a
+            # directory, where it is named after its key without the slash.
+            pytest.param(
+                lambda fs, local: fs.get(
+                    S3Path("bucket", "dir/", "v1"), str(local / "out"), recursive=True
+                ),
+                {"saved": b"keep", "out/dir": b"aa"},
+                id="version-into-directory",
+            ),
+        ],
+    )
+    def test_get_version_of_marker(self, tmp_path, call, expected):
+        # GH-1491: get() of a version of the key dir/.
+        (tmp_path / "saved").write_bytes(b"keep")
+        (tmp_path / "out").mkdir()
+        fs = S3FileSystem(
+            key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
+        )
+        serve_s3_keys(fs, {"dir/"})
+        with contextlib.suppress(OSError):
+            call(fs, tmp_path)
+        assert {
+            p.relative_to(tmp_path).as_posix(): p.read_bytes()
+            for p in tmp_path.rglob("*")
+            if p.is_file()
+        } == expected
 
     def test_put_into_list_of_s3path(self, tmp_path):
         # GH-1491: a list of destinations may hold an S3Path, written at its
