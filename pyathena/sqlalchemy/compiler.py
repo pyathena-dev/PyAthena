@@ -804,11 +804,7 @@ class AthenaStatementCompiler(SQLCompiler):
                 operand.type is aggregate.element.type
                 and operand.type._type_affinity is not types.ARRAY
             )
-            or (
-                in_lambda
-                and type(operand.type) is types.Boolean
-                and item_type._type_affinity is not types.Boolean
-            )
+            or (in_lambda and type(operand.type) is types.Boolean)
         ):
             return operand._with_binary_element_type(item_type)
         return operand
