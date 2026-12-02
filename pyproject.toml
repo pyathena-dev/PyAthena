@@ -89,6 +89,9 @@ polars = [
 
 [dependency-groups]
 dev = [
+    # botocore 1.44.5 and later define the VersionId of the multipart upload
+    # responses, which the tests of the response models check.
+    "botocore>=1.44.5",
     "sqlalchemy[asyncio]>=2.0.52",
     "pandas>=3.0.0",
     "pyarrow>=22.0.0",

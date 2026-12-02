@@ -1714,6 +1714,10 @@ class S3MultipartUpload(_S3Response):
         owner: The ``Owner`` of the upload, returned by ListMultipartUploads.
         initiator: The ``Initiator`` of the upload, returned by
             ListMultipartUploads.
+        version_id: The ``VersionId`` of the object being uploaded, which S3
+            returns when the bucket has versioning enabled, except for
+            directory buckets, and botocore reads since 1.44.5; None when the
+            response has none.
 
     Note:
         Used internally by S3FileSystem for large file upload operations,
@@ -1739,6 +1743,8 @@ class S3MultipartUpload(_S3Response):
     storage_class: str | None
     owner: S3Owner | None
     initiator: S3Owner | None
+    # A default for the instances that pickles of earlier versions restore.
+    version_id: str | None = None
 
     def __init__(self, response: Mapping[str, Any]) -> None:
         """Initialize the upload from an S3 API response.
@@ -1769,6 +1775,7 @@ class S3MultipartUpload(_S3Response):
             storage_class=response.get("StorageClass"),
             owner=S3Owner(owner) if owner else None,
             initiator=S3Owner(initiator) if initiator else None,
+            version_id=response.get("VersionId"),
         )
 
     def request_identity(self) -> dict[str, Any]:
@@ -1811,6 +1818,10 @@ class S3MultipartUploadPart(_S3Response):
         bucket_key_enabled: Whether the part uses an S3 Bucket Key
             (``BucketKeyEnabled``).
         request_charged: The ``RequestCharged`` field of the response.
+        version_id: The ``VersionId`` of the object being uploaded, which S3
+            returns when the bucket has versioning enabled, except for
+            directory buckets, and botocore reads since 1.44.5; None when the
+            response has none.
 
     Note:
         Parts must be at least 5MB except for the last part. Used internally
@@ -1837,6 +1848,8 @@ class S3MultipartUploadPart(_S3Response):
     sse_kms_key_id: str | None
     bucket_key_enabled: bool | None
     request_charged: str | None
+    # A default for the instances that pickles of earlier versions restore.
+    version_id: str | None = None
 
     def __init__(self, part_number: int, response: Mapping[str, Any]) -> None:
         """Initialize the part from an UploadPart or UploadPartCopy response.
@@ -1862,6 +1875,7 @@ class S3MultipartUploadPart(_S3Response):
             sse_kms_key_id=response.get("SSEKMSKeyId"),
             bucket_key_enabled=response.get("BucketKeyEnabled"),
             request_charged=response.get("RequestCharged"),
+            version_id=response.get("VersionId"),
         )
 
     def to_api_repr(self, checksum_algorithm: str | None) -> dict[str, Any]:
