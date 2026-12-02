@@ -21,8 +21,8 @@ and ``execute()`` takes one of these values:
 - ``"GetQueryResultStream"``: the result as an Apache Arrow stream from
   ``GetQueryResultStream`` (see :mod:`pyathena.stream.transport`), which serves only
   queries with managed query results on an engine that supports it, such as Athena
-  DuckDB, and requires pyarrow 22.0.0 or later. ``Cursor``, ``DictCursor``, and their Async and Aio
-  variants convert the values with the ``stream_converter``
+  DuckDB, and requires pyarrow 22.0.0 or later. ``Cursor``, ``DictCursor``, and
+  their Async and Aio variants convert the values with the ``stream_converter``
   of the cursor (see :mod:`pyathena.stream.converter`), whose default gives the
   scalar values of ``GetQueryResults`` with the default converter, and keeps the
   types of the values in arrays, maps, and structs. The Arrow, pandas, and Polars

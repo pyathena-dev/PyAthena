@@ -15,6 +15,13 @@ PyAthena 5.0 runs queries on Athena DuckDB as well as on Athena engine version 3
 To do so, it determines the engine of each query before sending it, and that changes some behavior on Athena engine version 3 too.
 This page lists the changes that can affect code written for PyAthena 4.x.
 
+(upgrading-botocore)=
+
+## boto3 and botocore 1.44.17 or later
+
+PyAthena 5.0 requires boto3 and botocore 1.44.17 or later, the first releases that support Athena DuckDB.
+PyAthena 4.x requires 1.43.31 or later.
+
 (upgrading-engine-lookup)=
 
 ## A GetWorkGroup request per workgroup
