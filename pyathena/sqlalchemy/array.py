@@ -397,6 +397,28 @@ class _ArrayTypeInspector:
             return not element_types or any(self.has_unknown_type(item) for item in element_types)
         return isinstance(type_, types.NullType)
 
+    def has_imprecise_decimal(self, type_: TypeEngine[Any]) -> bool:
+        """Return whether a type, or one of its elements, is a decimal type without a precision.
+
+        A cast to Athena's ``DECIMAL`` without a precision rounds a value to
+        scale zero. ``Float`` and its subclasses are not decimal types.
+
+        Args:
+            type_: The declared type.
+
+        Returns:
+            True if the type or one of its elements resolves to a ``Numeric``
+            without a precision.
+        """
+        type_ = self.dialect_type(type_)
+        if isinstance(type_, sqltypes.ARRAY):
+            return self.has_imprecise_decimal(self.item_type(type_))
+        if isinstance(type_, _CompositeValueType):
+            return any(self.has_imprecise_decimal(item) for item in type_._element_types())
+        if isinstance(type_, types.Float):
+            return False
+        return isinstance(type_, types.Numeric) and type_.precision is None
+
     @staticmethod
     def element_variant_keys(element_types: list[TypeEngine[Any]]) -> tuple[Any, ...]:
         """Return the cache keys of the ``with_variant()`` types of element types.

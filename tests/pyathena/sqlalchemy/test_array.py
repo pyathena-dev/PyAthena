@@ -19,6 +19,7 @@ from sqlalchemy import (
     cast,
     column,
     func,
+    insert,
     literal,
     literal_column,
     select,
@@ -412,6 +413,52 @@ def test_map_subclass_arguments_are_part_of_cache_key():
     (_, operation, parameters) = calls[-1]
     assert DefaultParameterFormatter().format(operation, parameters) == (
         "SELECT CAST(MAP(ARRAY['k'], ARRAY['second:v']) AS MAP(VARCHAR, VARCHAR)) AS anon_1"
+    )
+
+
+@pytest.mark.parametrize(
+    ("column_type", "value", "expected"),
+    [
+        (AthenaMap(String, types.Numeric()), None, "null"),
+        (AthenaStruct(("n", types.Numeric()), ("tag", String)), None, "null"),
+        (
+            AthenaStruct(("x", AthenaMap(String, AthenaArray(types.Numeric())))),
+            None,
+            "null",
+        ),
+        (
+            AthenaStruct(("n", types.Numeric()), ("tag", String)),
+            (Decimal("1.5"), "x"),
+            "ROW(DECIMAL '1.5', 'x')",
+        ),
+        (
+            AthenaMap(String, types.Numeric()),
+            {"a": Decimal("1.5")},
+            "MAP(ARRAY['a'], ARRAY[DECIMAL '1.5'])",
+        ),
+    ],
+    ids=["map-null", "row-null", "nested-null", "row-tuple", "map-dict"],
+)
+@pytest.mark.parametrize("bound", [True, False])
+def test_imprecise_decimal_map_and_row_values_are_not_cast(column_type, value, expected, bound):
+    statement = insert(Table("t", MetaData(), Column("c", column_type))).values(c=value)
+    sql = (
+        executed_sql(statement)
+        if bound
+        else str(statement.compile(dialect=AthenaDialect(), compile_kwargs={"literal_binds": True}))
+    )
+    assert sql.replace("NULL", "null") == f"INSERT INTO t (c) VALUES ({expected})"
+
+
+def test_imprecise_decimal_map_value_is_not_rounded_after_null():
+    table = Table("t", MetaData(), Column("c", AthenaMap(String, types.Numeric())))
+    engine, calls = recording_engine()
+    with engine.connect() as conn:
+        conn.execute(insert(table).values(c=None))
+        conn.execute(insert(table).values(c={"a": Decimal("1.5")}))
+    (_, operation, parameters) = calls[-1]
+    assert DefaultParameterFormatter().format(operation, parameters) == (
+        "INSERT INTO t (c) VALUES (MAP(ARRAY['a'], ARRAY[DECIMAL '1.5']))"
     )
 
 

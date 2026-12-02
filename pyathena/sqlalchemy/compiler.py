@@ -1294,15 +1294,17 @@ class AthenaStatementCompiler(SQLCompiler):
             CompileError: For a type that cannot be cast.
         """
         bound_value = cast._annotations.get("_pyathena_array_bind", False)
+        inspector = self._array_type_inspector
         if (
             bound_value
-            and isinstance(
-                self._array_type_inspector.dialect_type(cast.type), (AthenaMap, AthenaStruct)
+            and isinstance(inspector.dialect_type(cast.type), (AthenaMap, AthenaStruct))
+            and (
+                inspector.has_unknown_type(cast.type) or inspector.has_imprecise_decimal(cast.type)
             )
-            and self._array_type_inspector.has_unknown_type(cast.type)
         ):
             # A MAP or ROW whose types are not known, such as a reflected one,
-            # binds its value without the cast.
+            # binds its value without the cast. So does one with a decimal type
+            # without a precision, which the cast would round to scale zero.
             return self.process(cast.clause, **kwargs)
         type_clause = self._dml_type_compiler.process(cast.type, require_precision=bound_value)
         return f"CAST({self.process(cast.clause, **kwargs)} AS {type_clause})"
