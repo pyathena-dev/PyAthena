@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 import re
 from collections.abc import Mapping
-from itertools import product
+from itertools import chain, product
 from typing import TYPE_CHECKING, Any, ClassVar, cast
 
 from sqlalchemy import exc, select, type_coerce, types, util
@@ -20,6 +20,7 @@ from sqlalchemy.sql.compiler import (
 from sqlalchemy.sql.elements import (
     BindParameter,
     Cast,
+    ClauseList,
     CollectionAggregate,
     Null,
     Slice,
@@ -28,6 +29,7 @@ from sqlalchemy.sql.elements import (
     _label_reference,
     _textual_label_reference,
 )
+from sqlalchemy.sql.functions import FunctionAsBinary
 from sqlalchemy.sql.schema import Column
 from sqlalchemy.sql.selectable import (
     CompoundSelect,
@@ -66,7 +68,8 @@ if TYPE_CHECKING:
         Table,
         UniqueConstraint,
     )
-    from sqlalchemy.sql.ddl import CreateTable
+    from sqlalchemy.sql.ddl import CreateTable, ExecutableDDLElement
+    from sqlalchemy.sql.elements import BinaryExpression, ClauseElement
     from sqlalchemy.sql.functions import Function
     from sqlalchemy.sql.selectable import GenerativeSelect
     from sqlalchemy.sql.type_api import TypeEngine, _LiteralProcessorType
@@ -433,7 +436,7 @@ class AthenaDMLTypeCompiler(GenericTypeCompiler):
             and resolved.precision is None
         ):
             raise exc.CompileError(
-                "ARRAY decimal values require explicit Numeric precision; "
+                "ARRAY, MAP, and ROW decimal values require explicit Numeric precision; "
                 "specify precision and scale to avoid implicit rounding"
             )
         # Dispatch the declared type so a compilation rule registered for a
@@ -720,13 +723,44 @@ class AthenaStatementCompiler(SQLCompiler):
         """
         return _ArrayUpdateCompiler(self).process(expression, **kw)
 
-    def _array_lambda_name(self):
-        names = {
-            str(
-                element.text if isinstance(element, TextClause) else getattr(element, "name", "")
-            ).lower()
-            for element in visitors.iterate(self.statement)
-        }
+    def _array_lambda_name(self, comparison: BinaryExpression[Any]) -> str:
+        """Return a lambda variable name for an ARRAY quantified comparison.
+
+        The comparison becomes the body of the lambda, so the name avoids the
+        names in the comparison and in the statement: element names, textual
+        SQL, and the names and schemas of the tables of their elements. The
+        statement is the compiled one, or, when the compiler has none, the
+        outermost statement being compiled, such as the SELECT that
+        ``CreateView`` or ``Select.into()`` stores; without either, only the
+        comparison is scanned. Schemas are checked as declared: a compiled
+        statement is reused with other ``schema_translate_map`` values, so the
+        translated names are not known here.
+
+        Args:
+            comparison: The comparison with an ``any_()`` or ``all_()`` operand.
+
+        Returns:
+            A ``_pyathena_element_<n>`` name that none of these names contains
+            and that this compiler has not returned before.
+        """
+        scopes: list[ClauseElement] = [comparison]
+        if self.statement is not None:
+            scopes.append(self.statement)
+        elif self.stack:
+            scopes.append(self.stack[0]["selectable"])
+        names: set[str] = set()
+        for element in chain.from_iterable(visitors.iterate(scope) for scope in scopes):
+            if isinstance(element, TextClause):
+                names.add(element.text.lower())
+                continue
+            table = getattr(element, "table", None)
+            for name in (
+                getattr(element, "name", None),
+                getattr(table, "name", None),
+                getattr(table, "schema", None),
+            ):
+                if name is not None:
+                    names.add(str(name).lower())
         index = getattr(self, "_array_lambda_index", 0)
         # Textual SQL can embed a column name inside a larger expression.
         while any(f"_pyathena_element_{index}" in name for name in names):
@@ -760,8 +794,21 @@ class AthenaStatementCompiler(SQLCompiler):
             else None
         )
         if array_type is not None:
-            variable = self._array_lambda_name()
+            variable = self._array_lambda_name(binary)
             predicate = binary._clone()
+            if isinstance(predicate, FunctionAsBinary):
+                # Its left and right are entries of the function's argument list,
+                # which the clone shares with the caller. Copy the function, its
+                # grouping, and the list, not the arguments; an annotated function
+                # copies the list that it memoizes, so drop that.
+                sql_function = predicate.sql_function._clone()
+                grouping = sql_function.clause_expr._clone()
+                arguments = cast(ClauseList, grouping.element)._clone()
+                arguments.clauses = list(arguments.clauses)
+                grouping.element = arguments
+                sql_function.clause_expr = grouping
+                sql_function._reset_memoizations()
+                predicate.sql_function = sql_function
             item_type = _ArrayTypeInspector.item_type(array_type)
             if aggregate_on_left:
                 predicate.left = Column(variable, item_type)
@@ -1121,9 +1168,20 @@ class AthenaStatementCompiler(SQLCompiler):
         Raises:
             CompileError: For a type that cannot be cast.
         """
-        type_clause = self._dml_type_compiler.process(
-            cast.type, require_precision=cast._annotations.get("_pyathena_array_bind", False)
-        )
+        bound_value = cast._annotations.get("_pyathena_array_bind", False)
+        inspector = self._array_type_inspector
+        if (
+            bound_value
+            and isinstance(inspector.dialect_type(cast.type), (AthenaMap, AthenaStruct))
+            and (
+                inspector.has_unknown_type(cast.type) or inspector.has_imprecise_decimal(cast.type)
+            )
+        ):
+            # A MAP or ROW whose types are not known, such as a reflected one,
+            # binds its value without the cast. So does one with a decimal type
+            # without a precision, which the cast would round to scale zero.
+            return self.process(cast.clause, **kwargs)
+        type_clause = self._dml_type_compiler.process(cast.type, require_precision=bound_value)
         return f"CAST({self.process(cast.clause, **kwargs)} AS {type_clause})"
 
     def visit_athena_array_json_projection(self, expression, **kw):
@@ -1339,8 +1397,10 @@ class AthenaDDLCompiler(DDLCompiler):
     - Partitioning (both Hive-style and Iceberg transforms)
     - Bucketing/clustering for optimized queries
 
-    The compiler uses backtick quoting for DDL identifiers (different from
-    DML which uses double quotes) and handles Athena's reserved words.
+    Athena parses most DDL with Hive, so the compiler quotes identifiers with
+    backticks and the DDL reserved words. ``CREATE VIEW``, ``DROP VIEW``, and
+    ``CREATE TABLE AS``, which Athena parses with Trino, use the double quotes
+    and reserved words of DML instead.
 
     Example:
         A table created with this compiler might generate::
@@ -1361,6 +1421,14 @@ class AthenaDDLCompiler(DDLCompiler):
         https://docs.aws.amazon.com/athena/latest/ug/create-table.html
     """
 
+    # The visit names of the DDL statements that Athena parses with Trino.
+    _TRINO_STATEMENTS: ClassVar[frozenset[str]] = frozenset(
+        {"create_view", "drop_view", "create_table_as"}
+    )
+
+    _parsed_by_trino: bool
+    _preparer: IdentifierPreparer
+
     @property  # type: ignore[explicit-override]  # python/mypy#15900
     @override
     def preparer(self) -> IdentifierPreparer:
@@ -1368,29 +1436,30 @@ class AthenaDDLCompiler(DDLCompiler):
 
     @preparer.setter
     def preparer(self, value: IdentifierPreparer) -> None:
-        """Keep a DDL preparer and replace any other preparer with one.
+        """Keep the assigned preparer for a statement in ``_TRINO_STATEMENTS``.
 
-        ``Compiler.__init__`` assigns the dialect's DML preparer and then, for a
-        ``schema_translate_map``, a copy of the current preparer that renders
-        schema placeholders. Keeping that copy translates the schema while
-        quoting with backticks and the DDL reserved words.
+        Any other statement replaces a preparer that is not an
+        ``AthenaDDLIdentifierPreparer`` with one. ``Compiled.__init__`` assigns
+        the dialect's DML preparer and then, for a ``schema_translate_map``, a
+        copy of the current preparer that renders schema placeholders, so
+        translated schemas are quoted like the statement's other names.
 
         Args:
             value: The preparer to use.
         """
-        if not isinstance(value, AthenaDDLIdentifierPreparer):
+        if not self._parsed_by_trino and not isinstance(value, AthenaDDLIdentifierPreparer):
             value = AthenaDDLIdentifierPreparer(self.dialect)
         self._preparer = value
 
     def __init__(
         self,
         dialect: AthenaDialect,
-        statement: CreateTable,
+        statement: ExecutableDDLElement,
         schema_translate_map: dict[str | None, str | None] | None = None,
         render_schema_translate: bool = False,
         compile_kwargs: dict[str, Any] | None = None,
     ):
-        """Initialize the DDL compiler with an ``AthenaDDLIdentifierPreparer``.
+        """Initialize the DDL compiler with the preparer for the statement's parser.
 
         Args:
             dialect: The Athena dialect.
@@ -1402,6 +1471,10 @@ class AthenaDDLCompiler(DDLCompiler):
             compile_kwargs: Compiler keyword arguments. ``None`` is replaced with
                 an empty mapping.
         """
+        # Compiled.__init__ assigns the preparer before it stores the statement.
+        self._parsed_by_trino = (
+            statement is not None and statement.__visit_name__ in self._TRINO_STATEMENTS
+        )
         super().__init__(
             dialect=dialect,
             statement=statement,

@@ -38,9 +38,12 @@ from sqlalchemy import (
     union_all,
     update,
 )
+from sqlalchemy import schema as sa_schema
 from sqlalchemy.engine.url import make_url
 from sqlalchemy.ext.compiler import compiles
+from sqlalchemy.ext.hybrid import hybrid_property
 from sqlalchemy.orm import aliased, declarative_base
+from sqlalchemy.sql import ddl as sql_ddl
 from sqlalchemy.sql import literal, literal_column, operators, quoted_name
 from sqlalchemy.sql.compiler import FROM_LINTING, SQLCompiler
 from sqlalchemy.sql.ddl import CreateTable, DropTable
@@ -84,6 +87,25 @@ DIFFICULT_PARAMETER_NAMES = [
     "q?marks",
     "1param",
     "1col:on",
+]
+
+
+# SQLAlchemy 2.1 adds CreateView and Select.into(), and makes the private
+# _DropView of SQLAlchemy 2.0 public as DropView.
+CreateView = getattr(sa_schema, "CreateView", None)
+DropView = getattr(sa_schema, "DropView", None) or sql_ddl._DropView
+requires_create_view = pytest.mark.skipif(
+    CreateView is None, reason="CreateView and Select.into() require SQLAlchemy 2.1"
+)
+
+# Names that the Trino (DML) and Hive (DDL) preparers quote differently, and
+# their Trino quoting.
+TRINO_QUOTED_NAMES = [
+    ("select", '"select"'),
+    ("unnest", '"unnest"'),
+    ("date", "date"),
+    ("_events", "_events"),
+    ('a"b', '"a""b"'),
 ]
 
 
@@ -222,6 +244,16 @@ class TestAthenaTypeCompiler:
         dialect = AthenaDialect()
         assert dialect.type_compiler_instance.process(type_) == ddl
         assert str(cast(column("x"), type_).compile(dialect=dialect)) == f"CAST(x AS {cast_type})"
+
+
+class _ShiftedInteger(types.TypeDecorator):
+    """An integer whose bound value adds a column that only SQL text names."""
+
+    impl = Integer
+    cache_ok = True
+
+    def bind_expression(self, bindvalue):
+        return bindvalue + literal_column("_pyathena_element_0")
 
 
 class _DecoratedDateTime(types.TypeDecorator):
@@ -396,6 +428,41 @@ class TestAthenaStatementCompiler:
     def _compile_sql(self, expression):
         return str(expression.compile(dialect=self.dialect, compile_kwargs={"literal_binds": True}))
 
+    def _compile_stored_sql(self, expression):
+        # The DDL compiler compiles the SELECT of CreateView and Select.into(),
+        # and the expressions of other DDL, with this statement compiler, which
+        # has no statement of its own.
+        compiler = self.dialect.ddl_compiler(self.dialect, None).sql_compiler
+        return compiler.process(expression, literal_binds=True)
+
+    @pytest.mark.parametrize("orm", [False, True], ids=["function", "orm_hybrid_expression"])
+    def test_array_quantified_function_comparison_compiles_again(self, orm):
+        # Compiling leaves the caller's function as it was, also for the
+        # annotated function of an ORM hybrid expression.
+        if orm:
+            base = declarative_base()
+
+            class Person(base):
+                __tablename__ = "people"
+                id = Column(Integer, primary_key=True)
+                name = Column(String)
+                words = Column(AthenaArray(String))
+
+                @hybrid_property
+                def starts_with_word(self):
+                    return func.starts_with(self.name, any_(self.words))
+
+            comparison = Person.starts_with_word.expression.as_comparison(1, 2)
+        else:
+            people = table("people", column("name", String), column("words", AthenaArray(String)))
+            comparison = func.starts_with(people.c.name, any_(people.c.words)).as_comparison(1, 2)
+        expected = (
+            "any_match((people.words), _pyathena_element_0 -> "
+            "starts_with(people.name, _pyathena_element_0))"
+        )
+        assert self._compile_sql(comparison) == expected
+        assert self._compile_sql(comparison) == expected
+
     @pytest.mark.parametrize(("aggregate", "function"), [(any_, "any_match"), (all_, "all_match")])
     @pytest.mark.parametrize(
         ("op", "sql_operator"),
@@ -432,12 +499,60 @@ class TestAthenaStatementCompiler:
             (literal_column("_pyathena_element_0 + 1"), "_pyathena_element_0 + 1"),
             (literal_column('"_pyathena_element_0" + 1'), '"_pyathena_element_0" + 1'),
             (text("_pyathena_element_0 + 1"), "_pyathena_element_0 + 1"),
+            (
+                Table("_pyathena_element_0", MetaData(), Column("id", Integer)).c.id,
+                "_pyathena_element_0.id",
+            ),
+            (
+                Table(
+                    "events", MetaData(), Column("id", Integer), schema="_pyathena_element_0"
+                ).c.id,
+                "_pyathena_element_0.events.id",
+            ),
         ],
     )
     def test_array_lambda_does_not_capture_column_names(self, scalar, expected):
         items = column("items", AthenaArray(Integer))
         sql = self._compile_sql(scalar == any_(items))
         assert f"_pyathena_element_1 -> {expected} = _pyathena_element_1" in sql
+
+    def test_array_lambda_does_not_capture_column_names_without_statement(self):
+        items = column("items", AthenaArray(Integer))
+        sql = self._compile_stored_sql(column("_pyathena_element_0", Integer) == any_(items))
+        assert "_pyathena_element_1 -> _pyathena_element_0 = _pyathena_element_1" in sql
+
+    @pytest.mark.parametrize("stored", [False, True])
+    def test_array_lambda_does_not_capture_names_outside_the_comparison(self, stored):
+        # The comparison names _pyathena_element_0 only through SQL that
+        # bind_expression() renders. It sits in a subquery and only the outer
+        # SELECT names that column, so the outermost statement must be scanned.
+        events = Table(
+            "events",
+            MetaData(),
+            Column("_pyathena_element_0", Integer),
+            Column("items", AthenaArray(Integer)),
+        )
+        statement = select(events.c["_pyathena_element_0"]).where(
+            select(events.c["items"])
+            .where(literal(1, _ShiftedInteger()) == any_(events.c["items"]))
+            .exists()
+        )
+        sql = self._compile_stored_sql(statement) if stored else self._compile_sql(statement)
+        assert "_pyathena_element_1 -> 1 + _pyathena_element_0 = _pyathena_element_1" in sql
+
+    @requires_create_view
+    @pytest.mark.parametrize("construct", ["view", "into"])
+    def test_stored_select_array_lambda_does_not_capture_column_names(self, construct):
+        events = Table("events", MetaData(), Column("items", AthenaArray(Integer)))
+        statement = select(events.c["items"]).where(
+            column("_pyathena_element_0", Integer) == any_(events.c["items"])
+        )
+        ddl = CreateView(statement, "v") if construct == "view" else statement.into("v")
+        sql = str(ddl.compile(dialect=self.dialect))
+        assert (
+            "any_match((events.items), "
+            "_pyathena_element_1 -> _pyathena_element_0 = _pyathena_element_1)"
+        ) in sql
 
     def test_array_index_does_not_repeat_expression(self):
         items = column("items", AthenaArray(Integer))
@@ -1301,7 +1416,8 @@ class TestAthenaDDLCompiler:
     """Compile-only (no AWS) tests for the DDL compiler.
 
     Covers column type rendering in CREATE TABLE, where STRUCT and nested MAP
-    types use Hive syntax, and S3 Tables support.
+    types use Hive syntax, S3 Tables support, and identifier quoting, which
+    follows Trino for views and CREATE TABLE AS.
 
     S3 Tables are queried by setting the connection ``catalog_name`` to
     ``s3tablescatalog/<table-bucket>`` and using the namespace as the table
@@ -1352,6 +1468,49 @@ class TestAthenaDDLCompiler:
         assert f"CREATE EXTERNAL TABLE {expected_table} (" in create
         assert f"LOCATION 's3://bucket/path/{expected_location}/events/'" in create
         assert drop.strip() == f"DROP TABLE {expected_table}"
+
+    @requires_create_view
+    @pytest.mark.parametrize(("name", "expected"), TRINO_QUOTED_NAMES)
+    def test_trino_ddl_quotes_names_with_double_quotes(self, name, expected):
+        # Athena parses CREATE VIEW and CREATE TABLE AS with Trino, which
+        # rejects backticks.
+        statement = select(Table("source", MetaData(), Column("id", Integer)).c.id)
+        dialect = AthenaDialect()
+        view = CreateView(statement, name)
+        assert str(view.compile(dialect=dialect)).startswith(f"CREATE VIEW {expected} AS ")
+        ctas = statement.into(name)
+        assert str(ctas.compile(dialect=dialect)).startswith(f"CREATE TABLE {expected} AS ")
+
+    @pytest.mark.parametrize(("name", "expected"), TRINO_QUOTED_NAMES)
+    def test_trino_drop_view_quotes_names_with_double_quotes(self, name, expected):
+        # Athena parses DROP VIEW with Trino, which rejects backticks.
+        view = Table(name, MetaData(), Column("id", Integer))
+        sql = str(DropView(view).compile(dialect=AthenaDialect()))
+        assert sql.strip() == f"DROP VIEW {expected}"
+
+    @requires_create_view
+    def test_trino_ddl_applies_schema_translate_map(self):
+        engine, calls = recording_engine()
+        source = Table("source", MetaData(schema="src"), Column("id", Integer))
+        view = CreateView(select(source.c.id), "events", schema="dst")
+        translate_map = {"src": "my src", "dst": "my-dst"}
+        with engine.connect().execution_options(schema_translate_map=translate_map) as conn:
+            conn.execute(view)
+            conn.execute(select(source.c.id).into("copy", schema="dst"))
+
+        create_view, create_ctas = (sql.strip() for _, sql, _ in calls)
+        body = 'SELECT "my src".source.id \nFROM "my src".source'
+        assert create_view == f'CREATE VIEW "my-dst".events AS {body}'
+        assert create_ctas == f'CREATE TABLE "my-dst".copy AS {body}'
+
+    def test_trino_drop_view_applies_schema_translate_map(self):
+        engine, calls = recording_engine()
+        view = Table("events", MetaData(schema="dst"), Column("id", Integer))
+        with engine.connect().execution_options(schema_translate_map={"dst": "my-dst"}) as conn:
+            conn.execute(DropView(view))
+
+        ((_, drop_view, _),) = calls
+        assert drop_view.strip() == 'DROP VIEW "my-dst".events'
 
     @pytest.mark.parametrize(
         ("schema", "schema_translate_map", "cursor_kwargs", "expected_table", "expected_location"),

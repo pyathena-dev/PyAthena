@@ -1,7 +1,9 @@
+import warnings
 from datetime import date, datetime
 
 import pytest
-from sqlalchemy import types
+from sqlalchemy import column, exc, literal_column, types
+from sqlalchemy.sql import operators
 
 from pyathena.sqlalchemy.base import AthenaDialect
 from pyathena.sqlalchemy.types import (
@@ -30,6 +32,30 @@ class TestAthenaDate:
     @pytest.mark.parametrize("type_", [types.Date, types.DATE, AthenaDate])
     def test_python_type(self, type_):
         assert type_().dialect_impl(AthenaDialect()).python_type is date
+
+    @pytest.mark.parametrize(
+        ("operate", "expected"),
+        [
+            (lambda c, d: c.is_(None), "c IS NULL"),
+            (lambda c, d: c == d, "c = d"),
+            (lambda c, d: c < d, "c < d"),
+            (lambda c, d: c + literal_column("INTERVAL '1' DAY"), "c + INTERVAL '1' DAY"),
+        ],
+    )
+    def test_supported_operators_do_not_warn(self, operate, expected):
+        # SQLAlchemy 2.1 warns, when the expression is built, about an operator
+        # outside the operator classes of the type.
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", exc.SADeprecationWarning)
+            expression = operate(column("c", AthenaDate()), column("d", AthenaDate()))
+        assert str(expression.compile(dialect=AthenaDialect())) == expected
+
+    @pytest.mark.skipif(
+        not hasattr(operators, "OperatorClass"), reason="SQLAlchemy 2.0 has no operator classes."
+    )
+    def test_string_match_warns(self):
+        with pytest.warns(exc.SADeprecationWarning):
+            column("c", AthenaDate()).like("x")
 
 
 class TestAthenaTimestamp:
@@ -105,3 +131,27 @@ class TestAthenaTimestamp:
     )
     def test_python_type(self, type_):
         assert type_().dialect_impl(AthenaDialect()).python_type is datetime
+
+    @pytest.mark.parametrize(
+        ("operate", "expected"),
+        [
+            (lambda c, d: c.is_(None), "c IS NULL"),
+            (lambda c, d: c == d, "c = d"),
+            (lambda c, d: c < d, "c < d"),
+            (lambda c, d: c + literal_column("INTERVAL '1' DAY"), "c + INTERVAL '1' DAY"),
+        ],
+    )
+    def test_supported_operators_do_not_warn(self, operate, expected):
+        # SQLAlchemy 2.1 warns, when the expression is built, about an operator
+        # outside the operator classes of the type.
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", exc.SADeprecationWarning)
+            expression = operate(column("c", AthenaTimestamp()), column("d", AthenaTimestamp()))
+        assert str(expression.compile(dialect=AthenaDialect())) == expected
+
+    @pytest.mark.skipif(
+        not hasattr(operators, "OperatorClass"), reason="SQLAlchemy 2.0 has no operator classes."
+    )
+    def test_string_match_warns(self):
+        with pytest.warns(exc.SADeprecationWarning):
+            column("c", AthenaTimestamp()).like("x")
