@@ -60,6 +60,14 @@ class OffsetInteger(types.TypeDecorator):
         return value + 1 if value is not None else None
 
 
+class YesNoBoolean(types.TypeDecorator):
+    impl = types.Boolean
+    cache_ok = True
+
+    def process_bind_param(self, value, dialect):
+        return value == "Y" if isinstance(value, str) else value
+
+
 class DelegatingInterval(types.TypeDecorator):
     impl = types.Interval
     cache_ok = True
@@ -472,6 +480,11 @@ def test_imprecise_decimal_map_value_is_not_rounded_after_null():
             "2 = _pyathena_element_0",
         ),
         (
+            any_(column("items", AthenaArray(YesNoBoolean()))) == bindparam("v"),
+            {"v": "Y"},
+            "True = _pyathena_element_0",
+        ),
+        (
             any_(column("items", AthenaArray(OffsetInteger())))
             == bindparam("v", type_=types.Boolean()),
             {"v": 3},
@@ -522,6 +535,7 @@ def test_imprecise_decimal_map_value_is_not_rounded_after_null():
     ],
     ids=[
         "untyped_comparison",
+        "decorated_boolean_element",
         "explicit_boolean",
         "untyped_between",
         "two_dimensional_between",
