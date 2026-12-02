@@ -481,7 +481,7 @@ class AioS3FileSystem(AsyncFileSystem):
         )
 
     async def _ls(
-        self, path: str | os.PathLike[str], detail: bool = False, **kwargs
+        self, path: str | os.PathLike[str] | S3Path, detail: bool = False, **kwargs
     ) -> list[S3Object] | list[str]:
         return await self._thread_pool.run(
             self._sync_fs.ls, self._lookup_path_or_root(path) or "", detail=detail, **kwargs
@@ -505,7 +505,7 @@ class AioS3FileSystem(AsyncFileSystem):
             **kwargs,
         )
 
-    async def _exists(self, path: str | os.PathLike[str], **kwargs) -> bool:
+    async def _exists(self, path: str | os.PathLike[str] | S3Path, **kwargs) -> bool:
         return await self._thread_pool.run(
             self._sync_fs.exists, self._lookup_path_or_root(path) or "", **kwargs
         )
@@ -641,7 +641,7 @@ class AioS3FileSystem(AsyncFileSystem):
         )
 
     async def _mkdir(
-        self, path: str | os.PathLike[str], create_parents: bool = True, **kwargs
+        self, path: str | os.PathLike[str] | S3Path, create_parents: bool = True, **kwargs
     ) -> None:
         await self._thread_pool.run(
             self._sync_fs.mkdir,
@@ -650,7 +650,9 @@ class AioS3FileSystem(AsyncFileSystem):
             **kwargs,
         )
 
-    async def _makedirs(self, path: str | os.PathLike[str], exist_ok: bool = False) -> None:
+    async def _makedirs(
+        self, path: str | os.PathLike[str] | S3Path, exist_ok: bool = False
+    ) -> None:
         await self._thread_pool.run(
             self._sync_fs.makedirs, self._lookup_path_or_root(path) or "", exist_ok=exist_ok
         )
@@ -963,7 +965,8 @@ class AioS3FileSystem(AsyncFileSystem):
                 one that another object replaced after its copy
                 (``PreconditionFailed``), which is kept.
         """
-        path1, path2 = self._batch_paths(path1), self._batch_paths(path2)
+        paired = isinstance(path1, (list, tuple)) and isinstance(path2, (list, tuple))
+        path1, path2 = self._batch_paths(path1, paired), self._batch_paths(path2, paired)
         if path1 == path2:
             return
         limit = self._sync_fs._batch_limit(batch_size)
@@ -1082,7 +1085,8 @@ class AioS3FileSystem(AsyncFileSystem):
                 request.
             OSError: If bucket versioning cannot be read for the checks.
         """
-        path1, path2 = self._batch_paths(path1), self._batch_paths(path2)
+        paired = isinstance(path1, (list, tuple)) and isinstance(path2, (list, tuple))
+        path1, path2 = self._batch_paths(path1, paired), self._batch_paths(path2, paired)
         if on_error is None:
             on_error = "ignore" if recursive else "raise"
         limit = self._sync_fs._batch_limit(batch_size)
@@ -1165,7 +1169,9 @@ class AioS3FileSystem(AsyncFileSystem):
                 destination lies below, or ``batch_size`` is neither
                 positive, -1, nor None, which is checked before any request.
         """
-        rpath = self._batch_paths(rpath)
+        rpath = self._batch_paths(
+            rpath, isinstance(rpath, (list, tuple)) and isinstance(lpath, (list, tuple))
+        )
         # A single source, a string, such as a converted path-like one, or
         # an S3Path, is paired as a single path, as in the other methods, so
         # it returns what its string returns.
@@ -1277,7 +1283,10 @@ class AioS3FileSystem(AsyncFileSystem):
                 checked. Also if ``batch_size`` is neither positive, -1, nor
                 None, before any request.
         """
-        lpath, rpath = self._sync_fs._stringify_paths(lpath), self._batch_paths(rpath)
+        rpath = self._batch_paths(
+            rpath, isinstance(rpath, (list, tuple)) and isinstance(lpath, (list, tuple))
+        )
+        lpath = self._sync_fs._stringify_paths(lpath)
         # As in _get(), a converted source returns what its string returns.
         source_is_str = isinstance(lpath, str)
         limit = self._sync_fs._batch_limit(batch_size)
@@ -1549,7 +1558,11 @@ class AioS3FileSystem(AsyncFileSystem):
             ValueError: If the numbers of paths, starts, and ends differ, or
                 if ``batch_size`` is neither positive, -1, nor None.
         """
-        items = self._sync_fs._range_items(paths, starts, ends, max_gap)
+        # Each path is converted to a string once, checked, and read as it is.
+        items = [
+            (p if isinstance(p, S3Path) else stringify_path(p), start, end)
+            for p, start, end in self._sync_fs._range_items(paths, starts, ends, max_gap)
+        ]
         for path, _, _ in items:
             # As S3FileSystem.cat_ranges() checks them before any read.
             self._written_path(path)
@@ -1676,7 +1689,7 @@ class AioS3FileSystem(AsyncFileSystem):
         pattern = self._batch_path(path, pattern=True)
         if isinstance(pattern, S3Path):
             return await self._thread_pool.run(
-                self._sync_fs._glob_path, pattern, kwargs.get("detail", False)
+                self._sync_fs._glob_path, pattern, maxdepth, **kwargs
             )
         stripped = self._strip_protocol(pattern)
         if stripped.endswith("/"):
@@ -2035,11 +2048,11 @@ class AioS3FileSystem(AsyncFileSystem):
                 ),
                 **text_kwargs,
             )
-        codec = get_compression(s3_path.key or "", compression) if compression else None
+        codec = get_compression(s3_path.key or "", compression) if compression is not None else None
         autocommit = kwargs.pop("autocommit", not self._intrans)
         file = self._open(
             s3_path,
-            mode,
+            mode=mode,
             block_size=block_size,
             cache_options=cache_options,
             autocommit=autocommit,
@@ -2076,7 +2089,7 @@ class AioS3FileSystem(AsyncFileSystem):
 
     async def open_async(
         self,
-        path: str | os.PathLike[str],
+        path: str | os.PathLike[str] | S3Path,
         mode: str = "rb",
         block_size: int | None = None,
         max_workers: int | None = None,
@@ -2152,10 +2165,10 @@ class AioS3FileSystem(AsyncFileSystem):
             executor=self._thread_pool,
         )
 
-    async def _rmdir(self, path: str | os.PathLike[str]) -> None:
+    async def _rmdir(self, path: str | os.PathLike[str] | S3Path) -> None:
         await self._thread_pool.run(self._sync_fs.rmdir, self._lookup_path(path))
 
-    def rmdir(self, path: str | os.PathLike[str]) -> None:
+    def rmdir(self, path: str | os.PathLike[str] | S3Path) -> None:
         """Remove an S3 bucket, which must be empty.
 
         See :meth:`S3FileSystem.rmdir`.
@@ -2295,7 +2308,7 @@ class AioS3FileSystem(AsyncFileSystem):
         """
         self._sync_fs.setxattr(self._written_path(path), copy_kwargs=copy_kwargs, **kwargs)
 
-    async def _get_tags(self, path: str | os.PathLike[str]) -> dict[str, str]:
+    async def _get_tags(self, path: str | os.PathLike[str] | S3Path) -> dict[str, str]:
         """Retrieve the tag key/values for the given path, in the threads of the filesystem.
 
         See :meth:`get_tags`.
@@ -2308,7 +2321,7 @@ class AioS3FileSystem(AsyncFileSystem):
         """
         return await self._thread_pool.run(self._sync_fs.get_tags, self._written_path(path))
 
-    def get_tags(self, path: str | os.PathLike[str]) -> dict[str, str]:
+    def get_tags(self, path: str | os.PathLike[str] | S3Path) -> dict[str, str]:
         """Retrieve the tag key/values for the given path.
 
         See :meth:`S3FileSystem.get_tags`.
@@ -2322,7 +2335,7 @@ class AioS3FileSystem(AsyncFileSystem):
         return self._sync_fs.get_tags(self._written_path(path))
 
     async def _put_tags(
-        self, path: str | os.PathLike[str], tags: dict[str, str], mode: str = "o"
+        self, path: str | os.PathLike[str] | S3Path, tags: dict[str, str], mode: str = "o"
     ) -> None:
         """Set the tags for the given existing key, in the threads of the filesystem.
 
@@ -2337,7 +2350,9 @@ class AioS3FileSystem(AsyncFileSystem):
             self._sync_fs.put_tags, self._written_path(path), tags, mode=mode
         )
 
-    def put_tags(self, path: str | os.PathLike[str], tags: dict[str, str], mode: str = "o") -> None:
+    def put_tags(
+        self, path: str | os.PathLike[str] | S3Path, tags: dict[str, str], mode: str = "o"
+    ) -> None:
         """Set the tags for the given existing key.
 
         See :meth:`S3FileSystem.put_tags`.
@@ -2350,7 +2365,7 @@ class AioS3FileSystem(AsyncFileSystem):
         self._sync_fs.put_tags(self._written_path(path), tags, mode=mode)
 
     async def _chmod(
-        self, path: str | os.PathLike[str], acl: str, recursive: bool = False, **kwargs
+        self, path: str | os.PathLike[str] | S3Path, acl: str, recursive: bool = False, **kwargs
     ) -> None:
         """Set the canned ACL of a bucket or key, in the threads of the filesystem.
 
@@ -2363,6 +2378,7 @@ class AioS3FileSystem(AsyncFileSystem):
             **kwargs: Additional parameters passed to the PutObjectAcl or
                 PutBucketAcl API.
         """
+        path = stringify_path(path)
         await self._thread_pool.run(
             self._sync_fs._chmod,
             self._written_path(path),
@@ -2372,7 +2388,7 @@ class AioS3FileSystem(AsyncFileSystem):
         )
 
     def chmod(
-        self, path: str | os.PathLike[str], acl: str, recursive: bool = False, **kwargs
+        self, path: str | os.PathLike[str] | S3Path, acl: str, recursive: bool = False, **kwargs
     ) -> None:
         """Set the canned ACL of a bucket or key.
 
@@ -2385,12 +2401,13 @@ class AioS3FileSystem(AsyncFileSystem):
             **kwargs: Additional parameters passed to the PutObjectAcl or
                 PutBucketAcl API.
         """
+        path = stringify_path(path)
         self._sync_fs._chmod(
             self._written_path(path), self._lookup_path(path) if recursive else None, acl, **kwargs
         )
 
     async def _object_version_info(
-        self, path: str | os.PathLike[str], delete_markers: bool = False, **kwargs
+        self, path: str | os.PathLike[str] | S3Path, delete_markers: bool = False, **kwargs
     ) -> list[S3ObjectVersion]:
         """List the versions of the objects of the path, in the threads of the filesystem.
 
@@ -2412,7 +2429,7 @@ class AioS3FileSystem(AsyncFileSystem):
         )
 
     def object_version_info(
-        self, path: str | os.PathLike[str], delete_markers: bool = False, **kwargs
+        self, path: str | os.PathLike[str] | S3Path, delete_markers: bool = False, **kwargs
     ) -> list[S3ObjectVersion]:
         """List the versions of the object or of the objects under the path.
 
@@ -2447,7 +2464,9 @@ class AioS3FileSystem(AsyncFileSystem):
             self._sync_fs.list_multipart_uploads, self._written_path(path)
         )
 
-    def list_multipart_uploads(self, path: str | os.PathLike[str]) -> list[S3MultipartUpload]:
+    def list_multipart_uploads(
+        self, path: str | os.PathLike[str] | S3Path
+    ) -> list[S3MultipartUpload]:
         """List in-progress (incomplete) multipart uploads in a bucket.
 
         See :meth:`S3FileSystem.list_multipart_uploads`.
@@ -2460,7 +2479,7 @@ class AioS3FileSystem(AsyncFileSystem):
         """
         return self._sync_fs.list_multipart_uploads(self._written_path(path))
 
-    async def _clear_multipart_uploads(self, path: str | os.PathLike[str]) -> None:
+    async def _clear_multipart_uploads(self, path: str | os.PathLike[str] | S3Path) -> None:
         """Abort any incomplete multipart uploads, in the threads of the filesystem.
 
         See :meth:`clear_multipart_uploads`.
@@ -2470,7 +2489,7 @@ class AioS3FileSystem(AsyncFileSystem):
         """
         await self._thread_pool.run(self._sync_fs.clear_multipart_uploads, self._written_path(path))
 
-    def clear_multipart_uploads(self, path: str | os.PathLike[str]) -> None:
+    def clear_multipart_uploads(self, path: str | os.PathLike[str] | S3Path) -> None:
         """Abort any incomplete multipart uploads in the bucket.
 
         See :meth:`S3FileSystem.clear_multipart_uploads`.
@@ -2480,7 +2499,7 @@ class AioS3FileSystem(AsyncFileSystem):
         """
         self._sync_fs.clear_multipart_uploads(self._written_path(path))
 
-    async def _checksum(self, path: str | os.PathLike[str], **kwargs) -> int:
+    async def _checksum(self, path: str | os.PathLike[str] | S3Path, **kwargs) -> int:
         """Get the checksum of an S3 object or directory, in the threads of the filesystem.
 
         See :meth:`checksum`.
@@ -2499,7 +2518,7 @@ class AioS3FileSystem(AsyncFileSystem):
             ),
         )
 
-    def checksum(self, path: str | os.PathLike[str], **kwargs) -> int:
+    def checksum(self, path: str | os.PathLike[str] | S3Path, **kwargs) -> int:
         """Get the checksum of an S3 object or directory.
 
         See :meth:`S3FileSystem.checksum`.
@@ -2513,7 +2532,7 @@ class AioS3FileSystem(AsyncFileSystem):
         """
         return cast(int, self._sync_fs.checksum(self._lookup_path_or_root(path) or "", **kwargs))
 
-    async def _created(self, path: str | os.PathLike[str]) -> datetime | None:
+    async def _created(self, path: str | os.PathLike[str] | S3Path) -> datetime | None:
         """Return the creation time of the path, in the threads of the filesystem.
 
         See :meth:`created`.
@@ -2529,7 +2548,7 @@ class AioS3FileSystem(AsyncFileSystem):
             self._sync_fs.created, self._lookup_path_or_root(path) or ""
         )
 
-    def created(self, path: str | os.PathLike[str]) -> datetime | None:
+    def created(self, path: str | os.PathLike[str] | S3Path) -> datetime | None:
         """Return the creation time of the path.
 
         See :meth:`S3FileSystem.created`.
@@ -2543,7 +2562,7 @@ class AioS3FileSystem(AsyncFileSystem):
         """
         return self._sync_fs.created(self._lookup_path_or_root(path) or "")
 
-    async def _modified(self, path: str | os.PathLike[str]) -> datetime | None:
+    async def _modified(self, path: str | os.PathLike[str] | S3Path) -> datetime | None:
         """Return the last-modified time of the path, in the threads of the filesystem.
 
         See :meth:`modified`.
@@ -2559,7 +2578,7 @@ class AioS3FileSystem(AsyncFileSystem):
             self._sync_fs.modified, self._lookup_path_or_root(path) or ""
         )
 
-    def modified(self, path: str | os.PathLike[str]) -> datetime | None:
+    def modified(self, path: str | os.PathLike[str] | S3Path) -> datetime | None:
         """Return the last-modified time of the path.
 
         See :meth:`S3FileSystem.modified`.
@@ -2629,14 +2648,14 @@ class AioS3FileSystem(AsyncFileSystem):
         self._sync_fs._invalidate_upload_listings(path)
 
     async def _touch(
-        self, path: str | os.PathLike[str], truncate: bool = True, **kwargs
+        self, path: str | os.PathLike[str] | S3Path, truncate: bool = True, **kwargs
     ) -> dict[str, Any]:
         return await self._thread_pool.run(
             self._sync_fs.touch, self._written_path(path), truncate=truncate, **kwargs
         )
 
     def touch(
-        self, path: str | os.PathLike[str], truncate: bool = True, **kwargs
+        self, path: str | os.PathLike[str] | S3Path, truncate: bool = True, **kwargs
     ) -> dict[str, Any]:
         """Create an empty object with PutObject.
 

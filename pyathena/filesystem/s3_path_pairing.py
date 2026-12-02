@@ -134,7 +134,10 @@ class S3PathPairing:
 
         Returns:
             The sources and their destinations, which keep the form of
-            ``path2``. When both paths are lists, they are paired as given, up
+            ``path2``: an ``S3Path`` ``path2`` is returned as it is where it is
+            the destination, and the destinations named below it are strings
+            (see :meth:`s3_copy_pairs`). When both paths are lists, they are
+            paired as given, up
             to the end of the shorter list, as in fsspec's ``copy()``. Empty
             if there are no sources.
 
@@ -173,21 +176,25 @@ class S3PathPairing:
         names = [
             p.name if isinstance(p, S3Path) else S3Path._split_version_id(p)[0] for p in sources
         ]
-        # The destinations of a single S3Path source that are named below the
-        # destination are named after its directory, the key without the
-        # trailing slashes, which its expansion leaves out: fsspec names them
-        # after the common prefix of the names.
+        # The destinations of a single S3Path source without a version, which
+        # names one object, that are named below the destination are named
+        # after its directory, the key without the trailing slashes: fsspec
+        # names them after the common prefix of the names.
         root = (
             [S3Object.directory_of(path1).to_path().name]
-            if isinstance(path1, S3Path) and (exists or self.recursive)
+            if isinstance(path1, S3Path)
+            and not path1.version_id
+            and isinstance(path2, (str, S3Path))
+            and (exists or self.recursive)
             else []
         )
-        destinations = other_paths(
-            root + names,
-            self._destination_name(path2) if isinstance(path2, S3Path) else path2,
-            exists=exists,
-            flatten=not source_is_str,
-        )[len(root) :]
+        target = self._destination_name(path2) if isinstance(path2, S3Path) else path2
+        destinations = other_paths(root + names, target, exists=exists, flatten=not source_is_str)[
+            len(root) :
+        ]
+        if isinstance(path2, S3Path):
+            # The destination that is path2 itself is its key as written.
+            destinations = [path2 if d == target else d for d in destinations]
         return list(zip(sources, destinations, strict=True))
 
     def s3_copy_pairs(
@@ -315,16 +322,16 @@ class S3PathPairing:
             ValueError: If a destination is named below ``path2`` and
                 ``path2`` names a version, which cannot be written.
         """
-        root = S3Object.directory_of(path2).to_path()
-        root_name = root.name
+        directory = S3Object.directory_of(path2)
+        root_name = cls._destination_name(path2)
         out: list[tuple[str | S3Path, str | S3Path]] = []
         for p1, p2 in pairs:
-            if p2 == root_name:
+            if isinstance(p2, S3Path) or p2 == root_name:
                 out.append((p1, path2))
                 continue
             if path2.version_id:
                 raise ValueError("Cannot copy to a versioned file.")
-            out.append((p1, root.with_key_suffix(p2[len(root_name) :])))
+            out.append((p1, directory.path_below(p2[len(root_name) :])))
         return out
 
     def conflict_candidates(

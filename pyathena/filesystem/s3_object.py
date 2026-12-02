@@ -509,6 +509,24 @@ class S3Object(dict[str, Any]):
             return cls.directory(path.bucket)
         return cls.directory(path.bucket, path.key.rstrip("/"))
 
+    def path_below(self, suffix: str) -> S3Path:
+        """Return the path that a suffix names below this directory, with the suffix as it is.
+
+        Unlike :meth:`S3Path.with_key_suffix` of :meth:`to_path`, the empty
+        key of the directory ``bucket/`` of the keys that start with ``/`` is
+        kept: ``/x`` below it is the key ``/x``, while below the bucket it is
+        the key ``x``.
+
+        Args:
+            suffix: The suffix of the key, such as ``/x``.
+
+        Returns:
+            The path.
+        """
+        if self.key is None:
+            return S3Path(self.bucket, suffix.removeprefix("/"))
+        return S3Path(self.bucket, f"{self.key}{suffix}")
+
     @classmethod
     def _zero_size(cls, bucket: str, storage_class: str, key: str | None = None) -> S3Object:
         """Build a zero-size directory entry, whose ``version_id`` is None.

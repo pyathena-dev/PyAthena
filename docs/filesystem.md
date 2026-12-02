@@ -176,9 +176,10 @@ transfer ends, also when it fails; `put` transfers only the local files, not the
 directories. Before uploading anything, `put` raises `ValueError` if the destination of
 a local file is not an S3 path, names a version, or names the object of another file; a
 destination without a key, to which `put_file` writes nothing, is not checked. `copy`,
-`mv`, `get` and `put` pass their paths to `cp_file`, `get_file` and `put_file` without the
-protocol, also those of two lists, and `get` names the branch of its callback for a
-source the same way. `pipe` passes each path to `pipe_file` as an `S3Path`.
+`get` and `put` pass their paths to `cp_file`, `get_file` and `put_file` without the
+protocol, also those of two lists, `mv` copies its paths in the same form, and `get`
+names the branch of its callback for a source the same way. `pipe` passes each path to
+`pipe_file` as an `S3Path`.
 
 `rm` deletes up to 1,000 objects per DeleteObjects request, `batch_size` requests at a
 time. Its `max_workers` argument is a deprecated alias of `batch_size`. Unlike the
@@ -853,8 +854,9 @@ with `protocol = ("myfs",)`, the methods accept `myfs://YOUR_S3_BUCKET/key`,
 receives them.
 
 The methods that read a path as an S3 path check it before their first request: `isfile()`
-raises `ValueError` for a path that is not an S3 path, and only an `OSError` of its
-lookup, such as a missing object, returns `False`; `cat_ranges()` raises the
+raises `ValueError` for a path that is not an S3 path, and of the errors of its lookup it
+catches only an `OSError`, such as that of a missing object, for which it returns `False`;
+`cat_ranges()` raises the
 `ValueError` of an invalid path also with `on_error="return"`; and `copy()`, `mv()`,
 `get()`, `put()`, `pipe()`, `rm()` and `cat()` raise it for a source or a destination,
 also for an entry of a list that they do not pair. Because `get_mapper()` checks a key
@@ -885,9 +887,12 @@ Every method of `S3FileSystem` and `AioS3FileSystem` that takes a path, and `S3F
 read as a glob pattern: it names the object of its key as written, also a key that ends
 in a slash, such as the folder marker `dir/`, and the directory of its key without the
 trailing slashes. `fs.ls(S3Path("YOUR_S3_BUCKET", "dir/"))` lists the directory `dir`,
-as `fs.ls("s3://YOUR_S3_BUCKET/dir/")` does, while `fs.open()`, `fs.glob()`, and `rm()`,
-`cat()`, `copy()` and `get()` without `recursive` address the object `dir/`; with
-`recursive`, they also address the keys below the directory `dir`.
+as `fs.ls("s3://YOUR_S3_BUCKET/dir/")` does, while `fs.open()`, and `rm()`, `cat()`,
+`copy()` and `get()` without `recursive`, address the object `dir/`; with `recursive`,
+they address it, if it exists, and what is listed below the directory `dir`, but not the
+object `dir`. `fs.glob()` returns an `S3Path` if
+`fs.info()` finds it, as the object or as the directory. A single `S3Path` source that
+`get()` writes into a local directory is named after its key without the trailing slash.
 `S3Path("YOUR_S3_BUCKET", "/")` is the key `/`, and its directory holds the keys that
 start with `/`. `S3Path.of()` parses a path string and returns an `S3Path` as it is. `S3Path("YOUR_S3_BUCKET", "")` is the bucket path, as
 `S3Path("YOUR_S3_BUCKET")` is, and `S3Path("YOUR_S3_BUCKET", "a/x", "")` names the key
@@ -903,18 +908,22 @@ bucket, such as `?versionId=v1`, whose name is a bucket path with a version. The
 holds for an fsspec composition that passes the path string to a method, such as
 `fsspec.open(url, expand=False)` or `get_mapper()` (`FSMap`). Where fsspec expands a path
 itself, such as `fsspec.open_files()` with a list of paths in a read or append mode, it
-reads the path as a glob pattern, whose `?` matches any character. The methods, an
-`S3Path`, and `fsspec.open(url, expand=False)` name the version.
+reads the path as a glob pattern, whose `?` matches any character. The methods and
+`fsspec.open(url, expand=False)` name the version, and an `S3Path` names its bucket, key
+and version as they are.
 `FSMap` removes a trailing slash from its keys, so a version ID that ends in a slash
 cannot be named through `get_mapper()`. The directory of a listed entry, such as the
 directory `bucket/dir/` of the keys `dir//x`, is named by its bucket and key, whose
 `to_path()` is `S3Path("bucket", "dir/")`; passed back to a method, that path addresses
-the directory `dir`.
+the directory `dir`. `get_mapper()` takes the root of an `S3Path` as `str()` of it, which
+fsspec reads as a path string: the root `S3Path("YOUR_S3_BUCKET", "/")` is the bucket
+there.
 
 A file opened with an `S3Path` of such a key, without a version, has the name of the
 key as its `path`. Its `url()`, `metadata()`, `getxattr()` and `setxattr()` address its
 bucket, key and version, and a pickled copy of the file reopens the same bucket, key
-and version. A file names its path as `str()` of the `S3Path` that it was opened with,
+and version: that of its path or `version_id`, or, with `version_aware=True`, the version
+pinned when it was opened. A file names its path as `str()` of the `S3Path` that it was opened with,
 so `fs.open("s3://YOUR_S3_BUCKET/a/x?versionID=v1").path` is
 `YOUR_S3_BUCKET/a/x?versionId=v1`. `open()` infers a `compression` of `"infer"` from the
 key, so `s3://YOUR_S3_BUCKET/a/x.gz?versionId=v1` is read as gzip.

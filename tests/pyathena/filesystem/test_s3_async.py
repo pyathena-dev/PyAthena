@@ -138,7 +138,12 @@ PATH_CALLS = [
     pytest.param(
         lambda fs, p, local: fs.cat_ranges([p("bucket/key")], 0, 1), False, id="cat_ranges"
     ),
-    pytest.param(lambda fs, p, local: fs.read_bytes(p("bucket/key")), False, id="open"),
+    pytest.param(lambda fs, p, local: _read_open(fs, p("bucket/key")), False, id="open"),
+    pytest.param(
+        lambda fs, p, local: asyncio.run(_read_open_async(fs, p("bucket/key"))),
+        False,
+        id="open_async",
+    ),
     pytest.param(
         lambda fs, p, local: fs.get(p("bucket/dir"), p(f"{local}/dst"), recursive=True),
         False,
@@ -157,6 +162,34 @@ PATH_CALLS = [
         id="chmod-recursive",
     ),
 ]
+
+
+def _read_open(fs, path):
+    """Read a file that ``open()`` opens, and close it.
+
+    Args:
+        fs: The filesystem.
+        path: The path.
+
+    Returns:
+        The bytes of the file.
+    """
+    with fs.open(path, "rb") as f:
+        return f.read()
+
+
+async def _read_open_async(fs, path):
+    """Read a file that ``open_async()`` opens, and close it.
+
+    Args:
+        fs: The filesystem.
+        path: The path.
+
+    Returns:
+        The bytes of the file.
+    """
+    async with await fs.open_async(path, "rb") as f:
+        return await f.read()
 
 
 class _RecordingCallback(Callback):
