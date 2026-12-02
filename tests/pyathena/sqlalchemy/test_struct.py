@@ -6,12 +6,14 @@
 # SPDX-License-Identifier: MIT
 
 import warnings
+from decimal import Decimal
 
 import pytest
 from sqlalchemy import (
     Column,
     Integer,
     MetaData,
+    Numeric,
     String,
     Table,
     column,
@@ -89,6 +91,16 @@ class TestAthenaStruct:
         )
         row = expected.format(null="null" if bound else "NULL")
         assert sql == f"SELECT s \nWHERE s = CAST({row} AS ROW(n INTEGER, label VARCHAR))"
+
+    def test_compared_decimal_takes_declared_scale(self):
+        struct = AthenaStruct(("n", Numeric(5, 2)), ("tag", String))
+        statement = select(column("s", struct)).where(
+            column("s", struct) == (Decimal("1.234"), "x")
+        )
+        assert executed_sql(statement) == (
+            "SELECT s \nWHERE s = "
+            "CAST(ROW(DECIMAL '1.234', 'x') AS ROW(n DECIMAL(5, 2), tag VARCHAR))"
+        )
 
     def test_value_fields_must_match(self):
         struct = AthenaStruct(("n", Integer), ("label", String))
