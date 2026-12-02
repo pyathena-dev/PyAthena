@@ -876,10 +876,10 @@ class AthenaStatementCompiler(SQLCompiler):
         with an element, while SQLAlchemy types a bind parameter for the
         comparison with the quantifier: an untyped one gets the quantifier's
         BOOLEAN type, and a value gets the array's scalar item type, or the
-        declared type of a column that is an array only in this dialect. The
-        values of IN and the arguments of a function used as a comparison keep
-        BOOLEAN, and a bind parameter with another type keeps it, as one
-        compared with a column does.
+        declared type of a column that is an array only in this dialect. A
+        BOOLEAN value of IN or argument of a function used as a comparison is
+        not retyped for being BOOLEAN, and a bind parameter with another type
+        keeps it, as one compared with a column does.
 
         Args:
             operand: An operand compared with the quantifier.
@@ -940,10 +940,15 @@ class AthenaStatementCompiler(SQLCompiler):
                 operators.between_op,
                 operators.not_between_op,
             ) and isinstance(operand, ExpressionClauseList):
-                # Replace the bounds in a copy, not in the caller's list.
+                # A bind parameter used for both bounds stays one object, and
+                # the caller's bounds are not changed.
+                elements: dict[int, Any] = {}
                 bounds = operand._clone()
                 bounds.clauses = tuple(
-                    self._compared_as_element(bound, aggregate, item_type, in_lambda)
+                    elements.setdefault(
+                        id(bound),
+                        self._compared_as_element(bound, aggregate, item_type, in_lambda),
+                    )
                     for bound in operand.clauses
                 )
                 operand = bounds

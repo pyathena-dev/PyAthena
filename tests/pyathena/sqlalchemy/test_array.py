@@ -563,9 +563,20 @@ def test_quantified_between_moved_bounds_compile_again():
         "_pyathena_element_0 -> _pyathena_element_0 BETWEEN "
         "_pyathena_element_1[1] AND _pyathena_element_1[2]))[1] AS anon_1"
     )
-    # Compiling leaves the caller's bounds as they were.
+    # Compiling leaves the caller's bounds as they were, including their types.
+    original = str(moved.params(high=True).compile(compile_kwargs={"literal_binds": True}))
     assert executed_sql(moved, {"high": 5}) == expected
     assert executed_sql(moved, {"high": 5}) == expected
+    assert str(moved.params(high=True).compile(compile_kwargs={"literal_binds": True})) == original
+
+
+def test_quantified_between_shared_bound_is_one_parameter():
+    flags = column("items", AthenaArray(types.Boolean()))
+    bound = bindparam("v", type_=types.Boolean(), callable_=iter([False, True]).__next__)
+    assert executed_sql(select(any_(flags).between(bound, bound))) == (
+        "SELECT any_match((items), _pyathena_element_0 -> "
+        "_pyathena_element_0 BETWEEN False AND False) AS anon_1"
+    )
 
 
 def test_in_requires_numeric_precision():
