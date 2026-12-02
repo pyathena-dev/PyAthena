@@ -468,7 +468,7 @@ class TestAdapter:
         )
         with adapter.connection() as connection:
             cursor = adapter.cursor(connection)
-            monkeypatch.setattr(cursor, "_execute", lambda *args, **kwargs: "q")
+            monkeypatch.setattr(cursor, "_execute_query", lambda *args, **kwargs: "q")
             monkeypatch.setattr(cursor, "_poll", lambda *args: None)
 
             def resultset(**kwargs):

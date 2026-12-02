@@ -5,6 +5,7 @@
 #
 # SPDX-License-Identifier: MIT
 
+import re
 import textwrap
 from datetime import UTC, date, datetime
 from decimal import Decimal
@@ -12,6 +13,7 @@ from decimal import Decimal
 import pytest
 
 from pyathena.error import ProgrammingError
+from pyathena.formatter import Formatter
 
 # A value whose single quote must not be allowed to terminate the string
 # literal. Trino and Athena do not treat a backslash as an escape character
@@ -601,3 +603,41 @@ class TestDefaultParameterFormatter:
 def test_backslash_before_quote_stays_literal_in_trino_statement(formatter):
     # A backslash is not an escape character in Trino/Presto; it stays literal.
     assert formatter.format("SELECT %(v)s", {"v": "a\\'b"}) == "SELECT 'a\\''b'"
+
+
+@pytest.mark.parametrize(
+    ("operation", "embedded"),
+    [
+        ("-- c\nSELECT 1", "-- c\nSELECT 1"),
+        ("-- c\rSELECT 1", "-- c\rSELECT 1"),
+        ("-- c\rEXPLAIN\nSELECT 1", None),
+        (
+            "/* c */ WITH t AS (SELECT 1) SELECT * FROM t",
+            "/* c */ WITH t AS (SELECT 1) SELECT * FROM t",
+        ),
+        ("/* c */ SELECT 1 ;\n", "/* c */ SELECT 1"),
+        ("/* c */ SHOW TABLES", None),
+        ("/* c */ WITHIN", None),
+        ("/* c */ W\u0130TH", None),
+        ("/* c */ WITH\u00e9", None),
+    ],
+)
+def test_wrap_unload_converts_select_and_with_after_comments(operation, embedded):
+    query, location = Formatter.wrap_unload(operation, "s3://bucket/")
+    if embedded is None:
+        assert (query, location) == (operation, None)
+    else:
+        assert location is not None
+        assert query.startswith(f"UNLOAD (\n\t{embedded}\n)\n")
+
+
+def test_wrap_unload_returns_the_destination_as_written():
+    # The statement quotes the destination, and the reader gets it unquoted.
+    operation, location = Formatter.wrap_unload(
+        "SELECT 1", "s3://bucket/it's 100%/", format_="f'x", compression="c'x"
+    )
+    assert re.fullmatch(r"s3://bucket/it's 100%/unload/\d{8}/[0-9a-f-]{36}/", location)
+    suffix = location.removeprefix("s3://bucket/it's 100%/")
+    assert f"TO 's3://bucket/it''s 100%/{suffix}'" in operation
+    assert "format = 'f''x'" in operation
+    assert "compression = 'c''x'" in operation

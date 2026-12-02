@@ -196,9 +196,10 @@ The `mappings` are still applied to rows returned by the fetch methods.
 ### Unload options
 
 ArrowCursor supports the unload option. When this option is enabled,
-queries that start with SELECT or WITH are automatically converted to unload statements and executed to Athena,
+queries that start with SELECT or WITH, also after leading comments, are automatically converted to unload statements and executed to Athena,
 and the results are output in Parquet format (Snappy compressed) under `{s3_staging_dir}unload/<date>/<uuid>/`.
 This option requires `s3_staging_dir`; without it, `execute()` raises `ProgrammingError`.
+Athena removes a single quote from the UNLOAD destination, so `execute()` also raises `ProgrammingError` for a converted query when `s3_staging_dir` contains one.
 The cursor reads the output Parquet file directly, with timestamps at microseconds, as `timestamp[us]`.
 
 The output of query results with the unload statement is faster than normal query execution.

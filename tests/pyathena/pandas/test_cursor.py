@@ -4,6 +4,7 @@ import inspect
 import io
 import math
 import random
+import re
 import string
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -33,6 +34,7 @@ from tests.pyathena.util import (
     CONVERTED_VALUES_ROW,
     RESULT_FILE_VALUES_QUERY,
     LocalBucketFileSystem,
+    answered_requests,
     cached_file_systems,
     connect,
     query_results_response,
@@ -737,6 +739,69 @@ class TestPandasCursor:
     def test_fetch_no_data(self, offline_connection):
         with offline_connection.cursor(PandasCursor) as pandas_cursor:
             pytest.raises(ProgrammingError, pandas_cursor.as_pandas)
+
+    # Every UNLOAD cursor prepares its statement with BaseCursor._prepare_unload(),
+    # so one cursor stands for all of them.
+    @pytest.mark.parametrize(
+        ("operation", "parameters", "paramstyle", "query"),
+        [
+            ("SELECT 1", None, None, "SELECT 1"),
+            ("SELECT 1", {}, None, "SELECT 1"),
+            ("SELECT %(a)s", {"a": "it's"}, None, "SELECT 'it''s'"),
+            ("SELECT %(a)s", {"a": "a\n  b"}, None, "SELECT 'a\n  b'"),
+            ("SELECT ?", ["1"], "qmark", "SELECT ?"),
+        ],
+    )
+    def test_unload_keeps_staging_directory_as_written(
+        self, offline_connection, operation, parameters, paramstyle, query
+    ):
+        """GH-1506: a % in the staging directory reaches the UNLOAD destination as written."""
+        with (
+            offline_connection.cursor(PandasCursor, unload=True) as cursor,
+            answered_requests(offline_connection.client) as requests,
+            pytest.raises(OperationalError),
+        ):
+            cursor.execute(
+                operation,
+                parameters,
+                s3_staging_dir="s3://bucket/100% done/",
+                paramstyle=paramstyle,
+            )
+        operation_name, request = requests[0]
+        assert operation_name == "StartQueryExecution"
+        assert re.fullmatch(
+            re.escape(f"UNLOAD (\n\t{query}\n)\nTO 's3://bucket/100% done/unload/")
+            + r"\d{8}/[0-9a-f-]{36}/"
+            + re.escape("'\nWITH (\n\tformat = 'PARQUET',\n\tcompression = 'SNAPPY'\n)"),
+            request["QueryString"],
+        )
+        assert request.get("ExecutionParameters") == (["1"] if paramstyle else None)
+
+    def test_unload_wraps_a_query_after_a_leading_comment(self, offline_connection):
+        """GH-1506: a comment before SELECT, also one the formatter adds, keeps UNLOAD."""
+
+        class TracingFormatter(DefaultParameterFormatter):
+            def format(self, operation, parameters=None):
+                return "/* trace */ " + super().format(operation, parameters)
+
+        with (
+            offline_connection.cursor(
+                PandasCursor, unload=True, formatter=TracingFormatter()
+            ) as cursor,
+            answered_requests(offline_connection.client) as requests,
+            pytest.raises(OperationalError),
+        ):
+            cursor.execute("SELECT %(a)s", {"a": 1})
+        assert requests[0][1]["QueryString"].startswith("UNLOAD (\n\t/* trace */ SELECT 1\n)\n")
+
+    def test_unload_rejects_staging_directory_with_single_quote(self, offline_connection):
+        """GH-1506: Athena removes a single quote from the UNLOAD destination."""
+        with (
+            offline_connection.cursor(PandasCursor, unload=True) as cursor,
+            pytest.raises(ProgrammingError),
+        ):
+            # offline_connection fails the test on any request to Athena.
+            cursor.execute("SELECT 1", s3_staging_dir="s3://bucket/it's/")
 
     @pytest.mark.parametrize(
         ("pandas_cursor", "parquet_engine", "chunksize"),
@@ -1817,7 +1882,7 @@ class TestPandasCursor:
         )
         query_execution = MagicMock(state=AthenaQueryExecution.STATE_SUCCEEDED)
         with (
-            patch.object(PandasCursor, "_execute", return_value="query_id"),
+            patch.object(PandasCursor, "_execute_query", return_value="query_id"),
             patch.object(PandasCursor, "_poll", return_value=query_execution),
             patch("pyathena.pandas.cursor.AthenaPandasResultSet") as result_set_class,
         ):

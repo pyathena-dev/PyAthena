@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import logging
 import re
-import textwrap
 import uuid
 from abc import ABCMeta, abstractmethod
 from collections.abc import Callable
@@ -138,7 +137,10 @@ class Formatter(metaclass=ABCMeta):
         for large datasets and preserves data types more accurately.
 
         Args:
-            operation: SQL query to wrap. Only SELECT and WITH statements are wrapped.
+            operation: SQL query to wrap, with its parameters already formatted.
+                Only SELECT and WITH statements are wrapped, also after leading
+                comments. The query is embedded as written, comments included,
+                apart from surrounding whitespace and a final semicolon.
             s3_staging_dir: Base S3 directory for storing UNLOAD results, ending
                 with ``/``.
             format_: Output file format. Defaults to Parquet for optimal performance.
@@ -147,8 +149,14 @@ class Formatter(metaclass=ABCMeta):
 
         Returns:
             Tuple containing:
-            - Modified UNLOAD query string
-            - S3 location where results will be stored (None if not SELECT/WITH)
+            - Modified UNLOAD query string. The destination, format, and
+              compression are written as Trino string literals, so the
+              statement must not be formatted again: a ``%`` in them is kept
+              as written.
+            - S3 location where results will be stored (None if not SELECT/WITH).
+              Athena (engine version 3) removes a single quote from the UNLOAD
+              destination, so with one in ``s3_staging_dir`` the results are
+              stored elsewhere.
 
         Example:
             >>> query = "SELECT * FROM sales WHERE year = 2023"
@@ -169,36 +177,52 @@ class Formatter(metaclass=ABCMeta):
             ProgrammingError: If the query is None, empty, or only whitespace.
 
         Note:
-            Only SELECT and WITH statements are wrapped. Other statement types
-            are returned unchanged with location=None.
+            Only SELECT and WITH statements are wrapped, also after leading
+            comments. Other statement types are returned unchanged with
+            location=None.
         """
         if not operation or not operation.strip():
             raise ProgrammingError("Query is none or empty.")
 
-        operation_upper = operation.strip().upper()
-        if operation_upper.startswith(("SELECT", "WITH")):
-            now = datetime.now(UTC).strftime("%Y%m%d")
-            location = f"{s3_staging_dir}unload/{now}/{uuid.uuid4()!s}/"
-            operation = textwrap.dedent(
-                f"""
-                UNLOAD (
-                \t{operation.strip()}
-                )
-                TO '{location}'
-                WITH (
-                \tformat = '{format_}',
-                \tcompression = '{compression}'
-                )
-                """
-            )
-        else:
-            location = None
+        query = operation.strip()
+        if not _UNLOAD_QUERY_PATTERN.match(_UNLOAD_LEADING_COMMENT_PATTERN.sub("", query, 1)):
+            return operation, None
+        # A statement terminator would end the query inside the parentheses.
+        query = query.removesuffix(";").rstrip()
+        now = datetime.now(UTC).strftime("%Y%m%d")
+        location = f"{s3_staging_dir}unload/{now}/{uuid.uuid4()!s}/"
+        operation = (
+            f"UNLOAD (\n\t{query}\n)\n"
+            f"TO {_escape_trino(location)}\n"
+            f"WITH (\n"
+            f"\tformat = {_escape_trino(format_)},\n"
+            f"\tcompression = {_escape_trino(compression)}\n"
+            f")"
+        )
         return operation, location
 
 
 def _escape_trino(val: str) -> str:
     escaped = val.replace("'", "''")
     return f"'{escaped}'"
+
+
+def _trino_quoted_identifier(value: str) -> str:
+    """Render a name as a quoted identifier of a statement that Athena parses with Trino.
+
+    The name is always quoted, so a reserved word, a dot, or a space in it stays
+    part of the name. Use it for one part of a qualified name,
+    such as ``f"{_trino_quoted_identifier(schema)}.{_trino_quoted_identifier(table)}"``.
+
+    Args:
+        value: The name to render.
+
+    Returns:
+        The name in double quotes, with each double quote doubled, such as
+        ``"a""b"``. A ``%`` is not doubled.
+    """
+    escaped = value.replace('"', '""')
+    return f'"{escaped}"'
 
 
 _LEADING_COMMENT_PATTERN = re.compile(
@@ -231,6 +255,15 @@ _HIVE_STATEMENT_PATTERN = re.compile(
     )""",
     re.IGNORECASE | re.VERBOSE | re.DOTALL,
 )
+
+# A query that wrap_unload() converts, after its leading comments.
+_UNLOAD_QUERY_PATTERN = re.compile(r"(?ai:SELECT|WITH)\b")
+
+# The whitespace and comments before a query that wrap_unload() reads. A block
+# comment ends at its first */, and a line comment at a carriage return or a
+# line feed, as in the Trino lexer. The possessive quantifier keeps a failed
+# match from trying other splits of the comments.
+_UNLOAD_LEADING_COMMENT_PATTERN = re.compile(r"^(?:\s|/\*.*?\*/|--[^\r\n]*)++", re.DOTALL)
 
 
 def _strip_leading_comments(operation: str) -> str:

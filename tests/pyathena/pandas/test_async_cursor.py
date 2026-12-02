@@ -337,7 +337,7 @@ class TestAsyncPandasCursor:
                 max_workers=1,
                 **cursor_kwargs,
             ) as cursor,
-            patch.object(AsyncPandasCursor, "_execute", return_value="query_id"),
+            patch.object(AsyncPandasCursor, "_execute_query", return_value="query_id"),
             patch.object(AsyncPandasCursor, "_poll", return_value=query_execution),
             patch.object(cursor, "_result_set_class") as result_set_class,
         ):
@@ -363,7 +363,7 @@ class TestAsyncPandasCursor:
                 formatter=MagicMock(),
                 retry_config=RetryConfig(),
             ) as cursor,
-            patch.object(AsyncPandasCursor, "_execute", return_value="query_id"),
+            patch.object(AsyncPandasCursor, "_execute_query", return_value="query_id"),
             patch.object(AsyncPandasCursor, "_poll", return_value=query_execution),
         ):
             _, future = cursor.execute("SELECT 1", converter=MagicMock())
