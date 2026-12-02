@@ -502,6 +502,17 @@ class TestAthenaTableMetadata:
             "OUTPUTFORMAT 'org.apache.hadoop.hive.ql.io.avro.AvroContainerOutputFormat'"
         )
 
+    def test_clauses_quote_class_names(self):
+        response = copy.deepcopy(self._create_table_metadata())
+        response["TableMetadata"]["Parameters"] = {
+            "serde.serialization.lib": "org.a'b\\c",
+            "inputformat": "in\\",
+            "outputformat": "o'ut",
+        }
+        actual = AthenaTableMetadata(response)
+        assert actual.row_format == "SERDE 'org.a\\'b\\\\c'"
+        assert actual.file_format == "INPUTFORMAT 'in\\\\' OUTPUTFORMAT 'o\\'ut'"
+
 
 class TestAthenaFileFormat:
     def test_is_parquet(self):

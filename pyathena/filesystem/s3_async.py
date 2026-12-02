@@ -16,7 +16,7 @@ import logging
 import os
 import threading
 import warnings
-from collections.abc import Awaitable, Callable, Iterable
+from collections.abc import Awaitable, Callable, Iterable, Mapping
 from concurrent.futures import CancelledError, Future
 from io import BytesIO, UnsupportedOperation
 from typing import IO, TYPE_CHECKING, Any, NoReturn, cast
@@ -48,7 +48,7 @@ from pyathena.filesystem.s3_object import (
 )
 from pyathena.filesystem.s3_path import S3Path
 from pyathena.filesystem.s3_retry import retries_stopped
-from pyathena.filesystem.s3_writer import _S3WriteSession, _S3WriteState
+from pyathena.filesystem.s3_writer import _RECHECK_INTERVAL, S3WriteSession, S3WriteState
 from pyathena.filesystem.util import create_in_thread, override
 
 if TYPE_CHECKING:
@@ -501,11 +501,14 @@ class AioS3FileSystem(AsyncFileSystem):
 
     async def _pipe_file(
         self,
-        path: str | os.PathLike[str],
+        path: str | os.PathLike[str] | S3Path,
         value: bytes | bytearray | memoryview,
         mode: str = "overwrite",
         **kwargs,
     ) -> None:
+        # Parsed with the protocols of this class, which the internal
+        # S3FileSystem does not have in a subclass with other protocols.
+        path = self._object_path(path)
         if self._intrans:
             # The transaction belongs to this filesystem, not to the internal
             # S3FileSystem, so write through open() to defer the commit to it.
@@ -561,6 +564,8 @@ class AioS3FileSystem(AsyncFileSystem):
         mode: str = "overwrite",
         **kwargs,
     ) -> None:
+        # See _pipe_file.
+        rpath = self._object_path(rpath)
         if self._intrans:
             # See _pipe_file.
             await self._write_in_transaction(
@@ -576,8 +581,9 @@ class AioS3FileSystem(AsyncFileSystem):
     async def _get_file(
         self,
         rpath: str | os.PathLike[str] | S3Path,
-        lpath: str | os.PathLike[str] | IO[bytes] | None,
+        lpath: str | os.PathLike[str] | IO[bytes] | None = None,
         callback=_DEFAULT_CALLBACK,
+        outfile: IO[bytes] | None = None,
         **kwargs,
     ) -> None:
         """Download an S3 file to a local path or a file-like object.
@@ -590,11 +596,14 @@ class AioS3FileSystem(AsyncFileSystem):
             lpath: Local destination path, or a file-like object to write to;
                 ignored, and may be None, with ``outfile``.
             callback: Progress callback.
-            **kwargs: Passed to :meth:`S3FileSystem.get_file`, such as
-                ``outfile``.
+            outfile: A file-like object to write to instead of ``lpath``, as
+                in :meth:`S3FileSystem.get_file`.
+            **kwargs: Passed to :meth:`S3FileSystem.get_file`.
         """
+        # See _pipe_file.
+        rpath = self._object_path(rpath)
         await self._thread_pool.run(
-            self._sync_fs.get_file, rpath, lpath, callback=callback, **kwargs
+            self._sync_fs.get_file, rpath, lpath, callback=callback, outfile=outfile, **kwargs
         )
 
     async def _mkdir(
@@ -653,7 +662,12 @@ class AioS3FileSystem(AsyncFileSystem):
         await self._delete_objects(paths, max_workers=max_workers, **kwargs)
 
     async def _delete_objects(
-        self, paths: list[str | S3Path], max_workers: int | None = None, **kwargs
+        self,
+        paths: list[str | S3Path],
+        etags: Mapping[S3Path, str | None] | None = None,
+        /,
+        max_workers: int | None = None,
+        **kwargs,
     ) -> None:
         """Delete objects with parallel DeleteObjects requests.
 
@@ -661,6 +675,8 @@ class AioS3FileSystem(AsyncFileSystem):
 
         Args:
             paths: Paths of the objects to delete. Bucket paths are skipped.
+            etags: The ETag that an object must still have to be deleted, by
+                path.
             max_workers: Maximum number of parallel requests. Defaults to the
                 ``max_workers`` of the internal ``S3FileSystem``.
             **kwargs: Additional parameters passed to the DeleteObjects API.
@@ -670,7 +686,7 @@ class AioS3FileSystem(AsyncFileSystem):
             TypeError: If kwargs has ``Bucket`` or ``Delete``.
             OSError: If S3 could not delete some of the objects.
         """
-        batches, params = self._sync_fs._delete_batches(paths, **kwargs)
+        batches, params = self._sync_fs._delete_batches(paths, etags, **kwargs)
         if not batches:
             return
         # At most max_workers requests at once, as S3FileSystem.rm() sends,
@@ -877,10 +893,12 @@ class AioS3FileSystem(AsyncFileSystem):
         See :meth:`S3FileSystem.mv`. The copies run as in :meth:`_copy`, at
         most ``batch_size`` at once as tasks (see :meth:`_run_batch`), and the
         sources are deleted in the request pool once every copy has
-        succeeded. A failed copy starts no further one, cancels the running
-        ones, and is raised once they have ended; nothing is deleted. Each
-        multipart copy gets its share of ``max_workers``, as in
-        :meth:`S3FileSystem.mv`.
+        succeeded, as in :meth:`S3FileSystem.mv`: a source without a version
+        ID on the ETag that :meth:`S3FileSystem.mv` describes, and a source
+        with one by its version ID. A failed copy starts no further one,
+        cancels the running ones, and is raised once they have ended; nothing
+        is deleted. Each multipart copy gets its share of ``max_workers``, as
+        in :meth:`S3FileSystem.mv`.
 
         Args:
             path1: Source S3 path, glob pattern, or list of paths.
@@ -901,7 +919,10 @@ class AioS3FileSystem(AsyncFileSystem):
                 neither positive, -1, nor None, before any request.
             FileNotFoundError: If a source does not exist, once the running
                 copies have ended; nothing is deleted.
-            OSError: If bucket versioning cannot be read.
+            OSError: If bucket versioning cannot be read, or, once every
+                deletion has ended, if S3 did not delete a source, such as
+                one that another object replaced after its copy
+                (``PreconditionFailed``), which is kept.
         """
         path1, path2 = self._sync_fs._stringify_paths(path1), self._sync_fs._stringify_paths(path2)
         if path1 == path2:
@@ -921,22 +942,27 @@ class AioS3FileSystem(AsyncFileSystem):
         concurrency = min(limit, len(pairs))
         copy_kwargs = self._sync_fs._batch_kwargs(concurrency, kwargs)
 
-        async def copy_pair(pair: tuple[str | S3Path, str | S3Path]) -> bool:
+        async def copy_pair(
+            pair: tuple[str | S3Path, str | S3Path],
+        ) -> tuple[S3Path, str | None] | None:
             """Copy a pair of the move.
 
             Args:
                 pair: The source and its destination.
 
             Returns:
-                Whether the source was copied, as ``_copy_file()`` returns it.
+                The copied source and its ETag, as ``_copy_file()`` returns
+                them.
             """
-            return await self._copy_file(*pair, **copy_kwargs)
+            # True: match_source, as the deletion of the source requires.
+            return await self._copy_file(*pair, True, **copy_kwargs)
 
         # Every copy has ended, and succeeded, before anything is deleted.
         copied = (await self._run_batch(copy_pair, pairs, concurrency)).results
+        # Each source is deleted only if it still has the ETag of its copy.
+        moved = dict(c for c in copied if isinstance(c, tuple))
         await self._delete_objects(
-            [p1 for (p1, _), c in zip(pairs, copied, strict=True) if c],
-            **self.core.operation_params("delete_objects", source_params),
+            list(moved), moved, **self.core.operation_params("delete_objects", source_params)
         )
 
     def mv(self, path1, path2, recursive=False, maxdepth=None, batch_size=None, **kwargs) -> None:
@@ -959,7 +985,9 @@ class AioS3FileSystem(AsyncFileSystem):
         Raises:
             ValueError: If the move has conflicting paths, or ``batch_size``
                 is neither positive, -1, nor None, before any request.
-            OSError: If bucket versioning cannot be read.
+            OSError: If bucket versioning cannot be read, or if S3 did not
+                delete a source, such as one that another object replaced
+                after its copy, which is kept.
         """
         sync(
             self.loop,
@@ -1341,9 +1369,9 @@ class AioS3FileSystem(AsyncFileSystem):
                 request.
         """
         limit = self._sync_fs._batch_limit(batch_size)
-        # A single path as given, with its protocol, as fsspec's _pipe()
-        # passes it.
-        items, _ = self._sync_fs._pipe_items(path, value)
+        # With the protocols of this class, so that two spellings of a path
+        # are found to name the same object.
+        items, _ = self._sync_fs._pipe_items(path, value, self._strip_protocol)
         concurrency = min(limit, len(items))
         pipe_kwargs = self._sync_fs._batch_kwargs(concurrency, kwargs)
 
@@ -1527,7 +1555,7 @@ class AioS3FileSystem(AsyncFileSystem):
                 :meth:`S3FileSystem.cp_file`.
 
         Raises:
-            ValueError: If trying to copy to a versioned file or copy buckets.
+            ValueError: As in :meth:`S3FileSystem.cp_file`.
         """
         await self._copy_file(
             path1 if isinstance(path1, S3Path) else stringify_path(path1),
@@ -1535,7 +1563,9 @@ class AioS3FileSystem(AsyncFileSystem):
             **kwargs,
         )
 
-    async def _copy_file(self, path1: str | S3Path, path2: str | S3Path, **kwargs) -> bool:
+    async def _copy_file(
+        self, path1: str | S3Path, path2: str | S3Path, match_source: bool = False, /, **kwargs
+    ) -> tuple[S3Path, str | None] | None:
         """Copy an S3 object as :meth:`_cp_file` does.
 
         Runs :meth:`S3FileSystem._copy_file` in a thread of the filesystem,
@@ -1555,16 +1585,21 @@ class AioS3FileSystem(AsyncFileSystem):
         Args:
             path1: Source S3 path (s3://bucket/key), or an ``S3Path``.
             path2: Destination S3 path (s3://bucket/key), or an ``S3Path``.
+            match_source: Whether the copy is conditioned on the ETag of the
+                source, as :meth:`S3FileSystem._copy_file` describes.
             **kwargs: Additional S3 copy parameters, as for :meth:`_cp_file`.
 
         Returns:
-            False if ``path1`` is a directory, which is skipped; True if the
-            object was copied.
+            None if ``path1`` is a directory, which is skipped; otherwise the
+            source and its ETag, as :meth:`S3FileSystem._copy_file` returns
+            them.
 
         Raises:
-            ValueError: If trying to copy to a versioned file or copy buckets.
+            ValueError: As in :meth:`S3FileSystem.cp_file`.
         """
-        return await self._thread_pool.run(self._sync_fs._copy_file, path1, path2, **kwargs)
+        return await self._thread_pool.run(
+            self._sync_fs._copy_file, path1, path2, match_source, **kwargs
+        )
 
     async def _find(
         self,
@@ -1775,6 +1810,9 @@ class AioS3FileSystem(AsyncFileSystem):
 
         Args:
             root: The root path of the store, as a string or an ``os.PathLike``.
+                A root that starts with a protocol of the class written as
+                ``s3::`` is written with ``s3://``, which fsspec joins with
+                the keys of the store; any other root is passed as it is.
             check: Whether to check that the root is writable.
             create: Whether to create the root if it does not exist.
             missing_exceptions: The exceptions that mean a missing key.
@@ -1782,8 +1820,14 @@ class AioS3FileSystem(AsyncFileSystem):
         Returns:
             The ``fsspec.mapping.FSMap`` of the root.
         """
+        root = stringify_path(root)
+        protocols = (self.protocol,) if isinstance(self.protocol, str) else self.protocol
+        if root.startswith(tuple(f"{p}::" for p in protocols)):
+            # fsspec joins the root with the keys before it removes the
+            # protocol, which would leave a slash after "s3::".
+            root = self.unstrip_protocol(root)
         return super().get_mapper(
-            stringify_path(root),
+            root,
             check=check,
             create=create,
             missing_exceptions=missing_exceptions,
@@ -1793,23 +1837,44 @@ class AioS3FileSystem(AsyncFileSystem):
     def _strip_protocol(cls, path):
         """Remove the protocol and the trailing slashes from a path.
 
-        As :meth:`S3FileSystem._strip_protocol`, which keeps the slashes that
-        end a version ID.
+        As :meth:`S3Path.strip_protocol` with the protocols of the class.
 
         Args:
             path: The path, an ``os.PathLike``, or a list of them.
 
         Returns:
             The path without the protocol, or a list of them.
+
+        Raises:
+            ValueError: If a path starts with two protocols.
         """
         if isinstance(path, list):
             return [cls._strip_protocol(p) for p in path]
-        # fsspec strips the slashes of a version ID too.
-        return super()._strip_protocol(path) + S3Path.version_separators(stringify_path(path))
+        return S3Path.strip_protocol(stringify_path(path), cls.protocol) or cls.root_marker
+
+    @classmethod
+    def _object_path(cls, path: str | os.PathLike[str] | S3Path) -> S3Path:
+        """Parse the path of a single-object method, as :meth:`S3FileSystem._object_path` does.
+
+        With the protocols of this class.
+
+        Args:
+            path: The path, an ``os.PathLike``, or an ``S3Path``, which is
+                returned as it is.
+
+        Returns:
+            The path.
+
+        Raises:
+            ValueError: If the path is not a valid S3 path.
+        """
+        if isinstance(path, S3Path):
+            return path
+        return S3Path.parse(stringify_path(path), cls.protocol)
 
     @classmethod
     def _parent(cls, path):
-        """Return the parent of a path, as :meth:`S3FileSystem._parent` does.
+        """Return the parent of a path, as :meth:`S3Path.parent_name` does.
 
         Args:
             path: The path.
@@ -1817,25 +1882,20 @@ class AioS3FileSystem(AsyncFileSystem):
         Returns:
             The parent path, without the protocol.
         """
-        stripped = cls._strip_protocol(path)
-        name, version_id = S3Path.split_version_id(stripped)
-        if version_id is None:
-            return super()._parent(path)
-        if "/" not in name:
-            return cls.root_marker
         # As fsspec joins the parent to the root marker.
-        return cls.root_marker + name.rsplit("/", 1)[0].lstrip(cls.root_marker)
+        parent = S3Path.parent_name(cls._strip_protocol(path))
+        return cls.root_marker + parent.lstrip(cls.root_marker)
 
     def unstrip_protocol(self, name: str | os.PathLike[str]) -> str:
-        """Add the protocol to a path, as fsspec's ``unstrip_protocol()`` does.
+        """Add the protocol to a path, as :meth:`S3Path.unstrip_protocol` does.
 
         Args:
             name: The path, as a string or an ``os.PathLike``.
 
         Returns:
-            The path with the ``s3://`` protocol.
+            The path with a protocol of the class, written with ``://``.
         """
-        return cast(str, super().unstrip_protocol(stringify_path(name)))
+        return S3Path.unstrip_protocol(stringify_path(name), self.protocol)
 
     async def _expand_path(self, path, recursive=False, maxdepth=None, **kwargs) -> list[str]:
         """Expand glob patterns and directories into the paths they match.
@@ -2545,8 +2605,6 @@ class AioS3StreamedFile(AbstractAsyncStreamedFile):
     ``ResourceWarning``.
     """
 
-    #: See :attr:`S3File._invalidated_commit_attempts`.
-    _invalidated_commit_attempts = 0
     #: Whether a close waits for the final phase in progress, which then
     #: closes the file before it ends; see :meth:`_close_once`.
     _close_requested = False
@@ -2644,9 +2702,9 @@ class AioS3StreamedFile(AbstractAsyncStreamedFile):
         self.version_id = target.version_id
         self.s3_additional_kwargs: dict[str, Any] = target.request_kwargs
         self._details: S3Object | dict[str, Any] = target.details
-        # The object that is read, which splits and sends the range reads;
-        # None when writing.
-        self._target: S3FileTarget | None = target if mode == "rb" else None
+        # The object that the file reads or writes, which splits and sends
+        # the range reads, and commits and aborts the write.
+        self._target = target
         super().__init__(
             fs=fs,
             path=target.path,
@@ -2660,26 +2718,21 @@ class AioS3StreamedFile(AbstractAsyncStreamedFile):
         )
 
         self.append_block = False
-        # The size of the appended object, as looked up when opening.
-        self._append_size = 0
         # The requests and the state of the write; None when reading.
-        self._session: _S3WriteSession | None = None
+        self._session: S3WriteSession | None = None
         if mode != "rb":
-            self._session = _S3WriteSession(
-                fs.core,
-                S3Path(self.bucket, self.key),
-                self._requests,
-                block_size=block_size,
-                max_workers=self.max_workers,
-                request_kwargs=self.s3_additional_kwargs,
+            self._session = target.write_session(
+                fs.core, self._requests, block_size=block_size, max_workers=self.max_workers
             )
         if target.appended is not None:
             if target.append_data is not None:
                 cast(BytesIO, self.buffer).write(target.append_data)
+                # Not kept twice while the file is open: the target is.
+                target.append_data = None
             else:
                 # Copied with UploadPartCopy as the leading part(s).
                 self.append_block = True
-            self._append_size = self.loc = target.appended.get("size", 0)
+            self.loc = target.appended.get("size", 0)
 
     def __del__(self) -> None:
         # close() is a coroutine, which garbage collection cannot await, so
@@ -2693,7 +2746,7 @@ class AioS3StreamedFile(AbstractAsyncStreamedFile):
         if (
             not getattr(self, "closed", True)
             and session is not None
-            and session.state not in (_S3WriteState.COMPLETING, _S3WriteState.COMPLETED)
+            and session.state not in (S3WriteState.COMMITTING, S3WriteState.COMMITTED)
             # A submitted commit aborts the upload itself if it fails.
             and not self._commit_submitted()
         ):
@@ -2769,6 +2822,10 @@ class AioS3StreamedFile(AbstractAsyncStreamedFile):
     async def write(self, data: bytes) -> int:
         """Write data to the buffer, uploading each full block as a part.
 
+        If the write is interrupted after it added data to the buffer and
+        before it counted the data, the written data is not committed: the
+        next write or close closes the file without committing it.
+
         Args:
             data: The bytes to write.
 
@@ -2794,13 +2851,22 @@ class AioS3StreamedFile(AbstractAsyncStreamedFile):
         try:
             # See S3File.write.
             with self.fs._evicting_stale(S3Path(self.bucket, self.key)):
-                cast(_S3WriteSession, self._session).check()
+                cast(S3WriteSession, self._session).check()
         except BaseException as e:
             await self._close_without_commit_after(e)
             raise
         buffer = cast(BytesIO, self.buffer)
-        out = buffer.write(data)
-        self.loc += out
+        position = buffer.tell()
+        try:
+            out = buffer.write(data)
+            self.loc += out
+        except BaseException:
+            if buffer.tell() != position:
+                # An interrupt after the data was added to the buffer and
+                # before it was counted, which the choice of an upload reads,
+                # as tell().
+                self._seal()
+            raise
         if buffer.tell() >= self.blocksize:
             await self.flush()
         return out
@@ -2815,13 +2881,16 @@ class AioS3StreamedFile(AbstractAsyncStreamedFile):
         write, before it uploads the buffer. Unless a close waits for it, it
         leaves the file open. A flush that is not forced does nothing while
         the final flush or another flush is in progress, which uploads the
-        buffer.
+        buffer. If a flush fails or is interrupted, the written data is not
+        committed: the file is closed without committing it, then or by the
+        next write or close.
 
         Args:
             force: Whether this is the final flush of the file, after which
                 the written data is committed.
 
         Raises:
+            BaseException: The error that stopped the flush.
             RuntimeError: In a forked child process of the process that
                 opened the file.
             ValueError: If the file is closed, or force-flushed twice.
@@ -2854,7 +2923,18 @@ class AioS3StreamedFile(AbstractAsyncStreamedFile):
             if await self._upload_chunk() is not False:
                 self.offset += cast(BytesIO, self.buffer).seek(0, 2)
                 self.buffer = BytesIO()
+        except BaseException:
+            # Also for an interrupt outside the cleanup of the steps, such as
+            # after a part was submitted and before the buffer was reset,
+            # which the next flush would upload again.
+            self._seal()
+            raise
         finally:
+            if self._walk is not None and self._walk[0] is walk:
+                # Released before the call below, which an interrupt can stop
+                # on entry, so that a close that waits for this flush checks
+                # it again and goes on, also while this task runs on.
+                self._walk = None
             self._end_walk(walk)
 
     async def _final_flush(self) -> None:
@@ -3174,7 +3254,7 @@ class AioS3StreamedFile(AbstractAsyncStreamedFile):
 
         Returns:
             Whether the caller has to discard the write; see
-            :meth:`_S3WriteSession.begin_abort`. False for a file without a
+            :meth:`S3WriteSession.begin_abort`. False for a file without a
             write session, and once the commit has been submitted (see
             :meth:`_commit_submitted`).
         """
@@ -3220,14 +3300,14 @@ class AioS3StreamedFile(AbstractAsyncStreamedFile):
         if (
             session is not None
             and not self._commit_submitted()
-            and session.state in (_S3WriteState.IDLE, _S3WriteState.CREATING, _S3WriteState.ACTIVE)
+            and session.state in (S3WriteState.IDLE, S3WriteState.CREATING, S3WriteState.ACTIVE)
         ):
             session.begin_abort()
 
     async def _initiate_upload(self) -> None:
         if not self.append_block and self.tell() < self.blocksize:
             return
-        session = cast(_S3WriteSession, self._session)
+        session = cast(S3WriteSession, self._session)
         path = S3Path(self.bucket, self.key)
         try:
             # See S3File._initiate_upload.
@@ -3238,13 +3318,11 @@ class AioS3StreamedFile(AbstractAsyncStreamedFile):
                 session.check()
                 self.fs._invalidate_upload_listings(path)
                 if self.append_block:
-                    size = self._append_size
-                    whole_source = size <= self.fs.core.MULTIPART_UPLOAD_MAX_PART_SIZE
-                    for part_number, range_ in session.iter_copy_parts(size):
+                    for part_number, range_ in self._target.iter_append_copies(session):
                         # The part copies count toward max_workers, as the
                         # parts do.
                         await self._wait_ready()
-                        session.submit_copy(part_number, path, None if whole_source else range_)
+                        session.submit_copy(part_number, path, range_)
         except BaseException as e:
             # A creation that has started may still create an upload, which
             # the abort waits for.
@@ -3275,7 +3353,7 @@ class AioS3StreamedFile(AbstractAsyncStreamedFile):
             if final:
                 await self._commit()
             return not final
-        session = cast(_S3WriteSession, self._session)
+        session = cast(S3WriteSession, self._session)
         buffer = cast(BytesIO, self.buffer)
         buffer.seek(0)
         try:
@@ -3295,12 +3373,26 @@ class AioS3StreamedFile(AbstractAsyncStreamedFile):
     async def _wait_ready(self) -> None:
         """Wait until another part may be submitted, without blocking the event loop.
 
-        A cancellation of the waiting task cancels only its own wait. See
-        :meth:`_S3WriteSession.ready`.
+        A cancellation of the waiting task cancels only its own wait. The
+        write is checked again every second, as
+        :meth:`S3WriteSession.wait_ready` does, in case an interrupt stopped
+        the change that would have resolved the wait before it resolved it.
+        See :meth:`S3WriteSession.ready`.
         """
-        waiter = cast(_S3WriteSession, self._session).ready()
-        if not waiter.done():
-            await asyncio.wrap_future(waiter)
+        session = cast(S3WriteSession, self._session)
+        while True:
+            waiter = session.ready()
+            if waiter.done():
+                return
+            wait = asyncio.wrap_future(waiter)
+            try:
+                done, _ = await asyncio.wait([wait], timeout=_RECHECK_INTERVAL)
+            finally:
+                # Cancels the waiter unless it has resolved, also when this
+                # task is cancelled.
+                wait.cancel()
+            if done:
+                return
 
     async def _commit(self) -> None:
         """Commit the written data in a thread of the file.
@@ -3318,15 +3410,15 @@ class AioS3StreamedFile(AbstractAsyncStreamedFile):
                 queuing of the commit, after which the file is closed without
                 committing it.
         """
-        session = cast(_S3WriteSession, self._session)
+        session = cast(S3WriteSession, self._session)
         # Tracked before it is queued, so that close() also waits for a
         # commit that an interrupt of the queuing has let start.
         commit: Future[None] = Future()
         self._commit_future = commit
         try:
-            # The failure of a part that begin_complete() raises.
+            # The failure of a part that reserve_commit() raises.
             with self.fs._evicting_stale(S3Path(self.bucket, self.key)):
-                session.begin_complete()
+                session.reserve_commit()
             # Passed, as closing the file without committing it drops the buffer.
             self.fs._thread_pool.submit_to(
                 commit, self._complete_upload, cast(BytesIO, self.buffer)
@@ -3336,7 +3428,7 @@ class AioS3StreamedFile(AbstractAsyncStreamedFile):
             if commit.cancel():
                 # Not started, and now never: a commit that was queued by a
                 # submission that an interrupt stopped finds itself cancelled.
-                session.withdraw_complete()
+                session.withdraw_commit()
             await self._close_without_commit_after(e)
             raise
         await self.fs._thread_pool.wait_shielded(commit)
@@ -3359,55 +3451,25 @@ class AioS3StreamedFile(AbstractAsyncStreamedFile):
             FileExistsError: If an object was created at the path after the
                 file was opened in exclusive-create mode.
         """
-        session = cast(_S3WriteSession, self._session)
-        path = S3Path(self.bucket, self.key)
-        # See S3File.commit.
-        try:
-            with self.fs._evicting_stale(path):
-                if not session.multipart:
-                    body = None
-                    if self.tell():
-                        buffer.seek(0)
-                        body = buffer.read()
-                    # None writes an empty object.
-                    session.put(body)
-                else:
-                    try:
-                        session.complete()
-                    except BaseException:
-                        self._discard()
-                        raise
-        finally:
-            if session.commit_attempts != self._invalidated_commit_attempts:
-                # See S3File._commit.
-                self.fs._invalidate(path)
-                self._invalidated_commit_attempts = session.commit_attempts
+        session = cast(S3WriteSession, self._session)
+        # A failed completion aborts the multipart upload.
+        self._target.commit(
+            self.fs._sync_fs,
+            session,
+            buffer,
+            on_failure=self._discard if session.multipart else None,
+        )
 
     def _discard(self) -> None:
         """Discard the write, and abort its multipart upload, if any; blocks.
 
-        Runs in a thread. See :meth:`_S3WriteSession.abort`. A failure is
-        logged instead of raised, so that it does not mask the error that the
-        caller is handling, also when no task waits for the abort any more.
+        Runs in a thread. See :meth:`S3WriteSession.abort_or_log`: a failure
+        is logged instead of raised, so that it does not mask the error that
+        the caller is handling, also when no task waits for the abort any
+        more.
         """
-        session = cast(_S3WriteSession, self._session)
-        discarded = session.state is _S3WriteState.ABORTED
-        try:
-            session.abort()
-        except Exception:
-            upload_id = cast(S3MultipartUpload, session.upload).upload_id
-            _logger.exception(
-                f"Failed to abort multipart upload {upload_id} to s3://{self.bucket}/{self.key}."
-            )
-        finally:
-            # Unless the write was already discarded, or is committed
-            # instead, as the abort then sends nothing.
-            if (
-                session.multipart
-                and not discarded
-                and session.state not in (_S3WriteState.COMPLETING, _S3WriteState.COMPLETED)
-            ):
-                self.fs._invalidate_upload_listings(S3Path(self.bucket, self.key))
+        session = cast(S3WriteSession, self._session)
+        self._target.abort(self.fs._sync_fs, session, session.abort_or_log)
 
     async def _fetch_range(self, start: int, end: int) -> bytes:
         """Read a byte range of the object with parallel range requests.
@@ -3436,7 +3498,7 @@ class AioS3StreamedFile(AbstractAsyncStreamedFile):
                 been stopped.
         """
         self._check_process()
-        target = cast(S3FileTarget, self._target)
+        target = self._target
         ranges = target.read_ranges(start, end, self.blocksize, self.max_workers)
         if not ranges:
             return b""

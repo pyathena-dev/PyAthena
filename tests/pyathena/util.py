@@ -11,6 +11,7 @@ import dis
 import gc
 import inspect
 import io
+import itertools
 import os
 import re
 import signal
@@ -563,7 +564,7 @@ def interrupt_each_opcode(target, case, limit=2000):
             return n - 1
 
 
-def s3_client_error(code, status, condition=None, bucket_name=None):
+def s3_client_error(code, status, condition=None, bucket_name=None, operation="operation"):
     """Return the error that ``S3Core.call`` raises for an S3 error response.
 
     Args:
@@ -573,6 +574,8 @@ def s3_client_error(code, status, condition=None, bucket_name=None):
             for a write that must not replace an object, if any.
         bucket_name: The ``BucketName`` of the error, such as the missing
             bucket of ``NoSuchBucket``, if any.
+        operation: The name of the operation that failed, such as
+            ``HeadObject``.
 
     Returns:
         The translated ``OSError``, raised from the botocore ``ClientError``,
@@ -584,7 +587,7 @@ def s3_client_error(code, status, condition=None, bucket_name=None):
     if bucket_name:
         error_info["BucketName"] = bucket_name
     error = ClientError(
-        {"Error": error_info, "ResponseMetadata": {"HTTPStatusCode": status}}, "operation"
+        {"Error": error_info, "ResponseMetadata": {"HTTPStatusCode": status}}, operation
     )
     os_error = S3ClientError(error).os_error
     os_error.__cause__ = error
@@ -858,7 +861,9 @@ def throttle_metadata_api(
     return calls
 
 
-def succeeded_query_execution_data(query_id, query, completion_date_time, schema="this_schema"):
+def succeeded_query_execution_data(
+    query_id, query, completion_date_time, schema="this_schema", catalog=None
+):
     """Build a succeeded DML query execution as ``BatchGetQueryExecution`` returns it.
 
     Args:
@@ -866,15 +871,19 @@ def succeeded_query_execution_data(query_id, query, completion_date_time, schema
         query: The query string.
         completion_date_time: The completion time.
         schema: The database the query ran against.
+        catalog: The catalog named in the execution context, or None for none.
 
     Returns:
         The ``QueryExecution`` dictionary.
     """
+    context = {"Database": schema}
+    if catalog is not None:
+        context["Catalog"] = catalog
     return {
         "QueryExecutionId": query_id,
         "Query": query,
         "StatementType": AthenaQueryExecution.STATEMENT_TYPE_DML,
-        "QueryExecutionContext": {"Database": schema},
+        "QueryExecutionContext": context,
         "EngineVersion": {"EffectiveEngineVersion": "Athena engine version 3"},
         "Status": {
             "State": AthenaQueryExecution.STATE_SUCCEEDED,
@@ -883,7 +892,9 @@ def succeeded_query_execution_data(query_id, query, completion_date_time, schema
     }
 
 
-def succeeded_query_execution(query_id, query, completion_date_time, schema="this_schema"):
+def succeeded_query_execution(
+    query_id, query, completion_date_time, schema="this_schema", catalog=None
+):
     """Build a succeeded DML query execution, as the result cache search lists it.
 
     Args:
@@ -891,6 +902,7 @@ def succeeded_query_execution(query_id, query, completion_date_time, schema="thi
         query: The query string.
         completion_date_time: The completion time.
         schema: The database the query ran against.
+        catalog: The catalog named in the execution context, or None for none.
 
     Returns:
         The query execution.
@@ -898,7 +910,7 @@ def succeeded_query_execution(query_id, query, completion_date_time, schema="thi
     return AthenaQueryExecution(
         {
             "QueryExecution": succeeded_query_execution_data(
-                query_id, query, completion_date_time, schema
+                query_id, query, completion_date_time, schema, catalog
             )
         }
     )
@@ -1987,7 +1999,9 @@ def stub_move_with_source_params(stubber):
     stubber.add_client_error("head_object", **missing_a)
     stubber.add_response(
         "list_objects_v2",
-        {"KeyCount": 1, "Contents": [{"Key": "a/x"}]},
+        # As the lookup of bucket/a/x found it (GH-1525: a probe that lists it
+        # otherwise evicts that lookup).
+        {"KeyCount": 1, "Contents": [{"Key": "a/x", "Size": 1}]},
         {
             "Bucket": "bucket",
             "Prefix": "a/",
@@ -2065,7 +2079,8 @@ def stub_multipart_copy(
             "Metadata": {"owner": "etl"},
             "VersionId": "v-src",
         },
-        source,
+        # The source condition reaches HeadObject too (GH-1521).
+        {**source, "IfMatch": '"src"'},
     )
     # The version that HeadObject reports is read from then on.
     source = {**source, "VersionId": "v-src"}
@@ -2410,6 +2425,42 @@ class OpaquePath:
         return self._path
 
 
+def s3_uri(path):
+    """Write an S3 path of a path test with the ``s3://`` protocol, and a local path as it is.
+
+    Args:
+        path: The path, an S3 path such as ``bucket/key`` or a local path.
+
+    Returns:
+        The path string.
+    """
+    return f"s3://{path}" if path.startswith("bucket") else path
+
+
+def chained_s3_uri(path):
+    """Write an S3 path of a path test with the ``s3::`` protocol of fsspec's chained URLs.
+
+    Args:
+        path: The path, an S3 path such as ``bucket/key`` or a local path.
+
+    Returns:
+        The path string.
+    """
+    return f"s3::{path}" if path.startswith("bucket") else path
+
+
+def doubled_s3_uri(path):
+    """Write an S3 path of a path test with two protocols, ``s3://s3://``.
+
+    Args:
+        path: The path, an S3 path such as ``bucket/key`` or a local path.
+
+    Returns:
+        The path string.
+    """
+    return f"s3://s3://{path}" if path.startswith("bucket") else path
+
+
 class BranchRecordingCallback(Callback):
     """A progress callback that records the source and destination paths of its branches."""
 
@@ -2548,6 +2599,98 @@ def record_core_requests(core):
     return requests
 
 
+def serve_s3_objects(fs, objects, after_copy=None, size=2):
+    """Answer the requests of a move from objects of "bucket" with ETags.
+
+    HeadObject and ListObjectsV2 report the ETag of each object; CopyObject,
+    UploadPartCopy and HeadObject evaluate ``CopySourceIfMatch`` and
+    ``IfMatch`` against it, as S3 does (the 412 of HeadObject has no body),
+    CopyObject ``IfNoneMatch="*"`` against its destination, and
+    DeleteObjects the ``ETag`` of each object: an object whose ETag differs
+    is kept and reported as ``PreconditionFailed``, and a key that does not
+    exist as ``NoSuchKey``. An object with a version ID is deleted by its
+    key. A copy gets an ETag of its own, ``'"copied"'``.
+
+    Args:
+        fs: The ``S3FileSystem``.
+        objects: The ETag of each key of "bucket".
+        after_copy: What another client does to the source after each
+            single-request copy (CopyObject):
+            ``"replace"`` it with an object whose ETag is ``'"new"'``, or
+            ``"delete"`` it.
+        size: The size of every object; above 5 GiB, a copy is a multipart
+            copy, whose requests are answered too.
+
+    Returns:
+        The objects, which the requests change, and the list of the
+        operation name and the parameters of each request.
+    """
+    requests = []
+
+    def answer(name, request):
+        requests.append((name, request))
+        key = request.get("Key")
+        if name == "head_object":
+            if key not in objects:
+                raise FileNotFoundError(key)
+            if request.get("IfMatch", objects[key]) != objects[key]:
+                # The 412 of a HEAD request has no body.
+                raise s3_client_error("412", 412, operation="HeadObject")
+            return {"ContentLength": size, "ETag": objects[key]}
+        if name == "list_objects_v2":
+            prefix = request.get("Prefix", "")
+            files = sorted(
+                k for k in objects if k.startswith(prefix) and "/" not in k[len(prefix) :]
+            )
+            return {
+                "Contents": [{"Key": k, "Size": size, "ETag": objects[k]} for k in files],
+                "KeyCount": len(files),
+            }
+        if name == "copy_object":
+            source = request["CopySource"]["Key"]
+            if source not in objects:
+                raise FileNotFoundError(source)
+            if request.get("CopySourceIfMatch", objects[source]) != objects[source]:
+                raise s3_client_error("PreconditionFailed", 412, "x-amz-copy-source-If-Match")
+            if request.get("IfNoneMatch") == "*" and key in objects:
+                raise s3_client_error("PreconditionFailed", 412, "If-None-Match")
+            # A copy has an ETag of its own, as one of a multipart-uploaded
+            # or encrypted source has.
+            objects[key] = '"copied"'
+            if after_copy == "replace":
+                objects[source] = '"new"'
+            elif after_copy == "delete":
+                del objects[source]
+            return {"CopyObjectResult": {"ETag": objects[key]}}
+        if name == "create_multipart_upload":
+            return {"Bucket": request["Bucket"], "Key": key, "UploadId": "u"}
+        if name == "upload_part_copy":
+            source = request["CopySource"]["Key"]
+            if request.get("CopySourceIfMatch", objects.get(source)) != objects.get(source):
+                raise s3_client_error("PreconditionFailed", 412, "x-amz-copy-source-If-Match")
+            return {"CopyPartResult": {"ETag": f'"p{request["PartNumber"]}"'}}
+        if name == "complete_multipart_upload":
+            objects[key] = '"copied"'
+            return {"Bucket": request["Bucket"], "Key": key, "ETag": objects[key]}
+        if name == "abort_multipart_upload":
+            return {}
+        if name == "delete_objects":
+            errors = []
+            for object_ in request["Delete"]["Objects"]:
+                key = object_["Key"]
+                if "ETag" in object_ and key not in objects:
+                    errors.append({"Key": key, "Code": "NoSuchKey"})
+                elif object_.get("ETag", objects.get(key)) != objects.get(key):
+                    errors.append({"Key": key, "Code": "PreconditionFailed"})
+                else:
+                    objects.pop(key, None)
+            return {"Errors": errors}
+        raise AssertionError(f"Unexpected request: {name}")
+
+    answer_s3_requests(fs, answer)
+    return objects, requests
+
+
 def serve_s3_keys(fs, keys):
     """Answer the S3 requests of a filesystem from a set of keys of "bucket".
 
@@ -2643,9 +2786,14 @@ def serve_s3_keys(fs, keys):
 def store_s3_objects(fs, objects=None):
     """Store the objects of "bucket" that a filesystem writes, and serve their reads.
 
-    A PutObject stores its body; a multipart upload stores its parts in
-    the order that its completion lists them. A write with ``IfNoneMatch``
-    of a key that exists raises ``FileExistsError``. The requests may come
+    A PutObject stores its body; a multipart upload stores its parts, also
+    those that a part copy copies from an object of the bucket, in the order
+    that its completion lists them. Each upload has an ID of its own; an
+    aborted upload drops its parts, and a request of an aborted, completed,
+    or unknown upload, or of another key, raises ``NoSuchUpload``, as S3
+    does. A
+    write with ``IfNoneMatch`` of a key that exists raises
+    ``FileExistsError``. The requests may come
     from several threads at once. They are answered as the core sends them
     to the client, with the request_kwargs of the core that sends them (see
     :func:`answer_s3_requests`).
@@ -2659,14 +2807,22 @@ def store_s3_objects(fs, objects=None):
         of the requests.
     """
     objects = dict(objects or {})
+    # The key of each upload ID, the parts by upload ID and part number, and
+    # the aborted or completed upload IDs.
+    upload_keys: dict[str, str] = {}
     parts: dict[tuple[str, int], bytes] = {}
+    ended: set[str] = set()
+    uploads = itertools.count(1)
     requests: list[str] = []
     lock = threading.Lock()
 
     def answer(name, request):
         key = request.get("Key")
+        upload_id = request.get("UploadId")
         with lock:
             requests.append(name)
+            if upload_id is not None and (upload_id in ended or upload_keys.get(upload_id) != key):
+                raise ClientError({"Error": {"Code": "NoSuchUpload", "Message": key}}, name)
             if name in {"put_object", "complete_multipart_upload"} and (
                 request.get("IfNoneMatch") == "*" and key in objects
             ):
@@ -2675,13 +2831,28 @@ def store_s3_objects(fs, objects=None):
             if name == "put_object":
                 objects[key] = bytes(request.get("Body") or b"")
             elif name == "create_multipart_upload":
-                return {"Bucket": "bucket", "Key": key, "UploadId": "uploadid"}
+                upload_id = f"uploadid{next(uploads)}"
+                upload_keys[upload_id] = key
+                return {"Bucket": "bucket", "Key": key, "UploadId": upload_id}
+            elif name == "abort_multipart_upload":
+                ended.add(upload_id)
+                for part in [part for part in parts if part[0] == upload_id]:
+                    del parts[part]
+                return {}
             elif name == "upload_part":
-                parts[(key, request["PartNumber"])] = bytes(request["Body"])
+                parts[(upload_id, request["PartNumber"])] = bytes(request["Body"])
                 return {"ETag": f'"{request["PartNumber"]}"'}
+            elif name == "upload_part_copy":
+                data = objects[request["CopySource"]["Key"]]
+                if "CopySourceRange" in request:
+                    start, _, end = request["CopySourceRange"].removeprefix("bytes=").partition("-")
+                    data = data[int(start) : int(end) + 1]
+                parts[(upload_id, request["PartNumber"])] = data
+                return {"CopyPartResult": {"ETag": f'"{request["PartNumber"]}"'}}
             elif name == "complete_multipart_upload":
                 numbers = [p["PartNumber"] for p in request["MultipartUpload"]["Parts"]]
-                objects[key] = b"".join(parts[(key, number)] for number in numbers)
+                objects[key] = b"".join(parts[(upload_id, number)] for number in numbers)
+                ended.add(upload_id)
                 return {"Bucket": "bucket", "Key": key, "ETag": '"e"'}
             elif name in {"head_object", "get_object"}:
                 if key not in objects:

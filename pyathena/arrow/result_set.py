@@ -36,12 +36,13 @@ _logger = logging.getLogger(__name__)
 class AthenaArrowResultSetMetadataReader(AthenaUnloadResultSetMetadataReader):
     """Reads the metadata of an Arrow result set, and opens the dataset of its Parquet files.
 
-    It owns the pyarrow S3 filesystem of the result files, which uses the
-    credentials of the connection's session and the given timeouts. An UNLOAD
-    result is described by the schema of the ``ParquetDataset`` of its files,
-    which reads INT96 timestamps at microseconds and has the partition columns
-    of a partitioned UNLOAD. ``AthenaArrowResultSet`` takes the dataset
-    (:meth:`take_parquet_dataset`) and reads its table.
+    It owns the pyarrow S3 filesystem of the result files, which uses the region
+    and the credentials of the connection's session, the given timeouts, and the
+    given ``s3_filesystem_kwargs``. An UNLOAD result is described by the schema of
+    the ``ParquetDataset`` of its files, which reads INT96 timestamps at
+    microseconds and has the partition columns of a partitioned UNLOAD.
+    ``AthenaArrowResultSet`` takes the dataset (:meth:`take_parquet_dataset`) and
+    reads its table.
     """
 
     def __init__(
@@ -53,8 +54,9 @@ class AthenaArrowResultSetMetadataReader(AthenaUnloadResultSetMetadataReader):
         unload_location: str | None = None,
         connect_timeout: float | None = None,
         request_timeout: float | None = None,
+        s3_filesystem_kwargs: dict[str, Any] | None = None,
     ) -> None:
-        """Initialize the reader and the filesystem of the result files; it sends no request.
+        """Initialize the reader, which creates the filesystem of the result files on first use.
 
         Args:
             connection: The connection that ran the query.
@@ -64,6 +66,8 @@ class AthenaArrowResultSetMetadataReader(AthenaUnloadResultSetMetadataReader):
             unload_location: The S3 location of the UNLOAD output.
             connect_timeout: The connect timeout in seconds for the pyarrow S3 filesystem.
             request_timeout: The request timeout in seconds for the pyarrow S3 filesystem.
+            s3_filesystem_kwargs: Keyword arguments for the pyarrow S3 filesystem,
+                which take precedence over the timeouts.
         """
         super().__init__(
             connection,
@@ -74,6 +78,9 @@ class AthenaArrowResultSetMetadataReader(AthenaUnloadResultSetMetadataReader):
         )
         self._connect_timeout = connect_timeout
         self._request_timeout = request_timeout
+        self._s3_filesystem_kwargs = (
+            {**s3_filesystem_kwargs} if s3_filesystem_kwargs is not None else {}
+        )
         # Created on first use, so that a description of a CSV result creates none.
         self._filesystem: Any = None
         # The dataset of the Parquet files of an UNLOAD result, which read() opens; None
@@ -108,15 +115,19 @@ class AthenaArrowResultSetMetadataReader(AthenaUnloadResultSetMetadataReader):
 
         Raises:
             OperationalError: If opening the files or reading the schema fails.
+            TypeError: If creating the pyarrow S3 filesystem fails, as for an
+                invalid ``s3_filesystem_kwargs``; pyarrow can raise ValueError too.
         """
         from pyarrow import parquet
 
         bucket, key = parse_output_location(cast(str, self._unload_location))
+        # Outside the try, so that an error creating the filesystem is raised as it is.
+        filesystem = self.filesystem
         try:
             # Athena writes timestamps as INT96, whose default unit, nanoseconds, cannot
             # hold years before 1677 or after 2262.
             self._parquet_dataset = parquet.ParquetDataset(
-                f"{bucket}/{key}", filesystem=self.filesystem, coerce_int96_timestamp_unit="us"
+                f"{bucket}/{key}", filesystem=filesystem, coerce_int96_timestamp_unit="us"
             )
             return to_column_info(self._parquet_dataset.schema)
         except Exception as e:
@@ -126,23 +137,33 @@ class AthenaArrowResultSetMetadataReader(AthenaUnloadResultSetMetadataReader):
     def _create_s3_file_system(self) -> Any:
         """Create a pyarrow ``S3FileSystem`` with the credentials of the connection's session.
 
+        The ``s3_filesystem_kwargs`` of the reader take precedence over the timeouts.
+
         Returns:
             The pyarrow S3 filesystem for reading the query results.
         """
         from pyarrow import fs
 
-        kwargs: dict[str, Any] = {"region": self._connection.region_name}
+        kwargs: dict[str, Any] = {}
         if self._connect_timeout is not None:
             kwargs["connect_timeout"] = self._connect_timeout
         if self._request_timeout is not None:
             kwargs["request_timeout"] = self._request_timeout
+        kwargs.update(self._s3_filesystem_kwargs)
+        access_key = secret_key = session_token = None
         credentials = self._connection.session.get_credentials()
         if credentials:
             frozen_credentials = credentials.get_frozen_credentials()
-            kwargs["access_key"] = frozen_credentials.access_key
-            kwargs["secret_key"] = frozen_credentials.secret_key
-            kwargs["session_token"] = frozen_credentials.token
-        return fs.S3FileSystem(**kwargs)
+            access_key = frozen_credentials.access_key
+            secret_key = frozen_credentials.secret_key
+            session_token = frozen_credentials.token
+        return fs.S3FileSystem(
+            region=self._connection.region_name,
+            access_key=access_key,
+            secret_key=secret_key,
+            session_token=session_token,
+            **kwargs,
+        )
 
 
 class AthenaArrowResultSet(AthenaResultSet):
@@ -224,6 +245,7 @@ class AthenaArrowResultSet(AthenaResultSet):
         stream_converter: StreamConverter | None = None,
         _converter_given: bool | None = None,
         _stream_converter_given: bool = False,
+        s3_filesystem_kwargs: dict[str, Any] | None = None,
         **kwargs,
     ) -> None:
         """Initialize the result set and load the query results into an Arrow Table.
@@ -258,6 +280,8 @@ class AthenaArrowResultSet(AthenaResultSet):
                 than made from the cursor class's default, or None if unknown; see
                 :class:`~pyathena.result_set.AthenaResultSet`.
             _stream_converter_given: Not used, as ``stream_converter``.
+            s3_filesystem_kwargs: Keyword arguments for the pyarrow S3 filesystem,
+                which take precedence over the timeouts.
             **kwargs: Additional keyword arguments, which are ignored.
 
         Raises:
@@ -265,6 +289,9 @@ class AthenaArrowResultSet(AthenaResultSet):
                 fetcher cannot serve the query, or the cursor has settings that do
                 not apply to ``GetQueryResultStream`` when it is selected.
             OperationalError: If reading the query results fails.
+            TypeError: If creating the pyarrow S3 filesystem to read a result file
+                fails, as for an invalid ``s3_filesystem_kwargs``; pyarrow can raise
+                ValueError too.
         """
         super().__init__(
             connection=connection,
@@ -291,9 +318,9 @@ class AthenaArrowResultSet(AthenaResultSet):
             unload_location=unload_location,
             connect_timeout=connect_timeout,
             request_timeout=request_timeout,
+            s3_filesystem_kwargs=s3_filesystem_kwargs,
         )
         self._metadata_reader = reader
-        self._fs = reader.filesystem
         self._load_metadata()
         succeeded = self.state == AthenaQueryExecution.STATE_SUCCEEDED
         # The UNLOAD output location that the reader found, given or derived.
@@ -391,7 +418,7 @@ class AthenaArrowResultSet(AthenaResultSet):
             processed_rows = list(zip(*columns, strict=False))
         self._rows.extend(processed_rows)
 
-    def _open_csv(self, location: str) -> Any:
+    def _open_csv(self, filesystem: Any, location: str) -> Any:
         """Open the CSV result file for ``pyarrow.csv.read_csv()``.
 
         The file is read in parts with several parts read ahead in parallel
@@ -399,6 +426,7 @@ class AthenaArrowResultSet(AthenaResultSet):
         :class:`~pyathena.filesystem.reader.ReadAheadStream`.
 
         Args:
+            filesystem: The pyarrow S3 filesystem of the result files.
             location: The bucket and key of the file.
 
         Returns:
@@ -406,7 +434,7 @@ class AthenaArrowResultSet(AthenaResultSet):
         """
         import pyarrow as pa
 
-        file = self._fs.open_input_file(location)
+        file = filesystem.open_input_file(location)
         try:
             stream = ReadAheadStream(
                 lambda offset, size: file.read_at(size, offset), file.size(), on_close=file.close
@@ -424,6 +452,8 @@ class AthenaArrowResultSet(AthenaResultSet):
 
         Raises:
             OperationalError: If reading the results fails.
+            TypeError: If creating the pyarrow S3 filesystem fails, as for an
+                invalid ``s3_filesystem_kwargs``; pyarrow can raise ValueError too.
         """
         import pyarrow as pa
         from pyarrow import csv
@@ -521,8 +551,17 @@ class AthenaArrowResultSet(AthenaResultSet):
         else:
             return pa.Table.from_pydict({})
 
+        # Created here, outside the try, only to read a result file, so that an error
+        # creating it is raised as it is and a result without a file creates none.
+        filesystem = (
+            cast(AthenaArrowResultSetMetadataReader, self._reader).filesystem
+            if data is None
+            else None
+        )
         try:
-            with self._open_csv(location) if data is None else pa.BufferReader(data) as source:
+            with (
+                self._open_csv(filesystem, location) if data is None else pa.BufferReader(data)
+            ) as source:
                 table = csv.read_csv(
                     source,
                     read_options=read_opts,

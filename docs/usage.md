@@ -17,6 +17,7 @@ print(cursor.fetchall())
 Closing a cursor, for example at the end of a `with` block, also closes its result set.
 After that, `execute()`, `executemany()`, the fetch methods, and the other methods of the cursor raise `ProgrammingError`, as DB API 2.0 requires.
 The `query_id` property keeps the ID of the last query.
+The `database` and `catalog` properties report the query's execution context; a query's context names the cursor's `catalog_name` only when it is not `awsdatacatalog`, so `catalog` is `None` for a query that the cursor runs in that catalog, while a query reused from the result cache reports the context it ran with.
 A closed result set, such as one that an `AsyncCursor` future returned, also raises `ProgrammingError` from its fetch methods and from `as_pandas()`, `as_arrow()`, `as_polars()`, and `iter_chunks()`.
 An iterator that `iter_chunks()` returned before the close raises `ProgrammingError` from its next read.
 
@@ -316,6 +317,9 @@ cursor.execute("SELECT %(a)s, %(b)s",
 # SELECT TIMESTAMP '2024-01-01 12:00:00.789', TIMESTAMP '2024-01-01 12:00:00.789012'
 ```
 
+A `timedelta` parameter is rendered as an `INTERVAL ... DAY TO SECOND` literal with milliseconds, such as `INTERVAL '-1 02:00:00.000' DAY TO SECOND` for `-timedelta(days=1, hours=2)`.
+Digits below a millisecond are truncated toward zero, as Athena truncates them.
+
 Athena pads a `timestamp(3)` value with zeros when it meets a `timestamp(6)` value, and truncates a value written to a lower precision.
 Iceberg `TIMESTAMP` columns store microseconds, while Hive `TIMESTAMP` columns store milliseconds and truncate sub-millisecond digits on write.
 A `timestamp(6)` value with a sub-millisecond part therefore does not equal the value stored in a Hive column.
@@ -510,7 +514,7 @@ cursor.execute("SELECT * FROM one_row", cache_size=100, cache_expiration_time=36
 ```
 
 Results will only be re-used from a succeeded DML query (the assumption being that you always want to re-run queries like `CREATE TABLE` and `DROP TABLE`)
-whose query string (with `pyformat` parameters substituted) matches *exactly*, and that ran with the same schema and catalog as the cursor.
+whose query string (with `pyformat` parameters substituted) matches *exactly*, and that ran with the same schema and catalog as the cursor, where a query whose execution context names no catalog ran in `AwsDataCatalog`.
 The earlier execution must also have run on the engine of the query, as its `EffectiveEngineVersion` reports.
 Athena DuckDB does not report the `StatementType` of its queries, so the cache never reuses them ({ref}`duckdb-limitations`).
 The cache is not used for a `qmark` query with parameters.
@@ -904,6 +908,7 @@ A connection builds one S3 client on first use and shares it with the result set
 The result sets of `Cursor`, `DictCursor`, and their asynchronous versions do not use it, so these cursors build no S3 client.
 `ArrowCursor`, and `PolarsCursor` for Parquet (`unload=True`) and chunked CSV results, read the query results through their libraries' own S3 clients and use the shared client for their other S3 requests.
 `PolarsCursor` reads chunked Parquet results through the shared client instead when PyArrow is installed and `execute()` is given no read options.
+Those libraries' S3 clients do not use the connection's `verify`, `use_ssl`, or `s3_config`; set them with `s3_filesystem_kwargs` for `ArrowCursor` (see {ref}`arrow-s3-filesystem-options`) and with `storage_options` for `PolarsCursor` (see {ref}`polars-s3-read-options`).
 
 The S3 client is built from the connection's session, region, and client arguments, with the botocore `config` merged with `s3_config`.
 It does not use the connection's `endpoint_url` and `api_version`, which are Athena's, and neither do the S3 requests of `pyathena.pandas.util.to_sql()`.

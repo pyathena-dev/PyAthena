@@ -49,7 +49,7 @@ from pyathena.filesystem.s3_object import (
 )
 from pyathena.filesystem.s3_path import S3Path
 from pyathena.filesystem.s3_retry import raise_if_stopped, retries_stopped
-from pyathena.filesystem.s3_writer import S3MultipartStateError
+from pyathena.filesystem.s3_writer import S3WriteSession, S3WriteStateError
 from pyathena.fs import s3_filesystem
 from pyathena.util import RetryConfig, stop_retries_on
 from tests import ENV
@@ -63,7 +63,9 @@ from tests.pyathena.util import (
     await_bounded,
     call_bounded,
     cancel_when_started,
+    chained_s3_uri,
     connect,
+    doubled_s3_uri,
     forking,
     interrupt_each_opcode,
     mock_client,
@@ -76,12 +78,46 @@ from tests.pyathena.util import (
     s3_client_error,
     s3_copy_targets,
     s3_request_targets,
+    s3_uri,
     serve_s3_keys,
+    serve_s3_objects,
     shutdown_bounded,
     store_s3_objects,
     stub_move_with_source_params,
     wait_until,
 )
+
+PATH_CALLS = [
+    pytest.param(lambda fs, p, local: fs.rm(p("bucket/key")), False, id="rm"),
+    pytest.param(lambda fs, p, local: fs.rm([p("bucket/key")]), False, id="rm-list"),
+    pytest.param(lambda fs, p, local: fs.mv(p("bucket/key"), p("bucket/new")), False, id="mv"),
+    pytest.param(lambda fs, p, local: fs.copy(p("bucket/key"), p("bucket/new")), False, id="copy"),
+    pytest.param(
+        lambda fs, p, local: fs.cp_file(p("bucket/key"), p("bucket/new")),
+        False,
+        id="cp_file",
+    ),
+    pytest.param(lambda fs, p, local: fs.pipe(p("bucket/new"), b"x"), False, id="pipe"),
+    pytest.param(lambda fs, p, local: fs.glob(p("bucket/dir/*")), False, id="glob"),
+    pytest.param(lambda fs, p, local: fs.put(p(f"{local}/src"), p("bucket/new")), False, id="put"),
+    pytest.param(
+        lambda fs, p, local: fs.put_file(p(f"{local}/src"), p("bucket/new")),
+        True,
+        id="put_file-transaction",
+    ),
+    pytest.param(lambda fs, p, local: fs.get(p("bucket/key"), p(f"{local}/dst")), False, id="get"),
+    pytest.param(
+        lambda fs, p, local: fs.unstrip_protocol(p("bucket/key")),
+        False,
+        id="unstrip_protocol",
+    ),
+    pytest.param(lambda fs, p, local: fs.tree(p("bucket/dir")), False, id="tree"),
+    pytest.param(
+        lambda fs, p, local: fs.get_mapper(p("bucket/dir"), check=True).root,
+        False,
+        id="get_mapper",
+    ),
+]
 
 
 class _RecordingCallback(Callback):
@@ -859,53 +895,135 @@ class TestAioS3FileSystem:
 
     @pytest.mark.parametrize(
         ("call", "transaction"),
-        [
-            pytest.param(lambda fs, p, local: fs.rm(p("bucket/key")), False, id="rm"),
-            pytest.param(lambda fs, p, local: fs.rm([p("bucket/key")]), False, id="rm-list"),
-            pytest.param(
-                lambda fs, p, local: fs.mv(p("bucket/key"), p("bucket/new")), False, id="mv"
-            ),
-            pytest.param(
-                lambda fs, p, local: fs.copy(p("bucket/key"), p("bucket/new")), False, id="copy"
-            ),
-            pytest.param(
-                lambda fs, p, local: fs.cp_file(p("bucket/key"), p("bucket/new")),
-                False,
-                id="cp_file",
-            ),
-            pytest.param(lambda fs, p, local: fs.pipe(p("bucket/new"), b"x"), False, id="pipe"),
-            pytest.param(lambda fs, p, local: fs.glob(p("bucket/dir/*")), False, id="glob"),
-            pytest.param(
-                lambda fs, p, local: fs.put(p(f"{local}/src"), p("bucket/new")), False, id="put"
-            ),
-            pytest.param(
-                lambda fs, p, local: fs.put_file(p(f"{local}/src"), p("bucket/new")),
-                True,
-                id="put_file-transaction",
-            ),
-            pytest.param(
-                lambda fs, p, local: fs.get(p("bucket/key"), p(f"{local}/dst")), False, id="get"
-            ),
-            pytest.param(
-                lambda fs, p, local: fs.unstrip_protocol(p("bucket/key")),
-                False,
-                id="unstrip_protocol",
-            ),
-            pytest.param(lambda fs, p, local: fs.tree(p("bucket/dir")), False, id="tree"),
-            pytest.param(
-                lambda fs, p, local: fs.get_mapper(p("bucket/dir"), check=True).root,
-                False,
-                id="get_mapper",
-            ),
-        ],
+        PATH_CALLS,
     )
     def test_path_like_paths(self, monkeypatch, tmp_path, call, transaction):
         # GH-1380: an os.PathLike path is used as its string by the methods
         # that do not run those of the synchronous filesystem.
+        outcomes = self._path_call_outcomes(
+            monkeypatch, tmp_path, call, transaction, (str, OpaquePath)
+        )
+        # Each call either sends a request or returns a value.
+        assert outcomes[0][0] is not None or outcomes[0][1]
+        assert outcomes[1] == outcomes[0]
+
+    @pytest.mark.parametrize(("call", "transaction"), PATH_CALLS)
+    def test_chained_protocol_paths(self, request, monkeypatch, tmp_path, call, transaction):
+        # GH-1491: as in S3FileSystem, a path with the "s3::" protocol names
+        # what the "s3://" path names.
+        outcomes = self._path_call_outcomes(
+            monkeypatch, tmp_path, call, transaction, (s3_uri, chained_s3_uri)
+        )
+        if request.node.callspec.id == "tree":
+            # tree() names its root by the path as given.
+            root, _, rest = outcomes[1][0].partition("\n")
+            assert root == "s3::bucket/dir"
+            outcomes[1] = (f"s3://bucket/dir\n{rest}", *outcomes[1][1:])
+        assert outcomes[1] == outcomes[0]
+
+    @pytest.mark.parametrize(
+        "call",
+        [
+            pytest.param(lambda fs, dst: fs.copy("s3://bucket/key", dst), id="copy"),
+            pytest.param(lambda fs, dst: fs.mv("s3://bucket/key", dst), id="mv"),
+            pytest.param(lambda fs, dst: fs.cp_file("s3://bucket/key", dst), id="cp_file"),
+            pytest.param(lambda fs, dst: fs.pipe_file(dst, b"x"), id="pipe_file"),
+        ],
+    )
+    @pytest.mark.parametrize("dst", ["s3://s3a://bucket/new", "s3::s3://bucket/new"])
+    def test_doubled_protocol_destination(self, call, dst):
+        # GH-1491: as in S3FileSystem, a destination that starts with two
+        # protocols writes nothing, also after a valid source.
+        fs = AioS3FileSystem(
+            key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
+        )
+        store, requests = serve_s3_keys(fs._sync_fs, {"key"})
+        with pytest.raises(ValueError, match="Invalid S3 path format"):
+            call(fs, dst)
+        assert sorted(store) == ["key"]
+        assert [name for name, _ in requests if name != "head_object"] == []
+
+    def test_mapper_of_chained_root(self):
+        # GH-1491: as in S3FileSystem, a store rooted at "s3::" reads the keys
+        # that one rooted at "s3://" reads.
+        fs = AioS3FileSystem(
+            key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
+        )
+        _, requests = serve_s3_keys(fs._sync_fs, {"key"})
+        fs.get_mapper("s3::")["bucket/key"]
+        assert [(name, r["Bucket"], r["Key"], "VersionId" in r) for name, r in requests] == [
+            ("get_object", "bucket", "key", False)
+        ]
+
+    @pytest.mark.parametrize("protocol", [("other", "s3", "s3a"), "s3a"])
+    def test_mapper_of_relative_root_in_subclass(self, monkeypatch, protocol):
+        # A root that does not start with a "::" protocol of the class is
+        # passed as it is: the check touches the root as given, where a
+        # protocol added by fsspec would not parse.
+        monkeypatch.setattr(uuid, "uuid4", lambda: uuid.UUID(int=0))
+
+        class Filesystem(AioS3FileSystem):
+            pass
+
+        Filesystem.protocol = protocol
+        fs = Filesystem(
+            key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
+        )
+        _, requests = serve_s3_keys(fs._sync_fs, {"dir/a", "key"})
+        assert fs.get_mapper("bucket/dir", check=True).root == "bucket/dir"
+        assert ("put_object", f"dir/{uuid.UUID(int=0).hex}", None) in s3_request_targets(requests)
+        # A root with the first protocol of the class, chained, reads its keys.
+        first = protocol if isinstance(protocol, str) else protocol[0]
+        requests.clear()
+        fs.get_mapper(f"{first}::")["bucket/key"]
+        assert [(name, r["Bucket"], r["Key"], "VersionId" in r) for name, r in requests] == [
+            ("get_object", "bucket", "key", False)
+        ]
+
+    @pytest.mark.parametrize(
+        ("call", "transaction"),
+        [c for c in PATH_CALLS if c.id != "unstrip_protocol"],
+    )
+    def test_doubled_protocol_paths(self, tmp_path, call, transaction):
+        # GH-1491: as in S3FileSystem, a path that starts with two protocols
+        # raises ValueError before any request.
+        local = tmp_path / "local"
+        local.mkdir()
+        (local / "src").write_bytes(b"a")
+        fs = AioS3FileSystem(
+            key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
+        )
+        store, requests = serve_s3_keys(fs._sync_fs, {"key", "dir/a"})
+        before = sorted(store)
+        with (
+            pytest.raises(ValueError, match="Invalid S3 path format s3://s3://bucket/"),
+            fs.transaction if transaction else contextlib.nullcontext(),
+        ):
+            call(fs, doubled_s3_uri, local)
+        assert (requests, sorted(store), [f.name for f in local.iterdir()]) == (
+            [],
+            before,
+            ["src"],
+        )
+
+    def _path_call_outcomes(self, monkeypatch, tmp_path, call, transaction, converters):
+        """Run a call of ``PATH_CALLS`` with each converter of its paths, on a fresh store.
+
+        Args:
+            monkeypatch: The pytest fixture.
+            tmp_path: The local directory of the calls.
+            call: The call.
+            transaction: Whether to run the call in a transaction.
+            converters: The converters of the paths.
+
+        Returns:
+            The result, the requests, the keys of the store and the local
+            files of each call.
+        """
         # The check of get_mapper() writes a key named by uuid4().
         monkeypatch.setattr(uuid, "uuid4", lambda: uuid.UUID(int=0))
         outcomes = []
-        for convert in (str, OpaquePath):
+        for convert in converters:
             local = tmp_path / convert.__name__
             local.mkdir()
             (local / "src").write_bytes(b"a")
@@ -917,9 +1035,7 @@ class TestAioS3FileSystem:
                 result = call(fs, convert, local)
             files = sorted(f.relative_to(local).as_posix() for f in local.rglob("*"))
             outcomes.append((result, sorted(map(repr, requests)), sorted(store), files))
-        # Each call either sends a request or returns a value.
-        assert outcomes[0][0] is not None or outcomes[0][1]
-        assert outcomes[1] == outcomes[0]
+        return outcomes
 
     @pytest.mark.asyncio
     async def test_walks_list_listed_prefixes(self):
@@ -2474,9 +2590,7 @@ class TestAioS3FileSystem:
         ("path", "compression"),
         [
             ("s3://bucket/key", "gzip"),
-            # Inferred from the path without the trailing slash, as open()
-            # does.
-            ("s3://bucket/key.gz/", "infer"),
+            ("s3://bucket/key.gz", "infer"),
         ],
     )
     def test_transaction_pipe_file_compression(self, path, compression):
@@ -2510,7 +2624,7 @@ class TestAioS3FileSystem:
                     fs.pipe_file("s3://bucket/k1", b"data")
                 fs.pipe_file("s3://bucket/k2", b"data")
 
-        with pytest.raises(S3MultipartStateError):
+        with pytest.raises(S3WriteStateError):
             write_in_transaction()
         put_object.assert_not_called()
 
@@ -2553,7 +2667,7 @@ class TestAioS3FileSystem:
             write_in_transaction()
             assert [(c.args[0].key, c.args[1]) for c in put_object.call_args_list] == [("k2", b"a")]
         else:
-            with pytest.raises(S3MultipartStateError):
+            with pytest.raises(S3WriteStateError):
                 write_in_transaction()
             put_object.assert_not_called()
 
@@ -2564,6 +2678,8 @@ class TestAioS3FileSystem:
         # opening the file.
         fs = AioS3FileSystem(client=mock_client(), skip_instance_cache=True)
         fs._sync_fs.core.MULTIPART_UPLOAD_MAX_PARTS = 3
+        # A block size of 4 bytes is valid for this core.
+        fs._sync_fs.core.MULTIPART_UPLOAD_MIN_PART_SIZE = 4
         fs._sync_fs.default_block_size = 4
         fs.core.call = mock.MagicMock()
         fs._open = mock.MagicMock()
@@ -2574,6 +2690,36 @@ class TestAioS3FileSystem:
             with pytest.raises(ValueError, match="in 3 parts with a block size of 4 bytes"):
                 fs.pipe_file("s3://bucket/k1", b"a" * 13, **kwargs)
             with pytest.raises(ValueError, match="in 3 parts with a block size of 4 bytes"):
+                fs.put_file(str(local), "s3://bucket/k2", **kwargs)
+        fs._open.assert_not_called()
+        fs.core.call.assert_not_called()
+
+    @pytest.mark.parametrize(
+        ("default_block_size", "kwargs"),
+        [
+            (S3FileSystem.DEFAULT_BLOCK_SIZE, {"block_size": 0}),
+            (S3Core.MULTIPART_UPLOAD_MIN_PART_SIZE - 1, {}),
+        ],
+        ids=["zero", "default_below_min"],
+    )
+    def test_transaction_pipe_put_file_invalid_block_size(
+        self, tmp_path, default_block_size, kwargs
+    ):
+        # GH-1592: in a transaction, as outside one, pipe_file() and put_file()
+        # check the block size before opening the file. put_file() used to
+        # take 0 for the default of the filesystem.
+        fs = AioS3FileSystem(
+            client=mock_client(), default_block_size=default_block_size, skip_instance_cache=True
+        )
+        fs.core.call = mock.MagicMock()
+        fs._open = mock.MagicMock()
+        local = tmp_path / "local"
+        local.write_bytes(b"abc")
+
+        with fs.transaction:
+            with pytest.raises(ValueError, match="Block size must be between"):
+                fs.pipe_file("s3://bucket/k1", b"abc", **kwargs)
+            with pytest.raises(ValueError, match="Block size must be between"):
                 fs.put_file(str(local), "s3://bucket/k2", **kwargs)
         fs._open.assert_not_called()
         fs.core.call.assert_not_called()
@@ -3276,9 +3422,9 @@ class TestAioS3FileSystem:
     @pytest.mark.asyncio
     async def test_transfer_arguments_reach_the_calls(self, tmp_path):
         # GH-1456: keyword arguments of _put() named as the internal
-        # arguments of its batch reach each upload, and _pipe() passes a
-        # single path to _pipe_file() as it is given, as fsspec's _pipe()
-        # does.
+        # arguments of its batch reach each upload. GH-1511: _pipe() passes a
+        # single path to _pipe_file() without the protocol, as it passes the
+        # paths of a mapping and as S3FileSystem.pipe() passes it.
         fs = AioS3FileSystem(client=mock_client(), skip_instance_cache=True)
         calls = []
 
@@ -3295,7 +3441,7 @@ class TestAioS3FileSystem:
         await fs._pipe("s3://bucket/b", b"b")
         assert calls[0]["limit"] == 1
         assert calls[0]["pairs"] == "x"
-        assert calls[1] == "s3://bucket/b"
+        assert calls[1] == "bucket/b"
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
@@ -4035,9 +4181,8 @@ class TestAioS3FileSystem:
         serve_s3_keys(fs._sync_fs, {f"src/{i}" for i in range(count)})
         windows = []
 
-        async def copy_file(path1, path2, **copy_kwargs):
+        async def copy_file(path1, path2, match_source=False, **copy_kwargs):
             windows.append(copy_kwargs.get("max_workers"))
-            return True
 
         def pipe_file(path, value, **pipe_kwargs):
             windows.append(pipe_kwargs.get("max_workers"))
@@ -4071,6 +4216,95 @@ class TestAioS3FileSystem:
 
         await fs._pipe(target, b"x")
         assert store == {"key"}
+
+    @pytest.mark.asyncio
+    async def test_pipe_single_path_trailing_slash(self):
+        # GH-1511: _pipe() of a single path names its destination as fsspec
+        # does, without the trailing slash, as S3FileSystem.pipe() does,
+        # while _pipe_file() writes the key as written.
+        fs = AioS3FileSystem(
+            key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
+        )
+        store, _ = serve_s3_keys(fs._sync_fs, set())
+
+        await fs._pipe("s3://bucket/dir/", b"x")
+        assert store == {"dir"}
+        await fs._pipe_file("s3://bucket/dir/", b"x")
+        assert store == {"dir", "dir/"}
+
+    @pytest.mark.parametrize("intrans", [False, True])
+    def test_object_methods_subclass_protocol(self, tmp_path, intrans):
+        # GH-1511: pipe_file(), put_file() and get_file() parse the path with
+        # the protocols of the class, which the internal S3FileSystem does
+        # not have in a subclass with other protocols, also in a
+        # transaction, whose writer used to remove them.
+
+        class Other(AioS3FileSystem):
+            protocol = ("other",)
+
+        fs = Other(key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True)
+        store, _ = serve_s3_keys(fs._sync_fs, {"k"})
+        local = tmp_path / "data"
+        local.write_bytes(b"a")
+
+        with fs.transaction if intrans else contextlib.nullcontext():
+            fs.pipe_file("other://bucket/p/", b"x")
+            fs.put_file(str(local), "other://bucket/u/")
+            # A write of a transaction is committed with it.
+            assert store == ({"k"} if intrans else {"k", "p/", "u/"})
+        assert store == {"k", "p/", "u/"}
+        fs.get_file("other://bucket/k", str(tmp_path / "out"))
+        assert (tmp_path / "out").read_bytes() == b"aa"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(("source", "data"), [("dir", b"payload"), ("dir/", b"marker")])
+    async def test_get_paired_source_as_written(self, tmp_path, source, data):
+        # GH-1511: as in S3FileSystem.get(), a source in a list paired with a
+        # list of destinations is downloaded at its key as written.
+        fs = AioS3FileSystem(
+            key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
+        )
+        store_s3_objects(fs._sync_fs, {"dir": b"payload", "dir/": b"marker"})
+        out = tmp_path / "out"
+
+        await fs._get([f"s3://bucket/{source}"], [str(out)])
+        assert out.read_bytes() == data
+
+    def test_pipe_spellings_of_one_object_subclass_protocol(self):
+        # GH-1511: _pipe() finds two spellings of a path of a subclass with
+        # other protocols to name the same object, as it does for s3.
+
+        class Other(AioS3FileSystem):
+            protocol = ("other",)
+
+        fs = Other(key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True)
+        store, _ = serve_s3_keys(fs._sync_fs, set())
+
+        with pytest.raises(ValueError, match="same destination"):
+            fs.pipe({"other://bucket/k": b"a", "other::bucket/k": b"b"})
+        assert store == set()
+        fs.pipe("other://bucket/k", b"a")
+        assert store == {"k"}
+        # The protocols of the internal S3FileSystem are not those of the
+        # subclass.
+        with pytest.raises(ValueError, match="Invalid S3 path"):
+            fs.pipe("s3://bucket/k", b"a")
+
+    def test_get_file_outfile_without_local_path(self):
+        # GH-1511: as S3FileSystem.get_file(), the local path is not needed
+        # with an outfile.
+        fs = AioS3FileSystem(
+            key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
+        )
+        serve_s3_keys(fs._sync_fs, {"k"})
+        out = io.BytesIO()
+
+        fs.get_file("s3://bucket/k", outfile=out)
+        assert out.getvalue() == b"aa"
+        # Positionally, as S3FileSystem.get_file() takes it.
+        out = io.BytesIO()
+        fs.get_file("s3://bucket/k", None, Callback(), out)
+        assert out.getvalue() == b"aa"
 
     @pytest.mark.asyncio
     async def test_put_checks_directories_in_thread(self, tmp_path):
@@ -4386,6 +4620,8 @@ class TestAioS3FileSystem:
         assert Filesystem._parent("other://bucket/a/key") == "/bucket/a"
         assert Filesystem._parent("other://bucket/a/key?versionId=x/y") == "/bucket/a"
         assert Filesystem._parent("s3://bucket?versionId=v1/") == "/"
+        # GH-1491: the parent is joined to the root marker once.
+        assert Filesystem._parent("/bucket/a/key") == "/bucket/a"
 
     @pytest.mark.asyncio
     async def test_glob_pattern_ending_in_a_slash_after_a_query(self):
@@ -4524,7 +4760,7 @@ class TestAioS3FileSystem:
 
         assert fs._open.call_args_list == [
             mock.call(
-                "bucket/key",
+                S3Path("bucket", "key"),
                 open_mode,
                 autocommit=False,
                 block_size=S3Core.MULTIPART_UPLOAD_MIN_PART_SIZE,
@@ -4532,7 +4768,7 @@ class TestAioS3FileSystem:
                 s3_additional_kwargs={"StorageClass": "STANDARD_IA", "ContentType": "text/csv"},
             ),
             mock.call(
-                "bucket/key",
+                S3Path("bucket", "key"),
                 open_mode,
                 autocommit=False,
                 block_size=fs._sync_fs.default_block_size,
@@ -4626,18 +4862,14 @@ class TestAioS3FileSystem:
             bucket="bucket",
             key="dir/a",
         )
-        cache = sync_fs._listing_cache
-        cache.put_listing("bucket/dir", "/", [file, S3Object.directory("bucket", "dir/sub")])
-        cache.put_listing("bucket/dir", "", [file])
-        cache.put_listing(
-            "bucket/dir/sub",
-            "/",
-            [
-                S3Object(
-                    init={}, type=S3ObjectType.S3_OBJECT_TYPE_FILE, bucket="bucket", key="dir/sub/b"
-                )
-            ],
+        sub_file = S3Object(
+            init={}, type=S3ObjectType.S3_OBJECT_TYPE_FILE, bucket="bucket", key="dir/sub/b"
         )
+        cache = sync_fs._listing_cache
+        # Listings that agree with each other (GH-1525).
+        cache.put_listing("bucket/dir", "/", [file, S3Object.directory("bucket", "dir/sub")])
+        cache.put_listing("bucket/dir", "", [file, sub_file])
+        cache.put_listing("bucket/dir/sub", "/", [sub_file])
         expected = copy.deepcopy(file)
 
         async def entries():
@@ -4770,15 +5002,15 @@ class TestAioS3FileSystem:
         started = asyncio.Event()
         copies = []
 
-        async def copy_file(path1, path2, **kwargs):
+        async def copy_file(path1, path2, match_source, **kwargs):
             if path1 == "s3://bucket/d":
-                return False
+                return None
             copies.append((path1, path2, kwargs))
             if len(copies) == 2:
                 started.set()
             # Both copies start before either finishes.
             await asyncio.wait_for(started.wait(), 1)
-            return True
+            return S3Path.of(path1), None
 
         fs._copy_file = copy_file
         fs.core.call = mock.MagicMock(return_value={})
@@ -4797,6 +5029,20 @@ class TestAioS3FileSystem:
             Bucket="bucket",
             Delete={"Objects": [{"Key": "a"}, {"Key": "c"}], "Quiet": True},
         )
+
+    @pytest.mark.asyncio
+    async def test_mv_keeps_a_replaced_source(self):
+        # GH-1521: as in S3FileSystem.mv(), the source is deleted only if it
+        # still has the ETag of its copy. A replacement used to be deleted.
+        fs = AioS3FileSystem(
+            key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
+        )
+        objects, requests = serve_s3_objects(fs._sync_fs, {"src": '"old"'}, "replace")
+        with pytest.raises(OSError, match="bucket/src \\(PreconditionFailed"):
+            await fs._mv("s3://bucket/src", "s3://bucket/dst")
+        assert objects == {"src": '"new"', "dst": '"copied"'}
+        deletes = [r["Delete"]["Objects"] for name, r in requests if name == "delete_objects"]
+        assert deletes == [[{"Key": "src", "ETag": '"old"'}]]
 
     @pytest.mark.asyncio
     async def test_mv_batch_size(self):
@@ -4835,7 +5081,7 @@ class TestAioS3FileSystem:
         started = asyncio.Event()
         cancelled = []
 
-        async def copy_file(path1, path2, **kwargs):
+        async def copy_file(path1, path2, match_source, **kwargs):
             if path1 == "s3://bucket/a":
                 await started.wait()
                 raise OSError("copy failed")
@@ -4865,7 +5111,7 @@ class TestAioS3FileSystem:
         fs = AioS3FileSystem(client=mock_client(), skip_instance_cache=True)
         started = []
 
-        async def copy_file(path1, path2, **kwargs):
+        async def copy_file(path1, path2, match_source, **kwargs):
             started.append(path1)
             if path1 == "s3://bucket/a":
                 raise OSError("copy failed")
@@ -5613,7 +5859,7 @@ class TestAioS3StreamedFile:
             with pytest.raises(ValueError, match="failed"):
                 await await_bounded(exit_)
             # The close fails to submit the last byte of the aborted upload.
-            with pytest.raises(S3MultipartStateError):
+            with pytest.raises(S3WriteStateError):
                 await await_bounded(close)
         finally:
             release.set()
@@ -5930,7 +6176,7 @@ class TestAioS3StreamedFile:
             with pytest.raises(asyncio.CancelledError) as e:
                 await await_bounded(close)
             assert e.value.args == ("first",)
-            with pytest.raises(S3MultipartStateError):
+            with pytest.raises(S3WriteStateError):
                 await await_bounded(write)
         finally:
             release.set()
@@ -5965,7 +6211,7 @@ class TestAioS3StreamedFile:
             release.set()
             with pytest.raises(asyncio.CancelledError):
                 await await_bounded(write)
-            with pytest.raises(S3MultipartStateError):
+            with pytest.raises(S3WriteStateError):
                 await await_bounded(close)
         finally:
             release.set()
@@ -5999,6 +6245,32 @@ class TestAioS3StreamedFile:
         assert put == [b"datatrailer"]
 
     @pytest.mark.asyncio
+    async def test_failed_completion_invalidates_after_the_abort(self, fs):
+        # GH-1455: as TestS3File.test_failed_commit_invalidates_after_the_abort,
+        # a failed completion aborts the upload before the cache of the path
+        # is invalidated.
+        block_size = S3Core.MULTIPART_UPLOAD_MIN_PART_SIZE
+        cache = fs._sync_fs._listing_cache
+        path = S3Path("bucket", "key")
+        cached = S3Object(
+            init={"ContentLength": 1},
+            type=S3ObjectType.S3_OBJECT_TYPE_FILE,
+            bucket="bucket",
+            key="key",
+        )
+        fs.core.complete_multipart_upload = mock.MagicMock(side_effect=OSError("complete failed"))
+        # A lookup that caches the object while the abort runs.
+        fs.core.abort_multipart_upload = mock.MagicMock(
+            side_effect=lambda *args, **kwargs: cache.put_lookup(path, {}, cached)
+        )
+        f = await fs.open_async("s3://bucket/key", "wb", block_size=block_size)
+        await f.write(b"a" * block_size * 2)
+        with pytest.raises(OSError, match="complete failed"):
+            await await_bounded(f.close())
+        fs.core.abort_multipart_upload.assert_called_once()
+        assert cache.get_lookup(path, {}) is None
+
+    @pytest.mark.asyncio
     async def test_close_cancelled_before_final_flush_aborts(self, fs):
         # GH-1546: a close whose final flush ends before it begins, here in an
         # override of flush() that is cancelled before it calls the base
@@ -6013,9 +6285,10 @@ class TestAioS3StreamedFile:
                     await asyncio.Event().wait()
                 await super().flush(force=force)
 
-        f = SlowFile(fs, "bucket/key", "wb", block_size=block_size)
+        f = SlowFile(fs, "bucket/key", "wb", block_size=block_size, max_workers=1)
         await f.write(b"a" * block_size * 2)
-        await asyncio.wrap_future(f._session.settled())
+        # With one worker, ready() resolves once no part is in flight.
+        await await_bounded(asyncio.wrap_future(f._session.ready()))
         close = asyncio.ensure_future(f.close())
         await await_bounded(entered.wait())
         close.cancel()
@@ -6116,6 +6389,71 @@ class TestAioS3StreamedFile:
 
         assert interrupt_each_opcode(AioS3StreamedFile._end_walk, case) > 0
 
+    def test_close_waiting_for_flush_interrupted_while_releasing_task_runs_on(self):
+        # GH-1638: a close that waited for the flush of a write, which an
+        # interrupt stopped on entry to the release of its record, waited
+        # until the task of the write ended, which catches the interrupt and
+        # runs on here. It goes on once it checks the flush again.
+        block_size = S3Core.MULTIPART_UPLOAD_MIN_PART_SIZE
+        fs = AioS3FileSystem(client=mock_client(), skip_instance_cache=True)
+        core = fs._sync_fs.core
+        release = threading.Event()
+
+        def upload_part(**kwargs):
+            if kwargs["part_number"] == 1:
+                release.wait(EVENT_TIMEOUT)
+            return S3MultipartUploadPart(kwargs["part_number"], {"ETag": '"e"'})
+
+        core.create_multipart_upload = mock.MagicMock(
+            return_value=S3MultipartUpload(
+                {"Bucket": "bucket", "Key": "key", "UploadId": "uploadid"}
+            )
+        )
+        core.upload_part = mock.MagicMock(side_effect=upload_part)
+        core.complete_multipart_upload = mock.MagicMock()
+        core.abort_multipart_upload = mock.MagicMock()
+        core.operation_params = mock.MagicMock(side_effect=lambda method, params: dict(params))
+        end_walk = AioS3StreamedFile._end_walk
+        interrupted = []
+
+        def end_walk_interrupted_once(file, walk):
+            if not interrupted:
+                # An interrupt on entry.
+                interrupted.append(walk)
+                raise KeyboardInterrupt
+            end_walk(file, walk)
+
+        async def write_and_run_on(f):
+            try:
+                await f.write(b"b" * block_size)
+            except KeyboardInterrupt:
+                await asyncio.sleep(2 * EVENT_TIMEOUT)
+
+        loop = asyncio.new_event_loop()
+        try:
+            f = loop.run_until_complete(
+                fs.open_async("s3://bucket/key", "wb", block_size=block_size, max_workers=1)
+            )
+            loop.run_until_complete(f.write(b"a" * block_size))
+            with mock.patch.object(AioS3StreamedFile, "_end_walk", end_walk_interrupted_once):
+                # Waits for part 1 before it submits part 2.
+                write = loop.create_task(write_and_run_on(f))
+                close = loop.create_task(f.close())
+                loop.run_until_complete(asyncio.sleep(0.1))
+                assert not close.done()
+                release.set()
+                done, _ = loop.run_until_complete(asyncio.wait({close}, timeout=EVENT_TIMEOUT))
+            assert done
+            assert interrupted
+            assert not write.done()
+            close.result()
+        finally:
+            release.set()
+            write.cancel()
+            loop.run_until_complete(asyncio.wait({write}, timeout=EVENT_TIMEOUT))
+            loop.close()
+        core.complete_multipart_upload.assert_called_once()
+
     def test_cancelled_write_interrupted_while_releasing_is_not_committed(self):
         # GH-1546: a write cancelled while a close waits for it, and
         # interrupted while its cleanup releases the record that the close
@@ -6170,6 +6508,107 @@ class TestAioS3StreamedFile:
             core.abort_multipart_upload.assert_called_once()
 
         assert interrupt_each_opcode(AioS3StreamedFile._end_walk, case) > 0
+
+    # An interrupt after a step's coroutine was created and before it was
+    # awaited drops the coroutine.
+    @pytest.mark.filterwarnings("ignore:coroutine .* was never awaited:RuntimeWarning")
+    def test_interrupted_write_commits_all_or_nothing(self):
+        # GH-1638: an interrupt of the flush of a write after it submitted a
+        # part and before it reset the buffer left the buffer to the next
+        # flush, which uploaded the same data again, and one after a write
+        # added its data to the buffer and before it counted the data made a
+        # later flush drop the buffer. Wherever the write or its flush is
+        # interrupted, a later flush and close either commit all the data,
+        # or commit nothing.
+        block_size = S3Core.MULTIPART_UPLOAD_MIN_PART_SIZE
+        data = b"x" * (block_size - 5)
+        extra = b"z" * 10
+
+        def case(interrupt):
+            fs = AioS3FileSystem(
+                key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
+            )
+            objects, _ = store_s3_objects(fs._sync_fs)
+            loop = asyncio.new_event_loop()
+            try:
+                f = loop.run_until_complete(
+                    fs.open_async("s3://bucket/key", "wb", block_size=block_size)
+                )
+                loop.run_until_complete(f.write(data))
+                # An interrupt ends the event loop, and the task that it hits.
+                interrupt(loop.run_until_complete, f.write(extra))
+                with contextlib.suppress(S3WriteStateError):
+                    if not f.closed:
+                        loop.run_until_complete(f.flush())
+                    loop.run_until_complete(f.close())
+                assert objects.get("key") in (None, data, data + extra)
+            finally:
+                loop.close()
+                fs._sync_fs.close()
+
+        for target in (AioS3StreamedFile.write, AioS3StreamedFile.flush):
+            assert interrupt_each_opcode(target, case) > 0
+
+    def test_write_waiting_for_part_ends_after_interrupted_abort(self):
+        # GH-1638: an interrupt of the abort that a close without commit
+        # begins, after it took the waits of the parts and before it resolved
+        # them, left a write that waited to submit a part waiting forever.
+        # The write checks the session again, and ends.
+        block_size = S3Core.MULTIPART_UPLOAD_MIN_PART_SIZE
+
+        def case(interrupt):
+            fs = AioS3FileSystem(client=mock_client(), skip_instance_cache=True)
+            core = fs._sync_fs.core
+            release = threading.Event()
+
+            def upload_part(**kwargs):
+                release.wait(EVENT_TIMEOUT)
+                return S3MultipartUploadPart(kwargs["part_number"], {"ETag": '"e"'})
+
+            core.create_multipart_upload = mock.MagicMock(
+                return_value=S3MultipartUpload(
+                    {"Bucket": "bucket", "Key": "key", "UploadId": "uploadid"}
+                )
+            )
+            core.upload_part = mock.MagicMock(side_effect=upload_part)
+            core.complete_multipart_upload = mock.MagicMock()
+            core.abort_multipart_upload = mock.MagicMock()
+            core.operation_params = mock.MagicMock(side_effect=lambda method, params: dict(params))
+            abort = S3WriteSession.abort
+
+            def release_and_abort(session):
+                # Part 1 ends once the abort, which begin_abort() began, waits
+                # for it.
+                release.set()
+                abort(session)
+
+            loop = asyncio.new_event_loop()
+            try:
+                f = loop.run_until_complete(
+                    fs.open_async("s3://bucket/key", "wb", block_size=block_size, max_workers=1)
+                )
+                loop.run_until_complete(f.write(b"a" * block_size))
+                # Waits for part 1 before it submits part 2.
+                write = loop.create_task(f.write(b"b" * block_size))
+                loop.run_until_complete(asyncio.sleep(0.1))
+                assert not write.done()
+                # Also once an interrupt kept the abort from running.
+                threading.Timer(1.0, release.set).start()
+                # An interrupt ends the event loop, and the task that it hits.
+                with mock.patch.object(S3WriteSession, "abort", release_and_abort):
+                    interrupt(
+                        loop.run_until_complete, f.__aexit__(RuntimeError, RuntimeError(), None)
+                    )
+                done, _ = loop.run_until_complete(asyncio.wait({write}, timeout=EVENT_TIMEOUT))
+                assert done
+                if not write.cancelled():
+                    write.exception()
+            finally:
+                release.set()
+                loop.close()
+            core.complete_multipart_upload.assert_not_called()
+
+        assert interrupt_each_opcode(S3WriteSession.begin_abort, case) > 0
 
     @pytest.mark.parametrize("other", ["close", "force flush", "flush"])
     @pytest.mark.asyncio

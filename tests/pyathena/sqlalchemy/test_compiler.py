@@ -6,9 +6,11 @@
 # SPDX-License-Identifier: MIT
 
 import warnings
+from collections import UserString
 from datetime import date, datetime
 from decimal import Decimal
 from enum import Enum
+from unittest.mock import MagicMock
 
 import numpy as np
 import pytest
@@ -27,18 +29,26 @@ from sqlalchemy import (
     cast,
     column,
     create_engine,
+    delete,
     exc,
     func,
+    over,
     select,
     table,
     text,
+    type_coerce,
     types,
+    union_all,
     update,
 )
+from sqlalchemy import schema as sa_schema
+from sqlalchemy import values as sql_values
 from sqlalchemy.engine.url import URL, make_url
 from sqlalchemy.ext.compiler import compiles
+from sqlalchemy.ext.hybrid import hybrid_property
 from sqlalchemy.orm import aliased, declarative_base
-from sqlalchemy.sql import literal, literal_column, operators
+from sqlalchemy.sql import ddl as sql_ddl
+from sqlalchemy.sql import literal, literal_column, operators, quoted_name
 from sqlalchemy.sql.compiler import FROM_LINTING, SQLCompiler
 from sqlalchemy.sql.ddl import (
     CreateTable,
@@ -63,7 +73,7 @@ from pyathena.sqlalchemy.types import (
     AthenaTimestamp,
 )
 from tests import ENV
-from tests.pyathena.util import decorated, executed_sql, recording_engine
+from tests.pyathena.util import decorated, executed_sql, fetched_scalar, recording_engine
 
 # Bind parameter names from SQLAlchemy's DifficultParametersTest.
 DIFFICULT_PARAMETER_NAMES = [
@@ -89,6 +99,63 @@ DIFFICULT_PARAMETER_NAMES = [
     "1param",
     "1col:on",
 ]
+
+
+# SQLAlchemy 2.1 adds CreateView and Select.into(), and makes the private
+# _DropView of SQLAlchemy 2.0 public as DropView.
+CreateView = getattr(sa_schema, "CreateView", None)
+DropView = getattr(sa_schema, "DropView", None) or sql_ddl._DropView
+requires_create_view = pytest.mark.skipif(
+    CreateView is None, reason="CreateView and Select.into() require SQLAlchemy 2.1"
+)
+
+# Names that the Trino (DML) and Hive (DDL) preparers quote differently, and
+# their Trino quoting.
+TRINO_QUOTED_NAMES = [
+    ("select", '"select"'),
+    ("unnest", '"unnest"'),
+    ("date", "date"),
+    ("_events", "_events"),
+    ('a"b', '"a""b"'),
+]
+
+
+class _StrProxy:
+    """A proxy of a string that isinstance() takes for a str, as Werkzeug's LocalProxy."""
+
+    def __init__(self, value):
+        self._value = value
+
+    @property
+    def __class__(self):
+        return str
+
+    def __getattr__(self, name):
+        return getattr(self._value, name)
+
+    def __str__(self):
+        return self._value
+
+    def __hash__(self):
+        return hash(self._value)
+
+    def __eq__(self, other):
+        return self._value == other
+
+    def __getitem__(self, index):
+        return self._value[index]
+
+    def __len__(self):
+        return len(self._value)
+
+    def __iter__(self):
+        return iter(self._value)
+
+    def __add__(self, other):
+        return self._value + other
+
+    def __radd__(self, other):
+        return other + self._value
 
 
 class _VersionHint(str, Enum):
@@ -197,6 +264,16 @@ class TestAthenaTypeCompiler:
         assert str(cast(column("x"), type_).compile(dialect=dialect)) == f"CAST(x AS {cast_type})"
 
 
+class _ShiftedInteger(types.TypeDecorator):
+    """An integer whose bound value adds a column that only SQL text names."""
+
+    impl = Integer
+    cache_ok = True
+
+    def bind_expression(self, bindvalue):
+        return bindvalue + literal_column("_pyathena_element_0")
+
+
 class _DecoratedDateTime(types.TypeDecorator):
     impl = types.DateTime
     cache_ok = True
@@ -210,6 +287,16 @@ class _DecoratedMillisecondTimestamp(types.TypeDecorator):
 class _NestedDecoratedDateTime(types.TypeDecorator):
     impl = _DecoratedDateTime
     cache_ok = True
+
+
+class _DialectNumericFloat(types.TypeDecorator):
+    """A FLOAT whose Athena implementation is a scale-0 NUMERIC."""
+
+    impl = Float
+    cache_ok = True
+
+    def load_dialect_impl(self, dialect):
+        return dialect.type_descriptor(Numeric(10, 0))
 
 
 class TestAthenaStatementCompiler:
@@ -363,6 +450,49 @@ class TestAthenaStatementCompiler:
                 literal_column("5.52", type_=Float()) / literal_column("2.4", type_=Float()),
                 "SELECT CAST(5.52 AS DOUBLE) / CAST(2.4 AS DOUBLE) AS anon_1",
             ),
+            # A TypeDecorator operand divides as its impl type.
+            (
+                literal_column("15", type_=Integer())
+                / literal_column("2.4", type_=decorated(decorated(Float()))),
+                "SELECT CAST(15 AS DOUBLE) / CAST(2.4 AS DOUBLE) AS anon_1",
+            ),
+            (
+                literal_column("15", type_=decorated(Integer()))
+                / literal_column("10", type_=Integer()),
+                "SELECT 15 / CAST(10 AS DOUBLE) AS anon_1",
+            ),
+            (
+                literal_column("5.52", type_=decorated(Numeric(10, 2)))
+                / literal_column("2", type_=Integer()),
+                "SELECT CAST(5.52 AS DECIMAL(38, 2)) / 2 AS anon_1",
+            ),
+            (
+                # SQLAlchemy 2.1 types the product as the TypeDecorator, 2.0 as FLOAT.
+                (column("x", type_=decorated(Float())) * column("y", type_=Integer()))
+                / column("z", type_=Integer()),
+                "SELECT CAST((x * y) AS DOUBLE) / CAST(z AS DOUBLE) AS anon_1",
+            ),
+            (
+                # Neither a variant of the impl nor load_dialect_impl() is read.
+                literal_column("5", type_=Integer())
+                / literal_column(
+                    "2", type_=decorated(Float().with_variant(Numeric(10, 0), "awsathena"))
+                ),
+                "SELECT CAST(5 AS DOUBLE) / CAST(2 AS DOUBLE) AS anon_1",
+            ),
+            (
+                literal_column("5", type_=Integer())
+                / literal_column("2", type_=_DialectNumericFloat()),
+                "SELECT CAST(5 AS DOUBLE) / CAST(2 AS DOUBLE) AS anon_1",
+            ),
+            (
+                # The statement cache key does not include a variant, so it is not read.
+                literal_column(
+                    "5.52", type_=decorated(Float()).with_variant(Integer(), "awsathena")
+                )
+                / literal_column("2", type_=Integer()),
+                "SELECT CAST(5.52 AS DOUBLE) / CAST(2 AS DOUBLE) AS anon_1",
+            ),
         ],
     )
     def test_visit_truediv_binary(self, expression, expected):
@@ -380,8 +510,122 @@ class TestAthenaStatementCompiler:
             "SELECT CAST(5.52 AS DECIMAL(38, 2)) / DECIMAL '1.2345' AS anon_1"
         )
 
+    def test_visit_truediv_binary_double_quotient_in_array(self):
+        # The documented way to give an INTEGER quotient, which SQLAlchemy types
+        # NUMERIC, the DOUBLE type that Athena computes.
+        quotient = column("i", type_=Integer()) / column("j", type_=Integer())
+        double = func.array_agg(type_coerce(quotient, types.Double()))
+        sql = executed_sql(select(double.concat([0.25])))
+        assert "array_agg(i / CAST(j AS DOUBLE)) || CAST(ARRAY[0.25] AS ARRAY(DOUBLE))" in sql
+        (element,) = fetched_scalar(select(double), '{"_pyathena_array":["0.125"]}')
+        assert type(element) is float
+        assert element == 0.125
+
     def _compile_sql(self, expression):
         return str(expression.compile(dialect=self.dialect, compile_kwargs={"literal_binds": True}))
+
+    def _compile_stored_sql(self, expression):
+        # The DDL compiler compiles the SELECT of CreateView and Select.into(),
+        # and the expressions of other DDL, with this statement compiler, which
+        # has no statement of its own.
+        compiler = self.dialect.ddl_compiler(self.dialect, None).sql_compiler
+        return compiler.process(expression, literal_binds=True)
+
+    @pytest.mark.parametrize(
+        ("operand", "expected"),
+        [
+            (select(column("y", Integer)).scalar_subquery(), "(SELECT y)"),
+            (sql_values(column("n", Integer)).data([(7,)]).scalar_values(), "(VALUES (7))"),
+            (func.max(column("id", Integer)), "max(id)"),
+            (func.abs(column("x", Integer)) + 1, "abs(x) + 1"),
+            (
+                over(literal_column("row_number()"), order_by=column("id", Integer)),
+                "row_number() OVER (ORDER BY id)",
+            ),
+        ],
+    )
+    def test_array_quantified_operand_outside_lambda(self, operand, expected):
+        # Athena rejects a lambda that contains a subquery, an aggregate, or a
+        # window function.
+        items = column("items", AthenaArray(Integer))
+        sql = self._compile_sql(operand < all_(items))
+        assert sql == (
+            f"zip_with(ARRAY[{expected}], ARRAY[(items)], "
+            "(_pyathena_element_1, _pyathena_element_2) -> all_match(_pyathena_element_2, "
+            "_pyathena_element_0 -> _pyathena_element_1 < _pyathena_element_0))[1]"
+        )
+
+    def test_array_quantified_multiple_values_stay_in_lambda(self):
+        # BETWEEN and IN compare each element with several values, which are not
+        # moved out of the lambda.
+        items = column("items", AthenaArray(Integer))
+        x = column("x", Integer)
+        between = self._compile_sql(any_(items).between(func.abs(x), 3))
+        assert between == (
+            "any_match((items), _pyathena_element_0 -> _pyathena_element_0 BETWEEN abs(x) AND 3)"
+        )
+        in_ = self._compile_sql(any_(items).in_([1, func.abs(x)]))
+        assert in_.startswith("any_match((items), _pyathena_element_0 -> ")
+        assert "(1, abs(x))" in in_
+
+    def test_array_quantified_function_comparison_stays_in_lambda(self):
+        # The arguments of a function used as a comparison are not moved.
+        words = column("words", AthenaArray(String))
+        comparison = func.starts_with(func.lower(column("name", String)), any_(words))
+        assert self._compile_sql(comparison.as_comparison(1, 2)) == (
+            "any_match((words), _pyathena_element_0 -> "
+            "starts_with(lower(name), _pyathena_element_0))"
+        )
+
+    @pytest.mark.parametrize("orm", [False, True], ids=["function", "orm_hybrid_expression"])
+    def test_array_quantified_function_comparison_compiles_again(self, orm):
+        # Compiling leaves the caller's function as it was, also for the
+        # annotated function of an ORM hybrid expression.
+        if orm:
+            base = declarative_base()
+
+            class Person(base):
+                __tablename__ = "people"
+                id = Column(Integer, primary_key=True)
+                name = Column(String)
+                words = Column(AthenaArray(String))
+
+                @hybrid_property
+                def starts_with_word(self):
+                    return func.starts_with(self.name, any_(self.words))
+
+            comparison = Person.starts_with_word.expression.as_comparison(1, 2)
+        else:
+            people = table("people", column("name", String), column("words", AthenaArray(String)))
+            comparison = func.starts_with(people.c.name, any_(people.c.words)).as_comparison(1, 2)
+        expected = (
+            "any_match((people.words), _pyathena_element_0 -> "
+            "starts_with(people.name, _pyathena_element_0))"
+        )
+        assert self._compile_sql(comparison) == expected
+        assert self._compile_sql(comparison) == expected
+
+    @pytest.mark.parametrize(
+        ("operand", "expected"),
+        [
+            (
+                column("x", Integer),
+                "all_match((items), _pyathena_element_0 -> _pyathena_element_0 < x)",
+            ),
+            (
+                func.max(column("x", Integer)),
+                "zip_with(ARRAY[max(x)], ARRAY[(items)], "
+                "(_pyathena_element_1, _pyathena_element_2) -> all_match(_pyathena_element_2, "
+                "_pyathena_element_0 -> _pyathena_element_0 < _pyathena_element_1))[1]",
+            ),
+        ],
+    )
+    def test_array_quantifier_on_the_left(self, operand, expected):
+        # SQLAlchemy operators put the quantifier on the right; a directly built
+        # comparison can keep it on the left.
+        items = column("items", AthenaArray(Integer))
+        comparison = BinaryExpression(all_(items), operand, operators.lt)
+        assert self._compile_sql(comparison) == expected
 
     @pytest.mark.parametrize(("aggregate", "function"), [(any_, "any_match"), (all_, "all_match")])
     @pytest.mark.parametrize(
@@ -419,12 +663,60 @@ class TestAthenaStatementCompiler:
             (literal_column("_pyathena_element_0 + 1"), "_pyathena_element_0 + 1"),
             (literal_column('"_pyathena_element_0" + 1'), '"_pyathena_element_0" + 1'),
             (text("_pyathena_element_0 + 1"), "_pyathena_element_0 + 1"),
+            (
+                Table("_pyathena_element_0", MetaData(), Column("id", Integer)).c.id,
+                "_pyathena_element_0.id",
+            ),
+            (
+                Table(
+                    "events", MetaData(), Column("id", Integer), schema="_pyathena_element_0"
+                ).c.id,
+                "_pyathena_element_0.events.id",
+            ),
         ],
     )
     def test_array_lambda_does_not_capture_column_names(self, scalar, expected):
         items = column("items", AthenaArray(Integer))
         sql = self._compile_sql(scalar == any_(items))
         assert f"_pyathena_element_1 -> {expected} = _pyathena_element_1" in sql
+
+    def test_array_lambda_does_not_capture_column_names_without_statement(self):
+        items = column("items", AthenaArray(Integer))
+        sql = self._compile_stored_sql(column("_pyathena_element_0", Integer) == any_(items))
+        assert "_pyathena_element_1 -> _pyathena_element_0 = _pyathena_element_1" in sql
+
+    @pytest.mark.parametrize("stored", [False, True])
+    def test_array_lambda_does_not_capture_names_outside_the_comparison(self, stored):
+        # The comparison names _pyathena_element_0 only through SQL that
+        # bind_expression() renders. It sits in a subquery and only the outer
+        # SELECT names that column, so the outermost statement must be scanned.
+        events = Table(
+            "events",
+            MetaData(),
+            Column("_pyathena_element_0", Integer),
+            Column("items", AthenaArray(Integer)),
+        )
+        statement = select(events.c["_pyathena_element_0"]).where(
+            select(events.c["items"])
+            .where(literal(1, _ShiftedInteger()) == any_(events.c["items"]))
+            .exists()
+        )
+        sql = self._compile_stored_sql(statement) if stored else self._compile_sql(statement)
+        assert "_pyathena_element_1 -> 1 + _pyathena_element_0 = _pyathena_element_1" in sql
+
+    @requires_create_view
+    @pytest.mark.parametrize("construct", ["view", "into"])
+    def test_stored_select_array_lambda_does_not_capture_column_names(self, construct):
+        events = Table("events", MetaData(), Column("items", AthenaArray(Integer)))
+        statement = select(events.c["items"]).where(
+            column("_pyathena_element_0", Integer) == any_(events.c["items"])
+        )
+        ddl = CreateView(statement, "v") if construct == "view" else statement.into("v")
+        sql = str(ddl.compile(dialect=self.dialect))
+        assert (
+            "any_match((events.items), "
+            "_pyathena_element_1 -> _pyathena_element_0 = _pyathena_element_1)"
+        ) in sql
 
     def test_array_index_does_not_repeat_expression(self):
         items = column("items", AthenaArray(Integer))
@@ -831,6 +1123,8 @@ class TestAthenaStatementCompiler:
                 " FOR SYSTEM_TIME AS OF current_timestamp AS a",
             ),
             (("a",), "for version as of 1", " for version as of 1 AS a"),
+            (("a",), " FOR VERSION AS OF 1", "  FOR VERSION AS OF 1 AS a"),
+            (("a",), "FOR\nVERSION\tAS  OF 1", " FOR\nVERSION\tAS  OF 1 AS a"),
             (("a", "b"), "FOR VERSION AS OF 1", " FOR VERSION AS OF 1 AS b"),
             (("a",), "TABLESAMPLE BERNOULLI (50)", " AS a TABLESAMPLE BERNOULLI (50)"),
             (("a",), _VersionHint.VERSION, " FOR VERSION AS OF 1 AS a"),
@@ -841,6 +1135,8 @@ class TestAthenaStatementCompiler:
             "timestamp",
             "system_time",
             "lower_case",
+            "leading_whitespace",
+            "whitespace_between_keywords",
             "nested_alias",
             "other_hint_follows_alias",
             "str_enum",
@@ -865,6 +1161,26 @@ class TestAthenaStatementCompiler:
         event = aliased(Event, name="a")
         statement = select(event.id).with_hint(event, "FOR VERSION AS OF 1")
         assert self._compile_sql(statement).endswith("\nFROM events FOR VERSION AS OF 1 AS a")
+
+    @pytest.mark.parametrize(
+        ("name", "expected"),
+        [
+            ("events", 'events FOR VERSION AS OF 1 AS events_1, "My Schema".events'),
+            (
+                "Weird AS Table",
+                '"Weird AS Table" FOR VERSION AS OF 1 AS "Weird_AS_Table_1", '
+                '"My Schema"."Weird AS Table"',
+            ),
+        ],
+        ids=["plain", "quoted_with_as"],
+    )
+    def test_time_travel_hint_precedes_generated_alias(self, name, expected):
+        # SQLAlchemy aliases a table without a schema that shares its name with
+        # a table with a schema.
+        table = Table(name, MetaData(), Column("id", Integer))
+        other = Table(name, MetaData(), Column("id", Integer), schema="My Schema")
+        statement = select(table.c.id, other.c.id).with_hint(table, "FOR VERSION AS OF 1")
+        assert self._compile_sql(statement).endswith(f"\nFROM {expected}")
 
     @pytest.mark.parametrize("name", ["BASIC", "my AS t"])
     def test_time_travel_hint_of_unaliased_table_with_as_in_name(self, name):
@@ -895,23 +1211,225 @@ class TestAthenaStatementCompiler:
 
     def test_time_travel_hint_under_appending_hook(self):
         # A compiler hook after the Athena compiler in the MRO that appends text
-        # to every rendered alias. A SELECT appends it after the hint is placed;
-        # an UPDATE target is rendered with it first, so the hint stays after it.
+        # to every rendered table and alias. A SELECT appends it after the hint
+        # is placed; an UPDATE target is rendered with it first, so the hint
+        # stays after it.
         class AppendingHooks(SQLCompiler):
+            def visit_table(self, table, **kw):
+                return f"{super().visit_table(table, **kw)} /* table */"
+
             def visit_alias(self, alias, **kw):
-                return f"{super().visit_alias(alias, **kw)} /* hook */"
+                return f"{super().visit_alias(alias, **kw)} /* alias */"
 
         class HookedCompiler(self.dialect.statement_compiler, AppendingHooks):
             pass
 
-        alias = Table("events", MetaData(), Column("id", Integer)).alias("a")
+        table = Table("events", MetaData(), Column("id", Integer))
+        alias = table.alias("a")
         statement = select(alias.c.id).with_hint(alias, "FOR VERSION AS OF 1")
         assert HookedCompiler(self.dialect, statement).string.endswith(
-            "\nFROM events FOR VERSION AS OF 1 AS a /* hook */"
+            "\nFROM events /* table */ FOR VERSION AS OF 1 AS a /* alias */"
         )
         statement = update(alias).values(id=1).with_hint("FOR VERSION AS OF 1")
         assert HookedCompiler(self.dialect, statement).string.startswith(
-            "UPDATE events AS a /* hook */ FOR VERSION AS OF 1 SET "
+            "UPDATE events /* table */ AS a /* alias */ FOR VERSION AS OF 1 SET "
+        )
+        statement = update(table).values(id=1).with_hint("FOR VERSION AS OF 1")
+        assert HookedCompiler(self.dialect, statement).string.startswith(
+            "UPDATE events /* table */ FOR VERSION AS OF 1 SET "
+        )
+
+    @pytest.mark.parametrize(
+        ("name", "schema", "rendering"),
+        [
+            ("events", None, "events_archive"),
+            ("events", None, "events_archive AS events"),
+            # SQLCompiler cannot render a schema name with square brackets under
+            # schema_translate_map (CompileError) or an int name (AttributeError).
+            # It cannot render an empty name on SQLAlchemy 2.0 (IndexError), and
+            # renders it as "" on 2.1, which the hooked text does not start with.
+            ("events", "tenant[1]", '"events AS archive"'),
+            ("", None, "events AS archive"),
+            (1, None, "events AS archive"),
+            ("events", None, "events AS "),
+        ],
+        ids=[
+            "renamed",
+            "aliased",
+            "unrenderable_schema",
+            "empty_name",
+            "non_string_name",
+            "as_without_name",
+        ],
+    )
+    def test_time_travel_hint_of_table_renamed_by_hook(self, name, schema, rendering):
+        # A compiler hook that renders the table under another name and formats
+        # its hint, as SQLCompiler.visit_table() does. The hint keeps
+        # SQLAlchemy's placement after the text.
+        class RenamingHooks(SQLCompiler):
+            def visit_table(self, table, asfrom=False, iscrud=False, fromhints=None, **kw):
+                text = rendering
+                if fromhints and table in fromhints:
+                    text = self.format_from_hint_text(text, table, fromhints[table], iscrud)
+                return text
+
+        class HookedCompiler(self.dialect.statement_compiler, RenamingHooks):
+            pass
+
+        # Table() converts a name to a string; table() keeps it.
+        from_ = (
+            Table(name, MetaData(), Column("id", Integer), schema=schema)
+            if isinstance(name, str)
+            else table(name, column("id"))
+        )
+        statement = (
+            select(literal_column("1")).select_from(from_).with_hint(from_, "FOR VERSION AS OF 1")
+        )
+        compiler = HookedCompiler(
+            self.dialect, statement, schema_translate_map={"other": "physical"}
+        )
+        assert compiler.string.endswith(f"\nFROM {rendering} FOR VERSION AS OF 1")
+
+    @pytest.mark.parametrize(
+        "name", [UserString("events"), _StrProxy("events")], ids=["user_string", "str_proxy"]
+    )
+    def test_time_travel_hint_of_hooked_table_keeps_quoting_cache(self, name):
+        # A compiler hook that renders a table whose name is not a str. Quoting
+        # that name to compare it would cache it in the identifier preparer,
+        # which then returns it for the table named "events".
+        class RenamingHooks(SQLCompiler):
+            def visit_table(self, table, asfrom=False, iscrud=False, fromhints=None, **kw):
+                if type(table.name) is str:
+                    return super().visit_table(
+                        table, asfrom=asfrom, iscrud=iscrud, fromhints=fromhints, **kw
+                    )
+                text = "physical AS archive"
+                if fromhints and table in fromhints:
+                    text = self.format_from_hint_text(text, table, fromhints[table], iscrud)
+                return text
+
+        dialect = AthenaDialect()
+
+        class HookedCompiler(dialect.statement_compiler, RenamingHooks):
+            pass
+
+        hooked = table(name, column("id"))
+        statement = (
+            select(literal_column("1"))
+            .select_from(hooked, table("events", column("id")))
+            .with_hint(hooked, "FOR VERSION AS OF 1")
+        )
+        assert HookedCompiler(dialect, statement).string.endswith(
+            "\nFROM physical AS archive FOR VERSION AS OF 1, events"
+        )
+
+    # SQLCompiler cannot render an int name, and renders a UserString name as a
+    # UserString.
+    @pytest.mark.parametrize("name", [1, UserString("archive")], ids=["int", "user_string"])
+    def test_time_travel_hint_of_alias_named_by_hook(self, name):
+        # A compiler hook that names an alias whose name is not a str. The
+        # hint keeps SQLAlchemy's placement after the text.
+        class NamingHooks(SQLCompiler):
+            def visit_alias(self, alias, ashint=False, fromhints=None, **kw):
+                if ashint:
+                    return "archive"
+                text = "events AS archive"
+                if fromhints and alias in fromhints:
+                    text = self.format_from_hint_text(text, alias, fromhints[alias], False)
+                return text
+
+        dialect = AthenaDialect()
+
+        class HookedCompiler(dialect.statement_compiler, NamingHooks):
+            pass
+
+        alias = table("events", column("id")).alias(name)
+        statement = (
+            select(literal_column("1")).select_from(alias).with_hint(alias, "FOR VERSION AS OF 1")
+        )
+        assert HookedCompiler(dialect, statement).string.endswith(
+            "\nFROM events AS archive FOR VERSION AS OF 1"
+        )
+        # The name was not quoted to compare it, which would cache it in the
+        # identifier preparer for the table named "archive".
+        statement = select(literal_column("1")).select_from(table("archive", column("id")))
+        assert dialect.statement_compiler(dialect, statement).string.endswith("\nFROM archive")
+
+    def test_none_hint_of_dml_target_renders_no_hint(self):
+        # A DML hint of None renders nothing, as SQLCompiler does.
+        table_ = Table("events", MetaData(), Column("id", Integer))
+        statement = update(table_).values(id=1).with_hint(None)
+        assert self._compile_sql(statement) == "UPDATE events SET id=1"
+
+    @pytest.mark.parametrize("hint", [UserString(""), b""], ids=["user_string", "bytes"])
+    def test_empty_hint_that_is_not_a_string_renders_no_hint(self, hint):
+        # An empty hint that is not a string, unlike SQLAlchemy's annotation,
+        # renders nothing, as SQLCompiler does.
+        table_ = Table("events", MetaData(), Column("id", Integer))
+        statement = select(table_.c.id).with_hint(table_, hint)
+        assert self._compile_sql(statement).endswith("\nFROM events")
+
+    def test_hint_that_only_passes_isinstance_is_not_read(self):
+        # A mock that isinstance() takes for a str is not read as a hint.
+        hint = MagicMock(spec=str)
+        hint.upper.side_effect = AssertionError("the hint was read")
+        hint.rpartition.side_effect = AssertionError("the hint was read")
+        alias = Table("events", MetaData(), Column("id", Integer)).alias("a")
+        statement = update(alias).values(id=1).with_hint(hint)
+        assert self._compile_sql(statement).startswith("UPDATE events AS a ")
+
+    def test_time_travel_hint_of_generated_alias_passes_text_of_its_own(self):
+        # A compiler hook after the Athena compiler in the MRO receives the
+        # table part of the text it was given, as a plain str, not the
+        # quoted_name that SQLCompiler renders for the table.
+        received = []
+
+        class RecordingHooks(SQLCompiler):
+            def format_from_hint_text(self, sqltext, table, hint, iscrud):
+                received.append((type(sqltext), sqltext))
+                return super().format_from_hint_text(sqltext, table, hint, iscrud)
+
+        class HookedCompiler(self.dialect.statement_compiler, RecordingHooks):
+            pass
+
+        table_ = Table("events", MetaData(), Column("id", Integer))
+        other = Table("events", MetaData(), Column("id", Integer), schema="db")
+        statement = select(table_.c.id, other.c.id).with_hint(table_, "FOR VERSION AS OF 1")
+        HookedCompiler(self.dialect, statement)
+        assert received == [(str, "events")]
+
+    def test_time_travel_hint_of_dml_target_in_cte_keeps_generated_alias(self):
+        # SQLAlchemy gives an UPDATE target inside a CTE the alias that it
+        # generates when the SELECT also has a table of the same name with a
+        # schema. The hint of a DML target keeps SQLAlchemy's placement.
+        table_ = Table("events", MetaData(), Column("id", Integer))
+        other = Table("events", MetaData(), Column("id", Integer), schema="db")
+        cte = (
+            update(table_)
+            .values(id=1)
+            .with_hint("FOR VERSION AS OF 1")
+            .returning(table_.c.id)
+            .cte("d")
+        )
+        statement = select(cte.c.id, other.c.id, table_.c.id)
+        assert "(UPDATE events AS events_1 FOR VERSION AS OF 1 SET " in self._compile_sql(statement)
+
+    def test_time_travel_hint_precedes_generated_alias_of_hook(self):
+        # A compiler hook that renders every alias with a lower-case AS and a
+        # comment that reads the alias name, including the alias that
+        # SQLAlchemy generates.
+        class AliasSuffixHooks(SQLCompiler):
+            def get_render_as_alias_suffix(self, alias_name_text):
+                return f" as {alias_name_text} /* {alias_name_text[0]} */"
+
+        class HookedCompiler(self.dialect.statement_compiler, AliasSuffixHooks):
+            pass
+
+        table = Table("events", MetaData(), Column("id", Integer))
+        other = Table("events", MetaData(), Column("id", Integer), schema="db")
+        statement = select(table.c.id, other.c.id).with_hint(table, "FOR VERSION AS OF 1")
+        assert HookedCompiler(self.dialect, statement).string.endswith(
+            "\nFROM events FOR VERSION AS OF 1 as events_1 /* e */, db.events"
         )
 
     def test_time_travel_hint_of_alias_applies_schema_translate_map(self):
@@ -926,12 +1444,144 @@ class TestAthenaStatementCompiler:
             "SELECT a.id FROM tenant.events FOR VERSION AS OF 1 AS a"
         )
 
+    @pytest.mark.parametrize(
+        ("shape", "hint", "expected"),
+        [
+            (
+                "two_froms",
+                "FOR VERSION AS OF 1\n-- audit",
+                "SELECT count(*) AS count_1 \nFROM events FOR VERSION AS OF 1\n-- audit\n, other",
+            ),
+            (
+                "join",
+                "FOR VERSION AS OF 1 -- audit",
+                "SELECT events.id \nFROM events FOR VERSION AS OF 1 -- audit\n "
+                "JOIN other ON events.id = other.id",
+            ),
+            (
+                "alias",
+                "FOR VERSION AS OF 1 -- audit",
+                "SELECT count(*) AS count_1 \n"
+                "FROM events FOR VERSION AS OF 1 -- audit\n AS a, other",
+            ),
+            (
+                "generated_alias",
+                "FOR VERSION AS OF 1 -- audit",
+                "SELECT events_1.id, db.events.id AS id_1 \n"
+                "FROM events FOR VERSION AS OF 1 -- audit\n AS events_1, db.events",
+            ),
+            (
+                "subquery",
+                "FOR VERSION AS OF 1 -- audit",
+                "SELECT anon_1.id \nFROM (SELECT events.id AS id \n"
+                "FROM events FOR VERSION AS OF 1 -- audit\n) AS anon_1",
+            ),
+            (
+                "delete",
+                "-- audit",
+                "DELETE FROM events -- audit\n WHERE events.id = 1",
+            ),
+            (
+                "update",
+                "-- audit",
+                "UPDATE events -- audit\n SET id=2 WHERE events.id = 1",
+            ),
+            (
+                # Recognition reads the hint as given: quoted_name keeps the
+                # case of quote=True in upper(), so the hint follows the alias.
+                "alias",
+                quoted_name("for version as of 1 -- audit", True),
+                "SELECT count(*) AS count_1 \n"
+                "FROM events AS a for version as of 1 -- audit\n, other",
+            ),
+            (
+                "two_froms",
+                "FOR VERSION AS OF 1 -- audit\r",
+                "SELECT count(*) AS count_1 \nFROM events FOR VERSION AS OF 1 -- audit\r\n, other",
+            ),
+            (
+                "two_froms",
+                "FOR VERSION AS OF 1 -- audit\n",
+                "SELECT count(*) AS count_1 \nFROM events FOR VERSION AS OF 1 -- audit\n, other",
+            ),
+            (
+                "two_froms",
+                "FOR VERSION AS OF 1 -- audit\n/* note */",
+                "SELECT count(*) AS count_1 \n"
+                "FROM events FOR VERSION AS OF 1 -- audit\n/* note */, other",
+            ),
+        ],
+        ids=[
+            "two_froms",
+            "join",
+            "alias",
+            "generated_alias",
+            "subquery",
+            "delete",
+            "update",
+            "quoted_name_keeps_recognition",
+            "comment_before_carriage_return",
+            "ended_by_line_break",
+            "comment_on_earlier_line",
+        ],
+    )
+    def test_hint_ending_with_line_comment_ends_its_line(self, shape, hint, expected):
+        events = Table("events", MetaData(), Column("id", Integer))
+        other = Table("other", MetaData(), Column("id", Integer))
+        alias = events.alias("a")
+        statements = {
+            "two_froms": lambda: select(func.count())
+            .select_from(events, other)
+            .with_hint(events, hint),
+            "join": lambda: select(events.c.id)
+            .join(other, events.c.id == other.c.id)
+            .with_hint(events, hint),
+            "alias": lambda: select(func.count()).select_from(alias, other).with_hint(alias, hint),
+            # SQLAlchemy aliases a table without a schema that shares its name
+            # with a table with a schema.
+            "generated_alias": lambda: select(
+                events.c.id,
+                Table("events", MetaData(), Column("id", Integer), schema="db").c.id,
+            ).with_hint(events, hint),
+            "subquery": lambda: select(events.c.id).with_hint(events, hint).subquery().select(),
+            "delete": lambda: delete(events).where(events.c.id == 1).with_hint(hint),
+            "update": lambda: update(events).values(id=2).where(events.c.id == 1).with_hint(hint),
+        }
+        statement = statements[shape]()
+        assert self._compile_sql(statement) == expected
+
+    @pytest.mark.parametrize(
+        ("hints", "expected"),
+        [
+            (
+                ["-- first", "-- second"],
+                "SELECT events.id \nFROM events -- first\n -- second\n "
+                "UNION ALL SELECT other.id \nFROM other",
+            ),
+            (
+                ["/* first */", "-- second"],
+                "SELECT events.id \nFROM events /* first */ -- second\n "
+                "UNION ALL SELECT other.id \nFROM other",
+            ),
+        ],
+        ids=["line_comments", "block_comment_then_line_comment"],
+    )
+    def test_statement_hint_ending_with_line_comment_ends_its_line(self, hints, expected):
+        events = Table("events", MetaData(), Column("id", Integer))
+        other = Table("other", MetaData(), Column("id", Integer))
+        first = select(events.c.id)
+        for hint in hints:
+            first = first.with_statement_hint(hint)
+        statement = union_all(first, select(other.c.id))
+        assert self._compile_sql(statement) == expected
+
 
 class TestAthenaDDLCompiler:
     """Compile-only (no AWS) tests for the DDL compiler.
 
     Covers column type rendering in CREATE TABLE, where STRUCT and nested MAP
-    types use Hive syntax, and S3 Tables support.
+    types use Hive syntax, S3 Tables support, and identifier quoting, which
+    follows Trino for views and CREATE TABLE AS.
 
     S3 Tables are queried by setting the connection ``catalog_name`` to
     ``s3tablescatalog/<table-bucket>`` and using the namespace as the table
@@ -982,6 +1632,49 @@ class TestAthenaDDLCompiler:
         assert f"CREATE EXTERNAL TABLE {expected_table} (" in create
         assert f"LOCATION 's3://bucket/path/{expected_location}/events/'" in create
         assert drop.strip() == f"DROP TABLE {expected_table}"
+
+    @requires_create_view
+    @pytest.mark.parametrize(("name", "expected"), TRINO_QUOTED_NAMES)
+    def test_trino_ddl_quotes_names_with_double_quotes(self, name, expected):
+        # Athena parses CREATE VIEW and CREATE TABLE AS with Trino, which
+        # rejects backticks.
+        statement = select(Table("source", MetaData(), Column("id", Integer)).c.id)
+        dialect = AthenaDialect()
+        view = CreateView(statement, name)
+        assert str(view.compile(dialect=dialect)).startswith(f"CREATE VIEW {expected} AS ")
+        ctas = statement.into(name)
+        assert str(ctas.compile(dialect=dialect)).startswith(f"CREATE TABLE {expected} AS ")
+
+    @pytest.mark.parametrize(("name", "expected"), TRINO_QUOTED_NAMES)
+    def test_trino_drop_view_quotes_names_with_double_quotes(self, name, expected):
+        # Athena parses DROP VIEW with Trino, which rejects backticks.
+        view = Table(name, MetaData(), Column("id", Integer))
+        sql = str(DropView(view).compile(dialect=AthenaDialect()))
+        assert sql.strip() == f"DROP VIEW {expected}"
+
+    @requires_create_view
+    def test_trino_ddl_applies_schema_translate_map(self):
+        engine, calls = recording_engine()
+        source = Table("source", MetaData(schema="src"), Column("id", Integer))
+        view = CreateView(select(source.c.id), "events", schema="dst")
+        translate_map = {"src": "my src", "dst": "my-dst"}
+        with engine.connect().execution_options(schema_translate_map=translate_map) as conn:
+            conn.execute(view)
+            conn.execute(select(source.c.id).into("copy", schema="dst"))
+
+        create_view, create_ctas = (sql.strip() for _, sql, _ in calls)
+        body = 'SELECT "my src".source.id \nFROM "my src".source'
+        assert create_view == f'CREATE VIEW "my-dst".events AS {body}'
+        assert create_ctas == f'CREATE TABLE "my-dst".copy AS {body}'
+
+    def test_trino_drop_view_applies_schema_translate_map(self):
+        engine, calls = recording_engine()
+        view = Table("events", MetaData(schema="dst"), Column("id", Integer))
+        with engine.connect().execution_options(schema_translate_map={"dst": "my-dst"}) as conn:
+            conn.execute(DropView(view))
+
+        ((_, drop_view, _),) = calls
+        assert drop_view.strip() == 'DROP VIEW "my-dst".events'
 
     @pytest.mark.parametrize(
         ("schema", "schema_translate_map", "cursor_kwargs", "expected_table", "expected_location"),

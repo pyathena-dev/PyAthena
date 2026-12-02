@@ -269,7 +269,7 @@ class S3Object(dict[str, Any]):
         directory ``bucket/`` of the key ``/x``, names the bucket, as in
         :class:`S3Path`. The entry of the root gives ``S3Path("")``. A version
         ID that the entry records, such as that of a version entry or of a
-        ``version_aware`` lookup, is not part of the path.
+        HeadObject lookup, is not part of the path.
 
         Returns:
             The path of the bucket, the directory or the object.
@@ -392,23 +392,24 @@ class S3Object(dict[str, Any]):
         return cls._from_listing(version, **fields)
 
     @classmethod
-    def from_metadata(cls, metadata: S3Metadata, version_id: str | None = None) -> S3Object:
+    def from_metadata(cls, metadata: S3Metadata) -> S3Object:
         """Build the file entry of an object looked up with HeadObject.
 
         The S3 API fields that the response does not have are left out,
         except ``Metadata``, which botocore always returns. ``version_id`` is
-        always set, to None for an entry without a version, and ``type``,
+        always set: to the ``VersionId`` that HeadObject returned, or else to
+        the version of the looked up path, or None. ``type``,
         ``bucket``, ``key``, ``name``, ``size``, ``content_length`` (0
         without ``ContentLength``) and ``storage_class`` are set as the
         constructor sets them.
 
         Args:
             metadata: The metadata of the object, with the looked up path.
-            version_id: The version ID of the entry, which may be pinned or
-                omitted apart from the looked up path.
 
         Returns:
-            The file entry, named ``bucket/key``.
+            The file entry, named after the looked up path, as
+            :meth:`from_version` names a version: ``bucket/key?versionId=<id>``
+            for a version other than ``null``, and ``bucket/key`` otherwise.
 
         Raises:
             ValueError: If the metadata has no object path.
@@ -436,13 +437,19 @@ class S3Object(dict[str, Any]):
             "Metadata": metadata.user_metadata,
             "LastModified": metadata.last_modified,
         }
-        return cls(
+        path = metadata.path
+        entry = cls(
             init={k: v for k, v in fields.items() if v is not None},
             type=S3ObjectType.S3_OBJECT_TYPE_FILE,
-            bucket=metadata.path.bucket,
-            key=metadata.path.key,
-            version_id=version_id,
+            bucket=path.bucket,
+            key=path.key,
+            version_id=metadata.version_id or path.version_id,
         )
+        if path.version_id and path.version_id != "null":
+            # The name comes from the request, the metadata from the
+            # response.
+            entry["name"] = str(path)
+        return entry
 
     @classmethod
     def from_bucket(cls, bucket: S3Bucket) -> S3Object:
@@ -1246,12 +1253,19 @@ class S3DeleteBatch:
 
     A batch is valid by construction: it has 1 to ``MAX_KEYS`` objects, each
     with a key in the bucket of the batch. A path with a version ID deletes
-    that version.
+    that version. An object with an ETag is deleted only if it still has
+    that ETag; otherwise S3 keeps it and reports ``PreconditionFailed`` for
+    it, and ``NoSuchKey`` if the key does not exist or its current version
+    is a delete marker. S3 evaluates the ETag on the current version only,
+    and rejects an object with both a version ID and an ETag
+    (``NotImplemented``).
 
     Attributes:
         bucket: The bucket of the objects.
         objects: The paths of the objects to delete.
         quiet: Whether S3 omits the deleted objects from the response.
+        etags: The ETag that each object must have to be deleted, or None,
+            in the order of ``objects``; or empty.
     """
 
     # https://docs.aws.amazon.com/AmazonS3/latest/API/API_DeleteObjects.html
@@ -1260,27 +1274,40 @@ class S3DeleteBatch:
     bucket: str
     objects: tuple[S3Path, ...]
     quiet: bool = True
+    _: KW_ONLY
+    etags: tuple[str | None, ...] = ()
 
     def __post_init__(self) -> None:
         """Validate the objects of the batch.
 
         Raises:
             ValueError: If the batch has no objects or more than
-                ``MAX_KEYS``, or an object has no key or another bucket.
+                ``MAX_KEYS``, or an object has no key or another bucket, or
+                ``etags`` is neither empty nor as long as ``objects``.
         """
         if not 0 < len(self.objects) <= self.MAX_KEYS:
             raise ValueError(f"A batch has 1 to {self.MAX_KEYS} objects, not {len(self.objects)}.")
         for path in self.objects:
             if not path.key or path.bucket != self.bucket:
                 raise ValueError(f"Not an object of the bucket {self.bucket}: {path.uri}.")
+        if self.etags and len(self.etags) != len(self.objects):
+            raise ValueError(f"A batch of {len(self.objects)} objects has {len(self.etags)} ETags.")
 
     @classmethod
-    def from_paths(cls, paths: Iterable[S3Path], quiet: bool = True) -> list[S3DeleteBatch]:
+    def from_paths(
+        cls,
+        paths: Iterable[S3Path],
+        quiet: bool = True,
+        etags: Mapping[S3Path, str | None] | None = None,
+    ) -> list[S3DeleteBatch]:
         """Group the paths into batches by bucket, in the order of the paths.
 
         Args:
             paths: The paths of the objects to delete.
             quiet: Whether S3 omits the deleted objects from the responses.
+            etags: The ETag that the object of a path must have to be
+                deleted, by path; the objects without one are deleted
+                unconditionally.
 
         Returns:
             The batches of up to ``MAX_KEYS`` objects of one bucket each.
@@ -1292,9 +1319,14 @@ class S3DeleteBatch:
         for path in paths:
             objects.setdefault(path.bucket, []).append(path)
         return [
-            cls(bucket=bucket, objects=tuple(paths_[i : i + cls.MAX_KEYS]), quiet=quiet)
+            cls(
+                bucket=bucket,
+                objects=tuple(chunk),
+                quiet=quiet,
+                etags=tuple(etags.get(p) for p in chunk) if etags else (),
+            )
             for bucket, paths_ in objects.items()
-            for i in range(0, len(paths_), cls.MAX_KEYS)
+            for chunk in (paths_[i : i + cls.MAX_KEYS] for i in range(0, len(paths_), cls.MAX_KEYS))
         ]
 
 
@@ -1429,6 +1461,10 @@ class S3DeleteResult:
     def raise_for_errors(results: Iterable[S3DeleteResult | BaseException]) -> None:
         """Raise an error for the batches of a deletion that S3 could not delete.
 
+        A ``NoSuchKey`` error, which S3 reports for an object with an ETag
+        whose key no longer exists, is left out: as for a deletion without
+        an ETag, the object is gone.
+
         Args:
             results: The result of each batch, or the exception of a batch
                 that failed or did not run.
@@ -1444,7 +1480,7 @@ class S3DeleteResult:
             if isinstance(result, BaseException):
                 exceptions.append(result)
             else:
-                errors.extend(str(e) for e in result.errors)
+                errors.extend(str(e) for e in result.errors if e.code != "NoSuchKey")
         message = f"Failed to delete objects: {', '.join(sorted(errors))}" if errors else None
         if exceptions:
             if message:
@@ -1678,6 +1714,10 @@ class S3MultipartUpload(_S3Response):
         owner: The ``Owner`` of the upload, returned by ListMultipartUploads.
         initiator: The ``Initiator`` of the upload, returned by
             ListMultipartUploads.
+        version_id: The ``VersionId`` of the object being uploaded, which S3
+            returns when the bucket has versioning enabled, except for
+            directory buckets, and botocore reads since 1.44.5; None when the
+            response has none.
 
     Note:
         Used internally by S3FileSystem for large file upload operations,
@@ -1703,6 +1743,8 @@ class S3MultipartUpload(_S3Response):
     storage_class: str | None
     owner: S3Owner | None
     initiator: S3Owner | None
+    # A default for the instances that pickles of earlier versions restore.
+    version_id: str | None = None
 
     def __init__(self, response: Mapping[str, Any]) -> None:
         """Initialize the upload from an S3 API response.
@@ -1733,6 +1775,7 @@ class S3MultipartUpload(_S3Response):
             storage_class=response.get("StorageClass"),
             owner=S3Owner(owner) if owner else None,
             initiator=S3Owner(initiator) if initiator else None,
+            version_id=response.get("VersionId"),
         )
 
     def request_identity(self) -> dict[str, Any]:
@@ -1775,6 +1818,10 @@ class S3MultipartUploadPart(_S3Response):
         bucket_key_enabled: Whether the part uses an S3 Bucket Key
             (``BucketKeyEnabled``).
         request_charged: The ``RequestCharged`` field of the response.
+        version_id: The ``VersionId`` of the object being uploaded, which S3
+            returns when the bucket has versioning enabled, except for
+            directory buckets, and botocore reads since 1.44.5; None when the
+            response has none.
 
     Note:
         Parts must be at least 5MB except for the last part. Used internally
@@ -1801,6 +1848,8 @@ class S3MultipartUploadPart(_S3Response):
     sse_kms_key_id: str | None
     bucket_key_enabled: bool | None
     request_charged: str | None
+    # A default for the instances that pickles of earlier versions restore.
+    version_id: str | None = None
 
     def __init__(self, part_number: int, response: Mapping[str, Any]) -> None:
         """Initialize the part from an UploadPart or UploadPartCopy response.
@@ -1826,6 +1875,7 @@ class S3MultipartUploadPart(_S3Response):
             sse_kms_key_id=response.get("SSEKMSKeyId"),
             bucket_key_enabled=response.get("BucketKeyEnabled"),
             request_charged=response.get("RequestCharged"),
+            version_id=response.get("VersionId"),
         )
 
     def to_api_repr(self, checksum_algorithm: str | None) -> dict[str, Any]:

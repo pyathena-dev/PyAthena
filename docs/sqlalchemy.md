@@ -86,8 +86,8 @@ Its `CREATE TABLE` syntax does not enforce `nullable=False`, and reflected colum
 Iceberg strings do not preserve `CHAR` or `VARCHAR` length constraints; `CHAR` is not a supported Iceberg type.
 See the [Iceberg data type documentation](https://docs.aws.amazon.com/athena/latest/ug/querying-iceberg-supported-data-types.html).
 Hive preserves explicit `CHAR(n)` and `VARCHAR(n)` lengths; SQLAlchemy's generic `String` compiles to unbounded `STRING`.
-Athena stores a run of spaces in a table comment or a table or SerDe property value as one space.
-The dialect writes a carriage return, a line feed, and a tab in a table comment or in a property given in a dict as `\r`, `\n`, and `\t`, which Athena stores as given; a blank line written with raw line breaks in a table comment, as other tools may write it, is stored as one space.
+The dialect writes a carriage return, a line feed, and a tab in a table comment or in a property given in a dict as `\r`, `\n`, and `\t`, which Athena stores as given.
+With a `catalog_name` other than `awsdatacatalog`, which PyAthena names in each query's execution context, Athena may store a run of spaces or of raw line breaks in a table comment or a table or SerDe property value as one space.
 Glue rejects line breaks in Hive column comments.
 On Athena engine version 3, Athena does not persist the table-level `COMMENT` when creating an Iceberg table, so its reflected table comment is `None`; column comments are preserved. On Athena DuckDB, the dialect sets the table comment with a separate statement, which Iceberg tables keep.
 
@@ -137,7 +137,9 @@ Adaptive SDK retries regulate the request rate of one client; they do not coordi
 For highly concurrent reflection or `checkfirst` DDL, bound the concurrency of metadata requests and consider `botocore.config.Config(retries={"mode": "adaptive"})` on the connection.
 
 Use SQLAlchemy's identifier quoting for reserved words or names beginning with an underscore.
-On Athena engine version 3, the dialect uses backticks for table DDL and double quotes for DML; on Athena DuckDB, it uses double quotes for both.
+On Athena engine version 3, the dialect quotes identifiers with double quotes in DML and in the statements that SQLAlchemy 2.1's `CreateView`, `DropView`, and `Select.into()` compile.
+Other DDL, such as `CREATE TABLE` and `DROP TABLE`, uses backticks.
+On Athena DuckDB, the dialect uses double quotes in both DDL and DML.
 Quoted names still follow Athena's naming rules: Athena lowercases identifiers, and table names containing spaces or embedded quotes are not supported.
 The dialect declares a maximum identifier length of 255 characters to SQLAlchemy.
 For table names longer than 128 characters, reflection uses Athena's `ListTableMetadata` API because [`GetTableMetadata`](https://docs.aws.amazon.com/athena/latest/APIReference/API_GetTableMetadata.html) rejects those names.
@@ -553,8 +555,9 @@ TBLPROPERTIES (
 ```
 
 All Iceberg partition transforms (`year`, `month`, `day`, `hour`, `bucket`, `truncate`) are supported, the same as
-for other Iceberg tables. CTAS (`CREATE TABLE ... AS SELECT`) is not modeled as a SQLAlchemy construct; issue it as
-raw SQL via `text()`. Managed Iceberg CTAS requires `is_external = false`:
+for other Iceberg tables. With SQLAlchemy 2.1, `Select.into()` builds a CTAS (`CREATE TABLE ... AS SELECT`) statement,
+but PyAthena renders no `WITH (...)` table properties for it. Issue a CTAS that needs table properties as raw SQL via
+`text()`. Managed Iceberg CTAS requires `is_external = false`:
 
 ```python
 conn.execute(text(
@@ -717,6 +720,9 @@ or `table_name$history` metadata. Again the hint goes after the select statement
 ```
 
 To query an aliased table, pass the alias to `with_hint()`. The hint is rendered between the table name and the alias.
+When a SELECT uses a table without a schema and an unaliased table of the same name with a schema, SQLAlchemy can give
+the table without a schema an alias such as `events_1`. When the SELECT uses that table itself, pass the table to
+`with_hint()`; when it uses an alias of the table, pass the alias.
 
 ```python
     snapshot = table.alias("snapshot")
@@ -725,6 +731,24 @@ To query an aliased table, pass the alias to `with_hint()`. The hint is rendered
 
 ```sql
     SELECT snapshot.id FROM table_name FOR VERSION AS OF 949530903748831860 AS snapshot
+```
+
+For a statement with a time-travel hint on an alias, pass the parameters to `execute()`, not to `Select.params()` or
+`Select.unique_params()`. Those methods can drop the hint without an error, for example when the alias itself is
+given to the statement as in `select(snapshot)`, `select_from(snapshot)` or `join(snapshot, ...)`, and the query then
+reads the current snapshot of the table instead of the requested version. On SQLAlchemy 2.0 both methods can drop the
+hint; on SQLAlchemy 2.1, `Select.unique_params()` can.
+
+```python
+from sqlalchemy import bindparam, select
+
+snapshot = table.alias("snapshot")
+query = (
+    select(snapshot)
+    .where(snapshot.c.id == bindparam("id"))
+    .with_hint(snapshot, "FOR VERSION AS OF 949530903748831860")
+)
+connection.execute(query, {"id": 1})
 ```
 
 On Athena DuckDB, the `FOR ... AS OF` forms are syntax errors.
@@ -963,10 +987,24 @@ Athena DuckDB has one type syntax for both ({ref}`sqlalchemy-duckdb`).
 | `AthenaStruct` | `STRUCT<name:type, ...>` | `ROW(name type, ...)` |
 | `AthenaMap` | `MAP<key, value>` | `MAP(key, value)` |
 | `AthenaArray`, `ARRAY` | `ARRAY<item>` | `ARRAY(item)` |
+| `Interval` | Raises `CompileError` | `INTERVAL DAY TO SECOND` |
+| `Interval(native=False)` | `TIMESTAMP` | `TIMESTAMP(6)` |
 
 Complex types apply the same syntax to their nested types.
 An `AthenaStruct` without fields raises `CompileError` in both.
 `NullType`, including an unrecognized type that reflection reports as `NullType`, raises `CompileError` in DDL at any depth.
+
+## Interval values
+
+The dialect adapts `Interval` to `AthenaInterval`.
+A `timedelta`, such as the operand of `column + timedelta(hours=2)` for a `DateTime` or `AthenaTimestamp` column, or of `column + timedelta(days=2)` for a `Date` or `AthenaDate` column, is rendered as an `INTERVAL ... DAY TO SECOND` literal with `interval_literal()`, bound or inline, and in an ARRAY.
+An interval result, such as that of `DateTime - DateTime`, is returned as a `timedelta`.
+Athena keeps milliseconds in a day-to-second interval, and adds only whole days to a `DATE`.
+`AthenaTimestamp - AthenaTimestamp` is typed `AthenaTimestamp`; use `type_coerce(a - b, Interval())` to receive a `timedelta`.
+
+Athena tables have no interval column type, so an `Interval()` column raises `CompileError` in DDL.
+`Interval(native=False)` keeps SQLAlchemy's emulation, which stores a `timedelta` as a `TIMESTAMP` after 1970-01-01; an existing `Interval()` column that stores such values needs `Interval(native=False)`.
+A `timedelta` compared with such a column is typed `Interval()` by SQLAlchemy and renders as an INTERVAL; bind `literal(value, column.type)` to compare it as a stored value.
 
 ## Floating-point types
 
@@ -1002,9 +1040,14 @@ The `/` operator performs true division.
 | A `Float` operand | `CAST(a AS DOUBLE) / CAST(b AS DOUBLE)` |
 | Otherwise, a `Numeric` operand | `a / b`, with each `literal_column()` typed `Numeric(p, s)` or `DECIMAL(p, s)` cast to `DECIMAL(38, s)` |
 
+An operand of a `TypeDecorator` divides as its declared `impl` type, and an operand of a type made with `with_variant()` as the type that `with_variant()` was called on.
+
 In a `Numeric` division, Athena types the operands.
 Columns, expressions, aggregates, and `cast()` keep their Athena types, and a bind parameter takes its type from its value, such as `DECIMAL '1.2345'` for a `Decimal`.
 Athena reads a decimal literal such as `5.52` as `DOUBLE`, so a `literal_column()` with a precision is cast, and `literal_column("5.52", Numeric())`, without a precision, divides as `DOUBLE`.
+The cast gives the DECIMAL type, not the digits of the text: Athena converts the `DOUBLE` value, which keeps about 15 to 17 significant digits.
+For example, `literal_column("5.02797279921331664759", Numeric(22, 20)) / literal_column("0.71828182845904523537", Numeric(22, 20))` returns `7.00000000000000083533`, not `7`.
+To keep every digit, bind a `Decimal`, which is written as a DECIMAL literal, or write a DECIMAL literal in the text, such as `literal_column("DECIMAL '5.02797279921331664759'", Numeric(22, 20))`.
 A quotient of two DECIMAL operands has the larger scale of the two, and a quotient of two operands with scale 0, such as `DECIMAL '5' / DECIMAL '2'`, is rounded to an integer.
 A `Numeric` type that is not in the SQL, such as one given by `type_coerce()` or a column type that differs from the table's Athena type, leaves the operands to Athena, so two integer operands divide as integers.
 Use `cast()` on an operand to divide with its precision and scale, and on the quotient to get a given result type:
@@ -1014,6 +1057,20 @@ from sqlalchemy import Numeric, cast, select
 
 statement = select(cast(orders.c.quantity, Numeric(10, 2)) / orders.c.boxes)
 statement = select(cast(orders.c.amount / orders.c.boxes, Numeric(10, 2)))
+```
+
+SQLAlchemy gives a quotient its own type when the expression is built, which can differ from the type that Athena computes.
+For example, SQLAlchemy types `Integer / Integer` as `Numeric()`, and a `DECIMAL(10, 2)` column, such as a reflected decimal column, divided by a `Float` as `DECIMAL()`, while Athena computes both quotients as `DOUBLE`.
+SQLAlchemy 2.1 also types `Numeric(10, 2) / Float()` as `Numeric(10, 2)`, where SQLAlchemy 2.0 types it as `Float()`.
+The quotient type applies to an ARRAY built from the quotient, such as with `func.array_agg()`, and to a list concatenated to that ARRAY with `concat()`.
+A `Numeric` type with the default `asdecimal` returns the elements as `Decimal` and casts the list to an ARRAY of its DECIMAL type, which rounds `0.255` to `0.26` for `Numeric(10, 2)`, or raises `CompileError` if the type has no precision.
+Use `type_coerce()` with the type that Athena computes, such as `Double` for a `DOUBLE` quotient:
+
+```python
+from sqlalchemy import Double, func, select, type_coerce
+
+quotient = type_coerce(orders.c.quantity / orders.c.boxes, Double())
+statement = select(func.array_agg(quotient).concat([0.25]))
 ```
 
 ## Bulk inserts
@@ -1098,6 +1155,23 @@ See [DDL and CAST types](#ddl-and-cast-types).
 Reflected STRUCT and ROW columns use `AthenaStruct` with their field names and types.
 A field type that the dialect does not recognize is reflected as `NullType` with a warning.
 Selecting such a column returns the value from the cursor, as described under Data format support below; SQLAlchemy does not convert it to the reflected field types.
+
+#### STRUCT values in statements
+
+A `dict` or a tuple compared with, or written to, an `AthenaStruct` or `STRUCT` column is rendered as a ROW constructor cast to the declared type, bound or inline.
+A `dict` must have exactly the declared field names, and the values follow the declared field order; a tuple is matched by position.
+A MAP or ROW whose types are not known, such as a ROW without fields, binds its value without the cast.
+In an executed statement, `in_()` on an ARRAY, MAP, or ROW column of known types renders invalid SQL when the list is empty; check for an empty list before calling `in_()`.
+With `literal_execute=True`, SQLAlchemy splits the rendered values at `, `, which can render invalid SQL or silently change a value that contains `, `; use an ordinary bound parameter for these columns.
+
+```python
+from sqlalchemy import Integer, String, column, select
+from pyathena.sqlalchemy.types import AthenaStruct
+
+profile = column("profile", AthenaStruct(("name", String), ("age", Integer)))
+select(profile).where(profile == {"age": 30, "name": "John"})
+# ... WHERE profile = CAST(ROW('John', 30) AS ROW(name VARCHAR, age INTEGER))
+```
 
 #### Querying STRUCT data
 
@@ -1248,6 +1322,20 @@ Reflected MAP columns use `AthenaMap` with their key and value types.
 A key or value type that the dialect does not recognize is reflected as `NullType` with a warning.
 Selecting such a column returns the value from the cursor, as described under Data format support below; SQLAlchemy does not convert it to the reflected key and value types.
 
+#### MAP values in statements
+
+A `dict` compared with, or written to, an `AthenaMap` or `MAP` column is rendered as `MAP(ARRAY[keys], ARRAY[values])` cast to the declared type, bound or inline; an empty `dict` keeps the declared key and value types.
+As in ARRAY values, a `Numeric` key or value needs a precision.
+
+```python
+from sqlalchemy import Integer, String, column, select
+from pyathena.sqlalchemy.types import AthenaMap
+
+settings = column("settings", AthenaMap(String, Integer))
+select(settings).where(settings == {"retries": 3})
+# ... WHERE settings = CAST(MAP(ARRAY['retries'], ARRAY[3]) AS MAP(VARCHAR, INTEGER))
+```
+
 #### Querying MAP data
 
 PyAthena automatically converts MAP data between different formats:
@@ -1396,6 +1484,8 @@ Literal SQL expressions need an explicit label, for example `literal_column("car
 This avoids dropping unnamed columns or exposing internal ordering columns when the result is wrapped.
 An outer `TypeDecorator` retains its result processor as well as native ARRAY ordering.
 Raw `text()` queries and direct DB API queries retain the cursor's existing conversion behavior described below; they do not receive this projection automatically.
+With SQLAlchemy 2.1, `CreateView` and `Select.into()` also apply this projection to a SELECT built from SQLAlchemy column expressions, so the view or table gets a `varchar` column for each typed ARRAY column of that SELECT, holding PyAthena's JSON transport text (`{"_pyathena_array":[...]}`) instead of the array.
+They store a textual SELECT, such as `text("SELECT items FROM events").columns(items=ARRAY(Integer))`, as written, which keeps a native ARRAY column; so does a `CREATE VIEW ... AS SELECT` or `CREATE TABLE ... AS SELECT` statement issued via `text()`.
 
 Compared with earlier releases, reflected ARRAY columns are no longer reported as `String`.
 ARRAY DDL now renders integer elements as `INT` and row elements as `STRUCT<...>`.
@@ -1461,6 +1551,10 @@ SQLAlchemy can rewrite negation into an element-wise comparison before dialect c
 For example, SQLAlchemy 2.0 turns `~(any_(flags) == True)` into an element-wise `!= True` comparison, and older 2.0 releases also rewrite non-boolean comparisons this way; SQLAlchemy 2.1 negates the whole match instead.
 To negate the whole match, always explicitly group the comparison first: `~(any_(flags) == True).self_group()`.
 Quantifiers over subqueries retain their usual SQL compilation.
+When the other operand's expression contains a subquery or a function call, including an aggregate or a window function, it is evaluated once outside the lambda and passed in with `zip_with()`, in the form `zip_with(ARRAY[<operand>], ARRAY[<array>], (o, a) -> any_match(a, v -> o = v))[1]`.
+SQL that `text()`, `literal_column()`, or a type's `bind_expression()` renders does not move an operand by itself, and when the quantified comparison is BETWEEN, IN, or a function used with `as_comparison()`, its values and arguments stay inside the lambda, where Athena rejects subqueries, aggregates, and window functions.
+The lambda variable of `any_match` and `all_match` is named `_pyathena_element_<n>`, and PyAthena picks a name that does not occur, ignoring case, in the names and `text()` SQL it finds in the comparison and the statement.
+PyAthena does not find every name, such as the columns that `select(table)` expands to, a string ORDER BY label, a `filter()` lambda given as a bind parameter, or a schema name from `schema_translate_map`, so do not start names in the statement with `_pyathena_element`.
 
 `func.filter(array, lambda)` compiles to Athena's `filter()` function.
 A string, or a bind parameter of type `String` or without a type, as the second argument is the text of the lambda expression, which is inserted into the SQL unquoted when the statement runs, so pass only trusted text.

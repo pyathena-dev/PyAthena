@@ -1437,11 +1437,21 @@ class TestAthenaDialect:
             # information_schema filters by Lake Formation in the Glue Data
             # Catalog, so it is not asked there.
             ("MetadataException", "AwsDataCatalog", [], OperationalError, 0),
+            # Without a catalog, the lookup reads AwsDataCatalog (GH-1604).
+            ("MetadataException", None, [], OperationalError, 0),
+            ("MetadataException", "", [], OperationalError, 0),
             # information_schema has no comment or options, so a throttled
             # lookup of an existing table could only fail after the query.
             ("ThrottlingException", "federated_catalog", [], OperationalError, 0),
         ],
-        ids=["federated-absent", "federated-present", "glue", "throttled"],
+        ids=[
+            "federated-absent",
+            "federated-present",
+            "glue",
+            "glue-none",
+            "glue-empty",
+            "throttled",
+        ],
     )
     def test_table_level_reflection_of_failed_lookup(
         self, method, code, catalog_name, rows, expected, expected_queries
@@ -1584,13 +1594,16 @@ class TestAthenaDialect:
             ("AwsDataCatalog", 1, ["events table", "events table"]),
             # Other catalogs may be case-sensitive, so each spelling is looked up.
             ("other_catalog", 2, ["Events table", "events table"]),
+            # Without a catalog, the lookups read AwsDataCatalog (GH-1604).
+            (None, 1, ["events table", "events table"]),
+            ("", 1, ["events table", "events table"]),
         ],
-        ids=["glue", "case_sensitive"],
+        ids=["glue", "case_sensitive", "none", "empty"],
     )
     def test_table_metadata_cache_follows_catalog_case_sensitivity(
         self, catalog_name, requests_, comments
     ):
-        case_sensitive = catalog_name != "AwsDataCatalog"
+        case_sensitive = catalog_name == "other_catalog"
         requests = []
 
         def get_table_metadata(table_name, **kwargs):
@@ -2277,6 +2290,19 @@ class TestSQLAlchemyAthena:
             "3",
         ]
 
+    def test_truediv_type_decorator(self, engine):
+        engine, conn = engine
+        row = conn.execute(
+            select(
+                literal_column("5", decorated(types.Integer()))
+                / literal_column("2", types.Integer()),
+                literal_column("1", types.Integer())
+                / literal_column("3", decorated(types.Float())),
+            )
+        ).one()
+        # Each TypeDecorator divides as its impl type, so both quotients are DOUBLE.
+        assert list(row) == [2.5, 1 / 3]
+
     def test_char_length(self, engine):
         engine, conn = engine
         one_row_complex = Table("one_row_complex", MetaData(schema=ENV.schema), autoload_with=conn)
@@ -2373,6 +2399,27 @@ class TestSQLAlchemyAthena:
         assert '"current_catalog"' in query
         assert "`bernoulli`" not in query
         assert "`current_catalog`" not in query
+
+    @pytest.mark.parametrize(
+        "word",
+        [
+            "alter",
+            "json_array",
+            "json_exists",
+            "json_object",
+            "json_query",
+            "json_table",
+            "json_value",
+            "listagg",
+            "skip",
+            "trim",
+        ],
+    )
+    def test_trino_reserved_words(self, word):
+        # Trino reserved words that Athena rejects unquoted (GH-1634).
+        table = Table(word, MetaData(), Column(word, types.Integer()))
+        query = str(select(table.c[word]).compile(dialect=AthenaRestDialect()))
+        assert f'"{word}"."{word}"' in query
 
     def test_get_column_type(self):
         dialect = AthenaRestDialect()
@@ -3188,22 +3235,8 @@ OUTPUTFORMAT 'org.apache.hadoop.hive.ql.io.HiveIgnoreKeyTextOutputFormat'
             == "INPUTFORMAT 'org.apache.hadoop.hive.ql.io.avro.AvroContainerInputFormat' "
             "OUTPUTFORMAT 'org.apache.hadoop.hive.ql.io.avro.AvroContainerOutputFormat'"
         )
-        # The line breaks are stored as given, and Athena stores a run of spaces as
-        # one space.
-        assert dialect_opts["serdeproperties"]["avro.schema.literal"] == textwrap.dedent(
-            """
-                {
-                 "type" : "record",
-                 "name" : "test_create_table_avro",
-                 "namespace" : "default",
-                 "fields" : [ {
-                 "name" : "col",
-                 "type" : [ "null", "string" ],
-                 "default" : null
-                 } ]
-                }
-                """
-        )
+        # GH-1604: the line breaks and the runs of spaces are stored as given.
+        assert dialect_opts["serdeproperties"]["avro.schema.literal"] == avro_schema
         assert dialect_opts["tblproperties"] is not None
 
     def test_create_table_with_comments(self, engine):
@@ -3242,8 +3275,7 @@ OUTPUTFORMAT 'org.apache.hadoop.hive.ql.io.HiveIgnoreKeyTextOutputFormat'
         )
         assert actual.c[column_name].comment == column_comment
         # Written as \n, the line breaks, including the blank line, are stored as
-        # given. Written raw, Athena stored the blank line and the line breaks
-        # around it as one space.
+        # given.
         assert actual.comment == table_comment
 
     def test_create_table_with_special_character_comments(self, engine):

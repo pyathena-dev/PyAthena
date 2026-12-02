@@ -6,6 +6,7 @@
 # SPDX-License-Identifier: MIT
 
 import contextlib
+import copy
 import inspect
 import threading
 import warnings
@@ -284,7 +285,14 @@ def test_cursor_execute_unknown_keyword(offline_connection, cursor_class):
 @pytest.mark.parametrize(
     ("cursor_class", "kwargs"),
     [
-        (cursor_class, {"block_size": 64, "connect_timeout": 1, "request_timeout": 2})
+        (
+            cursor_class,
+            {
+                "block_size": 64,
+                "connect_timeout": 1,
+                "request_timeout": 2,
+            },
+        )
         for cursor_class in (ArrowCursor, AsyncArrowCursor)
     ]
     + [
@@ -800,6 +808,21 @@ def _count_get_work_group(conn: Connection[Any]) -> list[str]:
     return calls
 
 
+class _LoaderWithoutEngineVersion(botocore.loaders.Loader):
+    """Load the Athena model as botocore releases before 1.44.17 define it.
+
+    Those releases have no ``EngineVersion`` parameter of ``StartQueryExecution``.
+    """
+
+    def load_service_model(self, service_name, type_name, api_version=None):
+        model = super().load_service_model(service_name, type_name, api_version)
+        if service_name == "athena" and type_name == "service-2":
+            # The loader caches the model it returns, so leave that one intact.
+            model = copy.deepcopy(model)
+            del model["shapes"]["StartQueryExecutionInput"]["members"]["EngineVersion"]
+        return model
+
+
 class TestEngineResolution:
     @pytest.mark.parametrize("engine_version", ["duckdb", "AUTO", "Athena engine version 2"])
     def test_unknown_engine_version(self, engine_version):
@@ -807,10 +830,8 @@ class TestEngineResolution:
             placeholder_connection(engine_version=engine_version)
 
     def test_engine_version_needs_botocore_model(self):
-        # A loader without AWS_DATA_PATH reads only botocore's own Athena model,
-        # which does not define EngineVersion.
         botocore_session = botocore.session.Session()
-        botocore_session.register_component("data_loader", botocore.loaders.Loader())
+        botocore_session.register_component("data_loader", _LoaderWithoutEngineVersion())
         session = boto3.session.Session(
             botocore_session=botocore_session,
             region_name="us-east-1",
@@ -1033,7 +1054,7 @@ class TestEngineAwareRequests:
                 {"QueryExecutionId": "query_id"},
                 {
                     "QueryString": "SELECT CAST('1.2345' AS DECIMAL(5,4))",
-                    "QueryExecutionContext": {"Database": "default", "Catalog": "awsdatacatalog"},
+                    "QueryExecutionContext": {"Database": "default"},
                     "WorkGroup": "wg",
                 },
             )
@@ -1057,7 +1078,7 @@ class TestEngineAwareRequests:
                 {"QueryExecutionId": "query_id"},
                 {
                     "QueryString": "SELECT DECIMAL '1.2345'",
-                    "QueryExecutionContext": {"Database": "default", "Catalog": "awsdatacatalog"},
+                    "QueryExecutionContext": {"Database": "default"},
                     "EngineVersion": ATHENA_DUCKDB,
                 },
             )

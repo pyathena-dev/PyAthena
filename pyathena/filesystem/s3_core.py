@@ -89,9 +89,8 @@ class S3MultipartCopyPlan:
             metadata and the tags that CopyObject would write.
         part_params: The parameters of each UploadPartCopy. For a source
             without a pinned version whose HeadObject reported an ETag, they
-            include ``CopySourceIfMatch`` on that ETag unless a condition
-            that it would override is given (see
-            :meth:`S3Core.plan_multipart_copy`).
+            include ``CopySourceIfMatch`` on that ETag unless one is given
+            (see :meth:`S3Core.plan_multipart_copy`).
         complete_params: The parameters of CompleteMultipartUpload.
         abort_params: The parameters of AbortMultipartUpload.
         annotations: The names of the annotations to copy; empty if the
@@ -852,21 +851,24 @@ class S3Core:
         """Delete the objects of a batch with one DeleteObjects request.
 
         Args:
-            batch: The objects to delete.
+            batch: The objects to delete, with their ETag conditions, if any.
             **params: Additional request parameters, sent as given.
 
         Returns:
             The result, with the objects that S3 could not delete in its
-            ``errors``.
+            ``errors``, such as an object whose ETag condition failed.
 
         Raises:
             FileNotFoundError: If the bucket does not exist.
         """
+        etags = batch.etags or (None,) * len(batch.objects)
         objects = []
-        for path in batch.objects:
+        for path, etag in zip(batch.objects, etags, strict=True):
             object_ = {"Key": path.key}
             if path.version_id:
                 object_.update({"VersionId": path.version_id})
+            if etag is not None:
+                object_.update({"ETag": etag})
             objects.append(object_)
         response = self.call(
             self._client.delete_objects,
@@ -1188,11 +1190,17 @@ class S3Core:
         including for a ``null`` version, which a write can replace, each part
         is copied with ``CopySourceIfMatch`` on the ETag that HeadObject
         reported, so that a part copy that finds the source replaced fails
-        the copy. A
-        ``CopySourceIfMatch`` or ``CopySourceIfUnmodifiedSince`` of
-        ``params`` or ``request_kwargs`` is sent instead. The tags are read and the annotations
-        listed now; :meth:`copy_object_annotation` reads each annotation
-        after the upload completes. If the reported size fits in a single
+        the copy. A ``CopySourceIfMatch`` of ``params`` or ``request_kwargs``
+        is sent instead. HeadObject receives a given ``CopySourceIfMatch`` as
+        ``IfMatch`` and a given ``CopySourceIfUnmodifiedSince`` as
+        ``IfUnmodifiedSince``, so that the plan reads an object that these two
+        conditions accept, and fails with 412 for one that they reject; other
+        conditions on the source, such as ``CopySourceIfNoneMatch``, are
+        checked only by the requests that copy it. With a
+        ``CopySourceIfUnmodifiedSince``, the parts are still bound to the ETag
+        of the object that HeadObject read. The tags are read and the annotations listed now;
+        :meth:`copy_object_annotation` reads each annotation after the upload
+        completes. If the reported size fits in a single
         CopyObject request, nothing else is read and the plan says so.
 
         No multipart request accepts the directives of CopyObject, so the
@@ -1259,7 +1267,16 @@ class S3Core:
 
         source_core = self._with_copy_source_params(params)
         _logger.debug(f"Head object to copy: {source.uri}")
-        head = source_core.head_object(source)
+        # The size and the metadata come from an object that the conditions
+        # of the parts accept.
+        head = source_core.head_object(
+            source,
+            **{
+                name: given[f"CopySource{name}"]
+                for name in ("IfMatch", "IfUnmodifiedSince")
+                if f"CopySource{name}" in given
+            },
+        )
         if head.content_length is None:
             raise ValueError(f"HeadObject reported no size for {source.uri}.")
         if not source.version_id and head.version_id and head.version_id != "null":
@@ -1323,11 +1340,9 @@ class S3Core:
             raise_if_stopped(f"list the annotations of {source.uri}")
             annotations = tuple(source_core.list_object_annotations(source))
         part_params = self.operation_params("upload_part_copy", params)
-        if (
-            source.version_id in (None, "null")
-            and head.etag
-            and given.keys().isdisjoint({"CopySourceIfMatch", "CopySourceIfUnmodifiedSince"})
-        ):
+        if source.version_id in (None, "null") and head.etag and "CopySourceIfMatch" not in given:
+            # HeadObject has checked a CopySourceIfUnmodifiedSince of the
+            # caller on this object, so the parts are bound to it as well.
             part_params["CopySourceIfMatch"] = head.etag
         return S3MultipartCopyPlan(
             source=source,

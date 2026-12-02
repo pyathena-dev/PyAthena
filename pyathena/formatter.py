@@ -10,12 +10,11 @@ from abc import ABCMeta, abstractmethod
 from collections.abc import Callable
 from copy import deepcopy
 from dataclasses import dataclass
-from datetime import UTC, date, datetime, time
+from datetime import UTC, date, datetime, time, timedelta
 from decimal import Decimal
 from typing import Any, Literal
 
 from pyathena.error import ProgrammingError
-from pyathena.model import AthenaCompression, AthenaFileFormat
 from pyathena.util import override
 
 _logger = logging.getLogger(__name__)
@@ -139,8 +138,8 @@ class Formatter(metaclass=ABCMeta):
     def wrap_unload(
         operation: str,
         s3_staging_dir: str,
-        format_: str = AthenaFileFormat.FILE_FORMAT_PARQUET,
-        compression: str = AthenaCompression.COMPRESSION_SNAPPY,
+        format_: str = "PARQUET",
+        compression: str = "SNAPPY",
     ) -> tuple[str, str | None]:
         """Wrap a SELECT query with UNLOAD statement for high-performance result retrieval.
 
@@ -279,6 +278,70 @@ def hive_string_literal(value: str) -> str:
         .replace("\t", "\\t")
     )
     return f"'{escaped}'"
+
+
+def hive_quoted_identifier(value: str) -> str:
+    """Render a name as a quoted identifier of a statement that Athena parses with Hive.
+
+    The name is always quoted, and a backslash in it is an ordinary character.
+    Use it for one part of a qualified name, such as
+    ``f"{hive_quoted_identifier(schema)}.{hive_quoted_identifier(table)}"``.
+
+    Args:
+        value: The name to render.
+
+    Returns:
+        The name in backticks, with each backtick in it doubled. A ``%`` is not
+        doubled.
+    """
+    escaped = value.replace("`", "``")
+    return f"`{escaped}`"
+
+
+# The text of a Hive string literal in each quote, in which a backslash takes
+# the next character with it. The single quote is tried first.
+_HIVE_QUOTED_TEXT_PATTERNS = {
+    quote: re.compile(rf"(?:[^{quote}\\]|\\.)*+", re.DOTALL) for quote in ("'", '"')
+}
+
+
+def hive_partition_value(value: str) -> str:
+    r"""Render a string as a partition value of ``ALTER TABLE ... ADD PARTITION``.
+
+    Athena (engine version 3) stores a partition value as the text between its
+    quotes, without reading a backslash as an escape, so ``'it\'s'`` is stored
+    as ``it\'s``. When the query execution context names the catalog, as it
+    does for a ``catalog_name`` other than ``awsdatacatalog``, Athena may store
+    a run of spaces as one space. This function writes the value as it is, in
+    quotes that the value can stand between. Other string literals of the
+    statement, such as its ``LOCATION``, are written by
+    ``hive_string_literal()``.
+
+    Args:
+        value: The partition value to render.
+
+    Returns:
+        The value in single quotes, or in double quotes if it reads as one
+        string only between them, such as ``"O'Brien"``. A ``%`` is not
+        doubled.
+
+    Raises:
+        ProgrammingError: If the value can stand between neither quote. In a
+            string, a backslash takes the next character with it, so a value
+            cannot when it has an odd number of consecutive backslashes at its
+            end, or both a single quote and a double quote that no odd number
+            of consecutive backslashes precedes.
+    """
+    for quote, pattern in _HIVE_QUOTED_TEXT_PATTERNS.items():
+        if pattern.fullmatch(value):
+            # The matched text itself, where a subclass's __format__ or
+            # __add__, such as a str Enum's or MarkupSafe's, renders another.
+            return f"{quote}{str.__str__(value)}{quote}"
+    raise ProgrammingError(
+        f"The partition value {value!r} cannot be written in ALTER TABLE ... ADD PARTITION: "
+        "it has an odd number of consecutive backslashes at its end, or both a single quote "
+        "and a double quote that no odd number of consecutive backslashes precedes."
+    )
 
 
 # Whitespace and comments, such as those between the keywords of a statement.
@@ -477,6 +540,36 @@ def _format_datetime(formatter: Formatter, escaper: Callable[[str], str], val: A
     return timestamp_literal(val)
 
 
+def interval_literal(value: timedelta) -> str:
+    """Render a timedelta as an Athena ``INTERVAL ... DAY TO SECOND`` literal.
+
+    Athena keeps milliseconds in a day-to-second interval, so digits below a
+    millisecond are truncated toward zero, as Athena truncates them. The sign
+    applies to the whole value, such as ``INTERVAL '-1 02:00:00.000' DAY TO
+    SECOND`` for ``-timedelta(days=1, hours=2)``.
+
+    Args:
+        value: The timedelta to render.
+
+    Returns:
+        The INTERVAL DAY TO SECOND literal.
+    """
+    milliseconds = abs(value) // timedelta(milliseconds=1)
+    sign = "-" if value < timedelta(0) and milliseconds else ""
+    seconds, millis = divmod(milliseconds, 1000)
+    minutes, seconds = divmod(seconds, 60)
+    hours, minutes = divmod(minutes, 60)
+    days, hours = divmod(hours, 24)
+    return (
+        f"INTERVAL '{sign}{days} {hours:02d}:{minutes:02d}:{seconds:02d}.{millis:03d}' "
+        "DAY TO SECOND"
+    )
+
+
+def _format_timedelta(formatter: Formatter, escaper: Callable[[str], str], val: Any) -> Any:
+    return interval_literal(val)
+
+
 def _format_bool(formatter: Formatter, escaper: Callable[[str], str], val: Any) -> Any:
     return str(val)
 
@@ -629,6 +722,7 @@ _DEFAULT_FORMATTERS: dict[type[Any], Callable[[Formatter, Callable[[str], str], 
     type(None): _format_none,
     date: _format_date,
     datetime: _format_datetime,
+    timedelta: _format_timedelta,
     int: _format_default,
     float: _format_float,
     Decimal: _format_decimal,
@@ -656,6 +750,7 @@ class DefaultParameterFormatter(Formatter):
         - Binary data: bytes, bytearray, memoryview as hexadecimal literals
         - Numbers: int, float, Decimal
         - Dates and timestamps: date (DATE literal), datetime (TIMESTAMP literal)
+        - Intervals: timedelta (INTERVAL ... DAY TO SECOND literal)
         - Booleans: Converted to SQL boolean literals
         - Sequences: list, tuple, set (for IN clauses)
 

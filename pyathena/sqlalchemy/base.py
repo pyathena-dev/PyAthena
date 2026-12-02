@@ -56,6 +56,7 @@ from pyathena.sqlalchemy.types import (
     AthenaDate,
     AthenaDouble,
     AthenaFloat,
+    AthenaInterval,
     AthenaJSON,
     AthenaMap,
     AthenaNumeric,
@@ -366,6 +367,7 @@ class AthenaDialect(DefaultDialect):
         types.DateTime: AthenaTimestamp,
         types.Double: AthenaDouble,
         types.Float: AthenaFloat,
+        types.Interval: AthenaInterval,
         types.JSON: AthenaJSON,
         types.Numeric: AthenaNumeric,
     }
@@ -716,8 +718,11 @@ class AthenaDialect(DefaultDialect):
 
     @staticmethod
     def _fold_table_name(catalog: str | None, name: str) -> str:
-        """Glue lowercases table names, so ``AwsDataCatalog`` lookups fold case."""
-        return name.lower() if (catalog or "").lower() == "awsdatacatalog" else name
+        """Glue lowercases table names, so ``AwsDataCatalog`` lookups fold case.
+
+        Without a catalog, a lookup reads ``AwsDataCatalog``.
+        """
+        return name.lower() if (catalog or "awsdatacatalog").lower() == "awsdatacatalog" else name
 
     @reflection.cache
     def _get_schemas(self, connection, **kw):
@@ -870,7 +875,10 @@ class AthenaDialect(DefaultDialect):
         no such envelope: it reports a missing table in its connector's own
         words, which cannot be recognized at all.
         """
-        return code == "MetadataException" and (catalog or "").lower() != "awsdatacatalog"
+        return (
+            code == "MetadataException"
+            and (catalog or "awsdatacatalog").lower() != "awsdatacatalog"
+        )
 
     @classmethod
     def _without_fallback_retries(cls, retry_config: RetryConfig) -> RetryConfig:

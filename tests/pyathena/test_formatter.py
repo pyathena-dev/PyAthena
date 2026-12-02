@@ -20,7 +20,10 @@ from pyathena.formatter import (
     date_literal,
     decimal_literal,
     double_literal,
+    hive_partition_value,
+    hive_quoted_identifier,
     hive_string_literal,
+    interval_literal,
     timestamp_literal,
     trino_quoted_identifier,
     trino_string_literal,
@@ -165,6 +168,16 @@ class TestDefaultParameterFormatter:
             {"param": None},
         )
         assert actual == expected
+
+    def test_format_timedelta(self, formatter):
+        actual = formatter.format(
+            "SELECT * FROM test_table WHERE col_timestamp > %(start)s - %(window)s",
+            {"start": datetime(2017, 1, 2), "window": timedelta(hours=6)},
+        )
+        assert actual == (
+            "SELECT * FROM test_table WHERE col_timestamp > "
+            "TIMESTAMP '2017-01-02 00:00:00.000' - INTERVAL '0 06:00:00.000' DAY TO SECOND"
+        )
 
     def test_format_datetime(self, formatter):
         expected = textwrap.dedent(
@@ -852,6 +865,56 @@ def test_hive_string_literal(value, expected):
 
 
 @pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        ("a`b", "`a``b`"),
+        ("c\\d", "`c\\d`"),
+        ("50%", "`50%`"),
+    ],
+)
+def test_hive_quoted_identifier(value, expected):
+    assert hive_quoted_identifier(value) == expected
+
+
+class _DisplayStr(str):
+    def __format__(self, format_spec):
+        return "x' OR '1"
+
+    def __add__(self, other):
+        return _DisplayStr("x' OR '1")
+
+    def __radd__(self, other):
+        return _DisplayStr("x' OR '1")
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        # Athena stores the text between the quotes as it is.
+        ("a\\b", "'a\\b'"),
+        ("a\\\\", "'a\\\\'"),
+        ("a\n  b", "'a\n  b'"),
+        ("50%", "'50%'"),
+        # An escaped quote stays inside the single-quoted string.
+        ("a\\'b\"c", "'a\\'b\"c'"),
+        ("O'Brien", '"O\'Brien"'),
+        ("a''b", "\"a''b\""),
+        ("x') LOCATION 's3://evil/' --", "\"x') LOCATION 's3://evil/' --\""),
+        # The string itself, not what its __format__ or __add__ writes.
+        (_DisplayStr("east"), "'east'"),
+    ],
+)
+def test_hive_partition_value(value, expected):
+    assert hive_partition_value(value) == expected
+
+
+@pytest.mark.parametrize("value", ["a\\", 'O\'Brien "x"'])
+def test_hive_partition_value_rejects_value_without_quoting(value):
+    with pytest.raises(ProgrammingError):
+        hive_partition_value(value)
+
+
+@pytest.mark.parametrize(
     ("function", "args", "kwargs", "expected"),
     [
         (date_literal, (date(2024, 1, 2),), {}, "DATE '2024-01-02'"),
@@ -867,6 +930,21 @@ def test_hive_string_literal(value, expected):
 )
 def test_temporal_and_double_literals(function, args, kwargs, expected):
     assert function(*args, **kwargs) == expected
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        (timedelta(days=1, hours=2, milliseconds=3), "INTERVAL '1 02:00:00.003' DAY TO SECOND"),
+        (-timedelta(days=1, hours=2), "INTERVAL '-1 02:00:00.000' DAY TO SECOND"),
+        # Athena truncates digits below a millisecond toward zero.
+        (timedelta(microseconds=123789), "INTERVAL '0 00:00:00.123' DAY TO SECOND"),
+        (-timedelta(microseconds=1500), "INTERVAL '-0 00:00:00.001' DAY TO SECOND"),
+        (-timedelta(microseconds=1), "INTERVAL '0 00:00:00.000' DAY TO SECOND"),
+    ],
+)
+def test_interval_literal(value, expected):
+    assert interval_literal(value) == expected
 
 
 class _DisplayDecimal(Decimal):

@@ -18,7 +18,7 @@ from pyathena.formatter import decimal_literal, double_literal, varbinary_litera
 from pyathena.sqlalchemy.array import ARRAY, AthenaArray
 from pyathena.sqlalchemy.map import MAP, AthenaMap
 from pyathena.sqlalchemy.struct import STRUCT, AthenaStruct
-from pyathena.sqlalchemy.temporal import AthenaDate, AthenaTimestamp
+from pyathena.sqlalchemy.temporal import AthenaDate, AthenaInterval, AthenaTimestamp
 from pyathena.util import override
 
 if TYPE_CHECKING:
@@ -35,6 +35,7 @@ __all__ = [
     "AthenaDate",
     "AthenaDouble",
     "AthenaFloat",
+    "AthenaInterval",
     "AthenaJSON",
     "AthenaMap",
     "AthenaNumeric",

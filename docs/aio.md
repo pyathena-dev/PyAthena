@@ -392,8 +392,8 @@ coroutines. The `batch_size` of `AioS3FileSystem` is that of its internal
 `S3FileSystem`; assigning it sets that one.
 As with `S3FileSystem`, each download of `_get()` gets `max(1, max_workers // n)` range
 reads, and each upload of `_put()`, write of `_pipe()`, and copy of `_copy()` and
-`_mv()` as many parts or part copies; a smaller `max_workers` given to the method is
-kept. `n` is the number of paired paths, or the batch size when it is smaller. For
+`_mv()` as many parts or part copies; a smaller positive `max_workers` given to the
+method is kept. `n` is the number of paired paths, or the batch size when it is smaller. For
 `_put()`, `n` counts the local files only.
 As with `S3FileSystem.cat()`, `_cat()` of a single path whose expansion names only that
 path raises the error of its read whatever `on_error` is; a list of one path returns a

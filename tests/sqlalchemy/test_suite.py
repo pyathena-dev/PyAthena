@@ -28,8 +28,10 @@ from sqlalchemy import (
     update,
 )
 from sqlalchemy import Table as SATable
+from sqlalchemy import column as sql_column
 from sqlalchemy import exc as sa_exc
 from sqlalchemy import testing as sa_testing
+from sqlalchemy import values as sql_values
 from sqlalchemy.orm import Session, registry
 from sqlalchemy.sql.elements import quoted_name
 from sqlalchemy.testing import eq_, fixtures
@@ -591,6 +593,30 @@ class ArrayExpressionTest(fixtures.TestBase):
         eq_(connection.execute(select(table.c.id).where(predicate)).scalars().all(), [1])
         textual_predicate = literal_column("_pyathena_element_0 + 1") == any_(table.c["items"])
         eq_(connection.execute(select(table.c.id).where(textual_predicate)).scalars().all(), [2])
+
+    def test_operand_with_subquery_aggregate_or_window(self, connection):
+        # Athena rejects these operands inside a lambda, so they are evaluated
+        # outside it.
+        rows = sql_values(
+            sql_column("g", String),
+            sql_column("id", Integer),
+            sql_column("target", Integer),
+            name="v",
+        ).data([("a", 1, 2), ("a", 2, 9), ("b", 4, 1), ("b", 6, 5)])
+        targets = func.array_agg(rows.c.target, type_=AthenaArray(Integer))
+        position = func.row_number().over(order_by=rows.c.g)
+        grouped = (
+            select(rows.c.g, position == any_(literal([1], AthenaArray(Integer))))
+            .group_by(rows.c.g)
+            .having(func.max(rows.c.id) == any_(targets))
+        )
+        eq_([tuple(row) for row in connection.execute(grouped)], [("a", True)])
+        largest = select(func.max(rows.c.target)).scalar_subquery()
+        items = literal([9, 10], AthenaArray(Integer))
+        eq_(
+            connection.execute(select(largest == any_(items), largest < all_(items))).one(),
+            (True, False),
+        )
 
 
 class NativeArrayTest(fixtures.TestBase):
@@ -1356,6 +1382,20 @@ class CollateTest(_InsertFixtureRowsOnce, _CollateTest):
 
 class CompoundSelectTest(_InsertFixtureRowsOnce, _CompoundSelectTest):
     pass
+
+
+if hasattr(sa_suite, "NameDenormalizeTest"):  # SQLAlchemy 2.1 and later
+
+    class NameDenormalizeTest(_InsertFixtureRowsOnce, sa_suite.NameDenormalizeTest):
+        @functools.wraps(sa_suite.NameDenormalizeTest.test_cols_driver_cols)
+        def test_cols_driver_cols(self, **kwargs):
+            # SQLAlchemy's variations also pass exclusion arguments. Athena
+            # returns the column names of a core select as its column list
+            # writes them, but the names of `SELECT *` in lowercase, including
+            # quoted names, which the driver SQL and textual statements read.
+            if not kwargs["stmt_type"].core_select:
+                pytest.skip("Athena returns column names in lowercase.")
+            super().test_cols_driver_cols(**kwargs)
 
 
 if hasattr(sa_suite, "DeprecatedCompoundSelectTest"):

@@ -47,6 +47,7 @@ from fsspec.dircache import DirCache
 from fsspec.implementations.dirfs import DirFileSystem
 from fsspec.implementations.local import LocalFileSystem
 from fsspec.implementations.memory import MemoryFileSystem
+from fsspec.spec import AbstractBufferedFile
 
 import pyathena
 from pyathena.filesystem import register_s3_filesystem, s3_path_pairing
@@ -61,10 +62,16 @@ from pyathena.filesystem.s3 import (
 from pyathena.filesystem.s3_core import S3Core, S3DeleteBatch, S3MultipartCopyPlan
 from pyathena.filesystem.s3_errors import S3ClientError
 from pyathena.filesystem.s3_executor import S3Executor, S3ThreadPool, _S3Batch, _S3PoolScope
-from pyathena.filesystem.s3_object import S3MultipartUpload, S3Object, S3ObjectType, S3StorageClass
+from pyathena.filesystem.s3_object import (
+    S3MultipartUpload,
+    S3MultipartUploadPart,
+    S3Object,
+    S3ObjectType,
+    S3StorageClass,
+)
 from pyathena.filesystem.s3_path import S3Path
 from pyathena.filesystem.s3_retry import raise_if_stopped
-from pyathena.filesystem.s3_writer import S3MultipartStateError, _S3WriteSession, _S3WriteState
+from pyathena.filesystem.s3_writer import S3WriteSession, S3WriteState, S3WriteStateError
 from pyathena.fs import s3_filesystem
 from pyathena.util import RetryConfig, stop_retries_on
 from tests import ENV
@@ -80,7 +87,9 @@ from tests.pyathena.util import (
     ThrottledOperation,
     answer_s3_requests,
     call_bounded,
+    chained_s3_uri,
     connect,
+    doubled_s3_uri,
     forking,
     interrupt_each_opcode,
     mock_client,
@@ -92,7 +101,9 @@ from tests.pyathena.util import (
     s3_client_error,
     s3_copy_targets,
     s3_request_targets,
+    s3_uri,
     serve_s3_keys,
+    serve_s3_objects,
     shutdown_bounded,
     sigint_when,
     store_s3_objects,
@@ -105,6 +116,52 @@ from tests.pyathena.util import (
 S3_CLIENT = boto3.client(
     "s3", region_name="us-east-1", aws_access_key_id="dummy", aws_secret_access_key="dummy"
 )
+
+
+PATH_CALLS = [
+    pytest.param(lambda fs, p, local: fs.rm_file(p("bucket/key")), id="rm_file"),
+    pytest.param(lambda fs, p, local: fs.rm(p("bucket/key")), id="rm"),
+    pytest.param(lambda fs, p, local: fs.rm([p("bucket/key")]), id="rm-list"),
+    pytest.param(lambda fs, p, local: fs.touch(p("bucket/new")), id="touch"),
+    pytest.param(lambda fs, p, local: fs.mv(p("bucket/key"), p("bucket/new")), id="mv"),
+    pytest.param(lambda fs, p, local: fs.copy(p("bucket/key"), p("bucket/new")), id="copy"),
+    pytest.param(
+        lambda fs, p, local: fs.copy([p("bucket/key")], [p("bucket/new")]),
+        id="copy-list",
+    ),
+    pytest.param(lambda fs, p, local: fs.cp_file(p("bucket/key"), p("bucket/new")), id="cp_file"),
+    pytest.param(lambda fs, p, local: fs.pipe(p("bucket/new"), b"x"), id="pipe"),
+    pytest.param(lambda fs, p, local: fs.cat_file(p("bucket/key")), id="cat_file"),
+    pytest.param(lambda fs, p, local: fs.glob(p("bucket/dir/*")), id="glob"),
+    pytest.param(
+        lambda fs, p, local: fs.put_file(p(f"{local}/src"), p("bucket/new")),
+        id="put_file",
+    ),
+    pytest.param(lambda fs, p, local: fs.put(p(f"{local}/src"), p("bucket/new")), id="put"),
+    # GH-1482: the paths of a tuple are converted as those of a list.
+    pytest.param(lambda fs, p, local: fs.rm((p("bucket/key"), p("bucket/dir/a"))), id="rm-tuple"),
+    pytest.param(lambda fs, p, local: fs.get(p("bucket/key"), p(f"{local}/dst")), id="get"),
+    pytest.param(lambda fs, p, local: fs.sign(p("bucket/key")), id="sign"),
+    pytest.param(lambda fs, p, local: fs.metadata(p("bucket/key")), id="metadata"),
+    pytest.param(lambda fs, p, local: fs.setxattr(p("bucket/key"), m="2"), id="setxattr"),
+    pytest.param(lambda fs, p, local: fs.get_tags(p("bucket/key")), id="get_tags"),
+    pytest.param(lambda fs, p, local: fs.put_tags(p("bucket/key"), {"a": "2"}), id="put_tags"),
+    pytest.param(lambda fs, p, local: fs.chmod(p("bucket/key"), "private"), id="chmod"),
+    pytest.param(
+        lambda fs, p, local: [vars(u) for u in fs.list_multipart_uploads(p("bucket/dir"))],
+        id="list_multipart_uploads",
+    ),
+    pytest.param(
+        lambda fs, p, local: [vars(v) for v in fs.object_version_info(p("bucket/key"))],
+        id="object_version_info",
+    ),
+    pytest.param(lambda fs, p, local: fs.unstrip_protocol(p("bucket/key")), id="unstrip_protocol"),
+    pytest.param(lambda fs, p, local: fs.tree(p("bucket/dir")), id="tree"),
+    pytest.param(
+        lambda fs, p, local: fs.get_mapper(p("bucket/dir"), check=True).root,
+        id="get_mapper",
+    ),
+]
 
 
 @pytest.fixture(scope="class")
@@ -177,21 +234,25 @@ class TestS3FileSystem:
         # name, delimiter), or ("lookup", path) and ("lookups", path), the
         # lookup of an S3Path without and with lookup parameters. The value
         # defaults to a listing of one directory, an empty bucket listing, or
-        # a directory entry of the path.
+        # a directory entry of the path. The entries are stored as they are,
+        # not compared with each other as fresh results are (GH-1525): the
+        # lookups first, and then the listings under the keys of the cache,
+        # since the default values do not agree with each other.
         cache = fs._listing_cache
         for kind, *args in entries:
-            if kind == "buckets":
-                cache.put_buckets([] if value is None else value)
-            elif kind == "listing":
-                cache.put_listing(
-                    *args, [S3Object.directory("bucket", "dir")] if value is None else value
-                )
-            else:
+            if kind in ("lookup", "lookups"):
                 (path,) = args
                 cache.put_lookup(
                     path,
                     TestS3FileSystem.LOOKUP_KWARGS if kind == "lookups" else {},
                     S3Object.directory(path.bucket, path.key) if value is None else value,
+                )
+        for kind, *args in entries:
+            if kind == "buckets":
+                cache.put_buckets([] if value is None else value)
+            elif kind == "listing":
+                fs.dircache[tuple(args)] = (
+                    [S3Object.directory("bucket", "dir")] if value is None else value
                 )
 
     @staticmethod
@@ -413,21 +474,71 @@ class TestS3FileSystem:
 
     @pytest.mark.parametrize("version_aware", [False, True])
     def test_info_version_aware_heads_listed_file(self, version_aware):
-        # Only in version-aware mode is the version that HeadObject reports
-        # pinned, and is a listed file looked up, since the listed entry has
-        # no version to pin.
+        # Only in version-aware mode is a listed file looked up, since the
+        # listed entry has no version to pin. GH-1529: the entry of a lookup
+        # records the version that HeadObject reports in either mode.
         fs = self._make_fs()
         fs.version_aware = version_aware
         fs._listing_cache.put_listing("bucket/d", "/", [self._file_object("d/direct")])
         fs.core.call.return_value = {"ContentLength": 4, "VersionId": "v1"}
-        expected = "v1" if version_aware else None
 
-        assert fs.info("s3://bucket/d/direct").version_id == expected
-        assert fs.info("s3://bucket/other").version_id == expected
+        assert fs.info("s3://bucket/d/direct").version_id == ("v1" if version_aware else None)
+        assert fs.info("s3://bucket/other").version_id == "v1"
         looked_up = ["d/direct", "other"] if version_aware else ["other"]
         assert fs.core.call.call_args_list == [
             mock.call(fs.core.client.head_object, Bucket="bucket", Key=key) for key in looked_up
         ]
+
+    @pytest.mark.parametrize(
+        ("path", "version_id", "reported", "name", "recorded"),
+        [
+            ("s3://bucket/d/key?versionId=v1", None, "v1", "bucket/d/key?versionId=v1", "v1"),
+            ("s3://bucket/d/key", "v1", "v1", "bucket/d/key?versionId=v1", "v1"),
+            ("s3://bucket/d/key?versionId=null", None, "null", "bucket/d/key", "null"),
+            # Without a reported version, the requested one is recorded.
+            ("s3://bucket/d/key?versionId=v1", None, None, "bucket/d/key?versionId=v1", "v1"),
+            # The name comes from the request, the version from the response.
+            ("s3://bucket/d/key?versionId=v1", None, "v2", "bucket/d/key?versionId=v1", "v2"),
+        ],
+        ids=["path-version", "version_id", "null-version", "unreported", "reported-first"],
+    )
+    def test_info_names_an_explicit_version(self, path, version_id, reported, name, recorded):
+        # GH-1529: info() names an explicitly requested version other than
+        # "null" as ls() and find() do, from the request; the entry of any
+        # other lookup keeps the name of its key, though HeadObject reports a
+        # version, and a lookup of the key afterwards is not named after it.
+        # The reported version is recorded, or else the requested one.
+        fs = self._make_fs()
+        fs.core.call.return_value = {"ContentLength": 4, "VersionId": reported}
+
+        actual = fs.info(path, version_id=version_id)
+        assert (actual["name"], actual["version_id"]) == (name, recorded)
+        if name != "bucket/d/key":
+            assert fs.info("s3://bucket/d/key")["name"] == "bucket/d/key"
+
+    def test_read_without_version_aware_is_not_pinned(self):
+        # GH-1529: the entry records the version that HeadObject reports also
+        # without version_aware, and the reads of a filesystem that is not
+        # version-aware are still not pinned to it.
+        fs = S3FileSystem(
+            key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
+        )
+        sent = []
+
+        def answer(name, request):
+            # As the client receives the request.
+            sent.append((name, request))
+            if name == "head_object":
+                return {"ContentLength": 2, "ETag": '"e"', "VersionId": "v1"}
+            return {"Body": io.BytesIO(b"aa"), "ContentLength": 2, "ETag": '"e"'}
+
+        answer_s3_requests(fs, answer)
+        assert fs.info("s3://bucket/key")["version_id"] == "v1"
+        with fs.open("s3://bucket/key", "rb") as f:
+            assert f.read() == b"aa"
+        gets = [request for name, request in sent if name == "get_object"]
+        assert gets
+        assert all("VersionId" not in request for request in gets)
 
     def test_exists_version_ignores_cached_parent_listing(self):
         # The listing describes the current versions, so a version missing
@@ -1007,7 +1118,7 @@ class TestS3FileSystem:
         finally:
             with mock.patch.object(fs.core, "call", return_value={}):
                 f.discard()
-            with contextlib.suppress(S3MultipartStateError):
+            with contextlib.suppress(S3WriteStateError):
                 f.close()
 
     @staticmethod
@@ -1085,8 +1196,8 @@ class TestS3FileSystem:
             ("part_failed", PermissionError),
             ("stopped", CancelledError),
             ("stopped_multipart", CancelledError),
-            ("refused", S3MultipartStateError),
-            ("refused_retry", S3MultipartStateError),
+            ("refused", S3WriteStateError),
+            ("refused_retry", S3WriteStateError),
         ],
     )
     def test_unsent_commit_keeps_cache(self, case, error):
@@ -1478,18 +1589,16 @@ class TestS3FileSystem:
             ("listing", "bucket-other/d", "/"),
         ]
         self._cache(fs, *bucket_entries, *other_entries)
-        # The files that the copies look up.
+        # The files that the copies look up, stored as they are, as _cache()
+        # stores the entries above (a lookup would evict the listings that
+        # do not list it).
         files = [("lookup", S3Path("bucket", "d/key")), ("lookup", S3Path("other", "key"))]
         for _, path in files:
-            fs._listing_cache.put_lookup(
-                path,
-                {},
-                S3Object(
-                    init={"ContentLength": 2, "ETag": '"e"'},
-                    type=S3ObjectType.S3_OBJECT_TYPE_FILE,
-                    bucket=path.bucket,
-                    key=path.key,
-                ),
+            fs.dircache[path.name] = S3Object(
+                init={"ContentLength": 2, "ETag": '"e"'},
+                type=S3ObjectType.S3_OBJECT_TYPE_FILE,
+                bucket=path.bucket,
+                key=path.key,
             )
 
         if operation == "head_bucket":
@@ -1630,8 +1739,9 @@ class TestS3FileSystem:
         fs._listing_cache.put_lookup(
             S3Path("bucket", "key"), {}, self._looked_up_file("key", '"old"')
         )
-        # A listing that predates the object, which the lookup has found.
-        fs._listing_cache.put_listing("bucket", "/", [self._file_object("other")])
+        # A listing of the same object, whose ETag the next open would use
+        # if the failed read removed only the lookup.
+        fs._listing_cache.put_listing("bucket", "/", [self._looked_up_file("key", '"old"')])
 
         def get_object(request):
             if request["IfMatch"] != '"new"':
@@ -1955,11 +2065,13 @@ class TestS3FileSystem:
         fs = self._make_fs()
         file = self._file_object("dir/a")
         file["metadata"] = {"k": "v"}
+        sub_file = self._file_object("dir/sub/b")
+        # Listings that agree with each other (GH-1525).
         fs._listing_cache.put_listing(
             "bucket/dir", "/", [file, S3Object.directory("bucket", "dir/sub")]
         )
-        fs._listing_cache.put_listing("bucket/dir", "", [file])
-        fs._listing_cache.put_listing("bucket/dir/sub", "/", [self._file_object("dir/sub/b")])
+        fs._listing_cache.put_listing("bucket/dir", "", [file, sub_file])
+        fs._listing_cache.put_listing("bucket/dir/sub", "/", [sub_file])
         expected = copy.deepcopy(file)
 
         def entries():
@@ -2007,9 +2119,17 @@ class TestS3FileSystem:
 
     def test_find_refresh_bypasses_cached_listings(self):
         fs = self._make_fs()
-        fs._listing_cache.put_listing("bucket/dir", "", [self._file_object("dir/old")])
-        fs._listing_cache.put_listing("bucket/dir", "/", [self._file_object("dir/old")])
-        fs._listing_cache.put_listing("bucket/dir/sub", "/", [self._file_object("dir/sub/old")])
+
+        def cache_stale_listings():
+            # Stale listings that agree with each other (GH-1525: a listing
+            # that contradicts another evicts it), cached before each call.
+            old, sub_old = self._file_object("dir/old"), self._file_object("dir/sub/old")
+            fs._listing_cache.put_listing("bucket/dir", "", [old, sub_old])
+            fs._listing_cache.put_listing(
+                "bucket/dir", "/", [old, S3Object.directory("bucket", "dir/sub")]
+            )
+            fs._listing_cache.put_listing("bucket/dir/sub", "/", [sub_old])
+
         responses = {
             ("dir/", ""): {"Contents": [{"Key": "dir/sub/new"}]},
             ("dir/", "/"): {"CommonPrefixes": [{"Prefix": "dir/sub/"}]},
@@ -2019,8 +2139,10 @@ class TestS3FileSystem:
             (kwargs["Prefix"], kwargs["Delimiter"])
         ]
 
+        cache_stale_listings()
         assert fs.find("s3://bucket/dir", refresh=True) == ["bucket/dir/sub/new"]
         # The subdirectory listings of maxdepth are refreshed as well.
+        cache_stale_listings()
         assert fs.find("s3://bucket/dir", maxdepth=2, refresh=True) == ["bucket/dir/sub/new"]
 
     FIND_KEYS = ("dir/direct", "dir/sub/nested", "dir/sub/deep/file")
@@ -2394,9 +2516,9 @@ class TestS3FileSystem:
             ),
             pytest.param(
                 # A path with a version still names the version, and its size
-                # is named by its key, as info() names it.
+                # is named as info() names it, with the version (GH-1529).
                 lambda fs: fs.du("s3://bucket/a/x?versionId=v1", total=False),
-                {"bucket/a/x": 2},
+                {"bucket/a/x?versionId=v1": 2},
                 [("head_object", "a/x", "v1")],
                 id="du-version",
             ),
@@ -2600,29 +2722,44 @@ class TestS3FileSystem:
         assert sorted(callback.sources) == ["bucket/a", "bucket/a/x", "bucket/a/x?versionId=null"]
 
     @pytest.mark.parametrize(
-        ("path", "version_id", "sent"),
+        ("path", "version_id", "sent", "name"),
         [
             (
                 S3Path("bucket", "a/x?versionId=null"),
                 None,
                 ("head_object", "a/x?versionId=null", None),
+                "bucket/a/x?versionId=null",
             ),
+            # GH-1529: an explicit version names the entry, after the key.
             (
                 S3Path("bucket", "a/x?versionId=null"),
                 "v2",
                 ("head_object", "a/x?versionId=null", "v2"),
+                "bucket/a/x?versionId=null?versionId=v2",
             ),
         ],
     )
-    def test_info_looks_up_path_as_it_is(self, path, version_id, sent):
+    def test_info_looks_up_path_as_it_is(self, path, version_id, sent, name):
         # GH-1403: info() looks an S3Path up by its bucket, key and version,
         # as given or from version_id, never by parsing its name.
         fs = S3FileSystem(
             key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
         )
         _, requests = serve_s3_keys(fs, self.NULL_KEYS)
-        assert fs.info(path, version_id=version_id)["name"] == "bucket/a/x?versionId=null"
+        assert fs.info(path, version_id=version_id)["name"] == name
         assert s3_request_targets(requests) == [sent]
+
+    @pytest.mark.parametrize("path", ["s3://bucket", S3Path("bucket"), "s3://bucket//"])
+    def test_info_version_of_bucket(self, path):
+        # GH-1491: a bucket has no versions, so a version ID given with a
+        # bucket path raises; info() returned the bucket and ignored it.
+        fs = S3FileSystem(
+            key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
+        )
+        _, requests = serve_s3_keys(fs, {"key"})
+        with pytest.raises(ValueError, match="needs a key"):
+            fs.info(path, version_id="v1")
+        assert requests == []
 
     @pytest.mark.parametrize(
         ("call", "sent"),
@@ -3264,13 +3401,19 @@ class TestS3FileSystem:
                 False,
                 id="other",
             ),
-            # The listing names the directory with the slash of the path,
-            # unlike the directory that info() returns.
+            # GH-1511: a path that ends in a slash names the directory
+            # without it, which the listing of its parent holds.
             pytest.param(
                 S3Path("bucket", "dir/sub/"),
-                S3Object.directory("bucket", "dir/sub/"),
-                False,
+                S3Object.directory("bucket", "dir/sub"),
+                True,
                 id="trailing_slash",
+            ),
+            pytest.param(
+                S3Path("bucket", "dir/sub/"),
+                S3Object.directory("bucket", "dir/other"),
+                False,
+                id="trailing_slash_other",
             ),
         ],
     )
@@ -3281,8 +3424,9 @@ class TestS3FileSystem:
         # the prefix is listed, after the lookup of the object has evicted
         # the listings that list its name.
         fs = self._make_fs()
-        # The listing that holds the path, named as listings name it.
-        parent = path.name.rpartition("/")[0]
+        # The listing that holds the directory of the path, named as listings
+        # name it.
+        parent = path.name.rstrip("/").rpartition("/")[0]
 
         def list_objects_v2(request):
             fs._listing_cache.put_listing(parent, "/", [listed])
@@ -3293,6 +3437,990 @@ class TestS3FileSystem:
 
         assert fs.info(path, refresh=True)["name"] == "bucket/dir/sub"
         assert (fs._listing_cache.get_listing(parent, "/") is not None) is kept
+
+    @staticmethod
+    def _store_responses(objects, uploads=()):
+        # Answer HeadObject and ListObjectsV2 from objects, a dictionary of
+        # key -> (size, ETag) that a test changes as another client would.
+        # uploads are the keys of the multipart uploads in progress, whose
+        # key prefixes a listing with a delimiter shows, as a directory bucket
+        # lists them.
+        def head_object(request):
+            if request["Key"] not in objects:
+                raise FileNotFoundError(request["Key"])
+            size, etag = objects[request["Key"]]
+            return {"ContentLength": size, "ETag": etag}
+
+        def list_objects_v2(request):
+            prefix, delimiter = request.get("Prefix", ""), request.get("Delimiter", "")
+            contents, prefixes = [], []
+            for key in sorted({*objects, *uploads}):
+                rest = key[len(prefix) :]
+                if not key.startswith(prefix):
+                    continue
+                if delimiter and delimiter in rest:
+                    common = prefix + rest.split(delimiter, 1)[0] + delimiter
+                    if common not in prefixes:
+                        prefixes.append(common)
+                elif key in objects:
+                    size, etag = objects[key]
+                    contents.append({"Key": key, "Size": size, "ETag": etag})
+            return {
+                "KeyCount": len(contents) + len(prefixes),
+                "Contents": contents,
+                "CommonPrefixes": [{"Prefix": p} for p in prefixes],
+            }
+
+        return {"head_object": head_object, "list_objects_v2": list_objects_v2}
+
+    @pytest.mark.parametrize("with_parameters", [False, True], ids=["plain", "parameters"])
+    @pytest.mark.parametrize(
+        ("listing", "key", "etag"),
+        [
+            pytest.param(
+                lambda fs: fs.ls("s3://bucket/dir", refresh=True),
+                "dir/a",
+                '"a2"',
+                id="ls_changed",
+            ),
+            # The same size: only the ETag tells the objects apart.
+            pytest.param(
+                lambda fs: fs.ls("s3://bucket/dir", refresh=True),
+                "dir/c",
+                '"c2"',
+                id="ls_etag_changed",
+            ),
+            # No ETag: only the size tells the objects apart.
+            pytest.param(
+                lambda fs: fs.ls("s3://bucket/dir", refresh=True),
+                "dir/d",
+                None,
+                id="ls_size_changed",
+            ),
+            pytest.param(
+                lambda fs: fs.ls("s3://bucket/dir", refresh=True), "dir/b", None, id="ls_deleted"
+            ),
+            # Below a directory that the listing no longer shows.
+            pytest.param(
+                lambda fs: fs.ls("s3://bucket/dir", refresh=True),
+                "dir/sub/x",
+                None,
+                id="ls_directory_gone",
+            ),
+            pytest.param(
+                lambda fs: fs.find("s3://bucket/dir", refresh=True),
+                "dir/sub/x",
+                None,
+                id="find_deleted",
+            ),
+            pytest.param(
+                lambda fs: fs.find("s3://bucket", refresh=True), "dir/a", '"a2"', id="find_changed"
+            ),
+        ],
+    )
+    def test_fresh_listing_evicts_contradicted_lookups(self, listing, key, etag, with_parameters):
+        # GH-1525: the lookups, with and without lookup parameters, that a
+        # fresh listing shows with other values or not at all are not used
+        # any more.
+        fs = self._make_fs()
+        objects = {
+            "dir/a": (1, '"a"'),
+            "dir/b": (1, '"b"'),
+            "dir/c": (1, '"c"'),
+            "dir/d": (1, None),
+            "dir/sub/x": (1, '"x"'),
+        }
+        self._record_requests(fs, responses=self._store_responses(objects))
+        path = f"s3://bucket/{key}"
+        lookup_kwargs = self.LOOKUP_KWARGS if with_parameters else {}
+        fs.info(path, **lookup_kwargs)
+        objects["dir/a"] = (4, '"a2"')
+        objects["dir/c"] = (1, '"c2"')
+        objects["dir/d"] = (4, None)
+        del objects["dir/b"], objects["dir/sub/x"]
+
+        listing(fs)
+        if key not in objects:
+            assert not fs.exists(path, **lookup_kwargs)
+        else:
+            info = fs.info(path, **lookup_kwargs)
+            assert (info.size, info.etag) == objects[key]
+
+    def test_fresh_listing_keeps_lookups_that_agree(self):
+        fs = self._make_fs()
+        objects = {"dir/a": (1, '"a"'), "top": (1, '"t"')}
+        requests = self._record_requests(fs, responses=self._store_responses(objects))
+        fs.info("s3://bucket/dir/a", **self.LOOKUP_KWARGS)
+        fs.info("s3://bucket/top")
+
+        fs.ls("s3://bucket/dir", refresh=True)
+        requests.clear()
+        assert fs.info("s3://bucket/dir/a", **self.LOOKUP_KWARGS).size == 1
+        assert fs.info("s3://bucket/top").size == 1
+        assert requests == []
+
+    def test_missing_object_evicts_listings_that_list_it_as_a_file(self):
+        # GH-1525: a missing object evicts the recursive listings above it,
+        # and a listing that lists a directory of its name is kept.
+        fs = self._make_fs()
+        objects = {"dir/a": (1, '"a"'), "dir/sub/x": (1, '"x"')}
+        requests = self._record_requests(fs, responses=self._store_responses(objects))
+        fs.find("s3://bucket")
+        del objects["dir/a"]
+
+        assert not fs.exists("s3://bucket/dir/a", refresh=True)
+        requests.clear()
+        assert fs.find("s3://bucket") == ["bucket/dir/sub/x"]
+        assert [name for name, _ in requests] == ["list_objects_v2"]
+
+        assert fs.ls("s3://bucket/dir") == ["bucket/dir/sub"]
+        assert (
+            fs.info("s3://bucket/dir/sub", refresh=True).type
+            == S3ObjectType.S3_OBJECT_TYPE_DIRECTORY
+        )
+        requests.clear()
+        assert fs.ls("s3://bucket/dir") == ["bucket/dir/sub"]
+        assert requests == []
+
+    @pytest.mark.parametrize(
+        ("check", "expected"),
+        [
+            pytest.param(lambda fs: fs.isdir("s3://bucket/dir"), False, id="isdir"),
+            pytest.param(lambda fs: fs.ls("s3://bucket"), ["bucket/top"], id="parent_listing"),
+            pytest.param(lambda fs: fs.find("s3://bucket"), ["bucket/top"], id="recursive_above"),
+            pytest.param(lambda fs: fs.find("s3://bucket/dir"), [], id="other_delimiter"),
+            pytest.param(lambda fs: fs.exists("s3://bucket/dir/a"), False, id="lookup_below"),
+        ],
+    )
+    def test_empty_listing_evicts_entries_of_the_directory(self, check, expected):
+        # GH-1525: an empty listing shows the directory gone, so the listings
+        # that show it and the entries below it are not used any more. Each
+        # case checks one of them first, before another request can repair
+        # it.
+        fs = self._make_fs()
+        objects = {"dir/a": (1, '"a"'), "top": (1, '"t"')}
+        self._record_requests(fs, responses=self._store_responses(objects))
+        fs.ls("s3://bucket")
+        fs.find("s3://bucket")
+        fs.find("s3://bucket/dir")
+        fs.info("s3://bucket/dir/a")
+        del objects["dir/a"]
+
+        with pytest.raises(FileNotFoundError):
+            fs.ls("s3://bucket/dir", refresh=True)
+        assert check(fs) == expected
+
+    def test_empty_listing_keeps_upload_prefix_of_directory_bucket(self):
+        # GH-1525: a directory bucket lists the key prefix of a multipart
+        # upload in progress, which has no key, so an empty listing of it
+        # does not contradict the listing that shows it.
+        fs = self._make_fs()
+        bucket = "bucket--usw2-az1--x-s3"
+        requests = self._record_requests(
+            fs, responses=self._store_responses({"top": (1, '"t"')}, uploads=["dir/part"])
+        )
+        listed = [f"{bucket}/dir", f"{bucket}/top"]
+        assert fs.ls(f"s3://{bucket}") == listed
+
+        with pytest.raises(FileNotFoundError):
+            fs.ls(f"s3://{bucket}/dir")
+        requests.clear()
+        assert fs.ls(f"s3://{bucket}") == listed
+        assert requests == []
+
+    def test_prefix_found_evicts_listing_of_directory_bucket(self):
+        # GH-1525: in a directory bucket, a key prefix that the probe of
+        # info() finds can be that of a multipart upload in progress, which
+        # a listing of the bucket shows too, so a cached listing that does
+        # not show it is evicted, and info() answers as the probe did.
+        fs = self._make_fs()
+        bucket = "bucket--usw2-az1--x-s3"
+        uploads = []
+        self._record_requests(
+            fs, exists=False, responses=self._store_responses({"top": (1, '"t"')}, uploads)
+        )
+        assert fs.ls(f"s3://{bucket}") == [f"{bucket}/top"]
+        uploads.append("dir/sub/part")
+
+        assert fs.info(f"s3://{bucket}/dir", refresh=True).type == (
+            S3ObjectType.S3_OBJECT_TYPE_DIRECTORY
+        )
+        assert fs.info(f"s3://{bucket}/dir").type == S3ObjectType.S3_OBJECT_TYPE_DIRECTORY
+        assert fs.ls(f"s3://{bucket}") == [f"{bucket}/dir", f"{bucket}/top"]
+
+    def test_prefix_found_empty_evicts_listings_of_the_directory(self):
+        # GH-1525: when the probe of info() finds no key below a path, the
+        # directory is gone, as an empty listing shows.
+        fs = self._make_fs()
+        objects = {"dir/x": (1, '"x"'), "top": (1, '"t"')}
+        requests = self._record_requests(fs, responses=self._store_responses(objects))
+        assert fs.ls("s3://bucket") == ["bucket/dir", "bucket/top"]
+        del objects["dir/x"]
+
+        assert not fs.exists("s3://bucket/dir", refresh=True)
+        requests.clear()
+        assert not fs.exists("s3://bucket/dir")
+        assert fs.ls("s3://bucket") == ["bucket/top"]
+        assert [name for name, _ in requests] == [
+            "head_object",
+            "list_objects_v2",
+            "list_objects_v2",
+        ]
+
+    def test_prefix_found_with_another_key_evicts_recursive_listing(self):
+        # GH-1525: a key that the probe of info() lists below the directory
+        # must be in a recursive listing above, even if that one lists other
+        # keys below the directory.
+        fs = self._make_fs()
+        objects = {"d/old": (1, '"o"'), "top": (1, '"t"')}
+        self._record_requests(fs, responses=self._store_responses(objects))
+        assert fs.find("s3://bucket") == ["bucket/d/old", "bucket/top"]
+        del objects["d/old"]
+        objects["d/new"] = (1, '"n"')
+
+        assert fs.info("s3://bucket/d", refresh=True).type == (
+            S3ObjectType.S3_OBJECT_TYPE_DIRECTORY
+        )
+        assert fs.find("s3://bucket") == ["bucket/d/new", "bucket/top"]
+
+    @staticmethod
+    def _probing(responses, truncated):
+        # Answer the probe of info() (MaxKeys=1) with its page, truncated or
+        # not.
+        list_objects_v2 = responses["list_objects_v2"]
+
+        def probe(request):
+            response = list_objects_v2(request)
+            if request.get("MaxKeys") == 1 and truncated:
+                # The first entry only, as S3 answers MaxKeys=1 when more
+                # follow.
+                response["CommonPrefixes"] = response["CommonPrefixes"][:1]
+                response["Contents"] = (
+                    [] if response["CommonPrefixes"] else response["Contents"][:1]
+                )
+                response["KeyCount"] = len(response["CommonPrefixes"]) + len(response["Contents"])
+                response["IsTruncated"] = True
+            return response
+
+        responses["list_objects_v2"] = probe
+        return responses
+
+    @pytest.mark.parametrize("truncated", [False, True], ids=["complete", "truncated"])
+    def test_prefix_found_compares_a_file_of_its_page(self, truncated):
+        # GH-1525: a file that the probe of info() lists below the directory
+        # evicts its lookup and the listings that show it otherwise.
+        fs = self._make_fs()
+        objects = {"d/x": (1, '"x"')}
+        self._record_requests(
+            fs, responses=self._probing(self._store_responses(objects), truncated)
+        )
+        assert fs.info("s3://bucket/d/x").size == 1
+        assert fs.ls("s3://bucket/d", detail=True)[0]["size"] == 1
+        objects["d/x"] = (2, '"x2"')
+
+        fs.info("s3://bucket/d", refresh=True)
+        assert fs.info("s3://bucket/d/x").size == 2
+        assert fs.ls("s3://bucket/d", detail=True)[0]["size"] == 2
+
+    @pytest.mark.parametrize("truncated", [False, True], ids=["complete", "truncated"])
+    def test_prefix_found_compares_a_directory_of_its_page(self, truncated):
+        # GH-1525: a common prefix that the probe of info() lists below the
+        # directory must be in a recursive listing above.
+        fs = self._make_fs()
+        objects = {"d/old/y": (1, '"y"'), "top": (1, '"t"')}
+        self._record_requests(
+            fs, responses=self._probing(self._store_responses(objects), truncated)
+        )
+        assert fs.find("s3://bucket") == ["bucket/d/old/y", "bucket/top"]
+        del objects["d/old/y"]
+        objects["d/new/y"] = (1, '"y"')
+
+        fs.info("s3://bucket/d", refresh=True)
+        assert fs.find("s3://bucket") == ["bucket/d/new/y", "bucket/top"]
+
+    def test_prefix_found_on_a_truncated_page_evicts_recursive_listing_of_it(self):
+        # GH-1525: a file that a truncated page of the probe of info() lists
+        # must be in the recursive listing of the directory itself.
+        fs = self._make_fs()
+        objects = {"d/z": (1, '"z"')}
+        self._record_requests(fs, responses=self._probing(self._store_responses(objects), True))
+        assert fs.find("s3://bucket/d") == ["bucket/d/z"]
+        objects["d/a"] = (1, '"a"')
+
+        fs.info("s3://bucket/d", refresh=True)
+        assert fs.find("s3://bucket/d") == ["bucket/d/a", "bucket/d/z"]
+
+    def test_prefix_found_counted_without_entries_is_no_listing(self):
+        # GH-1525: a probe page that counts keys without naming them does
+        # not list the directory whole.
+        fs = self._make_fs()
+        objects = {"d/x": (1, '"x"')}
+        responses = self._store_responses(objects)
+        list_objects_v2 = responses["list_objects_v2"]
+
+        def counted(request):
+            if request.get("MaxKeys") == 1:
+                return {"KeyCount": 1}
+            return list_objects_v2(request)
+
+        responses["list_objects_v2"] = counted
+        requests = self._record_requests(fs, responses=responses)
+        assert fs.ls("s3://bucket/d") == ["bucket/d/x"]
+
+        fs.info("s3://bucket/d", refresh=True)
+        requests.clear()
+        assert fs.ls("s3://bucket/d") == ["bucket/d/x"]
+        assert requests == []
+
+    def test_prefix_found_counted_without_entries_evicts_recursive_listing_above(self):
+        # GH-1525: a probe page that counts keys without naming them still
+        # shows the directory, which a recursive listing above must show.
+        fs = self._make_fs()
+        objects = {"top": (1, '"t"')}
+        responses = self._store_responses(objects)
+        list_objects_v2 = responses["list_objects_v2"]
+
+        def counted(request):
+            if request.get("MaxKeys") == 1:
+                return {"KeyCount": 1}
+            return list_objects_v2(request)
+
+        responses["list_objects_v2"] = counted
+        self._record_requests(fs, responses=responses)
+        assert fs.find("s3://bucket") == ["bucket/top"]
+        objects["d/x"] = (1, '"x"')
+
+        fs.info("s3://bucket/d", refresh=True)
+        assert fs.find("s3://bucket") == ["bucket/d/x", "bucket/top"]
+
+    def test_prefix_found_on_a_complete_page_shows_deleted_keys(self):
+        # GH-1525: a complete page of the probe of info() lists the whole
+        # directory, so a recursive listing above that lists another key in
+        # it is stale, although the listed key agrees.
+        fs = self._make_fs()
+        objects = {"d/a": (1, '"a"'), "d/b": (1, '"b"')}
+        self._record_requests(fs, responses=self._store_responses(objects))
+        assert fs.find("s3://bucket") == ["bucket/d/a", "bucket/d/b"]
+        del objects["d/b"]
+
+        fs.info("s3://bucket/d", refresh=True)
+        assert fs.find("s3://bucket") == ["bucket/d/a"]
+
+    def test_prefix_found_on_a_truncated_page_keeps_entries_it_does_not_show(self):
+        # GH-1525: a truncated page of the probe of info() proves only what it
+        # shows, so a recursive listing above that agrees with it is kept,
+        # with the keys that the page does not show.
+        fs = self._make_fs()
+        objects = {"d/a": (1, '"a"'), "d/b": (1, '"b"')}
+        requests = self._record_requests(
+            fs, responses=self._probing(self._store_responses(objects), True)
+        )
+        assert fs.find("s3://bucket") == ["bucket/d/a", "bucket/d/b"]
+
+        fs.info("s3://bucket/d", refresh=True)
+        requests.clear()
+        assert fs.find("s3://bucket") == ["bucket/d/a", "bucket/d/b"]
+        assert requests == []
+
+    def test_prefix_found_empty_of_slash_key_evicts_listing(self):
+        # GH-1525: the directory of the key "/", which a listing names
+        # "bucket/", is found empty as other directories are.
+        fs = self._make_fs()
+        objects = {"/x": (1, '"x"'), "top": (1, '"t"')}
+        requests = self._record_requests(fs, responses=self._store_responses(objects))
+        assert fs.ls("s3://bucket") == ["bucket/", "bucket/top"]
+        del objects["/x"]
+
+        with pytest.raises(FileNotFoundError):
+            fs.info(S3Path("bucket", "/"), refresh=True)
+        requests.clear()
+        assert fs.ls("s3://bucket") == ["bucket/top"]
+        assert [name for name, _ in requests] == ["list_objects_v2"]
+
+    @pytest.mark.parametrize(
+        "page",
+        [
+            {"KeyCount": 0, "IsTruncated": True},
+            {"KeyCount": 0, "NextContinuationToken": "t"},
+        ],
+        ids=["truncated", "continuation_token"],
+    )
+    def test_prefix_found_empty_on_a_truncated_page_keeps_listings(self, page):
+        # GH-1525: a probe whose page is empty but truncated does not show
+        # the directory gone.
+        fs = self._make_fs()
+        objects = {"dir/x": (1, '"x"'), "top": (1, '"t"')}
+        responses = self._store_responses(objects)
+        list_objects_v2 = responses["list_objects_v2"]
+
+        def truncated_probe(request):
+            if request.get("MaxKeys") == 1 and "ContinuationToken" not in request:
+                return dict(page)
+            return list_objects_v2(request)
+
+        responses["list_objects_v2"] = truncated_probe
+        requests = self._record_requests(fs, responses=responses)
+        assert fs.ls("s3://bucket") == ["bucket/dir", "bucket/top"]
+
+        # The probe reads one page, whatever it answers.
+        fs.exists("s3://bucket/dir", refresh=True)
+        requests.clear()
+        assert fs.ls("s3://bucket") == ["bucket/dir", "bucket/top"]
+        assert requests == []
+
+    def test_listing_of_upload_prefix_evicts_parent_of_directory_bucket(self):
+        # GH-1525: in a directory bucket, a listing with the delimiter "/"
+        # that shows a directory below another one, also the prefix of an
+        # upload in progress, shows that one in the listing above it too.
+        fs = self._make_fs()
+        bucket = "bucket--usw2-az1--x-s3"
+        uploads = []
+        self._record_requests(
+            fs, exists=False, responses=self._store_responses({"top": (1, '"t"')}, uploads)
+        )
+        assert fs.ls(f"s3://{bucket}") == [f"{bucket}/top"]
+        uploads.append("dir/sub/part")
+
+        assert fs.ls(f"s3://{bucket}/dir", refresh=True) == [f"{bucket}/dir/sub"]
+        assert fs.info(f"s3://{bucket}/dir").type == S3ObjectType.S3_OBJECT_TYPE_DIRECTORY
+
+    def test_listing_without_upload_prefix_evicts_listing_below_of_directory_bucket(self):
+        # GH-1525: in a directory bucket, a listing with the delimiter "/"
+        # that no longer shows a directory, whose upload was aborted, shows
+        # that the cached listing of that directory is stale.
+        fs = self._make_fs()
+        bucket = "bucket--usw2-az1--x-s3"
+        uploads = ["p/d/e/part"]
+        requests = self._record_requests(
+            fs, exists=False, responses=self._store_responses({"p/f": (1, '"f"')}, uploads)
+        )
+        assert fs.ls(f"s3://{bucket}/p/d") == [f"{bucket}/p/d/e"]
+        uploads.clear()
+
+        assert fs.ls(f"s3://{bucket}/p", refresh=True) == [f"{bucket}/p/f"]
+        requests.clear()
+        with pytest.raises(FileNotFoundError):
+            fs.ls(f"s3://{bucket}/p/d")
+        assert [name for name, _ in requests][:1] == ["list_objects_v2"]
+
+    def test_prefix_found_with_a_key_evicts_recursive_listing_of_directory_bucket(self):
+        # GH-1525: in a directory bucket, a probe of info() that lists a key
+        # below the directory, not only the prefix of an upload, shows that a
+        # recursive listing above without it is stale.
+        fs = self._make_fs()
+        bucket = "bucket--usw2-az1--x-s3"
+        objects = {"top": (1, '"t"')}
+        self._record_requests(fs, exists=False, responses=self._store_responses(objects))
+        assert fs.find(f"s3://{bucket}") == [f"{bucket}/top"]
+        objects["d/x"] = (1, '"x"')
+
+        assert fs.info(f"s3://{bucket}/d", refresh=True).type == (
+            S3ObjectType.S3_OBJECT_TYPE_DIRECTORY
+        )
+        assert fs.find(f"s3://{bucket}") == [f"{bucket}/d/x", f"{bucket}/top"]
+
+    @pytest.mark.parametrize("with_parameters", [False, True], ids=["plain", "parameters"])
+    @pytest.mark.parametrize("key", ["dir/new", "dir/a"], ids=["created", "changed"])
+    def test_lookup_evicts_contradicted_listings(self, with_parameters, key):
+        # GH-1525: a lookup that finds a key that the cached listings do not
+        # list, or list with other values, evicts them. A result with lookup
+        # parameters is not used by a lookup without them.
+        fs = self._make_fs()
+        objects = {"dir/a": (1, '"a"')}
+        requests = self._record_requests(fs, responses=self._store_responses(objects))
+        fs.ls("s3://bucket/dir")
+        fs.find("s3://bucket")
+        objects[key] = (4, '"n"')
+        path = f"s3://bucket/{key}"
+        lookup_kwargs = self.LOOKUP_KWARGS if with_parameters else {}
+
+        assert fs.info(path, refresh=True, **lookup_kwargs).size == 4
+        requests.clear()
+        assert fs.info(path).size == 4
+        assert [name for name, _ in requests] == (["head_object"] if with_parameters else [])
+        assert fs.find("s3://bucket", detail=True)[f"bucket/{key}"]["size"] == 4
+        assert fs.ls("s3://bucket/dir", detail=True)[-1]["size"] == 4
+
+    def test_lookup_keeps_listings_that_agree(self):
+        fs = self._make_fs()
+        requests = self._record_requests(fs, responses=self._store_responses({"dir/a": (1, '"a"')}))
+        fs.ls("s3://bucket/dir")
+        fs.find("s3://bucket")
+
+        assert fs.info("s3://bucket/dir/a", refresh=True, **self.LOOKUP_KWARGS).size == 1
+        requests.clear()
+        assert fs.ls("s3://bucket/dir") == ["bucket/dir/a"]
+        assert fs.find("s3://bucket") == ["bucket/dir/a"]
+        assert requests == []
+
+    def test_lookup_evicts_lookup_of_another_version(self):
+        # GH-1525: two current lookups of the same size and ETag that name
+        # other versions describe other objects.
+        fs = self._make_fs()
+        fs.version_aware = True
+        current = ["v1"]
+        requests = self._record_requests(
+            fs,
+            responses={
+                "head_object": lambda request: {
+                    "ContentLength": 2,
+                    "ETag": '"e"',
+                    "VersionId": current[0],
+                }
+            },
+        )
+        assert fs.info("s3://bucket/key").version_id == "v1"
+        current[0] = "v2"
+
+        assert fs.info("s3://bucket/key", refresh=True, **self.LOOKUP_KWARGS).version_id == "v2"
+        requests.clear()
+        assert fs.info("s3://bucket/key").version_id == "v2"
+        assert [name for name, _ in requests] == ["head_object"]
+
+    def test_version_aware_lookup_with_parameters_pins_a_version(self):
+        # GH-1525: a version-aware lookup with lookup parameters looks the
+        # object up again when its cached result names no version to pin, as
+        # one without them does.
+        fs = self._make_fs()
+        fs.version_aware = True
+        versions = [None]
+
+        def head_object(request):
+            response = {"ContentLength": 2, "ETag": '"e"'}
+            if versions[0]:
+                response["VersionId"] = versions[0]
+            return response
+
+        requests = self._record_requests(fs, responses={"head_object": head_object})
+        owner = {"ExpectedBucketOwner": "111122223333"}
+        assert fs.metadata("s3://bucket/key", **owner).version_id is None
+        versions[0] = "v1"
+
+        assert fs.info("s3://bucket/key", **owner).version_id == "v1"
+        assert [name for name, _ in requests] == ["head_object", "head_object"]
+
+    def test_metadata_lookup_evicts_contradicted_listing(self):
+        # GH-1525: metadata() with only lookup parameters is a lookup, whose
+        # result the cache compares and keeps.
+        fs = self._make_fs()
+        objects = {"dir/a": (1, '"a"')}
+        requests = self._record_requests(fs, responses=self._store_responses(objects))
+        fs.ls("s3://bucket/dir")
+        objects["dir/a"] = (4, '"a2"')
+
+        assert fs.metadata("s3://bucket/dir/a").content_length == 4
+        requests.clear()
+        assert fs.info("s3://bucket/dir/a").size == 4
+        assert requests == []
+        assert fs.ls("s3://bucket/dir", detail=True)[0]["size"] == 4
+
+    def test_metadata_with_version_parameter_is_not_cached(self):
+        # GH-1525: a VersionId parameter names a version that the path does
+        # not name, so its result is not cached as the lookup of the version,
+        # which info() names with the version.
+        fs = self._make_fs()
+        self._record_requests(
+            fs,
+            responses={
+                "head_object": lambda request: {
+                    "ContentLength": 2,
+                    "ETag": '"e"',
+                    "VersionId": request.get("VersionId", "v2"),
+                }
+            },
+        )
+
+        assert fs.metadata("s3://bucket/key", VersionId="v1").version_id == "v1"
+        assert fs.info("s3://bucket/key?versionId=v1")["name"] == "bucket/key?versionId=v1"
+        assert fs.info("s3://bucket/key").version_id == "v2"
+
+    @pytest.mark.parametrize("version_aware", [False, True])
+    @pytest.mark.parametrize(("missing", "evicted"), [("v1", True), ("v0", False)])
+    def test_missing_version_evicts_current_entry_naming_it(self, version_aware, missing, evicted):
+        # GH-1525: a version found missing evicts the cached lookup of the
+        # object that names it as the current version.
+        fs = self._make_fs()
+        fs.version_aware = version_aware
+        current = ["v1"]
+
+        def head_object(request):
+            if request.get("VersionId", current[0]) != current[0]:
+                raise FileNotFoundError(request["Key"])
+            return {"ContentLength": 2, "ETag": '"e"', "VersionId": current[0]}
+
+        requests = self._record_requests(fs, responses={"head_object": head_object})
+        assert fs.info("s3://bucket/key").version_id == "v1"
+        # Another client deletes v1, and v2 becomes current.
+        current[0] = "v2"
+
+        assert not fs.exists(f"s3://bucket/key?versionId={missing}")
+        requests.clear()
+        assert fs.info("s3://bucket/key").version_id == ("v2" if evicted else "v1")
+        assert len(requests) == int(evicted)
+
+    def test_missing_version_keeps_other_lookups_with_parameters(self):
+        # GH-1525: a version found missing removes, of the results of a path
+        # with lookup parameters, only those that name it.
+        fs = self._make_fs()
+
+        def head_object(request):
+            response = {"ContentLength": 2, "ETag": '"e"'}
+            if "ExpectedBucketOwner" in request:
+                if request.get("VersionId", "v1") != "v1":
+                    raise FileNotFoundError(request["Key"])
+                response["VersionId"] = "v1"
+            elif request.get("VersionId"):
+                raise FileNotFoundError(request["Key"])
+            return response
+
+        requests = self._record_requests(fs, responses={"head_object": head_object})
+        path = "s3://bucket/key"
+        owner = {"ExpectedBucketOwner": "111122223333"}
+        payer = {"RequestPayer": "requester"}
+        assert fs.info(path, **owner).version_id == "v1"
+        assert fs.info(path, **payer).version_id is None
+
+        assert not fs.exists(f"{path}?versionId=v1")
+        requests.clear()
+        fs.info(path, **payer)
+        assert requests == []
+        fs.info(path, **owner)
+        assert [name for name, _ in requests] == ["head_object"]
+
+    @pytest.mark.parametrize(
+        ("own", "sent", "unlisted"),
+        [
+            # A listing does not check a customer-provided key, so a lookup
+            # that gives one is sent once, and then answered from its result,
+            # also without the parameters.
+            (
+                {"SSECustomerAlgorithm": "AES256", "SSECustomerKey": "k" * 32},
+                ["head_object"],
+                [],
+            ),
+            ({"RequestPayer": "requester"}, [], ["head_object"]),
+        ],
+        ids=["sse_c", "requester_pays"],
+    )
+    def test_lookup_with_filesystem_parameters_uses_cache(self, own, sent, unlisted):
+        # GH-1525: a lookup with the filesystem's own authorization
+        # parameters sends what one without them sends, so it uses the same
+        # cached results, also the listings where they check the parameters.
+        # Other values are cached apart, by all the parameters that the
+        # request carries.
+        fs = self._make_fs()
+        fs._core = fs.core.with_request_kwargs(own)
+        requests = self._record_requests(fs, responses=self._store_responses({"dir/a": (1, '"a"')}))
+        fs.ls("s3://bucket/dir")
+        requests.clear()
+
+        assert fs.exists("s3://bucket/dir/a", **own)
+        assert [name for name, _ in requests] == sent
+        assert fs.info("s3://bucket/dir/a", **own).size == 1
+        assert fs.info("s3://bucket/dir/a").size == 1
+        assert [name for name, _ in requests] == sent
+        # Without the listing, the lookup of the key answers if one was sent.
+        fs.invalidate_cache("s3://bucket/dir")
+        requests.clear()
+        assert fs.info("s3://bucket/dir/a").size == 1
+        assert [name for name, _ in requests] == unlisted
+        requests.clear()
+        other = {"ExpectedBucketOwner": "111122223333"}
+        fs.info("s3://bucket/dir/a", **other)
+        fs.info("s3://bucket/dir/a", **own, **other)
+        assert requests == [("head_object", {"Bucket": "bucket", "Key": "dir/a", **own, **other})]
+
+    def test_bucket_lookup_cached_by_expected_bucket_owner(self):
+        # GH-1525: HeadBucket sends only ExpectedBucketOwner, so the other
+        # lookup parameters do not send it again.
+        fs = self._make_fs()
+        requests = self._record_requests(fs, responses={"head_bucket": lambda request: {}})
+        fs.info("s3://bucket")
+
+        assert fs.info("s3://bucket", RequestPayer="requester").type == (
+            S3ObjectType.S3_OBJECT_TYPE_DIRECTORY
+        )
+        assert fs.exists("s3://bucket", **self.LOOKUP_KWARGS)
+        assert [name for name, _ in requests] == ["head_bucket", "head_bucket"]
+        assert requests[-1] == (
+            "head_bucket",
+            {"Bucket": "bucket", "ExpectedBucketOwner": "111122223333"},
+        )
+
+    def test_bucket_lookup_with_object_parameters_uses_bucket_listing(self):
+        # GH-1525: the parameters that HeadBucket does not send do not keep a
+        # bucket lookup from the cached bucket listing.
+        fs = self._make_fs()
+        requests = self._record_requests(
+            fs, responses={"list_buckets": lambda request: {"Buckets": [{"Name": "bucket"}]}}
+        )
+        fs.ls("")
+        requests.clear()
+
+        assert fs.info("s3://bucket", RequestPayer="requester")["name"] == "bucket"
+        assert fs.exists("s3://bucket", SSECustomerAlgorithm="AES256", SSECustomerKey="k" * 32)
+        assert requests == []
+
+    def test_exists_ignores_other_keywords_for_listings(self):
+        # GH-1525: exists() ignores keywords that are not request
+        # parameters on which the authorization depends, also in deciding
+        # whether the cached listings answer.
+        fs = self._make_fs()
+        fs.version_aware = True
+        requests = self._record_requests(fs, responses=self._store_responses({"dir/a": (1, '"a"')}))
+        fs.ls("s3://bucket/dir")
+        requests.clear()
+
+        assert fs.exists("s3://bucket/dir/a", SSECustomerKeyMd5="ignored")
+        assert requests == []
+
+    def test_bucket_lookup_with_owner_does_not_use_bucket_listing(self):
+        # GH-1525: ListBuckets does not check ExpectedBucketOwner, so a
+        # bucket lookup that gives it, even the filesystem's own, sends
+        # HeadBucket instead of answering from the bucket listing.
+        fs = self._make_fs()
+        owner = {"ExpectedBucketOwner": "111122223333"}
+        fs._core = fs.core.with_request_kwargs(owner)
+        requests = self._record_requests(
+            fs,
+            responses={
+                "list_buckets": lambda request: {"Buckets": [{"Name": "bucket"}]},
+                "head_bucket": lambda request: {},
+            },
+        )
+        fs.ls("")
+        requests.clear()
+
+        assert fs.exists("s3://bucket")
+        assert requests == []
+        assert fs.exists("s3://bucket", **owner)
+        assert requests == [("head_bucket", {"Bucket": "bucket", **owner})]
+        # Only the bucket listing cached again, which the lookup of the
+        # bucket does not remove.
+        fs.invalidate_cache("s3://bucket")
+        requests.clear()
+        assert fs.info("s3://bucket", **owner)["name"] == "bucket"
+        assert requests == [("head_bucket", {"Bucket": "bucket", **owner})]
+
+    @pytest.mark.parametrize(
+        ("change", "cached"),
+        [
+            ("write", False),
+            ("delete", False),
+            ("invalidate", False),
+            ("clear", False),
+            # An invalidation of another bucket.
+            ("other_bucket", True),
+        ],
+    )
+    def test_lookup_answered_before_an_eviction_is_not_cached(self, change, cached):
+        # GH-1525: a lookup whose request was answered before an
+        # invalidation of its bucket through the filesystem, such as a write,
+        # does not cache a result that may be stale.
+        fs = self._make_fs()
+        objects = {"dir/a": (1, '"a"')}
+        responses = self._store_responses(objects)
+        head_object = responses["head_object"]
+        requests = self._record_requests(fs, responses=responses)
+        path = "s3://bucket/dir/a"
+
+        def answered_then_changed(request):
+            response = head_object(request)
+            responses["head_object"] = head_object
+            if change == "write":
+                fs.pipe_file(path, b"aaaa")
+            elif change == "delete":
+                fs.rm(path)
+            elif change == "invalidate":
+                fs.invalidate_cache(path)
+            elif change == "clear":
+                fs.invalidate_cache()
+            else:
+                fs.invalidate_cache("s3://other/dir/a")
+            return response
+
+        responses["head_object"] = answered_then_changed
+        assert fs.info(path).size == 1
+        requests.clear()
+        fs.exists(path)
+        assert [name for name, _ in requests][:1] == ([] if cached else ["head_object"])
+
+    def test_listing_answered_before_an_eviction_is_not_cached(self):
+        fs = self._make_fs()
+        objects = {"dir/a": (1, '"a"')}
+        responses = self._store_responses(objects)
+        list_objects_v2 = responses["list_objects_v2"]
+        requests = self._record_requests(fs, responses=responses)
+
+        def answered_then_written(request):
+            responses["list_objects_v2"] = list_objects_v2
+            response = list_objects_v2(request)
+            fs.pipe_file("s3://bucket/dir/b", b"b")
+            return response
+
+        responses["list_objects_v2"] = answered_then_written
+        assert fs.ls("s3://bucket/dir") == ["bucket/dir/a"]
+        requests.clear()
+        fs.ls("s3://bucket/dir")
+        assert [name for name, _ in requests] == ["list_objects_v2"]
+
+    @pytest.mark.parametrize("with_params", [False, True], ids=["plain", "with_params"])
+    def test_lookup_interrupted_after_its_store_is_not_cached(self, with_params):
+        # GH-1525: a lookup whose bucket is invalidated between its check and
+        # its store, as by a write of another thread to another key, is
+        # removed again even if an interrupt follows the store.
+        fs = self._make_fs()
+        lookup_kwargs = self.LOOKUP_KWARGS if with_params else {}
+        path = "s3://bucket/dir/a"
+
+        class InterruptingDirCache(DirCache):
+            armed = False
+
+            def __setitem__(self, key, value):
+                armed, self.armed = self.armed, False
+                if armed:
+                    fs.invalidate_cache("s3://bucket/dir/other")
+                super().__setitem__(key, value)
+                if armed:
+                    raise KeyboardInterrupt
+
+        cache = InterruptingDirCache()
+        fs.dircache = cache
+
+        requests = self._record_requests(
+            fs, responses={"head_object": lambda request: {"ContentLength": 2, "ETag": '"e"'}}
+        )
+        cache.armed = True
+        with pytest.raises(KeyboardInterrupt):
+            fs.info(path, **lookup_kwargs)
+        requests.clear()
+        fs.info(path, **lookup_kwargs)
+        assert [name for name, _ in requests] == ["head_object"]
+
+    def test_result_answered_before_an_eviction_leaves_fresh_answers(self):
+        # GH-1525: a listing whose request was answered before a write is
+        # not cached, and the lookup of the written object answers as it is
+        # now, whether or not the stale listing evicted it.
+        fs = self._make_fs()
+        objects = {"dir/a": (1, '"a"')}
+        responses = self._store_responses(objects)
+        list_objects_v2 = responses["list_objects_v2"]
+        requests = self._record_requests(fs, responses=responses)
+
+        def answered_then_written(request):
+            responses["list_objects_v2"] = list_objects_v2
+            response = list_objects_v2(request)
+            fs.pipe_file("s3://bucket/dir/a", b"aaaa")
+            objects["dir/a"] = (4, '"a2"')
+            assert fs.info("s3://bucket/dir/a").size == 4
+            return response
+
+        responses["list_objects_v2"] = answered_then_written
+        assert fs.ls("s3://bucket/dir", detail=True)[0]["size"] == 1
+        assert fs.info("s3://bucket/dir/a").size == 4
+        requests.clear()
+        assert fs.ls("s3://bucket/dir", detail=True)[0]["size"] == 4
+        assert [name for name, _ in requests] == ["list_objects_v2"]
+
+    def test_refresh_answered_before_an_eviction_still_evicts_stale_entries(self):
+        # GH-1525: a refreshed listing that is not cached, because another
+        # key of its bucket was written meanwhile, still evicts the cached
+        # listing that it contradicts.
+        fs = self._make_fs()
+        objects = {"dir/a": (1, '"a"')}
+        responses = self._store_responses(objects)
+        list_objects_v2 = responses["list_objects_v2"]
+        requests = self._record_requests(fs, responses=responses)
+        assert fs.ls("s3://bucket/dir", detail=True)[0]["size"] == 1
+        objects["dir/a"] = (4, '"a2"')
+
+        def answered_then_written(request):
+            responses["list_objects_v2"] = list_objects_v2
+            response = list_objects_v2(request)
+            fs.pipe_file("s3://bucket/other/key", b"o")
+            return response
+
+        responses["list_objects_v2"] = answered_then_written
+        assert fs.ls("s3://bucket/dir", refresh=True, detail=True)[0]["size"] == 4
+        requests.clear()
+        assert fs.ls("s3://bucket/dir", detail=True)[0]["size"] == 4
+        assert [name for name, _ in requests] == ["list_objects_v2"]
+
+    def test_bucket_listing_answered_before_a_bucket_deletion_is_not_cached(self):
+        # GH-1525: a bucket listing answered before the filesystem deletes a
+        # bucket is not cached.
+        fs = self._make_fs()
+        fs.allow_bucket_deletion = True
+        buckets = ["bucket", "gone"]
+        answers = []
+
+        def list_buckets(request):
+            listed = {"Buckets": [{"Name": b} for b in buckets]}
+            if not answers:
+                answers.append(listed)
+                fs.rmdir("s3://gone")
+                buckets.remove("gone")
+            return listed
+
+        requests = self._record_requests(fs, responses={"list_buckets": list_buckets})
+        assert fs.ls("") == ["bucket", "gone"]
+        requests.clear()
+        assert fs.ls("") == ["bucket"]
+        assert [name for name, _ in requests] == ["list_buckets"]
+
+    # The access point ARNs of a bucket name, with a key below them.
+    ACCESS_POINT_ARNS = pytest.mark.parametrize(
+        ("arn", "key"),
+        [
+            ("arn:aws:s3:us-east-1:111122223333:accesspoint/myap", "dir/k"),
+            ("arn:aws:s3:us-east-1:111122223333:accesspoint:myap", "logs/accesspoint/k"),
+            ("arn:aws:s3-outposts:us-east-1:111122223333:outpost/op-1/accesspoint/myap", "k"),
+            ("arn:aws:s3-outposts:us-east-1:111122223333:outpost/op-1/accesspoint:myap", "k"),
+            ("arn:aws:s3-object-lambda:us-east-1:111122223333:accesspoint/myol", "dir/k"),
+        ],
+        ids=["slash", "colon", "outposts", "outposts_colon", "object_lambda"],
+    )
+
+    @ACCESS_POINT_ARNS
+    def test_access_point_arn_lookup_answered_before_an_invalidation_is_not_cached(self, arn, key):
+        # GH-1525: the bucket of an access point ARN, which contains the name
+        # of the access point, is the one that an invalidation of its path
+        # invalidates.
+        fs = self._make_fs()
+        path = S3Path(arn, key)
+        answers = []
+
+        def head_object(request):
+            if not answers:
+                answers.append(request)
+                fs.invalidate_cache(f"s3://{arn}/{key}")
+            return {"ContentLength": 2, "ETag": '"e"'}
+
+        requests = self._record_requests(fs, responses={"head_object": head_object})
+        fs.info(path)
+        requests.clear()
+        fs.info(path)
+        assert [name for name, _ in requests] == ["head_object"]
+        requests.clear()
+        fs.info(path)
+        assert requests == []
+        fs._listing_cache.evict_bucket(arn)
+        requests.clear()
+        fs.info(path)
+        assert [name for name, _ in requests] == ["head_object"]
+
+    @ACCESS_POINT_ARNS
+    def test_invalidation_below_access_point_arn_keeps_its_bucket_lookup(self, arn, key):
+        # GH-1525: an invalidation of a path below an access point ARN keeps
+        # the cached lookup of the access point, as for a bucket.
+        fs = self._make_fs()
+        requests = self._record_requests(fs, responses={"head_bucket": lambda request: {}})
+        fs.info(S3Path(arn))
+        requests.clear()
+
+        fs.invalidate_cache(f"s3://{arn}/{key}")
+        fs.info(S3Path(arn))
+        assert requests == []
 
     def test_rmdir_deletes_bucket(self):
         fs = self._make_fs()
@@ -3568,65 +4696,132 @@ class TestS3FileSystem:
 
     @pytest.mark.parametrize(
         "call",
-        [
-            pytest.param(lambda fs, p, local: fs.rm_file(p("bucket/key")), id="rm_file"),
-            pytest.param(lambda fs, p, local: fs.rm(p("bucket/key")), id="rm"),
-            pytest.param(lambda fs, p, local: fs.rm([p("bucket/key")]), id="rm-list"),
-            pytest.param(lambda fs, p, local: fs.touch(p("bucket/new")), id="touch"),
-            pytest.param(lambda fs, p, local: fs.mv(p("bucket/key"), p("bucket/new")), id="mv"),
-            pytest.param(lambda fs, p, local: fs.copy(p("bucket/key"), p("bucket/new")), id="copy"),
-            pytest.param(
-                lambda fs, p, local: fs.copy([p("bucket/key")], [p("bucket/new")]),
-                id="copy-list",
-            ),
-            pytest.param(
-                lambda fs, p, local: fs.cp_file(p("bucket/key"), p("bucket/new")), id="cp_file"
-            ),
-            pytest.param(lambda fs, p, local: fs.pipe(p("bucket/new"), b"x"), id="pipe"),
-            pytest.param(lambda fs, p, local: fs.cat_file(p("bucket/key")), id="cat_file"),
-            pytest.param(lambda fs, p, local: fs.glob(p("bucket/dir/*")), id="glob"),
-            pytest.param(
-                lambda fs, p, local: fs.put_file(p(f"{local}/src"), p("bucket/new")),
-                id="put_file",
-            ),
-            pytest.param(lambda fs, p, local: fs.put(p(f"{local}/src"), p("bucket/new")), id="put"),
-            # GH-1482: the paths of a tuple are converted as those of a list.
-            pytest.param(
-                lambda fs, p, local: fs.rm((p("bucket/key"), p("bucket/dir/a"))), id="rm-tuple"
-            ),
-            pytest.param(lambda fs, p, local: fs.get(p("bucket/key"), p(f"{local}/dst")), id="get"),
-            pytest.param(lambda fs, p, local: fs.sign(p("bucket/key")), id="sign"),
-            pytest.param(lambda fs, p, local: fs.metadata(p("bucket/key")), id="metadata"),
-            pytest.param(lambda fs, p, local: fs.setxattr(p("bucket/key"), m="2"), id="setxattr"),
-            pytest.param(lambda fs, p, local: fs.get_tags(p("bucket/key")), id="get_tags"),
-            pytest.param(
-                lambda fs, p, local: fs.put_tags(p("bucket/key"), {"a": "2"}), id="put_tags"
-            ),
-            pytest.param(lambda fs, p, local: fs.chmod(p("bucket/key"), "private"), id="chmod"),
-            pytest.param(
-                lambda fs, p, local: [vars(u) for u in fs.list_multipart_uploads(p("bucket/dir"))],
-                id="list_multipart_uploads",
-            ),
-            pytest.param(
-                lambda fs, p, local: [vars(v) for v in fs.object_version_info(p("bucket/key"))],
-                id="object_version_info",
-            ),
-            pytest.param(
-                lambda fs, p, local: fs.unstrip_protocol(p("bucket/key")), id="unstrip_protocol"
-            ),
-            pytest.param(lambda fs, p, local: fs.tree(p("bucket/dir")), id="tree"),
-            pytest.param(
-                lambda fs, p, local: fs.get_mapper(p("bucket/dir"), check=True).root,
-                id="get_mapper",
-            ),
-        ],
+        PATH_CALLS,
     )
     def test_path_like_paths(self, monkeypatch, tmp_path, call):
         # GH-1380: an os.PathLike path is used as its string.
+        outcomes = self._path_call_outcomes(monkeypatch, tmp_path, call, (str, OpaquePath))
+        # Each call either sends a request or returns a value.
+        assert outcomes[0][0] is not None or outcomes[0][1]
+        assert outcomes[1] == outcomes[0]
+
+    @pytest.mark.parametrize("call", PATH_CALLS)
+    def test_chained_protocol_paths(self, request, monkeypatch, tmp_path, call):
+        # GH-1491: a path with the "s3::" protocol of fsspec's chained URLs
+        # names what the "s3://" path names, in every method. The methods
+        # that parsed the path as given raised ValueError for it.
+        outcomes = self._path_call_outcomes(monkeypatch, tmp_path, call, (s3_uri, chained_s3_uri))
+        if request.node.callspec.id == "tree":
+            # tree() names its root by the path as given.
+            root, _, rest = outcomes[1][0].partition("\n")
+            assert root == "s3::bucket/dir"
+            outcomes[1] = (f"s3://bucket/dir\n{rest}", *outcomes[1][1:])
+        assert outcomes[1] == outcomes[0]
+
+    @pytest.mark.parametrize(
+        "call",
+        [
+            pytest.param(lambda fs, dst: fs.copy("s3://bucket/key", dst), id="copy"),
+            pytest.param(lambda fs, dst: fs.mv("s3://bucket/key", dst), id="mv"),
+            pytest.param(lambda fs, dst: fs.cp_file("s3://bucket/key", dst), id="cp_file"),
+            pytest.param(lambda fs, dst: fs.pipe_file(dst, b"x"), id="pipe_file"),
+        ],
+    )
+    @pytest.mark.parametrize("dst", ["s3://s3a://bucket/new", "s3::s3://bucket/new"])
+    def test_doubled_protocol_destination(self, call, dst):
+        # GH-1491: a destination that starts with two protocols writes
+        # nothing, also after a valid source; the methods that removed one
+        # protocol before parsing the other wrote "bucket/new".
+        fs = S3FileSystem(
+            key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
+        )
+        store, requests = serve_s3_keys(fs, {"key"})
+        with pytest.raises(ValueError, match="Invalid S3 path format"):
+            call(fs, dst)
+        assert sorted(store) == ["key"]
+        assert [name for name, _ in requests if name != "head_object"] == []
+
+    def test_mapper_of_chained_root(self):
+        # GH-1491: fsspec joins the root of a store with its keys, so the
+        # root "s3::" named the keys "/bucket/key", which raised ValueError.
+        fs = S3FileSystem(
+            key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
+        )
+        _, requests = serve_s3_keys(fs, {"key"})
+        fs.get_mapper("s3::")["bucket/key"]
+        assert [(name, r["Bucket"], r["Key"], "VersionId" in r) for name, r in requests] == [
+            ("get_object", "bucket", "key", False)
+        ]
+
+    @pytest.mark.parametrize("protocol", [("other", "s3", "s3a"), "s3a"])
+    def test_mapper_of_relative_root_in_subclass(self, monkeypatch, protocol):
+        # A root that does not start with a "::" protocol of the class is
+        # passed as it is, also when the class has other protocols: its check
+        # touches the root as given, where a protocol added by fsspec would
+        # not parse.
+        monkeypatch.setattr(uuid, "uuid4", lambda: uuid.UUID(int=0))
+
+        class Filesystem(S3FileSystem):
+            pass
+
+        Filesystem.protocol = protocol
+
+        fs = Filesystem(
+            key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
+        )
+        _, requests = serve_s3_keys(fs, {"dir/a", "key"})
+        assert fs.get_mapper("bucket/dir", check=True).root == "bucket/dir"
+        assert ("put_object", f"dir/{uuid.UUID(int=0).hex}", None) in s3_request_targets(requests)
+        # A root with the first protocol of the class, chained, reads its keys.
+        first = protocol if isinstance(protocol, str) else protocol[0]
+        requests.clear()
+        fs.get_mapper(f"{first}::")["bucket/key"]
+        assert [(name, r["Bucket"], r["Key"], "VersionId" in r) for name, r in requests] == [
+            ("get_object", "bucket", "key", False)
+        ]
+
+    def test_parent_of_subclass_root_marker(self):
+        # GH-1491: as fsspec, the parent is joined to the root marker once.
+        class Filesystem(S3FileSystem):
+            root_marker = "/"
+
+        assert Filesystem._parent("/bucket/a/key") == "/bucket/a"
+        assert Filesystem._parent(Filesystem._parent("/bucket/a/key")) == "/bucket"
+
+    @pytest.mark.parametrize("call", [c for c in PATH_CALLS if c.id != "unstrip_protocol"])
+    def test_doubled_protocol_paths(self, monkeypatch, tmp_path, call):
+        # GH-1491: one protocol is removed, and a path that starts with
+        # another one names no bucket. The methods that removed the protocol
+        # before parsing removed both, and wrote to "bucket/new".
+        local = tmp_path / "local"
+        local.mkdir()
+        (local / "src").write_bytes(b"a")
+        fs = S3FileSystem(
+            key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
+        )
+        store, requests = serve_s3_keys(fs, {"key", "dir/a"})
+        before = sorted(store)
+        with pytest.raises(ValueError, match="Invalid S3 path format s3://s3://bucket/"):
+            call(fs, doubled_s3_uri, local)
+        assert (requests, sorted(store), [f.name for f in local.iterdir()]) == ([], before, ["src"])
+
+    def _path_call_outcomes(self, monkeypatch, tmp_path, call, converters):
+        """Run a call of ``PATH_CALLS`` with each converter of its paths, on a fresh store.
+
+        Args:
+            monkeypatch: The pytest fixture.
+            tmp_path: The local directory of the calls.
+            call: The call.
+            converters: The converters of the paths.
+
+        Returns:
+            The result, the requests, the keys of the store and the local
+            files of each call.
+        """
         # The check of get_mapper() writes a key named by uuid4().
         monkeypatch.setattr(uuid, "uuid4", lambda: uuid.UUID(int=0))
         outcomes = []
-        for convert in (str, OpaquePath):
+        for convert in converters:
             local = tmp_path / convert.__name__
             local.mkdir()
             (local / "src").write_bytes(b"a")
@@ -3637,9 +4832,7 @@ class TestS3FileSystem:
             result = call(fs, convert, local)
             files = sorted(f.relative_to(local).as_posix() for f in local.rglob("*"))
             outcomes.append((result, sorted(map(repr, requests)), sorted(store), files))
-        # Each call either sends a request or returns a value.
-        assert outcomes[0][0] is not None or outcomes[0][1]
-        assert outcomes[1] == outcomes[0]
+        return outcomes
 
     @pytest.mark.parametrize(
         ("call", "expected"),
@@ -4028,8 +5221,33 @@ class TestS3FileSystem:
                 ("complete_multipart_upload", None),
             ]
 
+    def test_pipe_file_buffered_block_size(self):
+        # GH-1592: the block size of the call is that of the file that
+        # uploads larger data, not the default of the filesystem. Data larger
+        # than the block size but not than the default is uploaded in parts.
+        fs = S3FileSystem(
+            key="dummy",
+            secret="dummy",
+            region_name="us-east-1",
+            default_block_size=2 * S3Core.MULTIPART_UPLOAD_MIN_PART_SIZE,
+            skip_instance_cache=True,
+        )
+        _, requests = serve_s3_keys(fs, set())
+
+        fs.pipe_file(
+            "s3://bucket/key",
+            b"x" * (S3Core.MULTIPART_UPLOAD_MIN_PART_SIZE + 1),
+            block_size=S3Core.MULTIPART_UPLOAD_MIN_PART_SIZE,
+        )
+
+        assert [n for n, _ in requests] == [
+            "create_multipart_upload",
+            "upload_part",
+            "complete_multipart_upload",
+        ]
+
     def test_put_file_open_parameters(self, tmp_path):
-        # GH-969: the open() parameters of put_file() go to open(), and the
+        # GH-969: the open() parameters of put_file() go to the file, and the
         # other parameters, also in s3_additional_kwargs, to S3.
         fs = S3FileSystem(
             key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
@@ -4039,7 +5257,7 @@ class TestS3FileSystem:
         block_size = fs.core.MULTIPART_UPLOAD_MIN_PART_SIZE
 
         with (
-            mock.patch.object(fs, "open", wraps=fs.open) as open_,
+            mock.patch.object(fs, "_open_path", wraps=fs._open_path) as open_,
             Stubber(fs.core.client) as stubber,
         ):
             stubber.add_response(
@@ -4070,7 +5288,7 @@ class TestS3FileSystem:
 
         assert open_.call_args_list == [
             mock.call(
-                "s3://bucket/key",
+                S3Path("bucket", "key"),
                 "wb",
                 block_size=block_size,
                 max_workers=2,
@@ -4078,7 +5296,7 @@ class TestS3FileSystem:
             ),
             # Without them, the file gets the defaults of the filesystem.
             mock.call(
-                "s3://bucket/key",
+                S3Path("bucket", "key"),
                 "wb",
                 block_size=fs.default_block_size,
                 max_workers=fs.max_workers,
@@ -4203,10 +5421,10 @@ class TestS3FileSystem:
         lpath = tmp_path / "data"
         lpath.write_bytes(b"a")
 
-        with mock.patch.object(fs, "open", wraps=fs.open) as open_:
+        with mock.patch.object(fs, "_open_path", wraps=fs._open_path) as open_:
             fs.put_file(str(lpath), "s3://bucket/key", mode=mode)
 
-        assert open_.call_args.args == ("s3://bucket/key", open_mode)
+        assert open_.call_args.args == (S3Path("bucket", "key"), open_mode)
         ((name, request),) = requests
         assert name == "put_object"
         assert "mode" not in request
@@ -4311,7 +5529,7 @@ class TestS3FileSystem:
         # as an exclusive write whose object was created since the file was
         # opened, raises its error and closes the file, whose exit returns
         # quietly. The exit used to commit again and raise
-        # S3MultipartStateError over the error of the commit.
+        # S3WriteStateError over the error of the commit.
         fs, objects, _ = self._make_storing_fs()
 
         def write():
@@ -4494,6 +5712,270 @@ class TestS3FileSystem:
             c.kwargs for c in fs.core.call.call_args_list if c.args[0] is fs.core.client.copy_object
         ]
         assert [c["MetadataDirective"] for c in copies] == ["REPLACE"]
+
+    @pytest.mark.parametrize(
+        ("after_copy", "error", "expected"),
+        [
+            (None, None, {"dst": '"copied"'}),
+            # Another client replaces the source after its copy: it is kept.
+            ("replace", "PreconditionFailed", {"src": '"new"', "dst": '"copied"'}),
+            # Another client deletes the source after its copy: it is gone, as
+            # the move wanted.
+            ("delete", None, {"dst": '"copied"'}),
+        ],
+        ids=["unchanged", "replaced", "deleted"],
+    )
+    def test_mv_deletes_only_the_copied_source(self, after_copy, error, expected):
+        # GH-1521: the source is copied on the ETag of its lookup and deleted
+        # only if it still has it. A replacement used to be deleted.
+        fs = self._make_fs()
+        objects, requests = serve_s3_objects(fs, {"src": '"old"'}, after_copy)
+        if error:
+            with pytest.raises(OSError, match=f"bucket/src \\({error}"):
+                fs.mv("s3://bucket/src", "s3://bucket/dst")
+        else:
+            fs.mv("s3://bucket/src", "s3://bucket/dst")
+        assert objects == expected
+        sent = dict(requests)
+        assert sent["copy_object"]["CopySourceIfMatch"] == '"old"'
+        assert sent["delete_objects"]["Delete"]["Objects"] == [{"Key": "src", "ETag": '"old"'}]
+
+    def test_mv_copies_again_after_a_stale_etag(self):
+        # GH-1521: a cached ETag that another client made stale fails the
+        # conditional copy; the source is looked up again and copied once
+        # more, and deleted on its current ETag.
+        fs = self._make_fs()
+        objects, requests = serve_s3_objects(fs, {"src": '"old"'})
+        fs.ls("s3://bucket/")
+        objects["src"] = '"new"'
+        requests.clear()
+
+        fs.mv("s3://bucket/src", "s3://bucket/dst")
+        assert objects == {"dst": '"copied"'}
+        assert [
+            (name, request.get("CopySourceIfMatch") or request.get("Delete"))
+            for name, request in requests
+        ] == [
+            ("copy_object", '"old"'),
+            ("head_object", None),
+            ("copy_object", '"new"'),
+            (
+                "delete_objects",
+                {"Objects": [{"Key": "src", "ETag": '"new"'}], "Quiet": True},
+            ),
+        ]
+
+    def test_mv_multipart_copy_again_after_a_stale_etag(self):
+        # GH-1521: the HeadObject of a multipart copy fails on a stale cached
+        # ETag before anything is written; the source is looked up again,
+        # copied in parts on its current ETag, and deleted on it.
+        fs = self._make_fs()
+        objects, requests = serve_s3_objects(
+            fs, {"src": '"old"'}, size=S3Core.MULTIPART_UPLOAD_MAX_PART_SIZE + 1
+        )
+        fs.ls("s3://bucket/")
+        objects["src"] = '"new"'
+        requests.clear()
+
+        fs.mv(
+            "s3://bucket/src",
+            "s3://bucket/dst",
+            MetadataDirective="REPLACE",
+            TaggingDirective="REPLACE",
+            AnnotationDirective="EXCLUDE",
+        )
+        assert objects == {"dst": '"copied"'}
+        assert [
+            (name, request.get("IfMatch") or request.get("CopySourceIfMatch"))
+            for name, request in requests
+            if name != "delete_objects"
+        ] == [
+            ("head_object", '"old"'),
+            ("head_object", None),
+            ("head_object", '"new"'),
+            ("create_multipart_upload", None),
+            ("upload_part_copy", '"new"'),
+            ("upload_part_copy", '"new"'),
+            ("complete_multipart_upload", None),
+        ]
+        deletes = [r["Delete"]["Objects"] for name, r in requests if name == "delete_objects"]
+        assert deletes == [[{"Key": "src", "ETag": '"new"'}]]
+
+    def test_lookup_stopped_during_head_sends_no_listing(self):
+        # GH-1521: a lookup whose HeadObject finds no object does not list the
+        # keys below the path once an enclosing stop scope has stopped.
+        fs = self._make_fs()
+        _, requests = serve_s3_objects(fs, {})
+        stop = threading.Event()
+        head = fs.core.client.head_object
+
+        def head_object(**request):
+            stop.set()
+            return head(**request)
+
+        fs.core.client.head_object = head_object
+        with stop_retries_on(stop), pytest.raises(CancelledError):
+            fs.info("s3://bucket/missing")
+        assert [name for name, _ in requests] == ["head_object"]
+
+    def test_mv_source_replaced_during_the_retry(self):
+        # GH-1521: a source replaced again after it was looked up once more
+        # fails the move, and its cached entry is invalidated, so that the
+        # next lookup sends a request.
+        fs = self._make_fs()
+        objects, requests = serve_s3_objects(fs, {"src": '"old"'})
+        fs.ls("s3://bucket/")
+        objects["src"] = '"new"'
+        head = fs.core.client.head_object
+
+        def head_object(**request):
+            response = head(**request)
+            # Another client replaces the source after the lookup.
+            objects["src"] = '"newer"'
+            return response
+
+        fs.core.client.head_object = head_object
+        with pytest.raises(OSError):  # noqa: PT011
+            fs.mv("s3://bucket/src", "s3://bucket/dst")
+        assert objects == {"src": '"newer"'}
+        requests.clear()
+        assert fs.info("s3://bucket/src")["etag"] == '"newer"'
+        assert [name for name, _ in requests] == ["head_object"]
+
+    @pytest.mark.parametrize("prefix", [True, False], ids=["key-prefix", "gone"])
+    def test_mv_source_gone_during_the_retry(self, prefix):
+        # GH-1521: a source that is no object with an ETag when it is looked
+        # up again fails the move without another copy: a key prefix that
+        # replaced it with the 412 of its copy, and a deleted one with
+        # FileNotFoundError.
+        fs = self._make_fs()
+        objects, requests = serve_s3_objects(fs, {"src": '"old"'})
+        fs.ls("s3://bucket/")
+        objects["src"] = '"new"'
+        head = fs.core.client.head_object
+
+        def head_object(**request):
+            # Another client deletes the object, or replaces it with keys
+            # below it.
+            objects.pop("src", None)
+            if prefix:
+                objects["src/child"] = '"child"'
+            return head(**request)
+
+        fs.core.client.head_object = head_object
+        with pytest.raises(OSError) as exc_info:  # noqa: PT011
+            fs.mv("s3://bucket/src", "s3://bucket/dst")
+        if prefix:
+            assert S3ClientError.is_copy_source_precondition_failed(exc_info.value)
+        else:
+            assert type(exc_info.value) is FileNotFoundError
+        assert [name for name, _ in requests].count("copy_object") == 1
+        assert "dst" not in objects
+
+    def test_mv_stopped_after_a_stale_etag_invalidates_the_source(self):
+        # GH-1521: the cached entry whose ETag failed the copy is invalidated
+        # also when a stop ends the move before the source is looked up again.
+        fs = self._make_fs()
+        # The source is listed in a directory that the copy does not write.
+        objects, requests = serve_s3_objects(fs, {"a/src": '"old"'})
+        fs.ls("s3://bucket/a/")
+        objects["a/src"] = '"new"'
+        stop = threading.Event()
+        copy = fs.core.client.copy_object
+
+        def copy_object(**request):
+            stop.set()
+            return copy(**request)
+
+        fs.core.client.copy_object = copy_object
+        with stop_retries_on(stop), pytest.raises(CancelledError):
+            fs.mv("s3://bucket/a/src", "s3://bucket/b/dst")
+        requests.clear()
+        assert fs.info("s3://bucket/a/src")["etag"] == '"new"'
+        assert [name for name, _ in requests] == ["head_object"]
+
+    def test_cp_file_stopped_during_the_lookup_of_a_grown_source(self):
+        # GH-1521: a stop during the lookup that follows an InvalidRequest of
+        # CopyObject is raised, not replaced by that error.
+        fs = self._make_fs()
+        objects, requests = serve_s3_objects(fs, {"src": '"e"'})
+        stop = threading.Event()
+        head = fs.core.client.head_object
+        heads = []
+
+        def head_object(**request):
+            heads.append(request)
+            if len(heads) == 2:
+                # The lookup after the InvalidRequest finds no object.
+                stop.set()
+                objects.pop("src", None)
+            return head(**request)
+
+        def copy_object(**request):
+            raise s3_client_error("InvalidRequest", 400)
+
+        fs.core.client.head_object = head_object
+        fs.core.client.copy_object = copy_object
+        with stop_retries_on(stop), pytest.raises(CancelledError):
+            fs.cp_file("s3://bucket/src", "s3://bucket/dst")
+        assert "list_objects_v2" not in [name for name, _ in requests]
+
+    def test_mv_destination_condition_is_not_retried(self):
+        # GH-1521: a 412 of a condition on the destination fails the move
+        # without another lookup of the source or another copy.
+        fs = self._make_fs()
+        objects, requests = serve_s3_objects(fs, {"src": '"old"', "dst": '"other"'})
+        with pytest.raises(FileExistsError):
+            fs.mv("s3://bucket/src", "s3://bucket/dst", IfNoneMatch="*")
+        assert objects == {"src": '"old"', "dst": '"other"'}
+        names = [name for name, _ in requests]
+        assert names[names.index("copy_object") :] == ["copy_object"]
+
+    @pytest.mark.parametrize(
+        ("path1", "kwargs", "copy_condition", "delete"),
+        [
+            # A CopySourceIfMatch of the caller is sent as given, in one copy,
+            # and is the ETag that the source is deleted on, not that of the
+            # stale lookup.
+            (
+                "s3://bucket/src",
+                {"CopySourceIfMatch": '"new"'},
+                {"CopySourceIfMatch": '"new"'},
+                {"Key": "src", "ETag": '"new"'},
+            ),
+            # CopySourceIfMatch would override CopySourceIfUnmodifiedSince, so
+            # none is added; the source is deleted on the ETag of a lookup
+            # that does not use the stale cache.
+            (
+                "s3://bucket/src",
+                {"CopySourceIfUnmodifiedSince": datetime(2030, 1, 1, tzinfo=UTC)},
+                {"CopySourceIfUnmodifiedSince": datetime(2030, 1, 1, tzinfo=UTC)},
+                {"Key": "src", "ETag": '"new"'},
+            ),
+            # A version is deleted by its ID, which S3 does not combine with
+            # an ETag.
+            (
+                "s3://bucket/src?versionId=v1",
+                {},
+                {},
+                {"Key": "src", "VersionId": "v1"},
+            ),
+        ],
+        ids=["caller-if-match", "caller-if-unmodified-since", "version"],
+    )
+    def test_mv_source_conditions(self, path1, kwargs, copy_condition, delete):
+        # GH-1521: the cache holds an ETag that another client made stale.
+        fs = self._make_fs()
+        objects, requests = serve_s3_objects(fs, {"src": '"old"'})
+        fs.ls("s3://bucket/")
+        objects["src"] = '"new"'
+        fs.mv(path1, "s3://bucket/dst", **kwargs)
+        assert [
+            {k: v for k, v in request.items() if k.startswith("CopySourceIf")}
+            for name, request in requests
+            if name == "copy_object"
+        ] == [copy_condition]
+        assert dict(requests)["delete_objects"]["Delete"]["Objects"] == [delete]
 
     @pytest.mark.parametrize(
         ("keys", "path1", "path2", "expected"),
@@ -5298,7 +6780,7 @@ class TestS3FileSystem:
         failed = threading.Event()
         succeeded = []
 
-        def copy_file(path1, path2, **kwargs):
+        def copy_file(path1, path2, match_source, **kwargs):
             both.wait()
             if path1 == "s3://bucket/src/0":
                 failed.set()
@@ -5308,7 +6790,7 @@ class TestS3FileSystem:
             with pytest.raises(CancelledError):
                 poll_until(lambda: raise_if_stopped("end") or False, "the batch did not stop")
             succeeded.append(path1)
-            return True
+            return S3Path.of(path1), None
 
         fs._copy_file = copy_file
         with pytest.raises(PermissionError):
@@ -6261,7 +7743,7 @@ class TestS3FileSystem:
         fs.core.upload_part_copy = upload_part_copy
         try:
             with (
-                mock.patch.object(_S3WriteSession, "abort", side_effect=KeyboardInterrupt),
+                mock.patch.object(S3WriteSession, "abort", side_effect=KeyboardInterrupt),
                 pytest.raises(KeyboardInterrupt),
             ):
                 call_bounded(
@@ -6691,6 +8173,8 @@ class TestS3FileSystem:
         # A non-contiguous memoryview within the block size, 4 items of 2
         # bytes here, is uploaded with PutObject.
         fs = self._make_fs()
+        # A block size of 8 bytes is valid for this core.
+        fs.core.MULTIPART_UPLOAD_MIN_PART_SIZE = 8
         fs.core.put_object = mock.MagicMock()
         value = memoryview(b"ab" * 8).cast("H")[::2]
 
@@ -6700,31 +8184,185 @@ class TestS3FileSystem:
 
     @pytest.mark.parametrize("intrans", [False, True])
     @pytest.mark.parametrize("size", [1, S3FileSystem.DEFAULT_BLOCK_SIZE + 1])
-    def test_pipe_file_trailing_slash(self, intrans, size):
-        # GH-1037: a path with a trailing slash is written without it, as
-        # open() writes it, whatever the size of the value. The single
-        # request used to write the key with the trailing slash.
-        fs = self._make_fs()
-        fs.default_cache_type = "bytes"
-        fs._transaction = None
-        fs.core.put_object = mock.MagicMock()
-        fs.core.create_multipart_upload = mock.MagicMock(
-            return_value=S3MultipartUpload(
-                {"Bucket": "bucket", "Key": "key", "UploadId": "uploadid"}
-            )
+    @pytest.mark.parametrize(
+        ("path", "key"),
+        [
+            ("s3://bucket/dir/key/", "dir/key/"),
+            ("s3://bucket//", "/"),
+            # An S3Path is written as it is, also a key that looks like a
+            # version path.
+            (S3Path("bucket", "key?versionId=v1"), "key?versionId=v1"),
+        ],
+    )
+    def test_pipe_file_key_as_written(self, intrans, size, path, key):
+        # GH-1511: the key is written as written, also one that ends in a
+        # slash, whatever the size of the value. GH-1037 had made every path
+        # write the key without the slash, as open() writes it, "bucket//"
+        # raised ValueError, and an S3Path raised AttributeError.
+        fs = S3FileSystem(
+            key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
         )
-        fs.core.upload_part = mock.MagicMock(
-            side_effect=lambda **kw: SimpleNamespace(etag='"e"', part_number=kw["part_number"])
-        )
-        fs.core.complete_multipart_upload = mock.MagicMock()
+        objects, _ = store_s3_objects(fs)
 
         with fs.transaction if intrans else contextlib.nullcontext():
-            fs.pipe_file("s3://bucket/dir/key/", b"a" * size)
+            fs.pipe_file(path, b"a" * size)
+            # A write of a transaction is committed with it.
+            assert objects == ({} if intrans else {key: b"a" * size})
+        assert objects == {key: b"a" * size}
 
-        keys = [c.args[0].key for c in fs.core.put_object.call_args_list] + [
-            c.args[0].key for c in fs.core.create_multipart_upload.call_args_list
+    @pytest.mark.parametrize("path", ["s3://bucket/new/", S3Path("bucket", "new/")])
+    def test_pipe_file_key_as_written_drops_cached_listing(self, path):
+        # GH-1511: a write of a key that ends in a slash drops the cached
+        # listing of the bucket, in which its directory appears.
+        fs = S3FileSystem(
+            key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
+        )
+        serve_s3_keys(fs, {"a"})
+        assert fs.ls("s3://bucket", detail=False) == ["bucket/a"]
+
+        fs.pipe_file(path, b"")
+        assert sorted(fs.ls("s3://bucket", detail=False)) == ["bucket/a", "bucket/new"]
+
+    @pytest.mark.parametrize(
+        ("path", "key"),
+        [("s3://bucket/dir/", "dir/"), ("s3::bucket/dir/", "dir/"), ("s3://bucket//", "/")],
+    )
+    def test_put_file_key_as_written(self, tmp_path, path, key):
+        # GH-1511: put_file() writes the key as written, also one that ends
+        # in a slash, as pipe_file() and touch() write it. It wrote the key
+        # without the slash, as open() does, and raised ValueError for
+        # "bucket//".
+        fs = S3FileSystem(
+            key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
+        )
+        store, requests = serve_s3_keys(fs, {"dir"})
+        lpath = tmp_path / "data"
+        lpath.write_bytes(b"a")
+
+        fs.put_file(str(lpath), path)
+        assert s3_request_targets(requests) == [("put_object", key, None)]
+        assert store == {"dir", key}
+
+    @pytest.mark.parametrize("method", ["pipe_file", "put_file"])
+    def test_create_key_as_written(self, tmp_path, method):
+        # GH-1511: mode="create" checks the key as written, so an object of
+        # the name without the trailing slash does not exist at "dir/".
+        fs = S3FileSystem(
+            key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
+        )
+        store, requests = serve_s3_keys(fs, {"dir"})
+        lpath = tmp_path / "data"
+        lpath.write_bytes(b"a")
+
+        def create():
+            if method == "pipe_file":
+                fs.pipe_file("s3://bucket/dir/", b"a", mode="create")
+            else:
+                fs.put_file(str(lpath), "s3://bucket/dir/", mode="create")
+
+        create()
+        assert s3_request_targets(requests) == [
+            ("head_object", "dir/", None),
+            ("put_object", "dir/", None),
         ]
-        assert keys == ["dir/key"]
+        assert store == {"dir", "dir/"}
+        with pytest.raises(FileExistsError):
+            create()
+
+    def test_pipe_file_invalidates_through_public_method(self):
+        # GH-1511: the single-request write invalidates the cache through
+        # invalidate_cache(), as a file does when it closes, so that a
+        # subclass that overrides it sees the write.
+        invalidated = []
+
+        class Recording(S3FileSystem):
+            def invalidate_cache(self, path=None):
+                invalidated.append(path)
+                super().invalidate_cache(path)
+
+        fs = Recording(
+            key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
+        )
+        serve_s3_keys(fs, set())
+
+        fs.pipe_file("s3://bucket/dir/", b"a")
+        assert "bucket/dir/" in invalidated
+
+    @pytest.mark.parametrize(("source", "data"), [("dir", b"payload"), ("dir/", b"marker")])
+    def test_get_paired_source_as_written(self, tmp_path, source, data):
+        # GH-1511: a source in a list paired with a list of destinations is
+        # downloaded at its key as written, as get_file() and paired copy()
+        # read it: "dir/" is the folder marker, while "dir" is the object.
+        fs = S3FileSystem(
+            key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
+        )
+        store_s3_objects(fs, {"dir": b"payload", "dir/": b"marker"})
+        out = tmp_path / "out"
+
+        fs.get([f"s3://bucket/{source}"], [str(out)])
+        assert out.read_bytes() == data
+
+    def test_get_paired_marker_with_destination_below(self, tmp_path):
+        # GH-1511: a paired source "dir/" is the folder marker also for the
+        # check of the local destinations, as get_file() reads it, so a file
+        # below its local path is rejected before any download. The check
+        # looked up "dir", found a directory, and dropped the marker.
+        fs = S3FileSystem(
+            key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
+        )
+        _, requests = serve_s3_keys(fs, {"dir/", "dir/x"})
+        out = tmp_path / "out"
+
+        with pytest.raises(ValueError, match="below"):
+            fs.get(["s3://bucket/dir/", "s3://bucket/dir/x"], [str(out), str(out / "x")])
+        assert [name for name, _ in requests if name == "get_object"] == []
+        assert not out.exists()
+
+    def test_info_of_marker_keeps_the_listing_of_its_directory(self):
+        # GH-1511: a missing marker "dir/" found to be the directory dir keeps
+        # the cached listing of dir, which does not list dir itself; it
+        # evicted it, so the next ls() listed the directory again.
+        fs = S3FileSystem(
+            key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
+        )
+        _, requests = serve_s3_keys(fs, {"dir/child"})
+        fs.ls("s3://bucket/dir")
+
+        assert fs.info(S3Path("bucket", "dir/"))["type"] == "directory"
+        listed = sum(1 for name, _ in requests if name == "list_objects_v2")
+        fs.ls("s3://bucket/dir")
+        assert sum(1 for name, _ in requests if name == "list_objects_v2") == listed
+
+    def test_get_file_marker_missing_after_listing(self, tmp_path):
+        # GH-1511: a folder marker that a cached listing of its directory
+        # does not hold is looked up, so get_file() of "dir/" creates the
+        # local directory with a cold or a warm cache. The cached listing
+        # raised FileNotFoundError.
+        fs = S3FileSystem(
+            key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
+        )
+        serve_s3_keys(fs, {"dir/child"})
+        assert fs.ls("s3://bucket/dir", detail=False) == ["bucket/dir/child"]
+
+        fs.get_file("s3://bucket/dir/", str(tmp_path / "out"))
+        assert (tmp_path / "out").is_dir()
+
+    @pytest.mark.parametrize(
+        ("path", "key"), [("s3://bucket/dir/", "dir/"), ("s3://bucket//", "/")]
+    )
+    def test_get_file_key_as_written(self, tmp_path, path, key):
+        # GH-1511: get_file() reads the key as written, such as the folder
+        # marker "dir/" while an object "dir" also exists. It read "dir", and
+        # created a local directory for "bucket//".
+        fs = S3FileSystem(
+            key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
+        )
+        _, requests = serve_s3_keys(fs, {"dir", "dir/", "dir/a", "/"})
+        lpath = tmp_path / "out"
+
+        fs.get_file(path, str(lpath))
+        assert lpath.read_bytes() == b"aa"
+        assert {k for _, k, _ in s3_request_targets(requests)} == {key}
 
     def test_pipe_file_memoryview_routed_by_bytes(self):
         # A memoryview larger than the block size in bytes, but not in items,
@@ -6787,7 +8425,7 @@ class TestS3FileSystem:
 
         with (
             mock.patch.object(S3File, "write", side_effect=RuntimeError("write failed")),
-            pytest.raises(S3MultipartStateError) if intrans else contextlib.nullcontext(),
+            pytest.raises(S3WriteStateError) if intrans else contextlib.nullcontext(),
             fs.transaction if intrans else contextlib.nullcontext(),
             pytest.raises(RuntimeError, match="write failed"),
         ):
@@ -6801,9 +8439,6 @@ class TestS3FileSystem:
         [
             ("s3://bucket/key", "gzip", "key"),
             ("s3://bucket/key.gz", "infer", "key.gz"),
-            # Inferred from, and written to, the path without the trailing
-            # slash, as open() does.
-            ("s3://bucket/key.gz/", "infer", "key.gz"),
         ],
     )
     @pytest.mark.parametrize("intrans", [False, True])
@@ -6861,15 +8496,26 @@ class TestS3FileSystem:
 
         assert gzip.decompress(fs.core.put_object.call_args.args[1]) == b"aaaa"
 
-    def test_pipe_file_compression_inferred_none(self):
-        # "infer" uploads the value as it is for a path without the
-        # extension of a codec, as open() does.
+    @pytest.mark.parametrize(
+        ("path", "key"),
+        [
+            ("s3://bucket/key.txt", "key.txt"),
+            # GH-1511: the key as written, which ends in a slash, has no
+            # extension. It was inferred from, and written to, the key
+            # without the slash.
+            ("s3://bucket/key.gz/", "key.gz/"),
+        ],
+    )
+    def test_pipe_file_compression_inferred_none(self, path, key):
+        # "infer" uploads the value as it is for a key without the extension
+        # of a codec, as open() does.
         fs = self._make_fs()
         fs.core.put_object = mock.MagicMock()
 
-        fs.pipe_file("s3://bucket/key.txt", b"a", compression="infer")
+        fs.pipe_file(path, b"a", compression="infer")
 
-        (((_, body), kwargs),) = fs.core.put_object.call_args_list
+        (((s3_path, body), kwargs),) = fs.core.put_object.call_args_list
+        assert s3_path.key == key
         assert "compression" not in kwargs
         assert body == b"a"
 
@@ -6896,7 +8542,7 @@ class TestS3FileSystem:
 
         with (
             mock.patch.object(S3File, "write", side_effect=RuntimeError("write failed")),
-            pytest.raises(S3MultipartStateError) if intrans else contextlib.nullcontext(),
+            pytest.raises(S3WriteStateError) if intrans else contextlib.nullcontext(),
             fs.transaction if intrans else contextlib.nullcontext(),
             pytest.raises(RuntimeError, match="write failed"),
         ):
@@ -6952,7 +8598,7 @@ class TestS3FileSystem:
             callback.relative_update = mock.MagicMock(side_effect=error("callback failed"))
 
         with (
-            pytest.raises(S3MultipartStateError)
+            pytest.raises(S3WriteStateError)
             if intrans and error is not PermissionError
             else contextlib.nullcontext(),
             fs.transaction if intrans else contextlib.nullcontext(),
@@ -6985,7 +8631,7 @@ class TestS3FileSystem:
         lpath.write_bytes(b"a" * (2 * S3FileSystem.DEFAULT_BLOCK_SIZE + 1))
 
         with (
-            pytest.raises(S3MultipartStateError) if intrans else contextlib.nullcontext(),
+            pytest.raises(S3WriteStateError) if intrans else contextlib.nullcontext(),
             fs.transaction if intrans else contextlib.nullcontext(),
             pytest.raises(RuntimeError, match="callback failed"),
         ):
@@ -7002,6 +8648,8 @@ class TestS3FileSystem:
         # rejected before anything is uploaded.
         fs = self._make_fs()
         fs.core.MULTIPART_UPLOAD_MAX_PARTS = 3
+        # A block size of 4 bytes is valid for this core.
+        fs.core.MULTIPART_UPLOAD_MIN_PART_SIZE = 4
         fs.default_block_size = 4
         fs.open = mock.MagicMock()
         lpath = tmp_path / "data"
@@ -7025,13 +8673,13 @@ class TestS3FileSystem:
     def test_put_file_content_type(self, tmp_path, filesystem_kwargs, kwargs, expected):
         fs = self._make_fs()
         fs.s3_additional_kwargs = filesystem_kwargs
-        fs.open = mock.MagicMock()
+        fs._open_path = mock.MagicMock()
         lpath = tmp_path / "data.csv"
         lpath.write_bytes(b"a")
 
         fs.put_file(str(lpath), "s3://bucket/key", **kwargs)
 
-        assert fs.open.call_args.kwargs["s3_additional_kwargs"] == expected
+        assert fs._open_path.call_args.kwargs["s3_additional_kwargs"] == expected
 
     @pytest.mark.parametrize(
         ("value", "kwargs"),
@@ -7047,6 +8695,8 @@ class TestS3FileSystem:
         # rejected before anything is uploaded.
         fs = self._make_fs()
         fs.core.MULTIPART_UPLOAD_MAX_PARTS = 3
+        # A block size of 4 bytes is valid for this core.
+        fs.core.MULTIPART_UPLOAD_MIN_PART_SIZE = 4
         fs.default_block_size = 4
         fs.open = mock.MagicMock()
         fs.core.put_object = mock.MagicMock()
@@ -7056,6 +8706,125 @@ class TestS3FileSystem:
         fs.open.assert_not_called()
         fs.core.put_object.assert_not_called()
         fs.core.call.assert_not_called()
+
+    @pytest.mark.parametrize(
+        ("method", "kwargs", "default_block_size"),
+        [
+            pytest.param("pipe_file", {"block_size": 0}, None, id="pipe_file-zero"),
+            pytest.param("pipe_file", {"block_size": -1}, None, id="pipe_file-negative"),
+            pytest.param(
+                "pipe_file",
+                {"block_size": S3Core.MULTIPART_UPLOAD_MIN_PART_SIZE - 1},
+                None,
+                id="pipe_file-below_min",
+            ),
+            pytest.param(
+                "pipe_file",
+                {"block_size": S3Core.MULTIPART_UPLOAD_MAX_PART_SIZE + 1},
+                None,
+                id="pipe_file-above_max",
+            ),
+            # The default of the filesystem, as for open().
+            pytest.param(
+                "pipe_file",
+                {},
+                S3Core.MULTIPART_UPLOAD_MIN_PART_SIZE - 1,
+                id="pipe_file-default_below_min",
+            ),
+            pytest.param("put_file", {"block_size": 0}, None, id="put_file-zero"),
+        ],
+    )
+    def test_pipe_put_file_invalid_block_size(self, tmp_path, method, kwargs, default_block_size):
+        # GH-1592: the block size of a write is checked before any request,
+        # including the lookup of mode="create", as open() checks it, whatever
+        # the size of the data. Data up to the block size used to be written
+        # with PutObject outside a transaction with a block size of 0 or
+        # outside the part size limits, and put_file() took 0 for the default
+        # of the filesystem. (In a transaction, see the aio test.)
+        fs = self._make_fs()
+        if default_block_size is not None:
+            fs.default_block_size = default_block_size
+        requests = self._record_requests(fs, exists=False)
+        lpath = tmp_path / "data"
+        lpath.write_bytes(b"abc")
+        if method == "pipe_file":
+            write = functools.partial(fs.pipe_file, "s3://bucket/key", b"abc")
+        else:
+            write = functools.partial(fs.put_file, str(lpath), "s3://bucket/key")
+
+        with pytest.raises(ValueError, match="Block size must be between"):
+            write(mode="create", **kwargs)
+        assert requests == []
+
+    @pytest.mark.parametrize("max_workers", [0, -1])
+    def test_pipe_file_invalid_max_workers(self, max_workers):
+        # GH-1619: max_workers is checked before any request, including the
+        # lookup of mode="create", as open() checks it, also for data that
+        # one PutObject writes, which used to ignore it.
+        fs = self._make_fs()
+        requests = self._record_requests(fs, exists=False)
+
+        with pytest.raises(ValueError, match="max_workers must be greater than 0"):
+            fs.pipe_file("s3://bucket/key", b"abc", mode="create", max_workers=max_workers)
+        assert requests == []
+
+    def test_pipe_max_workers_zero(self):
+        # GH-1619: pipe() of a single path takes a max_workers of 0 for the
+        # default, as with a mapping and AioS3FileSystem. It used to reach
+        # pipe_file(), which rejects it.
+        fs = self._make_fs()
+        requests = self._record_requests(fs)
+
+        fs.pipe("s3://bucket/key", b"x" * (fs.default_block_size + 1), max_workers=0)
+
+        assert [n for n, _ in requests] == [
+            "create_multipart_upload",
+            "upload_part",
+            "complete_multipart_upload",
+        ]
+
+    @pytest.mark.parametrize(
+        ("kwargs", "match"),
+        [
+            pytest.param(
+                {"block_size": -1}, "Block size must be between", id="block_size-negative"
+            ),
+            pytest.param(
+                {"block_size": S3Core.MULTIPART_UPLOAD_MIN_PART_SIZE - 1},
+                "Block size must be between",
+                id="block_size-below_min",
+            ),
+            pytest.param(
+                {"block_size": S3Core.MULTIPART_UPLOAD_MAX_PART_SIZE + 1},
+                "Block size must be between",
+                id="block_size-above_max",
+            ),
+            pytest.param(
+                {"max_workers": -1}, "max_workers must not be negative", id="max_workers-negative"
+            ),
+        ],
+    )
+    def test_cp_file_invalid_multipart_options(self, kwargs, match):
+        # GH-1619: the options of a multipart copy are checked before any
+        # request, also for a source that one CopyObject copies, which used
+        # to ignore them.
+        fs = self._make_fs()
+        requests = self._record_requests(fs)
+
+        with pytest.raises(ValueError, match=match):
+            fs.cp_file("s3://bucket/src", "s3://bucket/dst", **kwargs)
+        assert requests == []
+
+    @pytest.mark.parametrize("kwargs", [{"block_size": 0}, {"max_workers": 0}])
+    def test_cp_file_falsy_multipart_options(self, kwargs):
+        # GH-1619: 0 selects the default of a multipart copy option, as None
+        # does, also for a source that one CopyObject copies.
+        fs = self._make_fs()
+        requests = self._record_requests(fs)
+
+        fs.cp_file("s3://bucket/src", "s3://bucket/dst", **kwargs)
+
+        assert [n for n, _ in requests] == ["head_object", "copy_object"]
 
     def test_open_max_workers(self):
         # GH-1158: a file opened without max_workers takes the default of the
@@ -7297,11 +9066,13 @@ class TestS3FileSystem:
         fs.close()
 
     @forking
-    def test_file_inherited_across_fork(self):
+    @pytest.mark.parametrize("cleanup", ["close", "close_without_commit"])
+    def test_file_inherited_across_fork(self, cleanup):
         # GH-1332: in a forked child, a file that the parent opened raises on
         # use, and closing it, also at garbage collection, only marks it
         # closed, without uploading or aborting anything: the upload belongs
-        # to the parent.
+        # to the parent. GH-1628: each close runs on a handle of its own, so
+        # that neither hides a regression of the other.
         fs = self._make_fs()
         fs.default_cache_type = "bytes"
         requests = self._record_requests(fs)
@@ -7315,13 +9086,18 @@ class TestS3FileSystem:
                 with pytest.raises(RuntimeError, match="parent of this forked process"):
                     use()
             sent = len(requests)
-            # As after a failed write, such as in a callback of put_file().
-            f._close_without_commit()
-            f.close()
+            if cleanup == "close":
+                f.close()
+            else:
+                # As after a failed write, such as in a callback of put_file().
+                f._close_without_commit()
             return f.closed and len(requests) == sent
 
         try:
-            assert run_in_forked_child(child) == 0
+            # Held across the fork, as by another thread of the parent, so
+            # that a close that touches the write in the child hangs there.
+            with f._session._lock:
+                assert run_in_forked_child(child) == 0
         finally:
             f._close_without_commit()
 
@@ -7965,12 +9741,15 @@ class TestS3FileSystem:
 
     def test_cache_lookup_concurrent_parameters(self):
         # GH-1004: caching a lookup with some parameters does not replace a
-        # result cached in the meantime for other parameters.
+        # result cached in the meantime for other parameters. The results
+        # describe one object (GH-1525: results that contradict each other
+        # are not both kept), and are told apart by their content types.
         fs = self._make_fs()
-        etags = iter(['"stale"', '"other"', '"fresh"'])
+        content_types = iter(["text/stale", "text/other", "text/fresh"])
         fs.core.call.side_effect = lambda method, **request: {
             "ContentLength": 2,
-            "ETag": next(etags),
+            "ETag": '"e"',
+            "ContentType": next(content_types),
         }
         path = "s3://bucket/key"
         lookup_kwargs = self.LOOKUP_KWARGS
@@ -7996,11 +9775,11 @@ class TestS3FileSystem:
         cache = InterleavedDirCache()
         cache.update(fs.dircache)
         fs.dircache = cache
-        assert fs.info(path, **other_key).etag == '"other"'
+        assert fs.info(path, **other_key).content_type == "text/other"
 
         fs.core.call.reset_mock()
-        assert fs.info(path, **lookup_kwargs).etag == '"fresh"'
-        assert fs.info(path, **other_key).etag == '"other"'
+        assert fs.info(path, **lookup_kwargs).content_type == "text/fresh"
+        assert fs.info(path, **other_key).content_type == "text/other"
         fs.core.call.assert_not_called()
 
     @pytest.mark.parametrize(
@@ -8016,14 +9795,16 @@ class TestS3FileSystem:
     def test_cache_lookup_invalidated_during_lookup(self, interruption):
         # GH-1459: a lookup with other parameters that stores the cached
         # lookups after an invalidation does not make the results cached
-        # before the invalidation usable again.
+        # before the invalidation usable again. The results describe one
+        # object, told apart by their content types (see
+        # test_cache_lookup_concurrent_parameters).
         fs = self._make_fs()
         fs.allow_bucket_deletion = True
-        etags = iter(['"old"', '"other"', '"new"'])
+        content_types = iter(["text/old", "text/other", "text/new"])
         fs.core.call.side_effect = lambda method, **request: (
             {}
             if method is fs.core.client.delete_bucket
-            else {"ContentLength": 2, "ETag": next(etags)}
+            else {"ContentLength": 2, "ETag": '"e"', "ContentType": next(content_types)}
         )
         path = "s3://bucket/key"
         other_key = {**self.LOOKUP_KWARGS, "SSECustomerKey": "j" * 32}
@@ -8070,7 +9851,7 @@ class TestS3FileSystem:
         fs.dircache = cache
         fs.info(path, **self.LOOKUP_KWARGS)
         fs.core.call.reset_mock()
-        assert fs.info(path, **self.LOOKUP_KWARGS).etag == '"old"'
+        assert fs.info(path, **self.LOOKUP_KWARGS).content_type == "text/old"
         fs.core.call.assert_not_called()
 
         cache.armed = True
@@ -8078,7 +9859,7 @@ class TestS3FileSystem:
         assert not cache.armed
 
         fs.core.call.reset_mock()
-        assert fs.info(path, **self.LOOKUP_KWARGS).etag == '"new"'
+        assert fs.info(path, **self.LOOKUP_KWARGS).content_type == "text/new"
         fs.core.call.assert_called_once()
 
     def test_cache_lookup_expiry(self, monkeypatch):
@@ -8112,15 +9893,17 @@ class TestS3FileSystem:
         # GH-1004: a cached result serves only lookups with the same lookup
         # parameters, on which the authorization of the requests depends.
         fs = self._make_fs()
-        fs.core.call.return_value = {"ContentLength": 2, "ETag": '"e"'}
-        fs._listing_cache.put_listing("bucket", "/", [self._file_object("key")])
+        fs.core.call.return_value = {"ContentLength": 2, "ETag": '"e"', "ContentType": "text/plain"}
+        # A listing of the same object, which has no content type (GH-1525:
+        # a lookup that contradicts a listing removes it).
+        fs._listing_cache.put_listing("bucket", "/", [self._looked_up_file("key")])
         path = "s3://bucket/key"
         other_key = {**self.LOOKUP_KWARGS, "SSECustomerKey": "j" * 32}
 
         for _ in range(2):
-            assert fs.info(path).size == 0
-            assert fs.info(path, **self.LOOKUP_KWARGS).size == 2
-            assert fs.info(path, IfMatch='"x"', **other_key).size == 2
+            assert fs.info(path).content_type is None
+            assert fs.info(path, **self.LOOKUP_KWARGS).content_type == "text/plain"
+            assert fs.info(path, IfMatch='"x"', **other_key).content_type == "text/plain"
             assert fs.exists(path, **self.LOOKUP_KWARGS)
         # The listing serves only the lookups without the parameters, and the
         # other parameters are not sent.
@@ -8221,45 +10004,34 @@ class TestS3FileSystem:
     @pytest.mark.parametrize(
         ("path", "kwargs", "lookup", "expected"),
         [
-            ("s3://bucket/key", {"version_id": "v1"}, ("s3://bucket/key", "v1"), "v1"),
+            ("s3://bucket/key", {"version_id": "v1"}, ("key", "v1"), "v1"),
             # The version in the path takes precedence, as in info().
-            (
-                "s3://bucket/key?versionId=v2",
-                {"version_id": "v1"},
-                (S3Path("bucket", "key", "v2"), "v2"),
-                "v2",
-            ),
+            ("s3://bucket/key?versionId=v2", {"version_id": "v1"}, ("key", "v2"), "v2"),
             # GH-1425: also the VersionId parameter selects the version that
             # sizes a negative offset. The current object was looked up.
-            ("s3://bucket/key", {"VersionId": "v1"}, ("s3://bucket/key", "v1"), "v1"),
+            ("s3://bucket/key", {"VersionId": "v1"}, ("key", "v1"), "v1"),
             # GH-1425: an empty VersionId is sent as given instead of reading
             # the current object.
-            ("s3://bucket/key", {"VersionId": ""}, ("s3://bucket/key", None), ""),
+            ("s3://bucket/key", {"VersionId": ""}, ("key", None), ""),
         ],
     )
     def test_cat_file_version_id(self, path, kwargs, lookup, expected):
         fs = self._make_fs()
-        fs._info_entry = mock.MagicMock(return_value=self._file_object("key"))
-        fs._info_entry.return_value.size = 10
-
-        fs.core.call.return_value = {"Body": io.BytesIO(b"data")}
-        assert fs.cat_file(path, **kwargs) == b"data"
-        fs.core.call.assert_called_once_with(
-            fs.core.client.get_object, Bucket="bucket", Key="key", VersionId=expected
+        requests = self._record_requests(
+            fs,
+            responses={
+                "head_object": lambda request: {"ContentLength": 10, "ETag": '"e"'},
+                "get_object": lambda request: {"Body": io.BytesIO(b"data")},
+            },
         )
-
+        fs.cat_file(path, **kwargs)
         # A negative offset is resolved against the size of the same version.
-        fs.core.call.reset_mock()
-        fs.core.call.return_value = {"Body": io.BytesIO(b"ta")}
-        assert fs.cat_file(path, start=-8, end=-6, **kwargs) == b"ta"
-        fs._info_entry.assert_called_once_with(lookup[0], version_id=lookup[1])
-        fs.core.call.assert_called_once_with(
-            fs.core.client.get_object,
-            Bucket="bucket",
-            Key="key",
-            Range="bytes=2-3",
-            VersionId=expected,
-        )
+        fs.cat_file(path, start=-8, end=-6, **kwargs)
+        assert [(name, r["Key"], r.get("VersionId"), r.get("Range")) for name, r in requests] == [
+            ("get_object", "key", expected, None),
+            ("head_object", *lookup, None),
+            ("get_object", "key", expected, "bytes=2-3"),
+        ]
 
     def test_cat_file_range_version_ending_in_slash(self):
         # GH-1425: a version of the path that ends in a slash sizes a
@@ -8280,6 +10052,26 @@ class TestS3FileSystem:
         assert [(name, r.get("VersionId"), r.get("Range")) for name, r in requests] == [
             ("head_object", "v1/", None),
             ("get_object", "v1/", "bytes=2-2"),
+        ]
+
+    @pytest.mark.parametrize(
+        ("path", "key"), [("s3://bucket//", "/"), ("s3://bucket/dir/", "dir/")]
+    )
+    def test_cat_file_range_version_argument_ending_in_slash(self, path, key):
+        # GH-1491: a version given by version_id sizes a negative offset of
+        # the key as written, as a version in the path does. The name, which
+        # drops the slash, named the bucket for "bucket//", whose version
+        # raised ValueError.
+        fs = self._make_fs()
+        requests = self._record_requests(fs)
+
+        fs.cat_file(path, start=-2, end=-1, version_id="v1")
+        assert [
+            (name, r["Bucket"], r["Key"], r.get("VersionId"), r.get("Range"))
+            for name, r in requests
+        ] == [
+            ("head_object", "bucket", key, "v1", None),
+            ("get_object", "bucket", key, "v1", "bytes=0-0"),
         ]
 
     def _make_object_fs(self, data):
@@ -8436,16 +10228,30 @@ class TestS3FileSystem:
             fs.cat_file("s3://bucket/", start=start, end=end)
         fs.core.call.assert_not_called()
 
-    @pytest.mark.parametrize(("start", "end"), [(-2, -1), (0, -1), (5, 5)])
-    def test_cat_file_range_key_ending_in_slash(self, start, end):
-        fs, ranges = self._make_object_fs(b"0123456789")
-        # info() of "dir/" describes the object "dir" when both exist.
-        fs._info_entry.return_value = self._file_object("dir")
+    @pytest.mark.parametrize(
+        ("path", "key"), [("s3://bucket//", "/"), ("s3://bucket/dir/", "dir/")]
+    )
+    @pytest.mark.parametrize(
+        ("start", "end", "expected", "ranges"),
+        [(-2, -1, b"a", ["bytes=0-0"]), (0, -1, b"a", ["bytes=0-0"]), (1, 1, b"", [])],
+    )
+    def test_cat_file_range_key_ending_in_slash(self, path, key, start, end, expected, ranges):
+        # GH-1511: a range that needs the size of the object is sized by the
+        # key as written, such as the folder marker "dir/", as it is read. It
+        # was sized by the name without the slash, so that the range of a
+        # marker raised FileNotFoundError and that of "bucket//" looked up
+        # the bucket.
+        fs = self._make_fs()
+        # An object of 2 bytes, whose first byte the range reads.
+        requests = self._record_requests(
+            fs, responses={"get_object": lambda request: {"Body": io.BytesIO(b"a")}}
+        )
 
-        # The size of "dir" is not used for the range of "dir/".
-        with pytest.raises(FileNotFoundError):
-            fs.cat_file("s3://bucket/dir/", start=start, end=end)
-        assert ranges == []
+        assert fs.cat_file(path, start=start, end=end) == expected
+        assert [(name, r["Key"], r.get("Range")) for name, r in requests] == [
+            ("head_object", key, None),
+            *[("get_object", key, r) for r in ranges],
+        ]
 
     @pytest.mark.parametrize("key", ["dir", None])
     def test_get_file_directory(self, tmp_path, key):
@@ -9456,7 +11262,7 @@ class TestS3FileSystem:
         # The HeadObject of the source.
         fs.core.call.return_value = {"ContentLength": 2 * S3Core.MULTIPART_UPLOAD_MAX_PART_SIZE}
         fs.core.abort_multipart_upload = mock.MagicMock()
-        ready = _S3WriteSession.ready
+        ready = S3WriteSession.ready
 
         def wait_for_ready(session):
             # The interrupt is sent once the copy waits for the creation.
@@ -9465,7 +11271,7 @@ class TestS3FileSystem:
             return waiter
 
         with (
-            mock.patch.object(_S3WriteSession, "ready", wait_for_ready),
+            mock.patch.object(S3WriteSession, "ready", wait_for_ready),
             # Sent only while the creation is running and the copy waits for
             # it, which the creation cannot stop doing before the interrupt.
             sigint_when(lambda: started.is_set() and waiting.is_set()) as signals,
@@ -9544,7 +11350,7 @@ class TestS3FileSystem:
             logged_while_running.append(logged.wait(EVENT_TIMEOUT))
             return SimpleNamespace(etag='"e"', part_number=kwargs["part_number"])
 
-        init = _S3WriteSession.__init__
+        init = S3WriteSession.__init__
 
         def init_with_interrupt(session, *args, **kwargs):
             init(session, *args, **kwargs)
@@ -9552,7 +11358,7 @@ class TestS3FileSystem:
             class InterruptedCondition(threading.Condition):
                 def wait(self, timeout=None):
                     # The first wait of the abort, for the running part copy.
-                    if session.state is _S3WriteState.ABORTING and not interrupts:
+                    if session.state is S3WriteState.ABORTING and not interrupts:
                         interrupts.append(part_2_started.is_set() and not logged.is_set())
                         raise KeyboardInterrupt
                     return super().wait(timeout)
@@ -9566,13 +11372,14 @@ class TestS3FileSystem:
         fs.core.call.return_value = {"ContentLength": 2 * S3Core.MULTIPART_UPLOAD_MAX_PART_SIZE}
         fs.core.abort_multipart_upload = mock.MagicMock()
         handler = UploadIdLogged()
-        logger = logging.getLogger("pyathena.filesystem.s3")
+        # The logger of the session, whose abort_or_log() logs the upload ID.
+        logger = logging.getLogger("pyathena.filesystem.s3_writer")
         logger.addHandler(handler)
 
         try:
             with (
-                caplog.at_level(logging.WARNING, logger="pyathena.filesystem.s3"),
-                mock.patch.object(_S3WriteSession, "__init__", init_with_interrupt),
+                caplog.at_level(logging.WARNING, logger="pyathena.filesystem.s3_writer"),
+                mock.patch.object(S3WriteSession, "__init__", init_with_interrupt),
                 pytest.raises(KeyboardInterrupt),
             ):
                 call_bounded(
@@ -9590,6 +11397,11 @@ class TestS3FileSystem:
 
         assert interrupts == [True]
         assert logged_while_running == [True]
+        assert [
+            r.levelno
+            for r in caplog.records
+            if r.name == "pyathena.filesystem.s3_writer" and "uploadid" in r.getMessage()
+        ] == [logging.WARNING]
         fs.core.abort_multipart_upload.assert_not_called()
 
     @pytest.mark.parametrize(
@@ -10654,7 +12466,7 @@ class TestS3FileSystem:
         # The multipart upload, if any, was aborted, and GH-1211: the
         # discarded write cannot be committed afterwards.
         assert not fs.list_multipart_uploads(path)
-        with pytest.raises(S3MultipartStateError, match="has been discarded"):
+        with pytest.raises(S3WriteStateError, match="has been discarded"):
             files[0].commit()
         assert not fs.exists(path)
 
@@ -10908,7 +12720,11 @@ class TestS3FileSystem:
         assert info.etag is not None
         assert info.type == S3ObjectType.S3_OBJECT_TYPE_FILE
         assert info.storage_class == S3StorageClass.S3_STORAGE_CLASS_STANDARD
-        assert info.version_id == s3_path.version_id
+        # GH-1529: the version that HeadObject reports, if the bucket is
+        # versioned.
+        assert info.version_id == fs.core.client.head_object(
+            Bucket=s3_path.bucket, Key=s3_path.key
+        ).get("VersionId")
 
     def test_find(self, fs):
         dir_ = f"s3://{ENV.s3_staging_bucket}/{ENV.s3_staging_key}{ENV.schema}/filesystem/test_find"
@@ -11921,6 +13737,84 @@ class TestS3FileTarget:
             size=size,
         )
 
+    def test_write_session_refuses_a_version(self):
+        # GH-1455: a write session of a target that names a version is
+        # refused before any request, as a write cannot replace a version.
+        fs = S3FileSystem(
+            key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
+        )
+        target = S3FileTarget(
+            path="bucket/key?versionId=v1",
+            bucket="bucket",
+            key="key",
+            version_id="v1",
+            request_kwargs={},
+        )
+        with pytest.raises(ValueError, match="version"):
+            target.write_session(
+                fs.core,
+                mock.MagicMock(),
+                block_size=S3Core.MULTIPART_UPLOAD_MIN_PART_SIZE,
+                max_workers=1,
+            )
+
+    @pytest.mark.parametrize(("size", "whole"), [(8, True), (9, False)])
+    def test_iter_append_copies(self, size, whole):
+        # GH-1455: an appended object of exactly the maximum part size is
+        # copied whole, without a range; a larger one is copied in ranges
+        # that cover it.
+        fs = S3FileSystem(
+            key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
+        )
+        fs.core.MULTIPART_UPLOAD_MIN_PART_SIZE = 4
+        fs.core.MULTIPART_UPLOAD_MAX_PART_SIZE = 8
+        target = S3FileTarget(
+            path="bucket/key",
+            bucket="bucket",
+            key="key",
+            version_id=None,
+            request_kwargs={},
+            appended=S3Object(
+                init={"ContentLength": size},
+                type=S3ObjectType.S3_OBJECT_TYPE_FILE,
+                bucket="bucket",
+                key="key",
+            ),
+        )
+        session = target.write_session(fs.core, mock.MagicMock(), block_size=4, max_workers=1)
+        copies = list(target.iter_append_copies(session))
+        if whole:
+            assert copies == [(1, None)]
+        else:
+            assert [number for number, _ in copies] == list(range(1, len(copies) + 1))
+            assert len(copies) > 1
+            ranges = [range_ for _, range_ in copies]
+            assert ranges[0][0] == 0
+            assert ranges[-1][1] == size
+            assert all(a[1] == b[0] for a, b in itertools.pairwise(ranges))
+
+    def test_commit_withdraws_a_reservation_that_it_did_not_take(self):
+        # GH-1455: a commit that fails before the session takes the reserved
+        # commit, such as on a closed buffer, withdraws the reservation, so
+        # that the write fails instead of waiting for a commit that nothing
+        # sends.
+        fs = S3FileSystem(
+            key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
+        )
+        target = self._target()
+        session = target.write_session(
+            fs.core,
+            mock.MagicMock(),
+            block_size=S3Core.MULTIPART_UPLOAD_MIN_PART_SIZE,
+            max_workers=1,
+        )
+        session.reserve_commit()
+        buffer = io.BytesIO(b"data")
+        buffer.close()
+        with pytest.raises(ValueError, match="closed"):
+            target.commit(fs, session, buffer)
+        assert session.state is S3WriteState.FAILED
+
     @pytest.mark.parametrize(
         ("start", "end", "block_size", "max_workers", "size", "ranges"),
         [
@@ -12043,7 +13937,7 @@ class TestS3File:
 
         fs.core.create_multipart_upload.side_effect = create
         executor = S3ThreadPool(max_workers=1)
-        ready = _S3WriteSession.ready
+        ready = S3WriteSession.ready
 
         def interrupt_ready(session):
             # The wait of the write for the creation is interrupted.
@@ -12072,7 +13966,7 @@ class TestS3File:
 
         try:
             with (
-                mock.patch.object(_S3WriteSession, "ready", interrupt_ready),
+                mock.patch.object(S3WriteSession, "ready", interrupt_ready),
                 mock.patch("pyathena.filesystem.s3_writer.wait", side_effect=interrupt_recovery),
                 pytest.raises(KeyboardInterrupt) as info,
             ):
@@ -12094,7 +13988,7 @@ class TestS3File:
         )
         file.close()
         # GH-1211: the discarded write is not committed.
-        with pytest.raises(S3MultipartStateError):
+        with pytest.raises(S3WriteStateError):
             file.commit()
         fs.core.call.assert_called_once()
         fs.core.upload_part.assert_not_called()
@@ -12107,7 +14001,7 @@ class TestS3File:
         executor = mock.MagicMock()
 
         file = S3File(fs, "s3://bucket/key.txt", mode="wb", block_size=4, executor=executor)
-        ready = _S3WriteSession.ready
+        ready = S3WriteSession.ready
 
         def interrupt_ready(session):
             # The creation is never started, and the wait for it is interrupted.
@@ -12116,7 +14010,7 @@ class TestS3File:
             return waiter
 
         with (
-            mock.patch.object(_S3WriteSession, "ready", interrupt_ready),
+            mock.patch.object(S3WriteSession, "ready", interrupt_ready),
             pytest.raises(KeyboardInterrupt),
         ):
             file.write(b"x" * 8)
@@ -12129,7 +14023,7 @@ class TestS3File:
         executor.shutdown.assert_called_once()
         fs.core.create_multipart_upload.assert_not_called()
         fs.core.call.assert_not_called()
-        with pytest.raises(S3MultipartStateError):
+        with pytest.raises(S3WriteStateError):
             file.commit()
         fs.core.put_object.assert_not_called()
 
@@ -12212,7 +14106,7 @@ class TestS3File:
         assert file.closed
         assert file.buffer is None
         assert file.multipart_upload is None
-        with pytest.raises(S3MultipartStateError):
+        with pytest.raises(S3WriteStateError):
             file.commit()
         fs.core.complete_multipart_upload.assert_not_called()
         fs.core.put_object.assert_not_called()
@@ -12229,7 +14123,7 @@ class TestS3File:
         assert file.buffer is None
         assert file.multipart_upload is None
         fs.core.call.assert_not_called()
-        with pytest.raises(S3MultipartStateError, match="The first failure: PermissionError"):
+        with pytest.raises(S3WriteStateError, match="The first failure: PermissionError"):
             file.commit()
         fs.core.put_object.assert_not_called()
 
@@ -12329,12 +14223,11 @@ class TestS3File:
         if block_size is not None:
             file.fs.core.MULTIPART_UPLOAD_MIN_PART_SIZE = block_size
             file.fs.core.MULTIPART_UPLOAD_MAX_PART_SIZE = 2 * block_size
-        file._session = _S3WriteSession(
-            file.fs.core,
-            S3Path("bucket", "key.txt"),
-            file._executor,
-            block_size=file.blocksize,
-            max_workers=file.max_workers,
+        file._target = S3FileTarget(
+            path=file.path, bucket=file.bucket, key=file.key, version_id=None, request_kwargs={}
+        )
+        file._session = file._target.write_session(
+            file.fs.core, file._executor, block_size=file.blocksize, max_workers=file.max_workers
         )
         return file
 
@@ -12687,7 +14580,7 @@ class TestS3File:
         # The upload is aborted, and committing a deferred write afterwards
         # raises instead of uploading anything.
         if not autocommit:
-            with pytest.raises(S3MultipartStateError):
+            with pytest.raises(S3WriteStateError):
                 f.commit()
         assert [n for n, _ in self._parts(fs, existing) if n > 3] == []
         fs.core.call.assert_called_once_with(
@@ -12809,7 +14702,7 @@ class TestS3File:
         assert f.multipart_upload is None
         assert f.completed_parts == ()
         f.close()
-        with pytest.raises(S3MultipartStateError):
+        with pytest.raises(S3WriteStateError):
             f.commit()
         fs.core.call.assert_called_once()
         fs.core.complete_multipart_upload.assert_not_called()
@@ -13117,7 +15010,7 @@ class TestS3File:
         assert file.completed_parts == ()
         # GH-1211: a discarded write is not committed afterwards. The buffered
         # data used to be uploaded with PutObject.
-        with pytest.raises(S3MultipartStateError, match="has been discarded"):
+        with pytest.raises(S3WriteStateError, match="has been discarded"):
             file.commit()
         file.fs.core.put_object.assert_not_called()
         file.fs.core.complete_multipart_upload.assert_not_called()
@@ -13193,7 +15086,7 @@ class TestS3File:
             file.commit()
         assert file.closed
         assert file.buffer is None
-        with pytest.raises(S3MultipartStateError):
+        with pytest.raises(S3WriteStateError):
             file.commit()
         fs.core.put_object.assert_called_once()
 
@@ -13202,7 +15095,7 @@ class TestS3File:
     )
     def test_discard_open_file(self, data):
         # GH-1518: discard() left the file open, so that its close, also at the
-        # end of a with block, raised S3MultipartStateError. It closes the file
+        # end of a with block, raised S3WriteStateError. It closes the file
         # now, and the close commits nothing.
         fs = self._make_append_fs(b"")
         with S3File(fs, "s3://bucket/key.txt", mode="wb", block_size=4) as file:
@@ -13216,7 +15109,8 @@ class TestS3File:
         assert [c.args[0] for c in fs.core.call.call_args_list] == [
             S3_CLIENT.abort_multipart_upload
         ] * (len(data) >= 4)
-        with pytest.raises(ValueError, match="not in write mode"):
+        # The type is the contract; the message is fsspec's.
+        with pytest.raises(ValueError):  # noqa: PT011
             file.write(b"y")
 
     def test_discard_open_file_abort_retry(self):
@@ -13240,6 +15134,797 @@ class TestS3File:
         assert file.multipart_upload is None
         fs.core.complete_multipart_upload.assert_not_called()
 
+    @pytest.mark.parametrize(
+        ("cleanup", "size", "caller"),
+        [
+            pytest.param("discard", 3, S3File._discard_write, id="discard"),
+            pytest.param("open_discard", 3, S3File._discard_write, id="open_discard"),
+            pytest.param(
+                "open_discard",
+                S3Core.MULTIPART_UPLOAD_MIN_PART_SIZE + 3,
+                S3File._discard_write,
+                id="open_discard_multipart",
+            ),
+            pytest.param("failed_put_file", 3, S3File._close_without_commit, id="failed_put_file"),
+        ],
+    )
+    @pytest.mark.usefixtures("handed_over_closes_end")
+    def test_interrupted_discard(self, cleanup, size, caller, tmp_path):
+        # GH-1628: discard(), and the cleanup of a failed write, dropped the
+        # buffered data before the abort changed the state of the write, so
+        # that after an interrupt on entry to the abort, a later commit(),
+        # such as the one of a transaction, sent PutObject without a body and
+        # replaced the object with an empty one. Wherever the discard is
+        # interrupted, a later commit either raises, or commits all the data
+        # of a write that was not discarded yet. The end of a with block
+        # closes a file whose write was discarded without committing it, and
+        # the interrupt reaches the caller.
+        data = b"x" * size
+        local = tmp_path / "local"
+        local.write_bytes(data)
+
+        class Failing(Callback):
+            def relative_update(self, inc=1):
+                raise OSError("callback failed")
+
+        def put_file(fs):
+            with contextlib.suppress(OSError):
+                fs.put_file(str(local), "s3://bucket/key", callback=Failing())
+
+        def write_and_discard(file):
+            with file:
+                # One block at a time, so that a multipart write keeps a
+                # buffered tail after its first part.
+                for start in range(0, len(data), file.blocksize):
+                    file.write(data[start : start + file.blocksize])
+                file.discard()
+
+        def case(interrupt):
+            fs = S3FileSystem(
+                key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
+            )
+            objects, _ = store_s3_objects(fs)
+            try:
+                raised = False
+                try:
+                    if cleanup == "discard":
+                        file = S3File(fs, "s3://bucket/key", "wb", autocommit=False)
+                        file.write(data)
+                        file.close()
+                        interrupt(file.discard)
+                        file.commit()
+                    elif cleanup == "open_discard":
+                        file = S3File(
+                            fs,
+                            "s3://bucket/key",
+                            "wb",
+                            block_size=S3Core.MULTIPART_UPLOAD_MIN_PART_SIZE,
+                        )
+                        interrupt(write_and_discard, file)
+                    else:
+                        with fs.transaction:
+                            interrupt(put_file, fs)
+                except S3WriteStateError:
+                    raised = True
+                # The interrupt reaches the caller.
+                assert not interrupt.fired or interrupt.error is not None
+                # None if nothing was committed.
+                committed = objects.get("key")
+                if cleanup == "open_discard":
+                    assert not raised
+                    assert file.closed
+                    assert committed in (None, data)
+                else:
+                    assert committed == (None if raised else data)
+            finally:
+                fs.close()
+                # The traceback of the interrupt holds the file in a cycle,
+                # which a later collection would finalize in another test.
+                interrupt.error = None
+                gc.collect()
+
+        for target in (caller, S3WriteSession.begin_abort, S3FileTarget.abort):
+            assert interrupt_each_opcode(target, case) > 0
+
+    @pytest.mark.parametrize("operation", ["commit", "force_flush", "append", "write"])
+    def test_interrupted_flush(self, operation):
+        # GH-1638: fsspec marks the file closed also when its final flush is
+        # interrupted, and a forced flush marks the file forced before it
+        # uploads the data, so that an interrupt of the flush outside the
+        # cleanup of its steps left the write committable without the data
+        # that the flush did not upload: a retried commit() completed the
+        # upload without the buffered tail, or replaced an appended object
+        # with the appended bytes only. An interrupt after a write submitted
+        # a part and before fsspec reset the buffer uploaded the data again,
+        # and one after a write added its data to the buffer and before
+        # fsspec counted it made a later flush drop the buffer. Wherever the
+        # write or the flush is interrupted, a later commit either raises, or
+        # commits all the data.
+        block_size = S3Core.MULTIPART_UPLOAD_MIN_PART_SIZE
+        existing = b"e" * (block_size + 1) if operation == "append" else None
+        if operation == "write":
+            written = [b"x" * (block_size - 5)]
+        elif operation == "append":
+            # Less than a block, so that the final flush copies the object.
+            written = [b"new"]
+        else:
+            written = [b"x" * (block_size + 3), b"y" * 10]
+        extra = b"z" * 10 if operation == "write" else b""
+
+        def case(interrupt):
+            fs = S3FileSystem(
+                key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
+            )
+            objects, _ = store_s3_objects(fs, {"key": existing} if existing else None)
+            try:
+                file = S3File(
+                    fs,
+                    "s3://bucket/key",
+                    "ab" if operation == "append" else "wb",
+                    block_size=block_size,
+                    autocommit=False,
+                )
+                for data in written:
+                    file.write(data)
+                if operation == "force_flush":
+                    interrupt(file.flush, force=True)
+                elif operation == "write":
+                    interrupt(file.write, extra)
+                else:
+                    interrupt(file.commit)
+                # The interrupt reaches the caller.
+                assert not interrupt.fired or interrupt.error is not None
+                raised = False
+                try:
+                    if operation == "write" and not file.closed:
+                        file.flush()
+                    file.close()
+                    file.commit()
+                except S3WriteStateError:
+                    raised = True
+                data = (existing or b"") + b"".join(written)
+                committed = objects.get("key", None)
+                if raised:
+                    assert committed == existing
+                else:
+                    assert committed in (data, data + extra)
+            finally:
+                fs.close()
+
+        targets = (
+            AbstractBufferedFile.write,
+            AbstractBufferedFile.flush,
+            AbstractBufferedFile.close,
+            S3File._initiate_upload,
+            S3File._upload_chunk,
+        )
+        # Each operation reaches some of them.
+        assert sum(interrupt_each_opcode(target, case) for target in targets) > 0
+
+    def test_interrupted_discard_close_stops_waiting(self):
+        # GH-1628: the close of a file that an interrupt of discard() left
+        # open with its write discarded aborts the write as discard() does.
+        # An interrupt of its wait for a running part stops the wait, and the
+        # close returns without waiting for the part again; the upload is
+        # kept, and a later discard() aborts it.
+        fs = TestS3FileSystem._make_fs()
+        fs.core.create_multipart_upload = mock.MagicMock(
+            return_value=S3MultipartUpload({"Bucket": "bucket", "Key": "key", "UploadId": "id"})
+        )
+        fs.core.abort_multipart_upload = mock.MagicMock()
+        running = threading.Event()
+        release = threading.Event()
+        ended = threading.Event()
+
+        def upload_part(part_number, **kwargs):
+            running.set()
+            release.wait(EVENT_TIMEOUT)
+            ended.set()
+            return S3MultipartUploadPart({"PartNumber": part_number, "ETag": '"e"'})
+
+        fs.core.upload_part = upload_part
+        begin_abort = S3WriteSession.begin_abort
+
+        def interrupted_begin_abort(session):
+            begin_abort(session)
+            raise KeyboardInterrupt
+
+        block_size = S3Core.MULTIPART_UPLOAD_MIN_PART_SIZE
+        file = fs.open("s3://bucket/key", "wb", block_size=block_size, cache_type="none")
+        try:
+            file.write(b"x" * (block_size + 1))
+            assert running.wait(EVENT_TIMEOUT)
+            with (
+                mock.patch.object(S3WriteSession, "begin_abort", interrupted_begin_abort),
+                pytest.raises(KeyboardInterrupt),
+            ):
+                file.discard()
+            assert not file.closed
+
+            with (
+                pytest.raises(KeyboardInterrupt) as info,
+                # Once the abort of the close waits for the part.
+                sigint_when(lambda: bool(file._session._changed._waiters)),
+            ):
+                file.close()
+            # Raised in the wait of the abort, and the close returned while
+            # the part still runs.
+            assert any(
+                entry.frame.code.raw.co_qualname == "S3WriteSession.abort"
+                for entry in info.traceback
+            )
+            assert not ended.is_set()
+            assert file.closed
+            fs.core.abort_multipart_upload.assert_not_called()
+            release.set()
+            call_bounded(file.discard)
+            fs.core.abort_multipart_upload.assert_called_once()
+        finally:
+            release.set()
+            shutdown_bounded(fs._request_pool)
+
+    @pytest.mark.parametrize("operation", ["commit", "discard", "force_flush"])
+    @pytest.mark.parametrize("during", ["write", "commit_close", "commit_flush"])
+    def test_collected_end_of_write_during_operation_is_refused(self, operation, during):
+        # GH-1638: a finalizer that commits, discards, or force-flushes the
+        # file during a collection that interrupted a flush of a write, or a
+        # commit before its final flush, in the same thread raced that
+        # operation: a commit during the flush of a write completed the
+        # upload with the parts uploaded so far. It raises, and the
+        # interrupted operation goes on.
+        block_size = S3Core.MULTIPART_UPLOAD_MIN_PART_SIZE
+        fs = S3FileSystem(
+            key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
+        )
+        objects, _ = store_s3_objects(fs)
+        refused = []
+
+        class Ender:
+            def __init__(self, file):
+                self.file = file
+                self.cycle = self
+
+            def __del__(self):
+                try:
+                    if operation == "force_flush":
+                        self.file.flush(force=True)
+                    else:
+                        getattr(self.file, operation)()
+                except RuntimeError as e:
+                    refused.append(e)
+
+        submit_part = S3WriteSession.submit_part
+        close = S3File.close
+        collected = []
+
+        def collect_and_submit_part(session, part_number, body):
+            # A collection while the flush of part 2 reads the buffer.
+            if part_number == 2 and not collected:
+                collected.append(part_number)
+                gc.collect()
+            return submit_part(session, part_number, body)
+
+        def collect_and_close(file):
+            # A collection on entry to the close of the commit, before its
+            # final flush.
+            if not collected:
+                collected.append(file)
+                gc.collect()
+            close(file)
+
+        close_later = S3File._close_later
+        handed_over = []
+
+        def record_close_later(file):
+            handed_over.append(file)
+            close_later(file)
+
+        gc.disable()
+        try:
+            file = S3File(fs, "s3://bucket/key", "wb", block_size=block_size, autocommit=False)
+            file.write(b"x" * block_size)
+            Ender(file)
+            with mock.patch.object(S3File, "_close_later", record_close_later):
+                if during == "write":
+                    with mock.patch.object(S3WriteSession, "submit_part", collect_and_submit_part):
+                        file.write(b"y" * block_size)
+                    file.write(b"z" * 3)
+                    file.commit()
+                elif during == "commit_close":
+                    file.write(b"y" * 3)
+                    with mock.patch.object(S3File, "close", collect_and_close):
+                        file.commit()
+                else:
+                    # The final flush of the commit submits part 2, once
+                    # fsspec has marked the flush forced.
+                    file.write(b"y" * 3)
+                    with mock.patch.object(S3WriteSession, "submit_part", collect_and_submit_part):
+                        file.commit()
+        finally:
+            gc.enable()
+            fs.close()
+        assert len(refused) == 1
+        # Refused before the nested operation handed the close over.
+        assert not handed_over
+        tail = b"y" * block_size + b"z" * 3 if during == "write" else b"y" * 3
+        assert objects["key"] == b"x" * block_size + tail
+
+    @pytest.mark.usefixtures("handed_over_closes_end")
+    def test_collected_commit_of_idle_file_is_handed_over(self):
+        # GH-1638: a finalizer that commits an open file outside any of its
+        # operations hands its close over, and raises, as the collection
+        # cannot wait for it; it commits nothing without the final flush.
+        block_size = S3Core.MULTIPART_UPLOAD_MIN_PART_SIZE
+        fs = S3FileSystem(
+            key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
+        )
+        objects, _ = store_s3_objects(fs)
+        refused = []
+
+        class Committer:
+            def __init__(self, file):
+                self.file = file
+                self.cycle = self
+
+            def __del__(self):
+                try:
+                    self.file.commit()
+                except RuntimeError as e:
+                    refused.append(e)
+
+        gc.disable()
+        try:
+            file = S3File(fs, "s3://bucket/key", "wb", block_size=block_size, autocommit=False)
+            file.write(b"x" * block_size)
+            file.write(b"y" * 3)
+            Committer(file)
+            gc.collect()
+            # The handed-over close ends without committing the file.
+            poll_until(lambda: file.closed, "the handed-over close did not end")
+            assert "key" not in objects
+            file.commit()
+        finally:
+            gc.enable()
+            fs.close()
+        assert len(refused) == 1
+        assert objects["key"] == b"x" * block_size + b"y" * 3
+
+    def test_put_file_interrupted_after_its_close_stays_committable(self, tmp_path):
+        # GH-1638: put_file() closes the file without committing it for an
+        # interrupt on entry to its write, but not after the close of the
+        # file ended, as when an interrupt stops the wait for the parts
+        # after it: the write is complete, and the transaction commits it,
+        # instead of aborting the upload, whose abort would wait for the
+        # parts again.
+        local = tmp_path / "local"
+        local.write_bytes(b"data")
+        fs = S3FileSystem(
+            key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
+        )
+        objects, _ = store_s3_objects(fs, {"key": b"old"})
+        close = S3File.close
+
+        def close_then_interrupted(file):
+            # As an interrupt of the shutdown's wait for the parts.
+            close(file)
+            raise KeyboardInterrupt
+
+        def put_in_transaction():
+            with fs.transaction, contextlib.suppress(KeyboardInterrupt):
+                fs.put_file(str(local), "s3://bucket/key")
+
+        try:
+            with mock.patch.object(S3File, "close", close_then_interrupted):
+                put_in_transaction()
+        finally:
+            fs.close()
+        assert objects["key"] == b"data"
+
+    @pytest.mark.usefixtures("handed_over_closes_end")
+    @pytest.mark.usefixtures("handed_over_closes_end")
+    def test_unstarted_close_interrupted_on_entry_stays_pending(self):
+        # GH-1638: a close() that ran a handed-over close for which no
+        # thread could be started dropped that close before it ran it, so
+        # that an interrupt on entry to the run left the file open with no
+        # close to run, and a finalizer's commit() completed the upload
+        # without the final flush. The close stays pending until it has run,
+        # so that the finalizer's commit raises.
+        fs = self._make_append_fs(b"")
+        close_collected = S3File._close_collected
+        interrupted = []
+
+        def interrupted_once(file, complete, attempt):
+            if not interrupted:
+                interrupted.append(file)
+                raise KeyboardInterrupt
+            close_collected(file, complete, attempt)
+
+        class Closer:
+            def __init__(self, file):
+                self.file = file
+                self.cycle = self
+
+            def __del__(self):
+                # Hands the close over.
+                self.file.close()
+
+        refused = []
+
+        class Committer:
+            def __init__(self, file):
+                self.file = file
+                self.cycle = self
+
+            def __del__(self):
+                try:
+                    self.file.commit()
+                except RuntimeError as e:
+                    refused.append(e)
+
+        gc.disable()
+        try:
+            with mock.patch.object(
+                _thread,
+                "start_new_thread",
+                self._start_new_thread_unless_closing(_thread.start_new_thread),
+            ):
+                f = S3File(fs, "s3://bucket/key.txt", mode="wb", block_size=4, autocommit=False)
+                f.write(b"abcde")
+                f.write(b"fg")
+                Closer(f)
+                gc.collect()
+            with (
+                mock.patch.object(S3File, "_close_collected", interrupted_once),
+                pytest.raises(KeyboardInterrupt),
+            ):
+                f.close()
+            assert not f.closed
+            Committer(f)
+            gc.collect()
+            assert len(refused) == 1
+            fs.core.complete_multipart_upload.assert_not_called()
+            f.commit()
+        finally:
+            gc.enable()
+            shutdown_bounded(fs._request_pool)
+        assert self._uploaded_object(fs, b"") == b"abcdefg"
+
+    def test_close_handed_over_whose_failed_start_started_runs_once(self):
+        # GH-1638: a start of the thread of a handed-over close that raised
+        # although the thread started, such as a MemoryError after the
+        # start, let the thread and the fallback claim the close with the
+        # same token, so that both ran it: the thread, and the later close()
+        # that runs the close that the fallback marked unstarted. It runs
+        # once.
+        fs = self._make_append_fs(b"")
+        start_new_thread = _thread.start_new_thread
+        release = threading.Event()
+        thread_ended = threading.Event()
+
+        def start_and_raise(function, args):
+            if not isinstance(getattr(function, "__self__", None), contextvars.Context):
+                return start_new_thread(function, args)
+
+            def run_once_released(*args):
+                # After the fallback has claimed the close.
+                assert release.wait(EVENT_TIMEOUT)
+                try:
+                    function(*args)
+                finally:
+                    thread_ended.set()
+
+            start_new_thread(run_once_released, args)
+            raise MemoryError
+
+        close_collected = S3File._close_collected
+        claim_close = S3File._claim_close
+        running = threading.local()
+        runs = []
+
+        def record_close_collected(file, complete, attempt):
+            running.close = True
+            try:
+                close_collected(file, complete, attempt)
+            finally:
+                running.close = False
+
+        def record_claim(file, attempt):
+            claimed = claim_close(file, attempt)
+            if getattr(running, "close", False) and claimed:
+                runs.append(threading.get_ident())
+            return claimed
+
+        class Closer:
+            def __init__(self, file):
+                self.file = file
+                self.cycle = self
+
+            def __del__(self):
+                # Hands the close over.
+                self.file.close()
+
+        gc.disable()
+        try:
+            with (
+                mock.patch.object(_thread, "start_new_thread", start_and_raise),
+                mock.patch.object(S3File, "_close_collected", record_close_collected),
+                mock.patch.object(S3File, "_claim_close", record_claim),
+            ):
+                f = S3File(fs, "s3://bucket/key.txt", mode="wb", block_size=4)
+                f.write(b"abcde")
+                Closer(f)
+                gc.collect()
+                release.set()
+                # The thread has tried to claim the close, which the
+                # fallback holds, so that it did not close the file.
+                assert thread_ended.wait(EVENT_TIMEOUT)
+                assert not f.closed
+                call_bounded(f.close)
+        finally:
+            release.set()
+            gc.enable()
+            shutdown_bounded(fs._request_pool)
+        assert len(runs) == 1
+
+    def test_put_file_closed_by_its_callback_commits_nothing(self, tmp_path):
+        # GH-1638: a progress callback that closes the destination after the
+        # first block, inside a transaction, makes the next write raise. The
+        # transfer closes the file without committing it, so that the
+        # transaction does not publish the first block.
+        block_size = S3Core.MULTIPART_UPLOAD_MIN_PART_SIZE
+        local = tmp_path / "local"
+        local.write_bytes(b"x" * (2 * block_size))
+        fs = S3FileSystem(
+            key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
+        )
+        objects, _ = store_s3_objects(fs, {"key": b"old"})
+
+        class ClosingDestination(Callback):
+            def relative_update(self, inc=1):
+                fs.transaction.files[-1].close()
+
+        def put_in_transaction():
+            with fs.transaction, contextlib.suppress(ValueError):
+                fs.put_file(
+                    str(local),
+                    "s3://bucket/key",
+                    callback=ClosingDestination(),
+                    block_size=block_size,
+                )
+
+        try:
+            with pytest.raises(S3WriteStateError):
+                put_in_transaction()
+        finally:
+            fs.close()
+        assert objects["key"] == b"old"
+
+    def test_interrupted_put_file_in_transaction_commits_nothing(self, tmp_path):
+        # GH-1638: put_file() adds the remote file to the transaction before
+        # it writes the file. An interrupt on entry to that write left an
+        # empty file, which the transaction committed in place of the object
+        # when the caller caught the interrupt inside it. The file is closed
+        # without committing it, and the transaction fails.
+        local = tmp_path / "local"
+        local.write_bytes(b"data")
+        fs = S3FileSystem(
+            key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
+        )
+        objects, _ = store_s3_objects(fs, {"key": b"old"})
+
+        def interrupted_on_entry(file, local, callback):
+            raise KeyboardInterrupt
+
+        def put_in_transaction():
+            with fs.transaction, contextlib.suppress(KeyboardInterrupt):
+                fs.put_file(str(local), "s3://bucket/key")
+
+        try:
+            with (
+                mock.patch.object(S3File, "_write_file_and_close", interrupted_on_entry),
+                pytest.raises(S3WriteStateError),
+            ):
+                put_in_transaction()
+        finally:
+            fs.close()
+        assert objects["key"] == b"old"
+
+    @pytest.mark.usefixtures("handed_over_closes_end")
+    def test_interrupted_close_run_by_discard_is_not_committed(self):
+        # GH-1638: discard() runs a handed-over close for which no thread
+        # could be started in the calling thread. An interrupt on entry to
+        # its final flush left the file closed and its multipart write
+        # committable, so that a commit(), as that of a transaction,
+        # completed the upload with the uploaded part only. The file is
+        # closed without committing it.
+        block_size = S3Core.MULTIPART_UPLOAD_MIN_PART_SIZE
+        fs = S3FileSystem(
+            key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
+        )
+        objects, _ = store_s3_objects(fs)
+        upload_chunk = S3File._upload_chunk
+
+        def final_flush_interrupted(file, final=False):
+            if final:
+                raise KeyboardInterrupt
+            return upload_chunk(file, final)
+
+        class Closer:
+            def __init__(self, file):
+                self.file = file
+                self.cycle = self
+
+            def __del__(self):
+                # Hands the close over.
+                self.file.close()
+
+        gc.disable()
+        try:
+            file = S3File(fs, "s3://bucket/key", "wb", block_size=block_size, autocommit=False)
+            file.write(b"x" * (block_size + 3))
+            file.write(b"y" * 10)
+            with mock.patch.object(
+                _thread,
+                "start_new_thread",
+                self._start_new_thread_unless_closing(_thread.start_new_thread),
+            ):
+                Closer(file)
+                gc.collect()
+            with (
+                mock.patch.object(S3File, "_upload_chunk", final_flush_interrupted),
+                pytest.raises(KeyboardInterrupt),
+            ):
+                file.discard()
+            with pytest.raises(S3WriteStateError):
+                file.commit()
+        finally:
+            gc.enable()
+            fs.close()
+        assert "key" not in objects
+
+    @pytest.mark.parametrize("cleanup", ["with", "failed_put_file", "failed_close"])
+    def test_interrupted_abort_wait_is_not_repeated(self, cleanup, tmp_path):
+        # GH-1638: discard() and the cleanup of a failed write close the
+        # file before the abort waits for a running part. After an interrupt
+        # of that wait, the cleanup of the failed write shut its executor
+        # down waiting for the part, and so did the close of the closed file
+        # at the end of a with block, and a close whose final flush failed:
+        # the interrupt was raised only once the part ended. None waits
+        # again.
+        fs = TestS3FileSystem._make_fs()
+        fs.core.create_multipart_upload = mock.MagicMock(
+            return_value=S3MultipartUpload({"Bucket": "bucket", "Key": "key", "UploadId": "id"})
+        )
+        fs.core.abort_multipart_upload = mock.MagicMock()
+        running = threading.Event()
+        release = threading.Event()
+        ended = threading.Event()
+        aborting = threading.Event()
+
+        def upload_part(part_number, **kwargs):
+            running.set()
+            release.wait(EVENT_TIMEOUT)
+            ended.set()
+            return S3MultipartUploadPart(part_number, {"ETag": '"e"'})
+
+        fs.core.upload_part = upload_part
+        abort = S3WriteSession.abort
+
+        def observed_abort(session):
+            aborting.set()
+            abort(session)
+
+        class Failing(Callback):
+            def relative_update(self, inc=1):
+                # Once part 1 runs, which the abort then waits for.
+                assert running.wait(EVENT_TIMEOUT)
+                raise OSError("callback failed")
+
+        submit_part = S3WriteSession.submit_part
+
+        def fail_part_2(session, part_number, body):
+            if part_number == 2:
+                raise OSError("part 2 failed")
+            return submit_part(session, part_number, body)
+
+        block_size = S3Core.MULTIPART_UPLOAD_MIN_PART_SIZE
+        local = tmp_path / "local"
+        local.write_bytes(b"x" * (2 * block_size))
+
+        def write_and_clean_up():
+            if cleanup == "with":
+                with fs.open("s3://bucket/key", "wb", block_size=block_size) as file:
+                    file.write(b"x" * block_size)
+                    assert running.wait(EVENT_TIMEOUT)
+                    file.discard()
+            elif cleanup == "failed_put_file":
+                fs.put_file(str(local), "s3://bucket/key", callback=Failing())
+            else:
+                # The final flush submits part 2 while part 1 runs.
+                file = fs.open("s3://bucket/key", "wb", block_size=block_size, max_workers=2)
+                file.write(b"x" * block_size)
+                assert running.wait(EVENT_TIMEOUT)
+                file.write(b"y" * 3)
+                with mock.patch.object(S3WriteSession, "submit_part", fail_part_2):
+                    file.close()
+
+        try:
+            with (
+                mock.patch.object(S3WriteSession, "abort", observed_abort),
+                pytest.raises(KeyboardInterrupt),
+                # Once the abort, which waits for the running part, began.
+                sigint_when(aborting.is_set),
+            ):
+                write_and_clean_up()
+            # The part still runs.
+            assert not ended.is_set()
+        finally:
+            release.set()
+            shutdown_bounded(fs._request_pool)
+
+    @pytest.mark.parametrize("retry", ["discard", "close"])
+    def test_interrupted_listing_invalidation_after_abort(self, retry):
+        # GH-1638: an interrupt of the invalidation of the cached listings
+        # after the abort of a multipart write of a directory bucket, whose
+        # listings show the prefix of the upload, left them stale, as a later
+        # discard() found the write discarded and skipped the invalidation,
+        # and the close of the closed file did nothing. Both invalidate them.
+        bucket = "b--usw2-az1--x-s3"
+        fs = S3FileSystem(
+            key="dummy",
+            secret="dummy",
+            region_name="us-east-1",
+            max_workers=1,
+            retry_config=RetryConfig(attempt=1),
+            skip_instance_cache=True,
+        )
+        fs.core.MULTIPART_UPLOAD_MIN_PART_SIZE = 4
+        fs.core.MULTIPART_UPLOAD_MAX_PART_SIZE = 8
+        listing = [S3Object.directory(bucket, "dir/upload")]
+
+        def call(method, **request):
+            if method.__name__ == "create_multipart_upload":
+                return {"Bucket": bucket, "Key": request["Key"], "UploadId": "u1"}
+            if method.__name__ == "upload_part":
+                return {"ETag": '"e"'}
+            return {}
+
+        fs.core.call = mock.MagicMock(side_effect=call)
+        invalidate = fs._invalidate_upload_listings
+        invalidations = []
+
+        def interrupted_once(path):
+            invalidations.append(path)
+            if len(invalidations) == 1:
+                raise KeyboardInterrupt
+            invalidate(path)
+
+        try:
+            file = fs.open(f"s3://{bucket}/dir/upload/key", "wb", block_size=4)
+            file.write(b"abcdefgh")
+            file.flush()
+            fs._listing_cache.put_listing(f"{bucket}/dir", "/", listing)
+            with mock.patch.object(fs, "_invalidate_upload_listings", interrupted_once):
+                with pytest.raises(KeyboardInterrupt):
+                    file.discard()
+                # Stale: S3 has aborted the upload.
+                assert fs._listing_cache.get_listing(f"{bucket}/dir", "/") == listing
+                if retry == "discard":
+                    file.discard()
+                else:
+                    file.close()
+            assert fs._listing_cache.get_listing(f"{bucket}/dir", "/") is None
+            # Once invalidated, a later discard keeps the listings.
+            fs._listing_cache.put_listing(f"{bucket}/dir", "/", listing)
+            file.discard()
+            assert fs._listing_cache.get_listing(f"{bucket}/dir", "/") == listing
+        finally:
+            fs.close()
+        aborts = [
+            c for c in fs.core.call.call_args_list if c.args[0].__name__ == "abort_multipart_upload"
+        ]
+        assert len(aborts) == 1
+
     @pytest.mark.parametrize("abort_fails", [False, True])
     def test_commit_failure_and_discard(self, abort_fails):
         # GH-1014: an interrupted completion is aborted by commit(), so a
@@ -13262,7 +15947,7 @@ class TestS3File:
         # completing the upload or uploading that data alone with PutObject.
         assert file.closed
         assert file.buffer is None
-        with pytest.raises(S3MultipartStateError):
+        with pytest.raises(S3WriteStateError):
             file.commit()
         file.fs.core.complete_multipart_upload.assert_called_once()
         file.fs.core.put_object.assert_not_called()
@@ -13278,6 +15963,109 @@ class TestS3File:
         ] * (2 if abort_fails else 1)
         assert file.multipart_upload is None
         assert file.completed_parts == ()
+
+    @staticmethod
+    def _offline_write_fs():
+        # A filesystem with its own cache whose write requests are mocked.
+        fs = S3FileSystem(
+            key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
+        )
+        fs.core.create_multipart_upload = mock.MagicMock(
+            return_value=S3MultipartUpload(
+                {"Bucket": "bucket", "Key": "key", "UploadId": "uploadid"}
+            )
+        )
+        fs.core.upload_part = mock.MagicMock(
+            side_effect=lambda **kw: S3MultipartUploadPart(kw["part_number"], {"ETag": '"e"'})
+        )
+        fs.core.complete_multipart_upload = mock.MagicMock()
+        fs.core.abort_multipart_upload = mock.MagicMock()
+        fs.core.put_object = mock.MagicMock()
+        return fs
+
+    def test_failed_commit_invalidates_after_the_abort(self):
+        # GH-1455: a commit whose completion fails invalidates the cache of
+        # the path after the abort of the upload, so that an entry cached
+        # while the abort runs, which a completion that took effect despite
+        # its failure makes stale, does not survive the commit.
+        fs = self._offline_write_fs()
+        path = S3Path("bucket", "key")
+        cached = S3Object(
+            init={"ContentLength": 1},
+            type=S3ObjectType.S3_OBJECT_TYPE_FILE,
+            bucket="bucket",
+            key="key",
+        )
+        fs.core.complete_multipart_upload.side_effect = RuntimeError("complete failed")
+        # A lookup that caches the object while the abort runs.
+        fs.core.abort_multipart_upload.side_effect = lambda *args, **kwargs: (
+            fs._listing_cache.put_lookup(path, {}, cached)
+        )
+        block_size = S3Core.MULTIPART_UPLOAD_MIN_PART_SIZE
+        file = fs.open("s3://bucket/key", "wb", block_size=block_size)
+        file.write(b"x" * block_size * 2)
+        with pytest.raises(RuntimeError, match="complete failed"):
+            file.close()
+        fs.core.abort_multipart_upload.assert_called_once()
+        assert fs._listing_cache.get_lookup(path, {}) is None
+
+    @pytest.mark.parametrize("cached", ["before the commit", "during the abort"])
+    def test_missing_bucket_of_a_failed_commit_is_evicted(self, cached):
+        # GH-1455: a completion that finds the bucket missing evicts the
+        # bucket's entries before the cleanup aborts the upload, also when an
+        # interrupt ends that abort, and again once the abort has run, for an
+        # entry cached meanwhile.
+        fs = self._offline_write_fs()
+        sibling = S3Path("bucket", "other")
+        entry = S3Object(
+            init={"ContentLength": 1},
+            type=S3ObjectType.S3_OBJECT_TYPE_FILE,
+            bucket="bucket",
+            key="other",
+        )
+        fs.core.complete_multipart_upload.side_effect = s3_client_error(
+            "NoSuchBucket", 404, bucket_name="bucket"
+        )
+        if cached == "before the commit":
+            fs._listing_cache.put_lookup(sibling, {}, entry)
+            fs.core.abort_multipart_upload.side_effect = KeyboardInterrupt
+            raised = KeyboardInterrupt
+        else:
+            fs.core.abort_multipart_upload.side_effect = lambda *args, **kwargs: (
+                fs._listing_cache.put_lookup(sibling, {}, entry)
+            )
+            raised = FileNotFoundError
+        block_size = S3Core.MULTIPART_UPLOAD_MIN_PART_SIZE
+        file = fs.open("s3://bucket/key", "wb", block_size=block_size)
+        file.write(b"x" * block_size * 2)
+        with pytest.raises(raised):
+            file.close()
+        fs.core.abort_multipart_upload.assert_called_once()
+        assert fs._listing_cache.get_lookup(sibling, {}) is None
+
+    def test_interrupted_invalidation_keeps_a_committed_file_open(self):
+        # GH-1455: an interrupt while the cache is invalidated after a
+        # successful commit of a force-flushed file is raised without closing
+        # the file, and a later commit sends no other request.
+        fs = self._offline_write_fs()
+        file = fs.open("s3://bucket/key", "wb", autocommit=False)
+        file.write(b"data")
+        file.flush(force=True)
+        invalidate = fs._invalidate
+        interrupts = [KeyboardInterrupt()]
+
+        def interrupted_invalidate(path):
+            if interrupts:
+                raise interrupts.pop()
+            invalidate(path)
+
+        with mock.patch.object(fs, "_invalidate", side_effect=interrupted_invalidate):
+            with pytest.raises(KeyboardInterrupt):
+                file.commit()
+            assert not file.closed
+            file.commit()
+        file.close()
+        fs.core.put_object.assert_called_once()
 
     def test_commit_stops_at_failed_part(self):
         # GH-1178: commit() raises a failed part without waiting for the parts
@@ -13343,7 +16131,7 @@ class TestS3File:
         assert file.completed_parts
         with pytest.raises(RuntimeError):
             executor.submit(lambda: None)
-        with pytest.raises(S3MultipartStateError):
+        with pytest.raises(S3WriteStateError):
             file.commit()
         file.fs.core.complete_multipart_upload.assert_called_once()
         file.discard()
@@ -13393,7 +16181,7 @@ class TestS3File:
             operation, RetryConfig(attempt=2, multiplier=EVENT_TIMEOUT)
         )
         executor = S3ThreadPool(max_workers=1)
-        ready = _S3WriteSession.ready
+        ready = S3WriteSession.ready
 
         def interrupt_ready(session):
             # The wait of the write for the creation is interrupted.
@@ -13411,7 +16199,7 @@ class TestS3File:
         file = S3File(fs, "s3://bucket/key", mode="wb", block_size=block_size, executor=executor)
         started = time.monotonic()
         with (
-            mock.patch.object(_S3WriteSession, "ready", interrupt_ready),
+            mock.patch.object(S3WriteSession, "ready", interrupt_ready),
             pytest.raises(KeyboardInterrupt),
         ):
             file.write(b"x" * block_size)
@@ -13492,10 +16280,10 @@ class TestS3File:
         started_by_finalizer = []
         resolved = threading.Semaphore(0)
 
-        def count_close(file, complete):
+        def count_close(file, complete, attempt):
             closes.append(file)
             resolved.release()
-            close_collected(file, complete)
+            close_collected(file, complete, attempt)
 
         def record_start(file, complete):
             started_in_collection.append(S3File._in_collection())
@@ -13716,9 +16504,9 @@ class TestS3File:
         waiting = threading.Event()
         close_collected = S3File._close_collected
 
-        def close_when_released(file, complete):
+        def close_when_released(file, complete, attempt):
             assert release.wait(EVENT_TIMEOUT)
-            close_collected(file, complete)
+            close_collected(file, complete, attempt)
 
         gc.disable()
         try:
@@ -13783,9 +16571,9 @@ class TestS3File:
         errors = []
         close_collected = S3File._close_collected
 
-        def close_when_released(file, complete):
+        def close_when_released(file, complete, attempt):
             assert release.wait(EVENT_TIMEOUT)
-            close_collected(file, complete)
+            close_collected(file, complete, attempt)
 
         def close_and_commit(file):
             try:
@@ -13943,7 +16731,9 @@ class TestS3File:
         # GH-1364: when a write fails during the collection that handed over
         # the close of its file, as a text wrapper writes when it is
         # finalized, the handed-over close discards the write, which the
-        # failing write cannot wait for.
+        # failing write cannot wait for. GH-1638: the write during the
+        # collection takes no lock of the session; it finds the write failed
+        # without it.
         fs = self._make_append_fs(b"")
         failed = threading.Event()
         aborted = threading.Event()
@@ -13955,6 +16745,7 @@ class TestS3File:
 
         fs.core.upload_part.side_effect = fail_part
         fs.core.call.side_effect = lambda *args, **kwargs: aborted.set()
+        written = []
 
         class Writer:
             def __init__(self, file):
@@ -13965,8 +16756,8 @@ class TestS3File:
                 # Hands the close over, then writes another part.
                 self.file.close()
                 try:
-                    self.file.write(b"fghij")
-                except OSError as e:
+                    written.append(self.file.write(b"fghij"))
+                except S3WriteStateError as e:
                     errors.append(e)
 
         gc.disable()
@@ -13974,6 +16765,9 @@ class TestS3File:
             f = S3File(fs, "s3://bucket/key.txt", mode="wb", block_size=4)
             f.write(b"abcde")
             assert failed.wait(EVENT_TIMEOUT)
+            # Once the session has recorded the failure.
+            session = f._session
+            poll_until(lambda: session.state is S3WriteState.FAILED, "the part did not fail")
             Writer(f)
             del f
             gc.collect()
@@ -13982,10 +16776,330 @@ class TestS3File:
             gc.enable()
             shutdown_bounded(fs._request_pool)
         assert len(errors) == 1
+        assert not written
         fs.core.call.assert_called_once_with(
             S3_CLIENT.abort_multipart_upload, Bucket="bucket", Key="key.txt", UploadId="uploadid"
         )
         fs.core.complete_multipart_upload.assert_not_called()
+
+    @pytest.mark.parametrize("operation", ["commit", "discard", "write"])
+    @pytest.mark.usefixtures("handed_over_closes_end")
+    # The refused writes, also to a sealed write, raise in the finalizer; any
+    # other error there fails the test. The outer mark takes precedence.
+    @pytest.mark.filterwarnings(
+        r"ignore:(?s).*\n(ValueError|pyathena\.filesystem\.s3_writer\.S3WriteStateError)\b"
+        ":pytest.PytestUnraisableExceptionWarning"
+    )
+    @pytest.mark.filterwarnings("error::pytest.PytestUnraisableExceptionWarning")
+    def test_collected_text_wrapper_writes_to_busy_file(self, operation):
+        # GH-1638: a text wrapper of the file that the collector finalizes
+        # writes its remaining text to the file in the thread that runs the
+        # collection. When the collection ran while that thread held the
+        # lock of the write session, such as in commit() of a file flushed
+        # with flush(force=True), or in discard(), which seals the write
+        # first, the write took the lock again and waited for itself; when
+        # it ran while a write of the file uploaded the buffer, the text was
+        # written into the part being read. During a collection, the write
+        # takes no lock of the session, and is refused while the buffer is
+        # uploaded, which discards the write of the file.
+        block_size = S3Core.MULTIPART_UPLOAD_MIN_PART_SIZE
+        fs = S3FileSystem(
+            key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
+        )
+        objects, _ = store_s3_objects(fs)
+        take_waiters = S3WriteSession._take_waiters
+        submit_part = S3WriteSession.submit_part
+
+        def collect_and_take_waiters(session):
+            # A collection while the session holds its lock, in a state in
+            # which a write takes the lock to raise.
+            if session.state in (S3WriteState.COMMITTING, S3WriteState.ABORTING):
+                gc.collect()
+            return take_waiters(session)
+
+        def collect_and_submit_part(session, part_number, body):
+            # A collection while the buffer is read for the parts.
+            gc.collect()
+            return submit_part(session, part_number, body)
+
+        close_later = S3File._close_later
+        handed_over = []
+
+        def record_close_later(file):
+            handed_over.append(file)
+            close_later(file)
+
+        write = S3File.write
+        refused = []
+
+        def record_refusal(file, data):
+            try:
+                return write(file, data)
+            except (ValueError, S3WriteStateError) as e:
+                if S3File._in_collection():
+                    refused.append(type(e))
+                raise
+
+        gc.disable()
+        try:
+            file = S3File(fs, "s3://bucket/key", "wb", block_size=block_size, autocommit=False)
+            if operation == "commit":
+                file.write(b"abc")
+            elif operation == "discard":
+                file.write(b"x" * block_size)
+            wrapper = io.TextIOWrapper(file, encoding="utf-8")
+            wrapper.write("text")
+            wrapper.cycle = wrapper
+            del wrapper
+            if operation == "commit":
+                file.flush(force=True)
+                with (
+                    mock.patch.object(S3WriteSession, "_take_waiters", collect_and_take_waiters),
+                    mock.patch.object(S3File, "write", record_refusal),
+                ):
+                    call_bounded(file.commit)
+            elif operation == "discard":
+                with (
+                    mock.patch.object(S3WriteSession, "_take_waiters", collect_and_take_waiters),
+                    mock.patch.object(S3File, "write", record_refusal),
+                ):
+                    call_bounded(file.discard)
+            else:
+                with (
+                    mock.patch.object(S3WriteSession, "submit_part", collect_and_submit_part),
+                    mock.patch.object(S3File, "_close_later", record_close_later),
+                    mock.patch.object(S3File, "write", record_refusal),
+                    pytest.raises(ValueError, match="garbage collection"),
+                ):
+                    call_bounded(file.write, b"x" * block_size)
+                # The close of the wrapper is left to the flush, which closed
+                # the file, instead of to another thread meanwhile.
+                assert not handed_over
+                with pytest.raises(S3WriteStateError):
+                    file.commit()
+        finally:
+            gc.enable()
+            fs.close()
+        # The text was written after the forced flush, to a discarded write,
+        # or while the buffer was uploaded, and refused.
+        assert refused == [S3WriteStateError if operation == "discard" else ValueError]
+        assert objects.get("key") == (b"abc" if operation == "commit" else None)
+
+    def test_flush_after_final_flush_uploads_nothing(self):
+        # GH-1638: a flush without force after flush(force=True), which keeps
+        # the buffer for commit(), uploaded the buffer again when it held a
+        # block, as a write during a garbage collection, which only buffers
+        # its data, can leave it: the object held that data twice. It does
+        # nothing.
+        block_size = S3Core.MULTIPART_UPLOAD_MIN_PART_SIZE
+        fs = S3FileSystem(
+            key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
+        )
+        objects, _ = store_s3_objects(fs)
+
+        class Writer:
+            def __init__(self, file):
+                self.file = file
+                self.cycle = self
+
+            def __del__(self):
+                self.file.write(b"y" * 10)
+
+        gc.disable()
+        try:
+            file = S3File(fs, "s3://bucket/key", "wb", block_size=block_size, autocommit=False)
+            file.write(b"x" * (block_size - 5))
+            Writer(file)
+            gc.collect()
+            file.flush(force=True)
+            file.flush()
+            file.commit()
+        finally:
+            gc.enable()
+            fs.close()
+        assert objects["key"] == b"x" * (block_size - 5) + b"y" * 10
+
+    # The injected interrupts, which finalizers report as unraisable; any
+    # other error there fails the test. The outer mark takes precedence.
+    @pytest.mark.filterwarnings(
+        r"ignore:(?s).*\nKeyboardInterrupt\b:pytest.PytestUnraisableExceptionWarning"
+    )
+    @pytest.mark.filterwarnings("error::pytest.PytestUnraisableExceptionWarning")
+    def test_interrupted_collected_write_is_discarded(self):
+        # GH-1638: a write during a garbage collection, which only buffers
+        # its data, interrupted after it added the data to the buffer and
+        # before it counted it, made a later flush drop the buffer, as for a
+        # write outside a collection. The next flush closes the file without
+        # committing it, outside the collection.
+        block_size = S3Core.MULTIPART_UPLOAD_MIN_PART_SIZE
+        data = b"x" * (block_size - 1)
+
+        class Writer:
+            def __init__(self, file):
+                self.file = file
+                self.cycle = self
+
+            def __del__(self):
+                self.file.write(b"y")
+
+        def case(interrupt):
+            fs = S3FileSystem(
+                key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
+            )
+            objects, _ = store_s3_objects(fs)
+            gc.disable()
+            try:
+                file = S3File(fs, "s3://bucket/key", "wb", block_size=block_size, autocommit=False)
+                file.write(data)
+                Writer(file)
+                interrupt(gc.collect)
+                raised = False
+                try:
+                    file.flush()
+                    file.close()
+                    file.commit()
+                except (S3WriteStateError, ValueError):
+                    raised = True
+                assert objects.get("key") in ((None,) if raised else (data, data + b"y"))
+            finally:
+                gc.collect()
+                gc.enable()
+                fs.close()
+
+        assert interrupt_each_opcode(S3File.write, case) > 0
+
+    def test_interrupted_append_open_keeps_object(self):
+        # GH-1638: opening an object of less than a block for appending
+        # writes it to the buffer of the file. An interrupt on entry to that
+        # write left an open file with an empty buffer, which its close at
+        # its finalization committed in place of the object. Wherever the
+        # write is interrupted, the file is closed without committing it.
+        def case(interrupt):
+            fs = S3FileSystem(
+                key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
+            )
+            objects, _ = store_s3_objects(fs, {"key": b"old"})
+            try:
+                file = interrupt(S3File, fs, "s3://bucket/key", "ab")
+                if file is not None:
+                    file.close()
+                else:
+                    # The traceback holds the file; finalizes it.
+                    assert interrupt.error is not None
+                    interrupt.error = None
+                    gc.collect()
+                assert objects["key"] == b"old"
+            finally:
+                fs.close()
+
+        assert interrupt_each_opcode(S3File.write, case) > 0
+
+    @pytest.mark.usefixtures("handed_over_closes_end")
+    def test_close_handed_over_in_another_thread_waits_for_its_collection(self):
+        # GH-1638: a later close(), commit(), or discard() of a file whose
+        # close a collection in another thread handed over starts the close
+        # itself only if nothing has started it after a recheck, so that the
+        # later finalizers of that collection still write to the file first.
+        fs = S3FileSystem(
+            key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
+        )
+        objects, _ = store_s3_objects(fs)
+        handed_over = threading.Event()
+
+        class Writer:
+            def __init__(self, file):
+                self.file = file
+                self.cycle = self
+
+            def __del__(self):
+                self.file.close()
+                handed_over.set()
+                # As a later finalizer of the collection.
+                time.sleep(0.3)
+                self.file.write(b"more")
+
+        gc.disable()
+        try:
+            file = S3File(fs, "s3://bucket/key", "wb", autocommit=False)
+            file.write(b"abc")
+            Writer(file)
+            # A daemon thread, so that a collection that waits forever fails
+            # the test instead of hanging it.
+            collector = threading.Thread(target=gc.collect, daemon=True)
+            collector.start()
+            assert handed_over.wait(EVENT_TIMEOUT)
+            call_bounded(file.commit)
+            collector.join(EVENT_TIMEOUT)
+            assert not collector.is_alive()
+        finally:
+            gc.enable()
+            fs.close()
+        assert objects["key"] == b"abcmore"
+
+    @pytest.mark.parametrize("held", ["write", "read", None], ids=["held", "held_read", "garbage"])
+    @pytest.mark.usefixtures("handed_over_closes_end")
+    # The injected interrupts, which finalizers and callbacks of the collector
+    # report as unraisable; any other error there fails the test. The outer
+    # mark takes precedence.
+    @pytest.mark.filterwarnings(
+        r"ignore:(?s).*\nKeyboardInterrupt\b:pytest.PytestUnraisableExceptionWarning"
+    )
+    @pytest.mark.filterwarnings("error::pytest.PytestUnraisableExceptionWarning")
+    def test_interrupted_close_hand_over(self, held):
+        # GH-1638: an interrupt while a collection handed over the close of
+        # a file, or while its end started the handed-over closes, left a
+        # close that nothing started, which the exit, and a later close of a
+        # file that the caller still holds, waited for forever. They start
+        # it, and it runs once. An interrupt in a finalizer or in a callback
+        # of the collector does not reach the caller, and one on entry to
+        # the callback that ends the collection leaves the next close of the
+        # thread to the exit.
+        def case(interrupt):
+            fs = S3FileSystem(
+                key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
+            )
+            objects, requests = store_s3_objects(fs, {"key": b"old"} if held == "read" else None)
+            gc.disable()
+            try:
+                if held == "read":
+                    file = S3File(fs, "s3://bucket/key", "rb")
+                    # Its text wrapper closes the file when it is finalized.
+                    wrapper = io.TextIOWrapper(file, encoding="utf-8")
+                elif held:
+                    file = S3File(fs, "s3://bucket/key", "wb")
+                    wrapper = io.TextIOWrapper(file, encoding="utf-8")
+                    wrapper.write("abc")
+                else:
+                    file = S3File(fs, "s3://bucket/key", "wb")
+                    file.write(b"abc")
+                    file.cycle = file
+                    del file
+                if held:
+                    wrapper.cycle = wrapper
+                    del wrapper
+                with mock.patch("pyathena.filesystem.s3._handed_over_closes_waited", False):
+                    interrupt(gc.collect)
+                    if held:
+                        call_bounded(file.close)
+                    call_bounded(S3File._wait_for_handed_over_closes)
+                if held == "read":
+                    assert objects["key"] == b"old"
+                elif held:
+                    # Its buffer is not finalized, so its data is complete.
+                    assert objects["key"] == b"abc"
+                else:
+                    assert objects.get("key") in (None, b"abc")
+                assert requests.count("put_object") <= 1
+                if held:
+                    assert file.closed
+            finally:
+                # Ends a collection that the interrupt left running.
+                gc.collect()
+                gc.enable()
+                fs.close()
+
+        for target in (S3File._close_later, S3File._track_collection, S3File._start_close):
+            assert interrupt_each_opcode(target, case) > 0
 
     @pytest.mark.parametrize("autocommit", [True, False])
     def test_upload_chunk_multipart(self, autocommit):

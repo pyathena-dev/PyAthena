@@ -24,8 +24,21 @@ from tests.pyathena.util import (
     STSResponder,
     answered_result_stream,
     placeholder_connection,
+    query_results_response,
     result_stream_data,
 )
+
+
+def _csv_result_connection():
+    """Return a mocked connection whose query has a 4-byte CSV result file of one column.
+
+    Returns:
+        The connection.
+    """
+    connection = MagicMock()
+    connection.client.get_query_results.return_value = query_results_response([("a", "integer")])
+    connection.s3_client.head_object.return_value = {"ContentLength": 4}
+    return connection
 
 
 class TestAthenaArrowResultSet:
@@ -68,24 +81,7 @@ class TestAthenaArrowResultSet:
 
         No AWS calls; the Athena and S3 clients and pyarrow's S3 filesystem are mocked.
         """
-        connection = MagicMock()
-        connection.client.get_query_results.return_value = {
-            "ResultSet": {
-                "ResultSetMetadata": {
-                    "ColumnInfo": [
-                        {
-                            "Name": "a",
-                            "Type": "integer",
-                            "Precision": 10,
-                            "Scale": 0,
-                            "Nullable": "UNKNOWN",
-                        }
-                    ]
-                },
-                "Rows": [],
-            }
-        }
-        connection.s3_client.head_object.return_value = {"ContentLength": 4}
+        connection = _csv_result_connection()
         with patch("pyarrow.fs.S3FileSystem") as file_system:
             file = file_system.return_value.open_input_file.return_value
             file.size.side_effect = OSError("HEAD failed")
@@ -160,6 +156,94 @@ class TestAthenaArrowResultSet:
         assert result_set.fetchall() == []
         assert result_set.fetchone() is None
 
+    def test_s3_filesystem_kwargs_reach_the_filesystem(self):
+        """The result set's S3 filesystem takes the given keyword arguments.
+
+        No AWS calls; the Athena and S3 clients and pyarrow's S3 filesystem are mocked.
+        """
+        with patch("pyarrow.fs.S3FileSystem") as file_system:
+            file = file_system.return_value.open_input_file.return_value
+            file.size.side_effect = OSError("HEAD failed")
+            with pytest.raises(OperationalError):
+                AthenaArrowResultSet(
+                    connection=_csv_result_connection(),
+                    converter=DefaultArrowTypeConverter(),
+                    query_execution=MagicMock(
+                        state=AthenaQueryExecution.STATE_SUCCEEDED,
+                        output_location="s3://bucket/query.csv",
+                        substatement_type="SELECT",
+                    ),
+                    arraysize=1,
+                    retry_config=RetryConfig(),
+                    s3_filesystem_kwargs={"endpoint_override": "s3.internal:443"},
+                )
+        assert file_system.call_args.kwargs["endpoint_override"] == "s3.internal:443"
+
+    @pytest.mark.parametrize("error_type", [TypeError, ValueError])
+    def test_csv_read_raises_filesystem_error_as_is(self, error_type):
+        """An error creating the S3 filesystem of a CSV read is raised as it is.
+
+        No AWS calls; the Athena and S3 clients are mocked, and pyarrow's
+        ``S3FileSystem`` raises one of the errors it raises for invalid arguments.
+        """
+        error = error_type("invalid S3 filesystem argument")
+        with (
+            patch("pyarrow.fs.S3FileSystem", side_effect=error),
+            pytest.raises(error_type) as raised,
+        ):
+            AthenaArrowResultSet(
+                connection=_csv_result_connection(),
+                converter=DefaultArrowTypeConverter(),
+                query_execution=MagicMock(
+                    state=AthenaQueryExecution.STATE_SUCCEEDED,
+                    output_location="s3://bucket/query.csv",
+                    substatement_type="SELECT",
+                ),
+                arraysize=1,
+                retry_config=RetryConfig(),
+            )
+        assert raised.value is error
+
+    @pytest.mark.parametrize(
+        ("state", "output_location", "rows"),
+        [
+            (AthenaQueryExecution.STATE_FAILED, "s3://bucket/query.csv", []),
+            (AthenaQueryExecution.STATE_SUCCEEDED, None, [(1,)]),
+        ],
+        ids=["failed", "managed_results"],
+    )
+    def test_result_without_file_creates_no_filesystem(self, state, output_location, rows):
+        """A result without a result file creates no S3 filesystem, which could fail it.
+
+        Neither a failed query nor managed query result storage, read from the
+        ``GetQueryResults`` rows, reads a file. No AWS calls; the Athena client is
+        mocked.
+        """
+        response = query_results_response([("a", "integer")])
+        # The header row and one row of the GetQueryResults rows.
+        response["ResultSet"]["Rows"] = [
+            {"Data": [{"VarCharValue": "a"}]},
+            {"Data": [{"VarCharValue": "1"}]},
+        ]
+        connection = MagicMock()
+        connection.client.get_query_results.return_value = response
+        with patch.object(
+            AthenaArrowResultSetMetadataReader, "_create_s3_file_system"
+        ) as create_s3_file_system:
+            result_set = AthenaArrowResultSet(
+                connection=connection,
+                converter=DefaultArrowTypeConverter(),
+                query_execution=MagicMock(
+                    state=state, output_location=output_location, substatement_type="SELECT"
+                ),
+                arraysize=1,
+                retry_config=RetryConfig(),
+            )
+            fetched = result_set.fetchall()
+        create_s3_file_system.assert_not_called()
+        assert result_set.state == state
+        assert fetched == rows
+
 
 class TestAthenaArrowResultSetMetadataReader:
     @pytest.mark.parametrize(
@@ -216,6 +300,113 @@ class TestAthenaArrowResultSetMetadataReader:
             # role's session token reaches the filesystem.
             assert sts.signed_with == ["PROCESSKEY"]
             assert options["session_token"] == "session_token"
+
+    @pytest.mark.parametrize(
+        "timeouts",
+        [
+            {"connect_timeout": 7.0},
+            {"request_timeout": 8.0},
+            {"connect_timeout": 7.0, "request_timeout": 8.0},
+        ],
+        ids=["connect_timeout", "request_timeout", "both"],
+    )
+    @pytest.mark.usefixtures("offline_aws_config")
+    def test_s3_filesystem_kwargs(self, timeouts):
+        """The S3 filesystem takes the given keyword arguments, over the reader's timeouts.
+
+        A timeout the options leave out is the reader's. No AWS calls; the
+        filesystem is only created.
+        """
+        with placeholder_connection(region_name="us-west-2") as connection:
+            fs = AthenaArrowResultSetMetadataReader(
+                connection,
+                MagicMock(),
+                RetryConfig(),
+                connect_timeout=3.0,
+                request_timeout=4.0,
+                s3_filesystem_kwargs={
+                    "endpoint_override": "s3.internal:443",
+                    "scheme": "http",
+                    "proxy_options": "http://proxy:3128",
+                    "tls_ca_file_path": "/etc/ssl/ca.pem",
+                    **timeouts,
+                },
+            ).filesystem
+
+        options = fs.__reduce__()[1][0]
+        assert {
+            key: options[key]
+            for key in (
+                "endpoint_override",
+                "scheme",
+                "proxy_options",
+                "tls_ca_file_path",
+                "connect_timeout",
+                "request_timeout",
+                "region",
+                "access_key",
+            )
+        } == {
+            "endpoint_override": "s3.internal:443",
+            "scheme": "http",
+            "proxy_options": {
+                "scheme": "http",
+                "host": "proxy",
+                "port": 3128,
+                "username": "",
+                "password": "",
+            },
+            "tls_ca_file_path": "/etc/ssl/ca.pem",
+            "connect_timeout": 3.0,
+            "request_timeout": 4.0,
+            **timeouts,
+            "region": "us-west-2",
+            "access_key": "access_key",
+        }
+
+    @pytest.mark.parametrize("key", ["region", "access_key", "secret_key", "session_token"])
+    @pytest.mark.usefixtures("offline_aws_config")
+    def test_s3_filesystem_kwargs_keep_connection_region_and_credentials(self, key):
+        """The region and the credentials of the S3 filesystem come from the connection."""
+        with placeholder_connection() as connection:
+            reader = AthenaArrowResultSetMetadataReader(
+                connection, MagicMock(), RetryConfig(), s3_filesystem_kwargs={key: "other"}
+            )
+            with pytest.raises(TypeError):
+                _ = reader.filesystem
+
+    @pytest.mark.usefixtures("offline_aws_config")
+    @pytest.mark.parametrize("error_type", [TypeError, ValueError])
+    def test_unload_read_raises_filesystem_error_as_is(self, error_type):
+        """An error creating the S3 filesystem of an UNLOAD read is raised as it is.
+
+        No AWS calls; the data manifest is mocked, and pyarrow's ``S3FileSystem``
+        raises one of the errors it raises for invalid arguments.
+        """
+        error = error_type("invalid S3 filesystem argument")
+        with (
+            placeholder_connection() as connection,
+            patch("pyarrow.fs.S3FileSystem", side_effect=error),
+        ):
+            reader = AthenaArrowResultSetMetadataReader(
+                connection,
+                MagicMock(
+                    output_location="s3://bucket/path/",
+                    data_manifest_location="s3://bucket/path/manifest.csv",
+                ),
+                RetryConfig(),
+                unload=True,
+            )
+            with (
+                patch.object(
+                    connection.s3_client,
+                    "get_object",
+                    return_value={"Body": io.BytesIO(b"s3://bucket/path/part-0.parquet")},
+                ),
+                pytest.raises(error_type) as raised,
+            ):
+                reader.read()
+        assert raised.value is error
 
 
 def _opaque_hugeint(*values):

@@ -109,6 +109,7 @@ class S3ClientError:
         self._code: str = str(error_info.get("Code", ""))
         self._message: str = str(error_info.get("Message", error))
         self._condition: str = str(error_info.get("Condition", ""))
+        self._operation_name: str | None = getattr(error, "operation_name", None)
         bucket_name = error_info.get("BucketName")
         self._bucket_name: str | None = str(bucket_name) if bucket_name else None
         response_metadata = error.response.get("ResponseMetadata", {})
@@ -179,6 +180,39 @@ class S3ClientError:
             ``ClientError``.
         """
         return isinstance(error, FileNotFoundError) and cls.code_of(error) == "NoSuchUpload"
+
+    @classmethod
+    def is_copy_source_precondition_failed(cls, error: BaseException) -> bool:
+        """Tell whether an error is the 412 of an ETag condition on the source of a copy.
+
+        CopyObject and UploadPartCopy name the failed
+        ``x-amz-copy-source-If-Match`` condition, compared without regard to
+        case. The 412 of the HeadObject that reads the source of a multipart
+        copy on ``IfMatch`` has no body, so its code is ``412``, and it is
+        taken for one; another operation's 412 without a body is not. A
+        HeadObject that also sent ``IfUnmodifiedSince`` gives the same 412
+        when that condition fails, which this method cannot tell apart; a
+        move consults it only when it added the ``CopySourceIfMatch`` of its
+        copy itself, whatever other conditions the copy carries. A 412 of
+        another condition, such as ``x-amz-copy-source-If-None-Match`` or
+        ``If-None-Match`` on the destination, names that condition.
+
+        Args:
+            error: The exception, possibly raised from a botocore
+                ``ClientError``.
+
+        Returns:
+            True for such a 412.
+        """
+        response = cls.of(error)
+        return (
+            response is not None
+            and response.http_status_code == 412
+            and (
+                (response.code == "412" and response._operation_name == "HeadObject")
+                or response._condition.lower() == "x-amz-copy-source-if-match"
+            )
+        )
 
     @property
     def code(self) -> str:

@@ -5,7 +5,7 @@ from __future__ import annotations
 import operator
 import re
 from collections.abc import Callable, Mapping
-from itertools import product
+from itertools import chain, product
 from typing import TYPE_CHECKING, Any, ClassVar, cast
 
 from sqlalchemy import exc, select, type_coerce, types, util
@@ -21,20 +21,25 @@ from sqlalchemy.sql.compiler import (
 from sqlalchemy.sql.elements import (
     BindParameter,
     Cast,
+    ClauseList,
     CollectionAggregate,
     ColumnClause,
     Null,
+    Over,
     Slice,
     TextClause,
     UnaryExpression,
     _label_reference,
     _textual_label_reference,
 )
+from sqlalchemy.sql.functions import FunctionAsBinary, FunctionElement
 from sqlalchemy.sql.schema import Column
 from sqlalchemy.sql.selectable import (
     CompoundSelect,
     FromClauseAlias,
     ScalarSelect,
+    ScalarValues,
+    SelectBase,
     TableClause,
 )
 
@@ -68,7 +73,8 @@ if TYPE_CHECKING:
         Table,
         UniqueConstraint,
     )
-    from sqlalchemy.sql.ddl import CreateTable
+    from sqlalchemy.sql.ddl import CreateTable, ExecutableDDLElement
+    from sqlalchemy.sql.elements import BinaryExpression, ClauseElement
     from sqlalchemy.sql.functions import Function
     from sqlalchemy.sql.selectable import GenerativeSelect
     from sqlalchemy.sql.type_api import TypeEngine, _LiteralProcessorType
@@ -179,6 +185,21 @@ class AthenaTypeCompiler(GenericTypeCompiler):
     @override
     def visit_DATE(self, type_: types.Date, **kw: Any) -> str:
         return "DATE"
+
+    def visit_INTERVAL(self, type_: TypeEngine[Any], **kw: Any) -> str:
+        """Reject an interval column, which Athena tables do not have.
+
+        Args:
+            type_: The interval type.
+            **kw: Compilation keyword arguments.
+
+        Raises:
+            CompileError: Always; ``Interval(native=False)`` stores a TIMESTAMP.
+        """
+        raise exc.CompileError(
+            f"Data type `{type_}` is not supported in Athena tables; "
+            "use Interval(native=False) to store an interval as a TIMESTAMP"
+        )
 
     @override
     def visit_TIME(self, type_: types.Time, **kw: Any) -> str:
@@ -435,7 +456,7 @@ class AthenaDMLTypeCompiler(GenericTypeCompiler):
             and resolved.precision is None
         ):
             raise exc.CompileError(
-                "ARRAY decimal values require explicit Numeric precision; "
+                "ARRAY, MAP, and ROW decimal values require explicit Numeric precision; "
                 "specify precision and scale to avoid implicit rounding"
             )
         # Dispatch the declared type so a compilation rule registered for a
@@ -499,6 +520,18 @@ class AthenaDMLTypeCompiler(GenericTypeCompiler):
         if isinstance(type_, AthenaTimestamp) and type_.precision is not None:
             return f"TIMESTAMP({type_.precision})"
         return "TIMESTAMP(6)"
+
+    def visit_INTERVAL(self, type_: TypeEngine[Any], **kw: Any) -> str:
+        """Return Athena's day-to-second interval type.
+
+        Args:
+            type_: The interval type.
+            **kw: Compilation keyword arguments.
+
+        Returns:
+            ``INTERVAL DAY TO SECOND``.
+        """
+        return "INTERVAL DAY TO SECOND"
 
     @override
     def visit_TIME(self, type_: types.Time, **kw: Any) -> str:
@@ -661,11 +694,18 @@ class AthenaStatementCompiler(SQLCompiler):
         https://docs.aws.amazon.com/athena/latest/ug/ddl-sql-reference.html
     """
 
-    _TIME_TRAVEL_HINTS: ClassVar[tuple[str, ...]] = (
-        "FOR TIMESTAMP AS OF",
-        "FOR SYSTEM_TIME AS OF",
-        "FOR VERSION AS OF",
-        "FOR SYSTEM_VERSION AS OF",
+    # The start of a time-travel hint, matched against hint.upper(), with any
+    # of the whitespace that Athena reads before and between the keywords.
+    _TIME_TRAVEL_HINT_PATTERN: ClassVar[re.Pattern[str]] = re.compile(
+        r"[ \t\r\n]*FOR[ \t\r\n]+(?:TIMESTAMP|SYSTEM_TIME|VERSION|SYSTEM_VERSION)"
+        r"[ \t\r\n]+AS[ \t\r\n]+OF"
+    )
+    # Whitespace, AS, whitespace, and the first character of a name, as an
+    # alias follows a rendered table; the rendered table that precedes the
+    # match marks where the alias starts. A match starts only at the first
+    # whitespace of a run, so a search stays linear.
+    _ALIAS_KEYWORD_PATTERN: ClassVar[re.Pattern[str]] = re.compile(
+        r"(?<![ \t\r\n])[ \t\r\n]+[Aa][Ss][ \t\r\n]+[^ \t\r\n]"
     )
 
     @util.memoized_property
@@ -770,19 +810,55 @@ class AthenaStatementCompiler(SQLCompiler):
         """
         return _ArrayUpdateCompiler(self).process(expression, **kw)
 
-    def _array_lambda_name(self):
-        names = {
-            str(
-                element.text if isinstance(element, TextClause) else getattr(element, "name", "")
-            ).lower()
-            for element in visitors.iterate(self.statement)
-        }
+    def _array_lambda_names(self, comparison: BinaryExpression[Any], count: int) -> list[str]:
+        """Return lambda variable names for an ARRAY quantified comparison.
+
+        The comparison becomes the body of the lambda, so the name avoids the
+        names in the comparison and in the statement: element names, textual
+        SQL, and the names and schemas of the tables of their elements. The
+        statement is the compiled one, or, when the compiler has none, the
+        outermost statement being compiled, such as the SELECT that
+        ``CreateView`` or ``Select.into()`` stores; without either, only the
+        comparison is scanned. Schemas are checked as declared: a compiled
+        statement is reused with other ``schema_translate_map`` values, so the
+        translated names are not known here.
+
+        Args:
+            comparison: The comparison with an ``any_()`` or ``all_()`` operand.
+            count: The number of names to return.
+
+        Returns:
+            ``count`` ``_pyathena_element_<n>`` names that none of these names
+            contains and that this compiler has not returned before.
+        """
+        scopes: list[ClauseElement] = [comparison]
+        if self.statement is not None:
+            scopes.append(self.statement)
+        elif self.stack:
+            scopes.append(self.stack[0]["selectable"])
+        names: set[str] = set()
+        for element in chain.from_iterable(visitors.iterate(scope) for scope in scopes):
+            if isinstance(element, TextClause):
+                names.add(element.text.lower())
+                continue
+            table = getattr(element, "table", None)
+            for name in (
+                getattr(element, "name", None),
+                getattr(table, "name", None),
+                getattr(table, "schema", None),
+            ):
+                if name is not None:
+                    names.add(str(name).lower())
         index = getattr(self, "_array_lambda_index", 0)
-        # Textual SQL can embed a column name inside a larger expression.
-        while any(f"_pyathena_element_{index}" in name for name in names):
+        variables = []
+        for _ in range(count):
+            # Textual SQL can embed a column name inside a larger expression.
+            while any(f"_pyathena_element_{index}" in name for name in names):
+                index += 1
+            variables.append(f"_pyathena_element_{index}")
             index += 1
-        self._array_lambda_index = index + 1
-        return f"_pyathena_element_{index}"
+        self._array_lambda_index = index
+        return variables
 
     @override
     def visit_binary(
@@ -799,10 +875,10 @@ class AthenaStatementCompiler(SQLCompiler):
             from_linter=from_linter,
             lateral_from_linter=lateral_from_linter,
         )
-        aggregate = binary.right
         aggregate_on_left = isinstance(binary.left, CollectionAggregate)
-        if aggregate_on_left:
-            aggregate = binary.left
+        aggregate, operand = (
+            (binary.left, binary.right) if aggregate_on_left else (binary.right, binary.left)
+        )
         array_type = (
             self._array_type_inspector.array_type(aggregate.element.type)
             if isinstance(aggregate, CollectionAggregate)
@@ -811,8 +887,6 @@ class AthenaStatementCompiler(SQLCompiler):
         )
         if array_type is not None:
             item_type = _ArrayTypeInspector.item_type(array_type)
-            # The value compared with each element.
-            operand = binary.right if aggregate_on_left else binary.left
             if (
                 not aggregate_on_left
                 and isinstance(operand, BindParameter)
@@ -852,7 +926,9 @@ class AthenaStatementCompiler(SQLCompiler):
         """Render a comparison with ``any_()`` or ``all_()`` of an array.
 
         It renders ``any_match()`` or ``all_match()`` with a lambda that
-        compares each element.
+        compares each element. An operand that Athena rejects in a lambda, such
+        as a subquery or a function call, is evaluated outside it and passed in
+        through ``zip_with()``.
 
         Args:
             binary: The comparison.
@@ -866,16 +942,59 @@ class AthenaStatementCompiler(SQLCompiler):
         Returns:
             The SQL of the comparison.
         """
-        variable = self._array_lambda_name()
+        # Athena rejects a lambda that contains a subquery, an aggregate, or a
+        # window function, so an operand with a subquery, a function call, or
+        # a window is evaluated outside the lambda and passed in through
+        # zip_with(). The several values of BETWEEN and IN, and the arguments
+        # of a function used as a comparison, stay inside it.
+        moved = (
+            not isinstance(binary, FunctionAsBinary)
+            and binary.operator
+            not in (
+                operators.between_op,
+                operators.not_between_op,
+                operators.in_op,
+                operators.not_in_op,
+            )
+            and any(
+                isinstance(element, (SelectBase, ScalarValues, FunctionElement, Over))
+                for element in visitors.iterate(operand)
+            )
+        )
+        variable, *outside = self._array_lambda_names(binary, 3 if moved else 1)
         predicate = binary._clone()
+        if isinstance(predicate, FunctionAsBinary):
+            # Its left and right are entries of the function's argument list,
+            # which the clone shares with the caller. Copy the function, its
+            # grouping, and the list, not the arguments; an annotated function
+            # copies the list that it memoizes, so drop that.
+            sql_function = predicate.sql_function._clone()
+            grouping = sql_function.clause_expr._clone()
+            arguments = cast(ClauseList, grouping.element)._clone()
+            arguments.clauses = list(arguments.clauses)
+            grouping.element = arguments
+            sql_function.clause_expr = grouping
+            sql_function._reset_memoizations()
+            predicate.sql_function = sql_function
         element: Column[Any] = Column(variable, item_type)
+        compared = operand
+        if moved:
+            operand_variable, array_variable = outside
+            compared = Column(operand_variable, operand.type)
+            value = self.process(operand, **kw)
         predicate.left, predicate.right = (
-            (element, operand) if aggregate_on_left else (operand, element)
+            (element, compared) if aggregate_on_left else (compared, element)
         )
         sql = super().visit_binary(predicate, override_operator=override_operator, **kw)
         function = "any_match" if aggregate.operator is operators.any_op else "all_match"
         array = self.process(aggregate.element, **kw)
-        return f"{function}({array}, {variable} -> {sql})"
+        if not moved:
+            return f"{function}({array}, {variable} -> {sql})"
+        match = f"{function}({array_variable}, {variable} -> {sql})"
+        return (
+            f"zip_with(ARRAY[{value}], ARRAY[{array}], "
+            f"({operand_variable}, {array_variable}) -> {match})[1]"
+        )
 
     def visit_getitem_binary(self, binary, operator, **kw):
         """Render an ARRAY index as ``element_at()`` and an ARRAY slice as ``slice()``.
@@ -1161,6 +1280,7 @@ class AthenaStatementCompiler(SQLCompiler):
         ``DECIMAL(38, scale)`` with its own scale, since Athena reads a decimal
         literal as DOUBLE; the widest precision keeps the cast from overflowing.
         An INTEGER divisor of an INTEGER dividend is made DOUBLE.
+        A ``TypeDecorator`` operand is classified by its declared ``impl`` type.
 
         Args:
             binary: The division expression.
@@ -1170,8 +1290,8 @@ class AthenaStatementCompiler(SQLCompiler):
         Returns:
             The division SQL.
         """
-        left_type = binary.left.type
-        right_type = binary.right.type
+        left_type = self._division_operand_type(binary.left)
+        right_type = self._division_operand_type(binary.right)
 
         if isinstance(left_type, types.Float) or isinstance(right_type, types.Float):
             division_type: TypeEngine[Any] = types.DOUBLE()
@@ -1183,9 +1303,9 @@ class AthenaStatementCompiler(SQLCompiler):
 
         if isinstance(left_type, types.Numeric) or isinstance(right_type, types.Numeric):
             return (
-                self.process(self._cast_decimal_literal_column(binary.left), **kw)
+                self.process(self._cast_decimal_literal_column(binary.left, left_type), **kw)
                 + " / "
-                + self.process(self._cast_decimal_literal_column(binary.right), **kw)
+                + self.process(self._cast_decimal_literal_column(binary.right, right_type), **kw)
             )
 
         if isinstance(left_type, types.Integer) and isinstance(right_type, types.Integer):
@@ -1197,7 +1317,25 @@ class AthenaStatementCompiler(SQLCompiler):
 
         return super().visit_truediv_binary(binary, operator, **kw)
 
-    def _cast_decimal_literal_column(self, operand):
+    def _division_operand_type(self, operand):
+        """Return the type that classifies an operand of a division.
+
+        A ``TypeDecorator`` is read as its declared ``impl``, without
+        ``load_dialect_impl()``. A ``with_variant()`` type is read as its base type,
+        since the statement cache key does not include the variants.
+
+        Args:
+            operand: An operand of a division.
+
+        Returns:
+            The operand type, with any ``TypeDecorator`` replaced by its ``impl`` type.
+        """
+        type_ = operand.type
+        while isinstance(type_, types.TypeDecorator):
+            type_ = type_.impl_instance
+        return type_
+
+    def _cast_decimal_literal_column(self, operand, operand_type):
         """Cast a ``literal_column()`` typed DECIMAL with a precision to ``DECIMAL(38, scale)``.
 
         Athena reads a decimal literal such as ``5.52`` as DOUBLE, so a literal column
@@ -1205,12 +1343,13 @@ class AthenaStatementCompiler(SQLCompiler):
         the cast from overflowing.
 
         Args:
-            operand: An operand of an arithmetic expression.
+            operand: An operand of a division.
+            operand_type: The type that classifies the operand, from
+                ``_division_operand_type()``.
 
         Returns:
             The cast operand, or the operand itself if it is not such a literal column.
         """
-        operand_type = operand.type
         if (
             isinstance(operand, ColumnClause)
             and operand.is_literal
@@ -1234,9 +1373,18 @@ class AthenaStatementCompiler(SQLCompiler):
         Raises:
             CompileError: For a type that cannot be cast.
         """
-        type_clause = self._dml_type_compiler.process(
-            cast.type, require_precision=cast._annotations.get("_pyathena_array_bind", False)
-        )
+        bound_value = cast._annotations.get("_pyathena_array_bind", False)
+        if (
+            bound_value
+            and isinstance(
+                self._array_type_inspector.dialect_type(cast.type), (AthenaMap, AthenaStruct)
+            )
+            and self._array_type_inspector.has_unknown_type(cast.type)
+        ):
+            # A MAP or ROW whose types are not known, such as a reflected one,
+            # binds its value without the cast.
+            return self.process(cast.clause, **kwargs)
+        type_clause = self._dml_type_compiler.process(cast.type, require_precision=bound_value)
         return f"CAST({self.process(cast.clause, **kwargs)} AS {type_clause})"
 
     def visit_athena_array_json_projection(self, expression, **kw):
@@ -1300,13 +1448,18 @@ class AthenaStatementCompiler(SQLCompiler):
 
     @override
     def format_from_hint_text(self, sqltext, table, hint, iscrud):
-        """Place a time-travel hint of an aliased table before the alias.
+        """Place a time-travel hint of a table before the table's alias.
 
         Athena reads ``FOR ... AS OF`` between a table and its alias.
         ``SQLCompiler.visit_alias()`` passes the rendered table followed by the
-        alias, so the hint goes before that alias suffix and the table keeps its
-        quoting and schema translation. Other hints, unaliased tables, and
-        subqueries keep SQLAlchemy's placement after the text.
+        alias; in a SELECT, ``SQLCompiler.visit_table()`` passes a table without
+        a schema followed by the alias that it can generate when the FROM
+        clause also has an unaliased table of the same name with a schema. The
+        hint goes between the table and the alias, so the table keeps its
+        quoting and schema translation. Other hints, tables without an alias,
+        unaliased DML target tables, and subqueries keep SQLAlchemy's placement
+        after the text. Any hint that ends with a line comment also ends with a
+        line break, as ``_end_line_comment()`` describes.
 
         Args:
             sqltext: The rendered FROM element.
@@ -1317,23 +1470,115 @@ class AthenaStatementCompiler(SQLCompiler):
         Returns:
             The FROM element with the hint.
         """
+        # The time-travel recognition reads the hint as given: a quoted_name
+        # keeps its own upper().
+        ended = self._end_line_comment(hint)
         element = table
         while isinstance(element, FromClauseAlias):
             element = element.element
         if (
-            element is not table
-            and isinstance(element, TableClause)
-            and hint.upper().startswith(self._TIME_TRAVEL_HINTS)
+            isinstance(element, TableClause)
+            # A DML target table keeps the default placement: its text may end
+            # with what a subclass hook appended.
+            and not (element is table and iscrud)
+            # A hint that is not a string, unlike SQLAlchemy's annotation, is
+            # not read. The type itself, not isinstance(), which a proxy can
+            # satisfy.
+            and issubclass(type(hint), str)
+            and self._TIME_TRAVEL_HINT_PATTERN.match(hint.upper())
         ):
-            # SQLCompiler's own alias name, as visit_alias() rendered it,
-            # without what a subclass hook may append.
-            suffix = self.get_render_as_alias_suffix(
-                SQLCompiler.visit_alias(self, table, ashint=True)
-            )
-            prefix = sqltext.removesuffix(suffix)
-            if prefix != sqltext:
-                return super().format_from_hint_text(prefix, table, hint, iscrud) + suffix
-        return super().format_from_hint_text(sqltext, table, hint, iscrud)
+            try:
+                parts = self._split_alias(sqltext, table, element is table)
+            except Exception:
+                # A table or an alias that only a subclass hook can render.
+                parts = None
+            if parts is not None:
+                prefix, suffix = parts
+                return super().format_from_hint_text(prefix, table, ended, iscrud) + suffix
+        return super().format_from_hint_text(sqltext, table, ended, iscrud)
+
+    @override
+    def get_statement_hint_text(self, hint_texts):
+        """Join the statement hints of a SELECT.
+
+        Each hint that ends with a line comment also ends with a line break, as
+        ``_end_line_comment()`` describes.
+
+        Args:
+            hint_texts: The statement hint texts for this dialect.
+
+        Returns:
+            The statement hint text.
+        """
+        return super().get_statement_hint_text(
+            [self._end_line_comment(text) for text in hint_texts]
+        )
+
+    def _end_line_comment(self, hint):
+        """End a hint's trailing line comment with a line break.
+
+        What follows a hint is rendered on the hint's line, such as an alias,
+        another FROM element, a JOIN, the WHERE clause of a DELETE, a UNION, or
+        a closing parenthesis. A line comment at the end of the hint would turn
+        that text into a comment. A hint whose last line contains ``--`` gets a
+        line break, even when the ``--`` is not a comment, such as one in a
+        string literal that the hint closes; a line break between tokens does
+        not change what the statement does.
+
+        Args:
+            hint: A FROM hint or a statement hint.
+
+        Returns:
+            The hint, with a line break when it needs one.
+        """
+        # The type itself, not isinstance(), which a proxy can satisfy.
+        if issubclass(type(hint), str) and "--" in hint.rpartition("\n")[2]:
+            return hint + "\n"
+        return hint
+
+    def _split_alias(self, sqltext, table, is_table):
+        """Split the rendered text of a FROM element before its alias.
+
+        For an alias, the suffix is SQLCompiler's own alias name, as
+        ``visit_alias()`` rendered it, without what a subclass hook may append.
+        For a table, the text must continue the table as ``visit_table()``
+        renders it with AS and a name, such as the alias that it generates;
+        other text, such as a name that a subclass hook rendered differently,
+        does not split, and text without AS does not render the table again.
+        Only names that are strings, as SQLAlchemy annotates them, are rendered
+        again: the identifier preparer caches what it quotes for later
+        statements.
+
+        Args:
+            sqltext: The rendered FROM element.
+            table: The table or alias that the hint applies to.
+            is_table: Whether ``table`` is a table rather than an alias.
+
+        Returns:
+            The text before the alias and the alias suffix, or ``None`` when the
+            text does not split.
+        """
+        # The type itself, not isinstance(), which a proxy can satisfy.
+        schema = table.schema if is_table else None
+        if not issubclass(type(table.name), str) or not (
+            schema is None or issubclass(type(schema), str)
+        ):
+            return None
+        if is_table:
+            if self._ALIAS_KEYWORD_PATTERN.search(sqltext) is None:
+                return None
+            prefix = SQLCompiler.visit_table(self, table, asfrom=True)
+            suffix = sqltext.removeprefix(prefix)
+            if sqltext.startswith(prefix) and self._ALIAS_KEYWORD_PATTERN.match(suffix):
+                # The caller's text, not the rendering, which can be a
+                # quoted_name.
+                return sqltext[: len(prefix)], suffix
+            return None
+        suffix = self.get_render_as_alias_suffix(SQLCompiler.visit_alias(self, table, ashint=True))
+        prefix = sqltext.removesuffix(suffix)
+        if prefix != sqltext:
+            return prefix, suffix
+        return None
 
 
 class AthenaDDLCompiler(DDLCompiler):
@@ -1355,8 +1600,10 @@ class AthenaDDLCompiler(DDLCompiler):
     - Partitioning (both Hive-style and Iceberg transforms)
     - Bucketing/clustering for optimized queries
 
-    The compiler uses backtick quoting for DDL identifiers (different from
-    DML which uses double quotes) and handles Athena's reserved words.
+    Athena parses most DDL with Hive, so the compiler quotes identifiers with
+    backticks and the DDL reserved words. ``CREATE VIEW``, ``DROP VIEW``, and
+    ``CREATE TABLE AS``, which Athena parses with Trino, use the double quotes
+    and reserved words of DML instead.
 
     Example:
         A table created with this compiler might generate::
@@ -1377,6 +1624,14 @@ class AthenaDDLCompiler(DDLCompiler):
         https://docs.aws.amazon.com/athena/latest/ug/create-table.html
     """
 
+    # The visit names of the DDL statements that Athena parses with Trino.
+    _TRINO_STATEMENTS: ClassVar[frozenset[str]] = frozenset(
+        {"create_view", "drop_view", "create_table_as"}
+    )
+
+    _parsed_by_trino: bool
+    _preparer: IdentifierPreparer
+
     # The column option that gives the argument of each Iceberg partition
     # transform that takes one.
     _PARTITION_TRANSFORM_ARGUMENTS: ClassVar[Mapping[str, str]] = {
@@ -1393,29 +1648,30 @@ class AthenaDDLCompiler(DDLCompiler):
 
     @preparer.setter
     def preparer(self, value: IdentifierPreparer) -> None:
-        """Keep a DDL preparer and replace any other preparer with one.
+        """Keep the assigned preparer for a statement in ``_TRINO_STATEMENTS``.
 
-        ``Compiler.__init__`` assigns the dialect's DML preparer and then, for a
-        ``schema_translate_map``, a copy of the current preparer that renders
-        schema placeholders. Keeping that copy translates the schema while
-        quoting with backticks and the DDL reserved words.
+        Any other statement replaces a preparer that is not an
+        ``AthenaDDLIdentifierPreparer`` with one. ``Compiled.__init__`` assigns
+        the dialect's DML preparer and then, for a ``schema_translate_map``, a
+        copy of the current preparer that renders schema placeholders, so
+        translated schemas are quoted like the statement's other names.
 
         Args:
             value: The preparer to use.
         """
-        if not isinstance(value, AthenaDDLIdentifierPreparer):
+        if not self._parsed_by_trino and not isinstance(value, AthenaDDLIdentifierPreparer):
             value = AthenaDDLIdentifierPreparer(self.dialect)
         self._preparer = value
 
     def __init__(
         self,
         dialect: AthenaDialect,
-        statement: CreateTable,
+        statement: ExecutableDDLElement,
         schema_translate_map: dict[str | None, str | None] | None = None,
         render_schema_translate: bool = False,
         compile_kwargs: dict[str, Any] | None = None,
     ):
-        """Initialize the DDL compiler with an ``AthenaDDLIdentifierPreparer``.
+        """Initialize the DDL compiler with the preparer for the statement's parser.
 
         Args:
             dialect: The Athena dialect.
@@ -1427,6 +1683,10 @@ class AthenaDDLCompiler(DDLCompiler):
             compile_kwargs: Compiler keyword arguments. ``None`` is replaced with
                 an empty mapping.
         """
+        # Compiled.__init__ assigns the preparer before it stores the statement.
+        self._parsed_by_trino = (
+            statement is not None and statement.__visit_name__ in self._TRINO_STATEMENTS
+        )
         super().__init__(
             dialect=dialect,
             statement=statement,

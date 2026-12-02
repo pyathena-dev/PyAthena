@@ -124,12 +124,12 @@ fs.get("s3://YOUR_S3_BUCKET/path/to/", "local/dir/", recursive=True, batch_size=
 and with `-1`, it is the filesystem's `max_workers`. The transfers of a batch run in
 threads of their own. With several transfers at once, each object sends at most
 `max(1, max_workers // n)` range reads, parts, or part copies at once, `n` being the
-smaller of `batch_size` and the number of objects, so that a batch keeps about
-`max_workers` requests in the request pool and as many parts in memory; a smaller
-`max_workers` given to the method is kept. A single object keeps the filesystem's
-`max_workers`. `cat`, `cat_ranges`, and a small `pipe` send their single request from the
-transfer's thread, so a `batch_size` larger than `max_workers` sends that many requests
-at once.
+smaller of `batch_size` and the number of paired paths (for `put`, of the local files),
+so that a batch keeps about `max_workers` requests in the request pool and as many parts
+in memory; a smaller positive `max_workers` given to the method is kept. A single paired
+path keeps the filesystem's `max_workers` by default. `cat`, `cat_ranges`, and a small `pipe` send their
+single request from the transfer's thread, so a `batch_size` larger than `max_workers`
+sends that many requests at once.
 As with fsspec's `AsyncFileSystem`, the mapping of `pipe` may be any object other than a
 string with an `items()` method, such as a `dict` or a `types.MappingProxyType`, and the
 starts and ends of `cat_ranges` may be lists, tuples, or other sequences with one offset
@@ -185,6 +185,32 @@ transfers, `rm` sends every request, also after one fails, and raises once they 
 ended: the first exception that a request raised, in the order of the requests, or else
 an `OSError` that lists the objects that S3 did not delete.
 
+`mv` deletes the copied sources with DeleteObjects requests as `rm` sends them, and
+deletes a source without a `?versionId=` suffix only if it still has the ETag of the
+object that was copied, so a replacement with another ETag is kept. Such a source is
+copied with `CopySourceIfMatch` on the ETag of its lookup, which can come from the
+cache. If that condition fails with 412, the source is looked up again without the cache
+and copied once more on the ETag of that lookup. The source is then deleted on the ETag
+that it was copied with. If another client replaces a source after its copy with an
+object of another ETag, S3 keeps the replacement, and once every request has ended, `mv`
+raises an `OSError` that lists it with `PreconditionFailed`. A source that another
+client deleted after its copy, including one whose current version is a delete marker,
+is no error. A source that more than one pair copies is deleted on the ETag of the last
+of those copies in the order of the pairs. A `CopySourceIfMatch` given as a keyword
+argument is sent instead, and the source is deleted on that ETag. With a
+`CopySourceIfUnmodifiedSince` given as a keyword argument, and no `CopySourceIfMatch`,
+no `CopySourceIfMatch` is added to a CopyObject request, and the source is looked up
+without the cache and deleted on the ETag of that lookup, which that request is not
+bound to (the parts of a multipart copy are bound to the ETag of its HeadObject). Once
+every copy has succeeded, a source that no longer has the ETag of that lookup fails the
+deletion with `PreconditionFailed`, and one that has it again is deleted. A 412 of
+another condition, such as `IfNoneMatch="*"` on the destination, fails the move without
+another copy. A source with a `?versionId=` suffix, including `null`, is deleted by its
+version ID without an ETag, which S3 does not accept together with a version ID, so a
+write that replaces a `null` version after its copy is deleted. In a bucket with
+versioning enabled, the deletion of a key adds a delete marker. Deleting on an ETag
+needs `s3:GetObject` on the source in addition to `s3:DeleteObject`.
+
 `get` and `get_file` download each object in waves of parallel range reads of the block
 size: at most `max_workers` ranges at a time, and no more than the request pool runs at
 once. The ranges of a wave are written in order before the next wave is read, so a
@@ -230,8 +256,11 @@ raises its error instead of uploading the rest of the data, and aborts the multi
 upload after the parts being uploaded or copied finish. A part that fails after the last
 write raises its error at the next write, when the file is closed, or when the
 transaction commits, and the multipart upload is aborted.
-`max_workers` is an argument of `S3FileSystem`, `AioS3FileSystem`, `open`, `put`, and
-`pipe`.
+`max_workers` is an argument of `S3FileSystem`, `AioS3FileSystem`, `open`, and the
+transfer methods, such as `get`, `put`, `pipe`, `cp`, and `mv`. `open`, `get_file`,
+`put_file`, and `pipe_file` raise `ValueError` for a `max_workers` that is not positive
+when they transfer a file, whatever its size, before transferring anything; `get`,
+`put`, and `pipe` take 0 for the default, as `None`.
 
 The requests that the files and operations of a filesystem run in parallel (range
 reads, parts, part copies, the ACLs of a recursive `chmod`, the DeleteObjects batches of
@@ -270,8 +299,9 @@ closed is closed when it is finalized, which commits its written data unless
 - When it is finalized during a pass of the cyclic garbage collector, it is closed in a
   new thread that starts once the collection has ended. When it is finalized in a
   thread of an `S3ThreadPool`, such as the request pool of a filesystem, it is closed
-  in a new thread. The interpreter waits for these closes when it exits. If no thread
-  can be started, the file is left unclosed and its multipart upload incomplete.
+  in a new thread. The interpreter waits for these closes when it exits, and starts
+  one that an interrupt kept from starting once it was handed over. If no thread can
+  be started, the file is left unclosed and its multipart upload incomplete.
 - When its last reference is dropped elsewhere, it is closed before that returns.
 - During interpreter finalization, or after the exit has waited for the closes in new
   threads, it is closed in the finalizing thread instead of a new thread. The request
@@ -284,7 +314,14 @@ of the file is not committed, and its multipart upload is aborted.
 `close()` called during a pass of the cyclic garbage collector, such as by another
 finalizer, closes the file in the same way, in a new thread that starts once the
 collection has ended, and returns before the file is closed. A later `close()`,
-`commit()`, or `discard()` of the file waits for that close to end. During a collection
+`commit()`, or `discard()` of the file waits for that close to end, and starts it if an
+interrupt kept it from starting. One in another thread also starts it once it is still
+not started after a second, so a collection whose finalizers take longer than that can
+see the file closed before it ends. A `close()` during a collection that interrupted a
+flush, commit, or discard of the file in the same thread is left to that operation
+instead, and the file stays open if the operation leaves it open, until it is closed or
+finalized; a `commit()`, `discard()`, or `flush(force=True)` then raises `RuntimeError`.
+During a collection
 or in a thread of an `S3ThreadPool`, `close()` returns without waiting instead, and
 `commit()` and `discard()` raise `RuntimeError`. If no thread could be started for that
 close, a later `close()`, `commit()`, or `discard()` of the file elsewhere closes it
@@ -292,9 +329,14 @@ first.
 
 A file opened in text mode is closed by its text wrapper when the wrapper is finalized.
 The wrapper writes its remaining text to the file in the thread that finalizes it, and
-then closes the file there, or as above during a collection. That write waits as any
-write does, so in a thread of an `S3ThreadPool` it can wait forever for a part of the
-file that is queued behind that thread.
+then closes the file there, or as above during a collection. During a collection, that
+write only adds the text to the buffer of the file, which the close that the collection
+hands over uploads; if the collection runs while a flush of the same file that is not
+its final flush uploads the buffer, the text is refused, and that flush closes the file
+without committing it. Text written once the final flush has begun raises `ValueError`,
+as fsspec does after `flush(force=True)`, and is not committed.
+Otherwise, the write waits as any write does, so in a thread of an `S3ThreadPool` it can
+wait forever for a part of the file that is queued behind that thread.
 
 An interrupt, such as Ctrl+C, or a failure while a file reads ranges in parallel
 cancels the range reads that have not started, and the running ones make no further
@@ -312,8 +354,12 @@ the data of finished requests can stay referenced until the garbage collector fr
 and a multipart upload can be left incomplete. `clear_multipart_uploads` removes such
 uploads.
 
-A file returned by `open` whose write or commit has failed, or which has been
-discarded, cannot be committed: its `commit()` raises `S3MultipartStateError`. Inside a
+A file returned by `open` whose write, flush, or commit has failed, also in the final
+flush of `close()`, or which has been discarded, cannot be committed: its `commit()`
+raises `S3WriteStateError`, or first an error of the write that has not been raised yet,
+such as that of a failed request. An interrupt that stops a flush, also the final flush of
+`close()` or `commit()`, or a write after it added data to the buffer, does the same as
+a failure. Inside a
 transaction, a write error that the caller catches therefore makes the transaction fail
 when it commits, and fsspec discards the files of the transaction that are not
 committed yet.
@@ -325,12 +371,20 @@ file that was not closed in this way. A text or compressed file that wraps the `
 keeps data of its own until it is closed, so close it before the transaction commits.
 
 `discard()` of an `S3File` opened for writing drops the buffered data, closes the file,
-and aborts its multipart upload, so that a later `close()`, also at the end of a `with`
-block, commits nothing.
+and aborts the multipart upload of an uncommitted write, so that a later `close()`, also
+at the end of a `with` block, commits nothing. A write that is already committed, such
+as by `flush(force=True)` with autocommit, or by a close handed over to another thread
+that `discard()` waits for first, stays committed, and `discard()` aborts nothing. A file
+that an interrupt of `discard()` leaves open after it discarded the write raises
+`S3WriteStateError` from `write()`, and its `close()` commits nothing. Closing a file again does not wait again for the
+running requests whose wait an interrupt stopped.
 
-The block size for writing, given by the `block_size` argument of `open` or by the
-filesystem's `default_block_size`, must be between 5 MiB and 5 GiB, inclusive, the part
-size limits of a multipart upload. Otherwise, `open` raises `ValueError`.
+The block size for writing, given by the `block_size` argument of `open`, `put`, and
+`pipe` or, if it is omitted or `None`, by the filesystem's `default_block_size`, must be
+between 5 MiB and 5 GiB, inclusive, the part size limits of a multipart upload.
+Otherwise, `open`, `put`, and `pipe` raise `ValueError` before uploading anything,
+whatever the size of the data and also in a transaction. For these writes, a block size
+of 0 or a negative one is not valid.
 
 A multipart upload consists of at most 10,000 parts. `put` and `pipe` upload one part
 per block, so with the default block size they can upload up to about 48.8 GiB
@@ -346,7 +400,12 @@ limit raises `ValueError` and aborts its multipart upload. Multipart copies with
 use parts large enough to stay within the limit.
 
 `cp` copies an object larger than 5 GiB with a multipart upload instead of a single
-CopyObject request, with the same result as CopyObject. If HeadObject reports a size
+CopyObject request, with the same result as CopyObject. Its `block_size` (5 GiB by
+default) is the target size of the copied parts (see `part_ranges()` below), and its
+`max_workers` the number of part copies at once; 0 or `None` selects the default. Once
+they have paired a source with a destination, including a directory that they skip,
+`cp` and `mv` raise `ValueError` for a `block_size` outside 5 MiB to 5 GiB or a negative
+`max_workers` before copying anything, whatever the size of the source. If HeadObject reports a size
 of at most 5 GiB when the copy starts, for example because the size that `cp` found
 came from a cached listing, the object is copied with CopyObject instead. If CopyObject
 rejects a source with `InvalidRequest` because it has grown past 5 GiB since its size
@@ -365,8 +424,12 @@ from that version, which needs `s3:GetObjectVersion` and, to copy the tags,
 `s3:GetObjectVersionTagging` on the source. A source without a version, or with the
 `null` version, is copied on the condition of the ETag that HeadObject reported: each
 part copy is sent with `CopySourceIfMatch`, and a part copy that finds the source
-replaced fails the copy and aborts its multipart upload. A `CopySourceIfMatch` or
-`CopySourceIfUnmodifiedSince` given as a keyword argument is sent instead. The tags are
+replaced fails the copy and aborts its multipart upload. A `CopySourceIfMatch` given
+as a keyword argument is sent instead. HeadObject receives a given `CopySourceIfMatch`
+as `IfMatch` and a given `CopySourceIfUnmodifiedSince` as `IfUnmodifiedSince`, so a
+source that fails them fails the copy with 412 before anything is written; with a
+`CopySourceIfUnmodifiedSince`, the parts are also bound to the ETag of the object that
+HeadObject read. The tags are
 read and the annotations listed before anything is written; each annotation is read from
 the source and copied after the upload completes, so the destination exists without them until the last one is
 written. Once the upload has completed, every annotation is attempted, at most
@@ -396,19 +459,8 @@ is paired in order with a list or tuple of destinations.
 protocol or a trailing slash needs to be a string. On Windows, `pathlib.Path` joins
 its parts with backslashes, so S3 paths need `PurePosixPath`.
 
-Paths are normalized as in fsspec, which drops a trailing slash (except the slashes
-that end a version ID, as described under Versioning), so `info`, `isfile`,
-and `open` treat `s3://YOUR_S3_BUCKET/dir/` as `s3://YOUR_S3_BUCKET/dir`: the object
-`dir` if it exists, and otherwise the directory `dir`. An object whose key ends in a
-slash, such as a folder marker, is therefore not a file for these methods. Opening
-`dir/` for reading reads the object `dir` or raises `FileNotFoundError`. Opening it for
-writing, `pipe`, `pipe_file`, and `put_file` write the object `dir`. A path with a
-`?versionId=` suffix keeps the slash and refers to the object. `find`, and `ls` of the directory, list the object as a file
-entry. `cp_file`, and `copy` and `mv` with lists of both sources and destinations, copy
-the object at the key as written, such as a folder marker `dir/`. `cat_file` uses the
-key as written. Without a `?versionId=` suffix, it reads
-such an object without a range, with a non-empty range of non-negative offsets, or with
-a negative `start` and no `end`, and raises `FileNotFoundError` for other ranges.
+A trailing slash names a key, a directory, or a destination directory, depending on
+the method, as described under Trailing slashes in Path addressing.
 
 A directory is named after its key prefix without the last slash. A key with an empty
 segment, such as `dir//x`, therefore lies in the directory `dir/`, which `ls` of `dir`
@@ -459,8 +511,17 @@ with fs.open("s3://YOUR_S3_BUCKET/path/to/data.csv", "wb", ContentType="text/csv
 `SSECustomer*` parameters of an object encrypted with a customer-provided key (SSE-C)
 as keyword arguments, and ignore other request parameters. The lookups of the object
 by `open`, and the existence checks of `"xb"`, `mode="create"` and
-`touch(truncate=False)`, send these parameters of the file or the write. A lookup with them uses only the cached results of lookups with the same
-values, not cached listings. The existence checks do not use the listing cache.
+`touch(truncate=False)`, send these parameters of the file or the write. A lookup
+whose parameters, over those of `s3_additional_kwargs` and `requester_pays`, are the
+filesystem's own uses the cached results of lookups without them. It also uses the cached
+listings, except that a lookup that gives the `SSECustomer*` parameters does not use the
+listings of objects, which do not check a customer-provided key, and a bucket lookup that
+gives `ExpectedBucketOwner` does not use the bucket listing (ListBuckets), which does not
+check it.
+A lookup with other values uses only the cached results of lookups with the same values,
+not cached listings. HeadBucket sends only `ExpectedBucketOwner`, so a bucket lookup uses
+the cached results of lookups with the same `ExpectedBucketOwner`. The existence checks
+do not use the listing cache.
 
 ```python
 sse_c = {"SSECustomerAlgorithm": "AES256", "SSECustomerKey": YOUR_32_BYTE_KEY}
@@ -724,6 +785,14 @@ version, named as `ls(versions=True)` names it, without listing the keys under t
 path. They look the version up as `info()` does: if HeadObject reports it missing,
 `ls()` raises `FileNotFoundError` and `find()` returns nothing, and other errors, such
 as the `400 Bad Request` of a version ID that the bucket rejects, are raised.
+`info()` of a version other than `null` that the path or `version_id` names gives the
+entry the name `bucket/key?versionId=<id>`, as `ls(versions=True)` names a version, and
+`du("s3://YOUR_S3_BUCKET/key?versionId=<id>", total=False)` names its size the same
+way; an entry looked up without a version, or with the `null` version, is named after
+its key. The `version_id` of an entry looked up with HeadObject is the version that
+HeadObject reports, or else the requested one, also without `version_aware`, which
+alone pins reads to it. An entry listed with
+ListObjectsV2, such as one that `info()` answers from a cached listing, has none.
 
 ```python
 fs = s3_filesystem(
@@ -765,6 +834,19 @@ check unversioned, enabled, and suspended states. See [Testing](testing.md) for 
 command and required test permissions.
 
 ## Path addressing
+
+### Protocols
+
+A path passed to a method of the filesystem may start with `s3://` or `s3a://`, with
+`s3::` or `s3a::` as fsspec chains a protocol, or with no protocol:
+`s3::YOUR_S3_BUCKET/key` names what `s3://YOUR_S3_BUCKET/key` names. fsspec's own
+functions, such as `fsspec.open_files()` and `fsspec.get_mapper()`, read `::` as the
+separator of a chained URL, so pass them `s3://` paths. One protocol is removed, so a
+method that reads a path that starts with two, such as `s3://s3://YOUR_S3_BUCKET/key`,
+raises `ValueError`, except that `isfile()` returns `False`, and that `cat_ranges()` with
+the default `on_error="return"` returns the error for that range, as for any invalid
+path. `unstrip_protocol()` writes
+`s3::YOUR_S3_BUCKET/key` as `s3://YOUR_S3_BUCKET/key`, and does not check the path.
 
 ### Keys that look like version paths
 
@@ -809,13 +891,39 @@ key as its `path`. Its `url()`, `metadata()`, `getxattr()` and `setxattr()` addr
 bucket, key and version, and a pickled copy of the file reopens its `path`, which names
 the version.
 
-### Bucket paths with a trailing double slash
+### Trailing slashes
 
-`s3://YOUR_S3_BUCKET//` names the key `/` for `cat_file()`, `rm_file()`, the source of
-`cp_file()` and a non-recursive `chmod()`, and the bucket for `info()` and the listings,
-such as `ls()` and `find()`, which remove trailing slashes. A recursive `chmod()` of it
-changes the ACLs of the objects that `find()` lists, including the key `/`, and not the
-ACL of the bucket. A write to it, such as `pipe_file()`, raises `ValueError`.
+What a trailing slash names depends on the method:
+
+| Methods | `s3://YOUR_S3_BUCKET/dir/` | `s3://YOUR_S3_BUCKET//` |
+| --- | --- | --- |
+| Single-object methods: `cat_file`, `get_file`, `pipe_file`, `put_file`, `rm_file`, `touch`, `cp_file` (source and destination), `sign`, `metadata`, `getxattr`, `setxattr`, `get_tags`, `put_tags`, and a non-recursive `chmod` | The key `dir/`, such as a folder marker | The key `/` |
+| Lookups and listings: `info`, `exists`, `isfile`, `isdir`, `size`, `checksum`, `created`, `modified`, `open`, `ls`, `find`, `walk`, `du`, `tree`, `mkdir`, and `rmdir` | `dir`: `info` describes the object `dir` if it exists, and otherwise the directory `dir`; `isfile` and `open` take only the object `dir`; the listings list the directory `dir`, and `ls` returns the object `dir`, if it exists, when no key starts with `dir/` | The bucket |
+| Batch methods: `cat`, `rm`, `copy`, `mv`, `get`, `put`, `pipe`, `expand_path`, `glob`, and a recursive `chmod` | As in fsspec: a source that the method expands is `dir`, as for the lookups, and a single destination of `copy`, `mv`, `get`, or `put` is the directory `dir`; a source in a list paired with a list of destinations is the key `dir/`, as below | The bucket, except in the lists of `copy`, `mv`, and `get` described below, where it is the key `/` |
+
+The lookups and listings normalize paths as fsspec does, dropping the trailing slashes
+(except the slashes that end a version ID, as described under Versioning). An object
+whose key ends in a slash, such as a folder marker, is therefore not a file for them:
+opening `dir/` for reading reads the object `dir` or raises `FileNotFoundError`, and
+opening it for writing, and `pipe`, write the object `dir`, while `pipe_file` and
+`put_file` write the object `dir/`. A path with a `?versionId=` suffix keeps the slash
+and refers to the object. `find`, and `ls` of the directory, list the object as a file
+entry, and `copy`, `mv`, and `get` with lists of both sources and destinations copy or
+download it at its key as written, as `cp_file` and `get_file` do, and `copy` and `mv`
+write each destination given in a list, and paired with an object, at its key as written:
+`get(["s3://YOUR_S3_BUCKET/dir/"], ["out"])` downloads the folder marker `dir/`, and
+`get(["s3://YOUR_S3_BUCKET/dir"], ["out"])` the object `dir`. `cat_file` sizes a range
+that needs the size of the object, such as one with a negative `end`, by the key as
+written. `get_file` creates a local directory only when no object has the key as
+written and the path is a directory: `get_file` of `dir/` downloads a folder marker
+`dir/`.
+
+A recursive `chmod()` of `s3://YOUR_S3_BUCKET//` changes the ACLs of the objects that
+`find()` lists, including the key `/`, and not the ACL of the bucket. With a `version_id`
+argument, `cat_file()` and `get_file()` read that version of the key `/`, while `info()`
+of `s3://YOUR_S3_BUCKET//` looks up the bucket and raises `ValueError`, because a bucket
+has no versions. A version in the path, as in `s3://YOUR_S3_BUCKET//?versionId=v1`, is a
+version of the key `/`, also for `info()`, as described under Versioning.
 
 ## Bucket lifecycle
 
@@ -943,9 +1051,15 @@ print(result.etag, result.version_id)
 DeleteObjects request accepts. `S3DeleteBatch.from_paths()` groups paths into batches
 of up to 1,000 objects per bucket. The objects that S3 could not delete are in the
 `errors` of the returned `S3DeleteResult`, not raised; as in S3, deleting a key that
-does not exist is not an error. With `quiet=False`, its `deleted_objects` holds the
-deleted objects with the delete marker fields of the response, and `deleted` their
-paths; a quiet batch, the default, returns neither.
+does not exist without an ETag is not an error. With `quiet=False`, its
+`deleted_objects` holds the deleted objects with the delete marker fields of the
+response, and `deleted` their paths; a quiet batch, the default, returns neither.
+The `etags` of a batch, or of `from_paths()` by path, delete an object only if it still
+has that ETag. S3 evaluates the ETag on the current version, and reports
+`PreconditionFailed` for an object with another ETag, `NoSuchKey` for a key that does
+not exist or whose current version is a delete marker, and `NotImplemented` for an
+object with both a version ID and an ETag. `S3DeleteResult.raise_for_errors()` leaves
+out the `NoSuchKey` errors.
 
 ```python
 from pyathena.filesystem.s3_object import S3DeleteBatch
@@ -1019,7 +1133,7 @@ treated as not passed. To create a directory bucket, pass its `Location` and `Bu
 ### Multipart writer
 
 `S3MultipartWriter` provides synchronous multipart requests and part planning without fsspec.
-It plans the parts of the write session of `S3File` and `AioS3StreamedFile`, which sends them through `S3Core`; applications can also construct it on an `S3Core`.
+It plans the parts of the write session (`S3WriteSession`, see [Write session](filesystem-write-session)) of `S3File` and `AioS3StreamedFile`, which sends them through `S3Core`; applications can also construct it on an `S3Core`.
 The constructor validates the destination and block size without sending a request.
 The caller owns the buffer and executor, collects part results in number order, and waits for running requests before completing or aborting.
 Serialize initiation and finalization; part requests can run in parallel after initiation.
@@ -1061,13 +1175,64 @@ The caller can therefore retry a failed abort.
 The writer does not invalidate the filesystem cache; call `fs.invalidate_cache()` after a direct write.
 
 When an `S3File` wait for multipart creation is interrupted, it waits for any creation that has already started and recovers the successful response before aborting.
-It drops the buffer and closes the file before waiting, so a later close cannot upload the interrupted write, and a deferred commit raises `S3MultipartStateError`.
+It drops the buffer and closes the file before waiting, so a later close cannot upload the interrupted write, and a deferred commit raises `S3WriteStateError`.
 A Ctrl-C during the blocking recovery wait does not stop it; it is raised once the upload is aborted, and otherwise the original error is re-raised.
 An additional interruption outside that wait can stop cleanup; once the upload identity is known, `discard()` can retry the abort.
 An abort failure retains the upload identity for `discard()` to retry.
 An abort answered with `NoSuchUpload` discards the write, since the upload no longer exists; after a completion that took effect although it failed, such as one whose response was lost, the object holds the written data.
-A failed `commit()` also closes the file without its buffered data and aborts the multipart upload, if any; a later `commit()` raises `S3MultipartStateError`.
+A failed `commit()` also closes the file without its buffered data and aborts the multipart upload, if any; a later `commit()` raises `S3WriteStateError`.
 Cancelling a `write()` of a file from `open_async()` while it waits to submit a part closes the file without committing and aborts its multipart upload after the running part requests finish; a commit that `close()` or `flush(force=True)` has already queued still completes.
+
+(filesystem-write-session)=
+
+### Write session
+
+`S3WriteSession` in `pyathena.filesystem.s3_writer` sends the requests of one write of an object and keeps its state; `S3File`, `AioS3StreamedFile`, and the multipart copies of `S3FileSystem` write through it.
+It commits a write with a single PutObject request, or with a multipart upload whose parts it uploads or copies on an `S3Executor`, at most `max_workers` at once.
+The constructor sends no request.
+
+```python
+from pyathena.filesystem.s3_executor import S3ThreadPool
+from pyathena.filesystem.s3_writer import S3WriteSession
+
+with S3ThreadPool(max_workers=4) as executor:
+    session = S3WriteSession(
+        core,
+        S3Path("YOUR_S3_BUCKET", "path/to/object"),
+        executor,
+        block_size=5 * 2**20,
+        max_workers=4,
+    )
+    try:
+        if size >= 5 * 2**20:
+            session.start()
+            for part_number, body in session.iter_parts(stream):
+                session.wait_ready()
+                session.submit_part(part_number, body)
+            result = session.commit()
+        else:
+            result = session.commit(stream.read())
+    except BaseException:
+        session.abort_or_log()
+        raise
+```
+
+`start()` creates the multipart upload, which needs at least one part before `commit()`; without it, `commit(body)` writes `body` with PutObject, and `None` or empty bytes send no body of their own, as with `S3Core.put_object()`, so a `Body` among the parameters of that PutObject request is sent instead: the prepared parameters of `put_object`, which replace the `request_kwargs` of the session when the session has them, also as an empty mapping, and the `request_kwargs` of the core.
+After `start()`, `commit()` completes the upload once its parts have been uploaded, and rejects a non-empty `body`.
+A successful commit returns its result again without another request.
+`ready()` returns a future, and `wait_ready()` blocks, until another part may be submitted.
+An interrupt in the thread that changes the session can leave a future of `ready()` unresolved; wait for it with a timeout and call `ready()` again, as `wait_ready()` does.
+`check()` raises the first failure of a request; after it, the operations that the failure prevents raise `S3WriteStateError`, which is also available under its former name `S3MultipartStateError`.
+`state` returns an `S3WriteState`, such as `ACTIVE`, `COMMITTING`, `COMMITTED`, or `ABORT_FAILED`.
+
+`abort()` cancels the part requests that have not started, waits for the running ones, and aborts the upload; it raises a failure of the abort and keeps the upload, so that a later `abort()` retries.
+`abort_or_log()` logs such a failure, with the upload ID, instead of raising it, for a caller that raises the error that ended the write.
+A driver that cannot block reserves the commit with `reserve_commit()` before it queues the call to `commit()`, withdraws the reservation with `withdraw_commit()` if that call never runs, and begins an abort with `begin_abort()`.
+`commit_attempts` counts the commit requests that have started to be sent, including failed ones, which may have committed the object.
+
+The `request_kwargs` of the session are added to each request whose operation accepts them, except those that describe the payload of the object, such as `ContentMD5`, which `S3Core` sends with PutObject only, and, as the checksums of a `FULL_OBJECT` upload, with its completion (see `S3Core.call()`).
+`prepared_params` gives the parameters of the requests of an operation by client method name, such as `create_multipart_upload`; they are sent as given, must not give the fields that `S3Core` sets from the path, the upload, and the part, such as `Bucket` or `UploadId`, yield to those that it sets from the upload, such as its checksum algorithm, and replace the `request_kwargs` of the session for that operation.
+The session does not invalidate the filesystem cache; call `fs.invalidate_cache()` after a direct write.
 
 ### Multipart requests
 
@@ -1081,21 +1246,21 @@ ranges of the parts that copy it, by the part limits `MULTIPART_UPLOAD_MIN_PART_
 `MULTIPART_UPLOAD_MAX_PARTS` parts of the block size, the check that `put` and `pipe`
 make before uploading.
 
-`copy_object()` copies an object with one CopyObject request, which accepts objects
-up to `MULTIPART_UPLOAD_MAX_PART_SIZE`. For a larger object, `plan_multipart_copy()`
-reads the source and returns an `S3MultipartCopyPlan`: the version to copy, the byte
-ranges of the parts, the parameters of each multipart upload request (with
-`CopySourceIfMatch` on the ETag of a source without a version to pin), and the
-annotations to copy, so that the multipart upload writes the metadata, tags and
-annotations that CopyObject would. It sends HeadObject, then GetObjectTagging and
-ListObjectAnnotations unless the directives or the source exclude them, and writes
-nothing. If HeadObject reports a size that fits in one CopyObject request, nothing else
-is read, and the plan's `fits_single_request` says to copy with `copy_object()`
-instead. `copy_object_annotation()` copies one annotation onto the destination after
-the upload completes, with GetObjectAnnotation and PutObjectAnnotation. As with
-`get_object()`, the payload is closed after the read, and a failure to read it raises
-the botocore exception and is not retried. The filesystems' `cp_file()`, `copy()` and
-`mv()` run these plans.
+`copy_object()` copies an object with one CopyObject request, which accepts objects up
+to `MULTIPART_UPLOAD_MAX_PART_SIZE`. For a larger object, `plan_multipart_copy()` reads
+the source and returns an `S3MultipartCopyPlan`: the version to copy, the byte ranges of
+the parts, the parameters of each multipart upload request (with `CopySourceIfMatch` on
+the ETag of a source without a version to pin, and the given `CopySourceIfMatch` and
+`CopySourceIfUnmodifiedSince` also sent to HeadObject), and the annotations to copy, so
+that the multipart upload writes the metadata, tags and annotations that CopyObject
+would. It sends HeadObject, then GetObjectTagging and ListObjectAnnotations unless the
+directives or the source exclude them, and writes nothing. If HeadObject reports a size
+that fits in one CopyObject request, nothing else is read, and the plan's
+`fits_single_request` says to copy with `copy_object()` instead.
+`copy_object_annotation()` copies one annotation onto the destination after the upload
+completes, with GetObjectAnnotation and PutObjectAnnotation. As with `get_object()`, the
+payload is closed after the read, and a failure to read it raises the botocore exception
+and is not retried. The filesystems' `cp_file()`, `copy()` and `mv()` run these plans.
 
 The plan reads the directives from the parameters of the copy and the `request_kwargs`
 of the core together, as CopyObject would receive them, and reads the source with their

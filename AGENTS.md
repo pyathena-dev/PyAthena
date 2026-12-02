@@ -56,6 +56,7 @@ just lint   # Python lint, format check, mypy, CloudFormation validation, and li
 ```bash
 # ALWAYS run `just lint` first — tests will fail if lint doesn't pass
 just test offline     # PyAthena tests that need no AWS, with no AWS credentials or .env
+just test offline-sqla 2.0     # SQLAlchemy tests that need no AWS on the latest 2.0 release (also 2.1, or a version)
 just test pyathena    # PyAthena tests, including AWS integration (runs lint first)
 just test sqla        # SQLAlchemy compliance suite
 just test sqla-async  # SQLAlchemy async compliance suite
