@@ -5142,6 +5142,29 @@ class TestS3FileSystem:
         call(fs, tmp_path)
         assert {p.name: p.read_bytes() for p in tmp_path.iterdir()} == expected
 
+    def test_mv_version_of_marker_into_directory(self):
+        # GH-1491: a version of the key dir/ moved into a directory is named
+        # dir/ there, not the folder marker of the directory itself.
+        fs = S3FileSystem(
+            key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
+        )
+        _, requests = serve_s3_keys(fs, {"dir/", "out/"})
+        fs.mv(S3Path("bucket", "dir/", "v1"), "s3://bucket/out/")
+        assert [r["Key"] for name, r in requests if name == "copy_object"] == ["out/dir/"]
+
+    def test_get_keeps_an_explicit_local_path(self, tmp_path):
+        # GH-1491: a local path given in a list is used as given; only one
+        # that get() names after a key that ends in a slash drops the slash.
+        saved = tmp_path / "saved"
+        saved.write_bytes(b"keep")
+        fs = S3FileSystem(
+            key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
+        )
+        serve_s3_keys(fs, {"x"})
+        with pytest.raises(OSError):
+            fs.get(S3Path("bucket", "x"), [f"{saved}/"])
+        assert saved.read_bytes() == b"keep"
+
     def test_put_into_list_of_s3path(self, tmp_path):
         # GH-1491: a list of destinations may hold an S3Path, written at its
         # key as written; it raised AttributeError.

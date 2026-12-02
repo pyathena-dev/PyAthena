@@ -890,7 +890,7 @@ trailing slashes. `fs.ls(S3Path("YOUR_S3_BUCKET", "dir/"))` lists the directory 
 as `fs.ls("s3://YOUR_S3_BUCKET/dir/")` does, while `fs.open()`, and `rm()`, `cat()`,
 `copy()` and `get()` without `recursive`, address the object `dir/`; with `recursive`,
 they address it, if it exists, and what is listed below the directory `dir`, but not the
-object `dir`. `fs.glob()` returns an `S3Path` if
+object `dir`. `fs.glob()` returns the name of an `S3Path`, `str()` of it, if
 `fs.info()` finds it, as the object or as the directory. A single `S3Path` source that
 `get()` writes into a local directory is named after its key without the trailing slash.
 `S3Path("YOUR_S3_BUCKET", "/")` is the key `/`, and its directory holds the keys that

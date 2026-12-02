@@ -176,16 +176,16 @@ class S3PathPairing:
         names = [
             p.name if isinstance(p, S3Path) else S3Path._split_version_id(p)[0] for p in sources
         ]
-        # The destinations of a single S3Path source without a version, which
-        # names one object, that are named below the destination are named
-        # after its directory, the key without the trailing slashes: fsspec
-        # names them after the common prefix of the names.
+        # The destinations of a single S3Path source that are named below the
+        # destination are named after its directory, the key without the
+        # trailing slashes: fsspec names them after the common prefix of the
+        # names. A version names one object, which a recursive copy to a
+        # new path writes at that path.
         root = (
             [S3Object.directory_of(path1).to_path().name]
             if isinstance(path1, S3Path)
-            and not path1.version_id
             and isinstance(path2, (str, S3Path))
-            and (exists or self.recursive)
+            and (exists or (self.recursive and not path1.version_id))
             else []
         )
         target = self._destination_name(path2) if isinstance(path2, S3Path) else path2

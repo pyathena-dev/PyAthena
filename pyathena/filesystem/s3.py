@@ -3918,12 +3918,17 @@ class S3FileSystem(AbstractFileSystem):
                 if not (pairing.expands and pairing.recursive)
                 else set()
             )
-            if pairing.expands and literals:
-                # A local path names a file without the slash that ends the
-                # key, as the key dir/ is written to dir in a directory.
+            if pairing.expands and literals and isinstance(pairing.path2, str):
+                # A local path named after a key that ends in a slash names a
+                # file without the slash, as the key dir/ is written to dir in
+                # a directory.
                 pairs = [
                     (rp, lp.rstrip("/") or lp)
-                    if rp in literals and isinstance(lp, str) and lp.endswith("/")
+                    if isinstance(rp, S3Path)
+                    and rp in literals
+                    and rp.name.endswith("/")
+                    and isinstance(lp, str)
+                    and lp.endswith("/")
                     else (rp, lp)
                     for rp, lp in pairs
                 ]
