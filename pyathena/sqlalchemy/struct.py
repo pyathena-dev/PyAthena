@@ -15,7 +15,7 @@ from typing import Any
 from sqlalchemy.sql import sqltypes
 from sqlalchemy.sql.type_api import TypeEngine
 
-from pyathena.sqlalchemy.array import _CompositeValueType, _DecodeType
+from pyathena.sqlalchemy.array import _ArrayTypeInspector, _CompositeValueType, _DecodeType
 from pyathena.sqlalchemy.util import COMPARISON_OPERATOR_CLASSES
 from pyathena.util import override
 
@@ -90,6 +90,7 @@ class AthenaStruct(_CompositeValueType, TypeEngine[dict[str, Any]]):
         return (
             type(self),
             tuple((name, type_._static_cache_key) for name, type_ in self.fields.items()),
+            _ArrayTypeInspector.element_variant_keys(self._element_types()),
         )
 
     @override

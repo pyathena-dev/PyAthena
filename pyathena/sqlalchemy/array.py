@@ -171,6 +171,14 @@ class AthenaArray(sqltypes.ARRAY[Any]):
         else:
             super().__init__(item_type or sqltypes.String(), as_tuple, dimensions, zero_indexes)
 
+    @property
+    @override
+    def _static_cache_key(self):
+        return (
+            super()._static_cache_key,
+            _ArrayTypeInspector.element_variant_keys([self.item_type]),
+        )
+
     @override
     def bind_expression(self, bindvalue):
         """Cast a bound ARRAY value to its declared Athena element type."""
@@ -258,6 +266,9 @@ class _ArrayTypeInspector:
     a TypeDecorator uses the current dialect; dimensions and unknown elements
     can be inspected without one.
     """
+
+    # The name of every PyAthena dialect, whose variants the cache keys include.
+    dialect_name: ClassVar[str] = "awsathena"
 
     def __init__(self, dialect: Any) -> None:
         self.dialect = dialect
@@ -371,6 +382,42 @@ class _ArrayTypeInspector:
             # A ROW without fields cannot be cast either.
             return not element_types or any(self.has_unknown_type(item) for item in element_types)
         return isinstance(type_, types.NullType)
+
+    @staticmethod
+    def element_variant_keys(element_types: list[TypeEngine[Any]]) -> tuple[Any, ...]:
+        """Return the cache keys of the ``with_variant()`` types of element types.
+
+        SQLAlchemy's cache key of a type omits its variants, but the cast of an
+        ARRAY, MAP, or ROW value names the element type of the Athena variant,
+        and its value processors use that type, so the keys of these types add
+        the keys of their elements' Athena variants. Variants for other
+        dialects do not change the Athena SQL. The key of an ARRAY, MAP, or ROW
+        element of PyAthena includes the variants of its own elements; the item
+        type of SQLAlchemy's ARRAY, also as a variant, is read here.
+
+        Args:
+            element_types: The declared element types.
+
+        Returns:
+            For each element type, the key of its Athena variant, with that
+            variant's own variant, and those of the item type of a SQLAlchemy
+            ARRAY.
+        """
+        return tuple(
+            (
+                ()
+                if (variant := element._variant_mapping.get(_ArrayTypeInspector.dialect_name))
+                is None
+                else (
+                    variant._static_cache_key,
+                    _ArrayTypeInspector.element_variant_keys([variant]),
+                ),
+                _ArrayTypeInspector.element_variant_keys([element.item_type])
+                if isinstance(element, sqltypes.ARRAY) and not isinstance(element, AthenaArray)
+                else (),
+            )
+            for element in element_types
+        )
 
     @staticmethod
     def has_unknown_element(type_: TypeEngine[Any]) -> bool:
