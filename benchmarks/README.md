@@ -45,6 +45,7 @@ The `polars1` and `polars2` dependency groups select Polars 1.x or 2.x, which Po
 The environments above have `polars1`; a second environment beside each, `benchmarks/.venv-polars2` or `/opt/pyathena/.venv-polars2`, has `polars2`.
 The `s3fs` dependency group installs [s3fs](https://github.com/fsspec/s3fs) for the filesystem suite's `s3fs` API in a third environment, `benchmarks/.venv-s3fs` or `/opt/pyathena/.venv-s3fs`, whose Polars version is not pinned.
 s3fs depends on aiobotocore, which pins botocore to a few patch releases, so the group is resolved apart from the other environments.
+aiobotocore 3.10.0 requires botocore earlier than 1.43.118, and PyAthena requires 1.44.17 or later; the root `pyproject.toml` replaces the requirements of that release (`[[tool.uv.dependency-metadata]]`), so the environments with s3fs run it with the botocore that PyAthena requires, 1.44.17 in `uv.lock`, whose default retry mode is `standard`.
 The `filesystem` dependency group has only PyAthena, s3fs, and psutil, for interpreters that lack wheels of the DataFrame backends, such as free-threaded builds (#1324).
 It is synced alone, with `--only-group filesystem`, which leaves out the benchmark's own dependencies, into `benchmarks/.venv-fs315` or `/opt/pyathena/.venv-fs315` with Python 3.15, and into `.venv-fs315t` with its free-threaded build, 3.15t.
 These environments run only the filesystem and objects suites, every API of them, s3fs included, and the harness imports none of the DataFrame backends there.

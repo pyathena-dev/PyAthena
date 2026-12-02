@@ -613,9 +613,20 @@ class ArrayExpressionTest(fixtures.TestBase):
         eq_([tuple(row) for row in connection.execute(grouped)], [("a", True)])
         largest = select(func.max(rows.c.target)).scalar_subquery()
         items = literal([9, 10], AthenaArray(Integer))
+        with_null = literal([9, None], AthenaArray(Integer))
         eq_(
-            connection.execute(select(largest == any_(items), largest < all_(items))).one(),
-            (True, False),
+            connection.execute(
+                select(
+                    largest == any_(items),
+                    largest < all_(items),
+                    any_(items).between(largest, largest + 1),
+                    all_(items).between(largest + 1, largest + 2),
+                    ~all_(with_null).between(largest + 1, largest + 2),
+                    any_(items).between(largest, None),
+                    any_(items).between(largest, literal(Decimal("9.5"), types.Numeric(2, 1))),
+                )
+            ).one(),
+            (True, False, True, False, None, None, True),
         )
 
 

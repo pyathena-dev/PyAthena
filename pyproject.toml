@@ -8,8 +8,8 @@ maintainers = [
     {name = "laughingman7743", email = "laughingman7743@gmail.com"},
 ]
 dependencies = [
-    "boto3>=1.43.31",
-    "botocore>=1.43.31",
+    "boto3>=1.44.17",
+    "botocore>=1.44.17",
     "tenacity>=8.0.1",
     "fsspec>=2026.9.0",
     "tzdata>=2024.2",
@@ -89,9 +89,6 @@ polars = [
 
 [dependency-groups]
 dev = [
-    # botocore 1.44.5 and later define the VersionId of the multipart upload
-    # responses, which the tests of the response models check.
-    "botocore>=1.44.5",
     "sqlalchemy[asyncio]>=2.0.52",
     "pandas>=3.0.0",
     "pyarrow>=22.0.0",
@@ -149,6 +146,11 @@ version-file = "pyathena/_version.py"
 # the root development group pins Polars by Python version instead. The benchmark's
 # s3fs group brings aiobotocore, which pins botocore to a few patch releases;
 # resolving it apart keeps the botocore of the other environments.
+#
+# aiobotocore 3.10.0, the latest release, requires botocore earlier than 1.43.118,
+# and PyAthena requires 1.44.17 or later. The dependency-metadata entry below
+# repeats the requirements of that release without the upper bound of botocore,
+# so that the benchmark's s3fs and filesystem groups resolve with PyAthena.
 conflicts = [
     [
         { package = "pyathena", group = "dev" },
@@ -158,6 +160,26 @@ conflicts = [
         { package = "pyathena-benchmarks", group = "filesystem" },
     ],
 ]
+
+[[tool.uv.dependency-metadata]]
+name = "aiobotocore"
+version = "3.10.0"
+requires-dist = [
+    "aiohttp>=3.14.0,<4.0.0",
+    "aioitertools>=0.5.1,<1.0.0",
+    "botocore>=1.43.115",
+    "jmespath>=0.7.1,<2.0.0",
+    "multidict>=6.0.0,<8.0.0",
+    "python-dateutil>=2.1,<3.0.0",
+    "typing-extensions>=4.14.0,<5.0.0; python_version < '3.11'",
+    "wrapt>=1.10.10,<3.0.0",
+    "anyio>=4.11.0,<5; extra == 'httpx'",
+    "httpx>=0.25.1,<0.29; extra == 'httpx'",
+    "anyio>=4.11.0,<5; extra == 'httpx2'",
+    "httpx2>=2.0,<3.0.0; extra == 'httpx2'",
+]
+provides-extra = ["httpx", "httpx2"]
+requires-python = ">=3.10"
 
 [tool.uv.workspace]
 members = ["benchmarks"]

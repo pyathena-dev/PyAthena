@@ -5,6 +5,12 @@
 #
 # SPDX-License-Identifier: MIT
 
+# Pass recipe arguments to the shell as positional arguments ($1, "$@").
+# This setting and test's lone star parameter keep the justfile readable by
+# just releases before 1.29.0, which lack the [positional-arguments] attribute,
+# and before 1.40.0, which reject a star parameter after a defaulted one.
+set positional-arguments
+
 RUFF_VERSION := "0.14.14"
 TOX_VERSION := "4.34.1"
 # Rerun a test once when Athena fails a query with a service-side error (#804).
@@ -36,9 +42,22 @@ license-headers:
     uv run python scripts/check_license_headers.py
 
 # Run tests: just test (pyathena|offline|offline-sqla SERIES|VERSION|sqla|sqla-async|sqla-duckdb)
-[positional-arguments]
-test target="help" *args:
-    @shift && just _test-{{ if target =~ "^-" { "help" } else { target } }} "$@"
+test *args:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    target="${1-help}"
+    if [[ "$target" == -* ]]; then target=help; fi
+    if (( $# > 0 )); then shift; fi
+    # The nested just would run arguments that the target does not take as
+    # more recipes. offline-sqla takes a series or version; the others none.
+    if [[ "$target" == offline-sqla ]]; then takes=1; else takes=0; fi
+    if (( $# > takes )); then
+      echo "error: unexpected arguments after \`just test $target\`: ${*:takes+1}" >&2
+      exit 1
+    fi
+    # Bash before 4.1 (macOS's /bin/bash) takes an empty "$@" as unbound under
+    # set -u; ${1+"$@"} expands to nothing there instead.
+    just "_test-$target" ${1+"$@"}
 
 _test-help:
     @echo "Usage: just test <target>"
@@ -65,7 +84,6 @@ _test-pyathena: lint
 # AWS_ENDPOINT_URL send it to a reserved name that does not resolve (RFC 6761),
 # with AWS_MAX_ATTEMPTS=1 and POLARS_CLOUD_MAX_RETRIES=0. uv must not load a
 # .env file back.
-[positional-arguments]
 _offline *command:
     #!/usr/bin/env bash
     set -euo pipefail
@@ -91,7 +109,6 @@ _test-offline:
 # by uv, and any other value is a version. The packages are resolved and cached
 # before _offline removes the proxy settings, and the runs inside it use that
 # cache only (--offline), so the recipe needs uv's cache.
-[positional-arguments]
 _test-offline-sqla version:
     #!/usr/bin/env bash
     set -euo pipefail

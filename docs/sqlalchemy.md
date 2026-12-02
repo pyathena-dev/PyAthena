@@ -1156,12 +1156,17 @@ Reflected STRUCT and ROW columns use `AthenaStruct` with their field names and t
 A field type that the dialect does not recognize is reflected as `NullType` with a warning.
 Selecting such a column returns the value from the cursor, as described under Data format support below; SQLAlchemy does not convert it to the reflected field types.
 
+(struct-values-in-statements)=
+
 #### STRUCT values in statements
 
 A `dict` or a tuple compared with, or written to, an `AthenaStruct` or `STRUCT` column is rendered as a ROW constructor cast to the declared type, bound or inline.
-A `dict` must have exactly the declared field names, and the values follow the declared field order; a tuple is matched by position.
+A `dict` must have exactly the declared field names, and the values follow the declared field order; a tuple or list is matched by position.
+The cast converts each field to its declared type, also in a comparison: compared with a `ROW(n DECIMAL(5, 2), tag VARCHAR)` column, `(Decimal("1.234"), "x")` is rounded to `(1.23, 'x')` and matches a stored `(1.23, 'x')`.
 A MAP or ROW whose types are not known, such as a ROW without fields, binds its value without the cast.
-In an executed statement, `in_()` on an ARRAY, MAP, or ROW column of known types renders invalid SQL when the list is empty; check for an empty list before calling `in_()`.
+A MAP or ROW with a `Numeric` key, value, or field without a precision at any depth within it is rendered without the cast, bound or inline: none of its fields or elements is cast to its declared type, so a `Decimal` for a `Numeric` key, value, or field renders as its own `DECIMAL` literal, and an empty value, or one whose elements are all NULL, does not take the declared types.
+An ARRAY of such a MAP or ROW requires the precision, as ARRAY values do.
+In an executed statement, `in_()` on an ARRAY, MAP, or ROW column whose values are cast renders invalid SQL when the list is empty; check for an empty list before calling `in_()`.
 With `literal_execute=True`, SQLAlchemy splits the rendered values at `, `, which can render invalid SQL or silently change a value that contains `, `; use an ordinary bound parameter for these columns.
 
 ```python
@@ -1325,7 +1330,7 @@ Selecting such a column returns the value from the cursor, as described under Da
 #### MAP values in statements
 
 A `dict` compared with, or written to, an `AthenaMap` or `MAP` column is rendered as `MAP(ARRAY[keys], ARRAY[values])` cast to the declared type, bound or inline; an empty `dict` keeps the declared key and value types.
-As in ARRAY values, a `Numeric` key or value needs a precision.
+A MAP with a `Numeric` key or value without a precision is rendered without the cast, bound or inline, so an empty `dict` does not keep the declared types, as described under [STRUCT values in statements](#struct-values-in-statements).
 
 ```python
 from sqlalchemy import Integer, String, column, select
@@ -1552,7 +1557,8 @@ For example, SQLAlchemy 2.0 turns `~(any_(flags) == True)` into an element-wise 
 To negate the whole match, always explicitly group the comparison first: `~(any_(flags) == True).self_group()`.
 Quantifiers over subqueries retain their usual SQL compilation.
 When the other operand's expression contains a subquery or a function call, including an aggregate or a window function, it is evaluated once outside the lambda and passed in with `zip_with()`, in the form `zip_with(ARRAY[<operand>], ARRAY[<array>], (o, a) -> any_match(a, v -> o = v))[1]`.
-SQL that `text()`, `literal_column()`, or a type's `bind_expression()` renders does not move an operand by itself, and when the quantified comparison is BETWEEN, IN, or a function used with `as_comparison()`, its values and arguments stay inside the lambda, where Athena rejects subqueries, aggregates, and window functions.
+For `any_(array).between(low, high)` and `all_(array).between(low, high)`, and their NOT BETWEEN forms, when either bound contains such an expression, both bounds are evaluated once outside the lambda and passed in one ROW: `zip_with(ARRAY[ROW(<low>, <high>)], ARRAY[<array>], (o, a) -> any_match(a, v -> v BETWEEN o[1] AND o[2]))[1]`.
+SQL that `text()`, `literal_column()`, or a type's `bind_expression()` renders does not move an operand by itself, and the arguments of a function used with `as_comparison()` stay inside the lambda, where Athena rejects subqueries, aggregates, and window functions.
 The lambda variable of `any_match` and `all_match` is named `_pyathena_element_<n>`, and PyAthena picks a name that does not occur, ignoring case, in the names and `text()` SQL it finds in the comparison and the statement.
 PyAthena does not find every name, such as the columns that `select(table)` expands to, a string ORDER BY label, a `filter()` lambda given as a bind parameter, or a schema name from `schema_translate_map`, so do not start names in the statement with `_pyathena_element`.
 

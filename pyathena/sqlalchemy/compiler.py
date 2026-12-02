@@ -9,7 +9,7 @@ from itertools import chain, product
 from typing import TYPE_CHECKING, Any, ClassVar, cast
 
 from sqlalchemy import exc, select, type_coerce, types, util
-from sqlalchemy.sql import operators, visitors
+from sqlalchemy.sql import literal_column, operators, visitors
 from sqlalchemy.sql import util as sql_util
 from sqlalchemy.sql.compiler import (
     OPERATORS,
@@ -945,17 +945,12 @@ class AthenaStatementCompiler(SQLCompiler):
         # Athena rejects a lambda that contains a subquery, an aggregate, or a
         # window function, so an operand with a subquery, a function call, or
         # a window is evaluated outside the lambda and passed in through
-        # zip_with(). The several values of BETWEEN and IN, and the arguments
-        # of a function used as a comparison, stay inside it.
+        # zip_with(); both bounds of BETWEEN are passed in one ROW. The values
+        # of IN and the arguments of a function used as a comparison stay
+        # inside it.
         moved = (
             not isinstance(binary, FunctionAsBinary)
-            and binary.operator
-            not in (
-                operators.between_op,
-                operators.not_between_op,
-                operators.in_op,
-                operators.not_in_op,
-            )
+            and binary.operator not in (operators.in_op, operators.not_in_op)
             and any(
                 isinstance(element, (SelectBase, ScalarValues, FunctionElement, Over))
                 for element in visitors.iterate(operand)
@@ -980,8 +975,17 @@ class AthenaStatementCompiler(SQLCompiler):
         compared = operand
         if moved:
             operand_variable, array_variable = outside
-            compared = Column(operand_variable, operand.type)
-            value = self.process(operand, **kw)
+            if binary.operator in (operators.between_op, operators.not_between_op):
+                low, high = operand.clauses
+                compared = operand._clone()
+                compared.clauses = (
+                    literal_column(f"{operand_variable}[1]", low.type),
+                    literal_column(f"{operand_variable}[2]", high.type),
+                )
+                value = f"ROW({self.process(low, **kw)}, {self.process(high, **kw)})"
+            else:
+                compared = Column(operand_variable, operand.type)
+                value = self.process(operand, **kw)
         predicate.left, predicate.right = (
             (element, compared) if aggregate_on_left else (compared, element)
         )
@@ -1374,15 +1378,17 @@ class AthenaStatementCompiler(SQLCompiler):
             CompileError: For a type that cannot be cast.
         """
         bound_value = cast._annotations.get("_pyathena_array_bind", False)
+        inspector = self._array_type_inspector
         if (
             bound_value
-            and isinstance(
-                self._array_type_inspector.dialect_type(cast.type), (AthenaMap, AthenaStruct)
+            and isinstance(inspector.dialect_type(cast.type), (AthenaMap, AthenaStruct))
+            and (
+                inspector.has_unknown_type(cast.type) or inspector.has_imprecise_decimal(cast.type)
             )
-            and self._array_type_inspector.has_unknown_type(cast.type)
         ):
             # A MAP or ROW whose types are not known, such as a reflected one,
-            # binds its value without the cast.
+            # binds its value without the cast. So does one with a decimal type
+            # without a precision, which the cast would round to scale zero.
             return self.process(cast.clause, **kwargs)
         type_clause = self._dml_type_compiler.process(cast.type, require_precision=bound_value)
         return f"CAST({self.process(cast.clause, **kwargs)} AS {type_clause})"
