@@ -45,7 +45,7 @@ license-headers:
 test *args:
     #!/usr/bin/env bash
     set -euo pipefail
-    target="${1:-help}"
+    target="${1-help}"
     if [[ "$target" == -* ]]; then target=help; fi
     if (( $# > 0 )); then shift; fi
     just "_test-$target" "$@"
