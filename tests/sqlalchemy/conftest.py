@@ -6,7 +6,7 @@
 # SPDX-License-Identifier: MIT
 
 import contextlib
-from urllib.parse import quote_plus
+from urllib.parse import quote, quote_plus
 
 from sqlalchemy.testing.plugin.pytestplugin import *  # noqa: F403
 from sqlalchemy.testing.plugin.pytestplugin import (
@@ -19,6 +19,7 @@ from sqlalchemy.testing.provision import (
     temp_table_keyword_args,
 )
 
+from pyathena.engine import ATHENA_ENGINE_VERSION_3
 from tests import ASYNC_SQLALCHEMY_CONNECTION_STRING, ENV, SQLALCHEMY_CONNECTION_STRING
 
 
@@ -35,6 +36,11 @@ def pytest_sessionstart(session):
         assert ENV.duckdb_work_group, "AWS_ATHENA_DUCKDB_WORKGROUP is required for --dburi duckdb"
         # engine_version spares each engine of the suite a GetWorkGroup request.
         conn_str += f"&work_group={ENV.duckdb_work_group}&engine_version=DuckDB"
+    elif session.config.option.collectonly:
+        # The suite's engines connect while the tests are collected, and the
+        # dialect asks GetWorkGroup for the engine. Collecting runs no query, so
+        # name the engine instead, which keeps a collection without AWS working.
+        conn_str += "&engine_version=" + quote(ATHENA_ENGINE_VERSION_3)
     session.config.option.dburi = [
         conn_str.format(
             region_name=ENV.region_name,
