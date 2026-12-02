@@ -19,6 +19,7 @@ from sqlalchemy import (
     cast,
     column,
     func,
+    insert,
     literal,
     literal_column,
     select,
@@ -300,6 +301,165 @@ def test_in_resolves_decorators_once():
             conn.execute(statement)
     assert len(calls) == 6
     assert Counted.loads == loads
+
+
+@pytest.mark.parametrize(
+    ("declared", "variant", "value", "expected"),
+    [
+        (
+            AthenaArray(String()),
+            AthenaArray(String().with_variant(Integer(), "awsathena")),
+            [1],
+            "ARRAY(INTEGER)",
+        ),
+        (
+            AthenaMap(String(), String()),
+            AthenaMap(String().with_variant(Integer(), "awsathena"), String()),
+            {1: "a"},
+            "MAP(INTEGER, VARCHAR)",
+        ),
+        (
+            AthenaMap(String(), String()),
+            AthenaMap(String(), String().with_variant(Integer(), "awsathena")),
+            {"a": 1},
+            "MAP(VARCHAR, INTEGER)",
+        ),
+        (
+            AthenaStruct(("x", String())),
+            AthenaStruct(("x", String().with_variant(Integer(), "awsathena"))),
+            (1,),
+            "ROW(x INTEGER)",
+        ),
+        (
+            AthenaStruct(("x", AthenaMap(String(), String()))),
+            AthenaStruct(("x", AthenaMap(String(), String().with_variant(Integer(), "awsathena")))),
+            ({"a": 1},),
+            "ROW(x MAP(VARCHAR, INTEGER))",
+        ),
+        (
+            AthenaMap(String(), types.ARRAY(String())),
+            AthenaMap(String(), types.ARRAY(String().with_variant(Integer(), "awsathena"))),
+            {"a": [1]},
+            "MAP(VARCHAR, ARRAY(INTEGER))",
+        ),
+        (
+            AthenaMap(String(), String().with_variant(types.ARRAY(String()), "awsathena")),
+            AthenaMap(
+                String(),
+                String().with_variant(
+                    types.ARRAY(String().with_variant(Integer(), "awsathena")), "awsathena"
+                ),
+            ),
+            {"a": [1]},
+            "MAP(VARCHAR, ARRAY(INTEGER))",
+        ),
+    ],
+    ids=[
+        "array-item",
+        "map-key",
+        "map-value",
+        "row-field",
+        "nested-map-value",
+        "nested-array-item",
+        "variant-array-item",
+    ],
+)
+def test_element_variant_is_not_served_from_compiled_cache(declared, variant, value, expected):
+    engine, calls = recording_engine()
+    with engine.connect() as conn:
+        conn.execute(select(literal(value, declared)))
+        conn.execute(select(literal(value, variant)))
+    assert f"AS {expected})" in calls[-1][1]
+
+
+class UncacheableString(types.TypeDecorator):
+    impl = String
+    cache_ok = False
+
+
+def test_element_variant_of_another_dialect_is_not_part_of_cache_key():
+    pickler = SimpleNamespace(dumps=pickle.dumps, loads=pickle.loads)
+    row_type = AthenaStruct(
+        ("s", String().with_variant(types.PickleType(pickler=pickler), "sqlite"))
+    )
+    assert executed_sql(select(literal(("ok",), row_type))) == (
+        "SELECT CAST(ROW('ok') AS ROW(s VARCHAR)) AS anon_1"
+    )
+
+
+class PrefixedMap(AthenaMap):
+    def __init__(self, prefix, key_type=None, value_type=None):
+        super().__init__(key_type, value_type)
+        self.prefix = prefix
+
+    def bind_processor(self, dialect):
+        process = super().bind_processor(dialect)
+        return lambda value: process({key: f"{self.prefix}{item}" for key, item in value.items()})
+
+
+def test_uncacheable_elements_of_different_types_are_not_served_from_compiled_cache():
+    engine, calls = recording_engine()
+    with engine.connect() as conn:
+        conn.execute(select(literal(["a"], AthenaArray(UncacheableString()))))
+        conn.execute(select(literal({"k": "v"}, AthenaMap(String, UncacheableString()))))
+    assert calls[-1][1] == "SELECT CAST(%(param_1)s AS MAP(VARCHAR, VARCHAR)) AS anon_1"
+
+
+def test_map_subclass_arguments_are_part_of_cache_key():
+    engine, calls = recording_engine()
+    with engine.connect() as conn:
+        for prefix in ("first:", "second:"):
+            conn.execute(select(literal({"k": "v"}, PrefixedMap(prefix, String, String))))
+    (_, operation, parameters) = calls[-1]
+    assert DefaultParameterFormatter().format(operation, parameters) == (
+        "SELECT CAST(MAP(ARRAY['k'], ARRAY['second:v']) AS MAP(VARCHAR, VARCHAR)) AS anon_1"
+    )
+
+
+@pytest.mark.parametrize(
+    ("column_type", "value", "expected"),
+    [
+        (AthenaMap(String, types.Numeric()), None, "null"),
+        (AthenaStruct(("n", types.Numeric()), ("tag", String)), None, "null"),
+        (
+            AthenaStruct(("x", AthenaMap(String, AthenaArray(types.Numeric())))),
+            None,
+            "null",
+        ),
+        (
+            AthenaStruct(("n", types.Numeric()), ("tag", String)),
+            (Decimal("1.5"), "x"),
+            "ROW(DECIMAL '1.5', 'x')",
+        ),
+        (
+            AthenaMap(String, types.Numeric()),
+            {"a": Decimal("1.5")},
+            "MAP(ARRAY['a'], ARRAY[DECIMAL '1.5'])",
+        ),
+    ],
+    ids=["map-null", "row-null", "nested-null", "row-tuple", "map-dict"],
+)
+@pytest.mark.parametrize("bound", [True, False])
+def test_imprecise_decimal_map_and_row_values_are_not_cast(column_type, value, expected, bound):
+    statement = insert(Table("t", MetaData(), Column("c", column_type))).values(c=value)
+    sql = (
+        executed_sql(statement)
+        if bound
+        else str(statement.compile(dialect=AthenaDialect(), compile_kwargs={"literal_binds": True}))
+    )
+    assert sql.replace("NULL", "null") == f"INSERT INTO t (c) VALUES ({expected})"
+
+
+def test_imprecise_decimal_map_value_is_not_rounded_after_null():
+    table = Table("t", MetaData(), Column("c", AthenaMap(String, types.Numeric())))
+    engine, calls = recording_engine()
+    with engine.connect() as conn:
+        conn.execute(insert(table).values(c=None))
+        conn.execute(insert(table).values(c={"a": Decimal("1.5")}))
+    (_, operation, parameters) = calls[-1]
+    assert DefaultParameterFormatter().format(operation, parameters) == (
+        "INSERT INTO t (c) VALUES (MAP(ARRAY['a'], ARRAY[DECIMAL '1.5']))"
+    )
 
 
 def test_in_requires_numeric_precision():
