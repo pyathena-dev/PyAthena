@@ -933,7 +933,13 @@ class TestS3Core:
         )
         stubber.add_response(
             "list_multipart_uploads",
-            {"Uploads": [{"Key": "b", "UploadId": "u2"}], "IsTruncated": False},
+            {
+                "Uploads": [
+                    {"Key": "b", "UploadId": "u2"},
+                    {"Key": "c", "UploadId": "u3", "VersionId": "v3"},
+                ],
+                "IsTruncated": False,
+            },
             {
                 "Bucket": "bucket",
                 "RequestPayer": "requester",
@@ -963,6 +969,7 @@ class TestS3Core:
         ] == [
             ("bucket", "a", "u1", MODIFIED, "v1"),
             ("bucket", "b", "u2", None, None),
+            ("bucket", "c", "u3", None, "v3"),
         ]
 
     @pytest.mark.parametrize("prefix", ["", "dir/"])
@@ -1345,7 +1352,7 @@ class TestS3Core:
         core, stubber = _make_core()
         stubber.add_response(
             "upload_part_copy",
-            {"CopyPartResult": {"ETag": '"p2"'}, "VersionId": "dst-v"},
+            {"CopyPartResult": {"ETag": '"p2"'}, "CopySourceVersionId": "v1", "VersionId": "dst-v"},
             {
                 "Bucket": "bucket",
                 "Key": "dst",
@@ -1382,9 +1389,11 @@ class TestS3Core:
                 S3Path("bucket", "dst"),
             )
         stubber.assert_no_pending_responses()
-        # GH-1660: the VersionId of the destination is outside CopyPartResult;
-        # a part without one has None.
-        assert (part.part_number, part.etag, part.version_id) == (2, '"p2"', "dst-v")
+        # GH-1660: the VersionId of the destination is outside CopyPartResult
+        # and apart from the CopySourceVersionId of the source; a part without
+        # one has None.
+        assert (part.part_number, part.etag) == (2, '"p2"')
+        assert (part.copy_source_version_id, part.version_id) == ("v1", "dst-v")
         assert (whole.part_number, whole.etag, whole.version_id) == (1, '"p1"', None)
 
     def test_complete_multipart_upload(self):
