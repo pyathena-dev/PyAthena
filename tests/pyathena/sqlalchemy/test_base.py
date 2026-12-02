@@ -526,7 +526,16 @@ class TestAthenaDialect:
                 None,
             ),
             (
-                {"cursor_kwargs": {"catalog_name": "s3tablescatalog/tb"}},
+                {"location": "s3://args-location/", "cursor_kwargs": {"schema_name": "tenant"}},
+                {},
+                "LOCATION 's3://args-location/tenant/events/'",
+                None,
+            ),
+            (
+                {
+                    "catalog_name": "AwsDataCatalog",
+                    "cursor_kwargs": {"catalog_name": "s3tablescatalog/tb"},
+                },
                 {"awsathena_tblproperties": {"table_type": "ICEBERG"}},
                 "TBLPROPERTIES",
                 "LOCATION",
@@ -546,6 +555,7 @@ class TestAthenaDialect:
             "cursor_kwargs_schema_table_schema",
             "cursor_kwargs_schema_none",
             "cursor_kwargs_staging",
+            "location_cursor_kwargs_schema",
             "cursor_kwargs_s3tables",
         ],
     )

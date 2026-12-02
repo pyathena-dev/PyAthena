@@ -1,5 +1,6 @@
 import json
 
+import numpy as np
 import pytest
 from sqlalchemy import exc, literal, select, types
 
@@ -48,13 +49,17 @@ def _literal_sql(expression, compile_kwargs):
     return str(statement.compile(dialect=AthenaRestDialect(), compile_kwargs=compile_kwargs))
 
 
-@pytest.mark.parametrize("type_", [types.Numeric(10, 2), types.Float()])
+@pytest.mark.parametrize(
+    "type_", [types.Numeric(10, 2), types.DECIMAL(10, 2), types.Float(), types.Double()]
+)
+@pytest.mark.parametrize("value", ["1 OR 1=1", np.int64(7)], ids=["string", "numpy_int64"])
 @pytest.mark.parametrize(
     ("literal_execute", "compile_kwargs"),
     [(False, {"literal_binds": True}), (True, {"render_postcompile": True})],
 )
-def test_non_numeric_literal_raises(type_, literal_execute, compile_kwargs):
-    # SQLAlchemy's own literal processor checks that the value is a number.
-    expression = literal("1 OR 1=1", type_, literal_execute=literal_execute)
+def test_non_numeric_literal_raises(type_, value, literal_execute, compile_kwargs):
+    # SQLAlchemy's own literal processor checks that decimal.Decimal() reads the
+    # value as a number.
+    expression = literal(value, type_, literal_execute=literal_execute)
     with pytest.raises(exc.CompileError):
         _literal_sql(expression, compile_kwargs)
