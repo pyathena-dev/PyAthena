@@ -36,7 +36,6 @@ print(cursor.effective_engine_version)  # DuckDB
 `engine_version` takes `"DuckDB"` or `"Athena engine version 3"`, which are case-sensitive; `pyathena.engine.ATHENA_DUCKDB` and `pyathena.engine.ATHENA_ENGINE_VERSION_3` hold them.
 PyAthena sends it as the `EngineVersion` of each `StartQueryExecution` request, so Athena runs the query on that engine whatever the workgroup's engine is.
 Another name, including `AUTO`, raises `ProgrammingError` at `connect()`.
-A botocore whose Athena model does not define `EngineVersion` raises `NotSupportedError` at `connect()` when `engine_version` is given.
 
 Without `engine_version`, the connection asks Athena for the engine of the workgroup that a query targets: the workgroup given to `execute()`, else the cursor's, else `primary`.
 It sends one `GetWorkGroup` request per workgroup and keeps its answer for the life of the connection.
@@ -72,7 +71,7 @@ The connection and cursor settings are left out rather than rejected, so one con
 Encrypt the results of an Athena DuckDB workgroup through the workgroup's configuration.
 
 Managed query results have no output location that the cursors could read a result file from.
-With the default `result_fetcher="auto"`, the cursors that read the stream, all but the S3FS cursors, read them from `GetQueryResultStream` when the connection's profile of the engine has `supports_result_stream`, as the built-in profile does ({ref}`duckdb-custom-formatters` shows how `engine_profiles` replaces it), and PyArrow 22.0.0 or later and a botocore with the operation are installed.
+With the default `result_fetcher="auto"`, the cursors that read the stream, all but the S3FS cursors, read them from `GetQueryResultStream` when the connection's profile of the engine has `supports_result_stream`, as the built-in profile does ({ref}`duckdb-custom-formatters` shows how `engine_profiles` replaces it), and PyArrow 22.0.0 or later is installed.
 Otherwise the cursors read them from `GetQueryResults`, as for a version 3 workgroup with {ref}`managed query result storage <managed-query-result-storage>` ({ref}`result-fetchers`).
 The stream rejects the cursor settings that apply only to `GetQueryResults`, such as a custom `converter` ({ref}`result-fetchers-stream-settings`).
 When the workgroup has an output location, Athena DuckDB writes a CSV result file there, and the cursors that read result files read it as on version 3.

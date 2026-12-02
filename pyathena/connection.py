@@ -373,8 +373,6 @@ class Connection(Generic[ConnectionCursor]):
                 ``engine_profiles`` has a profile of an unknown engine or two
                 profiles of one engine, or ``result_fetcher`` is not a result
                 fetcher.
-            NotSupportedError: If ``engine_version`` is given and the installed
-                botocore does not define the ``EngineVersion`` request parameter.
 
         Note:
             Either s3_staging_dir or work_group must be specified. Environment
@@ -477,15 +475,6 @@ class Connection(Generic[ConnectionCursor]):
         self._client = self._session.client(
             "athena", region_name=self.region_name, config=self.config, **self._client_kwargs
         )
-        if engine_version and "EngineVersion" not in (
-            self._client.meta.service_model.operation_model(
-                "StartQueryExecution"
-            ).input_shape.members
-        ):
-            raise NotSupportedError(
-                "engine_version requires a botocore whose Athena model defines the "
-                "EngineVersion parameter of StartQueryExecution."
-            )
         # Built on first use, once per connection even when several threads
         # need it at the same time.
         self._s3_client_lock = threading.Lock()

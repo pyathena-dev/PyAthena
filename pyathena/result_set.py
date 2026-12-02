@@ -519,7 +519,6 @@ class AthenaResultSet(CursorIterator):
                 engine=connection._get_engine_profile(
                     self._query_execution.effective_engine_version
                 ),
-                client=connection.client,
             )
             if self._result_fetcher == "GetQueryResultStream":
                 self._check_stream_settings(

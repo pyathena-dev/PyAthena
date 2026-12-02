@@ -6,7 +6,6 @@
 # SPDX-License-Identifier: MIT
 
 import contextlib
-import copy
 import inspect
 import threading
 import warnings
@@ -18,8 +17,6 @@ from inspect import signature
 from typing import Any
 from unittest.mock import MagicMock, patch
 
-import boto3
-import botocore.loaders
 import pytest
 from botocore.awsrequest import AWSResponse
 from botocore.config import Config
@@ -808,40 +805,11 @@ def _count_get_work_group(conn: Connection[Any]) -> list[str]:
     return calls
 
 
-class _LoaderWithoutEngineVersion(botocore.loaders.Loader):
-    """Load the Athena model as botocore releases before 1.44.17 define it.
-
-    Those releases have no ``EngineVersion`` parameter of ``StartQueryExecution``.
-    """
-
-    def load_service_model(self, service_name, type_name, api_version=None):
-        model = super().load_service_model(service_name, type_name, api_version)
-        if service_name == "athena" and type_name == "service-2":
-            # The loader caches the model it returns, so leave that one intact.
-            model = copy.deepcopy(model)
-            del model["shapes"]["StartQueryExecutionInput"]["members"]["EngineVersion"]
-        return model
-
-
 class TestEngineResolution:
     @pytest.mark.parametrize("engine_version", ["duckdb", "AUTO", "Athena engine version 2"])
     def test_unknown_engine_version(self, engine_version):
         with pytest.raises(ProgrammingError, match="Unknown engine_version"):
             placeholder_connection(engine_version=engine_version)
-
-    def test_engine_version_needs_botocore_model(self):
-        botocore_session = botocore.session.Session()
-        botocore_session.register_component("data_loader", _LoaderWithoutEngineVersion())
-        session = boto3.session.Session(
-            botocore_session=botocore_session,
-            region_name="us-east-1",
-            aws_access_key_id="access_key",
-            aws_secret_access_key="secret_key",
-        )
-        with pytest.raises(NotSupportedError, match="EngineVersion"):
-            Connection(
-                s3_staging_dir="s3://bucket/path/", session=session, engine_version=ATHENA_DUCKDB
-            )
 
     def test_engine_version_without_request(self):
         conn = placeholder_connection(engine_version=ATHENA_DUCKDB)

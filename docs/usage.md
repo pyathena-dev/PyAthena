@@ -169,7 +169,7 @@ Each cursor reads only some of these values:
 | The S3FS cursors and their Async and Aio variants | Yes | No | Yes |
 
 `"auto"` chooses by the query, the cursor, and the installed packages.
-It reads `GetQueryResultStream` when the query has managed query results and ran on an engine whose profile in the connection supports the stream, such as Athena DuckDB, PyArrow 22.0.0 or later is installed, botocore's Athena model has the `GetQueryResultStream` operation, and the cursor reads the stream; without PyArrow or the operation, it reads `GetQueryResults` without an error.
+It reads `GetQueryResultStream` when the query has managed query results and ran on an engine whose profile in the connection supports the stream, such as Athena DuckDB, PyArrow 22.0.0 or later is installed, and the cursor reads the stream; without PyArrow, it reads `GetQueryResults` without an error.
 When the first `GetQueryResultStream` request of a query is denied with `AccessDeniedException`, `"auto"` reads the rows from `GetQueryResults` instead and logs a warning on the `pyathena.result_set` logger for every such query.
 PyAthena keeps no record of the denial, so a permission granted later applies to the next query; pass `result_fetcher="GetQueryResults"` to skip the request.
 `"auto"` does not fall back after any other failure.
@@ -181,7 +181,7 @@ It raises `ProgrammingError` before the query starts when:
 
 - the cursor does not read it, such as `"S3"` on `Cursor`;
 - it is `"GetQueryResults"` or `"GetQueryResultStream"` for a query that the cursor wraps in `UNLOAD`;
-- it is `"GetQueryResultStream"` without PyArrow 22.0.0 or later, or with a botocore whose Athena model has no `GetQueryResultStream` operation.
+- it is `"GetQueryResultStream"` without PyArrow 22.0.0 or later.
 
 It raises `ProgrammingError` after the query has run, when the result set is created, so a statement such as `INSERT` or `CREATE TABLE AS SELECT` has already written its data, when:
 

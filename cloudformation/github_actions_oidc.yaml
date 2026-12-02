@@ -26,8 +26,7 @@ Parameters:
   ManagedWorkGroupName:
     Type: String
     Default: "pyathena-managed"
-  # Athena DuckDB beta (private repository only; remove before merging into the
-  # public repository).
+  # Athena DuckDB workgroups.
   DuckDBWorkGroupName:
     Type: String
     Default: "pyathena-duckdb"
@@ -325,8 +324,7 @@ Resources:
         ManagedQueryResultsConfiguration:
           Enabled: true
 
-  # Athena DuckDB beta (private repository only; remove before merging into the
-  # public repository).
+  # Athena DuckDB workgroups.
   DuckDBWorkGroup:
     Type: AWS::Athena::WorkGroup
     Properties:

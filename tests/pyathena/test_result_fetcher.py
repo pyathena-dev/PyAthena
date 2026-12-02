@@ -11,7 +11,7 @@ from contextlib import contextmanager
 from dataclasses import replace
 from datetime import UTC, datetime
 from importlib.metadata import PackageNotFoundError
-from unittest.mock import MagicMock, PropertyMock, patch
+from unittest.mock import patch
 
 import pandas as pd
 import pyarrow as pa
@@ -479,22 +479,12 @@ def _without_pyarrow():
         yield
 
 
-@contextmanager
-def _without_operation(conn):
-    service_model = MagicMock(operation_names=["StartQueryExecution"])
-    with patch.object(
-        type(conn.client.meta), "service_model", PropertyMock(return_value=service_model)
-    ):
-        yield
-
-
-@pytest.mark.parametrize("missing", ["pyarrow", "operation"])
-def test_auto_reads_get_query_results_without_the_stream_dependencies(missing):
-    # Without them, the stream cannot serve the query, which is read as before.
+def test_auto_reads_get_query_results_without_pyarrow():
+    # Without it, the stream cannot serve the query, which is read as before.
     conn = _connection()
     cursor = conn.cursor()
     with (
-        _without_pyarrow() if missing == "pyarrow" else _without_operation(conn),
+        _without_pyarrow(),
         _answered(conn, None, engine_version=ATHENA_DUCKDB) as requests,
     ):
         cursor.execute("SELECT 1")
@@ -951,22 +941,6 @@ def test_map_representation_follows_the_column_type(encoding):
     with _answered(conn, None, engine_version=ATHENA_DUCKDB, stream_data=sink.getvalue()):
         cursor.execute("SELECT 1", result_fetcher="GetQueryResultStream")
         assert cursor.fetchall() == [([],), ([([1], "v")],)]
-
-
-def test_get_query_result_stream_without_model_operation_raises_before_query_starts():
-    # A botocore without the operation would fail only after the query ran.
-    conn = _connection()
-    cursor = conn.cursor()
-    service_model = MagicMock(operation_names=["StartQueryExecution"])
-    with (
-        patch.object(
-            type(conn.client.meta), "service_model", PropertyMock(return_value=service_model)
-        ),
-        _answered(conn, None, engine_version=ATHENA_DUCKDB) as requests,
-        pytest.raises(ProgrammingError, match="GetQueryResultStream operation"),
-    ):
-        cursor.execute("SELECT 1", result_fetcher="GetQueryResultStream")
-    assert requests == []
 
 
 @pytest.mark.parametrize(

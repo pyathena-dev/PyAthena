@@ -592,7 +592,7 @@ engine = create_engine(
 
 `engine_version` in the URL is the recommended setting:
 
-- It needs no `GetWorkGroup` request or `athena:GetWorkGroup` permission. It needs a botocore whose Athena model defines `EngineVersion`, as `connect(engine_version=...)` does.
+- It needs no `GetWorkGroup` request or `athena:GetWorkGroup` permission.
 - A statement compiled before the first connection, such as `str(statement.compile(engine))`, uses that engine. Without it, such a statement compiles for Athena engine version 3, and so does every statement of `create_mock_engine()`, which never connects.
 - The first connection still decides the engine from the connection itself, which `connect_args` or a `creator` can make differ from the URL.
 

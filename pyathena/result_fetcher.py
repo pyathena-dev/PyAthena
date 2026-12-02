@@ -21,9 +21,8 @@ and ``execute()`` takes one of these values:
 - ``"GetQueryResultStream"``: the result as an Apache Arrow stream from
   ``GetQueryResultStream`` (see :mod:`pyathena.stream.transport`), which serves only
   queries with managed query results on an engine that supports it, such as Athena
-  DuckDB, and requires pyarrow 22.0.0 or later and a botocore whose Athena model has
-  the operation. ``Cursor``, ``DictCursor``, and their Async and Aio variants convert
-  the values with the ``stream_converter``
+  DuckDB, and requires pyarrow 22.0.0 or later. ``Cursor``, ``DictCursor``, and their Async and Aio
+  variants convert the values with the ``stream_converter``
   of the cursor (see :mod:`pyathena.stream.converter`), whose default gives the
   scalar values of ``GetQueryResults`` with the default converter, and keeps the
   types of the values in arrays, maps, and structs. The Arrow, pandas, and Polars
@@ -56,7 +55,7 @@ drivers.
 from __future__ import annotations
 
 from importlib.metadata import PackageNotFoundError, version
-from typing import TYPE_CHECKING, Any, Literal, cast, get_args
+from typing import TYPE_CHECKING, Literal, cast, get_args
 
 from pyathena.error import ProgrammingError
 
@@ -127,24 +126,11 @@ def check_result_fetcher(
         _check_pyarrow()
 
 
-def has_result_stream_operation(client: Any) -> bool:
-    """Tell whether the service model of an Athena client has ``GetQueryResultStream``.
-
-    Args:
-        client: The Athena client.
-
-    Returns:
-        Whether the botocore of the client can send the request.
-    """
-    return "GetQueryResultStream" in client.meta.service_model.operation_names
-
-
 def select_result_fetcher(
     query_execution: AthenaQueryExecution,
     result_fetcher: str,
     supported: Collection[ResultFetcher],
     engine: EngineProfile | None = None,
-    client: Any = None,
 ) -> ResultFetcher:
     """Select where a result set reads the rows of a succeeded query from.
 
@@ -155,9 +141,6 @@ def select_result_fetcher(
         engine: The connection's profile of the engine that ran the query, which
             tells whether ``"GetQueryResultStream"`` serves it; None for an
             unknown engine.
-        client: The Athena client that reads the result, whose botocore must have
-            the ``GetQueryResultStream`` operation for ``"auto"`` to select it; None
-            if ``"auto"`` does not select it.
 
     Returns:
         ``"GetQueryResults"``, ``"GetQueryResultStream"``, or ``"S3"``.
@@ -175,8 +158,6 @@ def select_result_fetcher(
             return "S3" if "S3" in supported else "GetQueryResults"
         if (
             "GetQueryResultStream" in supported
-            and client is not None
-            and has_result_stream_operation(client)
             and _result_stream_error(query_execution, engine) is None
         ):
             return "GetQueryResultStream"

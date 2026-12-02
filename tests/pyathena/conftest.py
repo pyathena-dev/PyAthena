@@ -545,8 +545,7 @@ def isolated_aws_config(monkeypatch, tmp_path):
         tmp_path: The pytest temporary directory, holding no config files.
     """
     for key in list(os.environ):
-        # tests/__init__.py sets AWS_DATA_PATH to the Athena DuckDB beta model.
-        if key.startswith("AWS_") and key != "AWS_DATA_PATH":
+        if key.startswith("AWS_"):
             monkeypatch.delenv(key)
     monkeypatch.setenv("AWS_CONFIG_FILE", str(tmp_path / "config"))
     monkeypatch.setenv("AWS_SHARED_CREDENTIALS_FILE", str(tmp_path / "credentials"))

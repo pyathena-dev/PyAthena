@@ -35,7 +35,6 @@ from pyathena.options import ExecuteOptions
 from pyathena.result_fetcher import (
     ResultFetcher,
     check_result_fetcher,
-    has_result_stream_operation,
     validate_result_fetcher,
 )
 from pyathena.stream.converter import DefaultStreamTypeConverter, StreamConverter
@@ -466,8 +465,7 @@ class BaseCursor(metaclass=ABCMeta):
         Raises:
             ProgrammingError: If the result fetcher is unknown, the cursor's result set
                 does not read it, it is ``"GetQueryResults"`` for a query wrapped in
-                ``UNLOAD``, or it is ``"GetQueryResultStream"`` without pyarrow or
-                without the operation in the service model of the Athena client.
+                ``UNLOAD``, or it is ``"GetQueryResultStream"`` without pyarrow.
         """
         result_fetcher = self._get_result_fetcher(options)
         check_result_fetcher(
@@ -481,13 +479,6 @@ class BaseCursor(metaclass=ABCMeta):
                 or operation.strip().upper().startswith("UNLOAD")
             ),
         )
-        if result_fetcher == "GetQueryResultStream" and not has_result_stream_operation(
-            self._connection.client
-        ):
-            raise ProgrammingError(
-                "result_fetcher='GetQueryResultStream' requires a botocore whose Athena "
-                "model has the GetQueryResultStream operation."
-            )
 
     def _validate_execute_kwargs(
         self, kwargs: dict[str, Any], allowed: Collection[str] = ()
