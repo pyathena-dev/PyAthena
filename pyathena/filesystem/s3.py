@@ -14,13 +14,21 @@ import os.path
 import sys
 import threading
 import warnings
-from collections.abc import Callable, Generator, Iterable, Iterator, Mapping
+from collections.abc import Callable, Collection, Generator, Iterable, Iterator, Mapping
 from concurrent.futures import CancelledError
 from copy import deepcopy
 from dataclasses import dataclass, field
 from datetime import datetime
 from glob import has_magic
-from io import BufferedIOBase, BufferedRandom, BufferedReader, BufferedWriter, BytesIO, FileIO
+from io import (
+    BufferedIOBase,
+    BufferedRandom,
+    BufferedReader,
+    BufferedWriter,
+    BytesIO,
+    FileIO,
+    TextIOWrapper,
+)
 from stat import S_ISDIR, S_ISREG
 from typing import TYPE_CHECKING, Any, BinaryIO, ClassVar, cast
 
@@ -437,13 +445,18 @@ class _S3TreeListing:
     other path with ``ls()``.
     """
 
-    def __init__(self, fs: S3FileSystem) -> None:
+    def __init__(self, fs: S3FileSystem, root: str, path: S3Path | None) -> None:
         """Initialize the listings with no listed directory.
 
         Args:
             fs: The filesystem to list.
+            root: The name of the root of the tree, as its first line prints it.
+            path: The root, as the entry of the filesystem converted it, or
+                None for the root of the filesystem.
         """
         self._fs = fs
+        self._root = root
+        self._path = path
         self._directories: dict[str, S3Object] = {}
 
     def ls(self, path: str, detail: bool = True) -> list[S3Object]:
@@ -457,8 +470,12 @@ class _S3TreeListing:
         Returns:
             A new list of the entries, which fsspec's ``tree()`` sorts in place.
         """
-        directory = self._directories.get(path)
-        files = list(self._fs._walk_listing(path if directory is None else directory))
+        target: S3Object | S3Path | None = self._directories.get(path)
+        if target is None:
+            # The root by its converted path; any other path is the name of a
+            # file, which fsspec's tree() does not list.
+            target = self._path if path == self._root else self._fs._lookup_path_or_root(path)
+        files = list(self._fs._walk_listing(target))
         for f in files:
             if f.type == S3ObjectType.S3_OBJECT_TYPE_DIRECTORY:
                 self._directories[f.name] = f
@@ -1054,19 +1071,18 @@ class S3FileSystem(AbstractFileSystem):
 
     def _ls_dirs(
         self,
-        path: str,
+        path: S3Path,
         prefix: str = "",
         delimiter: str = "/",
         refresh: bool = False,
     ) -> list[S3Object]:
         """List the objects and common prefixes under a bucket or key path.
 
-        Lists the directory that the path names, as :meth:`_ls_prefix`
-        describes.
+        Lists the directory that the path names (see
+        :meth:`S3Object.directory_of`), as :meth:`_ls_prefix` describes.
 
         Args:
-            path: The bucket or key path to list, without the protocol or a
-                trailing slash.
+            path: The bucket or key path to list.
             prefix: Key prefix to filter by, relative to the path. A prefixed
                 listing is neither read from nor written to the cache.
             delimiter: Delimiter to group keys by; ``""`` lists recursively.
@@ -1075,9 +1091,8 @@ class S3FileSystem(AbstractFileSystem):
         Returns:
             The listed directories and files.
         """
-        s3_path = S3Path.parse(path)
         return self._ls_prefix(
-            S3Object.directory(s3_path.bucket, s3_path.key),
+            S3Object.directory_of(path),
             prefix=prefix,
             delimiter=delimiter,
             refresh=refresh,
@@ -1142,7 +1157,11 @@ class S3FileSystem(AbstractFileSystem):
         return files
 
     def ls(
-        self, path: str | os.PathLike[str], detail: bool = False, refresh: bool = False, **kwargs
+        self,
+        path: str | os.PathLike[str] | S3Path,
+        detail: bool = False,
+        refresh: bool = False,
+        **kwargs,
     ) -> list[S3Object] | list[str]:
         """List contents of an S3 path.
 
@@ -1150,7 +1169,10 @@ class S3FileSystem(AbstractFileSystem):
         Compatible with fsspec interface for filesystem operations.
 
         Args:
-            path: S3 path to list (e.g., "s3://bucket" or "s3://bucket/prefix").
+            path: S3 path to list (e.g., "s3://bucket" or "s3://bucket/prefix"),
+                or an ``S3Path``, whose directory is that of its key without
+                the trailing slashes, and whose object, looked up when nothing
+                is listed in the directory, is its key as written.
             detail: If True, return S3Object instances; if False, return paths as strings.
             refresh: If True, bypass cache and fetch fresh results from S3.
             **kwargs: Additional arguments including:
@@ -1178,7 +1200,10 @@ class S3FileSystem(AbstractFileSystem):
         return [f.copy() for f in files] if detail else [f["name"] for f in files]
 
     def _ls_entries(
-        self, path: str | os.PathLike[str], refresh: bool = False, versions: bool = False
+        self,
+        path: str | os.PathLike[str] | S3Path | None,
+        refresh: bool = False,
+        versions: bool = False,
     ) -> list[S3Object]:
         """List the entries of an S3 path as :meth:`ls` does, without copying them.
 
@@ -1186,7 +1211,7 @@ class S3FileSystem(AbstractFileSystem):
         cached ones.
 
         Args:
-            path: The path, as in :meth:`ls`.
+            path: The path, as in :meth:`ls`, or None for the root.
             refresh: If True, bypass the cache and fetch fresh results from S3.
             versions: Whether to list all versions of the objects, as in
                 :meth:`ls`.
@@ -1203,26 +1228,24 @@ class S3FileSystem(AbstractFileSystem):
             raise ValueError(
                 "Cannot list the object versions unless the filesystem is version aware."
             )
-        path = self._strip_protocol(path)
-        if path in ["", "/"]:
-            files = self._ls_buckets(refresh)
+        s3_path = None if path is None else self._lookup_path_or_root(path)
+        if s3_path is None:
+            return self._ls_buckets(refresh)
+        key = s3_path.key
+        if s3_path.version_id:
+            files = self._ls_version(s3_path, refresh=refresh)
+        elif versions:
+            files = self._ls_object_versions(s3_path)
         else:
-            s3_path = S3Path.parse(path)
-            key = s3_path.key
-            if s3_path.version_id:
-                files = self._ls_version(s3_path, refresh=refresh)
-            elif versions:
-                files = self._ls_object_versions(path)
-            else:
-                files = self._ls_dirs(path, refresh=refresh)
-                if not files and key:
-                    file = self._head_object(s3_path, refresh=refresh)
-                    if file:
-                        files = [file]
-            # An empty bucket lists nothing, while a missing bucket raises
-            # from the listing.
+            files = self._ls_dirs(s3_path, refresh=refresh)
             if not files and key:
-                raise FileNotFoundError(path)
+                file = self._head_object(s3_path, refresh=refresh)
+                if file:
+                    files = [file]
+        # An empty bucket lists nothing, while a missing bucket raises from
+        # the listing.
+        if not files and key:
+            raise FileNotFoundError(str(s3_path))
         return files
 
     def _ls_version(self, s3_path: S3Path, refresh: bool = False) -> list[S3Object]:
@@ -1242,21 +1265,20 @@ class S3FileSystem(AbstractFileSystem):
         file = self._head_object(s3_path, refresh=refresh)
         return [file] if file else []
 
-    def _ls_object_versions(self, path: str) -> list[S3Object]:
+    def _ls_object_versions(self, s3_path: S3Path) -> list[S3Object]:
         """List a prefix including all versions of the objects.
 
         The listing is always fetched from S3 and is not cached, because the
         dircache stores the current view of a path. A key path with nothing
-        under it lists the versions of its object.
+        under it lists the versions of its object, by its key as written.
 
         Args:
-            path: The bucket or key path, without the protocol.
+            s3_path: The bucket or key path.
 
         Returns:
             The listed directories and versions.
         """
-        s3_path = S3Path.parse(path)
-        files = self._ls_prefix_versions(S3Object.directory(s3_path.bucket, s3_path.key))
+        files = self._ls_prefix_versions(S3Object.directory_of(s3_path))
         if not files and s3_path.key:
             # The path may point at an object rather than a key prefix.
             with self._evicting_stale(S3Path(s3_path.bucket)):
@@ -1401,14 +1423,9 @@ class S3FileSystem(AbstractFileSystem):
         """
         refresh = kwargs.pop("refresh", False)
         version_id = kwargs.pop("version_id", None)
-        if isinstance(path, S3Path):
-            s3_path = path
-        else:
-            name = self._strip_protocol(path)
-            if name in ["/", ""]:
-                # S3Path.parse rejects the root path.
-                return S3Object.root()
-            s3_path = S3Path.parse(name)
+        s3_path = self._lookup_path_or_root(path)
+        if s3_path is None:
+            return S3Object.root()
         if version_id and not s3_path.version_id:
             s3_path = s3_path.with_version_id(version_id)
         # A lookup sends only the parameters that authorize it, which also
@@ -1541,7 +1558,7 @@ class S3FileSystem(AbstractFileSystem):
 
     def _find(
         self,
-        path: str | os.PathLike[str],
+        path: str | os.PathLike[str] | S3Path,
         maxdepth: int | None = None,
         withdirs: bool | None = None,
         **kwargs,
@@ -1566,7 +1583,7 @@ class S3FileSystem(AbstractFileSystem):
 
     def _find_paths(
         self,
-        path: str | os.PathLike[str],
+        path: str | os.PathLike[str] | S3Path,
         maxdepth: int | None = None,
         withdirs: bool | None = None,
         **kwargs,
@@ -1575,7 +1592,7 @@ class S3FileSystem(AbstractFileSystem):
 
         A listed entry names its bucket and key (see :meth:`S3Object.to_path`),
         and the path itself, also a version that its entry names after its
-        key alone, is named by the path string as given (see
+        key alone, is named by the path as converted (see
         :meth:`_find_under`).
 
         Args:
@@ -1595,22 +1612,21 @@ class S3FileSystem(AbstractFileSystem):
         """
         if maxdepth is not None and maxdepth < 1:
             raise ValueError("maxdepth must be at least 1")
-        path = self._strip_protocol(path)
-        if path in ["", "/"]:
+        s3_path = self._lookup_path_or_root(path)
+        if s3_path is None:
             raise ValueError("Cannot traverse all files in S3.")
-        s3_path = S3Path.parse(path)
         prefix = kwargs.pop("prefix", "")
         refresh = kwargs.pop("refresh", False)
 
         if s3_path.version_id:
-            return [(f, path) for f in self._ls_version(s3_path, refresh=refresh)]
+            return [(f, s3_path) for f in self._ls_version(s3_path, refresh=refresh)]
         return self._find_under(
-            S3Object.directory(s3_path.bucket, s3_path.key),
+            S3Object.directory_of(s3_path),
             maxdepth=maxdepth,
             withdirs=withdirs,
             prefix=prefix,
             refresh=refresh,
-            name=path,
+            path=s3_path,
         )
 
     def _find_under(
@@ -1620,7 +1636,7 @@ class S3FileSystem(AbstractFileSystem):
         withdirs: bool | None = None,
         prefix: str = "",
         refresh: bool = False,
-        name: str | None = None,
+        path: S3Path | None = None,
     ) -> list[tuple[S3Object, str | S3Path]]:
         """List the objects below a directory, as described in ``find``, with the paths they name.
 
@@ -1637,17 +1653,16 @@ class S3FileSystem(AbstractFileSystem):
             prefix: Key prefix, relative to the directory, to filter the
                 listed keys by.
             refresh: If True, bypass the cache and list from S3.
-            name: The path string that the caller passed for the directory,
-                which names the directory itself and which ``info()`` looks
-                up when nothing is listed below it; None for a listed
-                directory, which names its bucket and key.
+            path: The path that the caller passed, as converted, which
+                ``info()`` looks up when nothing is listed below the
+                directory: the object of its key as written. None for a
+                listed directory, which names its bucket and key.
 
         Returns:
             The objects found, and the directories if ``withdirs`` is True,
             with the paths that they name.
         """
         bucket, key = directory.bucket, directory.key
-        own: str | S3Path = name if name is not None else S3Path(bucket, key)
         if maxdepth is not None:
             # The entries listed with the prefix lie as many levels further
             # below the path as the prefix has slashes.
@@ -1671,16 +1686,17 @@ class S3FileSystem(AbstractFileSystem):
             # Something is listed below the path, so the path is a directory,
             # which fsspec includes with the directories. A bucket is not
             # included, since cp_file() cannot copy it in a recursive copy.
-            if withdirs and key:
-                found = [(S3Object.directory(bucket, key), own), *found]
+            # An S3Path whose key ends in a slash names the object of that
+            # key, not the directory, whose name would be read as the key
+            # without the slashes.
+            if withdirs and key and (path is None or path.key == key):
+                found = [(S3Object.directory(bucket, key), directory.to_path()), *found]
         elif key:
             # As in fsspec, the path itself is returned if it is an object,
             # or with withdirs if it is a directory.
+            own = path if path is not None else directory.to_path()
             try:
-                if name is not None:
-                    found = [(self._info_entry(name, refresh=refresh), own)]
-                else:
-                    found = [(self._path_info(S3Path(bucket, key), refresh=refresh), own)]
+                found = [(self._path_info(own, refresh=refresh), own)]
             except FileNotFoundError:
                 found = []
 
@@ -1799,12 +1815,39 @@ class S3FileSystem(AbstractFileSystem):
             ValueError: If ``maxdepth`` is less than 1.
         """
         yield from self._walk_tree(
-            self._strip_protocol(path), maxdepth, topdown, on_error, False, kwargs
+            self._lookup_path_or_root(path),
+            self._walk_name(path),
+            maxdepth,
+            topdown,
+            on_error,
+            False,
+            kwargs,
         )
+
+    @classmethod
+    def _walk_name(cls, path: str | os.PathLike[str] | S3Path) -> str:
+        """Return the name under which a walk yields the path that the caller passed.
+
+        Args:
+            path: The path, as the caller passed it.
+
+        Returns:
+            For a path string, the string without the protocol and the
+            trailing slashes, as :meth:`_strip_protocol` returns it. For an
+            ``S3Path``, the path with its version for a version, and otherwise
+            the name of its directory (see :meth:`S3Object.directory_of`),
+            such as ``bucket/dir`` for the key ``dir/``.
+        """
+        if not isinstance(path, S3Path):
+            return cast(str, cls._strip_protocol(path))
+        if path.version_id:
+            return str(path)
+        return str(S3Object.directory_of(path).name)
 
     def _walk_tree(
         self,
-        path: str,
+        path: S3Path | None,
+        name: str,
         maxdepth: int | None,
         topdown: bool,
         on_error: Any,
@@ -1816,7 +1859,9 @@ class S3FileSystem(AbstractFileSystem):
         Runs :meth:`_walk_steps` and lists what it asks for.
 
         Args:
-            path: The path to walk, without the protocol.
+            path: The path to walk, as converted, or None for the root.
+            name: The name under which the path is yielded (see
+                :meth:`_walk_name`).
             maxdepth: Maximum number of levels to walk, at least 1.
             topdown: Whether to yield a directory before those below it.
             on_error: What to do with an error of the listing of the path,
@@ -1833,7 +1878,13 @@ class S3FileSystem(AbstractFileSystem):
             ValueError: If ``maxdepth`` is less than 1.
         """
         steps = self._walk_steps(
-            path, None, maxdepth, topdown, on_error, yield_failed, options.get("detail", False)
+            name,
+            path,
+            maxdepth,
+            topdown,
+            on_error,
+            yield_failed,
+            options.get("detail", False),
         )
         reply: list[S3Object] | OSError | None = None
         while True:
@@ -1855,13 +1906,15 @@ class S3FileSystem(AbstractFileSystem):
     def _walk_steps(
         self,
         path: str,
-        directory: S3Object | None,
+        directory: S3Object | S3Path | None,
         maxdepth: int | None,
         topdown: bool,
         on_error: Any,
         yield_failed: bool,
         detail: bool,
-    ) -> Generator[tuple[str, Any, Any] | str | S3Object, list[S3Object] | OSError | None, None]:
+    ) -> Generator[
+        tuple[str, Any, Any] | S3Object | S3Path | None, list[S3Object] | OSError | None, None
+    ]:
         """Walk a path, or a listed directory, as :meth:`walk` describes, without listing.
 
         The walk of :meth:`walk` and of ``AioS3FileSystem._walk()``. Before
@@ -1872,10 +1925,12 @@ class S3FileSystem(AbstractFileSystem):
         names of a tuple yielded before those below it are not walked.
 
         Args:
-            path: The path to walk, without the protocol, or the name of
-                ``directory``.
-            directory: The listed directory to walk, or None to list
-                ``path`` with ``ls()``.
+            path: The name under which the directory is yielded: that of
+                :meth:`_walk_name` for the path of the walk, or the name of a
+                listed directory.
+            directory: The listed directory to walk, the path of the walk as
+                converted, which is listed as ``ls()`` lists it, or None for
+                the root.
             maxdepth: Maximum number of levels to walk, at least 1.
             topdown: Whether to yield a directory before those below it.
             on_error: What to do with an error of the listing of the path,
@@ -1894,7 +1949,7 @@ class S3FileSystem(AbstractFileSystem):
         """
         if maxdepth is not None and maxdepth < 1:
             raise ValueError("maxdepth must be at least 1")
-        listing = yield path if directory is None else directory
+        listing = yield directory
         if isinstance(listing, OSError):
             # As in fsspec, on_error runs while the error is handled, so that
             # a bare raise in it raises the error again. Raising it here
@@ -1934,13 +1989,14 @@ class S3FileSystem(AbstractFileSystem):
             yield path, names, listed
 
     def _walk_listing(
-        self, target: str | S3Object, refresh: bool = False, versions: bool = False
+        self, target: S3Object | S3Path | None, refresh: bool = False, versions: bool = False
     ) -> list[S3Object]:
         """List a directory of a walk or of a tree.
 
         Args:
-            target: The path to list as ``ls()`` does, or a directory that
-                a listing returned, which is listed by its key prefix (see
+            target: The path to list as ``ls()`` lists it, as converted, None
+                for the root, or a directory that a listing returned, which
+                is listed by its key prefix (see
                 :meth:`S3Object.listing_prefix`).
             refresh: If True, bypass the cache and list from S3.
             versions: Whether to list the versions of the objects.
@@ -1983,7 +2039,7 @@ class S3FileSystem(AbstractFileSystem):
             if name.startswith(path + "/"):
                 (dirs if is_directory else files)[name[len(path) + 1 :]] = info
                 continue
-            pathname = S3Path.split_trailing_separators(name)[0]
+            pathname = S3Path._split_trailing_separators(name)[0]
             if is_directory and pathname != path:
                 dirs[pathname.rsplit("/", 1)[-1]] = info
             elif pathname == path:
@@ -2020,10 +2076,12 @@ class S3FileSystem(AbstractFileSystem):
             The total size, or the sizes by name.
         """
         sizes: dict[str, int] = {}
-        if withdirs and self.isdir(path):
-            info = self._info_entry(path)
+        # The root, which find() rejects, is passed on as it is.
+        s3_path: S3Path | str = self._lookup_path_or_root(path) or ""
+        if withdirs and self.isdir(s3_path):
+            info = self._info_entry(s3_path)
             sizes[info["name"]] = info["size"]
-        for entry in self._find(path, maxdepth=maxdepth, withdirs=withdirs, **kwargs):
+        for entry in self._find(s3_path, maxdepth=maxdepth, withdirs=withdirs, **kwargs):
             if entry["type"] == S3ObjectType.S3_OBJECT_TYPE_FILE:
                 name = entry["name"]
             else:
@@ -2049,7 +2107,10 @@ class S3FileSystem(AbstractFileSystem):
             The matching paths, or a dictionary of them and their objects with
             ``detail=True``.
         """
-        stripped = self._strip_protocol(path)
+        pattern = self._batch_path(path, pattern=True)
+        if isinstance(pattern, S3Path):
+            return self._glob_path(pattern, kwargs.get("detail", False))
+        stripped = self._strip_protocol(pattern)
         wildcards = [i for i in (stripped.find(c) for c in "*?[") if i >= 0]
         stem = stripped[: min(wildcards)].rpartition("/")[2] if wildcards else ""
         if stem and "prefix" not in kwargs:
@@ -2061,7 +2122,27 @@ class S3FileSystem(AbstractFileSystem):
             detail = kwargs.pop("detail", False)
             found = super().glob(stripped.rstrip("/"), maxdepth=maxdepth, detail=True, **kwargs)
             return self._glob_directories(found, detail)
-        return super().glob(stringify_path(path), maxdepth=maxdepth, **kwargs)
+        return super().glob(pattern, maxdepth=maxdepth, **kwargs)
+
+    def _glob_path(self, path: S3Path, detail: bool) -> dict[str, S3Object] | list[str]:
+        """Return the ``S3Path`` of ``glob()`` if it exists, as fsspec returns a literal path.
+
+        An ``S3Path`` is no pattern: its bucket, key and version are looked
+        up as they are, and it is named by ``str()`` of it.
+
+        Args:
+            path: The path.
+            detail: Whether to return a copy of its entry by name.
+
+        Returns:
+            The path and its entry, or its name, or nothing if it does not
+            exist.
+        """
+        try:
+            info = self._info_entry(path)
+        except FileNotFoundError:
+            return {} if detail else []
+        return {str(path): info.copy()} if detail else [str(path)]
 
     @staticmethod
     def _glob_directories(found: dict[str, Any], detail: bool) -> dict[str, Any] | list[str]:
@@ -2085,7 +2166,7 @@ class S3FileSystem(AbstractFileSystem):
 
     def tree(
         self,
-        path: str | os.PathLike[str] = "/",
+        path: str | os.PathLike[str] | S3Path = "/",
         recursion_limit: int = 2,
         max_display: int = 25,
         display_size: bool = False,
@@ -2112,8 +2193,11 @@ class S3FileSystem(AbstractFileSystem):
         Returns:
             The tree as a string.
         """
-        return _S3TreeListing(self).tree(
-            path=stringify_path(path),
+        # The first line names the path as given, or an S3Path by str().
+        root = str(path) if isinstance(path, S3Path) else stringify_path(path)
+        return self._tree_of(
+            root,
+            self._lookup_path_or_root(path),
             recursion_limit=recursion_limit,
             max_display=max_display,
             display_size=display_size,
@@ -2123,9 +2207,23 @@ class S3FileSystem(AbstractFileSystem):
             indent_size=indent_size,
         )
 
+    def _tree_of(self, root: str, path: S3Path | None, **kwargs: Any) -> str:
+        """Return the tree of a converted path, as :meth:`tree` does.
+
+        Args:
+            root: The name of the root, as the first line prints it.
+            path: The root, as converted, or None for the root of the
+                filesystem.
+            **kwargs: The other arguments of :meth:`tree`.
+
+        Returns:
+            The tree as a string.
+        """
+        return _S3TreeListing(self, root, path).tree(path=root, **kwargs)
+
     def get_mapper(
         self,
-        root: str | os.PathLike[str] = "",
+        root: str | os.PathLike[str] | S3Path = "",
         check: bool = False,
         create: bool = False,
         missing_exceptions=None,
@@ -2133,7 +2231,8 @@ class S3FileSystem(AbstractFileSystem):
         """Return a key/value store at a path, as fsspec's ``get_mapper()`` does.
 
         Args:
-            root: The root path of the store, as a string or an ``os.PathLike``.
+            root: The root path of the store, as a string or an ``os.PathLike``,
+                or an ``S3Path``, which is written by ``str()`` of it.
                 A root that starts with a protocol of the class written as
                 ``s3::`` is written with ``s3://``, which fsspec joins with
                 the keys of the store; any other root is passed as it is.
@@ -2144,7 +2243,7 @@ class S3FileSystem(AbstractFileSystem):
         Returns:
             The ``fsspec.mapping.FSMap`` of the root.
         """
-        root = stringify_path(root)
+        root = str(root) if isinstance(root, S3Path) else stringify_path(root)
         protocols = (self.protocol,) if isinstance(self.protocol, str) else self.protocol
         if root.startswith(tuple(f"{p}::" for p in protocols)):
             # fsspec joins the root with the keys before it removes the
@@ -2191,12 +2290,14 @@ class S3FileSystem(AbstractFileSystem):
         return cls.root_marker + parent.lstrip(cls.root_marker)
 
     @classmethod
-    def _object_path(cls, path: str | os.PathLike[str] | S3Path) -> S3Path:
-        """Parse the path of a single-object method, which addresses the key as written.
+    def _written_path(cls, path: str | os.PathLike[str] | S3Path) -> S3Path:
+        """Convert the path of a single-object method, which addresses the key as written.
 
-        One protocol of the class is removed, as :meth:`_strip_protocol`
-        removes it, but the trailing slashes are kept: ``s3://bucket/dir/``
-        is the key ``dir/``, and ``s3://bucket//`` the key ``/``.
+        The entry of the methods that read or write one object, such as
+        ``cat_file()``, ``pipe_file()`` or ``rm_file()``: one protocol of the
+        class is removed, as :meth:`_strip_protocol` removes it, but the
+        trailing slashes are kept: ``s3://bucket/dir/`` is the key ``dir/``,
+        and ``s3://bucket//`` the key ``/``.
 
         Args:
             path: The path, an ``os.PathLike``, or an ``S3Path``, which is
@@ -2213,25 +2314,135 @@ class S3FileSystem(AbstractFileSystem):
             return path
         return S3Path.parse(stringify_path(path), cls.protocol)
 
-    def unstrip_protocol(self, name: str | os.PathLike[str]) -> str:
+    @classmethod
+    def _lookup_path(cls, path: str | os.PathLike[str] | S3Path) -> S3Path:
+        """Convert the path of a lookup, a listing or ``open()``, as fsspec normalizes it.
+
+        The entry of the methods that look a path up or list it: the path
+        string without the protocol and the trailing slashes, as
+        :meth:`_strip_protocol` returns it, is parsed without a protocol, so
+        that a path such as ``myfs://s3://bucket/key`` of a class whose
+        protocol is ``myfs`` names no bucket. An ``S3Path`` names its object
+        by its key as written and its directory by the key without the
+        trailing slashes (see :meth:`S3Object.directory_of`).
+
+        Args:
+            path: The path, an ``os.PathLike``, or an ``S3Path``, which is
+                returned as it is.
+
+        Returns:
+            The path.
+
+        Raises:
+            ValueError: If the path is not a valid S3 path, such as the root
+                path or a path that starts with two protocols.
+        """
+        if isinstance(path, S3Path):
+            return path
+        return S3Path.parse(cls._strip_protocol(path), ())
+
+    @classmethod
+    def _lookup_path_or_root(cls, path: str | os.PathLike[str] | S3Path) -> S3Path | None:
+        """Convert the path of a lookup or a listing that accepts the root, as :meth:`_lookup_path`.
+
+        Args:
+            path: The path, an ``os.PathLike``, or an ``S3Path``.
+
+        Returns:
+            The path, or None for the root (``""``, ``"/"`` or ``"s3://"``).
+
+        Raises:
+            ValueError: If the path is not a valid S3 path.
+        """
+        if isinstance(path, S3Path):
+            return path
+        name = cls._strip_protocol(path)
+        return S3Path.parse(name, ()) if name else None
+
+    @classmethod
+    def _batch_path(cls, path: Any, pattern: bool = False) -> Any:
+        """Convert a path of a batch method, whose glob patterns and trailing slashes fsspec reads.
+
+        The entry of the methods that expand or pair paths, such as
+        ``rm()``, ``cat()``, ``copy()``, ``get()`` or ``put()``: one protocol
+        of the class is removed, and the rest of the string is kept for the
+        expansion and the pairing, which read its glob characters and
+        trailing slashes as fsspec does. The string is checked before any
+        request: a literal path must be an S3 path, and the bucket of a glob
+        pattern, unless it has glob characters itself, a bucket name. The
+        root path is kept, for the methods that decide what it means. An
+        ``S3Path`` is returned as it is, and names its bucket, key and version
+        as they are (see :meth:`_lookup_path`).
+
+        Args:
+            path: The path, an ``os.PathLike``, or an ``S3Path``.
+            pattern: Whether the string is a pattern of ``glob()``, which
+                reads glob characters also before what looks like a version
+                ID query (see :meth:`S3Path.is_glob`).
+
+        Returns:
+            The path string without the protocol, or the ``S3Path``. Other
+            objects are returned as ``stringify_path`` returns them.
+
+        Raises:
+            ValueError: If the path is not a valid S3 path or glob pattern,
+                such as a path that starts with two protocols.
+        """
+        if isinstance(path, S3Path):
+            return path
+        raw = stringify_path(path)
+        if not isinstance(raw, str):
+            return raw
+        name = S3Path.remove_protocol(raw, cls.protocol)
+        stripped = cls._strip_protocol(name)
+        if has_magic(stripped) if pattern else S3Path.is_glob(stripped):
+            bucket = stripped.partition("/")[0]
+            if bucket and not has_magic(bucket):
+                S3Path.parse(bucket, ())
+        elif stripped:
+            S3Path.parse(stripped, ())
+        return name
+
+    @classmethod
+    def _batch_paths(cls, path: Any) -> Any:
+        """Convert the paths of a batch method, as :meth:`_batch_path` converts each.
+
+        A tuple becomes a list, so that the methods pair and expand it as a
+        list.
+
+        Args:
+            path: A path, or a list or tuple of paths.
+
+        Returns:
+            The converted path, or a new list of the converted paths.
+
+        Raises:
+            ValueError: If a path is not a valid S3 path or glob pattern.
+        """
+        if isinstance(path, (list, tuple)):
+            return [cls._batch_path(p) for p in path]
+        return cls._batch_path(path)
+
+    def unstrip_protocol(self, name: str | os.PathLike[str] | S3Path) -> str:
         """Add the protocol to a path, as :meth:`S3Path.unstrip_protocol` does.
 
         Args:
-            name: The path, as a string or an ``os.PathLike``.
+            name: The path, as a string or an ``os.PathLike``, or an
+                ``S3Path``, which is written by ``str()`` of it.
 
         Returns:
             The path with a protocol of the class, written with ``://``.
         """
-        return S3Path.unstrip_protocol(stringify_path(name), self.protocol)
+        return S3Path.unstrip_protocol(str(stringify_path(name)), self.protocol)
 
     @staticmethod
     def _stringify_paths(path: Any) -> Any:
-        """Convert an ``os.PathLike`` path, or those of a list or tuple, to strings.
+        """Convert an ``os.PathLike`` local path, or those of a list or tuple, to strings.
 
-        The paths are converted with fsspec's ``stringify_path``, as
-        ``_strip_protocol()`` converts them, but their slashes are kept. A
-        tuple becomes a list, so that the methods pair and expand it as a
-        list.
+        The local sources of ``put()`` are converted with fsspec's
+        ``stringify_path``; the S3 paths are converted by
+        :meth:`_batch_paths`. A tuple becomes a list, so that the methods
+        pair and expand it as a list.
 
         Args:
             path: A path, or a list or tuple of paths.
@@ -2271,7 +2482,10 @@ class S3FileSystem(AbstractFileSystem):
         # The expansion is sorted by name; a name of two paths is returned once.
         return list(
             dict.fromkeys(
-                name for name, _ in self._expand_paths(path, recursive, maxdepth, **kwargs)
+                name
+                for name, _ in self._expand_paths(
+                    self._batch_paths(path), recursive, maxdepth, **kwargs
+                )
             )
         )
 
@@ -2289,7 +2503,8 @@ class S3FileSystem(AbstractFileSystem):
         pattern.
 
         Args:
-            path: S3 path, glob pattern, or list of them.
+            path: S3 path, glob pattern, or list of them, as
+                :meth:`_batch_paths` converts them.
             recursive: Whether to include the paths below the directories.
             maxdepth: Maximum depth of the expansion, at least 1.
             **kwargs: Additional arguments passed to ``glob`` and ``find``,
@@ -2312,12 +2527,9 @@ class S3FileSystem(AbstractFileSystem):
         if maxdepth is not None and maxdepth < 1:
             raise ValueError("maxdepth must be at least 1")
         versions, others = self._split_version_paths(path)
-        for p in versions:
-            # A version ID query is read only after a key.
-            S3Path.parse(p)
         # Insertion-ordered set of the names and the paths that they name.
         out: dict[tuple[str, str | S3Path], None] = {
-            (p, p): None for p in versions if not recursive or self.exists(p)
+            (str(p), p): None for p in versions if not recursive or self.exists(p)
         }
         if others:
             try:
@@ -2339,17 +2551,22 @@ class S3FileSystem(AbstractFileSystem):
         return sorted(expanded.values(), key=lambda item: item[0])
 
     def _expand_unversioned(
-        self, paths: list[str], recursive: bool, maxdepth: int | None, **kwargs
+        self, paths: list[str | S3Path], recursive: bool, maxdepth: int | None, **kwargs
     ) -> dict[tuple[str, str | S3Path], None]:
         """Expand paths without a version ID as fsspec's ``expand_path()`` does.
 
         As :meth:`_expand_paths` describes: a path that the caller passes
         names itself, and a listed entry names its bucket and key. As in
         fsspec, a recursive glob pattern that matches nothing raises
-        ``FileNotFoundError`` when the matches are expanded below.
+        ``FileNotFoundError`` when the matches are expanded below. An
+        ``S3Path`` is no glob pattern; it is named by ``str()`` of it, and a
+        recursive expansion includes it only if its entry has that name,
+        such as an object of its key, and not the directory ``bucket/dir`` of
+        the key ``dir/`` (see :meth:`S3Object.directory_of`).
 
         Args:
-            paths: The paths and glob patterns, without the protocol.
+            paths: The paths and glob patterns, without the protocol, and the
+                ``S3Path`` objects.
             recursive: Whether to include the paths below the directories.
             maxdepth: Maximum depth of the expansion.
             **kwargs: Additional arguments passed to ``glob`` and ``find``,
@@ -2379,6 +2596,16 @@ class S3FileSystem(AbstractFileSystem):
             names.add(name)
 
         for p in paths:
+            if isinstance(p, S3Path):
+                if recursive:
+                    for f, target in self._find_paths(
+                        p, maxdepth=maxdepth, **{**kwargs, "withdirs": True}
+                    ):
+                        add(f.name, target)
+                name = str(p)
+                if name not in names and (not recursive or self._names_entry(p)):
+                    add(name, p)
+                continue
             if not assume_literal and S3Path.is_glob(p):
                 matches = cast(
                     dict[str, S3Object], self.glob(p, maxdepth=maxdepth, detail=True, **kwargs)
@@ -2414,24 +2641,48 @@ class S3FileSystem(AbstractFileSystem):
             raise FileNotFoundError(paths)
         return out
 
-    def _split_version_paths(self, path) -> tuple[list[str], list[str]]:
-        """Split paths into those with a version ID and the others.
+    def _names_entry(self, path: S3Path) -> bool:
+        """Return whether an ``S3Path`` names an entry by ``str()`` of it.
 
         Args:
-            path: S3 path, glob pattern, or list of them.
+            path: The path.
 
         Returns:
-            Tuple of the paths with a version ID and the other paths, without
-            the protocol.
+            Whether the path exists, as :meth:`info` looks it up, under its
+            own name: an object of its key, or a directory or bucket of that
+            name, but not the directory of a key without its trailing slashes.
         """
-        return S3Path.partition_by_version(
-            [
-                self._strip_protocol(p)
-                for p in ([path] if isinstance(path, (str, os.PathLike)) else path)
-            ]
-        )
+        try:
+            return bool(self._info_entry(path)["name"] == str(path))
+        except FileNotFoundError:
+            return False
 
-    def exists(self, path: str | os.PathLike[str], **kwargs) -> bool:
+    def _split_version_paths(self, path: Any) -> tuple[list[str | S3Path], list[str | S3Path]]:
+        """Split paths into those with a version ID and the others.
+
+        Each list keeps the order of the paths.
+
+        Args:
+            path: S3 path, glob pattern, or list of them, as
+                :meth:`_batch_paths` converts them.
+
+        Returns:
+            Tuple of the paths with a version ID and the other paths: the
+            strings without the trailing slashes, as :meth:`_strip_protocol`
+            returns them, and the ``S3Path`` objects as they are.
+        """
+        versions: list[str | S3Path] = []
+        others: list[str | S3Path] = []
+        for p in [path] if isinstance(path, (str, os.PathLike, S3Path)) else path:
+            if isinstance(p, S3Path):
+                (versions if p.version_id else others).append(p)
+                continue
+            name = self._strip_protocol(p)
+            has_version = S3Path._split_version_id(name)[1] is not None
+            (versions if has_version else others).append(name)
+        return versions, others
+
+    def exists(self, path: str | os.PathLike[str] | S3Path, **kwargs) -> bool:
         """Check if an S3 path exists.
 
         Determines whether a bucket, object, or prefix exists in S3.
@@ -2463,11 +2714,10 @@ class S3FileSystem(AbstractFileSystem):
             >>> fs.exists("s3://my-bucket/")
         """
         refresh = kwargs.pop("refresh", False)
-        path = self._strip_protocol(path)
-        if path in ["", "/"]:
+        s3_path = self._lookup_path_or_root(path)
+        if s3_path is None:
             # The root always exists.
             return True
-        s3_path = S3Path.parse(path)
         listed = self._listings_check(kwargs, s3_path)
         lookup_kwargs = self._lookup_params(kwargs, s3_path)
         # The cached listings are made with the filesystem's own parameters.
@@ -2479,7 +2729,7 @@ class S3FileSystem(AbstractFileSystem):
                 # The call's own parameters, which tell whether the listings
                 # may answer.
                 info = self._info_entry(
-                    path, refresh=refresh, **self.core.authorization_params(kwargs)
+                    s3_path, refresh=refresh, **self.core.authorization_params(kwargs)
                 )
                 return bool(info)
             except FileNotFoundError:
@@ -2494,7 +2744,28 @@ class S3FileSystem(AbstractFileSystem):
             return True
         return bool(file)
 
-    def rm_file(self, path: str | os.PathLike[str], **kwargs) -> None:
+    def isfile(self, path: str | os.PathLike[str] | S3Path) -> bool:
+        """Return whether a path is a file, as fsspec's ``isfile()`` does.
+
+        Unlike fsspec, only an ``OSError`` of the lookup, such as a missing
+        or denied path, means False; a path that is not an S3 path raises
+        ``ValueError``, as in the other methods.
+
+        Args:
+            path: The path, as for :meth:`info`.
+
+        Returns:
+            Whether the path is an object.
+
+        Raises:
+            ValueError: If the path is not an S3 path.
+        """
+        try:
+            return bool(self._info_entry(path)["type"] == S3ObjectType.S3_OBJECT_TYPE_FILE)
+        except OSError:
+            return False
+
+    def rm_file(self, path: str | os.PathLike[str] | S3Path, **kwargs) -> None:
         """Delete an S3 object with DeleteObject.
 
         Does nothing for a bucket path. If the path has a version ID, that
@@ -2511,7 +2782,7 @@ class S3FileSystem(AbstractFileSystem):
                 or ``Bucket``, ``Key`` or ``VersionId``, which the path gives.
         """
         path = stringify_path(path)
-        s3_path = S3Path.parse(path)
+        s3_path = self._written_path(path)
         if not s3_path.key:
             return
         for name in ("bucket", "key", "version_id", "Bucket", "Key", "VersionId"):
@@ -2559,7 +2830,7 @@ class S3FileSystem(AbstractFileSystem):
             TypeError: If both ``batch_size`` and ``max_workers`` are given.
             OSError: If S3 could not delete some of the objects.
         """
-        path = self._stringify_paths(path)
+        path = self._batch_paths(path)
         max_workers = self._delete_batch_limit(batch_size, kwargs)
         paths = self._delete_paths(path, recursive=recursive, maxdepth=maxdepth)
         self._delete_objects(paths, max_workers=max_workers, **kwargs)
@@ -2591,12 +2862,16 @@ class S3FileSystem(AbstractFileSystem):
         return self._batch_limit(batch_size)
 
     def _delete_paths(
-        self, path: str | list[str], recursive: bool = False, maxdepth: int | None = None
+        self,
+        path: str | S3Path | list[str | S3Path],
+        recursive: bool = False,
+        maxdepth: int | None = None,
     ) -> list[str | S3Path]:
         """Expand the paths that ``rm()`` deletes (see :meth:`S3PathPairing.delete_paths`).
 
         Args:
-            path: S3 path or list of paths.
+            path: S3 path or list of paths, as :meth:`_batch_paths` converts
+                them.
             recursive: Whether to include all objects below the paths.
             maxdepth: Maximum depth to expand when ``recursive`` is True.
 
@@ -2898,10 +3173,9 @@ class S3FileSystem(AbstractFileSystem):
             ValueError: If the ACL is invalid, the path is empty, or
                 botocore rejects the parameters of the CreateBucket request.
         """
-        path = self._strip_protocol(path).rstrip("/")
-        if not path:
+        s3_path = self._lookup_path_or_root(path)
+        if s3_path is None:
             raise ValueError("Cannot create the root directory.")
-        s3_path = S3Path.parse(path)
         # Looked up with HeadBucket when the answer decides whether the
         # bucket is created or FileExistsError is raised, since the cache may
         # predate a bucket that another client has created or deleted. A key
@@ -2978,13 +3252,12 @@ class S3FileSystem(AbstractFileSystem):
                 filesystem instance.
             OSError: If the bucket is not empty.
         """
-        path = self._strip_protocol(path)
-        s3_path = S3Path.parse(path)
+        s3_path = self._lookup_path(path)
         if s3_path.key:
-            if self.exists(path):
+            if self.exists(s3_path):
                 # The user may have meant rm(path, recursive=True).
-                raise FileExistsError(path)
-            raise FileNotFoundError(path)
+                raise FileExistsError(str(s3_path))
+            raise FileNotFoundError(str(s3_path))
         if not self.allow_bucket_deletion:
             raise PermissionError(
                 "Bucket deletion is disabled. "
@@ -3026,7 +3299,7 @@ class S3FileSystem(AbstractFileSystem):
                 while ``truncate`` is False.
         """
         path = stringify_path(path)
-        s3_path = S3Path.parse(path)
+        s3_path = self._written_path(path)
         if s3_path.version_id:
             raise ValueError("Cannot touch the file with the version specified.")
         if "Body" in kwargs:
@@ -3119,7 +3392,7 @@ class S3FileSystem(AbstractFileSystem):
                 one that another object replaced after its copy
                 (``PreconditionFailed``), which is kept.
         """
-        path1, path2 = self._stringify_paths(path1), self._stringify_paths(path2)
+        path1, path2 = self._batch_paths(path1), self._batch_paths(path2)
         if path1 == path2:
             return
         limit = self._batch_limit(batch_size)
@@ -3161,8 +3434,8 @@ class S3FileSystem(AbstractFileSystem):
 
     def _move_pairs(
         self,
-        path1: str | list[str],
-        path2: str | list[str],
+        path1: str | S3Path | list[str | S3Path],
+        path2: str | S3Path | list[str | S3Path],
         recursive: bool = False,
         maxdepth: int | None = None,
         source_params: Mapping[str, Any] | None = None,
@@ -3279,15 +3552,17 @@ class S3FileSystem(AbstractFileSystem):
             if not (
                 pairing.skips_directories
                 and (
-                    S3PathPairing.names_directory(name, target)
+                    # A caller's S3Path names the object of its key as
+                    # written, also when the key ends in a slash.
+                    (target != pairing.path1 and S3PathPairing.names_directory(name, target))
                     or (not versioned and self.isdir(target))
                 )
             )
         ]
         isdir = LocalFileSystem().isdir if local else self.isdir
         destination_is_dir = (
-            # A string, as looks_up_destination checks.
-            isdir(cast(str, pairing.path2)) if sources and pairing.looks_up_destination else None
+            # A single path, as looks_up_destination checks.
+            isdir(pairing.path2) if sources and pairing.looks_up_destination else None
         )
         if local:
             return list(pairing.copy_pairs(sources, destination_is_dir))
@@ -3295,8 +3570,8 @@ class S3FileSystem(AbstractFileSystem):
 
     def _checked_copy_pairs(
         self,
-        path1: str | list[str],
-        path2: str | list[str],
+        path1: str | S3Path | list[str | S3Path],
+        path2: str | S3Path | list[str | S3Path],
         recursive: bool = False,
         maxdepth: int | None = None,
         source_params: Mapping[str, Any] | None = None,
@@ -3381,7 +3656,7 @@ class S3FileSystem(AbstractFileSystem):
                 before anything is copied.
             OSError: If bucket versioning cannot be read for the checks.
         """
-        path1, path2 = self._stringify_paths(path1), self._stringify_paths(path2)
+        path1, path2 = self._batch_paths(path1), self._batch_paths(path2)
         if on_error is None:
             on_error = "ignore" if recursive else "raise"
         limit = self._batch_limit(batch_size)
@@ -3467,7 +3742,7 @@ class S3FileSystem(AbstractFileSystem):
                 writes a file at a local path that another destination lies
                 below, or ``batch_size`` is neither positive, -1, nor None.
         """
-        rpath = self._stringify_paths(rpath)
+        rpath = self._batch_paths(rpath)
         limit = self._batch_limit(batch_size)
         pairs, directories = self._checked_get_pairs(
             rpath, lpath, kwargs, limit, recursive=recursive, maxdepth=maxdepth, **kwargs
@@ -3515,7 +3790,7 @@ class S3FileSystem(AbstractFileSystem):
         ``os.PathLike``, as ``get_file()`` writes into them. One
         ``os.PathLike`` destination is a path, as in fsspec's ``_get()``; a
         list or tuple is a sequence, also when it is ``os.PathLike`` or looks
-        file-like, as the sources are (see :meth:`_stringify_paths`).
+        file-like, as the sources are (see :meth:`_batch_paths`).
 
         Args:
             lpath: Local destination path, or sequence of paths or file-like
@@ -3592,7 +3867,17 @@ class S3FileSystem(AbstractFileSystem):
         if isinstance(pairing.path2, str):
             check_contained(pairing.path2, [lp for _, lp in pairs])
         if pairs and file_kwargs.get("outfile") is None:
-            return pairs, self._check_local_destinations(pairs, file_kwargs, limit)
+            # The caller's S3Path objects name the objects of their keys as
+            # written, which get_file() downloads, unless a recursive copy
+            # lists them in a directory, where a key that ends in a slash
+            # names a local directory as the other listed keys do.
+            given = pairing.path1 if isinstance(pairing.path1, list) else [pairing.path1]
+            literals = (
+                {p for p in given if isinstance(p, S3Path)}
+                if not (pairing.expands and pairing.recursive)
+                else set()
+            )
+            return pairs, self._check_local_destinations(pairs, file_kwargs, limit, literals)
         return pairs, set()
 
     def _check_local_destinations(
@@ -3600,6 +3885,7 @@ class S3FileSystem(AbstractFileSystem):
         pairs: list[tuple[str | S3Path, Any]],
         file_kwargs: Mapping[str, Any],
         limit: int,
+        literals: Collection[S3Path] = (),
     ) -> set[tuple[str | S3Path, Any]]:
         """Check the local destinations of a batch of downloads, and find its directories.
 
@@ -3629,6 +3915,9 @@ class S3FileSystem(AbstractFileSystem):
             file_kwargs: The arguments of ``get_file()``, whose requested
                 version (see :meth:`_is_directory_source`) the check follows.
             limit: The number of lookups that may run at once.
+            literals: The ``S3Path`` objects that the caller passed as
+                sources, which name the objects of their keys as written and
+                are no listed keys.
 
         Returns:
             The pairs with a local path whose source names or was found to be
@@ -3641,7 +3930,11 @@ class S3FileSystem(AbstractFileSystem):
                 file at a local path that another destination lies below.
         """
         # The listed keys that name a local directory.
-        markers = {rp for rp, _ in pairs if isinstance(rp, S3Path) and rp.name.endswith("/")}
+        markers = {
+            rp
+            for rp, _ in pairs
+            if isinstance(rp, S3Path) and rp.name.endswith("/") and rp not in literals
+        }
         sources: dict[tuple[Any, ...], list[str | S3Path]] = {}
         # The keys of file-like objects, which get_file() writes into
         # whatever the source.
@@ -3740,7 +4033,7 @@ class S3FileSystem(AbstractFileSystem):
             True if the source has no version and is a directory.
         """
         # The key as written, as get_file() reads it.
-        path = self._object_path(rpath)
+        path = self._written_path(rpath)
         if path.version_id or self._requests_version(file_kwargs):
             return False
         return bool(self.isdir(path))
@@ -3816,11 +4109,7 @@ class S3FileSystem(AbstractFileSystem):
             A directory ``path1``, which recursive ``copy()`` passes along
             with the files under it, is skipped.
         """
-        self._copy_file(
-            path1 if isinstance(path1, S3Path) else stringify_path(path1),
-            path2 if isinstance(path2, S3Path) else stringify_path(path2),
-            **kwargs,
-        )
+        self._copy_file(self._written_path(path1), self._written_path(path2), **kwargs)
 
     def _copy_file(
         self, path1: str | S3Path, path2: str | S3Path, match_source: bool = False, /, **kwargs
@@ -3859,8 +4148,8 @@ class S3FileSystem(AbstractFileSystem):
         Raises:
             ValueError: As in :meth:`cp_file`.
         """
-        source = S3Path.of(path1)
-        destination = S3Path.of(path2)
+        source = self._written_path(path1)
+        destination = self._written_path(path2)
         if destination.version_id:
             raise ValueError("Cannot copy to a versioned file.")
         if not source.key or not destination.key:
@@ -4244,7 +4533,7 @@ class S3FileSystem(AbstractFileSystem):
         if not items:
             return
 
-        def pipe_item(item: tuple[str, Any]) -> None:
+        def pipe_item(item: tuple[S3Path, Any]) -> None:
             """Write a value.
 
             Args:
@@ -4254,38 +4543,40 @@ class S3FileSystem(AbstractFileSystem):
 
         self._run_batch(pipe_item, items, concurrency)
 
-    def _pipe_items(
-        self, path: Any, value: Any = None, strip: Callable[[Any], str] | None = None
-    ) -> tuple[list[tuple[str, Any]], bool]:
+    @classmethod
+    def _pipe_items(cls, path: Any, value: Any = None) -> tuple[list[tuple[S3Path, Any]], bool]:
         """Return the paths and values that ``pipe()`` writes.
+
+        ``AioS3FileSystem`` shares this method, so that its paths are
+        converted with the protocols of its class.
 
         Args:
             path: The ``path`` argument of ``pipe()``: a mapping of the
                 values by path, which is any object other than a string with
-                an ``items()`` method, or a single path, a string or an
-                ``os.PathLike`` object.
+                an ``items()`` method, or a single path, a string, an
+                ``os.PathLike`` object or an ``S3Path``.
             value: The value of a single path.
-            strip: Normalizes a path as :meth:`_strip_protocol` does; None
-                for :meth:`_strip_protocol`. ``AioS3FileSystem`` passes its
-                own, with the protocols of its class.
 
         Returns:
-            The paths and their values, normalized as ``_strip_protocol()``
-            normalizes them (without the protocol and the trailing slashes,
-            except those that end a version ID), as ``pipe()`` names its
-            destinations, unlike ``pipe_file()``, which writes the key as
-            written; and whether ``path`` is a mapping.
+            The paths, each converted once as the lookups convert it (see
+            :meth:`_lookup_path`): a path string without the trailing
+            slashes, except those that end a version ID, as ``pipe()`` names
+            its destinations, unlike ``pipe_file()``, which writes the key as
+            written, and an ``S3Path`` as it is; their values; and whether
+            ``path`` is a mapping. Every path is converted before anything is
+            written.
 
         Raises:
-            ValueError: If ``path`` is neither a path nor a mapping, or two
-                paths of a mapping name the same object.
+            ValueError: If ``path`` is neither a path nor a mapping, a path is
+                not an S3 path, or two paths of a mapping name the same
+                object.
         """
-        if isinstance(path, str) or not callable(getattr(path, "items", None)):
+        if isinstance(path, (str, S3Path)) or not callable(getattr(path, "items", None)):
             path = stringify_path(path)
-            if not isinstance(path, str):
+            if not isinstance(path, (str, S3Path)):
                 raise ValueError("path must be a str or a mapping")
-            return [((strip or self._strip_protocol)(path), value)], False
-        items = [((strip or self._strip_protocol)(k), v) for k, v in path.items()]
+            return [(cls._lookup_path(path), value)], False
+        items = [(cls._lookup_path(k), v) for k, v in path.items()]
         if len({k for k, _ in items}) != len(items):
             raise ValueError("Cannot pipe several values to the same destination.")
         return items, True
@@ -4396,7 +4687,7 @@ class S3FileSystem(AbstractFileSystem):
         # Parsed once, so that the key written, and the codec that "infer"
         # takes from its extension, do not depend on the path that the size
         # of the value selects.
-        s3_path = self._object_path(path)
+        s3_path = self._written_path(path)
         compression = get_compression(s3_path.key or "", kwargs.pop("compression", None))
         block_size = self._write_block_size(kwargs.pop("block_size", None))
         max_workers = kwargs.get("max_workers")
@@ -4494,7 +4785,9 @@ class S3FileSystem(AbstractFileSystem):
             ValueError: If ``batch_size`` is neither positive, -1, nor None.
         """
         limit = self._batch_limit(batch_size)
-        targets, kwargs, by_name = self._cat_targets(path, recursive=recursive, **kwargs)
+        targets, kwargs, by_name = self._cat_targets(
+            self._batch_paths(path), recursive=recursive, **kwargs
+        )
         if not by_name:
             return self.cat_file(next(iter(targets.values())), **kwargs)
         results: list[Any] | None = None
@@ -4548,7 +4841,8 @@ class S3FileSystem(AbstractFileSystem):
         by_name = (
             len(targets) > 1
             or isinstance(path, list)
-            or next(iter(targets)) != self._strip_protocol(path)
+            or next(iter(targets))
+            != (str(path) if isinstance(path, S3Path) else self._strip_protocol(path))
         )
         read_kwargs = {k: v for k, v in kwargs.items() if k not in _EXPANSION_KWARGS}
         return targets, read_kwargs, by_name
@@ -4620,10 +4914,14 @@ class S3FileSystem(AbstractFileSystem):
         Raises:
             NotImplementedError: If ``max_gap`` is given.
             TypeError: If ``paths`` is not a list.
-            ValueError: If the numbers of paths, starts, and ends differ, or
-                if ``batch_size`` is neither positive, -1, nor None.
+            ValueError: If the numbers of paths, starts, and ends differ, if
+                a path is not an S3 path, which is checked before any read,
+                also with ``on_error="return"``, or if ``batch_size`` is
+                neither positive, -1, nor None.
         """
         items = self._range_items(paths, starts, ends, max_gap)
+        for path, _, _ in items:
+            self._written_path(path)
         limit = self._batch_limit(batch_size)
         if not items:
             return []
@@ -4690,7 +4988,7 @@ class S3FileSystem(AbstractFileSystem):
         if isinstance(path, S3Path):
             return self._cat_object(path, start=start, end=end, **kwargs)
         path = stringify_path(path)
-        return self._cat_object(S3Path.parse(path), start=start, end=end, name=path, **kwargs)
+        return self._cat_object(self._written_path(path), start=start, end=end, name=path, **kwargs)
 
     def _cat_object(
         self,
@@ -4809,7 +5107,7 @@ class S3FileSystem(AbstractFileSystem):
                 None. A destination without a key, to which ``put_file()``
                 writes nothing, is not checked.
         """
-        lpath, rpath = self._stringify_paths(lpath), self._stringify_paths(rpath)
+        lpath, rpath = self._stringify_paths(lpath), self._batch_paths(rpath)
         limit = self._batch_limit(batch_size)
         pairs, files = self._put_pairs(
             lpath, rpath, recursive=recursive, maxdepth=maxdepth, **kwargs
@@ -4853,11 +5151,12 @@ class S3FileSystem(AbstractFileSystem):
         ``S3Path``: ``rpath`` parsed, with the rest of the local name added to
         its key as it is (see :meth:`S3Path.with_key_suffix`), so that a file
         named, e.g., ``x?versionId=v1`` is written to that key instead of
-        naming a version. Any other destination, such as ``rpath`` itself,
-        one of a list of destinations, or that of a local directory, is a
-        string without the protocol, unlike the sources of two lists of
-        :meth:`get`, which are passed to ``get_file()`` with the protocol they
-        are given with, if any.
+        naming a version. An ``S3Path`` ``rpath`` is the object of its key as
+        written, or, if it is a directory, the directory of its key without
+        the trailing slashes, below which the files are named. Any other
+        destination, such as a string ``rpath`` itself, one of a list of
+        destinations, or that of a local directory, is a string without the
+        protocol, as the other batch methods pass their paths on.
 
         Args:
             lpath: Local source path, glob pattern, or list of them.
@@ -4882,7 +5181,8 @@ class S3FileSystem(AbstractFileSystem):
         """
         if isinstance(lpath, list) and isinstance(rpath, list):
             pairs: list[tuple[str, str | S3Path]] = [
-                (lp, self._strip_protocol(rp)) for lp, rp in zip(lpath, rpath, strict=False)
+                (lp, rp if isinstance(rp, S3Path) else self._strip_protocol(rp))
+                for lp, rp in zip(lpath, rpath, strict=False)
             ]
             directories = [os.path.isdir(lp) for lp, _ in pairs]
         else:
@@ -4896,30 +5196,44 @@ class S3FileSystem(AbstractFileSystem):
                 lpaths = [p for p in lpaths if not (trailing_sep(p) or local.isdir(p))]
                 if not lpaths:
                     return [], []
-            dest_is_dir = isinstance(rpath, str) and (trailing_sep(rpath) or self.isdir(rpath))
-            # A list of destinations or one path, also path-like, as in fsspec.
-            rpath = self._strip_protocol(rpath)
+            root: S3Path | None = None
+            if isinstance(rpath, S3Path):
+                # An S3Path is the object of its key as written, or, if it is
+                # a directory, the directory of its key without the trailing
+                # slashes, below which the files are named.
+                dest_is_dir = self.isdir(rpath)
+                root = S3Object.directory_of(rpath).to_path()
+                rname: Any = root.name
+            else:
+                dest_is_dir = isinstance(rpath, str) and (trailing_sep(rpath) or self.isdir(rpath))
+                # A list of destinations or one path, also path-like, as in
+                # fsspec.
+                rname = self._strip_protocol(rpath)
             exists = source_is_str and (
                 (has_magic(lpath) and len(lpaths) == 1)
                 or (not has_magic(lpath) and dest_is_dir and not trailing_sep(lpath))
             )
             rpaths: list[str | S3Path] = other_paths(
-                lpaths, rpath, exists=exists, flatten=not source_is_str
+                lpaths, rname, exists=exists, flatten=not source_is_str
             )
             directories = [os.path.isdir(lp) for lp in lpaths]
             # The files named after their local names below rpath; a local
             # directory, which put_file() skips, keeps its string.
             named = [
-                rp != rpath and not is_dir for rp, is_dir in zip(rpaths, directories, strict=True)
+                rp != rname and not is_dir for rp, is_dir in zip(rpaths, directories, strict=True)
             ]
-            if isinstance(rpath, str) and any(named):
-                root = S3Path.parse(rpath)
+            if isinstance(rpath, S3Path):
+                # The destination that is rpath itself is its key as written.
+                rpaths = [rpath if rp == rname else rp for rp in rpaths]
+            if isinstance(rname, str) and any(named):
+                if root is None:
+                    root = S3Path.parse(rname)
                 if root.version_id:
                     raise ValueError("Cannot write to the file with the version specified.")
                 # Every destination starts with rpath, which has no trailing
                 # slash, followed by the rest of the local name.
                 rpaths = [
-                    root.with_key_suffix(cast(str, rp)[len(rpath) :]) if typed else rp
+                    root.with_key_suffix(cast(str, rp)[len(rname) :]) if typed else rp
                     for rp, typed in zip(rpaths, named, strict=True)
                 ]
             pairs = list(zip(lpaths, rpaths, strict=True))
@@ -5018,7 +5332,7 @@ class S3FileSystem(AbstractFileSystem):
             ValueError: As in :meth:`put_file`.
         """
         # Parsed first, as AioS3FileSystem parses it before it delegates.
-        s3_path = self._object_path(rpath)
+        s3_path = self._written_path(rpath)
         if os.path.isdir(lpath):
             # No support for directory uploads.
             return
@@ -5113,7 +5427,7 @@ class S3FileSystem(AbstractFileSystem):
                 ``DEFAULT_BLOCK_SIZE`` if that is not positive either, and the
                 size of the callback is unknown.
         """
-        s3_path = self._object_path(rpath)
+        s3_path = self._written_path(rpath)
         if outfile is None and isfilelike(lpath):
             outfile = lpath
         elif outfile is None and self._is_directory_source(s3_path, kwargs):
@@ -5213,7 +5527,7 @@ class S3FileSystem(AbstractFileSystem):
             ...     client_method="put_object"
             ... )
         """
-        s3_path = S3Path.of(path if isinstance(path, S3Path) else stringify_path(path))
+        s3_path = self._written_path(path)
         client_method = kwargs.pop("client_method", "get_object")
         # Signing for a directory bucket can create an S3 Express session.
         with self._evicting_stale(s3_path):
@@ -5236,7 +5550,7 @@ class S3FileSystem(AbstractFileSystem):
             system-defined metadata (content type, encryption settings,
             etc.) as typed properties.
         """
-        s3_path = S3Path.of(path if isinstance(path, S3Path) else stringify_path(path))
+        s3_path = self._written_path(path)
         if not s3_path.key:
             raise ValueError("Cannot get metadata of a bucket.")
         _logger.debug(f"Head object metadata: {s3_path.uri}")
@@ -5320,7 +5634,7 @@ class S3FileSystem(AbstractFileSystem):
         Raises:
             ValueError: If the path is a bucket or has a version ID.
         """
-        s3_path = S3Path.of(path if isinstance(path, S3Path) else stringify_path(path))
+        s3_path = self._written_path(path)
         if not s3_path.key:
             raise ValueError("Cannot set metadata of a bucket.")
         if s3_path.version_id:
@@ -5352,7 +5666,7 @@ class S3FileSystem(AbstractFileSystem):
             Dictionary mapping tag keys to tag values.
         """
         path = stringify_path(path)
-        s3_path = S3Path.parse(path)
+        s3_path = self._written_path(path)
         if not s3_path.key:
             raise ValueError("Cannot get tags of a bucket.")
         with self._evicting_stale(s3_path):
@@ -5375,7 +5689,7 @@ class S3FileSystem(AbstractFileSystem):
                 two remote calls.
         """
         path = stringify_path(path)
-        s3_path = S3Path.parse(path)
+        s3_path = self._written_path(path)
         if not s3_path.key:
             raise ValueError("Cannot put tags of a bucket.")
         if mode not in ("o", "m"):
@@ -5385,7 +5699,7 @@ class S3FileSystem(AbstractFileSystem):
             self.core.put_object_tagging(s3_path, new_tags)
 
     def chmod(
-        self, path: str | os.PathLike[str], acl: str, recursive: bool = False, **kwargs
+        self, path: str | os.PathLike[str] | S3Path, acl: str, recursive: bool = False, **kwargs
     ) -> None:
         """Set the Access Control on a bucket/key.
 
@@ -5402,23 +5716,34 @@ class S3FileSystem(AbstractFileSystem):
             **kwargs: Additional parameters passed to the PutObjectAcl or
                 PutBucketAcl API.
         """
-        path = stringify_path(path)
-        s3_path = S3Path.parse(path)
+        s3_path = self._written_path(path)
+        # The path as find() looks it up ("bucket//" is the bucket), which a
+        # recursive change addresses as a batch method does.
+        self._chmod(s3_path, self._lookup_path(path) if recursive else None, acl, **kwargs)
+
+    def _chmod(self, s3_path: S3Path, own: S3Path | None, acl: str, **kwargs) -> None:
+        """Set the canned ACL of a path as :meth:`chmod` does.
+
+        Args:
+            s3_path: The path, as the single-object methods convert it.
+            own: For a recursive change, the path as the lookups convert it;
+                None otherwise.
+            acl: The canned ACL.
+            **kwargs: The parameters of the requests.
+        """
         # Validate before any ACL is applied so that a recursive call cannot
         # partially apply object ACLs and then fail on the bucket ACL.
         if not s3_path.key and acl not in self.core.BUCKET_ACLS:
             raise ValueError(f"ACL not in {self.core.BUCKET_ACLS}.")
         if s3_path.key and acl not in self.core.OBJECT_ACLS:
             raise ValueError(f"ACL not in {self.core.OBJECT_ACLS}.")
-        if recursive and not s3_path.version_id:
-            found = self._find_paths(path, withdirs=False)
+        if own is not None and not s3_path.version_id:
+            found = self._find_paths(own, withdirs=False)
             items: list[tuple[str | S3Path, bool]] = [(target, False) for _, target in found]
-            name = self._strip_protocol(path)
-            # The key of the path as find() names it ("bucket//" is the bucket).
-            if S3Path.parse(name).key and found and name not in {f.name for f, _ in found}:
+            if own.key and found and str(own) not in {f.name for f, _ in found}:
                 # Objects lie below the key, so find() has not looked the key
                 # itself up; it may be an object too, which is skipped if missing.
-                items.append((name, True))
+                items.append((own, True))
             self._map(lambda item: self._chmod_object(*item, acl, **kwargs), items)
             if s3_path.key:
                 return
@@ -5441,7 +5766,7 @@ class S3FileSystem(AbstractFileSystem):
             FileNotFoundError: If the object does not exist and ``missing_ok``
                 is False.
         """
-        s3_path = S3Path.parse(path) if isinstance(path, str) else path
+        s3_path = S3Path.of(path)
         try:
             # A VersionId parameter names the version that is updated.
             with self._evicting_stale(
@@ -5452,7 +5777,9 @@ class S3FileSystem(AbstractFileSystem):
             if not missing_ok:
                 raise
 
-    def list_multipart_uploads(self, path: str | os.PathLike[str]) -> list[S3MultipartUpload]:
+    def list_multipart_uploads(
+        self, path: str | os.PathLike[str] | S3Path
+    ) -> list[S3MultipartUpload]:
         """List in-progress (incomplete) multipart uploads in a bucket.
 
         Incomplete multipart uploads continue to accrue storage costs until
@@ -5474,7 +5801,7 @@ class S3FileSystem(AbstractFileSystem):
             multipart uploads.
         """
         path = stringify_path(path)
-        s3_path = S3Path.parse(path)
+        s3_path = self._written_path(path)
         _logger.debug(f"List multipart uploads: {s3_path.uri}")
         prefix = s3_path.key or None
         if prefix is not None and s3_path.is_directory_bucket and not prefix.endswith("/"):
@@ -5514,7 +5841,7 @@ class S3FileSystem(AbstractFileSystem):
             List of S3ObjectVersion instances describing the versions.
         """
         path = stringify_path(path)
-        s3_path = S3Path.parse(path)
+        s3_path = self._written_path(path)
         _logger.debug(f"List object versions: {s3_path.uri}")
         versions: list[S3ObjectVersion] = []
         # Explicit markers start the listing, which the pages then advance.
@@ -5565,7 +5892,8 @@ class S3FileSystem(AbstractFileSystem):
             OSError: The error of an abort that failed, other than for an
                 upload that no longer exists.
         """
-        uploads = self.list_multipart_uploads(path)
+        s3_path = self._written_path(path)
+        uploads = self.list_multipart_uploads(s3_path)
         if not uploads:
             return
         # A caller that stopped during the listing, such as a cancelled
@@ -5581,7 +5909,7 @@ class S3FileSystem(AbstractFileSystem):
                 counts=lambda e: not S3ClientError.is_no_such_upload(e),
             )
         finally:
-            if S3Path.parse(stringify_path(path)).is_directory_bucket:
+            if s3_path.is_directory_bucket:
                 for key in {upload.key for upload in uploads}:
                     self._invalidate_upload_listings(S3Path(cast(str, uploads[0].bucket), key))
         if mapped.failure is not None:
@@ -5633,7 +5961,7 @@ class S3FileSystem(AbstractFileSystem):
         info = self._info_entry(path)
         return cast(datetime | None, info.get("last_modified"))
 
-    def invalidate_cache(self, path: str | os.PathLike[str] | None = None) -> None:
+    def invalidate_cache(self, path: str | os.PathLike[str] | S3Path | None = None) -> None:
         """Remove the cached entries of the path and its parent paths.
 
         The cached bucket listing is removed only by the root path (``""``,
@@ -5651,18 +5979,32 @@ class S3FileSystem(AbstractFileSystem):
         ``bucket/a/dir?versionId=v1`` for the key ``a/dir?versionId=v1/x``.
         A path that ends in slashes is invalidated both with and without
         them, since lookups strip them while a key such as ``dir//`` is
-        listed in the directory ``bucket/dir/``.
+        listed in the directory ``bucket/dir/``. A path string is read by
+        this grammar without being parsed, so that a name that a listing
+        returns, such as ``bucket/?versionId=v1`` of the key ``?versionId=v1``,
+        raises nothing; a path that starts with two protocols raises
+        ``ValueError``. An ``S3Path`` invalidates its bucket, key and version
+        as they are, and the directories above them.
 
         Args:
             path: The path to invalidate. If None, clear the whole cache.
         """
         if path is None:
             self._listing_cache.clear()
-            return
-        raw = stringify_path(path)
-        self._listing_cache.invalidate_path(
-            self._strip_protocol(raw), len(S3Path.split_trailing_separators(raw)[1])
-        )
+        elif isinstance(path, S3Path):
+            self._listing_cache.invalidate(path)
+        else:
+            self._invalidate_name(self._strip_protocol(path), stringify_path(path))
+
+    def _invalidate_name(self, name: str, raw: str) -> None:
+        """Remove the cached entries of a path string, as :meth:`invalidate_cache` describes.
+
+        Args:
+            name: The path without the protocol and the trailing slashes, as
+                :meth:`_strip_protocol` returns it.
+            raw: The path string as given, whose trailing slashes are counted.
+        """
+        self._listing_cache.invalidate_path(name, len(S3Path._split_trailing_separators(raw)[1]))
 
     def _invalidate(self, path: S3Path) -> None:
         """Remove the cached entries of a path and of the directories above it.
@@ -5757,7 +6099,7 @@ class S3FileSystem(AbstractFileSystem):
         Returns:
             True if an object exists at the path.
         """
-        s3_path = path if isinstance(path, S3Path) else S3Path.parse(self._strip_protocol(path))
+        s3_path = self._lookup_path(path)
         return self._head_object(s3_path, refresh=True, lookup_kwargs=lookup_kwargs) is not None
 
     def _ls_from_cache(self, path: S3Path) -> list[S3Object] | S3Object | None:
@@ -5795,50 +6137,66 @@ class S3FileSystem(AbstractFileSystem):
     ) -> Any:
         """Open a file, as fsspec's ``open()`` does.
 
-        With ``compression``, a binary file is returned as an
-        :class:`S3CompressedFile`, whose close also closes the file of the
+        The path is converted once, as the lookups convert it (see
+        :meth:`_lookup_path`): ``s3://bucket/dir/`` opens the object ``dir``,
+        and an ``S3Path`` its key as written, such as the folder marker
+        ``dir/``. The file names the path by ``str()`` of it (see
+        :class:`S3File`). With ``compression``, a binary file is returned as
+        an :class:`S3CompressedFile`, whose close also closes the file of the
         object, so that a written file is committed when it is closed, or,
         in a transaction, can be committed afterwards. fsspec's ``open()``
         returns the stream of the codec, whose close leaves that file open.
         A text file wraps it, as in fsspec.
 
         Args:
-            path: S3 path (s3://bucket/key).
+            path: S3 path (s3://bucket/key), or an ``S3Path``.
             mode: The mode, as in fsspec's ``open()``.
             block_size: The block size, as in fsspec's ``open()``.
             cache_options: The options of the cache, as in fsspec's ``open()``.
             compression: A codec of fsspec, or ``"infer"`` to infer it from
-                the extension of the path.
-            **kwargs: The other arguments of ``open()``.
+                the extension of the key.
+            **kwargs: The other arguments of ``open()``, and ``encoding``,
+                ``errors`` and ``newline`` of a text file.
 
         Returns:
             The file.
+
+        Raises:
+            ValueError: If the path is not an S3 path, or the codec is not
+                one of fsspec.
         """
-        if compression is None or "b" not in mode:
-            # A text file reopens the path in binary mode through this method.
-            return super().open(
-                path,
-                mode,
-                block_size=block_size,
-                cache_options=cache_options,
-                compression=compression,
-                **kwargs,
+        s3_path = self._lookup_path(path)
+        if "b" not in mode:
+            # As fsspec's open() wraps the binary file.
+            mode = mode.replace("t", "") + "b"
+            text_kwargs = {
+                k: kwargs.pop(k) for k in ("encoding", "errors", "newline") if k in kwargs
+            }
+            return TextIOWrapper(
+                self.open(
+                    s3_path,
+                    mode,
+                    block_size=block_size,
+                    cache_options=cache_options,
+                    compression=compression,
+                    **kwargs,
+                ),
+                **text_kwargs,
             )
-        codec = get_compression(self._strip_protocol(path), compression)
-        file = super().open(
-            path, mode, block_size=block_size, cache_options=cache_options, **kwargs
+        codec = get_compression(s3_path.key or "", compression) if compression else None
+        file = self._open_path(
+            s3_path, mode, block_size=block_size, cache_options=cache_options, **kwargs
         )
         return S3CompressedFile.open(file, codec) if codec is not None else file
 
-    def _open_path(self, path: str | os.PathLike[str] | S3Path, mode: str, **kwargs) -> S3File:
-        """Open a binary file as ``open()`` does, also for an ``S3Path``.
+    def _open_path(self, path: S3Path, mode: str, **kwargs) -> S3File:
+        """Open a binary file of a converted path as ``open()`` does.
 
-        A path string is opened with ``open()``. An ``S3Path`` is opened by
-        its bucket, key and version, and a file written in a transaction of
-        the filesystem joins it, as with ``open()``.
+        The file is opened by the bucket, key and version of the path, and a
+        file written in a transaction of the filesystem joins it.
 
         Args:
-            path: S3 path (s3://bucket/key), or an ``S3Path``.
+            path: The path, as converted.
             mode: A binary mode of ``open()``.
             **kwargs: The other arguments of ``open()``, except
                 ``compression``.
@@ -5846,8 +6204,6 @@ class S3FileSystem(AbstractFileSystem):
         Returns:
             The file.
         """
-        if not isinstance(path, S3Path):
-            return cast(S3File, self.open(path, mode, **kwargs))
         autocommit = kwargs.pop("autocommit", not self._intrans)
         file = self._open(path, mode, autocommit=autocommit, **kwargs)
         if not autocommit and "r" not in mode:
@@ -6018,11 +6374,12 @@ class S3FileTarget:
         # A new dictionary, so that neither the caller's nor the filesystem's
         # is modified.
         kwargs: dict[str, Any] = {**fs.s3_additional_kwargs, **(request_kwargs or {})}
-        # The path as it is looked up: a path string as a string, and an
-        # S3Path by its bucket, key and version.
-        target = path
-        s3_path = S3Path.of(path)
-        path = str(path)
+        # The path as it is looked up: by its bucket, key and version, as the
+        # entry of the filesystem converts it. A path string is the key as
+        # written; open() passes the path as converted for a lookup.
+        s3_path = fs._written_path(path)
+        target = s3_path
+        path = str(s3_path)
         path_version_id = s3_path.version_id
         if not s3_path.key:
             raise ValueError("The path does not contain a key.")
@@ -6608,13 +6965,13 @@ class S3File(AbstractBufferedFile):
             "size": self.size,
             "max_workers": self.max_workers,
         }
-        return type(self)._reopen, (self.fs, self.path, self.loc, options, self.kwargs)
+        return type(self)._reopen, (self.fs, self._s3_path, self.loc, options, self.kwargs)
 
     @classmethod
     def _reopen(
         cls,
         fs: S3FileSystem,
-        path: str,
+        path: str | S3Path,
         loc: int,
         options: dict[str, Any],
         kwargs: dict[str, Any],
@@ -6623,7 +6980,8 @@ class S3File(AbstractBufferedFile):
 
         Args:
             fs: The filesystem of the file.
-            path: The path of the file.
+            path: The path of the file: its bucket, key and version, or, from
+                a file pickled by an earlier version, its path string.
             loc: The position of the file.
             options: The block size, cache type, size, and ``max_workers`` of
                 the file.

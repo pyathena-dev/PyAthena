@@ -93,6 +93,8 @@ from tests.pyathena.util import (
     forking,
     interrupt_each_opcode,
     mock_client,
+    other_doubled_uri,
+    other_uri,
     overlapping_calls,
     poll_until,
     record_core_requests,
@@ -109,6 +111,7 @@ from tests.pyathena.util import (
     store_s3_objects,
     stub_move_with_source_params,
     stub_multipart_copy,
+    typed_s3_path,
 )
 
 # A client that sends no requests; its service model selects the parameters
@@ -160,6 +163,23 @@ PATH_CALLS = [
     pytest.param(
         lambda fs, p, local: fs.get_mapper(p("bucket/dir"), check=True).root,
         id="get_mapper",
+    ),
+    # GH-1491: the lookups, listings and reads convert their paths too.
+    pytest.param(lambda fs, p, local: fs.info(p("bucket/key"))["name"], id="info"),
+    pytest.param(lambda fs, p, local: fs.ls(p("bucket/dir")), id="ls"),
+    pytest.param(lambda fs, p, local: fs.exists(p("bucket/key")), id="exists"),
+    pytest.param(lambda fs, p, local: fs.isfile(p("bucket/key")), id="isfile"),
+    pytest.param(lambda fs, p, local: fs.find(p("bucket/dir")), id="find"),
+    pytest.param(lambda fs, p, local: list(fs.walk(p("bucket/dir"))), id="walk"),
+    pytest.param(lambda fs, p, local: fs.du(p("bucket/dir")), id="du"),
+    pytest.param(
+        lambda fs, p, local: fs.expand_path(p("bucket/dir"), recursive=True), id="expand_path"
+    ),
+    pytest.param(lambda fs, p, local: fs.cat(p("bucket/key")), id="cat"),
+    pytest.param(lambda fs, p, local: fs.cat_ranges([p("bucket/key")], 0, 1), id="cat_ranges"),
+    pytest.param(lambda fs, p, local: fs.read_bytes(p("bucket/key")), id="open"),
+    pytest.param(
+        lambda fs, p, local: fs.get_file(p("bucket/key"), p(f"{local}/dst")), id="get_file"
     ),
 ]
 
@@ -4739,7 +4759,8 @@ class TestS3FileSystem:
         with pytest.raises(ValueError, match="Invalid S3 path format"):
             call(fs, dst)
         assert sorted(store) == ["key"]
-        assert [name for name, _ in requests if name != "head_object"] == []
+        # GH-1491: the destination is checked before the source is looked up.
+        assert requests == []
 
     def test_mapper_of_chained_root(self):
         # GH-1491: fsspec joins the root of a store with its keys, so the
@@ -4805,7 +4826,226 @@ class TestS3FileSystem:
             call(fs, doubled_s3_uri, local)
         assert (requests, sorted(store), [f.name for f in local.iterdir()]) == ([], before, ["src"])
 
-    def _path_call_outcomes(self, monkeypatch, tmp_path, call, converters):
+    @pytest.mark.parametrize(
+        ("call", "removed", "added"),
+        [
+            # A caller's S3Path names the object of its key as written: the
+            # folder marker "dir/", not the object "dir" that the path string
+            # s3://bucket/dir/ is read as by the batch methods, ...
+            pytest.param(lambda fs, p, local: fs.rm(p("dir/")), {"dir/"}, set(), id="rm"),
+            pytest.param(
+                lambda fs, p, local: fs.copy(p("dir/"), "s3://bucket/dst"),
+                set(),
+                {"dst"},
+                id="copy",
+            ),
+            pytest.param(
+                lambda fs, p, local: fs.mv(p("dir/"), "s3://bucket/dst"),
+                {"dir/"},
+                {"dst"},
+                id="mv",
+            ),
+            pytest.param(lambda fs, p, local: fs.pipe(p("dir/"), b"x"), set(), set(), id="pipe"),
+            pytest.param(
+                lambda fs, p, local: fs.put(str(local / "src"), p("dir/")),
+                set(),
+                set(),
+                id="put",
+            ),
+            # ... and its directory is that of its key without the trailing
+            # slashes, as for the path string.
+            # The object dir is no key below it.
+            pytest.param(
+                lambda fs, p, local: fs.rm(p("dir/"), recursive=True),
+                {"dir/", "dir/a", "dir/b"},
+                set(),
+                id="rm-recursive",
+            ),
+            pytest.param(
+                lambda fs, p, local: fs.copy(p("dir/"), "s3://bucket/dst/", recursive=True),
+                set(),
+                {"dst/dir/", "dst/dir/a", "dst/dir/b"},
+                id="copy-recursive",
+            ),
+            pytest.param(
+                lambda fs, p, local: fs.put(str(local / "src"), p("x/")),
+                set(),
+                {"x/src"},
+                id="put-into-directory",
+            ),
+            # The key "/" is an object, not the bucket that the path string
+            # s3://bucket// names.
+            pytest.param(lambda fs, p, local: fs.rm(p("/")), {"/"}, set(), id="rm-slash"),
+            pytest.param(
+                lambda fs, p, local: fs.rm(p("/"), recursive=True),
+                {"/"},
+                set(),
+                id="rm-slash-recursive",
+            ),
+        ],
+    )
+    def test_s3path_key_as_written(self, tmp_path, call, removed, added):
+        # GH-1491: the batch methods took no S3Path before.
+        (tmp_path / "src").write_bytes(b"a")
+        fs = S3FileSystem(
+            key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
+        )
+        keys = {"dir", "dir/", "dir/a", "dir/b", "x/y", "/"}
+        store, _ = serve_s3_keys(fs, keys)
+        call(fs, lambda key: S3Path("bucket", key), tmp_path)
+        assert (keys - store, store - keys) == (removed, added)
+
+    def test_s3path_listings(self, tmp_path):
+        # GH-1491: the listings of an S3Path list the directory of its key
+        # without the trailing slashes, and look up its object as written.
+        fs = S3FileSystem(
+            key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
+        )
+        serve_s3_keys(fs, {"dir/", "dir/a", "x/y", "/", "key"})
+        assert fs.ls(S3Path("bucket", "dir/")) == fs.ls("s3://bucket/dir/")
+        assert fs.find(S3Path("bucket", "x/")) == ["bucket/x/y"]
+        assert fs.ls(S3Path("bucket", "/")) == ["bucket//"]
+        assert fs.glob(S3Path("bucket", "dir/")) == ["bucket/dir/"]
+        assert fs.glob(S3Path("bucket", "key/")) == []
+        assert fs.exists(S3Path("bucket", "x/"))
+        with pytest.raises(FileNotFoundError):
+            fs.ls(S3Path("bucket", "key/"))
+        # get() with lists of both downloads the object of the key.
+        fs.get([S3Path("bucket", "dir/")], [str(tmp_path / "marker")])
+        assert (tmp_path / "marker").read_bytes() == b"aa"
+
+    @pytest.mark.parametrize(
+        "call",
+        [
+            pytest.param(lambda fs, p: fs.isfile(p), id="isfile"),
+            pytest.param(
+                lambda fs, p: fs.cat_ranges(["s3://bucket/key", p], 0, 1), id="cat_ranges"
+            ),
+            pytest.param(lambda fs, p: fs.expand_path(["s3://bucket/key", p]), id="expand_path"),
+            pytest.param(lambda fs, p: fs.cat(["s3://bucket/key", p]), id="cat"),
+            pytest.param(
+                lambda fs, p: fs.copy(["s3://bucket/key"], ["s3://bucket/new", p]),
+                id="copy-unpaired",
+            ),
+            pytest.param(lambda fs, p: fs.pipe({"s3://bucket/new": b"x", p: b"y"}), id="pipe"),
+        ],
+    )
+    @pytest.mark.parametrize("path", ["s3://bad bucket/k", "s3://bucket?versionId=v1"])
+    def test_invalid_paths_raise_before_requests(self, call, path):
+        # GH-1491: every path is checked before the first request:
+        # isfile() returned False, cat_ranges() returned the error of the
+        # range after reading the others, and expand_path() returned the
+        # name of a literal path unchecked.
+        fs = S3FileSystem(
+            key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
+        )
+        store, requests = serve_s3_keys(fs, {"key"})
+        with pytest.raises(ValueError, match="Invalid S3 path"):
+            call(fs, path)
+        assert (requests, store) == ([], {"key"})
+        assert fs.isfile("s3://bucket/missing") is False
+
+    def test_mv_same_path_in_other_spelling(self):
+        # GH-1491: the paths are compared without their protocols, so a move
+        # onto the same path written with another protocol sends nothing, as
+        # one onto the same string.
+        fs = S3FileSystem(
+            key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
+        )
+        store, requests = serve_s3_keys(fs, {"key"})
+        fs.mv("s3://bucket/key", "s3a://bucket/key")
+        assert (requests, store) == ([], {"key"})
+
+    def test_reopen_s3path_of_literal_key(self):
+        # GH-1491: a file opened with an S3Path of a key that ends in what
+        # looks like a version query reopens that key; the path string of
+        # the file names the version, and reopening raised AttributeError.
+        fs = S3FileSystem(
+            key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
+        )
+        _, requests = serve_s3_keys(fs, {"a/x?versionId=v1", "a/x"})
+        with fs.open(S3Path("bucket", "a/x?versionId=v1")) as f:
+            assert f.path == "bucket/a/x?versionId=v1"
+            reopen, args = f.__reduce__()
+        requests.clear()
+        with reopen(*args) as g:
+            assert g.read() == b"aa"
+        assert {(r["Key"], "VersionId" in r) for _, r in requests} == {("a/x?versionId=v1", False)}
+        # The path string of a file pickled by an earlier version is read as
+        # a path string.
+        with S3File._reopen(fs, "bucket/a/x?versionId=v1", 0, {}, {}) as h:
+            assert (h.key, h.version_id) == ("a/x", "v1")
+
+    @pytest.mark.parametrize(
+        ("path", "expected"),
+        [
+            ("s3://bucket/k.gz?versionID=v1", "bucket/k.gz?versionId=v1"),
+            ("s3://bucket/k.gz?versionId=v1", "bucket/k.gz?versionId=v1"),
+        ],
+    )
+    def test_open_path_and_compression(self, path, expected):
+        # GH-1491: a file names its path by the converted S3Path, and the
+        # codec of "infer" is that of the extension of the key; the path
+        # string ended in the version query, which named no codec.
+        fs = S3FileSystem(
+            key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
+        )
+        serve_s3_keys(fs, {"k.gz"})
+        with fs.open(path, "rb", compression="infer") as f:
+            assert isinstance(f, S3CompressedFile)
+            assert f.file.path == expected
+
+    @pytest.mark.parametrize("call", [c for c in PATH_CALLS if c.id != "glob"])
+    def test_s3path_paths(self, request, monkeypatch, tmp_path, call):
+        # GH-1491: every method takes an S3Path, which names what the path
+        # string of its bucket and key names; most raised AttributeError. A
+        # glob pattern is a string: an S3Path is a literal there.
+        outcomes = self._path_call_outcomes(monkeypatch, tmp_path, call, (s3_uri, typed_s3_path))
+        if request.node.callspec.id == "tree":
+            # tree() names its root by the path as given, an S3Path by str().
+            root, _, rest = outcomes[1][0].partition("\n")
+            assert root == "bucket/dir"
+            outcomes[1] = (f"s3://bucket/dir\n{rest}", *outcomes[1][1:])
+        assert outcomes[1] == outcomes[0]
+
+    @pytest.mark.parametrize("call", PATH_CALLS)
+    def test_subclass_protocol_paths(self, request, monkeypatch, tmp_path, call):
+        # GH-1491: a subclass reads the paths of every method with its own
+        # protocols; the methods that parsed the path as given rejected them.
+        class Filesystem(S3FileSystem):
+            protocol = ("other",)
+
+        outcomes = self._path_call_outcomes(
+            monkeypatch, tmp_path, call, (s3_uri, other_uri), (S3FileSystem, Filesystem)
+        )
+        if request.node.callspec.id in ("tree", "unstrip_protocol", "get_mapper"):
+            # These name the path with the protocol of the class.
+            outcomes[1] = (outcomes[1][0].replace("other://", "s3://"), *outcomes[1][1:])
+        assert outcomes[1] == outcomes[0]
+
+    @pytest.mark.parametrize("call", [c for c in PATH_CALLS if c.id != "unstrip_protocol"])
+    @pytest.mark.parametrize("convert", [s3_uri, other_doubled_uri])
+    def test_subclass_rejects_other_protocols(self, monkeypatch, tmp_path, call, convert):
+        # GH-1491: a path with a protocol that is not one of the class names
+        # no bucket, also after a protocol of the class. The methods that
+        # removed the protocol of the class parsed the rest with s3:// and
+        # read "bucket/...".
+        class Filesystem(S3FileSystem):
+            protocol = ("other",)
+
+        local = tmp_path / "local"
+        local.mkdir()
+        (local / "src").write_bytes(b"a")
+        fs = Filesystem(
+            key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
+        )
+        store, requests = serve_s3_keys(fs, {"key", "dir/a"})
+        before = sorted(store)
+        with pytest.raises(ValueError, match="Invalid S3 path format"):
+            call(fs, convert, local)
+        assert (requests, sorted(store), [f.name for f in local.iterdir()]) == ([], before, ["src"])
+
+    def _path_call_outcomes(self, monkeypatch, tmp_path, call, converters, classes=None):
         """Run a call of ``PATH_CALLS`` with each converter of its paths, on a fresh store.
 
         Args:
@@ -4813,6 +5053,8 @@ class TestS3FileSystem:
             tmp_path: The local directory of the calls.
             call: The call.
             converters: The converters of the paths.
+            classes: The filesystem class of each converter; ``S3FileSystem``
+                for all of them if None.
 
         Returns:
             The result, the requests, the keys of the store and the local
@@ -4821,13 +5063,13 @@ class TestS3FileSystem:
         # The check of get_mapper() writes a key named by uuid4().
         monkeypatch.setattr(uuid, "uuid4", lambda: uuid.UUID(int=0))
         outcomes = []
-        for convert in converters:
+        for convert, cls in zip(
+            converters, classes or [S3FileSystem] * len(converters), strict=True
+        ):
             local = tmp_path / convert.__name__
             local.mkdir()
             (local / "src").write_bytes(b"a")
-            fs = S3FileSystem(
-                key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
-            )
+            fs = cls(key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True)
             store, requests = serve_s3_keys(fs, {"key", "dir/a"})
             result = call(fs, convert, local)
             files = sorted(f.relative_to(local).as_posix() for f in local.rglob("*"))
@@ -6643,7 +6885,7 @@ class TestS3FileSystem:
         fs.get_file = get_file
         with sigint_when(lambda: len(started) == 2), pytest.raises(KeyboardInterrupt):
             self._batch(fs, "get", 4, batch_size=2)
-        assert sorted(started) == sorted(ended) == ["s3://bucket/src/0", "s3://bucket/src/1"]
+        assert sorted(started) == sorted(ended) == ["bucket/src/0", "bucket/src/1"]
 
     @pytest.mark.parametrize("on_error", ["omit", "return"])
     def test_cat_on_error(self, on_error):
@@ -6741,15 +6983,15 @@ class TestS3FileSystem:
         copied = []
 
         def cp_file(path1, path2, **kwargs):
-            if path1 == "s3://bucket/src/0":
+            if path1 == "bucket/src/0":
                 raise FileNotFoundError(path1)
-            if path1 == "s3://bucket/src/2":
+            if path1 == "bucket/src/2":
                 raise PermissionError(path1)
             copied.append(path1)
 
         fs.cp_file = cp_file
         self._batch(fs, "copy", 2, on_error="ignore", batch_size=2)
-        assert copied == ["s3://bucket/src/1"]
+        assert copied == ["bucket/src/1"]
         with pytest.raises(PermissionError):
             self._batch(fs, "copy", 3, on_error="ignore", batch_size=1)
 
@@ -6762,7 +7004,7 @@ class TestS3FileSystem:
         copied = []
 
         def cp_file(path1, path2, **kwargs):
-            if path1 == "s3://bucket/src/0":
+            if path1 == "bucket/src/0":
                 raise FileNotFoundError(path1)
             copied.append(path1)
 
@@ -6782,7 +7024,7 @@ class TestS3FileSystem:
 
         def copy_file(path1, path2, match_source, **kwargs):
             both.wait()
-            if path1 == "s3://bucket/src/0":
+            if path1 == "bucket/src/0":
                 failed.set()
                 raise PermissionError(path1)
             # Succeeds once the failure has stopped the batch.
@@ -6796,7 +7038,7 @@ class TestS3FileSystem:
         with pytest.raises(PermissionError):
             self._batch(fs, "mv", 2, batch_size=2)
         # The other copy succeeded after the failure, and nothing was deleted.
-        assert succeeded == ["s3://bucket/src/1"]
+        assert succeeded == ["bucket/src/1"]
         fs._delete_objects.assert_not_called()
 
     @pytest.mark.parametrize(
@@ -6902,8 +7144,9 @@ class TestS3FileSystem:
 
         fs.get(["s3://bucket/b", "s3://bucket/a"], ("~/b", "a"))
         assert sorted(c.args[:2] for c in fs.get_file.call_args_list) == [
-            ("s3://bucket/a", f"{tmp_path}/a"),
-            ("s3://bucket/b", f"{tmp_path}/home/b"),
+            # GH-1491: without the protocol, as the entry converts them.
+            ("bucket/a", f"{tmp_path}/a"),
+            ("bucket/b", f"{tmp_path}/home/b"),
         ]
 
     @pytest.mark.parametrize(
@@ -7307,7 +7550,8 @@ class TestS3FileSystem:
             "items": lambda: SimpleNamespace(items=values.items),
         }
         fs.pipe(mappings[kind](), batch_size=1)
-        assert written == [("bucket/a", b"1"), ("bucket/b", b"2")]
+        # GH-1491: converted once, as the lookups convert them.
+        assert written == [(S3Path("bucket", "a"), b"1"), (S3Path("bucket", "b"), b"2")]
 
     def test_copy_in_place_does_not_conflict(self):
         # GH-1322: a pair whose destination is its own source rewrites the
@@ -7333,7 +7577,8 @@ class TestS3FileSystem:
         sources = [f"s3://bucket/src/{i}" for i in range(3)]
         outfile = io.BytesIO()
         fs.get(sources, ["unused"] * 3, outfile=outfile)
-        assert outfile.getvalue() == b"".join(p.encode() + b";" for p in sources)
+        # GH-1491: the sources are passed on without the protocol.
+        assert outfile.getvalue() == b"".join(p[5:].encode() + b";" for p in sources)
         assert threads == {threading.current_thread()}
 
     def test_batch_callback_is_used_one_thread_at_a_time(self):
@@ -9112,10 +9357,10 @@ class TestS3FileSystem:
             # The size is that of the requested version, not the latest one.
             assert f.size == 4
         fs._info_entry.assert_called_once_with(S3Path("bucket", "key", "v1"), version_id="v1")
-        # The version is carried in the path, which fsspec reopens an
-        # unpickled file with.
+        # The version is carried in the path, and a reopened (e.g.,
+        # unpickled) file reads it.
         assert f.path == "bucket/key?versionId=v1"
-        assert f.__reduce__()[1][1] == "bucket/key?versionId=v1"
+        assert f.__reduce__()[1][1] == S3Path("bucket", "key", "v1")
         # The argument must match the version in the path.
         with pytest.raises(ValueError, match="do not match"):
             fs.open("s3://bucket/key?versionId=v2", "rb", version_id="v1")
@@ -9257,7 +9502,7 @@ class TestS3FileSystem:
         else:
             fs.copy("s3://bucket/key?versionId=v1/", "s3://bucket/out/")
             pairs = [c.args[:2] for c in fs.cp_file.call_args_list]
-            expected = "s3://bucket/out/key"
+            expected = "bucket/out/key"
         assert [(str(p1), str(p2)) for p1, p2 in pairs] == [("bucket/key?versionId=v1/", expected)]
 
     def test_copy_listed_marker_that_looks_like_a_version(self):
@@ -9362,7 +9607,7 @@ class TestS3FileSystem:
         assert requests[1:3] == [{"Bucket": "bucket", "Key": "key", "VersionId": "v1"}] * 2
         assert requests[3]["Params"] == {"Bucket": "bucket", "Key": "key", "VersionId": "v1"}
         # A reopened (e.g., unpickled) file reads the same version.
-        assert f.__reduce__()[1][1] == "bucket/key?versionId=v1"
+        assert f.__reduce__()[1][1] == S3Path("bucket", "key", "v1")
 
     def test_open_read_keeps_caller_if_match(self):
         # GH-1334: the caller's condition is sent as given, not replaced by
@@ -14173,6 +14418,8 @@ class TestS3File:
         # A mocked filesystem that selects the request parameters of each
         # operation as the real one does.
         fs = mock.MagicMock(spec=S3FileSystem)
+        # A file converts a path string with the entry of the filesystem.
+        fs._written_path.side_effect = S3FileSystem._written_path
         fs.core = S3Core(S3_CLIENT)
         # The requests of the core go to a mock, and the uploads whose
         # results the tests build are mocked.

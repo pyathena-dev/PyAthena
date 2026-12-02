@@ -1420,7 +1420,7 @@ class S3ListingCache:
             return
         self._invalidating(self._bucket_of(name))
         for spelling in (name, name + "/" * trailing) if trailing else (name,):
-            base, version_id = S3Path.split_version_id(spelling)
+            base, version_id = S3Path._split_version_id(spelling)
             if not version_id or not base.partition("/")[2]:
                 # Also the directory of a trailing slash. A version ID query
                 # is read only after a key, so that of a bucket path, such as

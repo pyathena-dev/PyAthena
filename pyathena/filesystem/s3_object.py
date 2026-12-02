@@ -489,6 +489,27 @@ class S3Object(dict[str, Any]):
         return cls._zero_size(bucket, S3StorageClass.S3_STORAGE_CLASS_DIRECTORY, key)
 
     @classmethod
+    def directory_of(cls, path: S3Path) -> S3Object:
+        """Build the entry of the directory that a path names in the lookups and listings.
+
+        The directory of a key is the key without its trailing slashes, whose
+        keys start with :attr:`S3Path.subtree_prefix`: ``dir`` for both
+        ``dir`` and ``dir/``, and, for the key ``/``, the directory
+        ``bucket/`` of the keys that start with ``/``. A path without a key
+        names its bucket. A version, which names an object, is not part of
+        the directory.
+
+        Args:
+            path: The path.
+
+        Returns:
+            The zero-size directory entry, listed by :meth:`listing_prefix`.
+        """
+        if not path.key:
+            return cls.directory(path.bucket)
+        return cls.directory(path.bucket, path.key.rstrip("/"))
+
+    @classmethod
     def _zero_size(cls, bucket: str, storage_class: str, key: str | None = None) -> S3Object:
         """Build a zero-size directory entry, whose ``version_id`` is None.
 

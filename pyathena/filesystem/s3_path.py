@@ -9,9 +9,8 @@
 
 from __future__ import annotations
 
-import os
 import re
-from collections.abc import Collection, Iterable
+from collections.abc import Collection
 from dataclasses import dataclass, replace
 from functools import lru_cache
 from glob import has_magic
@@ -178,7 +177,7 @@ class S3Path:
 
         The protocol is removed as :meth:`remove_protocol` removes it. Unlike
         fsspec, the slashes that end a version ID are kept (see
-        :meth:`split_trailing_separators`), so that
+        :meth:`_split_trailing_separators`), so that
         ``s3://bucket/key?versionId=v1/`` names the version ``v1/``, also
         when fsspec reopens a file of that version by its path.
 
@@ -193,7 +192,7 @@ class S3Path:
         Raises:
             ValueError: If the string starts with two of the protocols.
         """
-        return cls.split_trailing_separators(cls.remove_protocol(path, protocols))[0]
+        return cls._split_trailing_separators(cls.remove_protocol(path, protocols))[0]
 
     @classmethod
     def parent_name(cls, name: str) -> str:
@@ -211,7 +210,7 @@ class S3Path:
         Returns:
             The parent, or ``""`` for the root path.
         """
-        return cls.split_version_id(name)[0].rpartition("/")[0]
+        return cls._split_version_id(name)[0].rpartition("/")[0]
 
     @classmethod
     def unstrip_protocol(cls, name: str, protocols: str | tuple[str, ...] = PROTOCOLS) -> str:
@@ -272,11 +271,12 @@ class S3Path:
         return path if isinstance(path, S3Path) else cls.parse(path)
 
     @classmethod
-    def split_version_id(cls, path: str) -> tuple[str, str | None]:
+    def _split_version_id(cls, path: str) -> tuple[str, str | None]:
         """Split the version ID query from the end of a path string.
 
-        Unlike :meth:`parse`, any string is accepted, such as the names that
-        fsspec builds.
+        The grammar of path strings that are not parsed, such as the names
+        that fsspec builds and glob patterns: unlike :meth:`parse`, any
+        string is accepted.
 
         Args:
             path: The path string.
@@ -292,22 +292,7 @@ class S3Path:
         return path[: match.start()], match.group("version_id")
 
     @classmethod
-    def has_version_id(cls, path: str | os.PathLike[str]) -> bool:
-        """Return whether a path string ends with a version ID query.
-
-        Unlike :meth:`parse`, any string is accepted, as with
-        :meth:`split_version_id`.
-
-        Args:
-            path: The path.
-
-        Returns:
-            Whether the path ends with a version ID query.
-        """
-        return cls.split_version_id(os.fspath(path))[1] is not None
-
-    @classmethod
-    def split_trailing_separators(cls, path: str) -> tuple[str, str]:
+    def _split_trailing_separators(cls, path: str) -> tuple[str, str]:
         """Split the trailing slashes that end the name of a directory from a path string.
 
         Slashes that follow a version ID query belong to the version ID, which
@@ -315,7 +300,7 @@ class S3Path:
         ``v1/`` of ``bucket/key``, and its slashes are not split. A query that
         names no version without the slashes, such as ``?versionId=/``, is
         part of the key, whose slashes are split. As with
-        :meth:`split_version_id`, any string is accepted.
+        :meth:`_split_version_id`, any string is accepted.
 
         Args:
             path: The path string.
@@ -326,7 +311,7 @@ class S3Path:
             the slashes of a version ID.
         """
         name = path.rstrip("/")
-        if name != path and cls.has_version_id(name):
+        if name != path and cls._split_version_id(name)[1] is not None:
             return path, ""
         return name, path[len(name) :]
 
@@ -347,25 +332,6 @@ class S3Path:
             of a version ID query.
         """
         return has_magic(path) and not cls._VERSION_QUERY_FORM.search(path)
-
-    @classmethod
-    def partition_by_version(cls, paths: Iterable[str]) -> tuple[list[str], list[str]]:
-        """Split path strings into those with a version ID query and the others.
-
-        Each list keeps the order of the paths. As with
-        :meth:`has_version_id`, any string is accepted.
-
-        Args:
-            paths: The path strings.
-
-        Returns:
-            Tuple of the paths with a version ID query and the other paths.
-        """
-        versions: list[str] = []
-        others: list[str] = []
-        for path in paths:
-            (versions if cls.has_version_id(path) else others).append(path)
-        return versions, others
 
     @property
     def is_bucket(self) -> bool:

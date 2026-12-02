@@ -5,7 +5,6 @@
 #
 # SPDX-License-Identifier: MIT
 
-from pathlib import Path
 
 import pytest
 
@@ -244,51 +243,27 @@ class TestS3Path:
         assert path.uri == uri
 
     @pytest.mark.parametrize(
-        ("path", "expected"),
+        ("path", "stripped", "parent"),
         [
-            ("bucket/key", ("bucket/key", None)),
-            ("s3://bucket/key?versionId=v1", ("s3://bucket/key", "v1")),
-            ("bucket/dir/?version_id=v1", ("bucket/dir/", "v1")),
-            ("bucket/what?.txt", ("bucket/what?.txt", None)),
-            ("bucket/a?b?versionID=v1", ("bucket/a?b", "v1")),
-            # Not an S3 path, which parse() would reject.
-            ("", ("", None)),
-            ("name?versionid=v1", ("name", "v1")),
-        ],
-    )
-    def test_split_version_id(self, path, expected):
-        assert S3Path.split_version_id(path) == expected
-
-    @pytest.mark.parametrize(
-        ("path", "expected"),
-        [
-            ("bucket/dir//", ("bucket/dir", "//")),
-            ("bucket/key", ("bucket/key", "")),
-            # GH-1469: the slashes of a version ID are not split.
-            ("s3://bucket/key?versionId=v1/", ("s3://bucket/key?versionId=v1/", "")),
-            ("bucket/key?version_id=x/y//", ("bucket/key?version_id=x/y//", "")),
+            ("bucket/key", "bucket/key", "bucket"),
+            # Only a query at the end, after a key, names a version.
+            ("bucket/what?.txt", "bucket/what?.txt", "bucket"),
+            ("bucket/a?b?versionID=v1", "bucket/a?b?versionID=v1", "bucket"),
+            ("s3://bucket/dir/?version_id=v1", "bucket/dir/?version_id=v1", "bucket/dir"),
+            ("bucket/dir//", "bucket/dir", "bucket"),
+            # GH-1469: the slashes of a version ID are kept.
+            ("bucket/key?version_id=x/y//", "bucket/key?version_id=x/y//", "bucket"),
             # Without the slash, the query names no version: it is a key.
-            ("bucket/key?versionId=/", ("bucket/key?versionId=", "/")),
+            ("bucket/a/key?versionId=/", "bucket/a/key?versionId=", "bucket/a"),
+            ("", "", ""),
         ],
     )
-    def test_split_trailing_separators(self, path, expected):
-        assert S3Path.split_trailing_separators(path) == expected
-
-    @pytest.mark.parametrize(
-        ("path", "expected"),
-        [
-            ("bucket/key", False),
-            ("bucket/key?versionId=v1", True),
-            ("bucket/what?.txt", False),
-            # GH-1491: an ID of only slashes names no version.
-            ("bucket/key?versionId=/", False),
-            ("bucket/key?versionId=v1/", True),
-            (Path("bucket/key"), False),
-            (Path("bucket/key?version_id=v1"), True),
-        ],
-    )
-    def test_has_version_id(self, path, expected):
-        assert S3Path.has_version_id(path) is expected
+    def test_strip_protocol_and_parent_name(self, path, stripped, parent):
+        # GH-1491: the grammar of path strings that are not parsed, which the
+        # retired string helpers exposed, as fsspec's _strip_protocol() and
+        # _parent() read it.
+        assert S3Path.strip_protocol(path) == stripped
+        assert S3Path.parent_name(stripped) == parent
 
     @pytest.mark.parametrize(
         ("path", "expected"),
