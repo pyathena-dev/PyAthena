@@ -898,7 +898,11 @@ class AthenaStatementCompiler(SQLCompiler):
                 operand.type is aggregate.element.type
                 and operand.type._type_affinity is not types.ARRAY
             )
-            or (in_lambda and type(operand.type) is types.Boolean)
+            or (
+                in_lambda
+                and type(operand.type) is types.Boolean
+                and type(item_type) is not types.Boolean
+            )
         ):
             return operand._with_binary_element_type(item_type)
         return operand
@@ -943,14 +947,13 @@ class AthenaStatementCompiler(SQLCompiler):
                 # A bind parameter used for both bounds stays one object, and
                 # the caller's bounds are not changed.
                 elements: dict[int, Any] = {}
+                for bound in operand.clauses:
+                    if id(bound) not in elements:
+                        elements[id(bound)] = self._compared_as_element(
+                            bound, aggregate, item_type, in_lambda
+                        )
                 bounds = operand._clone()
-                bounds.clauses = tuple(
-                    elements.setdefault(
-                        id(bound),
-                        self._compared_as_element(bound, aggregate, item_type, in_lambda),
-                    )
-                    for bound in operand.clauses
-                )
+                bounds.clauses = tuple(elements[id(bound)] for bound in operand.clauses)
                 operand = bounds
             if from_linter is not None and operators.is_comparison(binary.operator):
                 if lateral_from_linter is not None:
