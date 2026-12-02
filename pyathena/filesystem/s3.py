@@ -1320,7 +1320,9 @@ class S3FileSystem(AbstractFileSystem):
         returned, the entry of the path in a cached listing of its parent is
         returned, preferring an object to a key prefix of the same name as
         HeadObject does, and a cached listing of its parent without it means
-        it does not exist.
+        it does not exist, except for an ``S3Path`` whose key ends in a slash,
+        such as the folder marker ``dir/``, which is listed in the listing of
+        ``dir`` and is looked up when it is missing from it.
         The cached bucket listing holds only the buckets that the caller owns,
         so a bucket missing from it is looked up with HeadBucket.
         Otherwise, a key path is looked up with HeadObject and, if no object
@@ -1502,7 +1504,8 @@ class S3FileSystem(AbstractFileSystem):
                 max_keys=1,
                 **self.core.operation_params("list_objects_v2", lookup_kwargs),
             )
-        directory = S3Object.directory(path.bucket, path.key.rstrip("/") if path.key else None)
+        directory_key = path.key.rstrip("/") if path.key else None
+        directory = S3Object.directory(path.bucket, directory_key)
         # The page lists the directory as _ls_prefix() does, and lists all
         # of it unless it is truncated.
         listed = [
@@ -1515,9 +1518,14 @@ class S3FileSystem(AbstractFileSystem):
         )
         if (page.key_count or 0) > 0 or listed:
             # Nothing caches the key prefix, and the cached listing of the
-            # parent may predate it.
+            # parent may predate it. A key that ends in a slash, such as dir/,
+            # names the directory dir, which the listing of the parent of dir
+            # holds, not the listing of dir itself.
             self._listing_cache.evict_listing_without_directory(
-                path, directory.name, listed, complete
+                S3Path(path.bucket, directory_key) if directory_key else path,
+                directory.name,
+                listed,
+                complete,
             )
             return directory
         if complete:
@@ -2175,6 +2183,29 @@ class S3FileSystem(AbstractFileSystem):
         # As fsspec joins the parent to the root marker.
         parent = S3Path.parent_name(cls._strip_protocol(path))
         return cls.root_marker + parent.lstrip(cls.root_marker)
+
+    @classmethod
+    def _object_path(cls, path: str | os.PathLike[str] | S3Path) -> S3Path:
+        """Parse the path of a single-object method, which addresses the key as written.
+
+        One protocol of the class is removed, as :meth:`_strip_protocol`
+        removes it, but the trailing slashes are kept: ``s3://bucket/dir/``
+        is the key ``dir/``, and ``s3://bucket//`` the key ``/``.
+
+        Args:
+            path: The path, an ``os.PathLike``, or an ``S3Path``, which is
+                returned as it is.
+
+        Returns:
+            The path.
+
+        Raises:
+            ValueError: If the path is not a valid S3 path, such as the root
+                path or a path that starts with two protocols.
+        """
+        if isinstance(path, S3Path):
+            return path
+        return S3Path.parse(stringify_path(path), cls.protocol)
 
     def unstrip_protocol(self, name: str | os.PathLike[str]) -> str:
         """Add the protocol to a path, as :meth:`S3Path.unstrip_protocol` does.
@@ -3702,10 +3733,11 @@ class S3FileSystem(AbstractFileSystem):
         Returns:
             True if the source has no version and is a directory.
         """
-        path = rpath if isinstance(rpath, S3Path) else S3Path.parse(self._strip_protocol(rpath))
+        # The key as written, as get_file() reads it.
+        path = self._object_path(rpath)
         if path.version_id or self._requests_version(file_kwargs):
             return False
-        return bool(self.isdir(rpath))
+        return bool(self.isdir(path))
 
     def _requests_version(self, file_kwargs: Mapping[str, Any] | None) -> bool:
         """Return whether the arguments of ``get_file()`` request a version.
@@ -4201,7 +4233,7 @@ class S3FileSystem(AbstractFileSystem):
         call_kwargs = self._batch_kwargs(concurrency, kwargs)
         if not mapping:
             # A single path, which is written without a batch.
-            self.pipe_file(self._strip_protocol(items[0][0]), value, **call_kwargs)
+            self.pipe_file(items[0][0], value, **call_kwargs)
             return
         if not items:
             return
@@ -4216,7 +4248,9 @@ class S3FileSystem(AbstractFileSystem):
 
         self._run_batch(pipe_item, items, concurrency)
 
-    def _pipe_items(self, path: Any, value: Any = None) -> tuple[list[tuple[str, Any]], bool]:
+    def _pipe_items(
+        self, path: Any, value: Any = None, strip: Callable[[Any], str] | None = None
+    ) -> tuple[list[tuple[str, Any]], bool]:
         """Return the paths and values that ``pipe()`` writes.
 
         Args:
@@ -4225,11 +4259,16 @@ class S3FileSystem(AbstractFileSystem):
                 an ``items()`` method, or a single path, a string or an
                 ``os.PathLike`` object.
             value: The value of a single path.
+            strip: Normalizes a path as :meth:`_strip_protocol` does; None
+                for :meth:`_strip_protocol`. ``AioS3FileSystem`` passes its
+                own, with the protocols of its class.
 
         Returns:
-            The paths and their values, those of a mapping without the
-            protocol and a single path as a string as it is given; and
-            whether ``path`` is a mapping.
+            The paths and their values, normalized as ``_strip_protocol()``
+            normalizes them (without the protocol and the trailing slashes,
+            except those that end a version ID), as ``pipe()`` names its
+            destinations, unlike ``pipe_file()``, which writes the key as
+            written; and whether ``path`` is a mapping.
 
         Raises:
             ValueError: If ``path`` is neither a path nor a mapping, or two
@@ -4239,15 +4278,15 @@ class S3FileSystem(AbstractFileSystem):
             path = stringify_path(path)
             if not isinstance(path, str):
                 raise ValueError("path must be a str or a mapping")
-            return [(path, value)], False
-        items = [(self._strip_protocol(k), v) for k, v in path.items()]
+            return [((strip or self._strip_protocol)(path), value)], False
+        items = [((strip or self._strip_protocol)(k), v) for k, v in path.items()]
         if len({k for k, _ in items}) != len(items):
             raise ValueError("Cannot pipe several values to the same destination.")
         return items, True
 
     def pipe_file(
         self,
-        path: str | os.PathLike[str],
+        path: str | os.PathLike[str] | S3Path,
         value: bytes | bytearray | memoryview,
         mode: str = "overwrite",
         **kwargs,
@@ -4260,10 +4299,13 @@ class S3FileSystem(AbstractFileSystem):
         path, which uploads the data as a parallel multipart upload and
         keeps the deferred-commit semantics of transactions. A write that
         fails on that path leaves the existing object unchanged. Both paths
-        write to the path without a trailing slash, as ``open()`` does.
+        write the key as written, also one that ends in a slash, such as
+        ``dir/`` for ``s3://bucket/dir/`` and ``/`` for ``s3://bucket//``,
+        while ``open()`` writes the key without the trailing slashes.
 
         Args:
-            path: S3 path (s3://bucket/key) to write to.
+            path: S3 path (s3://bucket/key) to write to, or an ``S3Path``,
+                whose bucket and key are written as they are.
             value: The bytes to write.
             mode: "overwrite" (default) or "create". With "create", raise
                 FileExistsError when the object already exists, including
@@ -4317,7 +4359,7 @@ class S3FileSystem(AbstractFileSystem):
 
     def _pipe_file_with_opener(
         self,
-        path: str | os.PathLike[str],
+        path: str | os.PathLike[str] | S3Path,
         value: bytes | bytearray | memoryview,
         mode: str,
         open_file: Callable[..., S3File] | None,
@@ -4330,7 +4372,8 @@ class S3FileSystem(AbstractFileSystem):
         opener of the write.
 
         Args:
-            path: S3 path (s3://bucket/key) to write to.
+            path: S3 path (s3://bucket/key) to write to, or an ``S3Path``,
+                as in :meth:`pipe_file`.
             value: The bytes to write.
             mode: "overwrite" or "create", as in :meth:`pipe_file`.
             open_file: Opens the file, with the arguments of ``open()``,
@@ -4344,11 +4387,11 @@ class S3FileSystem(AbstractFileSystem):
             FileExistsError: As in :meth:`pipe_file`.
             ValueError: As in :meth:`pipe_file`.
         """
-        # Normalized as open() normalizes it, so that the key written, and
-        # the codec that "infer" takes from its extension, do not depend on
-        # the path that the size of the value selects.
-        path = self._strip_protocol(path)
-        compression = get_compression(path, kwargs.pop("compression", None))
+        # Parsed once, so that the key written, and the codec that "infer"
+        # takes from its extension, do not depend on the path that the size
+        # of the value selects.
+        s3_path = self._object_path(path)
+        compression = get_compression(s3_path.key or "", kwargs.pop("compression", None))
         block_size = self._write_block_size(kwargs.pop("block_size", None))
         max_workers = kwargs.get("max_workers")
         if max_workers is not None and max_workers <= 0:
@@ -4365,11 +4408,10 @@ class S3FileSystem(AbstractFileSystem):
             # Through the opener, or through open() for large data, which it
             # uploads as a parallel multipart upload.
             file = (open_file or self._open_path)(
-                path, "xb" if mode == "create" else "wb", block_size=block_size, **kwargs
+                s3_path, "xb" if mode == "create" else "wb", block_size=block_size, **kwargs
             )
             file._write_and_close(value)
             return
-        s3_path = S3Path.parse(path)
         if s3_path.version_id:
             raise ValueError("Cannot write to the file with the version specified.")
         if not s3_path.key:
@@ -4387,8 +4429,10 @@ class S3FileSystem(AbstractFileSystem):
         if mode == "create":
             # Checked up front, as open() does in "xb" mode, and with
             # IfNoneMatch for an object created since.
-            if self._object_exists(path, self.core.authorization_params({**additional, **kwargs})):
-                raise FileExistsError(path)
+            if self._object_exists(
+                s3_path, self.core.authorization_params({**additional, **kwargs})
+            ):
+                raise FileExistsError(s3_path.name)
             kwargs["IfNoneMatch"] = "*"
         if not isinstance(value, bytes):
             # Accept bytes-like values (bytearray, memoryview) as the
@@ -4401,8 +4445,11 @@ class S3FileSystem(AbstractFileSystem):
                 core.put_object(s3_path, value, **kwargs)
         finally:
             # Also after a failure, which may have written the object, and
-            # after a 412, which shows that an object exists.
-            self.invalidate_cache(path)
+            # after a 412, which shows that an object exists. Through the
+            # public method, by the name that a file of the path invalidates
+            # when it closes, which is invalidated with and without its
+            # trailing slashes.
+            self.invalidate_cache(str(s3_path))
 
     def cat(self, path, recursive=False, on_error="raise", batch_size=None, **kwargs):
         """Read the contents of one or more paths.
@@ -4603,8 +4650,9 @@ class S3FileSystem(AbstractFileSystem):
         Non-negative offsets are sent to S3 as they are, and so is a negative
         ``start`` without an ``end``, as a suffix range of the last bytes.
         Other negative offsets are resolved against the size from
-        :meth:`info`, which also checks that the object exists for an empty
-        range and receives the lookup parameters among ``kwargs``.
+        :meth:`info` of the key as written, also one that ends in a slash,
+        such as a folder marker, which also checks that the object exists for
+        an empty range and receives the lookup parameters among ``kwargs``.
 
         Args:
             path: S3 path (s3://bucket/key) of the object, or an ``S3Path``,
@@ -4645,10 +4693,8 @@ class S3FileSystem(AbstractFileSystem):
                 used as they are.
             start: Byte offset to start reading at, as in :meth:`cat_file`.
             end: Byte offset to stop reading at, as in :meth:`cat_file`.
-            name: The path string that the caller passed, which ``info()``
-                looks up for the size of the object of a negative offset or
-                an empty range if ``path`` has no version, and which the
-                errors raised here name; None to use ``path`` itself.
+            name: The path string that the caller passed, which the errors
+                raised here name; None to use ``path`` itself.
             **kwargs: Additional parameters passed to the GetObject API, and
                 ``version_id``, as in :meth:`cat_file`.
 
@@ -4682,21 +4728,12 @@ class S3FileSystem(AbstractFileSystem):
                 # empty range sends no GetObject request that would report a
                 # missing object.
                 lookup_kwargs = self.core.authorization_params(kwargs)
-                info = self._info_entry(
-                    # A version of the path, also one given by version_id, is
-                    # looked up as parsed, also one that ends in a slash,
-                    # which the name would drop.
-                    name if name is not None and not version_id else path,
-                    version_id=version_id,
-                    **lookup_kwargs,
-                )
-                if (
-                    info.get("type") == S3ObjectType.S3_OBJECT_TYPE_DIRECTORY
-                    or info.key != path.key
-                ):
+                # The key is looked up as parsed, also one that ends in a
+                # slash, such as a folder marker, which the name would drop.
+                info = self._info_entry(path, version_id=version_id, **lookup_kwargs)
+                if info.get("type") == S3ObjectType.S3_OBJECT_TYPE_DIRECTORY:
                     # There is no object to read, as GetObject reports for
-                    # the other ranges, or info() describes the key without
-                    # the trailing slash of this one.
+                    # the other ranges.
                     raise FileNotFoundError(name or str(path))
                 start, end, _ = slice(start, end).indices(info.get("size", 0))
             if start is not None or end is not None:
@@ -4903,8 +4940,11 @@ class S3FileSystem(AbstractFileSystem):
 
         Args:
             lpath: Local file path to upload.
-            rpath: S3 destination path (s3://bucket/key), or an ``S3Path``,
-                whose bucket and key are written as they are.
+            rpath: S3 destination path (s3://bucket/key), whose key is
+                written as given, also one that ends in a slash, such as
+                ``dir/`` for ``s3://bucket/dir/`` and ``/`` for
+                ``s3://bucket//``, or an ``S3Path``, whose bucket and key are
+                written as they are.
             callback: Progress callback for tracking upload progress.
             mode: "overwrite" (default) or "create". With "create", the file
                 is written as with ``open()`` in ``xb`` mode: raise
@@ -4927,8 +4967,9 @@ class S3FileSystem(AbstractFileSystem):
 
         Note:
             Directories are not supported for upload. If lpath is a directory,
-            the method returns without performing any operation. Bucket-only
-            destinations (without key) are also not supported.
+            the method returns without performing any operation once rpath
+            is parsed, which raises ``ValueError`` for an invalid path.
+            Bucket-only destinations (without key) are also not supported.
         """
         self._put_file_with_opener(lpath, rpath, callback, mode, self._open_path, **kwargs)
 
@@ -4962,12 +5003,12 @@ class S3FileSystem(AbstractFileSystem):
             FileExistsError: As in :meth:`put_file`.
             ValueError: As in :meth:`put_file`.
         """
-        target: str | S3Path = rpath if isinstance(rpath, S3Path) else stringify_path(rpath)
+        # Parsed first, as AioS3FileSystem parses it before it delegates.
+        s3_path = self._object_path(rpath)
         if os.path.isdir(lpath):
             # No support for directory uploads.
             return
 
-        s3_path = S3Path.of(target)
         if not s3_path.key:
             # No support for bucket copy.
             return
@@ -4988,7 +5029,7 @@ class S3FileSystem(AbstractFileSystem):
         # before the remote file is opened.
         with open(lpath, "rb") as local:
             open_file(
-                target,
+                s3_path,
                 "xb" if mode == "create" else "wb",
                 block_size=block_size,
                 max_workers=max_workers,
@@ -5026,9 +5067,11 @@ class S3FileSystem(AbstractFileSystem):
         directories of a local file ``lpath`` are created as needed.
 
         Args:
-            rpath: S3 source path (s3://bucket/key), or an ``S3Path``, whose
-                bucket, key and version are used as they are, such as a key
-                that a listing returns.
+            rpath: S3 source path (s3://bucket/key), whose key is read as
+                given, also one that ends in a slash, such as the folder
+                marker ``dir/`` for ``s3://bucket/dir/``, or an ``S3Path``,
+                whose bucket, key and version are used as they are, such as a
+                key that a listing returns.
             lpath: Local destination path, or a file-like object to write to.
                 Not needed when ``outfile`` is given.
             callback: Progress callback for tracking download progress, with
@@ -5047,10 +5090,10 @@ class S3FileSystem(AbstractFileSystem):
                 ``DEFAULT_BLOCK_SIZE`` if that is not positive either, and the
                 size of the callback is unknown.
         """
-        s3_path = S3Path.of(rpath if isinstance(rpath, S3Path) else self._strip_protocol(rpath))
+        s3_path = self._object_path(rpath)
         if outfile is None and isfilelike(lpath):
             outfile = lpath
-        elif outfile is None and self._is_directory_source(rpath, kwargs):
+        elif outfile is None and self._is_directory_source(s3_path, kwargs):
             os.makedirs(lpath, exist_ok=True)
             return
 
@@ -5073,7 +5116,7 @@ class S3FileSystem(AbstractFileSystem):
         # The remote file is opened first so that no local file is created
         # when open() finds no object at the path.
         with contextlib.ExitStack() as stack:
-            remote = stack.enter_context(self._open_path(rpath, "rb", **kwargs))
+            remote = stack.enter_context(self._open_path(s3_path, "rb", **kwargs))
             reader: Any = None
             if codec is not None:
                 # As fsspec's open() wraps the file, but closed with it.

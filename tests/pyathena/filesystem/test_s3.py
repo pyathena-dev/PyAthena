@@ -3400,13 +3400,19 @@ class TestS3FileSystem:
                 False,
                 id="other",
             ),
-            # The listing names the directory with the slash of the path,
-            # unlike the directory that info() returns.
+            # GH-1511: a path that ends in a slash names the directory
+            # without it, which the listing of its parent holds.
             pytest.param(
                 S3Path("bucket", "dir/sub/"),
-                S3Object.directory("bucket", "dir/sub/"),
-                False,
+                S3Object.directory("bucket", "dir/sub"),
+                True,
                 id="trailing_slash",
+            ),
+            pytest.param(
+                S3Path("bucket", "dir/sub/"),
+                S3Object.directory("bucket", "dir/other"),
+                False,
+                id="trailing_slash_other",
             ),
         ],
     )
@@ -3417,8 +3423,9 @@ class TestS3FileSystem:
         # the prefix is listed, after the lookup of the object has evicted
         # the listings that list its name.
         fs = self._make_fs()
-        # The listing that holds the path, named as listings name it.
-        parent = path.name.rpartition("/")[0]
+        # The listing that holds the directory of the path, named as listings
+        # name it.
+        parent = path.name.rstrip("/").rpartition("/")[0]
 
         def list_objects_v2(request):
             fs._listing_cache.put_listing(parent, "/", [listed])
@@ -5239,7 +5246,7 @@ class TestS3FileSystem:
         ]
 
     def test_put_file_open_parameters(self, tmp_path):
-        # GH-969: the open() parameters of put_file() go to open(), and the
+        # GH-969: the open() parameters of put_file() go to the file, and the
         # other parameters, also in s3_additional_kwargs, to S3.
         fs = S3FileSystem(
             key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
@@ -5249,7 +5256,7 @@ class TestS3FileSystem:
         block_size = fs.core.MULTIPART_UPLOAD_MIN_PART_SIZE
 
         with (
-            mock.patch.object(fs, "open", wraps=fs.open) as open_,
+            mock.patch.object(fs, "_open_path", wraps=fs._open_path) as open_,
             Stubber(fs.core.client) as stubber,
         ):
             stubber.add_response(
@@ -5280,7 +5287,7 @@ class TestS3FileSystem:
 
         assert open_.call_args_list == [
             mock.call(
-                "s3://bucket/key",
+                S3Path("bucket", "key"),
                 "wb",
                 block_size=block_size,
                 max_workers=2,
@@ -5288,7 +5295,7 @@ class TestS3FileSystem:
             ),
             # Without them, the file gets the defaults of the filesystem.
             mock.call(
-                "s3://bucket/key",
+                S3Path("bucket", "key"),
                 "wb",
                 block_size=fs.default_block_size,
                 max_workers=fs.max_workers,
@@ -5413,10 +5420,10 @@ class TestS3FileSystem:
         lpath = tmp_path / "data"
         lpath.write_bytes(b"a")
 
-        with mock.patch.object(fs, "open", wraps=fs.open) as open_:
+        with mock.patch.object(fs, "_open_path", wraps=fs._open_path) as open_:
             fs.put_file(str(lpath), "s3://bucket/key", mode=mode)
 
-        assert open_.call_args.args == ("s3://bucket/key", open_mode)
+        assert open_.call_args.args == (S3Path("bucket", "key"), open_mode)
         ((name, request),) = requests
         assert name == "put_object"
         assert "mode" not in request
@@ -8176,31 +8183,185 @@ class TestS3FileSystem:
 
     @pytest.mark.parametrize("intrans", [False, True])
     @pytest.mark.parametrize("size", [1, S3FileSystem.DEFAULT_BLOCK_SIZE + 1])
-    def test_pipe_file_trailing_slash(self, intrans, size):
-        # GH-1037: a path with a trailing slash is written without it, as
-        # open() writes it, whatever the size of the value. The single
-        # request used to write the key with the trailing slash.
-        fs = self._make_fs()
-        fs.default_cache_type = "bytes"
-        fs._transaction = None
-        fs.core.put_object = mock.MagicMock()
-        fs.core.create_multipart_upload = mock.MagicMock(
-            return_value=S3MultipartUpload(
-                {"Bucket": "bucket", "Key": "key", "UploadId": "uploadid"}
-            )
+    @pytest.mark.parametrize(
+        ("path", "key"),
+        [
+            ("s3://bucket/dir/key/", "dir/key/"),
+            ("s3://bucket//", "/"),
+            # An S3Path is written as it is, also a key that looks like a
+            # version path.
+            (S3Path("bucket", "key?versionId=v1"), "key?versionId=v1"),
+        ],
+    )
+    def test_pipe_file_key_as_written(self, intrans, size, path, key):
+        # GH-1511: the key is written as written, also one that ends in a
+        # slash, whatever the size of the value. GH-1037 had made every path
+        # write the key without the slash, as open() writes it, "bucket//"
+        # raised ValueError, and an S3Path raised AttributeError.
+        fs = S3FileSystem(
+            key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
         )
-        fs.core.upload_part = mock.MagicMock(
-            side_effect=lambda **kw: SimpleNamespace(etag='"e"', part_number=kw["part_number"])
-        )
-        fs.core.complete_multipart_upload = mock.MagicMock()
+        objects, _ = store_s3_objects(fs)
 
         with fs.transaction if intrans else contextlib.nullcontext():
-            fs.pipe_file("s3://bucket/dir/key/", b"a" * size)
+            fs.pipe_file(path, b"a" * size)
+            # A write of a transaction is committed with it.
+            assert objects == ({} if intrans else {key: b"a" * size})
+        assert objects == {key: b"a" * size}
 
-        keys = [c.args[0].key for c in fs.core.put_object.call_args_list] + [
-            c.args[0].key for c in fs.core.create_multipart_upload.call_args_list
+    @pytest.mark.parametrize("path", ["s3://bucket/new/", S3Path("bucket", "new/")])
+    def test_pipe_file_key_as_written_drops_cached_listing(self, path):
+        # GH-1511: a write of a key that ends in a slash drops the cached
+        # listing of the bucket, in which its directory appears.
+        fs = S3FileSystem(
+            key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
+        )
+        serve_s3_keys(fs, {"a"})
+        assert fs.ls("s3://bucket", detail=False) == ["bucket/a"]
+
+        fs.pipe_file(path, b"")
+        assert sorted(fs.ls("s3://bucket", detail=False)) == ["bucket/a", "bucket/new"]
+
+    @pytest.mark.parametrize(
+        ("path", "key"),
+        [("s3://bucket/dir/", "dir/"), ("s3::bucket/dir/", "dir/"), ("s3://bucket//", "/")],
+    )
+    def test_put_file_key_as_written(self, tmp_path, path, key):
+        # GH-1511: put_file() writes the key as written, also one that ends
+        # in a slash, as pipe_file() and touch() write it. It wrote the key
+        # without the slash, as open() does, and raised ValueError for
+        # "bucket//".
+        fs = S3FileSystem(
+            key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
+        )
+        store, requests = serve_s3_keys(fs, {"dir"})
+        lpath = tmp_path / "data"
+        lpath.write_bytes(b"a")
+
+        fs.put_file(str(lpath), path)
+        assert s3_request_targets(requests) == [("put_object", key, None)]
+        assert store == {"dir", key}
+
+    @pytest.mark.parametrize("method", ["pipe_file", "put_file"])
+    def test_create_key_as_written(self, tmp_path, method):
+        # GH-1511: mode="create" checks the key as written, so an object of
+        # the name without the trailing slash does not exist at "dir/".
+        fs = S3FileSystem(
+            key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
+        )
+        store, requests = serve_s3_keys(fs, {"dir"})
+        lpath = tmp_path / "data"
+        lpath.write_bytes(b"a")
+
+        def create():
+            if method == "pipe_file":
+                fs.pipe_file("s3://bucket/dir/", b"a", mode="create")
+            else:
+                fs.put_file(str(lpath), "s3://bucket/dir/", mode="create")
+
+        create()
+        assert s3_request_targets(requests) == [
+            ("head_object", "dir/", None),
+            ("put_object", "dir/", None),
         ]
-        assert keys == ["dir/key"]
+        assert store == {"dir", "dir/"}
+        with pytest.raises(FileExistsError):
+            create()
+
+    def test_pipe_file_invalidates_through_public_method(self):
+        # GH-1511: the single-request write invalidates the cache through
+        # invalidate_cache(), as a file does when it closes, so that a
+        # subclass that overrides it sees the write.
+        invalidated = []
+
+        class Recording(S3FileSystem):
+            def invalidate_cache(self, path=None):
+                invalidated.append(path)
+                super().invalidate_cache(path)
+
+        fs = Recording(
+            key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
+        )
+        serve_s3_keys(fs, set())
+
+        fs.pipe_file("s3://bucket/dir/", b"a")
+        assert "bucket/dir/" in invalidated
+
+    @pytest.mark.parametrize(("source", "data"), [("dir", b"payload"), ("dir/", b"marker")])
+    def test_get_paired_source_as_written(self, tmp_path, source, data):
+        # GH-1511: a source in a list paired with a list of destinations is
+        # downloaded at its key as written, as get_file() and paired copy()
+        # read it: "dir/" is the folder marker, while "dir" is the object.
+        fs = S3FileSystem(
+            key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
+        )
+        store_s3_objects(fs, {"dir": b"payload", "dir/": b"marker"})
+        out = tmp_path / "out"
+
+        fs.get([f"s3://bucket/{source}"], [str(out)])
+        assert out.read_bytes() == data
+
+    def test_get_paired_marker_with_destination_below(self, tmp_path):
+        # GH-1511: a paired source "dir/" is the folder marker also for the
+        # check of the local destinations, as get_file() reads it, so a file
+        # below its local path is rejected before any download. The check
+        # looked up "dir", found a directory, and dropped the marker.
+        fs = S3FileSystem(
+            key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
+        )
+        _, requests = serve_s3_keys(fs, {"dir/", "dir/x"})
+        out = tmp_path / "out"
+
+        with pytest.raises(ValueError, match="below"):
+            fs.get(["s3://bucket/dir/", "s3://bucket/dir/x"], [str(out), str(out / "x")])
+        assert [name for name, _ in requests if name == "get_object"] == []
+        assert not out.exists()
+
+    def test_info_of_marker_keeps_the_listing_of_its_directory(self):
+        # GH-1511: a missing marker "dir/" found to be the directory dir keeps
+        # the cached listing of dir, which does not list dir itself; it
+        # evicted it, so the next ls() listed the directory again.
+        fs = S3FileSystem(
+            key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
+        )
+        _, requests = serve_s3_keys(fs, {"dir/child"})
+        fs.ls("s3://bucket/dir")
+
+        assert fs.info(S3Path("bucket", "dir/"))["type"] == "directory"
+        listed = sum(1 for name, _ in requests if name == "list_objects_v2")
+        fs.ls("s3://bucket/dir")
+        assert sum(1 for name, _ in requests if name == "list_objects_v2") == listed
+
+    def test_get_file_marker_missing_after_listing(self, tmp_path):
+        # GH-1511: a folder marker that a cached listing of its directory
+        # does not hold is looked up, so get_file() of "dir/" creates the
+        # local directory with a cold or a warm cache. The cached listing
+        # raised FileNotFoundError.
+        fs = S3FileSystem(
+            key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
+        )
+        serve_s3_keys(fs, {"dir/child"})
+        assert fs.ls("s3://bucket/dir", detail=False) == ["bucket/dir/child"]
+
+        fs.get_file("s3://bucket/dir/", str(tmp_path / "out"))
+        assert (tmp_path / "out").is_dir()
+
+    @pytest.mark.parametrize(
+        ("path", "key"), [("s3://bucket/dir/", "dir/"), ("s3://bucket//", "/")]
+    )
+    def test_get_file_key_as_written(self, tmp_path, path, key):
+        # GH-1511: get_file() reads the key as written, such as the folder
+        # marker "dir/" while an object "dir" also exists. It read "dir", and
+        # created a local directory for "bucket//".
+        fs = S3FileSystem(
+            key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
+        )
+        _, requests = serve_s3_keys(fs, {"dir", "dir/", "dir/a", "/"})
+        lpath = tmp_path / "out"
+
+        fs.get_file(path, str(lpath))
+        assert lpath.read_bytes() == b"aa"
+        assert {k for _, k, _ in s3_request_targets(requests)} == {key}
 
     def test_pipe_file_memoryview_routed_by_bytes(self):
         # A memoryview larger than the block size in bytes, but not in items,
@@ -8277,9 +8438,6 @@ class TestS3FileSystem:
         [
             ("s3://bucket/key", "gzip", "key"),
             ("s3://bucket/key.gz", "infer", "key.gz"),
-            # Inferred from, and written to, the path without the trailing
-            # slash, as open() does.
-            ("s3://bucket/key.gz/", "infer", "key.gz"),
         ],
     )
     @pytest.mark.parametrize("intrans", [False, True])
@@ -8337,15 +8495,26 @@ class TestS3FileSystem:
 
         assert gzip.decompress(fs.core.put_object.call_args.args[1]) == b"aaaa"
 
-    def test_pipe_file_compression_inferred_none(self):
-        # "infer" uploads the value as it is for a path without the
-        # extension of a codec, as open() does.
+    @pytest.mark.parametrize(
+        ("path", "key"),
+        [
+            ("s3://bucket/key.txt", "key.txt"),
+            # GH-1511: the key as written, which ends in a slash, has no
+            # extension. It was inferred from, and written to, the key
+            # without the slash.
+            ("s3://bucket/key.gz/", "key.gz/"),
+        ],
+    )
+    def test_pipe_file_compression_inferred_none(self, path, key):
+        # "infer" uploads the value as it is for a key without the extension
+        # of a codec, as open() does.
         fs = self._make_fs()
         fs.core.put_object = mock.MagicMock()
 
-        fs.pipe_file("s3://bucket/key.txt", b"a", compression="infer")
+        fs.pipe_file(path, b"a", compression="infer")
 
-        (((_, body), kwargs),) = fs.core.put_object.call_args_list
+        (((s3_path, body), kwargs),) = fs.core.put_object.call_args_list
+        assert s3_path.key == key
         assert "compression" not in kwargs
         assert body == b"a"
 
@@ -8503,13 +8672,13 @@ class TestS3FileSystem:
     def test_put_file_content_type(self, tmp_path, filesystem_kwargs, kwargs, expected):
         fs = self._make_fs()
         fs.s3_additional_kwargs = filesystem_kwargs
-        fs.open = mock.MagicMock()
+        fs._open_path = mock.MagicMock()
         lpath = tmp_path / "data.csv"
         lpath.write_bytes(b"a")
 
         fs.put_file(str(lpath), "s3://bucket/key", **kwargs)
 
-        assert fs.open.call_args.kwargs["s3_additional_kwargs"] == expected
+        assert fs._open_path.call_args.kwargs["s3_additional_kwargs"] == expected
 
     @pytest.mark.parametrize(
         ("value", "kwargs"),
@@ -10058,16 +10227,30 @@ class TestS3FileSystem:
             fs.cat_file("s3://bucket/", start=start, end=end)
         fs.core.call.assert_not_called()
 
-    @pytest.mark.parametrize(("start", "end"), [(-2, -1), (0, -1), (5, 5)])
-    def test_cat_file_range_key_ending_in_slash(self, start, end):
-        fs, ranges = self._make_object_fs(b"0123456789")
-        # info() of "dir/" describes the object "dir" when both exist.
-        fs._info_entry.return_value = self._file_object("dir")
+    @pytest.mark.parametrize(
+        ("path", "key"), [("s3://bucket//", "/"), ("s3://bucket/dir/", "dir/")]
+    )
+    @pytest.mark.parametrize(
+        ("start", "end", "expected", "ranges"),
+        [(-2, -1, b"a", ["bytes=0-0"]), (0, -1, b"a", ["bytes=0-0"]), (1, 1, b"", [])],
+    )
+    def test_cat_file_range_key_ending_in_slash(self, path, key, start, end, expected, ranges):
+        # GH-1511: a range that needs the size of the object is sized by the
+        # key as written, such as the folder marker "dir/", as it is read. It
+        # was sized by the name without the slash, so that the range of a
+        # marker raised FileNotFoundError and that of "bucket//" looked up
+        # the bucket.
+        fs = self._make_fs()
+        # An object of 2 bytes, whose first byte the range reads.
+        requests = self._record_requests(
+            fs, responses={"get_object": lambda request: {"Body": io.BytesIO(b"a")}}
+        )
 
-        # The size of "dir" is not used for the range of "dir/".
-        with pytest.raises(FileNotFoundError):
-            fs.cat_file("s3://bucket/dir/", start=start, end=end)
-        assert ranges == []
+        assert fs.cat_file(path, start=start, end=end) == expected
+        assert [(name, r["Key"], r.get("Range")) for name, r in requests] == [
+            ("head_object", key, None),
+            *[("get_object", key, r) for r in ranges],
+        ]
 
     @pytest.mark.parametrize("key", ["dir", None])
     def test_get_file_directory(self, tmp_path, key):

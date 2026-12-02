@@ -2590,9 +2590,7 @@ class TestAioS3FileSystem:
         ("path", "compression"),
         [
             ("s3://bucket/key", "gzip"),
-            # Inferred from the path without the trailing slash, as open()
-            # does.
-            ("s3://bucket/key.gz/", "infer"),
+            ("s3://bucket/key.gz", "infer"),
         ],
     )
     def test_transaction_pipe_file_compression(self, path, compression):
@@ -3424,9 +3422,9 @@ class TestAioS3FileSystem:
     @pytest.mark.asyncio
     async def test_transfer_arguments_reach_the_calls(self, tmp_path):
         # GH-1456: keyword arguments of _put() named as the internal
-        # arguments of its batch reach each upload, and _pipe() passes a
-        # single path to _pipe_file() as it is given, as fsspec's _pipe()
-        # does.
+        # arguments of its batch reach each upload. GH-1511: _pipe() passes a
+        # single path to _pipe_file() without the protocol, as it passes the
+        # paths of a mapping and as S3FileSystem.pipe() passes it.
         fs = AioS3FileSystem(client=mock_client(), skip_instance_cache=True)
         calls = []
 
@@ -3443,7 +3441,7 @@ class TestAioS3FileSystem:
         await fs._pipe("s3://bucket/b", b"b")
         assert calls[0]["limit"] == 1
         assert calls[0]["pairs"] == "x"
-        assert calls[1] == "s3://bucket/b"
+        assert calls[1] == "bucket/b"
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
@@ -4220,6 +4218,95 @@ class TestAioS3FileSystem:
         assert store == {"key"}
 
     @pytest.mark.asyncio
+    async def test_pipe_single_path_trailing_slash(self):
+        # GH-1511: _pipe() of a single path names its destination as fsspec
+        # does, without the trailing slash, as S3FileSystem.pipe() does,
+        # while _pipe_file() writes the key as written.
+        fs = AioS3FileSystem(
+            key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
+        )
+        store, _ = serve_s3_keys(fs._sync_fs, set())
+
+        await fs._pipe("s3://bucket/dir/", b"x")
+        assert store == {"dir"}
+        await fs._pipe_file("s3://bucket/dir/", b"x")
+        assert store == {"dir", "dir/"}
+
+    @pytest.mark.parametrize("intrans", [False, True])
+    def test_object_methods_subclass_protocol(self, tmp_path, intrans):
+        # GH-1511: pipe_file(), put_file() and get_file() parse the path with
+        # the protocols of the class, which the internal S3FileSystem does
+        # not have in a subclass with other protocols, also in a
+        # transaction, whose writer used to remove them.
+
+        class Other(AioS3FileSystem):
+            protocol = ("other",)
+
+        fs = Other(key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True)
+        store, _ = serve_s3_keys(fs._sync_fs, {"k"})
+        local = tmp_path / "data"
+        local.write_bytes(b"a")
+
+        with fs.transaction if intrans else contextlib.nullcontext():
+            fs.pipe_file("other://bucket/p/", b"x")
+            fs.put_file(str(local), "other://bucket/u/")
+            # A write of a transaction is committed with it.
+            assert store == ({"k"} if intrans else {"k", "p/", "u/"})
+        assert store == {"k", "p/", "u/"}
+        fs.get_file("other://bucket/k", str(tmp_path / "out"))
+        assert (tmp_path / "out").read_bytes() == b"aa"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(("source", "data"), [("dir", b"payload"), ("dir/", b"marker")])
+    async def test_get_paired_source_as_written(self, tmp_path, source, data):
+        # GH-1511: as in S3FileSystem.get(), a source in a list paired with a
+        # list of destinations is downloaded at its key as written.
+        fs = AioS3FileSystem(
+            key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
+        )
+        store_s3_objects(fs._sync_fs, {"dir": b"payload", "dir/": b"marker"})
+        out = tmp_path / "out"
+
+        await fs._get([f"s3://bucket/{source}"], [str(out)])
+        assert out.read_bytes() == data
+
+    def test_pipe_spellings_of_one_object_subclass_protocol(self):
+        # GH-1511: _pipe() finds two spellings of a path of a subclass with
+        # other protocols to name the same object, as it does for s3.
+
+        class Other(AioS3FileSystem):
+            protocol = ("other",)
+
+        fs = Other(key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True)
+        store, _ = serve_s3_keys(fs._sync_fs, set())
+
+        with pytest.raises(ValueError, match="same destination"):
+            fs.pipe({"other://bucket/k": b"a", "other::bucket/k": b"b"})
+        assert store == set()
+        fs.pipe("other://bucket/k", b"a")
+        assert store == {"k"}
+        # The protocols of the internal S3FileSystem are not those of the
+        # subclass.
+        with pytest.raises(ValueError, match="Invalid S3 path"):
+            fs.pipe("s3://bucket/k", b"a")
+
+    def test_get_file_outfile_without_local_path(self):
+        # GH-1511: as S3FileSystem.get_file(), the local path is not needed
+        # with an outfile.
+        fs = AioS3FileSystem(
+            key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
+        )
+        serve_s3_keys(fs._sync_fs, {"k"})
+        out = io.BytesIO()
+
+        fs.get_file("s3://bucket/k", outfile=out)
+        assert out.getvalue() == b"aa"
+        # Positionally, as S3FileSystem.get_file() takes it.
+        out = io.BytesIO()
+        fs.get_file("s3://bucket/k", None, Callback(), out)
+        assert out.getvalue() == b"aa"
+
+    @pytest.mark.asyncio
     async def test_put_checks_directories_in_thread(self, tmp_path):
         # GH-1427: the local directories are left out in the thread that
         # pairs the paths. _put() used to check each local path with
@@ -4673,7 +4760,7 @@ class TestAioS3FileSystem:
 
         assert fs._open.call_args_list == [
             mock.call(
-                "bucket/key",
+                S3Path("bucket", "key"),
                 open_mode,
                 autocommit=False,
                 block_size=S3Core.MULTIPART_UPLOAD_MIN_PART_SIZE,
@@ -4681,7 +4768,7 @@ class TestAioS3FileSystem:
                 s3_additional_kwargs={"StorageClass": "STANDARD_IA", "ContentType": "text/csv"},
             ),
             mock.call(
-                "bucket/key",
+                S3Path("bucket", "key"),
                 open_mode,
                 autocommit=False,
                 block_size=fs._sync_fs.default_block_size,

@@ -501,11 +501,14 @@ class AioS3FileSystem(AsyncFileSystem):
 
     async def _pipe_file(
         self,
-        path: str | os.PathLike[str],
+        path: str | os.PathLike[str] | S3Path,
         value: bytes | bytearray | memoryview,
         mode: str = "overwrite",
         **kwargs,
     ) -> None:
+        # Parsed with the protocols of this class, which the internal
+        # S3FileSystem does not have in a subclass with other protocols.
+        path = self._object_path(path)
         if self._intrans:
             # The transaction belongs to this filesystem, not to the internal
             # S3FileSystem, so write through open() to defer the commit to it.
@@ -561,6 +564,8 @@ class AioS3FileSystem(AsyncFileSystem):
         mode: str = "overwrite",
         **kwargs,
     ) -> None:
+        # See _pipe_file.
+        rpath = self._object_path(rpath)
         if self._intrans:
             # See _pipe_file.
             await self._write_in_transaction(
@@ -576,8 +581,9 @@ class AioS3FileSystem(AsyncFileSystem):
     async def _get_file(
         self,
         rpath: str | os.PathLike[str] | S3Path,
-        lpath: str | os.PathLike[str] | IO[bytes] | None,
+        lpath: str | os.PathLike[str] | IO[bytes] | None = None,
         callback=_DEFAULT_CALLBACK,
+        outfile: IO[bytes] | None = None,
         **kwargs,
     ) -> None:
         """Download an S3 file to a local path or a file-like object.
@@ -590,11 +596,14 @@ class AioS3FileSystem(AsyncFileSystem):
             lpath: Local destination path, or a file-like object to write to;
                 ignored, and may be None, with ``outfile``.
             callback: Progress callback.
-            **kwargs: Passed to :meth:`S3FileSystem.get_file`, such as
-                ``outfile``.
+            outfile: A file-like object to write to instead of ``lpath``, as
+                in :meth:`S3FileSystem.get_file`.
+            **kwargs: Passed to :meth:`S3FileSystem.get_file`.
         """
+        # See _pipe_file.
+        rpath = self._object_path(rpath)
         await self._thread_pool.run(
-            self._sync_fs.get_file, rpath, lpath, callback=callback, **kwargs
+            self._sync_fs.get_file, rpath, lpath, callback=callback, outfile=outfile, **kwargs
         )
 
     async def _mkdir(
@@ -1360,9 +1369,9 @@ class AioS3FileSystem(AsyncFileSystem):
                 request.
         """
         limit = self._sync_fs._batch_limit(batch_size)
-        # A single path as given, with its protocol, as fsspec's _pipe()
-        # passes it.
-        items, _ = self._sync_fs._pipe_items(path, value)
+        # With the protocols of this class, so that two spellings of a path
+        # are found to name the same object.
+        items, _ = self._sync_fs._pipe_items(path, value, self._strip_protocol)
         concurrency = min(limit, len(items))
         pipe_kwargs = self._sync_fs._batch_kwargs(concurrency, kwargs)
 
@@ -1842,6 +1851,26 @@ class AioS3FileSystem(AsyncFileSystem):
         if isinstance(path, list):
             return [cls._strip_protocol(p) for p in path]
         return S3Path.strip_protocol(stringify_path(path), cls.protocol) or cls.root_marker
+
+    @classmethod
+    def _object_path(cls, path: str | os.PathLike[str] | S3Path) -> S3Path:
+        """Parse the path of a single-object method, as :meth:`S3FileSystem._object_path` does.
+
+        With the protocols of this class.
+
+        Args:
+            path: The path, an ``os.PathLike``, or an ``S3Path``, which is
+                returned as it is.
+
+        Returns:
+            The path.
+
+        Raises:
+            ValueError: If the path is not a valid S3 path.
+        """
+        if isinstance(path, S3Path):
+            return path
+        return S3Path.parse(stringify_path(path), cls.protocol)
 
     @classmethod
     def _parent(cls, path):
