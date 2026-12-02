@@ -299,8 +299,9 @@ closed is closed when it is finalized, which commits its written data unless
 - When it is finalized during a pass of the cyclic garbage collector, it is closed in a
   new thread that starts once the collection has ended. When it is finalized in a
   thread of an `S3ThreadPool`, such as the request pool of a filesystem, it is closed
-  in a new thread. The interpreter waits for these closes when it exits. If no thread
-  can be started, the file is left unclosed and its multipart upload incomplete.
+  in a new thread. The interpreter waits for these closes when it exits, and starts
+  one that an interrupt kept from starting once it was handed over. If no thread can
+  be started, the file is left unclosed and its multipart upload incomplete.
 - When its last reference is dropped elsewhere, it is closed before that returns.
 - During interpreter finalization, or after the exit has waited for the closes in new
   threads, it is closed in the finalizing thread instead of a new thread. The request
@@ -313,7 +314,14 @@ of the file is not committed, and its multipart upload is aborted.
 `close()` called during a pass of the cyclic garbage collector, such as by another
 finalizer, closes the file in the same way, in a new thread that starts once the
 collection has ended, and returns before the file is closed. A later `close()`,
-`commit()`, or `discard()` of the file waits for that close to end. During a collection
+`commit()`, or `discard()` of the file waits for that close to end, and starts it if an
+interrupt kept it from starting. One in another thread also starts it once it is still
+not started after a second, so a collection whose finalizers take longer than that can
+see the file closed before it ends. A `close()` during a collection that interrupted a
+flush, commit, or discard of the file in the same thread is left to that operation
+instead, and the file stays open if the operation leaves it open, until it is closed or
+finalized; a `commit()`, `discard()`, or `flush(force=True)` then raises `RuntimeError`.
+During a collection
 or in a thread of an `S3ThreadPool`, `close()` returns without waiting instead, and
 `commit()` and `discard()` raise `RuntimeError`. If no thread could be started for that
 close, a later `close()`, `commit()`, or `discard()` of the file elsewhere closes it
@@ -321,9 +329,14 @@ first.
 
 A file opened in text mode is closed by its text wrapper when the wrapper is finalized.
 The wrapper writes its remaining text to the file in the thread that finalizes it, and
-then closes the file there, or as above during a collection. That write waits as any
-write does, so in a thread of an `S3ThreadPool` it can wait forever for a part of the
-file that is queued behind that thread.
+then closes the file there, or as above during a collection. During a collection, that
+write only adds the text to the buffer of the file, which the close that the collection
+hands over uploads; if the collection runs while a flush of the same file that is not
+its final flush uploads the buffer, the text is refused, and that flush closes the file
+without committing it. Text written once the final flush has begun raises `ValueError`,
+as fsspec does after `flush(force=True)`, and is not committed.
+Otherwise, the write waits as any write does, so in a thread of an `S3ThreadPool` it can
+wait forever for a part of the file that is queued behind that thread.
 
 An interrupt, such as Ctrl+C, or a failure while a file reads ranges in parallel
 cancels the range reads that have not started, and the running ones make no further
@@ -341,8 +354,12 @@ the data of finished requests can stay referenced until the garbage collector fr
 and a multipart upload can be left incomplete. `clear_multipart_uploads` removes such
 uploads.
 
-A file returned by `open` whose write or commit has failed, or which has been
-discarded, cannot be committed: its `commit()` raises `S3WriteStateError`. Inside a
+A file returned by `open` whose write, flush, or commit has failed, also in the final
+flush of `close()`, or which has been discarded, cannot be committed: its `commit()`
+raises `S3WriteStateError`, or first an error of the write that has not been raised yet,
+such as that of a failed request. An interrupt that stops a flush, also the final flush of
+`close()` or `commit()`, or a write after it added data to the buffer, does the same as
+a failure. Inside a
 transaction, a write error that the caller catches therefore makes the transaction fail
 when it commits, and fsspec discards the files of the transaction that are not
 committed yet.
@@ -357,7 +374,10 @@ keeps data of its own until it is closed, so close it before the transaction com
 and aborts the multipart upload of an uncommitted write, so that a later `close()`, also
 at the end of a `with` block, commits nothing. A write that is already committed, such
 as by `flush(force=True)` with autocommit, or by a close handed over to another thread
-that `discard()` waits for first, stays committed, and `discard()` aborts nothing.
+that `discard()` waits for first, stays committed, and `discard()` aborts nothing. A file
+that an interrupt of `discard()` leaves open after it discarded the write raises
+`S3WriteStateError` from `write()`, and its `close()` commits nothing. Closing a file again does not wait again for the
+running requests whose wait an interrupt stopped.
 
 The block size for writing, given by the `block_size` argument of `open`, `put`, and
 `pipe` or, if it is omitted or `None`, by the filesystem's `default_block_size`, must be
@@ -1201,6 +1221,7 @@ with S3ThreadPool(max_workers=4) as executor:
 After `start()`, `commit()` completes the upload once its parts have been uploaded, and rejects a non-empty `body`.
 A successful commit returns its result again without another request.
 `ready()` returns a future, and `wait_ready()` blocks, until another part may be submitted.
+An interrupt in the thread that changes the session can leave a future of `ready()` unresolved; wait for it with a timeout and call `ready()` again, as `wait_ready()` does.
 `check()` raises the first failure of a request; after it, the operations that the failure prevents raise `S3WriteStateError`, which is also available under its former name `S3MultipartStateError`.
 `state` returns an `S3WriteState`, such as `ACTIVE`, `COMMITTING`, `COMMITTED`, or `ABORT_FAILED`.
 

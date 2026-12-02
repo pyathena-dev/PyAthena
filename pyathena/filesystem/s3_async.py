@@ -48,7 +48,7 @@ from pyathena.filesystem.s3_object import (
 )
 from pyathena.filesystem.s3_path import S3Path
 from pyathena.filesystem.s3_retry import retries_stopped
-from pyathena.filesystem.s3_writer import S3WriteSession, S3WriteState
+from pyathena.filesystem.s3_writer import _RECHECK_INTERVAL, S3WriteSession, S3WriteState
 from pyathena.filesystem.util import create_in_thread, override
 
 if TYPE_CHECKING:
@@ -2822,6 +2822,10 @@ class AioS3StreamedFile(AbstractAsyncStreamedFile):
     async def write(self, data: bytes) -> int:
         """Write data to the buffer, uploading each full block as a part.
 
+        If the write is interrupted after it added data to the buffer and
+        before it counted the data, the written data is not committed: the
+        next write or close closes the file without committing it.
+
         Args:
             data: The bytes to write.
 
@@ -2852,8 +2856,17 @@ class AioS3StreamedFile(AbstractAsyncStreamedFile):
             await self._close_without_commit_after(e)
             raise
         buffer = cast(BytesIO, self.buffer)
-        out = buffer.write(data)
-        self.loc += out
+        position = buffer.tell()
+        try:
+            out = buffer.write(data)
+            self.loc += out
+        except BaseException:
+            if buffer.tell() != position:
+                # An interrupt after the data was added to the buffer and
+                # before it was counted, which the choice of an upload reads,
+                # as tell().
+                self._seal()
+            raise
         if buffer.tell() >= self.blocksize:
             await self.flush()
         return out
@@ -2868,13 +2881,16 @@ class AioS3StreamedFile(AbstractAsyncStreamedFile):
         write, before it uploads the buffer. Unless a close waits for it, it
         leaves the file open. A flush that is not forced does nothing while
         the final flush or another flush is in progress, which uploads the
-        buffer.
+        buffer. If a flush fails or is interrupted, the written data is not
+        committed: the file is closed without committing it, then or by the
+        next write or close.
 
         Args:
             force: Whether this is the final flush of the file, after which
                 the written data is committed.
 
         Raises:
+            BaseException: The error that stopped the flush.
             RuntimeError: In a forked child process of the process that
                 opened the file.
             ValueError: If the file is closed, or force-flushed twice.
@@ -2907,7 +2923,18 @@ class AioS3StreamedFile(AbstractAsyncStreamedFile):
             if await self._upload_chunk() is not False:
                 self.offset += cast(BytesIO, self.buffer).seek(0, 2)
                 self.buffer = BytesIO()
+        except BaseException:
+            # Also for an interrupt outside the cleanup of the steps, such as
+            # after a part was submitted and before the buffer was reset,
+            # which the next flush would upload again.
+            self._seal()
+            raise
         finally:
+            if self._walk is not None and self._walk[0] is walk:
+                # Released before the call below, which an interrupt can stop
+                # on entry, so that a close that waits for this flush checks
+                # it again and goes on, also while this task runs on.
+                self._walk = None
             self._end_walk(walk)
 
     async def _final_flush(self) -> None:
@@ -3346,12 +3373,26 @@ class AioS3StreamedFile(AbstractAsyncStreamedFile):
     async def _wait_ready(self) -> None:
         """Wait until another part may be submitted, without blocking the event loop.
 
-        A cancellation of the waiting task cancels only its own wait. See
-        :meth:`S3WriteSession.ready`.
+        A cancellation of the waiting task cancels only its own wait. The
+        write is checked again every second, as
+        :meth:`S3WriteSession.wait_ready` does, in case an interrupt stopped
+        the change that would have resolved the wait before it resolved it.
+        See :meth:`S3WriteSession.ready`.
         """
-        waiter = cast(S3WriteSession, self._session).ready()
-        if not waiter.done():
-            await asyncio.wrap_future(waiter)
+        session = cast(S3WriteSession, self._session)
+        while True:
+            waiter = session.ready()
+            if waiter.done():
+                return
+            wait = asyncio.wrap_future(waiter)
+            try:
+                done, _ = await asyncio.wait([wait], timeout=_RECHECK_INTERVAL)
+            finally:
+                # Cancels the waiter unless it has resolved, also when this
+                # task is cancelled.
+                wait.cancel()
+            if done:
+                return
 
     async def _commit(self) -> None:
         """Commit the written data in a thread of the file.

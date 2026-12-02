@@ -6,6 +6,7 @@
 # SPDX-License-Identifier: MIT
 
 import contextlib
+import functools
 import gc
 import io
 import logging
@@ -39,6 +40,7 @@ from pyathena.filesystem.s3_writer import (
 )
 from pyathena.util import RetryConfig, stop_retries_on
 from tests.pyathena.util import (
+    EVENT_TIMEOUT,
     ThrottledOperation,
     call_bounded,
     forking,
@@ -773,6 +775,44 @@ class TestS3WriteSession:
             assert str(info.value) == "interrupt"
             assert session.state is S3WriteState.ABORTED
             assert session.upload is None
+
+    def test_part_interrupted_before_it_is_scheduled_frees_its_slot(self):
+        # GH-1638: an interrupt after submit_part() tracked a part and before
+        # it scheduled the part left a request that never runs in a slot of
+        # max_workers. Unless the write was aborted, which a second interrupt
+        # can stop, ready() never resolved. The interrupt is recorded as the
+        # failure of the write instead, so that ready() resolves, and the
+        # next operation, such as the commit, raises it, also when the part
+        # settled before the interrupt reached the caller.
+        class InlineExecutor:
+            # Runs each request in the submitting thread, so that a part has
+            # settled before the interrupt after its scheduling.
+            def submit_to(self, future, fn, *args, **kwargs):
+                if future.set_running_or_notify_cancel():
+                    try:
+                        future.set_result(fn(*args, **kwargs))
+                    except BaseException as e:
+                        future.set_exception(e)
+
+        def case(executor, interrupter):
+            session, requests = _make_session(executor)
+            _start(session)
+            interrupter(session.submit_part, 1, b"abcd")
+            assert session.ready().result(EVENT_TIMEOUT) is None
+            if interrupter.fired and requests.parts:
+                # The part was sent although submit_part() raised.
+                with pytest.raises(S3WriteStateError):
+                    session.commit()
+                assert requests.completed == []
+
+        with S3ThreadPool(max_workers=1) as executor:
+            assert (
+                interrupt_each_opcode(S3WriteSession._submit, functools.partial(case, executor)) > 0
+            )
+        assert (
+            interrupt_each_opcode(S3WriteSession._submit, functools.partial(case, InlineExecutor()))
+            > 0
+        )
 
     # The code whose interrupt points take the second interrupt.
     @forking

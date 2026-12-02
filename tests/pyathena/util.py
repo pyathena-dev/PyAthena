@@ -11,6 +11,7 @@ import dis
 import gc
 import inspect
 import io
+import itertools
 import os
 import re
 import signal
@@ -2551,9 +2552,14 @@ def serve_s3_keys(fs, keys):
 def store_s3_objects(fs, objects=None):
     """Store the objects of "bucket" that a filesystem writes, and serve their reads.
 
-    A PutObject stores its body; a multipart upload stores its parts in
-    the order that its completion lists them. A write with ``IfNoneMatch``
-    of a key that exists raises ``FileExistsError``. The requests may come
+    A PutObject stores its body; a multipart upload stores its parts, also
+    those that a part copy copies from an object of the bucket, in the order
+    that its completion lists them. Each upload has an ID of its own; an
+    aborted upload drops its parts, and a request of an aborted, completed,
+    or unknown upload, or of another key, raises ``NoSuchUpload``, as S3
+    does. A
+    write with ``IfNoneMatch`` of a key that exists raises
+    ``FileExistsError``. The requests may come
     from several threads at once. They are answered as the core sends them
     to the client, with the request_kwargs of the core that sends them (see
     :func:`answer_s3_requests`).
@@ -2567,14 +2573,22 @@ def store_s3_objects(fs, objects=None):
         of the requests.
     """
     objects = dict(objects or {})
+    # The key of each upload ID, the parts by upload ID and part number, and
+    # the aborted or completed upload IDs.
+    upload_keys: dict[str, str] = {}
     parts: dict[tuple[str, int], bytes] = {}
+    ended: set[str] = set()
+    uploads = itertools.count(1)
     requests: list[str] = []
     lock = threading.Lock()
 
     def answer(name, request):
         key = request.get("Key")
+        upload_id = request.get("UploadId")
         with lock:
             requests.append(name)
+            if upload_id is not None and (upload_id in ended or upload_keys.get(upload_id) != key):
+                raise ClientError({"Error": {"Code": "NoSuchUpload", "Message": key}}, name)
             if name in {"put_object", "complete_multipart_upload"} and (
                 request.get("IfNoneMatch") == "*" and key in objects
             ):
@@ -2583,13 +2597,28 @@ def store_s3_objects(fs, objects=None):
             if name == "put_object":
                 objects[key] = bytes(request.get("Body") or b"")
             elif name == "create_multipart_upload":
-                return {"Bucket": "bucket", "Key": key, "UploadId": "uploadid"}
+                upload_id = f"uploadid{next(uploads)}"
+                upload_keys[upload_id] = key
+                return {"Bucket": "bucket", "Key": key, "UploadId": upload_id}
+            elif name == "abort_multipart_upload":
+                ended.add(upload_id)
+                for part in [part for part in parts if part[0] == upload_id]:
+                    del parts[part]
+                return {}
             elif name == "upload_part":
-                parts[(key, request["PartNumber"])] = bytes(request["Body"])
+                parts[(upload_id, request["PartNumber"])] = bytes(request["Body"])
                 return {"ETag": f'"{request["PartNumber"]}"'}
+            elif name == "upload_part_copy":
+                data = objects[request["CopySource"]["Key"]]
+                if "CopySourceRange" in request:
+                    start, _, end = request["CopySourceRange"].removeprefix("bytes=").partition("-")
+                    data = data[int(start) : int(end) + 1]
+                parts[(upload_id, request["PartNumber"])] = data
+                return {"CopyPartResult": {"ETag": f'"{request["PartNumber"]}"'}}
             elif name == "complete_multipart_upload":
                 numbers = [p["PartNumber"] for p in request["MultipartUpload"]["Parts"]]
-                objects[key] = b"".join(parts[(key, number)] for number in numbers)
+                objects[key] = b"".join(parts[(upload_id, number)] for number in numbers)
+                ended.add(upload_id)
                 return {"Bucket": "bucket", "Key": key, "ETag": '"e"'}
             elif name in {"head_object", "get_object"}:
                 if key not in objects:
