@@ -852,7 +852,7 @@ with `protocol = ("myfs",)`, the methods accept `myfs://YOUR_S3_BUCKET/key`,
 `AioS3FileSystem` reads them with its protocols before its internal `S3FileSystem`
 receives them.
 
-Each method checks the paths that it is given before its first request: `isfile()`
+The methods that read a path as an S3 path check it before their first request: `isfile()`
 raises `ValueError` for a path that is not an S3 path, and only an `OSError` of its
 lookup, such as a missing object, returns `False`; `cat_ranges()` raises the
 `ValueError` of an invalid path also with `on_error="return"`; and `copy()`, `mv()`,
@@ -921,7 +921,8 @@ key, so `s3://YOUR_S3_BUCKET/a/x.gz?versionId=v1` is read as gzip.
 
 ### Trailing slashes
 
-What a trailing slash names depends on the method:
+What a trailing slash of a path string names depends on the method; an `S3Path` is read
+as described under Keys that look like version paths:
 
 | Methods | `s3://YOUR_S3_BUCKET/dir/` | `s3://YOUR_S3_BUCKET//` |
 | --- | --- | --- |
