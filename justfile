@@ -5,6 +5,12 @@
 #
 # SPDX-License-Identifier: MIT
 
+# Pass recipe arguments to the shell as positional arguments ($1, "$@").
+# This setting and test's lone star parameter keep the justfile readable by
+# just releases before 1.29.0, which lack the [positional-arguments] attribute,
+# and before 1.40.0, which reject a star parameter after a defaulted one.
+set positional-arguments
+
 RUFF_VERSION := "0.14.14"
 TOX_VERSION := "4.34.1"
 # Rerun a test once when Athena fails a query with a service-side error (#804).
@@ -35,9 +41,23 @@ lint: license-headers
 license-headers:
     uv run python scripts/check_license_headers.py
 
-# Run tests: just test (pyathena|offline|sqla|sqla-async)
-test target="help":
-    @just _test-{{ if target =~ "^-" { "help" } else { target } }}
+# Run tests: just test (pyathena|offline|offline-sqla SERIES|VERSION|sqla|sqla-async)
+test *args:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    target="${1-help}"
+    if [[ "$target" == -* ]]; then target=help; fi
+    if (( $# > 0 )); then shift; fi
+    # The nested just would run arguments that the target does not take as
+    # more recipes. offline-sqla takes a series or version; the others none.
+    if [[ "$target" == offline-sqla ]]; then takes=1; else takes=0; fi
+    if (( $# > takes )); then
+      echo "error: unexpected arguments after \`just test $target\`: ${*:takes+1}" >&2
+      exit 1
+    fi
+    # Bash before 4.1 (macOS's /bin/bash) takes an empty "$@" as unbound under
+    # set -u; ${1+"$@"} expands to nothing there instead.
+    just "_test-$target" ${1+"$@"}
 
 _test-help:
     @echo "Usage: just test <target>"
@@ -45,21 +65,25 @@ _test-help:
     @echo "Targets:"
     @echo "  pyathena    Run the PyAthena tests, including AWS integration tests (runs lint first)"
     @echo "  offline     Run the PyAthena tests that need no AWS, with no AWS credentials"
+    @echo "  offline-sqla SERIES|VERSION"
+    @echo "              Run the SQLAlchemy tests that need no AWS and collect the compliance"
+    @echo "              suites on the latest release of a series, such as 2.0, or a version"
     @echo "  sqla        Run SQLAlchemy dialect tests"
     @echo "  sqla-async  Run SQLAlchemy async dialect tests"
 
 _test-pyathena: lint
     uv run pytest -n 8 {{PYTEST_RERUN}} --cov pyathena --cov-report html --cov-report term tests/pyathena/
 
-# Sync the environment first, as uv run does, with the developer's settings.
-# Then unset every AWS and fsspec setting and HTTP_PROXY, HTTPS_PROXY, and
-# ALL_PROXY in either case, set NO_PROXY and no_proxy to '*', and give the four
-# settings that tests/__init__.py requires placeholder values. A request
-# made by accident carries credentials that no account accepts, and the clients
-# that read AWS_ENDPOINT_URL send it to a reserved name that does not resolve
-# (RFC 6761), with AWS_MAX_ATTEMPTS=1 and POLARS_CLOUD_MAX_RETRIES=0. uv must not
-# load a .env file back.
-_test-offline:
+# Run a command with no AWS settings, for the tests that need no AWS. Sync the
+# environment first, as uv run does, with the developer's settings. Then unset
+# every AWS and fsspec setting and HTTP_PROXY, HTTPS_PROXY, and ALL_PROXY in
+# either case, set NO_PROXY and no_proxy to '*', and give the four settings that
+# tests/__init__.py requires placeholder values. A request made by accident
+# carries credentials that no account accepts, and the clients that read
+# AWS_ENDPOINT_URL send it to a reserved name that does not resolve (RFC 6761),
+# with AWS_MAX_ATTEMPTS=1 and POLARS_CLOUD_MAX_RETRIES=0. uv must not load a
+# .env file back.
+_offline *command:
     #!/usr/bin/env bash
     set -euo pipefail
     uv run --no-env-file true
@@ -73,7 +97,36 @@ _test-offline:
     export AWS_CONFIG_FILE=/dev/null AWS_SHARED_CREDENTIALS_FILE=/dev/null BOTO_CONFIG=/dev/null
     export AWS_EC2_METADATA_DISABLED=true FSSPEC_CONFIG_DIR=/dev/null
     export AWS_ENDPOINT_URL=https://offline.invalid AWS_MAX_ATTEMPTS=1 POLARS_CLOUD_MAX_RETRIES=0
-    uv run --no-sync --no-env-file pytest -n auto -p no:rerunfailures -m "not aws" tests/pyathena/
+    "$@"
+
+_test-offline:
+    @just _offline uv run --no-sync --no-env-file pytest -n auto -p no:rerunfailures -m "not aws" tests/pyathena/
+
+# The SQLAlchemy tests that need no AWS, and the collection of the compliance
+# suites (which imports them without contacting AWS), on another SQLAlchemy:
+# a series such as 2.0 runs its latest release that the extras allow, resolved
+# by uv, and any other value is a version. The packages are resolved and cached
+# before _offline removes the proxy settings, and the runs inside it use that
+# cache only (--offline), so the recipe needs uv's cache.
+_test-offline-sqla version:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    if [[ "$1" =~ ^([0-9]+)\.([0-9]+)$ ]]; then
+      series="sqlalchemy>=$1,<${BASH_REMATCH[1]}.$((BASH_REMATCH[2] + 1))"
+      version=$(uv pip compile pyproject.toml --extra sqlalchemy --extra aiosqlalchemy \
+        --constraint <(echo "$series") --resolution highest \
+        --no-deps --no-header --no-annotate --quiet \
+        | sed -n 's/^sqlalchemy==//p')
+    else
+      version="$1"
+    fi
+    with="sqlalchemy[asyncio]==$version"
+    echo "SQLAlchemy $version"
+    uv run --no-env-file --with "$with" true
+    run=(uv run --offline --no-sync --no-env-file --with "$with")
+    just _offline "${run[@]}" pytest -n auto -p no:rerunfailures -m "not aws" tests/pyathena/sqlalchemy/ tests/pyathena/aio/sqlalchemy/
+    just _offline "${run[@]}" pytest -n 0 -p no:rerunfailures --collect-only -qq tests/sqlalchemy/
+    just _offline "${run[@]}" pytest -n 0 -p no:rerunfailures --collect-only -qq tests/sqlalchemy/ --dburi async
 
 _test-sqla:
     uv run pytest -n 8 {{PYTEST_RERUN}} --cov pyathena --cov-report html --cov-report term tests/sqlalchemy/
