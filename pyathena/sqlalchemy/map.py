@@ -15,7 +15,12 @@ from typing import Any
 from sqlalchemy.sql import sqltypes
 from sqlalchemy.sql.type_api import TypeEngine
 
-from pyathena.sqlalchemy.array import AthenaArray, _CompositeValueType, _DecodeType
+from pyathena.sqlalchemy.array import (
+    AthenaArray,
+    _ArrayTypeInspector,
+    _CompositeValueType,
+    _DecodeType,
+)
 from pyathena.sqlalchemy.util import COMPARISON_OPERATOR_CLASSES
 from pyathena.util import override
 
@@ -74,6 +79,14 @@ class AthenaMap(_CompositeValueType, TypeEngine[dict[str, Any]]):
         else:
             # Assume it's a SQLAlchemy type class and instantiate it
             self.value_type = value_type()
+
+    @property
+    @override
+    def _static_cache_key(self):
+        return (
+            super()._static_cache_key,
+            _ArrayTypeInspector.element_variant_keys(self._element_types()),
+        )
 
     @override
     def _element_types(self) -> list[TypeEngine[Any]]:
