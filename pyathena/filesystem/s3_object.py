@@ -1716,8 +1716,7 @@ class S3MultipartUpload(_S3Response):
             ListMultipartUploads.
         version_id: The ``VersionId`` of the object being uploaded, which S3
             returns when the bucket has versioning enabled, except for
-            directory buckets, and botocore reads since 1.44.5; None when the
-            response has none.
+            directory buckets; None when the response has none.
 
     Note:
         Used internally by S3FileSystem for large file upload operations,
@@ -1820,8 +1819,7 @@ class S3MultipartUploadPart(_S3Response):
         request_charged: The ``RequestCharged`` field of the response.
         version_id: The ``VersionId`` of the object being uploaded, which S3
             returns when the bucket has versioning enabled, except for
-            directory buckets, and botocore reads since 1.44.5; None when the
-            response has none.
+            directory buckets; None when the response has none.
 
     Note:
         Parts must be at least 5MB except for the last part. Used internally

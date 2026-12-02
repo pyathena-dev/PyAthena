@@ -31,6 +31,7 @@ test = ["pytest>=8", "pytest-asyncio>=1", "mypy", "types-psutil", "cfn-lint>=1"]
 polars1 = ["polars>=1.39.0,<2"]
 polars2 = ["polars>=2,<3"]
 # The filesystem suite's s3fs API; aiobotocore pins botocore, so the group resolves apart.
+# The root pyproject.toml lifts the pin of aiobotocore 3.10.0 (dependency-metadata).
 s3fs = ["s3fs>=2026.9.0"]
 # The filesystem and objects suites alone, without the DataFrame backends, for the
 # interpreters that lack their wheels, such as free-threaded builds; synced with
