@@ -922,7 +922,9 @@ class TestS3Core:
             "list_multipart_uploads",
             {
                 "Bucket": "bucket",
-                "Uploads": [{"Key": "a", "UploadId": "u1", "Initiated": MODIFIED}],
+                "Uploads": [
+                    {"Key": "a", "UploadId": "u1", "Initiated": MODIFIED, "VersionId": "v1"}
+                ],
                 "IsTruncated": True,
                 "NextKeyMarker": "a",
                 "NextUploadIdMarker": "u1",
@@ -952,9 +954,15 @@ class TestS3Core:
             "a",
             "u1",
         )
-        assert [(u.bucket, u.key, u.upload_id, u.initiated) for p in pages for u in p.uploads] == [
-            ("bucket", "a", "u1", MODIFIED),
-            ("bucket", "b", "u2", None),
+        # GH-1660: each upload keeps the VersionId of its own entry, and None
+        # without one.
+        assert [
+            (u.bucket, u.key, u.upload_id, u.initiated, u.version_id)
+            for p in pages
+            for u in p.uploads
+        ] == [
+            ("bucket", "a", "u1", MODIFIED, "v1"),
+            ("bucket", "b", "u2", None, None),
         ]
 
     @pytest.mark.parametrize("prefix", ["", "dir/"])
@@ -1337,7 +1345,7 @@ class TestS3Core:
         core, stubber = _make_core()
         stubber.add_response(
             "upload_part_copy",
-            {"CopyPartResult": {"ETag": '"p2"'}},
+            {"CopyPartResult": {"ETag": '"p2"'}, "VersionId": "dst-v"},
             {
                 "Bucket": "bucket",
                 "Key": "dst",
@@ -1374,8 +1382,10 @@ class TestS3Core:
                 S3Path("bucket", "dst"),
             )
         stubber.assert_no_pending_responses()
-        assert (part.part_number, part.etag) == (2, '"p2"')
-        assert (whole.part_number, whole.etag) == (1, '"p1"')
+        # GH-1660: the VersionId of the destination is outside CopyPartResult;
+        # a part without one has None.
+        assert (part.part_number, part.etag, part.version_id) == (2, '"p2"', "dst-v")
+        assert (whole.part_number, whole.etag, whole.version_id) == (1, '"p1"', None)
 
     def test_complete_multipart_upload(self):
         core, stubber = _make_core()

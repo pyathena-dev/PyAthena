@@ -627,12 +627,10 @@ class TestS3MultipartUploadPart:
                 "SSECustomerKeyMD5": "test_sse_customer_key_md5",
                 "SSEKMSKeyId": "test_sse_kms_key_id",
                 "BucketKeyEnabled": False,
-                "VersionId": "test_version_id",
             },
         )
         assert actual.part_number == 1
         assert actual.copy_source_version_id == "test_copy_source_version_id"
-        assert actual.version_id == "test_version_id"
         assert actual.server_side_encryption == "AES256"
         assert actual.etag == "test_etag"
         assert actual.checksum_crc32 == "test_checksum_crc32"
