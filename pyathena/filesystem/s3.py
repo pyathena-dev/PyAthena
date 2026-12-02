@@ -6656,8 +6656,8 @@ class S3File(AbstractBufferedFile):
         thread, such as that of a ``TextIOWrapper``, the file is closed in a
         new thread once the collection has ended (see :meth:`__del__`), or
         once a later close, commit, or discard in another thread starts it
-        (see :meth:`_wait_for_close_or_start`), and this returns before
-        that. A close during a collection that interrupted a flush, commit,
+        (see :meth:`_wait_for_close_or_start`), and this returns without
+        waiting for it. A close during a collection that interrupted a flush, commit,
         or discard of the file in this thread is left to that operation, and
         one of a closed file does nothing then. A close handed over to
         another thread is waited for, except during a collection or in a
@@ -6792,7 +6792,8 @@ class S3File(AbstractBufferedFile):
         closes it. If the buffer is already closed, the data is incomplete,
         so the write is discarded instead of committed. During a collection,
         the thread starts once the collection has ended, so that the other
-        finalizers of the collection can still write to the file. The close
+        finalizers of the collection can still write to the file, unless a
+        waiter in another thread starts it first. The close
         is registered before the buffer is copied, with the attempts that
         claim it, so that a waiter can start a close that an interrupt kept
         from being started (see :meth:`_start_unclaimed_close`).
@@ -6800,9 +6801,12 @@ class S3File(AbstractBufferedFile):
         if getattr(self, "_close_claims", None) is not None:
             return
         # Built first, so that the state below is set without an interrupt
-        # point in between.
+        # point in between; a close that a collection in the construction
+        # handed over meanwhile is the one.
         closed_later = threading.Event()
         origin = threading.get_ident()
+        if getattr(self, "_close_claims", None) is not None:
+            return
         # The attempts to run the close, the first of which runs it (see
         # _close_collected).
         self._close_claims: list[object] = []
@@ -6876,7 +6880,8 @@ class S3File(AbstractBufferedFile):
             self._closed_later.set()
             _logger.warning(
                 f"s3://{self.bucket}/{self.key} was not closed, and no thread could be "
-                "started to close it when it was finalized; its data was not committed."
+                "started to close it when it was finalized; a later close(), commit(), "
+                "or discard() of the file closes it."
             )
 
     def _close_collected(self, complete: bool, attempt: object) -> None:
@@ -6987,9 +6992,11 @@ class S3File(AbstractBufferedFile):
         if getattr(self, "_unstarted_close", None) is not None:
             if unsafe:
                 return False
-            unstarted, self._unstarted_close = self._unstarted_close, None
-            complete, attempt = cast(tuple[bool, object], unstarted)
+            complete, attempt = cast(tuple[bool, object], self._unstarted_close)
             self._close_collected(complete, attempt)
+            # Kept until it has run, as an interrupt on entry to the call
+            # leaves it to the next caller.
+            self._unstarted_close = None
         return True
 
     def _wait_for_close_or_start(self) -> None:

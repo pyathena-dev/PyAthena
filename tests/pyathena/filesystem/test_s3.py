@@ -15364,7 +15364,7 @@ class TestS3File:
             shutdown_bounded(fs._request_pool)
 
     @pytest.mark.parametrize("operation", ["commit", "discard", "force_flush"])
-    @pytest.mark.parametrize("during", ["write", "commit"])
+    @pytest.mark.parametrize("during", ["write", "commit_close", "commit_flush"])
     def test_collected_end_of_write_during_operation_is_refused(self, operation, during):
         # GH-1638: a finalizer that commits, discards, or force-flushes the
         # file during a collection that interrupted a flush of a write, or a
@@ -15412,24 +15412,40 @@ class TestS3File:
                 gc.collect()
             close(file)
 
+        close_later = S3File._close_later
+        handed_over = []
+
+        def record_close_later(file):
+            handed_over.append(file)
+            close_later(file)
+
         gc.disable()
         try:
             file = S3File(fs, "s3://bucket/key", "wb", block_size=block_size, autocommit=False)
             file.write(b"x" * block_size)
             Ender(file)
-            if during == "write":
-                with mock.patch.object(S3WriteSession, "submit_part", collect_and_submit_part):
-                    file.write(b"y" * block_size)
-                file.write(b"z" * 3)
-                file.commit()
-            else:
-                file.write(b"y" * 3)
-                with mock.patch.object(S3File, "close", collect_and_close):
+            with mock.patch.object(S3File, "_close_later", record_close_later):
+                if during == "write":
+                    with mock.patch.object(S3WriteSession, "submit_part", collect_and_submit_part):
+                        file.write(b"y" * block_size)
+                    file.write(b"z" * 3)
                     file.commit()
+                elif during == "commit_close":
+                    file.write(b"y" * 3)
+                    with mock.patch.object(S3File, "close", collect_and_close):
+                        file.commit()
+                else:
+                    # The final flush of the commit submits part 2, once
+                    # fsspec has marked the flush forced.
+                    file.write(b"y" * 3)
+                    with mock.patch.object(S3WriteSession, "submit_part", collect_and_submit_part):
+                        file.commit()
         finally:
             gc.enable()
             fs.close()
         assert len(refused) == 1
+        # Refused before the nested operation handed the close over.
+        assert not handed_over
         tail = b"y" * block_size + b"z" * 3 if during == "write" else b"y" * 3
         assert objects["key"] == b"x" * block_size + tail
 
@@ -15505,6 +15521,74 @@ class TestS3File:
         assert objects["key"] == b"data"
 
     @pytest.mark.usefixtures("handed_over_closes_end")
+    @pytest.mark.usefixtures("handed_over_closes_end")
+    def test_unstarted_close_interrupted_on_entry_stays_pending(self):
+        # GH-1638: a close() that ran a handed-over close for which no
+        # thread could be started dropped that close before it ran it, so
+        # that an interrupt on entry to the run left the file open with no
+        # close to run, and a finalizer's commit() completed the upload
+        # without the final flush. The close stays pending until it has run,
+        # so that the finalizer's commit raises.
+        fs = self._make_append_fs(b"")
+        close_collected = S3File._close_collected
+        interrupted = []
+
+        def interrupted_once(file, complete, attempt):
+            if not interrupted:
+                interrupted.append(file)
+                raise KeyboardInterrupt
+            close_collected(file, complete, attempt)
+
+        class Closer:
+            def __init__(self, file):
+                self.file = file
+                self.cycle = self
+
+            def __del__(self):
+                # Hands the close over.
+                self.file.close()
+
+        refused = []
+
+        class Committer:
+            def __init__(self, file):
+                self.file = file
+                self.cycle = self
+
+            def __del__(self):
+                try:
+                    self.file.commit()
+                except RuntimeError as e:
+                    refused.append(e)
+
+        gc.disable()
+        try:
+            with mock.patch.object(
+                _thread,
+                "start_new_thread",
+                self._start_new_thread_unless_closing(_thread.start_new_thread),
+            ):
+                f = S3File(fs, "s3://bucket/key.txt", mode="wb", block_size=4, autocommit=False)
+                f.write(b"abcde")
+                f.write(b"fg")
+                Closer(f)
+                gc.collect()
+            with (
+                mock.patch.object(S3File, "_close_collected", interrupted_once),
+                pytest.raises(KeyboardInterrupt),
+            ):
+                f.close()
+            assert not f.closed
+            Committer(f)
+            gc.collect()
+            assert len(refused) == 1
+            fs.core.complete_multipart_upload.assert_not_called()
+            f.commit()
+        finally:
+            gc.enable()
+            shutdown_bounded(fs._request_pool)
+        assert self._uploaded_object(fs, b"") == b"abcdefg"
+
     def test_close_handed_over_whose_failed_start_started_runs_once(self):
         # GH-1638: a start of the thread of a handed-over close that raised
         # although the thread started, such as a MemoryError after the
