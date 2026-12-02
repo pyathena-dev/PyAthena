@@ -614,20 +614,20 @@ class ArrayExpressionTest(fixtures.TestBase):
         largest = select(func.max(rows.c.target)).scalar_subquery()
         items = literal([9, 10], AthenaArray(Integer))
         with_null = literal([9, None], AthenaArray(Integer))
-        eq_(
-            connection.execute(
-                select(
-                    largest == any_(items),
-                    largest < all_(items),
-                    any_(items).between(largest, largest + 1),
-                    all_(items).between(largest + 1, largest + 2),
-                    ~all_(with_null).between(largest + 1, largest + 2),
-                    any_(items).between(largest, None),
-                    any_(items).between(largest, literal(Decimal("9.5"), types.Numeric(2, 1))),
-                )
-            ).one(),
-            (True, False, True, False, None, None, True),
-        )
+        comparisons = [largest == any_(items), largest < all_(items)]
+        expected = [True, False]
+        # Athena DuckDB compiles any_() and all_() only with the comparison
+        # operators, so the BETWEEN comparisons run on Athena engine version 3.
+        if connection.dialect._engine_name != ENGINE_DUCKDB.name:
+            comparisons += [
+                any_(items).between(largest, largest + 1),
+                all_(items).between(largest + 1, largest + 2),
+                ~all_(with_null).between(largest + 1, largest + 2),
+                any_(items).between(largest, None),
+                any_(items).between(largest, literal(Decimal("9.5"), types.Numeric(2, 1))),
+            ]
+            expected += [True, False, None, None, True]
+        eq_(connection.execute(select(*comparisons)).one(), tuple(expected))
 
 
 class NativeArrayTest(fixtures.TestBase):

@@ -2454,6 +2454,17 @@ class TestAthenaDuckDBStatementCompiler:
             "CASE WHEN (items) IS NULL THEN NULL ELSE 2 < ALL ((items)) END"
         )
 
+    @pytest.mark.parametrize("decorated_side", ["left", "right"])
+    def test_decimal_division_reads_type_decorators(self, decorated_side):
+        # A TypeDecorator divides as its impl type, on either side, so the quotient
+        # is cast to the decimal type that Athena engine version 3 gives it.
+        decimal = Numeric(10, 2)
+        wrapped = decorated(decimal)
+        left, right = (wrapped, Integer()) if decorated_side == "left" else (Integer(), wrapped)
+        assert _duckdb_sql(column("a", left) / column("b", right)) == (
+            "CAST(a / b AS DECIMAL(12, 2))"
+        )
+
     def test_floor_division_resolves_variants(self):
         # DuckDB's // divides DOUBLE values without flooring them.
         type_ = Integer().with_variant(types.Double(), "awsathena")

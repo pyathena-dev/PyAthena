@@ -2515,8 +2515,9 @@ class AthenaDuckDBStatementCompiler(AthenaStatementCompiler):
     @override
     def visit_truediv_binary(self, binary, operator, **kw):
         sql = super().visit_truediv_binary(binary, operator, **kw)
-        left_type = binary.left.type
-        right_type = binary.right.type
+        # Classified as the base compiler classifies them, a TypeDecorator by its impl.
+        left_type = self._division_operand_type(binary.left)
+        right_type = self._division_operand_type(binary.right)
         if isinstance(left_type, types.Float) or isinstance(right_type, types.Float):
             return sql
         if isinstance(left_type, types.Numeric) or isinstance(right_type, types.Numeric):

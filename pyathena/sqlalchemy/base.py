@@ -1099,7 +1099,8 @@ class AthenaDialect(DefaultDialect):
             NotImplementedError: If Glue does not hold the catalog.
             OperationalError: If the Glue request fails otherwise.
         """
-        catalog = self._cursor_option(raw_connection, "catalog_name")
+        # Without a catalog, the view is read from AwsDataCatalog, as other lookups are.
+        catalog = self._cursor_option(raw_connection, "catalog_name") or "AwsDataCatalog"
         if not GlueMetadataClient.supports(catalog):
             raise NotImplementedError(
                 f"View definitions are read from AWS Glue, which does not hold {catalog!r}."

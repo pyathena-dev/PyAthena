@@ -284,6 +284,27 @@ class TestAthenaDialect:
                 insp.get_view_definition("denied", schema="analytics")
             stubber.assert_no_pending_responses()
 
+    @pytest.mark.parametrize("catalog_name", [None, ""])
+    def test_duckdb_view_definition_without_catalog(self, catalog_name):
+        # Without a catalog, the view is read from AwsDataCatalog, as tables are.
+        conn = Connection(
+            region_name="us-west-2",
+            s3_staging_dir="s3://bucket/path/",
+            aws_access_key_id="access_key",
+            aws_secret_access_key="secret_key",
+            catalog_name=catalog_name,
+            engine_version=ATHENA_DUCKDB,
+        )
+        with Stubber(conn._glue.client) as stubber:
+            stubber.add_response(
+                "get_table",
+                self._glue_table("events_v", "VIRTUAL_VIEW", ViewOriginalText="SELECT 1 AS x"),
+                {"DatabaseName": "analytics", "Name": "events_v"},
+            )
+            insp = sqlalchemy.inspect(self._engine(conn))
+            assert insp.get_view_definition("Events_V", schema="analytics") == "SELECT 1 AS x"
+            stubber.assert_no_pending_responses()
+
     def test_duckdb_view_definition_glue_unreachable(self, monkeypatch):
         conn = Connection(
             region_name="us-west-2",
