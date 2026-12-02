@@ -411,36 +411,44 @@ def test_map_subclass_arguments_are_part_of_cache_key():
 
 
 @pytest.mark.parametrize(
-    ("column_type", "value", "expected"),
+    ("column_type", "value", "expected", "expected_inline"),
     [
-        (AthenaMap(String, types.Numeric()), None, "null"),
-        (AthenaStruct(("n", types.Numeric()), ("tag", String)), None, "null"),
+        (AthenaMap(String, types.Numeric()), None, "null", "null"),
+        (AthenaStruct(("n", types.Numeric()), ("tag", String)), None, "null", "null"),
         (
             AthenaStruct(("x", AthenaMap(String, AthenaArray(types.Numeric())))),
             None,
+            "null",
             "null",
         ),
         (
             AthenaStruct(("n", types.Numeric()), ("tag", String)),
             (Decimal("1.5"), "x"),
             "ROW(DECIMAL '1.5', 'x')",
+            # 4.x renders an inline Decimal as SQLAlchemy does (GH-1483 is master only).
+            "ROW(1.5, 'x')",
         ),
         (
             AthenaMap(String, types.Numeric()),
             {"a": Decimal("1.5")},
             "MAP(ARRAY['a'], ARRAY[DECIMAL '1.5'])",
+            "MAP(ARRAY['a'], ARRAY[1.5])",
         ),
     ],
     ids=["map-null", "row-null", "nested-null", "row-tuple", "map-dict"],
 )
 @pytest.mark.parametrize("bound", [True, False])
-def test_imprecise_decimal_map_and_row_values_are_not_cast(column_type, value, expected, bound):
+def test_imprecise_decimal_map_and_row_values_are_not_cast(
+    column_type, value, expected, expected_inline, bound
+):
     statement = insert(Table("t", MetaData(), Column("c", column_type))).values(c=value)
-    sql = (
-        executed_sql(statement)
-        if bound
-        else str(statement.compile(dialect=AthenaDialect(), compile_kwargs={"literal_binds": True}))
-    )
+    if bound:
+        sql = executed_sql(statement)
+    else:
+        sql = str(
+            statement.compile(dialect=AthenaDialect(), compile_kwargs={"literal_binds": True})
+        )
+        expected = expected_inline
     assert sql.replace("NULL", "null") == f"INSERT INTO t (c) VALUES ({expected})"
 
 
