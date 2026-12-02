@@ -4827,7 +4827,7 @@ class TestS3FileSystem:
         assert (requests, sorted(store), [f.name for f in local.iterdir()]) == ([], before, ["src"])
 
     @pytest.mark.parametrize(
-        ("call", "removed", "added"),
+        ("call", "removed", "written"),
         [
             # A caller's S3Path names the object of its key as written: the
             # folder marker "dir/", not the object "dir" that the path string
@@ -4836,25 +4836,30 @@ class TestS3FileSystem:
             pytest.param(
                 lambda fs, p, local: fs.copy(p("dir/"), "s3://bucket/dst"),
                 set(),
-                {"dst"},
+                {("copy_object", "dst", "dir/")},
                 id="copy",
             ),
             pytest.param(
                 lambda fs, p, local: fs.mv(p("dir/"), "s3://bucket/dst"),
                 {"dir/"},
-                {"dst"},
+                {("copy_object", "dst", "dir/")},
                 id="mv",
             ),
-            pytest.param(lambda fs, p, local: fs.pipe(p("dir/"), b"x"), set(), set(), id="pipe"),
+            pytest.param(
+                lambda fs, p, local: fs.pipe(p("dir/"), b"x"),
+                set(),
+                {("put_object", "dir/", None)},
+                id="pipe",
+            ),
             pytest.param(
                 lambda fs, p, local: fs.put(str(local / "src"), p("dir/")),
                 set(),
-                set(),
+                {("put_object", "dir/", None)},
                 id="put",
             ),
             # ... and its directory is that of its key without the trailing
-            # slashes, as for the path string.
-            # The object dir is no key below it.
+            # slashes, as for the path string; the object dir is no key below
+            # it.
             pytest.param(
                 lambda fs, p, local: fs.rm(p("dir/"), recursive=True),
                 {"dir/", "dir/a", "dir/b"},
@@ -4864,13 +4869,17 @@ class TestS3FileSystem:
             pytest.param(
                 lambda fs, p, local: fs.copy(p("dir/"), "s3://bucket/dst/", recursive=True),
                 set(),
-                {"dst/dir/", "dst/dir/a", "dst/dir/b"},
+                {
+                    ("copy_object", "dst/dir/", "dir/"),
+                    ("copy_object", "dst/dir/a", "dir/a"),
+                    ("copy_object", "dst/dir/b", "dir/b"),
+                },
                 id="copy-recursive",
             ),
             pytest.param(
                 lambda fs, p, local: fs.put(str(local / "src"), p("x/")),
                 set(),
-                {"x/src"},
+                {("put_object", "x/src", None)},
                 id="put-into-directory",
             ),
             # The key "/" is an object, not the bucket that the path string
@@ -4884,16 +4893,21 @@ class TestS3FileSystem:
             ),
         ],
     )
-    def test_s3path_key_as_written(self, tmp_path, call, removed, added):
+    def test_s3path_key_as_written(self, tmp_path, call, removed, written):
         # GH-1491: the batch methods took no S3Path before.
         (tmp_path / "src").write_bytes(b"a")
         fs = S3FileSystem(
             key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
         )
         keys = {"dir", "dir/", "dir/a", "dir/b", "x/y", "/"}
-        store, _ = serve_s3_keys(fs, keys)
+        store, requests = serve_s3_keys(fs, keys)
         call(fs, lambda key: S3Path("bucket", key), tmp_path)
-        assert (keys - store, store - keys) == (removed, added)
+        assert keys - store == removed
+        assert {
+            (name, r["Key"], r["CopySource"]["Key"] if name == "copy_object" else None)
+            for name, r in requests
+            if name in ("put_object", "copy_object")
+        } == written
 
     def test_s3path_listings(self, tmp_path):
         # GH-1491: the listings of an S3Path list the directory of its key
