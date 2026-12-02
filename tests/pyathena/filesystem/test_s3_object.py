@@ -546,6 +546,7 @@ class TestS3MultipartUpload:
                 "StorageClass": "STANDARD",
                 "Owner": {"DisplayName": "test_owner", "ID": "test_owner_id"},
                 "Initiator": {"DisplayName": "test_initiator", "ID": "test_initiator_id"},
+                "VersionId": "test_version_id",
             }
         )
         assert actual.abort_date == datetime(2015, 1, 1, 0, 0, 0)
@@ -570,6 +571,7 @@ class TestS3MultipartUpload:
         assert actual.initiator
         assert actual.initiator.display_name == "test_initiator"
         assert actual.initiator.id == "test_initiator_id"
+        assert actual.version_id == "test_version_id"
 
 
 class TestS3MultipartUploadPart:
@@ -589,10 +591,12 @@ class TestS3MultipartUploadPart:
                 "SSEKMSKeyId": "test_sse_kms_key_id",
                 "BucketKeyEnabled": True,
                 "RequestCharged": "requester",
+                "VersionId": "test_version_id",
             },
         )
         assert actual.part_number == 1
         assert actual.copy_source_version_id is None
+        assert actual.version_id == "test_version_id"
         assert actual.server_side_encryption == "AES256"
         assert actual.etag == "test_etag"
         assert actual.checksum_crc32 == "test_checksum_crc32"
@@ -623,10 +627,12 @@ class TestS3MultipartUploadPart:
                 "SSECustomerKeyMD5": "test_sse_customer_key_md5",
                 "SSEKMSKeyId": "test_sse_kms_key_id",
                 "BucketKeyEnabled": False,
+                "VersionId": "test_version_id",
             },
         )
         assert actual.part_number == 1
         assert actual.copy_source_version_id == "test_copy_source_version_id"
+        assert actual.version_id == "test_version_id"
         assert actual.server_side_encryption == "AES256"
         assert actual.etag == "test_etag"
         assert actual.checksum_crc32 == "test_checksum_crc32"
@@ -871,7 +877,21 @@ def test_checksums(model, result_key):
         # The path holds the key and the version ID of these entries.
         (S3DeletedObject, _output_members("DeleteObjects", "Deleted"), {"Key", "VersionId"}),
         (S3DeleteError, _output_members("DeleteObjects", "Errors"), {"Key", "VersionId"}),
-        (S3MultipartUpload, _output_members("ListMultipartUploads", "Uploads"), set()),
+        (
+            S3MultipartUpload,
+            _output_members("CreateMultipartUpload")
+            | _output_members("ListMultipartUploads", "Uploads"),
+            set(),
+        ),
+        # The ETag, LastModified and checksums of a copied part are in
+        # CopyPartResult.
+        (
+            S3MultipartUploadPart,
+            _output_members("UploadPart")
+            | _output_members("UploadPartCopy")
+            | _output_members("UploadPartCopy", "CopyPartResult"),
+            {"CopyPartResult"},
+        ),
         (S3RestoreStatus, _output_members("ListObjectsV2", "Contents", "RestoreStatus"), set()),
         # The pages and the result of DeleteObjects omit the echoes of their
         # requests; the bucket is given to their constructors.
@@ -1025,6 +1045,8 @@ def test_models_read_the_response_fields(build, expected):
         (S3PutObject, ({"Size": 4},), "size"),
         (S3DeleteObject, ({"RequestCharged": "requester"},), "request_charged"),
         (S3ObjectVersion, ("b", False, {"Key": "k"}), "restore_status"),
+        (S3MultipartUpload, ({"VersionId": "v"},), "version_id"),
+        (S3MultipartUploadPart, (1, {"VersionId": "v"}), "version_id"),
     ],
 )
 def test_pickle_without_added_field(model, args, added):
