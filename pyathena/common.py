@@ -464,8 +464,9 @@ class BaseCursor(metaclass=ABCMeta):
 
         Raises:
             ProgrammingError: If the result fetcher is unknown, the cursor's result set
-                does not read it, it is ``"GetQueryResults"`` for a query wrapped in
-                ``UNLOAD``, or it is ``"GetQueryResultStream"`` without pyarrow.
+                does not read it, it is ``"GetQueryResults"`` or
+                ``"GetQueryResultStream"`` for a query wrapped in ``UNLOAD``, or it is
+                ``"GetQueryResultStream"`` without a supported pyarrow.
         """
         result_fetcher = self._get_result_fetcher(options)
         check_result_fetcher(

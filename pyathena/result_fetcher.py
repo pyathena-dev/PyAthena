@@ -181,8 +181,6 @@ def _result_stream_error(
 ) -> str | None:
     """Tell why ``"GetQueryResultStream"`` cannot serve a succeeded query, if it cannot.
 
-    The botocore operation is checked by the callers.
-
     Args:
         query_execution: The succeeded query execution.
         engine: The connection's profile of the engine that ran the query; None for
