@@ -9,6 +9,7 @@ import re
 import weakref
 from collections.abc import Callable, Mapping, MutableMapping
 from dataclasses import dataclass
+from decimal import Decimal
 from re import Pattern
 from typing import (
     TYPE_CHECKING,
@@ -35,7 +36,12 @@ from pyathena.connection import Connection as AthenaConnection
 from pyathena.cursor import Cursor
 from pyathena.engine import ENGINE_DUCKDB, ENGINE_VERSION_3, get_engine_profile
 from pyathena.error import OperationalError
-from pyathena.formatter import trino_quoted_identifier, trino_string_literal
+from pyathena.formatter import (
+    decimal_literal,
+    duckdb_decimal_literal,
+    trino_quoted_identifier,
+    trino_string_literal,
+)
 from pyathena.glue import GlueMetadataClient
 from pyathena.sqlalchemy.compiler import (
     AthenaDDLCompiler,
@@ -192,6 +198,7 @@ class _EngineSyntax:
             Glue instead of with ``SHOW CREATE VIEW``.
         json_parse_function: The function that makes a JSON value of JSON text,
             for the JSON elements of ARRAY parameters and literals.
+        decimal_literal: The function that renders a ``Decimal`` inline.
     """
 
     statement_compiler: type[SQLCompiler]
@@ -203,6 +210,7 @@ class _EngineSyntax:
     information_schema_columns: str
     view_definitions_from_glue: bool
     json_parse_function: Literal["JSON_PARSE", "json"]
+    decimal_literal: Callable[[Decimal], str]
 
 
 # The syntax of each engine, keyed by the name of its EngineProfile.
@@ -218,6 +226,7 @@ _ENGINE_SYNTAXES: dict[str, _EngineSyntax] = {
         information_schema_columns="ordinal_position, column_name, data_type, comment, extra_info",
         view_definitions_from_glue=False,
         json_parse_function="JSON_PARSE",
+        decimal_literal=decimal_literal,
     ),
     ENGINE_DUCKDB.name: _EngineSyntax(
         statement_compiler=AthenaDuckDBStatementCompiler,
@@ -234,6 +243,8 @@ _ENGINE_SYNTAXES: dict[str, _EngineSyntax] = {
         view_definitions_from_glue=True,
         # DuckDB has no json_parse(); its json() parses JSON text.
         json_parse_function="json",
+        # DuckDB reads DECIMAL '...' as DECIMAL(18,3).
+        decimal_literal=duckdb_decimal_literal,
     ),
 }
 
