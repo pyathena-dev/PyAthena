@@ -2466,12 +2466,12 @@ class TestAthenaDuckDBStatementCompiler:
 
     @pytest.mark.parametrize(
         ("decorated_side", "expected"),
-        [("left", "DECIMAL(10, 2)"), ("right", "DECIMAL(14, 2)")],
+        [("left", "DECIMAL(10, 2)"), ("right", "DECIMAL(23, 2)")],
     )
     def test_decimal_division_reads_type_decorators(self, decorated_side, expected):
         # A TypeDecorator divides as its impl type, on either side, so the quotient
         # is cast to the decimal type that Athena engine version 3 gives it, with
-        # the INTEGER operand as DECIMAL(10, 0).
+        # the integer operand as BIGINT, DECIMAL(19, 0).
         decimal = Numeric(10, 2)
         wrapped = decorated(decimal)
         left, right = (wrapped, Integer()) if decorated_side == "left" else (Integer(), wrapped)

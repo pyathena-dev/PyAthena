@@ -60,7 +60,6 @@ from pyathena.sqlalchemy.types import (
     AthenaMap,
     AthenaStruct,
     AthenaTimestamp,
-    Tinyint,
 )
 from pyathena.sqlalchemy.util import _split_type_arguments
 from pyathena.util import override
@@ -2492,19 +2491,12 @@ class AthenaDuckDBStatementCompiler(AthenaStatementCompiler):
 
         Returns:
             The precision and scale of a DECIMAL type, 38 and 0 when it gives
-            none; those of the DECIMAL type to which Athena converts an integer
-            type, ``DECIMAL(3, 0)`` for TINYINT, ``DECIMAL(5, 0)`` for SMALLINT,
-            ``DECIMAL(19, 0)`` for BIGINT, and ``DECIMAL(10, 0)`` for another
-            integer type; or None for another type.
+            none; 19 and 0, those of BIGINT, for an integer type, since
+            SQLAlchemy types an aggregate such as ``sum()`` of integers as
+            ``Integer`` while Athena returns a BIGINT; or None for another type.
         """
         if isinstance(type_, types.Integer):
-            if isinstance(type_, Tinyint):
-                return 3, 0
-            if isinstance(type_, types.SmallInteger):
-                return 5, 0
-            if isinstance(type_, types.BigInteger):
-                return 19, 0
-            return 10, 0
+            return 19, 0
         if isinstance(type_, types.Float) or not isinstance(type_, types.Numeric):
             return None
         return 38 if type_.precision is None else type_.precision, type_.scale or 0
