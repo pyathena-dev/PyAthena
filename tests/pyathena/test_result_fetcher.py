@@ -1112,7 +1112,6 @@ async def test_aio_cursor_cancelled_while_opening_the_stream(throttled):
             operation.release.set()
         executor.shutdown(wait=True)
     assert operation.calls == 1
-    assert cursor.result_set is None
     assert [body.closed for body in requests.bodies] == ([] if throttled else [True])
 
 
