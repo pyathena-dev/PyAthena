@@ -231,9 +231,9 @@ class AthenaInterval(NativeForEmulated, sqltypes._AbstractInterval):  # type: ig
     The dialect adapts ``Interval`` to this type, so a ``timedelta`` operand,
     such as in ``column + timedelta(hours=2)``, renders as an INTERVAL with
     ``interval_literal()``, or ``duckdb_interval_literal()`` on Athena DuckDB,
-    and an interval result is returned as a ``timedelta``. Athena has no
-    interval column type: an ``Interval()`` column in DDL raises
-    ``CompileError``. ``Interval(native=False)`` keeps SQLAlchemy's emulation,
+    and an interval result is returned as a ``timedelta``. Athena engine
+    version 3 has no interval column type: an ``Interval()`` column in its DDL
+    raises ``CompileError``. ``Interval(native=False)`` keeps SQLAlchemy's emulation,
     which stores a ``timedelta`` as a TIMESTAMP after the epoch.
     """
 
@@ -346,10 +346,12 @@ class AthenaInterval(NativeForEmulated, sqltypes._AbstractInterval):  # type: ig
         ``[-]D HH:MM:SS.fff``, such as ``-0 00:00:00.001``, whose sign applies
         to the whole value. Athena DuckDB returns an INTERVAL as DuckDB writes
         it, days and a time that each have their own sign, such as
-        ``-1 day -02:00:00.000001``, ``40 days``, or ``36:00:00``.
+        ``-1 day -02:00:00.000001``, ``40 days``, or ``36:00:00``, or, through
+        the Arrow cursor, as a ``pyarrow.MonthDayNano``.
 
         Args:
-            value: The text of the interval, a ``timedelta``, or None.
+            value: The text of the interval, a ``pyarrow.MonthDayNano``, a
+                ``timedelta``, or None.
 
         Returns:
             The ``timedelta``, or None for None.
@@ -361,6 +363,11 @@ class AthenaInterval(NativeForEmulated, sqltypes._AbstractInterval):  # type: ig
         """
         if value is None or isinstance(value, timedelta):
             return value
+        if not isinstance(value, str):
+            # A pyarrow.MonthDayNano; DuckDB intervals hold whole microseconds.
+            if value.months:
+                raise ValueError(_months_message(value))
+            return timedelta(days=value.days, microseconds=value.nanoseconds // 1000)
         match = _INTERVAL_DAY_TO_SECOND.fullmatch(value)
         if match is not None:
             sign, days, hours, minutes, seconds, fraction = match.groups()
@@ -382,11 +389,23 @@ class AthenaInterval(NativeForEmulated, sqltypes._AbstractInterval):  # type: ig
             )
             return timedelta(days=int(match["days"] or 0)) + (-time if match["sign"] else time)
         if _DUCKDB_INTERVAL_MONTHS.search(value):
-            raise ValueError(
-                f"The interval {value!r} has months or years, which a timedelta cannot hold; "
-                "read it as text, such as with type_coerce(expression, String())"
-            )
+            raise ValueError(_months_message(value))
         raise ValueError(f"Invalid INTERVAL value: {value!r}")
+
+
+def _months_message(value: Any) -> str:
+    """Return the message of the error for an interval with months or years.
+
+    Args:
+        value: The interval.
+
+    Returns:
+        The message.
+    """
+    return (
+        f"The interval {value!r} has months or years, which a timedelta cannot hold; "
+        "read it as text, such as with type_coerce(expression, String())"
+    )
 
 
 def _string_quote(dialect: Dialect) -> Callable[[str], str]:

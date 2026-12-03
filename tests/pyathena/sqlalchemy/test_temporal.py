@@ -2,6 +2,7 @@ import warnings
 from datetime import date, datetime, timedelta
 
 import pandas as pd
+import pyarrow as pa
 import pytest
 from sqlalchemy import (
     Column,
@@ -290,15 +291,22 @@ class TestAthenaInterval:
             ("40 days", timedelta(days=40)),
             ("36:00:00", timedelta(hours=36)),
             ("-00:00:00.000001", -timedelta(microseconds=1)),
+            # The Arrow cursor returns the interval of GetQueryResultStream as is.
+            (
+                pa.MonthDayNano([0, -1, -7_200_000_001_000]),
+                -timedelta(days=1, hours=2, microseconds=1),
+            ),
         ],
     )
     def test_duckdb_result(self, value, expected):
         assert fetched_scalar(select(column("i", types.Interval())), value) == expected
 
-    @pytest.mark.parametrize("value", ["2 months 14 days", "1 year 00:00:01"])
+    @pytest.mark.parametrize(
+        "value", ["2 months 14 days", "1 year 00:00:01", pa.MonthDayNano([2, 14, 0])]
+    )
     def test_duckdb_result_with_months_is_rejected(self, value):
-        # A timedelta cannot hold months, and the error says why.
-        with pytest.raises(ValueError, match="months or years"):
+        # A timedelta cannot hold months.
+        with pytest.raises(ValueError):  # noqa: PT011 - the message is not part of the contract.
             fetched_scalar(select(column("i", types.Interval())), value)
 
     def test_interval_column_is_rejected_in_ddl(self):

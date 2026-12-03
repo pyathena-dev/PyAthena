@@ -1005,11 +1005,11 @@ The dialect adapts `Interval` to `AthenaInterval`.
 A `timedelta`, such as the operand of `column + timedelta(hours=2)` for a `DateTime` or `AthenaTimestamp` column, or of `column + timedelta(days=2)` for a `Date` or `AthenaDate` column, is rendered as an `INTERVAL ... DAY TO SECOND` literal with `interval_literal()`, bound or inline, and in an ARRAY.
 On Athena DuckDB, which rejects `DAY TO SECOND`, it is rendered with `duckdb_interval_literal()` instead, as days and a time with microseconds, such as `INTERVAL '-1 day -02:00:00.000001'` for `-timedelta(days=1, hours=2, microseconds=1)`, and `cast(x, Interval())` compiles to `CAST(x AS INTERVAL)`.
 An interval result, such as that of `DateTime - DateTime`, is returned as a `timedelta`.
-Athena DuckDB returns an interval as DuckDB's text, such as `29 days 23:59:59`, which is read the same way; an interval with months or years, such as the `2 months 14 days` of `age()`, has no `timedelta` equivalent and raises `ValueError`, so read it as text with `type_coerce(expression, String())`.
+Athena DuckDB returns an interval as DuckDB's text, such as `29 days 23:59:59`, or, through the Arrow cursor of `awsathena+arrow` with `GetQueryResultStream`, as a `pyarrow.MonthDayNano`, which are read the same way; an interval with months or years, such as the `2 months 14 days` of `age()`, has no `timedelta` equivalent and raises `ValueError`, so read it as text with `type_coerce(expression, String())`.
 Athena engine version 3 keeps milliseconds in a day-to-second interval, and adds only whole days to a `DATE`.
 `AthenaTimestamp - AthenaTimestamp` is typed `AthenaTimestamp`; use `type_coerce(a - b, Interval())` to receive a `timedelta`.
 
-Athena tables have no interval column type, so an `Interval()` column raises `CompileError` in DDL.
+Athena engine version 3 tables have no interval column type, so an `Interval()` column raises `CompileError` in its DDL; on Athena DuckDB, the column is `INTERVAL`, and whether a table can store it is left to Athena.
 `Interval(native=False)` keeps SQLAlchemy's emulation, which stores a `timedelta` as a `TIMESTAMP` after 1970-01-01; an existing `Interval()` column that stores such values needs `Interval(native=False)`.
 A `timedelta` compared with such a column is typed `Interval()` by SQLAlchemy and renders as an INTERVAL; bind `literal(value, column.type)` to compare it as a stored value.
 
