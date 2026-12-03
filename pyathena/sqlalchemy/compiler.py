@@ -2682,15 +2682,23 @@ class AthenaDuckDBStatementCompiler(AthenaStatementCompiler):
         ):
             return f"{left} // {right}"
         quotient = f"{left} / {right}"
-        type_scales = [self._exact_scale(binary.left.type), self._exact_scale(binary.right.type)]
-        if None in type_scales:
-            return f"FLOOR({quotient})"
         scales: list[int] = []
         bound: list[tuple[str, int | None, Callable[[Any], Any] | None]] = []
-        for operand, type_scale in zip((binary.left, binary.right), type_scales, strict=True):
-            scale = self._operand_scale(operand, type_scale, bound, **kw)
+        for operand in (binary.left, binary.right):
+            type_scale = self._exact_scale(operand.type)
+            deferred = len(bound)
+            # An untyped bound value, like one of an exact type, is read when the
+            # statement is executed.
+            if type_scale is not None or isinstance(operand.type, types.NullType):
+                scale = self._operand_scale(operand, type_scale, bound, **kw)
+            else:
+                scale = None
             if scale is not None:
                 scales.append(scale)
+            elif len(bound) == deferred:
+                # An operand without an exact scale, such as a DOUBLE, leaves the
+                # quotient a DOUBLE.
+                return f"FLOOR({quotient})"
         if bound:
             # The scale of a bound value is known when the statement is
             # executed, so both forms below are written and the scale selects one.

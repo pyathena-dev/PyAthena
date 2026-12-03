@@ -2599,12 +2599,24 @@ class TestAthenaDuckDBStatementCompiler:
             connection.execute(select(quotient))
             sql = str(select(quotient).compile(connection, compile_kwargs={"literal_binds": True}))
         ((_, operation, parameters),) = calls
-        assert f"CASE WHEN {scale} = 0 THEN" in DuckDBParameterFormatter().format(
-            operation, parameters
-        )
+        executed = DuckDBParameterFormatter().format(operation, parameters)
+        # FLOOR first for scale 0, rounding first otherwise.
+        assert f"CASE WHEN {scale} = 0 THEN CAST(FLOOR(" in executed
+        assert "ELSE FLOOR(CAST(" in executed
+        assert f"AS DECIMAL(38, {scale}))) END" in executed
         # With literal_binds, the form of the scale is written alone.
         assert "CASE" not in sql
         assert (f"AS DECIMAL(38, {scale})))" if scale else "AS DECIMAL(38, 0))") in sql
+
+    def test_untyped_bound_floor_division(self):
+        # A bindparam() without a value or type is NullType until it is executed.
+        engine, calls = recording_engine(engine_profile=ENGINE_DUCKDB)
+        with engine.connect() as connection:
+            connection.execute(
+                select(bindparam("x") // literal(Decimal("3"))), {"x": Decimal("2.9")}
+            )
+        ((_, operation, parameters),) = calls
+        assert "CASE WHEN 1 = 0 THEN" in DuckDBParameterFormatter().format(operation, parameters)
 
     def test_postcompile_quotient_keeps_the_scale_of_its_literal(self):
         # render_postcompile writes the literal_execute value into the SQL, and
