@@ -281,7 +281,10 @@ class AthenaInterval(NativeForEmulated, sqltypes._AbstractInterval):  # type: ig
         render: Callable[[timedelta], str] = interval_literal,
         qualifier: str = " DAY TO SECOND",
     ) -> str:
-        """Render a value as an Athena ``INTERVAL ... DAY TO SECOND`` literal.
+        """Render a value as an Athena INTERVAL literal.
+
+        The defaults render ``INTERVAL ... DAY TO SECOND`` for Athena engine
+        version 3.
 
         Args:
             value: A timedelta, or any other value rendered with ``str()``.
