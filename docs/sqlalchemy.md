@@ -654,6 +654,7 @@ Column types and `CAST` types use DuckDB's type syntax:
 | `AthenaStruct` | `STRUCT(name type, ...)` |
 | `AthenaMap` | `MAP(key, value)` |
 | `AthenaArray`, `ARRAY` | `item[]` |
+| `Interval` | `INTERVAL` |
 
 Whether a table can store a type is left to Athena.
 
@@ -683,6 +684,7 @@ The dialect compiles the ARRAY operations, quantifiers, and division for DuckDB;
 - **`any_()` and `all_()`** accept only `=`, `<>`, `<`, `<=`, `>`, and `>=`; another operator, such as `LIKE`, raises `CompileError`. A NULL array gives NULL, and an empty one false for `ANY` and true for `ALL`, as on Athena engine version 3. The array expression appears twice in the SQL, for the NULL check, so use deterministic expressions, as for slices.
 - **Inline `Decimal` values** of a fixed-point type are cast to their own precision and scale, such as `CAST('1.2345' AS DECIMAL(5,4))`, since Athena DuckDB reads `DECIMAL '1.2345'` as `DECIMAL(18,3)` ([Fixed-point types](#fixed-point-types)).
 - **Division.** `//` of two integers truncates toward zero, as the integer `/` of Athena engine version 3 does. A `Numeric` quotient is a `Decimal` with the scale that version 3 gives it, the larger scale of its operands, cast to `DECIMAL(38, scale)`. The scale of an operand of `/` is the one with which the SQL writes it: the scale of the `DECIMAL(38, s)` cast of a typed `literal_column()` ({ref}`sqlalchemy-division`), the scale of a bound `Decimal` value, read when the statement is executed, as version 3 reads it, and otherwise the scale of the operand's type for this dialect, such as the Athena variant of a type made with `with_variant()`, with an integer as scale 0. The compiled SQL therefore has a parameter for the scale of a quotient with a bound operand, such as `DECIMAL(38, %(pyathena_quotient_scale_1)s)`. An expression that Athena widens keeps the scale of its SQLAlchemy type: `(a * a) / a` of `Numeric(4, 2)` values has scale 2 on Athena DuckDB and scale 4 on version 3. Athena DuckDB computes the quotient as a `DOUBLE`, so it can differ from version 3 beyond about 15 significant digits and in rounding: the quotient of the `Numeric(10, 2)` values 0.29 and 2 is 0.15 on version 3 and 0.14 on Athena DuckDB. A floor division of decimals rounds the quotient to the larger scale of its operands, the scale of a bound `Decimal` value or otherwise of the operand's type, before `FLOOR`, or takes `FLOOR` first when that scale is 0, so `3 // 2` in `DECIMAL(2, 0)` is 2 on version 3 and 1 on Athena DuckDB. `Float` and `Double` operands divide as `DOUBLE`.
+- **Intervals.** A `timedelta` is written with `duckdb_interval_literal()` ({ref}`sqlalchemy-interval-values`). `Date` plus or minus a `timedelta` is a `TIMESTAMP` on Athena DuckDB, which keeps a time part, such as that of `timedelta(hours=2)`; use `cast(expression, Date())` for a `DATE`.
 - **`filter()`** passes the lambda text through to the SQL, so write it in DuckDB's syntax, `lambda x: x > 1`; Athena DuckDB rejects `x -> x > 1`.
 - **`func.cardinality()`** returns `UBIGINT` on Athena DuckDB, and subtracting from it fails when the result is negative, as in `cardinality([1]) - 3`. `func.len()` returns `BIGINT`.
 - **Table names.** Athena DuckDB cannot create Iceberg tables with names such as `(2)`, `a b`, `[brackets]`, or `per % cent`; use letters, digits, and underscores.
@@ -995,12 +997,16 @@ Complex types apply the same syntax to their nested types.
 An `AthenaStruct` without fields raises `CompileError` in both.
 `NullType`, including an unrecognized type that reflection reports as `NullType`, raises `CompileError` in DDL at any depth.
 
+(sqlalchemy-interval-values)=
+
 ## Interval values
 
 The dialect adapts `Interval` to `AthenaInterval`.
 A `timedelta`, such as the operand of `column + timedelta(hours=2)` for a `DateTime` or `AthenaTimestamp` column, or of `column + timedelta(days=2)` for a `Date` or `AthenaDate` column, is rendered as an `INTERVAL ... DAY TO SECOND` literal with `interval_literal()`, bound or inline, and in an ARRAY.
+On Athena DuckDB, which rejects `DAY TO SECOND`, it is rendered with `duckdb_interval_literal()` instead, as days and a time with microseconds, such as `INTERVAL '-1 day -02:00:00.000001'` for `-timedelta(days=1, hours=2, microseconds=1)`, and `cast(x, Interval())` compiles to `CAST(x AS INTERVAL)`.
 An interval result, such as that of `DateTime - DateTime`, is returned as a `timedelta`.
-Athena keeps milliseconds in a day-to-second interval, and adds only whole days to a `DATE`.
+Athena DuckDB returns an interval as DuckDB's text, such as `29 days 23:59:59`, which is read the same way; an interval with months or years, such as the `2 months 14 days` of `age()`, has no `timedelta` equivalent and raises `ValueError`, so read it as text with `type_coerce(expression, String())`.
+Athena engine version 3 keeps milliseconds in a day-to-second interval, and adds only whole days to a `DATE`.
 `AthenaTimestamp - AthenaTimestamp` is typed `AthenaTimestamp`; use `type_coerce(a - b, Interval())` to receive a `timedelta`.
 
 Athena tables have no interval column type, so an `Interval()` column raises `CompileError` in DDL.

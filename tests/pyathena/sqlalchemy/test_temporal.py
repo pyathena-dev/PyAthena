@@ -297,8 +297,8 @@ class TestAthenaInterval:
 
     @pytest.mark.parametrize("value", ["2 months 14 days", "1 year 00:00:01"])
     def test_duckdb_result_with_months_is_rejected(self, value):
-        # A timedelta cannot hold months.
-        with pytest.raises(ValueError):
+        # A timedelta cannot hold months, and the error says why.
+        with pytest.raises(ValueError, match="months or years"):
             fetched_scalar(select(column("i", types.Interval())), value)
 
     def test_interval_column_is_rejected_in_ddl(self):
