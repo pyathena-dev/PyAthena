@@ -48,6 +48,8 @@ When the answer does not name an engine that PyAthena knows, the connection assu
 - the workgroup reports no engine, `AUTO`, or an engine name that PyAthena does not know.
 
 Any other failure, such as throttling after the retries, a server or credential error, or a network failure, also assumes version 3 and logs a warning, but only for that query, so the next query on that workgroup asks again.
+A query waits for the request and its retries, which follow the `retry_config` of the connection.
+The queries of a connection on a workgroup whose engine is being looked up wait for that lookup; when it ends without an answer, each of them sends its own request in turn.
 
 An assumed version 3 on a workgroup that runs Athena DuckDB sends the requests of version 3, which Athena DuckDB rejects or reads differently (see {ref}`duckdb-results` and {ref}`duckdb-parameters`).
 Set `engine_version` where the identity cannot call `GetWorkGroup`; it also saves the request.

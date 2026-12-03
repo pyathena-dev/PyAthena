@@ -21,7 +21,7 @@ from sqlalchemy.util.concurrency import await_only
 import pyathena
 from pyathena.aio.connection import AioConnection
 from pyathena.aio.cursor import AioCursor
-from pyathena.aio.util import close_in_thread
+from pyathena.aio.util import close_in_thread, run_in_thread
 from pyathena.cursor import Cursor
 from pyathena.engine import EngineProfile
 from pyathena.error import (
@@ -288,7 +288,8 @@ class AthenaAioAdaptedConnection(AdaptedConnection):
     def _lookup_engine_profile(self, work_group: str | None = None) -> tuple[EngineProfile, bool]:
         """Look up the engine with the wrapped connection's ``_lookup_engine_profile()``.
 
-        The lookup may send a ``GetWorkGroup`` request, so it runs in a thread.
+        The lookup may send a ``GetWorkGroup`` request, so it runs in a thread,
+        and a cancellation stops the retries of that request.
 
         Args:
             work_group: The workgroup of the query; the connection's if None.
@@ -298,7 +299,7 @@ class AthenaAioAdaptedConnection(AdaptedConnection):
         """
         return cast(
             tuple[EngineProfile, bool],
-            await_only(asyncio.to_thread(self._connection._lookup_engine_profile, work_group)),
+            await_only(run_in_thread(self._connection._lookup_engine_profile, work_group)),
         )
 
     def _get_view_text(

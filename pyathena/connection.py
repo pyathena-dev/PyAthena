@@ -42,6 +42,7 @@ from pyathena.util import (
     RetryConfig,
     _get_error_code,
     accepts_keyword,
+    acquire_unless_stopped,
     retry_api_call,
     warn_deprecated,
 )
@@ -434,7 +435,10 @@ class Connection(Generic[ConnectionCursor]):
         # The engine profile of each workgroup that _resolve_engine_profile()
         # looked up, keyed by workgroup name.
         self._engine_profiles: dict[str, EngineProfile] = {}
-        self._engine_profiles_lock = threading.Lock()
+        # The lock of each workgroup's lookup, keyed by workgroup name, which a
+        # lookup holds across its GetWorkGroup request and retries, so that a
+        # lookup waits only for that of the same workgroup.
+        self._engine_lookup_locks: dict[str, threading.Lock] = {}
 
         if self.s3_staging_dir and not self.s3_staging_dir.endswith("/"):
             self.s3_staging_dir = f"{self.s3_staging_dir}/"
@@ -519,6 +523,9 @@ class Connection(Generic[ConnectionCursor]):
 
         Returns:
             The engine profile.
+
+        Raises:
+            concurrent.futures.CancelledError: See ``_lookup_engine_profile()``.
         """
         profile, _ = self._lookup_engine_profile(work_group)
         return profile
@@ -530,17 +537,32 @@ class Connection(Generic[ConnectionCursor]):
         made it assume Athena engine version 3 for this call only, so that a
         later call may resolve another engine.
 
+        Concurrent lookups of a workgroup send one request at a time, and a
+        lookup that waited for another returns the profile that the other
+        cached; lookups of other workgroups do not wait for it. A lookup that
+        waits in a :func:`~pyathena.util.stop_retries_on` scope, such as that of
+        a cancelled asyncio task, stops waiting once its event is set, and sends
+        no request (see :func:`~pyathena.util.acquire_unless_stopped`).
+
         Args:
             work_group: The workgroup of the query; the connection's workgroup,
                 or ``primary``, if None.
 
         Returns:
             The engine profile, and whether it is final.
+
+        Raises:
+            concurrent.futures.CancelledError: If the retries of the lookup were
+                stopped while it waited for another lookup of the workgroup.
         """
         if self.engine_version:
             return cast(EngineProfile, self._get_engine_profile(self.engine_version)), True
         name = work_group or self.work_group or "primary"
-        with self._engine_profiles_lock:
+        profile = self._engine_profiles.get(name)
+        if profile is not None:
+            return profile, True
+        lock = self._engine_lookup_locks.setdefault(name, threading.Lock())
+        with acquire_unless_stopped(lock, f"look up the engine of workgroup {name!r}"):
             profile = self._engine_profiles.get(name)
             if profile is not None:
                 return profile, True

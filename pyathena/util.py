@@ -459,6 +459,50 @@ def raise_if_stopped(operation: str) -> None:
         raise CancelledError(f"Stopped before it could {operation}.")
 
 
+@contextmanager
+def acquire_unless_stopped(lock: threading.Lock, operation: str) -> Iterator[None]:
+    """Hold a lock in this block, giving up if a stop scope's event is set while it waits.
+
+    A caller that waits for another caller's work under the lock, such as a
+    lookup that another lookup of the same key holds, gives up its thread once
+    it is stopped, such as when the asyncio task that runs it is cancelled,
+    instead of waiting until the lock is released, and does not enter the
+    block even if the lock is released at the same time. A lock that is free
+    is taken even if an event is set, as a request makes its first attempt.
+    Without an enclosing :func:`stop_retries_on` scope, the block is that of
+    ``with lock``.
+
+    Args:
+        lock: The lock.
+        operation: What the caller was about to do, for the error message.
+
+    Yields:
+        None, while the lock is held.
+
+    Raises:
+        concurrent.futures.CancelledError: If an event of the enclosing
+            :func:`stop_retries_on` scopes is set while the lock is held by
+            another thread.
+    """
+    if not s3_retry.retry_stop_events():
+        with lock:
+            yield
+        return
+    if not lock.acquire(blocking=False):
+        while True:
+            acquired = lock.acquire(timeout=_STOP_POLL_INTERVAL)
+            if retries_stopped():
+                if acquired:
+                    lock.release()
+                raise CancelledError(f"Stopped before it could {operation}.")
+            if acquired:
+                break
+    try:
+        yield
+    finally:
+        lock.release()
+
+
 def wait_with_retry_stop(future: Future[_T], *, stop: threading.Event) -> _T:
     """Wait for work whose retries an event stops, relaying the stop of this context.
 

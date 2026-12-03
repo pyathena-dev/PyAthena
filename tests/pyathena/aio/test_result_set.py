@@ -6,6 +6,7 @@
 # SPDX-License-Identifier: MIT
 import asyncio
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import MagicMock
 
 import pytest
@@ -14,8 +15,13 @@ from pyathena.aio.result_set import AthenaAioDictResultSet, AthenaAioResultSet
 from pyathena.converter import DefaultTypeConverter
 from pyathena.error import OperationalError, ProgrammingError
 from pyathena.model import AthenaQueryExecution
-from pyathena.util import RetryConfig
-from tests.pyathena.util import EVENT_TIMEOUT, get_query_results_responses
+from pyathena.util import RetryConfig, retry_api_call
+from tests.pyathena.util import (
+    EVENT_TIMEOUT,
+    ThrottledOperation,
+    get_query_results_responses,
+    retried,
+)
 
 
 async def _create_result_set(result_set_class, pages=(("1", "2"),)):
@@ -163,3 +169,30 @@ class TestAthenaAioResultSet:
         with pytest.raises(ProgrammingError):
             await anext(result_set)
         assert result_set.rownumber is None
+
+    async def test_cancelled_stream_fetch_stops_retries(self):
+        """GH-1679: a cancelled read of the result stream stops its retries.
+
+        The stream is read in a thread, where a resumed GetQueryResultStream
+        request retries. Without the stop, the retries would wait at least
+        EVENT_TIMEOUT seconds before the next attempt.
+        """
+        executor = ThreadPoolExecutor()
+        asyncio.get_running_loop().set_default_executor(executor)
+        result_set = await _create_result_set(AthenaAioResultSet, pages=((),))
+        operation = ThrottledOperation(block=True, operation_name="GetQueryResultStream")
+        result_set._result_fetcher = "GetQueryResultStream"
+        result_set._result_stream = MagicMock()
+        result_set._result_stream.read_next_batch.side_effect = retried(
+            operation, RetryConfig(attempt=2, multiplier=EVENT_TIMEOUT), retry_api_call
+        )
+        task = asyncio.create_task(result_set.fetchone())
+        try:
+            assert await asyncio.to_thread(operation.started.wait, EVENT_TIMEOUT)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        finally:
+            operation.release.set()
+        executor.shutdown(wait=True)
+        assert operation.calls == 1
