@@ -105,7 +105,7 @@ SQLAlchemy tests of Amazon S3 Tables need a table bucket integrated with the AWS
 AWS_ATHENA_S3_TABLES_CATALOG=s3tablescatalog/your-table-bucket
 ```
 
-Each test process that runs a test using AWS creates its own namespace in the table bucket, named like its schema, and deletes it with any remaining tables at the end; with pytest-xdist that is each such worker, not the controller.
+Each test process that runs a test requesting `aws_test_schema`, directly or through a fixture, creates its own namespace in the table bucket, named like its schema, and deletes it with any remaining tables at the end; with pytest-xdist that is each such worker, not the controller.
 The test identity needs `s3tables:CreateNamespace`, `s3tables:DeleteNamespace`, `s3tables:ListTables`, and `s3tables:DeleteTable` on the table bucket.
 A process that is killed before its removals, or whose table or namespace deletion fails, can leave its namespace behind; `scripts/sweep_databases.py` removes such namespaces once they are more than one day old.
 It also removes the database and namespace of a session still running after one day, if they are in the account, region, and table bucket that the sweep covers.
@@ -134,7 +134,7 @@ uv run --env-file .env just test sqla-async
 `just test pyathena` includes the AWS integration tests; `just test offline`, described below, runs only the tests that need no AWS.
 The recipes that use AWS run eight pytest workers, so check your account's Athena concurrency quotas.
 They also rerun a failed test once when its failure message is an Athena internal error or `Invalid S3 request`, and report the first attempt's traceback.
-A failure of the session setup fails each test that uses AWS and is not tried again; a direct `pytest` invocation does not rerun.
+A failure of the session setup fails each test that requests `aws_test_schema` and is not tried again; a direct `pytest` invocation does not rerun.
 Do not overlap test runs that share AWS resources or quota.
 For a focused run with a single worker, for example:
 
