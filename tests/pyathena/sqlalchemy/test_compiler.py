@@ -299,6 +299,16 @@ class _DialectScaleZeroNumeric(types.TypeDecorator):
         return dialect.type_descriptor(Numeric(10, 0))
 
 
+class _Cents(types.TypeDecorator):
+    """A NUMERIC(10, 2) that quantizes its bound values to cents."""
+
+    impl = Numeric(10, 2)
+    cache_ok = True
+
+    def process_bind_param(self, value, dialect):
+        return None if value is None else Decimal(value).quantize(Decimal("0.01"))
+
+
 class _DialectNumericFloat(types.TypeDecorator):
     """A FLOAT whose Athena implementation is a scale-0 NUMERIC."""
 
@@ -2494,13 +2504,140 @@ class TestAthenaDuckDBStatementCompiler:
             "CAST(a / b AS DECIMAL(38, 2))"
         )
 
-    def test_decimal_quotient_reads_type_decorator_impls(self):
-        # The operands divide as the declared impl, Numeric(10, 2), so the quotient
-        # takes its scale from it too, not from load_dialect_impl().
-        operand = _DialectScaleZeroNumeric()
-        assert _duckdb_sql(literal_column("1.00", operand) / literal_column("4.00", operand)) == (
-            "CAST(CAST(1.00 AS DECIMAL(38, 2)) / CAST(4.00 AS DECIMAL(38, 2)) AS DECIMAL(38, 2))"
+    @pytest.mark.parametrize(
+        ("type_", "scale"),
+        [
+            # The operands are cast with the declared impl, Numeric(10, 2), not
+            # with load_dialect_impl().
+            (_DialectScaleZeroNumeric(), 2),
+            # The operands are cast with the base type, not with the Athena variant.
+            (Numeric(10, 0).with_variant(Numeric(10, 2), "awsathena"), 0),
+        ],
+        ids=["type_decorator", "variant"],
+    )
+    def test_decimal_quotient_takes_the_scale_of_literal_column_casts(self, type_, scale):
+        # A typed literal_column() is cast to DECIMAL(38, s) as on Athena engine
+        # version 3, and the quotient takes the scale of those casts.
+        quotient = literal_column("1.00", type_) / literal_column("4.00", type_)
+        assert _duckdb_sql(quotient) == (
+            f"CAST(CAST(1.00 AS DECIMAL(38, {scale})) / CAST(4.00 AS DECIMAL(38, {scale})) "
+            f"AS DECIMAL(38, {scale}))"
         )
+
+    @pytest.mark.parametrize(
+        ("quotient", "scale"),
+        [
+            # The scale of a bound Decimal is the scale of its value, not of the
+            # Numeric(10, 2) that SQLAlchemy gives it, as on Athena engine version 3.
+            (literal_column("5.52", Numeric(10, 2)) / Decimal("1.2345"), 4),
+            (literal(Decimal("5.52")) / literal(Decimal("2.4")), 2),
+            (
+                literal(Decimal("5.52"), literal_execute=True)
+                / literal(Decimal("2.4"), literal_execute=True),
+                2,
+            ),
+            (column("i", Integer()) / Decimal("2.5"), 1),
+            # type_coerce() writes the bound parameter that it types.
+            (type_coerce(literal(Decimal("1.25")), Numeric()) / literal_column("1", Integer()), 2),
+            # The formatter writes the value that the bind processor returns, 1.00.
+            (literal(Decimal("1"), _Cents()) / literal_column("4", Integer()), 2),
+        ],
+        ids=[
+            "column_type",
+            "untyped",
+            "literal_execute",
+            "integer_dividend",
+            "type_coerce",
+            "bind_processor",
+        ],
+    )
+    def test_bound_decimal_quotient_takes_the_scale_of_its_values(self, quotient, scale):
+        engine, calls = recording_engine(engine_profile=ENGINE_DUCKDB)
+        with engine.connect() as connection:
+            connection.execute(select(quotient))
+            sql = str(select(quotient).compile(connection, compile_kwargs={"literal_binds": True}))
+        ((_, operation, parameters),) = calls
+        assert f"AS DECIMAL(38, {scale}))" in DuckDBParameterFormatter().format(
+            operation, parameters
+        )
+        assert f"AS DECIMAL(38, {scale}))" in sql
+
+    @pytest.mark.parametrize(
+        ("quotient", "expected"),
+        [
+            (
+                column("a", Numeric(4, 2)) // column("b", Numeric(4, 2)),
+                "FLOOR(CAST(a / b AS DECIMAL(38, 2)))",
+            ),
+            (
+                column("a", Numeric(2, 0)) // column("b", Numeric(2, 0)),
+                "CAST(FLOOR(a / b) AS DECIMAL(38, 0))",
+            ),
+        ],
+        ids=["scale", "no_scale"],
+    )
+    def test_decimal_floor_division(self, quotient, expected):
+        # FLOOR of the DOUBLE quotient can be one too low, so a quotient with a
+        # scale is rounded to it first.
+        assert _duckdb_sql(quotient) == expected
+
+    @pytest.mark.parametrize(
+        ("quotient", "scale"),
+        [
+            # Both operands are typed Numeric(), with scale 0, but the values have
+            # scale 1 and 2, so the quotient is rounded to it before FLOOR, as on
+            # Athena engine version 3: 2.9 // 3 is 1 and 0.29 // 0.01 is 29.
+            (literal(Decimal("2.9")) // literal(Decimal("3")), 1),
+            (literal(Decimal("0.29")) // literal(Decimal("0.01")), 2),
+            (literal(Decimal("3")) // literal(Decimal("2")), 0),
+        ],
+        ids=["scale_1", "scale_2", "no_scale"],
+    )
+    def test_bound_decimal_floor_division(self, quotient, scale):
+        engine, calls = recording_engine(engine_profile=ENGINE_DUCKDB)
+        with engine.connect() as connection:
+            connection.execute(select(quotient))
+            sql = str(select(quotient).compile(connection, compile_kwargs={"literal_binds": True}))
+        ((_, operation, parameters),) = calls
+        executed = DuckDBParameterFormatter().format(operation, parameters)
+        # FLOOR first for scale 0, rounding first otherwise.
+        assert f"CASE WHEN {scale} = 0 THEN CAST(FLOOR(" in executed
+        assert "ELSE FLOOR(CAST(" in executed
+        assert f"AS DECIMAL(38, {scale}))) END" in executed
+        # With literal_binds, the form of the scale is written alone.
+        assert "CASE" not in sql
+        assert (f"AS DECIMAL(38, {scale})))" if scale else "AS DECIMAL(38, 0))") in sql
+
+    def test_untyped_bound_floor_division(self):
+        # A bindparam() without a value or type is NullType until it is executed.
+        engine, calls = recording_engine(engine_profile=ENGINE_DUCKDB)
+        with engine.connect() as connection:
+            connection.execute(
+                select(bindparam("x") // literal(Decimal("3"))), {"x": Decimal("2.9")}
+            )
+        ((_, operation, parameters),) = calls
+        assert "CASE WHEN 1 = 0 THEN" in DuckDBParameterFormatter().format(operation, parameters)
+
+    def test_postcompile_quotient_keeps_the_scale_of_its_literal(self):
+        # render_postcompile writes the literal_execute value into the SQL, and
+        # the parameters keep the scale it was written with.
+        quotient = literal(Decimal("1.25"), literal_execute=True) / literal_column("1", Integer())
+        compiled = select(quotient).compile(
+            _duckdb_engine(), compile_kwargs={"render_postcompile": True}
+        )
+        sql = DuckDBParameterFormatter().format(str(compiled), compiled.params)
+        assert "CAST('1.25' AS DECIMAL(3,2)) / 1 AS DECIMAL(38, 2))" in sql
+
+    def test_cached_quotient_takes_the_scale_of_each_execution(self):
+        engine, calls = recording_engine(engine_profile=ENGINE_DUCKDB)
+        with engine.connect() as connection:
+            for value in (Decimal("5.5"), Decimal("5.123")):
+                connection.execute(select(literal(value) / literal(Decimal("2"))))
+        scales = [
+            DuckDBParameterFormatter().format(operation, parameters).split("AS DECIMAL(38, ")[1][0]
+            for _, operation, parameters in calls
+        ]
+        assert scales == ["1", "3"]
 
     def test_interval_quotient_is_not_cast(self):
         # SQLAlchemy types an INTERVAL divided by a number as an INTERVAL.

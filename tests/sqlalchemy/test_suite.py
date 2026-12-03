@@ -841,6 +841,9 @@ class DecimalDivisionTest(fixtures.TestBase):
         ("0.29", "0.01", types.Numeric(4, 2), types.Numeric(4, 2), operator.floordiv, "29"),
         # 0.999001 is rounded to 0.999, the scale of the quotient, before FLOOR.
         ("1.00", "1.001", types.Numeric(4, 2), types.Numeric(5, 3), operator.floordiv, "0"),
+        # The bound values have scale 1, although the types have none: 0.9666... is
+        # rounded to 1.0 before FLOOR.
+        ("2.9", "3", types.Numeric(), types.Numeric(), operator.floordiv, "1"),
         argnames="left,right,left_type,right_type,divide,expected",
     )
     def test_numeric_quotient(

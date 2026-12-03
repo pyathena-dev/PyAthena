@@ -5,6 +5,7 @@ from __future__ import annotations
 import operator
 import re
 from collections.abc import Callable, Mapping
+from decimal import Decimal
 from itertools import chain, product
 from typing import TYPE_CHECKING, Any, ClassVar, cast
 
@@ -28,6 +29,7 @@ from sqlalchemy.sql.elements import (
     Over,
     Slice,
     TextClause,
+    TypeCoerce,
     UnaryExpression,
     _label_reference,
     _textual_label_reference,
@@ -2367,9 +2369,13 @@ class AthenaDuckDBStatementCompiler(AthenaStatementCompiler):
     - Division: ``//`` of two integers is DuckDB's integer division, which
       truncates toward zero. DuckDB divides decimals as DOUBLE, so a Numeric
       quotient is cast to ``DECIMAL(38, max(s1, s2))``, with the scale that
-      Athena engine version 3 gives it from the types of both operands, and
-      has the precision of a DOUBLE; a floor division of decimals rounds the
-      quotient to that scale before FLOOR. Float operands divide as DOUBLE.
+      Athena engine version 3 gives it from the scales with which the SQL
+      writes both operands, which for a bound ``Decimal`` is the scale of its
+      value when the statement is executed, and has the precision of a
+      DOUBLE; a floor division of decimals rounds the quotient to that scale
+      before FLOOR, or takes FLOOR first when the scale is 0, choosing between
+      the two with a CASE when the scale of a bound value is read when the
+      statement is executed. Float operands divide as DOUBLE.
 
     See Also:
         DuckDB List Functions:
@@ -2517,37 +2523,153 @@ class AthenaDuckDBStatementCompiler(AthenaStatementCompiler):
             # keeps the cast from overflowing where SQLAlchemy's type of an
             # operand is narrower than Athena's, as for sum(). An operand of
             # another type, such as NullType, has no scale.
-            scales = [
-                scale
-                for operand in (binary.left, binary.right)
-                if (scale := self._exact_scale(self._quotient_operand_type(operand))) is not None
-            ]
+            scales: list[int] = []
+            bound: list[tuple[str, int | None, Callable[[Any], Any] | None]] = []
+            for operand, operand_type in ((binary.left, left_type), (binary.right, right_type)):
+                # The scale of the operand as the SQL writes it: the cast that
+                # AthenaStatementCompiler gives a typed literal_column(), or the
+                # operand's type for this dialect.
+                written = self._cast_decimal_literal_column(operand, operand_type)
+                scale = self._operand_scale(operand, self._exact_scale(written.type), bound, **kw)
+                if scale is not None:
+                    scales.append(scale)
+            if bound:
+                return f"CAST({sql} AS DECIMAL(38, {self._quotient_scale(scales, bound, **kw)}))"
             if scales:
                 return f"CAST({sql} AS DECIMAL(38, {max(scales)}))"
         return sql
 
-    def _quotient_operand_type(self, operand):
-        """Return the type of a division operand that gives the quotient its scale.
+    def _operand_scale(
+        self,
+        operand: Any,
+        scale: int | None,
+        bound: list[tuple[str, int | None, Callable[[Any], Any] | None]],
+        **kw: Any,
+    ) -> int | None:
+        """Return the scale of a division operand, or add a bound operand to ``bound``.
 
-        The Athena variant of a ``with_variant()`` type is read, as the floor
-        division reads it, and a ``TypeDecorator`` is read as its declared
-        ``impl``, as ``AthenaStatementCompiler`` classifies the operand.
+        A bound ``Decimal`` is written with the scale of its value, as its bind
+        processor returns it, such as a Decimal that a TypeDecorator quantizes.
+        With ``literal_binds``, the value is known when the statement is
+        compiled; otherwise, ``construct_params()`` reads it when the statement
+        is executed.
 
         Args:
             operand: An operand of a division.
+            scale: The scale of the operand's type, or None for a type without one.
+            bound: The bound operands whose scales are read when the statement
+                is executed, which this method extends.
+            **kw: Compiler keyword arguments.
 
         Returns:
-            The operand type.
+            The scale of the operand, or None for an operand added to ``bound``
+            or of a type without a scale.
         """
-        type_ = operand.type
-        while True:
-            variant = self._array_type_inspector.variant(type_)
-            if variant is not None:
-                type_ = variant
-            elif isinstance(type_, types.TypeDecorator):
-                type_ = type_.impl_instance
-            else:
-                return type_
+        # type_coerce() writes the bound parameter that it types.
+        bind = operand.typed_expression if isinstance(operand, TypeCoerce) else operand
+        if not isinstance(bind, BindParameter):
+            return scale
+        processor = bind.type.dialect_impl(self.dialect).bind_processor(self.dialect)
+        if kw.get("literal_binds"):
+            return self._value_scale(bind.effective_value, scale, processor)
+        bound.append((self.bind_names[bind], scale, processor))
+        return None
+
+    @staticmethod
+    def _value_scale(
+        value: Any, fallback: int | None, processor: Callable[[Any], Any] | None = None
+    ) -> int | None:
+        """Return the scale with which a bound value is written.
+
+        Args:
+            value: The bound value.
+            fallback: The scale of the parameter's type.
+            processor: The bind processor of the parameter, which gives the
+                value that the DB API formatter writes.
+
+        Returns:
+            The scale of a finite ``Decimal``, 0 for an ``int``, or the fallback
+            for another value.
+        """
+        if value is not None and processor is not None:
+            value = processor(value)
+        if isinstance(value, Decimal) and value.is_finite():
+            exponent = value.as_tuple().exponent
+            return max(0, -exponent) if isinstance(exponent, int) else fallback
+        if isinstance(value, int) and not isinstance(value, bool):
+            return 0
+        return fallback
+
+    def _quotient_scale(
+        self,
+        scales: list[int],
+        bound: list[tuple[str, int | None, Callable[[Any], Any] | None]],
+        **kw: Any,
+    ) -> str:
+        """Render the scale of a decimal quotient with bound operands as a parameter.
+
+        ``construct_params()`` gives the parameter its value when the statement
+        is executed, from the bound values, so that a compiled statement reused
+        with values of other scales casts the quotient to their scale.
+
+        Args:
+            scales: The scales of the operands that are not bound parameters.
+            bound: The name of each bound operand, the scale of its type, which
+                applies when its value is not a ``Decimal`` or an ``int``, and
+                its bind processor.
+            **kw: Compiler keyword arguments.
+
+        Returns:
+            The SQL of the parameter.
+        """
+        parameter = BindParameter(
+            "pyathena_quotient_scale", None, type_=types.Integer(), unique=True, required=False
+        )
+        sql = self.process(parameter, **kw)
+        if "_quotient_scales" not in self.__dict__:
+            self._quotient_scales: dict[
+                str, tuple[list[int], list[tuple[str, int | None, Callable[[Any], Any] | None]]]
+            ] = {}
+        self._quotient_scales[self.bind_names[parameter]] = (scales, bound)
+        return sql
+
+    @override
+    def construct_params(self, *args: Any, **kwargs: Any) -> Any:
+        """Return the parameters, with the scales of the decimal quotients of bound values.
+
+        Args:
+            *args: Positional arguments of ``SQLCompiler.construct_params()``.
+            **kwargs: Keyword arguments of ``SQLCompiler.construct_params()``.
+
+        Returns:
+            The parameters.
+        """
+        parameters = super().construct_params(*args, **kwargs)
+        quotient_scales = self.__dict__.get("_quotient_scales")
+        if quotient_scales and parameters is not None:
+            escaped = self.escaped_bind_names
+            for name, (scales, bound) in quotient_scales.items():
+                key = name if name in parameters else escaped.get(name, name)
+                values = list(scales)
+                for operand, fallback, processor in bound:
+                    operand_key = (
+                        operand if operand in parameters else escaped.get(operand, operand)
+                    )
+                    if operand_key not in parameters:
+                        # A literal_execute value that render_postcompile has
+                        # already written into the SQL; its scale was computed
+                        # when it was written.
+                        if key in parameters:
+                            break
+                        value = None
+                    else:
+                        value = parameters[operand_key]
+                    scale = self._value_scale(value, fallback, processor)
+                    if scale is not None:
+                        values.append(scale)
+                else:
+                    parameters[key] = max(values, default=0)
+        return parameters
 
     @override
     def visit_floordiv_binary(self, binary, operator, **kw):
@@ -2560,10 +2682,32 @@ class AthenaDuckDBStatementCompiler(AthenaStatementCompiler):
         ):
             return f"{left} // {right}"
         quotient = f"{left} / {right}"
-        scales = (self._exact_scale(binary.left.type), self._exact_scale(binary.right.type))
-        if None in scales:
-            return f"FLOOR({quotient})"
-        scale = max(s for s in scales if s is not None)
+        scales: list[int] = []
+        bound: list[tuple[str, int | None, Callable[[Any], Any] | None]] = []
+        for operand in (binary.left, binary.right):
+            type_scale = self._exact_scale(operand.type)
+            deferred = len(bound)
+            # An untyped bound value, like one of an exact type, is read when the
+            # statement is executed.
+            if type_scale is not None or isinstance(operand.type, types.NullType):
+                scale = self._operand_scale(operand, type_scale, bound, **kw)
+            else:
+                scale = None
+            if scale is not None:
+                scales.append(scale)
+            elif len(bound) == deferred:
+                # An operand without an exact scale, such as a DOUBLE, leaves the
+                # quotient a DOUBLE.
+                return f"FLOOR({quotient})"
+        if bound:
+            # The scale of a bound value is known when the statement is
+            # executed, so both forms below are written and the scale selects one.
+            scale_sql = self._quotient_scale(scales, bound, **kw)
+            return (
+                f"CASE WHEN {scale_sql} = 0 THEN CAST(FLOOR({quotient}) AS DECIMAL(38, 0)) "
+                f"ELSE FLOOR(CAST({quotient} AS DECIMAL(38, {scale_sql}))) END"
+            )
+        scale = max(scales)
         if scale:
             # FLOOR of the DOUBLE quotient can be one too low (0.29 / 0.01 is
             # 28.999999999999996), so the quotient is first rounded to the
