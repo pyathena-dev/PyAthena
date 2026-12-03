@@ -12,6 +12,7 @@ from pyathena.util import (
     RetryConfig,
     _is_throttling_error,
     _without_retries,
+    acquire_unless_stopped,
     is_retryable_error,
     parse_output_location,
     raise_if_stopped,
@@ -543,3 +544,36 @@ def test_wait_with_retry_stop_unstoppable():
         with stop_retries_on(event), unstoppable_retries(), stop_retries_on(probe):
             assert wait_with_retry_stop(future, stop=stop) is True
     assert not stop.is_set()
+
+
+class _ReleasedWhenStopped:
+    """A lock held by another thread, released as the waiting caller is stopped."""
+
+    def __init__(self, stop):
+        self._stop = stop
+        self.held = True
+
+    def acquire(self, blocking=True, timeout=-1):
+        if not blocking:
+            return False
+        self._stop.set()
+        return True
+
+    def release(self):
+        self.held = False
+
+
+def test_acquire_unless_stopped_gives_up_a_lock_released_as_it_stops():
+    # GH-1679: a waiter stopped while it waits does not run the block, even if the
+    # lock is released at the same moment, and it releases the lock it got.
+    stop = threading.Event()
+    lock = _ReleasedWhenStopped(stop)
+    entered = []
+    with (
+        stop_retries_on(stop),
+        pytest.raises(CancelledError, match="look up"),
+        acquire_unless_stopped(lock, "look up"),
+    ):
+        entered.append(True)
+    assert entered == []
+    assert not lock.held

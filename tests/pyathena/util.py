@@ -232,9 +232,6 @@ class WatchedLookupLock:
 
     Attributes:
         waiting: Set when a later lookup starts waiting for the lock.
-        stopped: Set by the test once the waiting lookup has been stopped.
-        gave_up: Set when a wait for the lock ends without it after ``stopped``,
-            after which a stopped lookup gives up.
     """
 
     def __init__(self, connection, work_group):
@@ -246,19 +243,21 @@ class WatchedLookupLock:
         """
         self._lock = connection._engine_profile_locks[work_group]
         self.waiting = threading.Event()
-        self.stopped = threading.Event()
-        self.gave_up = threading.Event()
         connection._engine_profile_locks[work_group] = self
 
     def acquire(self, blocking=True, timeout=-1):
         self.waiting.set()
-        acquired = self._lock.acquire(blocking, timeout)
-        if not acquired and self.stopped.is_set():
-            self.gave_up.set()
-        return acquired
+        return self._lock.acquire(blocking, timeout)
 
     def release(self):
         self._lock.release()
+
+    def __enter__(self):
+        self.acquire()
+        return self
+
+    def __exit__(self, *exc_info):
+        self.release()
 
 
 class StoppingOperation:

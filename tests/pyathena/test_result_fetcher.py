@@ -8,6 +8,7 @@
 import asyncio
 import io
 import logging
+import threading
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import replace
@@ -1094,10 +1095,16 @@ async def test_aio_cursor_cancelled_while_opening_the_stream(throttled):
     with _answered(conn, None, engine_version=ATHENA_DUCKDB) as requests:
         answer = conn.client._make_api_call.side_effect
 
+        request_ended = threading.Event()
+
         def blocking(operation_name, parameters):
-            if operation_name == "GetQueryResultStream":
+            if operation_name != "GetQueryResultStream":
+                return answer(operation_name, parameters)
+            try:
                 operation()
-            return answer(operation_name, parameters)
+                return answer(operation_name, parameters)
+            finally:
+                request_ended.set()
 
         conn.client._make_api_call.side_effect = blocking
         # Whether the request had ended when each result set was closed.
@@ -1105,7 +1112,7 @@ async def test_aio_cursor_cancelled_while_opening_the_stream(throttled):
         close = AthenaAioResultSet.close
 
         def record_close(result_set):
-            closes.append(operation.release.is_set())
+            closes.append(request_ended.is_set())
             close(result_set)
 
         task = asyncio.create_task(

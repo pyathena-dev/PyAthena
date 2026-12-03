@@ -563,16 +563,13 @@ class Connection(Generic[ConnectionCursor]):
             if profile is not None:
                 return profile, True
             lock = self._engine_profile_locks.setdefault(name, threading.Lock())
-        acquire_unless_stopped(lock, f"look up the engine of workgroup {name!r}")
-        try:
+        with acquire_unless_stopped(lock, f"look up the engine of workgroup {name!r}"):
             profile = self._engine_profiles.get(name)
             if profile is not None:
                 return profile, True
             profile, cacheable = self._get_work_group_engine_profile(name)
             if cacheable:
                 self._engine_profiles[name] = profile
-        finally:
-            lock.release()
         return profile, cacheable
 
     def _get_view_text(

@@ -416,14 +416,24 @@ class TestAioCursor:
         try:
             assert await asyncio.to_thread(operation.started.wait, EVENT_TIMEOUT)
             lock = WatchedLookupLock(conn, "wg")
+            lookup = conn._lookup_engine_profile
+            ended = threading.Event()
+
+            def watched_lookup(work_group=None):
+                try:
+                    return lookup(work_group)
+                finally:
+                    ended.set()
+
+            conn._lookup_engine_profile = watched_lookup
             second = asyncio.create_task(conn.cursor().execute("SELECT 1", work_group="wg"))
             assert await asyncio.to_thread(lock.waiting.wait, EVENT_TIMEOUT)
             second.cancel()
             with pytest.raises(asyncio.CancelledError):
                 await second
-            lock.stopped.set()
             # The waiting lookup gives up its thread while the first one still runs.
-            assert await asyncio.to_thread(lock.gave_up.wait, EVENT_TIMEOUT)
+            assert await asyncio.to_thread(ended.wait, EVENT_TIMEOUT)
+            assert not operation.release.is_set()
             first.cancel()
             with pytest.raises(asyncio.CancelledError):
                 await first
