@@ -1026,10 +1026,10 @@ A value that is not a real number, such as a string, is written by SQLAlchemy's 
 
 The dialect adapts `Numeric`, `NUMERIC`, and `DECIMAL` to `AthenaNumeric`.
 A `Decimal` of a fixed-point type rendered inline, as with `literal_binds`, `literal_execute`, or in an ARRAY literal, is written with `decimal_literal()`: a DECIMAL literal with the value's own scale and no exponent, such as `DECIMAL '5.520'` for `Decimal("5.520")` and `DECIMAL '1000'` for `Decimal("1E+3")`.
-On Athena DuckDB, which reads `DECIMAL '...'` as `DECIMAL(18,3)` and so would round `1.2345` to `1.235`, it is written with `duckdb_decimal_literal()` instead, as a cast to the value's own precision and scale, such as `CAST('1.2345' AS DECIMAL(5,4))`, as a bound `Decimal` is, and the dialect rejects a NaN or infinity.
+On Athena DuckDB, which reads `DECIMAL '...'` as `DECIMAL(18,3)` and so would round `1.2345` to `1.235`, it is written with `duckdb_decimal_literal()` instead, as a cast to the value's own precision and scale, such as `CAST('1.2345' AS DECIMAL(5,4))`, as a bound `Decimal` is, and the dialect rejects a NaN or infinite `Decimal`.
 Athena rejects a DECIMAL literal whose precision or scale is above 38, such as the one for `Decimal("1E-39")`, with scale 39, and a NaN or infinity, such as `DECIMAL 'NaN'` or `DECIMAL '-Infinity'`.
 A `float` is written as for a floating-point type, and other values, such as an `int` or a numeric string, as SQLAlchemy's `Numeric` writes them; it rejects a value for which `decimal.Decimal(value)` raises, such as `"1 OR 1=1"` or a NumPy integer.
-SQLAlchemy raises a rejection of the dialect, also of a NaN or infinity on Athena DuckDB, as `CompileError` when the statement is compiled, and, for a `literal_execute` parameter, as a `StatementError` whose `orig` is the `CompileError` when the statement is executed.
+SQLAlchemy raises a rejection of the dialect, also of a NaN or infinite `Decimal` on Athena DuckDB, as `CompileError` when the statement is compiled, and, for a `literal_execute` parameter, as a `StatementError` whose `orig` is the `CompileError` when the statement is executed.
 
 A subclass of `Numeric` other than a floating-point type is adapted to `AthenaNumeric` too, so its own processors, such as `literal_processor()` and `result_processor()`, are not used.
 To change how a value is processed, subclass `AthenaNumeric`, or use a `TypeDecorator` with a `Numeric` implementation.
