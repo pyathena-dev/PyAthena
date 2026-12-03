@@ -2366,11 +2366,10 @@ class AthenaDuckDBStatementCompiler(AthenaStatementCompiler):
       ``to_json()``.
     - Division: ``//`` of two integers is DuckDB's integer division, which
       truncates toward zero. DuckDB divides decimals as DOUBLE, so a Numeric
-      quotient is cast to the DECIMAL type that Athena engine version 3 gives
-      it, ``DECIMAL(min(38, p1 + s2 + max(0, s2 - s1)), max(s1, s2))`` from
-      the types of both operands, and has the precision of a DOUBLE; a floor
-      division of decimals rounds the quotient to the scale version 3 gives
-      it before FLOOR. Float operands divide as DOUBLE.
+      quotient is cast to ``DECIMAL(38, max(s1, s2))``, with the scale that
+      Athena engine version 3 gives it from the types of both operands, and
+      has the precision of a DOUBLE; a floor division of decimals rounds the
+      quotient to that scale before FLOOR. Float operands divide as DOUBLE.
 
     See Also:
         DuckDB List Functions:
@@ -2482,40 +2481,6 @@ class AthenaDuckDBStatementCompiler(AthenaStatementCompiler):
         # CAST(varchar AS JSON) parses the text on DuckDB; to_json() keeps it a string.
         return f"to_json(CAST({value} AS VARCHAR))"
 
-    @staticmethod
-    def _decimal_operand(type_: TypeEngine[Any]) -> tuple[int, int] | None:
-        """Return the precision and scale of a division operand on Athena engine version 3.
-
-        Args:
-            type_: The operand type, from ``_division_operand_type()``.
-
-        Returns:
-            The precision and scale of a DECIMAL type, 38 and 0 when it gives
-            none; 19 and 0, those of BIGINT, for an integer type, since
-            SQLAlchemy types an aggregate such as ``sum()`` of integers as
-            ``Integer`` while Athena returns a BIGINT; or None for another type.
-        """
-        if isinstance(type_, types.Integer):
-            return 19, 0
-        if isinstance(type_, types.Float) or not isinstance(type_, types.Numeric):
-            return None
-        return 38 if type_.precision is None else type_.precision, type_.scale or 0
-
-    @staticmethod
-    def _decimal_quotient_type(dividend: tuple[int, int], divisor: tuple[int, int]) -> str:
-        """Return the DECIMAL type of a decimal quotient on Athena engine version 3.
-
-        Args:
-            dividend: The precision and scale of the dividend.
-            divisor: The precision and scale of the divisor.
-
-        Returns:
-            ``DECIMAL(min(38, p1 + s2 + max(0, s2 - s1)), max(s1, s2))``.
-        """
-        (precision, scale), (_, divisor_scale) = dividend, divisor
-        precision = min(38, precision + divisor_scale + max(0, divisor_scale - scale))
-        return f"DECIMAL({precision}, {max(scale, divisor_scale)})"
-
     def _exact_scale(self, type_: TypeEngine[Any]) -> int | None:
         """Return the scale of an integer or decimal type, or None for another type.
 
@@ -2542,15 +2507,47 @@ class AthenaDuckDBStatementCompiler(AthenaStatementCompiler):
         if isinstance(left_type, types.Float) or isinstance(right_type, types.Float):
             return sql
         if isinstance(left_type, types.Numeric) or isinstance(right_type, types.Numeric):
-            # The quotient takes the type that Athena engine version 3 gives it,
-            # from both operands; an operand of another type, such as NullType,
-            # is read as the decimal operand.
-            dividend = self._decimal_operand(left_type)
-            divisor = self._decimal_operand(right_type)
-            dividend, divisor = dividend or divisor, divisor or dividend
-            if dividend is not None and divisor is not None:
-                return f"CAST({sql} AS {self._decimal_quotient_type(dividend, divisor)})"
+            # Only a quotient that SQLAlchemy types as a decimal is cast; an
+            # INTERVAL divided by a number keeps its type.
+            result_type = self._array_type_inspector.dialect_type(binary.type)
+            if not isinstance(result_type, types.Numeric) or self._exact_scale(result_type) is None:
+                return sql
+            # The quotient takes the scale that Athena engine version 3 gives it,
+            # the larger scale of its operands, and the widest precision, which
+            # keeps the cast from overflowing where SQLAlchemy's type of an
+            # operand is narrower than Athena's, as for sum(). An operand of
+            # another type, such as NullType, has no scale.
+            scales = [
+                scale
+                for operand in (binary.left, binary.right)
+                if (scale := self._exact_scale(self._quotient_operand_type(operand))) is not None
+            ]
+            if scales:
+                return f"CAST({sql} AS DECIMAL(38, {max(scales)}))"
         return sql
+
+    def _quotient_operand_type(self, operand):
+        """Return the type of a division operand that gives the quotient its scale.
+
+        The Athena variant of a ``with_variant()`` type is read, as the floor
+        division reads it, and a ``TypeDecorator`` is read as its declared
+        ``impl``, as ``AthenaStatementCompiler`` classifies the operand.
+
+        Args:
+            operand: An operand of a division.
+
+        Returns:
+            The operand type.
+        """
+        type_ = operand.type
+        while True:
+            variant = self._array_type_inspector.variant(type_)
+            if variant is not None:
+                type_ = variant
+            elif isinstance(type_, types.TypeDecorator):
+                type_ = type_.impl_instance
+            else:
+                return type_
 
     @override
     def visit_floordiv_binary(self, binary, operator, **kw):
