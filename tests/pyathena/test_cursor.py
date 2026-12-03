@@ -2309,8 +2309,11 @@ class TestCursorAthenaDuckDB:
         with _duckdb_cursor(ENV.duckdb_s3_work_group) as cursor:
             cursor.execute("SELECT 1 AS a")
             assert cursor.effective_engine_version == ATHENA_DUCKDB
-            assert cursor.output_location
-            assert f"/workgroup={ENV.duckdb_s3_work_group}/" in cursor.output_location
+            work_group = cursor.connection.client.get_work_group(
+                WorkGroup=ENV.duckdb_s3_work_group
+            )["WorkGroup"]
+            base = work_group["Configuration"]["ResultConfiguration"]["OutputLocation"]
+            assert cursor.output_location.startswith(base.rstrip("/") + "/")
             assert len(cursor.fetchall()) == 1
 
     @requires_duckdb

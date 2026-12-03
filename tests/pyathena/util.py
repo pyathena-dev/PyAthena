@@ -106,11 +106,10 @@ class RawBody:
 # Seconds a test waits for an event from a helper thread before failing.
 EVENT_TIMEOUT = 10
 
-# The Athena DuckDB tests skip when their workgroup is not configured.
-requires_duckdb = pytest.mark.skipif(not ENV.duckdb_work_group, reason="No Athena DuckDB workgroup")
-requires_duckdb_s3 = pytest.mark.skipif(
-    not ENV.duckdb_s3_work_group, reason="No Athena DuckDB S3 workgroup"
-)
+# The Athena DuckDB tests run on a workgroup of the test environment, named by
+# the ENV attribute; conftest.py marks them aws and skips them without it.
+requires_duckdb = pytest.mark.duckdb_work_group("duckdb_work_group")
+requires_duckdb_s3 = pytest.mark.duckdb_work_group("duckdb_s3_work_group")
 
 
 def get_query_results_responses(*pages):

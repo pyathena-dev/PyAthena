@@ -115,8 +115,7 @@ They differ as follows:
 |---|---|---|
 | `str` | `'it''s'`; in statements that run on the Hive DDL engine, such as `SHOW` and `ALTER TABLE`, backslash escapes | `'it''s'` in every statement; a backslash is an ordinary character |
 | `Decimal("1.2345")` | `DECIMAL '1.2345'` | `CAST('1.2345' AS DECIMAL(5,4))`; a NaN or an infinity raises `ProgrammingError` |
-| `float` NaN or infinity | `nan`, `inf` | `CAST('nan' AS DOUBLE)`, `CAST('inf' AS DOUBLE)` |
-| `float` in a `list`, `tuple`, or `set` | Six fractional digits, such as `0.000000` for `1e-10` | `repr()`, such as `1e-10` |
+| `float` NaN or infinity | `nan()`, `infinity()`, `-infinity()` | `CAST('nan' AS DOUBLE)`, `CAST('inf' AS DOUBLE)`, `CAST('-inf' AS DOUBLE)` |
 | naive `datetime` | `TIMESTAMP` with three or six fractional digits | `TIMESTAMP` with the digits of `isoformat()` |
 | aware `datetime` | `TIMESTAMP` of its wall time; the offset is dropped | `TIMESTAMPTZ` with its offset |
 | `time` | Not supported (`TypeError`) | `TIME`, or `TIMETZ` for an aware value |

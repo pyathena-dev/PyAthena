@@ -2575,9 +2575,10 @@ class AthenaDuckDBDDLCompiler(AthenaDDLCompiler):
     - ``type`` is ICEBERG when the ``table_type`` table property is ICEBERG,
       and HIVE otherwise. The other table properties follow as quoted options.
     - ``format`` is the file format and ``compression`` the compression.
-    - ``location`` is the table location, or the connection's ``location`` or
-      ``s3_staging_dir`` followed by the schema and table names. One of them is
-      required.
+    - ``location`` is the table location, or the default location of Athena
+      engine version 3: the ``location`` connection option or the dialect's
+      ``default_s3_staging_dir``, followed by the schema, after the
+      ``schema_translate_map``, and the table name. One of them is required.
     - Partition columns, with their Iceberg transforms, are listed by name in
       PARTITIONED BY and keep their place among the columns.
     - The row format, SerDe properties, and bucketing have no DuckDB
@@ -2589,16 +2590,17 @@ class AthenaDuckDBDDLCompiler(AthenaDDLCompiler):
     ``COMMENT ON COLUMN`` for its columns.
     """
 
-    # Like AthenaDDLCompiler, ignore the preparer that SQLAlchemy assigns, so
-    # that a schema_translate_map does not apply to DDL on either engine.
+    # DuckDB parses every statement, so keep the preparer that SQLAlchemy
+    # assigns: the dialect's, or its copy that applies a schema_translate_map,
+    # which DDL on Athena engine version 3 applies too.
     @property  # type: ignore[explicit-override]  # python/mypy#15900
     @override
     def preparer(self) -> IdentifierPreparer:
-        return self.dialect.identifier_preparer
+        return self._preparer
 
     @preparer.setter
-    def preparer(self, value: IdentifierPreparer):
-        pass
+    def preparer(self, value: IdentifierPreparer) -> None:
+        self._preparer = value
 
     @override
     def get_column_specification(self, column: Column[Any], **kwargs) -> str:
@@ -2621,18 +2623,15 @@ class AthenaDuckDBDDLCompiler(AthenaDDLCompiler):
         Raises:
             CompileError: If neither the table nor the connection gives a location.
         """
-        location = cast(str | None, dialect_opts["location"])
+        # The same location as on Athena engine version 3.
+        location = self._get_table_location(table, dialect_opts, connect_opts)
         if not location:
-            base = connect_opts.get("location") or connect_opts.get("s3_staging_dir")
-            if not base:
-                raise exc.CompileError(
-                    "Athena DuckDB requires a table location; specify the dialect keyword "
-                    "argument `awsathena_location`, or `location` or `s3_staging_dir` in "
-                    "the connection string"
-                )
-            schema = table.schema or connect_opts.get("schema_name") or "default"
-            location = f"{base.rstrip('/')}/{schema}/{table.name}"
-        return location if location.endswith("/") else f"{location}/"
+            raise exc.CompileError(
+                "Athena DuckDB requires a table location; specify the dialect keyword "
+                "argument `awsathena_location`, the `location` connection option, or an "
+                "S3 staging directory"
+            )
+        return location
 
     def _get_table_property_options(
         self, dialect_opts: _DialectArgDict, connect_opts: Mapping[str, Any]

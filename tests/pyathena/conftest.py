@@ -32,8 +32,13 @@ def pytest_configure(config):
     """
     config.addinivalue_line(
         "markers",
-        "aws: the test uses AWS through the aws_test_schema fixture "
-        "(added from the fixtures that the test requests)",
+        "aws: the test uses AWS through the aws_test_schema fixture or an Athena "
+        "DuckDB workgroup (added from the fixtures and marks of the test)",
+    )
+    config.addinivalue_line(
+        "markers",
+        "duckdb_work_group(attribute): the test runs on the Athena DuckDB workgroup "
+        "of the ENV attribute, and skips without it",
     )
 
 
@@ -45,7 +50,12 @@ def pytest_collection_modifyitems(items):
         items: The collected tests.
     """
     for item in items:
-        if "aws_test_schema" in getattr(item, "fixturenames", ()):
+        work_group = item.get_closest_marker("duckdb_work_group")
+        if work_group is not None:
+            item.add_marker(pytest.mark.aws)
+            if not getattr(ENV, work_group.args[0]):
+                item.add_marker(pytest.mark.skip(reason=f"No {work_group.args[0]} configured"))
+        elif "aws_test_schema" in getattr(item, "fixturenames", ()):
             item.add_marker(pytest.mark.aws)
 
 

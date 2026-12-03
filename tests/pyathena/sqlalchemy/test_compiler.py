@@ -2575,10 +2575,49 @@ class TestAthenaDuckDBDDLCompiler:
             ")\n"
         )
 
-    def test_create_table_requires_location(self):
+    def test_create_table_requires_location(self, monkeypatch):
+        monkeypatch.delenv("AWS_ATHENA_S3_STAGING_DIR", raising=False)
         table = Table("events", MetaData(), Column("id", Integer))
         with pytest.raises(exc.CompileError, match="requires a table location"):
             CreateTable(table).compile(_duckdb_engine("work_group=wg"))
+
+    @pytest.mark.parametrize(
+        ("schema", "schema_translate_map", "cursor_kwargs", "expected_table", "expected_location"),
+        [
+            ("logical", {"logical": "tenant"}, None, "tenant.events", "tenant"),
+            (None, {None: "tenant"}, None, "tenant.events", "tenant"),
+            ("logical", {"logical": None}, {"schema_name": "tenant"}, "tenant.events", "tenant"),
+            (None, None, {"schema_name": "tenant"}, "events", "tenant"),
+        ],
+        ids=["translated", "none_key", "none_target_cursor_kwargs", "unqualified_cursor_kwargs"],
+    )
+    def test_ddl_schema_as_on_version_3(
+        self, schema, schema_translate_map, cursor_kwargs, expected_table, expected_location
+    ):
+        # DDL names the table and its default location with the translated schema,
+        # or the database of the connection that initialized the dialect.
+        engine, calls = recording_engine(
+            query="s3_staging_dir=s3%3A%2F%2Fbucket%2Fpath%2F",
+            cursor_kwargs=cursor_kwargs,
+            engine_profile=ENGINE_DUCKDB,
+        )
+        table = Table("events", MetaData(schema=schema), Column("id", Integer))
+        with engine.connect().execution_options(schema_translate_map=schema_translate_map) as conn:
+            conn.execute(CreateTable(table))
+            conn.execute(DropTable(table))
+
+        (_, create, _), (_, drop, _) = calls
+        assert f"CREATE TABLE {expected_table} (" in create
+        assert f"location = 's3://bucket/path/{expected_location}/events/'" in create
+        assert drop.strip() == f"DROP TABLE {expected_table}"
+
+    def test_create_table_location_from_environment(self, monkeypatch):
+        # Before the dialect is initialized, the staging directory of the
+        # environment gives the default location, as on Athena engine version 3.
+        monkeypatch.setenv("AWS_ATHENA_S3_STAGING_DIR", "s3://bucket/env/")
+        table = Table("events", MetaData(schema="analytics"), Column("id", Integer))
+        sql = str(CreateTable(table).compile(_duckdb_engine("work_group=wg")))
+        assert "location = 's3://bucket/env/analytics/events/'" in sql
 
     @pytest.mark.parametrize(
         ("table_kwargs", "column_kwargs", "query", "option"),

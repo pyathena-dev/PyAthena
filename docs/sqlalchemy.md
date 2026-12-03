@@ -635,11 +635,11 @@ WITH (
 
 - `type` is `ICEBERG` when the `table_type` table property is `ICEBERG` in any case, and `HIVE` otherwise. The table properties are those of `awsathena_tblproperties`, or those of the URL's `tblproperties` when the table has none. The other table properties follow as `'key' = 'value'`.
 - `awsathena_file_format` and `awsathena_compression` become `format` and `compression`.
-- A location is required: `awsathena_location`, or the `location` or `s3_staging_dir` of the URL joined with the schema and table names. Without one, compiling the statement raises `CompileError`.
+- A location is required: `awsathena_location`, or the default location that the `location` table option describes for Athena engine version 3, `<base>/<schema>/<table>/`. Without one, compiling the statement raises `CompileError`.
 - Partition columns stay in the column list, and `PARTITIONED BY` names them, with their Iceberg transforms, such as `bucket(16, id)`.
 - `awsathena_row_format`, `awsathena_serdeproperties`, `awsathena_bucket_count`, and `awsathena_cluster`, and the connection options with the same meaning, raise `CompileError`. So does re-creating a reflected Hive table, which carries its row format.
 - The table comment is set after `CREATE TABLE` with `ALTER TABLE ... SET (comment = ...)`, because `COMMENT ON TABLE` fails on Iceberg tables, and column comments with `COMMENT ON COLUMN`.
-- Identifiers that need quoting, such as DuckDB keywords, are quoted with double quotes in DDL as in DML.
+- Identifiers that need quoting, such as DuckDB keywords, are quoted with double quotes in DDL as in DML, and the connection's `schema_translate_map` applies to DDL as to DML.
 
 Column types and `CAST` types use DuckDB's type syntax:
 

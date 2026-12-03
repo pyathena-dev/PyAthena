@@ -784,8 +784,8 @@ def _format_duckdb_float(formatter: Formatter, escaper: Callable[[str], str], va
 
 
 def _format_duckdb_seq(formatter: Formatter, escaper: Callable[[str], str], val: Any) -> str:
-    # Unlike _format_seq(), each element is rendered with str(), so a float
-    # keeps all its digits instead of six fractional ones.
+    # Each element is rendered with str() of its DuckDB literal: a finite float
+    # as its repr(), as _format_seq() renders it, and a Decimal as its CAST.
     results = []
     for v in val:
         func = formatter.get(v)
