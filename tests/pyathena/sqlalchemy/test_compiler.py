@@ -2494,13 +2494,63 @@ class TestAthenaDuckDBStatementCompiler:
             "CAST(a / b AS DECIMAL(38, 2))"
         )
 
-    def test_decimal_quotient_reads_type_decorator_impls(self):
-        # The operands divide as the declared impl, Numeric(10, 2), so the quotient
-        # takes its scale from it too, not from load_dialect_impl().
-        operand = _DialectScaleZeroNumeric()
-        assert _duckdb_sql(literal_column("1.00", operand) / literal_column("4.00", operand)) == (
-            "CAST(CAST(1.00 AS DECIMAL(38, 2)) / CAST(4.00 AS DECIMAL(38, 2)) AS DECIMAL(38, 2))"
+    @pytest.mark.parametrize(
+        ("type_", "scale"),
+        [
+            # The operands are cast with the declared impl, Numeric(10, 2), not
+            # with load_dialect_impl().
+            (_DialectScaleZeroNumeric(), 2),
+            # The operands are cast with the base type, not with the Athena variant.
+            (Numeric(10, 0).with_variant(Numeric(10, 2), "awsathena"), 0),
+        ],
+        ids=["type_decorator", "variant"],
+    )
+    def test_decimal_quotient_takes_the_scale_of_literal_column_casts(self, type_, scale):
+        # A typed literal_column() is cast to DECIMAL(38, s) as on Athena engine
+        # version 3, and the quotient takes the scale of those casts.
+        quotient = literal_column("1.00", type_) / literal_column("4.00", type_)
+        assert _duckdb_sql(quotient) == (
+            f"CAST(CAST(1.00 AS DECIMAL(38, {scale})) / CAST(4.00 AS DECIMAL(38, {scale})) "
+            f"AS DECIMAL(38, {scale}))"
         )
+
+    @pytest.mark.parametrize(
+        ("quotient", "scale"),
+        [
+            # The scale of a bound Decimal is the scale of its value, not of the
+            # Numeric(10, 2) that SQLAlchemy gives it, as on Athena engine version 3.
+            (literal_column("5.52", Numeric(10, 2)) / Decimal("1.2345"), 4),
+            (literal(Decimal("5.52")) / literal(Decimal("2.4")), 2),
+            (
+                literal(Decimal("5.52"), literal_execute=True)
+                / literal(Decimal("2.4"), literal_execute=True),
+                2,
+            ),
+            (column("i", Integer()) / Decimal("2.5"), 1),
+        ],
+        ids=["column_type", "untyped", "literal_execute", "integer_dividend"],
+    )
+    def test_bound_decimal_quotient_takes_the_scale_of_its_values(self, quotient, scale):
+        engine, calls = recording_engine(engine_profile=ENGINE_DUCKDB)
+        with engine.connect() as connection:
+            connection.execute(select(quotient))
+            sql = str(select(quotient).compile(connection, compile_kwargs={"literal_binds": True}))
+        ((_, operation, parameters),) = calls
+        assert f"AS DECIMAL(38, {scale}))" in DuckDBParameterFormatter().format(
+            operation, parameters
+        )
+        assert f"AS DECIMAL(38, {scale}))" in sql
+
+    def test_cached_quotient_takes_the_scale_of_each_execution(self):
+        engine, calls = recording_engine(engine_profile=ENGINE_DUCKDB)
+        with engine.connect() as connection:
+            for value in (Decimal("5.5"), Decimal("5.123")):
+                connection.execute(select(literal(value) / literal(Decimal("2"))))
+        scales = [
+            DuckDBParameterFormatter().format(operation, parameters).split("AS DECIMAL(38, ")[1][0]
+            for _, operation, parameters in calls
+        ]
+        assert scales == ["1", "3"]
 
     def test_interval_quotient_is_not_cast(self):
         # SQLAlchemy types an INTERVAL divided by a number as an INTERVAL.

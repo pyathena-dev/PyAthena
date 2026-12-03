@@ -4476,6 +4476,25 @@ SELECT {ENV.schema}.{table_name}.id, {ENV.schema}.{table_name}.name \n\
     @pytest.mark.parametrize(
         "engine", [{"work_group": ENV.duckdb_work_group, "engine_version": "DuckDB"}], indirect=True
     )
+    def test_duckdb_truediv_bound_decimal(self, engine):
+        engine, conn = engine
+        row = conn.execute(
+            select(
+                # SQLAlchemy gives the bind the column's NUMERIC(10, 2).
+                literal_column("5.52", types.Numeric(10, 2)) / Decimal("1.2345"),
+                sqlalchemy.literal(Decimal("5.52")) / sqlalchemy.literal(Decimal("2.4")),
+                sqlalchemy.literal(Decimal("5.52"), literal_execute=True)
+                / sqlalchemy.literal(Decimal("2.4"), literal_execute=True),
+            )
+        ).one()
+        # As on Athena engine version 3 (test_truediv_decimal), each quotient has
+        # the larger scale of its operands' values.
+        assert [str(value) for value in row] == ["4.4714", "2.30", "2.30"]
+
+    @requires_duckdb
+    @pytest.mark.parametrize(
+        "engine", [{"work_group": ENV.duckdb_work_group, "engine_version": "DuckDB"}], indirect=True
+    )
     def test_duckdb_view_reflection(self, engine):
         engine, conn = engine
         name = f"test_duckdb_view_{uuid.uuid4().hex[:8]}"
