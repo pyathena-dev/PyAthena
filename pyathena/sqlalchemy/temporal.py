@@ -365,11 +365,9 @@ class AthenaInterval(NativeForEmulated, sqltypes._AbstractInterval):  # type: ig
             return value
         if not isinstance(value, str):
             # A pyarrow.MonthDayNano; DuckDB intervals hold whole microseconds.
-            if value.months:
-                raise ValueError(_months_message(value))
-            return timedelta(days=value.days, microseconds=value.nanoseconds // 1000)
-        match = _INTERVAL_DAY_TO_SECOND.fullmatch(value)
-        if match is not None:
+            if not value.months:
+                return timedelta(days=value.days, microseconds=value.nanoseconds // 1000)
+        elif (match := _INTERVAL_DAY_TO_SECOND.fullmatch(value)) is not None:
             sign, days, hours, minutes, seconds, fraction = match.groups()
             interval = timedelta(
                 days=int(days),
@@ -379,8 +377,9 @@ class AthenaInterval(NativeForEmulated, sqltypes._AbstractInterval):  # type: ig
                 microseconds=int((fraction or "").ljust(6, "0")[:6]),
             )
             return -interval if sign else interval
-        match = _DUCKDB_INTERVAL.fullmatch(value)
-        if match is not None and (match["days"] is not None or match["hours"] is not None):
+        elif (match := _DUCKDB_INTERVAL.fullmatch(value)) is not None and (
+            match["days"] is not None or match["hours"] is not None
+        ):
             time = timedelta(
                 hours=int(match["hours"] or 0),
                 minutes=int(match["minutes"] or 0),
@@ -388,24 +387,12 @@ class AthenaInterval(NativeForEmulated, sqltypes._AbstractInterval):  # type: ig
                 microseconds=int((match["fraction"] or "").ljust(6, "0")[:6]),
             )
             return timedelta(days=int(match["days"] or 0)) + (-time if match["sign"] else time)
-        if _DUCKDB_INTERVAL_MONTHS.search(value):
-            raise ValueError(_months_message(value))
+        if not isinstance(value, str) or _DUCKDB_INTERVAL_MONTHS.search(value):
+            raise ValueError(
+                f"The interval {value!r} has months or years, which a timedelta cannot hold; "
+                "read it as text, such as with cast(expression, String())"
+            )
         raise ValueError(f"Invalid INTERVAL value: {value!r}")
-
-
-def _months_message(value: Any) -> str:
-    """Return the message of the error for an interval with months or years.
-
-    Args:
-        value: The interval.
-
-    Returns:
-        The message.
-    """
-    return (
-        f"The interval {value!r} has months or years, which a timedelta cannot hold; "
-        "read it as text, such as with cast(expression, String())"
-    )
 
 
 def _string_quote(dialect: Dialect) -> Callable[[str], str]:
