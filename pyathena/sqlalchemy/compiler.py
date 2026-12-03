@@ -29,6 +29,7 @@ from sqlalchemy.sql.elements import (
     Over,
     Slice,
     TextClause,
+    TypeCoerce,
     UnaryExpression,
     _label_reference,
     _textual_label_reference,
@@ -2521,19 +2522,24 @@ class AthenaDuckDBStatementCompiler(AthenaStatementCompiler):
             # operand is narrower than Athena's, as for sum(). An operand of
             # another type, such as NullType, has no scale.
             scales: list[int] = []
-            bound: list[tuple[str, int | None]] = []
+            bound: list[tuple[str, int | None, Callable[[Any], Any] | None]] = []
             for operand, operand_type in ((binary.left, left_type), (binary.right, right_type)):
                 # The scale of the operand as the SQL writes it: the cast that
                 # AthenaStatementCompiler gives a typed literal_column(), or the
                 # operand's type for this dialect.
                 written = self._cast_decimal_literal_column(operand, operand_type)
                 scale = self._exact_scale(written.type)
-                if isinstance(operand, BindParameter):
-                    # A bound Decimal is written with the scale of its value.
+                # type_coerce() writes the bound parameter that it types.
+                bind = operand.typed_expression if isinstance(operand, TypeCoerce) else operand
+                if isinstance(bind, BindParameter):
+                    # A bound Decimal is written with the scale of its value, as
+                    # its bind processor returns it, such as a Decimal that a
+                    # TypeDecorator quantizes.
+                    processor = bind.type.dialect_impl(self.dialect).bind_processor(self.dialect)
                     if kw.get("literal_binds"):
-                        scale = self._value_scale(operand.effective_value, scale)
+                        scale = self._value_scale(bind.effective_value, scale, processor)
                     else:
-                        bound.append((self.bind_names[operand], scale))
+                        bound.append((self.bind_names[bind], scale, processor))
                         continue
                 if scale is not None:
                     scales.append(scale)
@@ -2544,17 +2550,23 @@ class AthenaDuckDBStatementCompiler(AthenaStatementCompiler):
         return sql
 
     @staticmethod
-    def _value_scale(value: Any, fallback: int | None) -> int | None:
+    def _value_scale(
+        value: Any, fallback: int | None, processor: Callable[[Any], Any] | None = None
+    ) -> int | None:
         """Return the scale with which a bound value is written.
 
         Args:
             value: The bound value.
             fallback: The scale of the parameter's type.
+            processor: The bind processor of the parameter, which gives the
+                value that the DB API formatter writes.
 
         Returns:
             The scale of a finite ``Decimal``, 0 for an ``int``, or the fallback
             for another value.
         """
+        if value is not None and processor is not None:
+            value = processor(value)
         if isinstance(value, Decimal) and value.is_finite():
             exponent = value.as_tuple().exponent
             return max(0, -exponent) if isinstance(exponent, int) else fallback
@@ -2563,7 +2575,10 @@ class AthenaDuckDBStatementCompiler(AthenaStatementCompiler):
         return fallback
 
     def _quotient_scale(
-        self, scales: list[int], bound: list[tuple[str, int | None]], **kw: Any
+        self,
+        scales: list[int],
+        bound: list[tuple[str, int | None, Callable[[Any], Any] | None]],
+        **kw: Any,
     ) -> str:
         """Render the scale of a decimal quotient with bound operands as a parameter.
 
@@ -2573,8 +2588,9 @@ class AthenaDuckDBStatementCompiler(AthenaStatementCompiler):
 
         Args:
             scales: The scales of the operands that are not bound parameters.
-            bound: The name of each bound operand and the scale of its type,
-                which applies when its value is not a ``Decimal`` or an ``int``.
+            bound: The name of each bound operand, the scale of its type, which
+                applies when its value is not a ``Decimal`` or an ``int``, and
+                its bind processor.
             **kw: Compiler keyword arguments.
 
         Returns:
@@ -2585,7 +2601,9 @@ class AthenaDuckDBStatementCompiler(AthenaStatementCompiler):
         )
         sql = self.process(parameter, **kw)
         if "_quotient_scales" not in self.__dict__:
-            self._quotient_scales: dict[str, tuple[list[int], list[tuple[str, int | None]]]] = {}
+            self._quotient_scales: dict[
+                str, tuple[list[int], list[tuple[str, int | None, Callable[[Any], Any] | None]]]
+            ] = {}
         self._quotient_scales[self.bind_names[parameter]] = (scales, bound)
         return sql
 
@@ -2605,14 +2623,26 @@ class AthenaDuckDBStatementCompiler(AthenaStatementCompiler):
         if quotient_scales and parameters is not None:
             escaped = self.escaped_bind_names
             for name, (scales, bound) in quotient_scales.items():
+                key = name if name in parameters else escaped.get(name, name)
                 values = list(scales)
-                for operand, fallback in bound:
-                    value = parameters.get(operand, parameters.get(escaped.get(operand, operand)))
-                    scale = self._value_scale(value, fallback)
+                for operand, fallback, processor in bound:
+                    operand_key = (
+                        operand if operand in parameters else escaped.get(operand, operand)
+                    )
+                    if operand_key not in parameters:
+                        # A literal_execute value that render_postcompile has
+                        # already written into the SQL; its scale was computed
+                        # when it was written.
+                        if key in parameters:
+                            break
+                        value = None
+                    else:
+                        value = parameters[operand_key]
+                    scale = self._value_scale(value, fallback, processor)
                     if scale is not None:
                         values.append(scale)
-                key = name if name in parameters else escaped.get(name, name)
-                parameters[key] = max(values, default=0)
+                else:
+                    parameters[key] = max(values, default=0)
         return parameters
 
     @override

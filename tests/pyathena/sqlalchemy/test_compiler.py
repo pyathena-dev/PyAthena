@@ -299,6 +299,16 @@ class _DialectScaleZeroNumeric(types.TypeDecorator):
         return dialect.type_descriptor(Numeric(10, 0))
 
 
+class _Cents(types.TypeDecorator):
+    """A NUMERIC(10, 2) that quantizes its bound values to cents."""
+
+    impl = Numeric(10, 2)
+    cache_ok = True
+
+    def process_bind_param(self, value, dialect):
+        return None if value is None else Decimal(value).quantize(Decimal("0.01"))
+
+
 class _DialectNumericFloat(types.TypeDecorator):
     """A FLOAT whose Athena implementation is a scale-0 NUMERIC."""
 
@@ -2527,8 +2537,19 @@ class TestAthenaDuckDBStatementCompiler:
                 2,
             ),
             (column("i", Integer()) / Decimal("2.5"), 1),
+            # type_coerce() writes the bound parameter that it types.
+            (type_coerce(literal(Decimal("1.25")), Numeric()) / literal_column("1", Integer()), 2),
+            # The formatter writes the value that the bind processor returns, 1.00.
+            (literal(Decimal("1"), _Cents()) / literal_column("4", Integer()), 2),
         ],
-        ids=["column_type", "untyped", "literal_execute", "integer_dividend"],
+        ids=[
+            "column_type",
+            "untyped",
+            "literal_execute",
+            "integer_dividend",
+            "type_coerce",
+            "bind_processor",
+        ],
     )
     def test_bound_decimal_quotient_takes_the_scale_of_its_values(self, quotient, scale):
         engine, calls = recording_engine(engine_profile=ENGINE_DUCKDB)
@@ -2540,6 +2561,16 @@ class TestAthenaDuckDBStatementCompiler:
             operation, parameters
         )
         assert f"AS DECIMAL(38, {scale}))" in sql
+
+    def test_postcompile_quotient_keeps_the_scale_of_its_literal(self):
+        # render_postcompile writes the literal_execute value into the SQL, and
+        # the parameters keep the scale it was written with.
+        quotient = literal(Decimal("1.25"), literal_execute=True) / literal_column("1", Integer())
+        compiled = select(quotient).compile(
+            _duckdb_engine(), compile_kwargs={"render_postcompile": True}
+        )
+        sql = DuckDBParameterFormatter().format(str(compiled), compiled.params)
+        assert "CAST('1.25' AS DECIMAL(3,2)) / 1 AS DECIMAL(38, 2))" in sql
 
     def test_cached_quotient_takes_the_scale_of_each_execution(self):
         engine, calls = recording_engine(engine_profile=ENGINE_DUCKDB)
