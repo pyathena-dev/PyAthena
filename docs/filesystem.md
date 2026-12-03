@@ -175,9 +175,11 @@ with `outfile` writes the objects into it one after another, in order.
 transfer ends, also when it fails; `put` transfers only the local files, not the
 directories. Before uploading anything, `put` raises `ValueError` if the destination of
 a local file is not an S3 path, names a version, or names the object of another file; a
-destination without a key, to which `put_file` writes nothing, is not checked. It passes
-its destinations to `put_file` without the protocol, while `get` passes the sources of
-two lists to `get_file` with the protocol they are given with, if any.
+destination without a key, to which `put_file` writes nothing, is not checked. `copy`,
+`get` and `put` pass their paths to `cp_file`, `get_file` and `put_file` without the
+protocol, also those of two lists, `mv` copies its paths in the same form, and `get`
+names the branch of its callback for a source the same way. `pipe` passes each path to
+`pipe_file` as an `S3Path`.
 
 `rm` deletes up to 1,000 objects per DeleteObjects request, `batch_size` requests at a
 time. Its `max_workers` argument is a deprecated alias of `batch_size`. Unlike the
@@ -768,8 +770,7 @@ also where `*`, `?` or `[` occur before the query: `rm("s3://YOUR_S3_BUCKET/key?
 deletes only the key `key?versionId=`.
 A bucket path with a version, such as `s3://YOUR_S3_BUCKET?versionId=v1` or
 `s3://YOUR_S3_BUCKET/?versionId=v1`, is not an S3 path: as for any invalid path, the
-methods that read it as a path raise `ValueError`, except that `isfile()` returns `False`
-and `cat_ranges()` handles the error as its `on_error` says, while `glob()` reads it as a
+methods that read it as a path raise `ValueError`, while `glob()` reads it as a
 pattern. `invalidate_cache()` invalidates
 `s3://YOUR_S3_BUCKET/?versionId=v1` as the listed name of the key `?versionId=v1` at the
 root of the bucket. In contrast,
@@ -842,10 +843,25 @@ A path passed to a method of the filesystem may start with `s3://` or `s3a://`, 
 functions, such as `fsspec.open_files()` and `fsspec.get_mapper()`, read `::` as the
 separator of a chained URL, so pass them `s3://` paths. One protocol is removed, so a
 method that reads a path that starts with two, such as `s3://s3://YOUR_S3_BUCKET/key`,
-raises `ValueError`, except that `isfile()` returns `False`, and that `cat_ranges()` with
-the default `on_error="return"` returns the error for that range, as for any invalid
-path. `unstrip_protocol()` writes
+raises `ValueError`, as for any invalid path. `unstrip_protocol()` writes
 `s3::YOUR_S3_BUCKET/key` as `s3://YOUR_S3_BUCKET/key`, and does not check the path.
+
+A subclass that sets `protocol` reads the paths of every method with its own protocols:
+with `protocol = ("myfs",)`, the methods accept `myfs://YOUR_S3_BUCKET/key`,
+`myfs::YOUR_S3_BUCKET/key` and `YOUR_S3_BUCKET/key`, and raise `ValueError` for
+`s3://YOUR_S3_BUCKET/key` and `myfs://s3://YOUR_S3_BUCKET/key`. A subclass of
+`AioS3FileSystem` reads them with its protocols before its internal `S3FileSystem`
+receives them.
+
+The methods that read a path as an S3 path check it before their first request: `isfile()`
+raises `ValueError` for a path that is not an S3 path, and of the errors of its lookup it
+catches only an `OSError`, such as that of a missing object, for which it returns `False`;
+`cat_ranges()` raises the
+`ValueError` of an invalid path also with `on_error="return"`; and `copy()`, `mv()`,
+`get()`, `put()`, `pipe()`, `rm()` and `cat()` raise it for a source or a destination,
+also for an entry of a list that they do not pair. Because `get_mapper()` checks a key
+with `isfile()`, `key in fs.get_mapper(root)` raises `ValueError` for a key that makes
+no S3 path.
 
 ### Keys that look like version paths
 
@@ -866,10 +882,19 @@ fs.get_file(path, "local-file")
 fs.put_file("local-file", path)
 ```
 
-`info()`, `cat_file()`, `cp_file()`, `get_file()`, `put_file()`, `sign()`, `metadata()`,
-`getxattr()` and `setxattr()`, their asynchronous counterparts, `S3File`, `S3Core` and
-`S3PathPairing` accept an `S3Path`. `S3Path.of()` parses a path string and returns an
-`S3Path` as it is. `S3Path("YOUR_S3_BUCKET", "")` is the bucket path, as
+Every method of `S3FileSystem` and `AioS3FileSystem` that takes a path, and `S3File`,
+`S3Core` and `S3PathPairing`, accept an `S3Path`. An `S3Path` is never parsed again or
+read as a glob pattern: it names the object of its key as written, also a key that ends
+in a slash, such as the folder marker `dir/`, and the directory of its key without the
+trailing slashes. `fs.ls(S3Path("YOUR_S3_BUCKET", "dir/"))` lists the directory `dir`,
+as `fs.ls("s3://YOUR_S3_BUCKET/dir/")` does, while `fs.open()`, and `rm()`, `cat()`,
+`copy()` and `get()` without `recursive`, address the object `dir/`; with `recursive`,
+they address it, if it exists, and what is listed below the directory `dir`, but not the
+object `dir`. `fs.glob()` returns the name of an `S3Path`, `str()` of it, if
+`fs.info()` finds it, as the object or as the directory. A single `S3Path` source that
+`get()` writes into a local directory is named after its key without the trailing slash.
+`S3Path("YOUR_S3_BUCKET", "/")` is the key `/`, and its directory holds the keys that
+start with `/`. `S3Path.of()` parses a path string and returns an `S3Path` as it is. `S3Path("YOUR_S3_BUCKET", "")` is the bucket path, as
 `S3Path("YOUR_S3_BUCKET")` is, and `S3Path("YOUR_S3_BUCKET", "a/x", "")` names the key
 `a/x` without a version, as `S3Path("YOUR_S3_BUCKET", "a/x")` does.
 
@@ -880,19 +905,33 @@ named after the file, also when its name ends in such a query. The names that th
 methods return are strings, so the name of such a key, passed back to a method as a
 path string, names the version, or raises `ValueError` for a key at the root of the
 bucket, such as `?versionId=v1`, whose name is a bucket path with a version. The same
-holds for the compositions that pass path strings, such as `fsspec.open()`,
-`fsspec.open_files()` and `get_mapper()` (`FSMap`).
+holds for an fsspec composition that passes the path string to a method, such as
+`fsspec.open(url, expand=False)` or `get_mapper()` (`FSMap`). Where fsspec expands a path
+itself, such as `fsspec.open_files()` with a list of paths in a read or append mode, it
+reads the path as a glob pattern, whose `?` matches any character. The methods and
+`fsspec.open(url, expand=False)` name the version, and an `S3Path` names its bucket, key
+and version as they are.
 `FSMap` removes a trailing slash from its keys, so a version ID that ends in a slash
-cannot be named through `get_mapper()`.
+cannot be named through `get_mapper()`. The directory of a listed entry, such as the
+directory `bucket/dir/` of the keys `dir//x`, is named by its bucket and key, whose
+`to_path()` is `S3Path("bucket", "dir/")`; passed back to a method, that path addresses
+the directory `dir`. `get_mapper()` takes the root of an `S3Path` as `str()` of it, which
+fsspec reads as a path string: the root `S3Path("YOUR_S3_BUCKET", "/")` is the bucket
+there.
 
 A file opened with an `S3Path` of such a key, without a version, has the name of the
 key as its `path`. Its `url()`, `metadata()`, `getxattr()` and `setxattr()` address its
-bucket, key and version, and a pickled copy of the file reopens its `path`, which names
-the version.
+bucket, key and version, and a pickled copy of the file reopens the same bucket, key
+and version: that of its path or `version_id`, or, with `version_aware=True`, the version
+pinned when it was opened. A file names its path as `str()` of the `S3Path` that it was opened with,
+so `fs.open("s3://YOUR_S3_BUCKET/a/x?versionID=v1").path` is
+`YOUR_S3_BUCKET/a/x?versionId=v1`. `open()` infers a `compression` of `"infer"` from the
+key, so `s3://YOUR_S3_BUCKET/a/x.gz?versionId=v1` is read as gzip.
 
 ### Trailing slashes
 
-What a trailing slash names depends on the method:
+What a trailing slash of a path string names depends on the method; an `S3Path` is read
+as described under Keys that look like version paths:
 
 | Methods | `s3://YOUR_S3_BUCKET/dir/` | `s3://YOUR_S3_BUCKET//` |
 | --- | --- | --- |
@@ -1310,6 +1349,12 @@ string source whose destination string would name another path, such as `k` copi
 the directory `b?versionId=/`, whose destination is the key `b?versionId=/k`.
 `conflict_candidates()` returns
 the candidates of `S3Path` sources as `S3Path` objects, and `missing` accepts them.
+`path1` and `path2` may each be a single `S3Path`, which is paired as a single path
+string is, except that it is no glob pattern and its trailing slash is part of its key:
+as a destination that is a directory, it names the directory of its key without the
+trailing slashes, and otherwise its key as written. `delete_paths()` accepts an
+`S3Path` too, and `S3Path("YOUR_S3_BUCKET", "/")` is the key `/` there, while the string
+`YOUR_S3_BUCKET//` is the bucket.
 
 A pairing is a frozen dataclass of `path1`, `path2`, `recursive` and `maxdepth`, and
 holds no filesystem. The filesystems read from it what to look up (`expands`,

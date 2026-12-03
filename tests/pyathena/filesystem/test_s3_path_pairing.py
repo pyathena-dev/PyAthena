@@ -435,3 +435,62 @@ class TestS3PathPairing:
     def test_delete_paths_bucket(self, path):
         with pytest.raises(ValueError, match="Cannot delete the bucket"):
             S3PathPairing.delete_paths(path)
+
+    def test_delete_paths_s3path(self):
+        # GH-1491: an S3Path names its key as written: the key "/" of
+        # S3Path("bucket", "/") is deleted, while "bucket//" is the bucket.
+        versioned = S3Path("bucket", "k", "v1")
+        assert S3PathPairing.delete_paths([S3Path("bucket", "/"), versioned]) == (
+            [versioned],
+            [S3Path("bucket", "/")],
+        )
+        with pytest.raises(ValueError, match="Cannot delete the bucket"):
+            S3PathPairing.delete_paths(S3Path("bucket"))
+
+    @pytest.mark.parametrize(
+        ("path1", "path2", "sources", "destination_is_dir", "expected"),
+        [
+            # GH-1491: a single S3Path source is paired as a single path
+            # string, named after its key, also one that ends in a slash.
+            (
+                S3Path("bucket", "dir/"),
+                "s3://bucket/dst",
+                [S3Path("bucket", "dir/")],
+                False,
+                [(S3Path("bucket", "dir/"), S3Path("bucket", "dst"))],
+            ),
+            (
+                S3Path("bucket", "a"),
+                "s3://bucket/dst",
+                [S3Path("bucket", "a")],
+                True,
+                [(S3Path("bucket", "a"), S3Path("bucket", "dst/a"))],
+            ),
+            # An S3Path destination is the object of its key as written, or,
+            # as a directory, the directory of its key without the slashes.
+            (
+                "s3://bucket/a",
+                S3Path("bucket", "out/"),
+                ["bucket/a"],
+                False,
+                [("bucket/a", S3Path("bucket", "out/"))],
+            ),
+            (
+                "s3://bucket/a",
+                S3Path("bucket", "out/"),
+                ["bucket/a"],
+                True,
+                [("bucket/a", S3Path("bucket", "out/a"))],
+            ),
+        ],
+    )
+    def test_s3_copy_pairs_single_s3path(self, path1, path2, sources, destination_is_dir, expected):
+        pairing = S3PathPairing(path1, path2)
+        assert pairing.looks_up_destination
+        assert pairing.s3_copy_pairs(sources, destination_is_dir) == expected
+
+    def test_s3_copy_pairs_into_versioned_s3path(self):
+        # GH-1491: nothing is written below a version.
+        pairing = S3PathPairing("s3://bucket/a", S3Path("bucket", "out", "v1"))
+        with pytest.raises(ValueError, match="versioned"):
+            pairing.s3_copy_pairs(["bucket/a"], True)

@@ -69,6 +69,8 @@ from tests.pyathena.util import (
     forking,
     interrupt_each_opcode,
     mock_client,
+    other_doubled_uri,
+    other_uri,
     overlapping_calls,
     poll_until,
     record_core_requests,
@@ -84,6 +86,7 @@ from tests.pyathena.util import (
     shutdown_bounded,
     store_s3_objects,
     stub_move_with_source_params,
+    typed_s3_path,
     wait_until,
 )
 
@@ -117,7 +120,76 @@ PATH_CALLS = [
         False,
         id="get_mapper",
     ),
+    # GH-1491: the lookups, listings and reads convert their paths with the
+    # protocols of the class before the internal S3FileSystem receives them.
+    pytest.param(lambda fs, p, local: fs.info(p("bucket/key"))["name"], False, id="info"),
+    pytest.param(lambda fs, p, local: fs.ls(p("bucket/dir")), False, id="ls"),
+    pytest.param(lambda fs, p, local: fs.exists(p("bucket/key")), False, id="exists"),
+    pytest.param(lambda fs, p, local: fs.isfile(p("bucket/key")), False, id="isfile"),
+    pytest.param(lambda fs, p, local: fs.find(p("bucket/dir")), False, id="find"),
+    pytest.param(lambda fs, p, local: list(fs.walk(p("bucket/dir"))), False, id="walk"),
+    pytest.param(lambda fs, p, local: fs.du(p("bucket/dir")), False, id="du"),
+    pytest.param(
+        lambda fs, p, local: fs.expand_path(p("bucket/dir"), recursive=True),
+        False,
+        id="expand_path",
+    ),
+    pytest.param(lambda fs, p, local: fs.cat(p("bucket/key")), False, id="cat"),
+    pytest.param(
+        lambda fs, p, local: fs.cat_ranges([p("bucket/key")], 0, 1), False, id="cat_ranges"
+    ),
+    pytest.param(lambda fs, p, local: _read_open(fs, p("bucket/key")), False, id="open"),
+    pytest.param(
+        lambda fs, p, local: asyncio.run(_read_open_async(fs, p("bucket/key"))),
+        False,
+        id="open_async",
+    ),
+    pytest.param(
+        lambda fs, p, local: fs.get(p("bucket/dir"), p(f"{local}/dst"), recursive=True),
+        False,
+        id="get-recursive",
+    ),
+    pytest.param(lambda fs, p, local: fs.rm_file(p("bucket/key")), False, id="rm_file"),
+    pytest.param(lambda fs, p, local: fs.touch(p("bucket/new")), False, id="touch"),
+    pytest.param(lambda fs, p, local: fs.cat_file(p("bucket/key")), False, id="cat_file"),
+    pytest.param(lambda fs, p, local: fs.sign(p("bucket/key")), False, id="sign"),
+    pytest.param(lambda fs, p, local: fs.metadata(p("bucket/key")), False, id="metadata"),
+    pytest.param(lambda fs, p, local: fs.get_tags(p("bucket/key")), False, id="get_tags"),
+    pytest.param(lambda fs, p, local: fs.chmod(p("bucket/key"), "private"), False, id="chmod"),
+    pytest.param(
+        lambda fs, p, local: fs.chmod(p("bucket/dir"), "private", recursive=True),
+        False,
+        id="chmod-recursive",
+    ),
 ]
+
+
+def _read_open(fs, path):
+    """Read a file that ``open()`` opens, and close it.
+
+    Args:
+        fs: The filesystem.
+        path: The path.
+
+    Returns:
+        The bytes of the file.
+    """
+    with fs.open(path, "rb") as f:
+        return f.read()
+
+
+async def _read_open_async(fs, path):
+    """Read a file that ``open_async()`` opens, and close it.
+
+    Args:
+        fs: The filesystem.
+        path: The path.
+
+    Returns:
+        The bytes of the file.
+    """
+    async with await fs.open_async(path, "rb") as f:
+        return await f.read()
 
 
 class _RecordingCallback(Callback):
@@ -720,36 +792,89 @@ class TestAioS3FileSystem:
         assert outcomes[1] == outcomes[0]
 
     @pytest.mark.parametrize(
-        ("method", "sync_method", "args", "kwargs", "returns"),
+        ("method", "sync_method", "args", "kwargs", "returns", "passed"),
         [
             # "fn" is also the name of the callable argument of the pool.
-            ("_metadata", "metadata", ("s3://bucket/key",), {"fn": 1}, True),
-            ("_getxattr", "getxattr", ("s3://bucket/key", "m"), {"fn": 1}, True),
-            ("_setxattr", "setxattr", ("s3://bucket/key",), {"fn": "2"}, False),
-            ("_get_tags", "get_tags", ("s3://bucket/key",), {}, True),
-            ("_put_tags", "put_tags", ("s3://bucket/key", {"b": "2"}), {"mode": "m"}, False),
-            ("_chmod", "chmod", ("s3://bucket/key", "private"), {"fn": 1}, False),
+            # GH-1491: the path is passed converted with the protocols of the
+            # class.
+            (
+                "_metadata",
+                "metadata",
+                ("s3://bucket/key",),
+                {"fn": 1},
+                True,
+                (S3Path("bucket", "key"),),
+            ),
+            (
+                "_getxattr",
+                "getxattr",
+                ("s3://bucket/key", "m"),
+                {"fn": 1},
+                True,
+                (S3Path("bucket", "key"), "m"),
+            ),
+            (
+                "_setxattr",
+                "setxattr",
+                ("s3://bucket/key",),
+                {"fn": "2"},
+                False,
+                (S3Path("bucket", "key"),),
+            ),
+            ("_get_tags", "get_tags", ("s3://bucket/key",), {}, True, (S3Path("bucket", "key"),)),
+            (
+                "_put_tags",
+                "put_tags",
+                ("s3://bucket/key", {"b": "2"}),
+                {"mode": "m"},
+                False,
+                (S3Path("bucket", "key"), {"b": "2"}),
+            ),
+            (
+                "_chmod",
+                "_chmod",
+                ("s3://bucket/key", "private"),
+                {"fn": 1},
+                False,
+                (S3Path("bucket", "key"), None, "private"),
+            ),
             (
                 "_object_version_info",
                 "object_version_info",
                 ("s3://bucket/key",),
                 {"fn": 1},
                 True,
+                (S3Path("bucket", "key"),),
             ),
-            ("_list_multipart_uploads", "list_multipart_uploads", ("s3://bucket",), {}, True),
+            (
+                "_list_multipart_uploads",
+                "list_multipart_uploads",
+                ("s3://bucket",),
+                {},
+                True,
+                (S3Path("bucket"),),
+            ),
             (
                 "_clear_multipart_uploads",
                 "clear_multipart_uploads",
                 ("s3://bucket",),
                 {},
                 False,
+                (S3Path("bucket"),),
             ),
-            ("_checksum", "checksum", ("s3://bucket/key",), {"refresh": True, "fn": 1}, True),
-            ("_created", "created", ("s3://bucket/key",), {}, True),
-            ("_modified", "modified", ("s3://bucket/key",), {}, True),
+            (
+                "_checksum",
+                "checksum",
+                ("s3://bucket/key",),
+                {"refresh": True, "fn": 1},
+                True,
+                (S3Path("bucket", "key"),),
+            ),
+            ("_created", "created", ("s3://bucket/key",), {}, True, (S3Path("bucket", "key"),)),
+            ("_modified", "modified", ("s3://bucket/key",), {}, True, (S3Path("bucket", "key"),)),
             (
                 "_tree",
-                "tree",
+                "_tree_of",
                 ("s3://bucket/dir",),
                 {
                     "recursion_limit": 1,
@@ -761,6 +886,7 @@ class TestAioS3FileSystem:
                     "indent_size": 2,
                 },
                 True,
+                ("s3://bucket/dir", S3Path("bucket", "dir")),
             ),
             (
                 "_du",
@@ -768,12 +894,13 @@ class TestAioS3FileSystem:
                 ("s3://bucket",),
                 {"total": False, "maxdepth": 1, "withdirs": True},
                 True,
+                (S3Path("bucket"),),
             ),
         ],
     )
     @pytest.mark.asyncio
     async def test_coroutine_forms_run_in_the_threads_of_the_filesystem(
-        self, method, sync_method, args, kwargs, returns
+        self, method, sync_method, args, kwargs, returns, passed
     ):
         # GH-1457: the coroutine forms of the methods that run on the
         # caller's thread run them in the threads of the filesystem with the
@@ -811,33 +938,65 @@ class TestAioS3FileSystem:
         # The coroutine returned after the call ended.
         assert ended.is_set()
         [(call_args, call_kwargs, in_pool)] = calls
-        assert call_args == args
+        assert call_args == passed
         assert call_kwargs.items() >= kwargs.items()
         assert in_pool
         fs.close()
 
     @pytest.mark.parametrize(
-        ("method", "args"),
+        ("method", "sync_method", "args", "passed"),
         [
-            ("metadata", ("s3://bucket/key",)),
-            ("getxattr", ("s3://bucket/key", "m")),
-            ("setxattr", ("s3://bucket/key",)),
-            ("get_tags", ("s3://bucket/key",)),
-            ("put_tags", ("s3://bucket/key", {"b": "2"})),
-            ("chmod", ("s3://bucket/key", "private")),
-            ("object_version_info", ("s3://bucket/key",)),
-            ("list_multipart_uploads", ("s3://bucket",)),
-            ("clear_multipart_uploads", ("s3://bucket",)),
-            ("checksum", ("s3://bucket/key",)),
-            ("created", ("s3://bucket/key",)),
-            ("modified", ("s3://bucket/key",)),
-            ("tree", ("s3://bucket/dir",)),
-            ("touch", ("s3://bucket/key",)),
-            ("rmdir", ("s3://bucket",)),
+            # GH-1491: the path is passed converted with the protocols of the
+            # class.
+            ("metadata", "metadata", ("s3://bucket/key",), (S3Path("bucket", "key"),)),
+            ("getxattr", "getxattr", ("s3://bucket/key", "m"), (S3Path("bucket", "key"), "m")),
+            ("setxattr", "setxattr", ("s3://bucket/key",), (S3Path("bucket", "key"),)),
+            ("get_tags", "get_tags", ("s3://bucket/key",), (S3Path("bucket", "key"),)),
+            (
+                "put_tags",
+                "put_tags",
+                ("s3://bucket/key", {"b": "2"}),
+                (S3Path("bucket", "key"), {"b": "2"}),
+            ),
+            (
+                "chmod",
+                "_chmod",
+                ("s3://bucket/key", "private"),
+                (S3Path("bucket", "key"), None, "private"),
+            ),
+            (
+                "object_version_info",
+                "object_version_info",
+                ("s3://bucket/key",),
+                (S3Path("bucket", "key"),),
+            ),
+            (
+                "list_multipart_uploads",
+                "list_multipart_uploads",
+                ("s3://bucket",),
+                (S3Path("bucket"),),
+            ),
+            (
+                "clear_multipart_uploads",
+                "clear_multipart_uploads",
+                ("s3://bucket",),
+                (S3Path("bucket"),),
+            ),
+            ("checksum", "checksum", ("s3://bucket/key",), (S3Path("bucket", "key"),)),
+            ("created", "created", ("s3://bucket/key",), (S3Path("bucket", "key"),)),
+            ("modified", "modified", ("s3://bucket/key",), (S3Path("bucket", "key"),)),
+            (
+                "tree",
+                "_tree_of",
+                ("s3://bucket/dir",),
+                ("s3://bucket/dir", S3Path("bucket", "dir")),
+            ),
+            ("touch", "touch", ("s3://bucket/key",), (S3Path("bucket", "key"),)),
+            ("rmdir", "rmdir", ("s3://bucket",), (S3Path("bucket"),)),
         ],
     )
     @pytest.mark.asyncio
-    async def test_sync_forms_run_inside_the_event_loop(self, method, args):
+    async def test_sync_forms_run_inside_the_event_loop(self, method, sync_method, args, passed):
         # GH-1457: the synchronous forms of these methods run on the caller's
         # thread, not through fsspec's event loop, so that they also work on
         # an asynchronous filesystem inside a running event loop, where
@@ -846,12 +1005,12 @@ class TestAioS3FileSystem:
         calls = []
         setattr(
             fs._sync_fs,
-            method,
+            sync_method,
             lambda *call_args, **_kwargs: calls.append((call_args, threading.get_ident())),
         )
 
         getattr(fs, method)(*args)
-        assert calls == [(args, threading.get_ident())]
+        assert calls == [(passed, threading.get_ident())]
         fs.close()
 
     @pytest.mark.asyncio
@@ -1006,7 +1165,83 @@ class TestAioS3FileSystem:
             ["src"],
         )
 
-    def _path_call_outcomes(self, monkeypatch, tmp_path, call, transaction, converters):
+    @pytest.mark.parametrize(("call", "transaction"), [c for c in PATH_CALLS if c.id != "glob"])
+    def test_s3path_paths(self, request, monkeypatch, tmp_path, call, transaction):
+        # GH-1491: as in S3FileSystem, every method takes an S3Path, which
+        # names what the path string of its bucket and key names.
+        outcomes = self._path_call_outcomes(
+            monkeypatch, tmp_path, call, transaction, (s3_uri, typed_s3_path)
+        )
+        if request.node.callspec.id == "tree":
+            root, _, rest = outcomes[1][0].partition("\n")
+            assert root == "bucket/dir"
+            outcomes[1] = (f"s3://bucket/dir\n{rest}", *outcomes[1][1:])
+        assert outcomes[1] == outcomes[0]
+
+    @pytest.mark.parametrize(("call", "transaction"), PATH_CALLS)
+    def test_subclass_protocol_paths(self, request, monkeypatch, tmp_path, call, transaction):
+        # GH-1491, GH-1647 (item 6): a subclass reads its paths with its own
+        # protocols before the internal S3FileSystem, whose protocols are
+        # s3 and s3a, receives them; an expanded get() raised ValueError.
+        class Filesystem(AioS3FileSystem):
+            protocol = ("other",)
+
+        outcomes = self._path_call_outcomes(
+            monkeypatch,
+            tmp_path,
+            call,
+            transaction,
+            (s3_uri, other_uri),
+            (AioS3FileSystem, Filesystem),
+        )
+        if request.node.callspec.id in ("tree", "unstrip_protocol", "get_mapper"):
+            outcomes[1] = (outcomes[1][0].replace("other://", "s3://"), *outcomes[1][1:])
+        assert outcomes[1] == outcomes[0]
+
+    @pytest.mark.parametrize(
+        ("call", "transaction"), [c for c in PATH_CALLS if c.id != "unstrip_protocol"]
+    )
+    @pytest.mark.parametrize("convert", [s3_uri, other_doubled_uri])
+    def test_subclass_rejects_other_protocols(self, tmp_path, call, transaction, convert):
+        # GH-1491: as in S3FileSystem, a subclass rejects a protocol that is
+        # not one of its own, which the internal S3FileSystem would remove.
+        class Filesystem(AioS3FileSystem):
+            protocol = ("other",)
+
+        local = tmp_path / "local"
+        local.mkdir()
+        (local / "src").write_bytes(b"a")
+        fs = Filesystem(
+            key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
+        )
+        store, requests = serve_s3_keys(fs._sync_fs, {"key", "dir/a"})
+        before = sorted(store)
+        with (
+            pytest.raises(ValueError, match="Invalid S3 path format"),
+            fs.transaction if transaction else contextlib.nullcontext(),
+        ):
+            call(fs, convert, local)
+        assert (requests, sorted(store), [f.name for f in local.iterdir()]) == ([], before, ["src"])
+
+    def test_subclass_invalidates_its_paths(self):
+        # GH-1647 (item 6): invalidate_cache() of a subclass reads the path
+        # with its protocols; the internal S3FileSystem left "other://" in
+        # the name and kept the cached listing.
+        class Filesystem(AioS3FileSystem):
+            protocol = ("other",)
+
+        fs = Filesystem(
+            key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
+        )
+        _, requests = serve_s3_keys(fs._sync_fs, {"dir/a"})
+        fs.ls("other://bucket/dir")
+        fs.invalidate_cache("other://bucket/dir")
+        fs.ls("other://bucket/dir")
+        assert [name for name, _ in requests] == ["list_objects_v2", "list_objects_v2"]
+
+    def _path_call_outcomes(
+        self, monkeypatch, tmp_path, call, transaction, converters, classes=None
+    ):
         """Run a call of ``PATH_CALLS`` with each converter of its paths, on a fresh store.
 
         Args:
@@ -1015,6 +1250,8 @@ class TestAioS3FileSystem:
             call: The call.
             transaction: Whether to run the call in a transaction.
             converters: The converters of the paths.
+            classes: The filesystem class of each converter;
+                ``AioS3FileSystem`` for all of them if None.
 
         Returns:
             The result, the requests, the keys of the store and the local
@@ -1023,13 +1260,13 @@ class TestAioS3FileSystem:
         # The check of get_mapper() writes a key named by uuid4().
         monkeypatch.setattr(uuid, "uuid4", lambda: uuid.UUID(int=0))
         outcomes = []
-        for convert in converters:
+        for convert, cls in zip(
+            converters, classes or [AioS3FileSystem] * len(converters), strict=True
+        ):
             local = tmp_path / convert.__name__
             local.mkdir()
             (local / "src").write_bytes(b"a")
-            fs = AioS3FileSystem(
-                key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
-            )
+            fs = cls(key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True)
             store, requests = serve_s3_keys(fs._sync_fs, {"key", "dir/a"})
             with fs.transaction if transaction else contextlib.nullcontext():
                 result = call(fs, convert, local)
@@ -2923,7 +3160,8 @@ class TestAioS3FileSystem:
         destinations = ["s3://bucket/c", "s3://bucket/d"]
         local = [str(tmp_path / "a"), str(tmp_path / "b")]
         held = self._held_until_stopped(state, release)
-        sync_fs.cat_file = self._held_until_stopped(state, release, b"")
+        # _cat_file() reads with S3FileSystem._cat_object() (GH-1491).
+        sync_fs._cat_object = self._held_until_stopped(state, release, b"")
         sync_fs.pipe_file = sync_fs.put_file = sync_fs.get_file = held
         sync_fs._info_entry = self._held_until_stopped(
             state, release, {"name": "bucket/a", "type": "file", "size": 0}
@@ -3012,7 +3250,10 @@ class TestAioS3FileSystem:
 
             return fail_or_call
 
-        sync_fs.cat_file = sync_fs.pipe_file = sync_fs.put_file = sync_fs.get_file = failing(held)
+        # _cat_file() reads with S3FileSystem._cat_object() (GH-1491).
+        sync_fs._cat_object = sync_fs.pipe_file = sync_fs.put_file = sync_fs.get_file = failing(
+            held
+        )
         # The lookup of the source, the first request of a copy.
         sync_fs._info_entry = failing(held_info)
         sources = ["s3://bucket/b", "s3://bucket/a"]
@@ -3169,7 +3410,8 @@ class TestAioS3FileSystem:
         ended = []
 
         async def pipe_file(path, value, **kwargs):
-            if path.endswith("/a"):
+            # GH-1491: _pipe() passes an S3Path.
+            if str(path).endswith("/a"):
                 await started.wait()
                 raise ValueError("failed")
             started.set()
@@ -3197,7 +3439,7 @@ class TestAioS3FileSystem:
         release.set()
         with pytest.raises(asyncio.CancelledError):
             await await_bounded(task)
-        assert ended == ["bucket/b"]
+        assert ended == [S3Path("bucket", "b")]
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("pending", [False, True])
@@ -3422,8 +3664,8 @@ class TestAioS3FileSystem:
     @pytest.mark.asyncio
     async def test_transfer_arguments_reach_the_calls(self, tmp_path):
         # GH-1456: keyword arguments of _put() named as the internal
-        # arguments of its batch reach each upload. GH-1511: _pipe() passes a
-        # single path to _pipe_file() without the protocol, as it passes the
+        # arguments of its batch reach each upload. GH-1511, GH-1491: _pipe()
+        # passes a single path to _pipe_file() converted, as it passes the
         # paths of a mapping and as S3FileSystem.pipe() passes it.
         fs = AioS3FileSystem(client=mock_client(), skip_instance_cache=True)
         calls = []
@@ -3441,7 +3683,7 @@ class TestAioS3FileSystem:
         await fs._pipe("s3://bucket/b", b"b")
         assert calls[0]["limit"] == 1
         assert calls[0]["pairs"] == "x"
-        assert calls[1] == "bucket/b"
+        assert calls[1] == S3Path("bucket", "b")
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
@@ -4404,13 +4646,14 @@ class TestAioS3FileSystem:
                 # started by now.
                 for _ in range(10):
                     await asyncio.sleep(0)
-                assert started == sources[:count]
+                # GH-1491: the sources are passed on without the protocol.
+                assert started == [p[5:] for p in sources[:count]]
                 release.set()
         finally:
             for release in releases:
                 release.set()
             await await_bounded(task)
-        assert outfile.getvalue() == b"".join(p.encode() + b";" for p in sources)
+        assert outfile.getvalue() == b"".join(p[5:].encode() + b";" for p in sources)
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("path_like", [False, True])
@@ -5003,7 +5246,7 @@ class TestAioS3FileSystem:
         copies = []
 
         async def copy_file(path1, path2, match_source, **kwargs):
-            if path1 == "s3://bucket/d":
+            if path1 == "bucket/d":
                 return None
             copies.append((path1, path2, kwargs))
             if len(copies) == 2:
@@ -5021,8 +5264,8 @@ class TestAioS3FileSystem:
             RequestPayer="requester",
         )
         assert sorted(copies) == [
-            ("s3://bucket/a", "s3://bucket/x/a", {"RequestPayer": "requester", "max_workers": 2}),
-            ("s3://bucket/c", "s3://bucket/x/c", {"RequestPayer": "requester", "max_workers": 2}),
+            ("bucket/a", "bucket/x/a", {"RequestPayer": "requester", "max_workers": 2}),
+            ("bucket/c", "bucket/x/c", {"RequestPayer": "requester", "max_workers": 2}),
         ]
         fs.core.call.assert_called_once_with(
             fs.core.client.delete_objects,
@@ -5082,7 +5325,7 @@ class TestAioS3FileSystem:
         cancelled = []
 
         async def copy_file(path1, path2, match_source, **kwargs):
-            if path1 == "s3://bucket/a":
+            if path1 == "bucket/a":
                 await started.wait()
                 raise OSError("copy failed")
             started.set()
@@ -5100,7 +5343,7 @@ class TestAioS3FileSystem:
             await await_bounded(
                 fs._mv(["s3://bucket/a", "s3://bucket/b"], ["s3://bucket/x/a", "s3://bucket/x/b"])
             )
-        assert cancelled == ["s3://bucket/b"]
+        assert cancelled == ["bucket/b"]
         fs.core.call.assert_not_called()
 
     @pytest.mark.asyncio
@@ -5113,7 +5356,7 @@ class TestAioS3FileSystem:
 
         async def copy_file(path1, path2, match_source, **kwargs):
             started.append(path1)
-            if path1 == "s3://bucket/a":
+            if path1 == "bucket/a":
                 raise OSError("copy failed")
             return True
 
@@ -5126,7 +5369,7 @@ class TestAioS3FileSystem:
                 ["s3://bucket/x/a", "s3://bucket/x/b", "s3://bucket/x/c"],
                 batch_size=1,
             )
-        assert started == ["s3://bucket/a"]
+        assert started == ["bucket/a"]
         fs.core.call.assert_not_called()
 
     @pytest.mark.parametrize("size", [10, 5 * 2**30 + 1])

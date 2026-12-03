@@ -489,6 +489,45 @@ class S3Object(dict[str, Any]):
         return cls._zero_size(bucket, S3StorageClass.S3_STORAGE_CLASS_DIRECTORY, key)
 
     @classmethod
+    def directory_of(cls, path: S3Path) -> S3Object:
+        """Build the entry of the directory that a path names in the lookups and listings.
+
+        The directory of a key is the key without its trailing slashes, whose
+        keys start with :attr:`S3Path.subtree_prefix`: ``dir`` for both
+        ``dir`` and ``dir/``, and, for the key ``/``, the directory
+        ``bucket/`` of the keys that start with ``/``. A path without a key
+        names its bucket. A version, which names an object, is not part of
+        the directory.
+
+        Args:
+            path: The path.
+
+        Returns:
+            The zero-size directory entry, listed by :meth:`listing_prefix`.
+        """
+        if not path.key:
+            return cls.directory(path.bucket)
+        return cls.directory(path.bucket, path.key.rstrip("/"))
+
+    def path_below(self, suffix: str) -> S3Path:
+        """Return the path that a suffix names below this directory, with the suffix as it is.
+
+        Unlike :meth:`S3Path.with_key_suffix` of :meth:`to_path`, the empty
+        key of the directory ``bucket/`` of the keys that start with ``/`` is
+        kept: ``/x`` below it is the key ``/x``, while below the bucket it is
+        the key ``x``.
+
+        Args:
+            suffix: The suffix of the key, such as ``/x``.
+
+        Returns:
+            The path.
+        """
+        if self.key is None:
+            return S3Path(self.bucket, suffix.removeprefix("/"))
+        return S3Path(self.bucket, f"{self.key}{suffix}")
+
+    @classmethod
     def _zero_size(cls, bucket: str, storage_class: str, key: str | None = None) -> S3Object:
         """Build a zero-size directory entry, whose ``version_id`` is None.
 

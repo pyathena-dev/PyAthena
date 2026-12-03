@@ -12,10 +12,12 @@ from __future__ import annotations
 from collections import Counter
 from collections.abc import Collection, Sequence
 from dataclasses import dataclass
+from typing import Any, cast
 
 from fsspec.implementations.local import trailing_sep
 from fsspec.utils import other_paths
 
+from pyathena.filesystem.s3_object import S3Object
 from pyathena.filesystem.s3_path import S3Path
 
 
@@ -30,7 +32,12 @@ class S3PathPairing:
     :class:`~pyathena.filesystem.s3_path.S3Path`, such as a key that a listing
     returns, which names its bucket and key as they are, also when the key
     ends in what looks like a version ID query, and which is never parsed
-    again (see :meth:`s3_copy_pairs`). A move compares the paths by what they
+    again (see :meth:`s3_copy_pairs`). ``path1`` and ``path2`` may each be a
+    single ``S3Path`` too, which is paired as a single path string is,
+    except that it is never a glob pattern and that its trailing slash is
+    part of its key, not a separator: it names the object of its key as
+    written and, as a destination that is a directory, the directory of its
+    key without the trailing slashes. A move compares the paths by what they
     name (see :attr:`~pyathena.filesystem.s3_path.S3Path.target`), keeping
     ``null`` versions distinct from their keys in the caller's
     versioning-enabled buckets.
@@ -46,9 +53,9 @@ class S3PathPairing:
     that is not passed raises ``ValueError``.
 
     Attributes:
-        path1: The source path, glob pattern, or list of them, as given to
-            the copy.
-        path2: The destination path, or list of paths.
+        path1: The source path, glob pattern, ``S3Path``, or list of them,
+            as given to the copy.
+        path2: The destination path or ``S3Path``, or list of them.
         recursive: Whether the copy includes the contents of directories.
         maxdepth: The maximum depth of the expansion.
 
@@ -58,8 +65,8 @@ class S3PathPairing:
         >>> pairing.copy_pairs(sources)
     """
 
-    path1: str | list[str]
-    path2: str | list[str]
+    path1: str | S3Path | list[str | S3Path]
+    path2: str | S3Path | list[str | S3Path]
     recursive: bool = False
     maxdepth: int | None = None
 
@@ -76,33 +83,42 @@ class S3PathPairing:
     def skips_directories(self) -> bool:
         """Whether the directories among the expanded sources are left out.
 
-        True for a string source copied without ``recursive``, or with a
-        ``maxdepth``. A directory is a source that ends with a slash or that
-        the filesystem reports as a directory.
+        True for a single source, a string or an ``S3Path``, copied without
+        ``recursive``, or with a ``maxdepth``. A directory is a source that
+        the filesystem reports as a directory, or a string source or listed
+        entry that ends with a slash; the caller's ``S3Path`` names the object
+        of its key as written.
         """
-        return isinstance(self.path1, str) and (not self.recursive or self.maxdepth is not None)
+        return isinstance(self.path1, (str, S3Path)) and (
+            not self.recursive or self.maxdepth is not None
+        )
 
     @property
     def looks_up_destination(self) -> bool:
         """Whether the pairing depends on the destination being a directory.
 
-        True for a string source that is neither a glob pattern nor ends with
-        a slash, copied to a string destination that does not end with a
-        slash. :meth:`copy_pairs` then needs ``destination_is_dir``.
+        True for an ``S3Path`` source or a string source that is neither a
+        glob pattern nor ends with a slash, copied to an ``S3Path`` or a
+        string destination that does not end with a slash. :meth:`copy_pairs`
+        then needs ``destination_is_dir``.
         """
         return (
-            isinstance(self.path1, str)
-            and not S3Path.is_glob(self.path1)
-            and not self.ends_with_separator(self.path1)
-            and isinstance(self.path2, str)
-            and not trailing_sep(self.path2)
+            isinstance(self.path1, S3Path)
+            or (
+                isinstance(self.path1, str)
+                and not S3Path.is_glob(self.path1)
+                and not self.ends_with_separator(self.path1)
+            )
+        ) and (
+            isinstance(self.path2, S3Path)
+            or (isinstance(self.path2, str) and not trailing_sep(self.path2))
         )
 
     def copy_pairs(
         self,
         sources: Sequence[str | S3Path] | None = None,
         destination_is_dir: bool | None = None,
-    ) -> list[tuple[str | S3Path, str]]:
+    ) -> list[tuple[str | S3Path, Any]]:
         """Pair the sources with their destinations as fsspec's ``copy()`` does.
 
         A source string with a version ID is named after its key without the
@@ -118,7 +134,10 @@ class S3PathPairing:
 
         Returns:
             The sources and their destinations, which keep the form of
-            ``path2``. When both paths are lists, they are paired as given, up
+            ``path2``: an ``S3Path`` ``path2`` is returned as it is where it is
+            the destination, and the destinations named below it are strings
+            (see :meth:`s3_copy_pairs`). When both paths are lists, they are
+            paired as given, up
             to the end of the shorter list, as in fsspec's ``copy()``. Empty
             if there are no sources.
 
@@ -128,27 +147,54 @@ class S3PathPairing:
         """
         path1, path2 = self.path1, self.path2
         if not self.expands:
-            return list(zip(path1, path2, strict=False))
+            # Both are lists, as expands checks.
+            return list(
+                zip(
+                    cast(list[str | S3Path], path1),
+                    cast(list[Any], path2),
+                    strict=False,
+                )
+            )
         if sources is None:
             raise ValueError("sources is needed to pair the paths.")
         if not sources:
             return []
         if destination_is_dir is None and self.looks_up_destination:
             raise ValueError("destination_is_dir is needed to pair the paths.")
-        source_is_str = isinstance(path1, str)
+        source_is_str = isinstance(path1, (str, S3Path))
         glob = isinstance(path1, str) and S3Path.is_glob(path1)
         # As in fsspec's copy(); destination_is_dir is None only when
         # looks_up_destination is false, where the other terms decide.
-        dest_is_dir = isinstance(path2, str) and (trailing_sep(path2) or bool(destination_is_dir))
+        dest_is_dir = (isinstance(path2, str) and trailing_sep(path2)) or (
+            isinstance(path2, (str, S3Path)) and bool(destination_is_dir)
+        )
         # A trailing separator names the contents of a directory.
         contents = isinstance(path1, str) and self.ends_with_separator(path1)
         exists = source_is_str and (
             (glob and len(sources) == 1) or (not glob and dest_is_dir and not contents)
         )
         names = [
-            p.name if isinstance(p, S3Path) else S3Path.split_version_id(p)[0] for p in sources
+            p.name if isinstance(p, S3Path) else S3Path._split_version_id(p)[0] for p in sources
         ]
-        destinations = other_paths(names, path2, exists=exists, flatten=not source_is_str)
+        # The destinations of a single S3Path source that are named below the
+        # destination are named after its directory, the key without the
+        # trailing slashes: fsspec names them after the common prefix of the
+        # names. A version names one object, which a recursive copy to a
+        # new path writes at that path.
+        root = (
+            [S3Object.directory_of(path1).to_path().name]
+            if isinstance(path1, S3Path)
+            and isinstance(path2, (str, S3Path))
+            and (exists or (self.recursive and not path1.version_id))
+            else []
+        )
+        target = self._destination_name(path2) if isinstance(path2, S3Path) else path2
+        destinations = other_paths(root + names, target, exists=exists, flatten=not source_is_str)[
+            len(root) :
+        ]
+        if isinstance(path2, S3Path):
+            # The destination that is path2 itself is its key as written.
+            destinations = [path2 if d == target else d for d in destinations]
         return list(zip(sources, destinations, strict=True))
 
     def s3_copy_pairs(
@@ -195,6 +241,8 @@ class S3PathPairing:
         if self.recursive and self.expands:
             pairs = [(p1, p2) for p1, p2 in pairs if (s := S3Path.of(p1)).key or s.version_id]
         path2 = self.path2
+        if isinstance(path2, S3Path):
+            return self._s3_path_destinations(pairs, path2)
         if not isinstance(path2, str):
             return list(pairs)
         # Every destination that copy_pairs() names after a source starts with
@@ -241,6 +289,50 @@ class S3PathPairing:
                 return named
 
         return [(p1, destination(p1, p2)) for p1, p2 in pairs]
+
+    @staticmethod
+    def _destination_name(path2: S3Path) -> str:
+        """Return the name below which :meth:`copy_pairs` names the destinations in an ``S3Path``.
+
+        Args:
+            path2: The destination.
+
+        Returns:
+            The name of the directory of its key without the trailing slashes
+            (see :meth:`S3Object.directory_of`).
+        """
+        return S3Object.directory_of(path2).to_path().name
+
+    @classmethod
+    def _s3_path_destinations(
+        cls, pairs: list[tuple[str | S3Path, Any]], path2: S3Path
+    ) -> list[tuple[str | S3Path, str | S3Path]]:
+        """Return the S3 destinations of the pairs whose ``path2`` is an ``S3Path``.
+
+        Args:
+            pairs: The pairs, as :meth:`copy_pairs` names their destinations.
+            path2: The destination.
+
+        Returns:
+            The pairs whose destination is ``path2`` itself, the object of its
+            key as written, or the path named below its directory, with the
+            suffix that :meth:`copy_pairs` appends added to the key as it is.
+
+        Raises:
+            ValueError: If a destination is named below ``path2`` and
+                ``path2`` names a version, which cannot be written.
+        """
+        directory = S3Object.directory_of(path2)
+        root_name = cls._destination_name(path2)
+        out: list[tuple[str | S3Path, str | S3Path]] = []
+        for p1, p2 in pairs:
+            if isinstance(p2, S3Path) or p2 == root_name:
+                out.append((p1, path2))
+                continue
+            if path2.version_id:
+                raise ValueError("Cannot copy to a versioned file.")
+            out.append((p1, directory.path_below(p2[len(root_name) :])))
+        return out
 
     def conflict_candidates(
         self,
@@ -401,33 +493,42 @@ class S3PathPairing:
         return named
 
     @classmethod
-    def delete_paths(cls, path: str | list[str]) -> tuple[list[str], list[str]]:
+    def delete_paths(
+        cls, path: str | S3Path | list[str | S3Path]
+    ) -> tuple[list[str | S3Path], list[str | S3Path]]:
         """Split the paths that ``rm()`` deletes into those deleted as given and those expanded.
 
         Args:
-            path: S3 path or list of paths.
+            path: S3 path or ``S3Path``, or list of them. An ``S3Path`` names
+                its key as written: ``S3Path("bucket", "/")`` is the key
+                ``/``, while the string ``bucket//`` is the bucket.
 
         Returns:
             The paths with a version ID, which are deleted as given, and the
-            other paths, which the filesystem expands.
+            other paths, which the filesystem expands, each list in the order
+            of the paths.
 
         Raises:
-            ValueError: If a path is a bucket.
+            ValueError: If a path is a bucket or is not an S3 path.
         """
-        paths = [path] if isinstance(path, str) else list(path)
+        paths = [path] if isinstance(path, (str, S3Path)) else list(path)
+        versions: list[str | S3Path] = []
+        others: list[str | S3Path] = []
         for p in paths:
+            s3_path = S3Path.of(p)
             # expand_path strips the slashes of "bucket//" to the bucket, while
             # a version, such as one of the key "/", is deleted as given.
-            if S3Path.parse(p).is_bucket:
+            if s3_path.is_bucket if isinstance(p, str) else not s3_path.key:
                 raise ValueError("Cannot delete the bucket.")
-        return S3Path.partition_by_version(paths)
+            (versions if s3_path.version_id else others).append(p)
+        return versions, others
 
     @staticmethod
     def ends_with_separator(path: str) -> bool:
         """Return whether a source path string ends with a separator, which names a directory.
 
         As fsspec's ``trailing_sep()``, except that the slashes that end a
-        version ID (see :meth:`S3Path.split_trailing_separators`) are not
+        version ID, such as those of ``key?versionId=v1/``, are not
         separators.
 
         Args:
@@ -437,7 +538,7 @@ class S3PathPairing:
             Whether the path ends with a separator.
         """
         return bool(
-            S3Path.split_trailing_separators(path)[1] if path.endswith("/") else trailing_sep(path)
+            S3Path._split_trailing_separators(path)[1] if path.endswith("/") else trailing_sep(path)
         )
 
     @classmethod

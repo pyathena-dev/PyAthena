@@ -66,6 +66,7 @@ from pyathena.filesystem.s3 import S3FileSystem
 from pyathena.filesystem.s3_async import AioS3FileSystem
 from pyathena.filesystem.s3_core import S3Core
 from pyathena.filesystem.s3_errors import S3ClientError
+from pyathena.filesystem.s3_path import S3Path
 from pyathena.formatter import DefaultParameterFormatter
 from pyathena.glue import GlueMetadataClient
 from pyathena.model import AthenaCalculationExecutionStatus, AthenaQueryExecution
@@ -2225,6 +2226,42 @@ def doubled_s3_uri(path):
         The path string.
     """
     return f"s3://s3://{path}" if path.startswith("bucket") else path
+
+
+def typed_s3_path(path):
+    """Write an S3 path of a path test as an ``S3Path``, and a local path as it is.
+
+    Args:
+        path: The path, an S3 path such as ``bucket/key`` or a local path.
+
+    Returns:
+        The ``S3Path``, or the local path string.
+    """
+    return S3Path.parse(path) if path.startswith("bucket") else path
+
+
+def other_uri(path):
+    """Write an S3 path of a path test with the ``other://`` protocol of a subclass.
+
+    Args:
+        path: The path, an S3 path such as ``bucket/key`` or a local path.
+
+    Returns:
+        The path string.
+    """
+    return f"other://{path}" if path.startswith("bucket") else path
+
+
+def other_doubled_uri(path):
+    """Write an S3 path of a path test with ``other://`` followed by ``s3://``.
+
+    Args:
+        path: The path, an S3 path such as ``bucket/key`` or a local path.
+
+    Returns:
+        The path string.
+    """
+    return f"other://s3://{path}" if path.startswith("bucket") else path
 
 
 class BranchRecordingCallback(Callback):
