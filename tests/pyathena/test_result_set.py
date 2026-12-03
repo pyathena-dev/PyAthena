@@ -202,6 +202,7 @@ class TestAthenaResultSet:
         result_set = AthenaResultSet.__new__(AthenaResultSet)  # bypass __init__
         result_set._connection = MagicMock()
         result_set._query_execution = None
+        result_set._requested_result_fetcher = "auto"
         result_set._metadata_reader = AthenaResultSetMetadataReader(
             result_set._connection, MagicMock(substatement_type=None), RetryConfig()
         )

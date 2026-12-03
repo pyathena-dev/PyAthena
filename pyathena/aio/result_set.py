@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import operator
 from typing import (
@@ -15,12 +16,14 @@ from pyathena.aio.util import async_retry_api_call
 from pyathena.converter import Converter
 from pyathena.error import OperationalError, ProgrammingError
 from pyathena.model import AthenaQueryExecution
+from pyathena.result_fetcher import ResultFetcher
 from pyathena.result_set import (
     _CLOSED_MESSAGE,
     _FETCH_FAILED_MESSAGE,
     AthenaDictResultSet,
     AthenaResultSet,
 )
+from pyathena.stream.converter import StreamConverter
 from pyathena.util import RetryConfig, override
 
 if TYPE_CHECKING:
@@ -46,6 +49,10 @@ class AthenaAioResultSet(AthenaResultSet):
         arraysize: int,
         retry_config: RetryConfig,
         result_set_type_hints: dict[str | int, str] | None = None,
+        result_fetcher: ResultFetcher = "auto",
+        stream_converter: StreamConverter | None = None,
+        _converter_given: bool | None = None,
+        _stream_converter_given: bool = False,
     ) -> None:
         """Initialize the result set without fetching rows; ``create()`` fetches the first page.
 
@@ -58,9 +65,20 @@ class AthenaAioResultSet(AthenaResultSet):
             retry_config: The retry configuration for API calls.
             result_set_type_hints: Athena type signatures for complex-type columns,
                 keyed by column name (case-insensitive) or zero-based column index.
+            result_fetcher: Where to read the rows from; see
+                :mod:`pyathena.result_fetcher`.
+            stream_converter: The converter of the values read from
+                ``GetQueryResultStream``. If None, ``DefaultStreamTypeConverter``.
+            _converter_given: Whether ``converter`` was given to the cursor, rather
+                than made from the cursor class's default, or None if unknown; see
+                :class:`~pyathena.result_set.AthenaResultSet`.
+            _stream_converter_given: Whether ``stream_converter`` was given to the
+                cursor, rather than made from the cursor class's default.
 
         Raises:
-            ProgrammingError: If ``query_execution`` is not given.
+            ProgrammingError: If ``query_execution`` is not given, the result
+                fetcher cannot serve the query, or the cursor has settings that do
+                not apply to ``GetQueryResultStream`` when it is selected.
         """
         super().__init__(
             connection=connection,
@@ -70,6 +88,10 @@ class AthenaAioResultSet(AthenaResultSet):
             retry_config=retry_config,
             _pre_fetch=False,
             result_set_type_hints=result_set_type_hints,
+            result_fetcher=result_fetcher,
+            stream_converter=stream_converter,
+            _converter_given=_converter_given,
+            _stream_converter_given=_stream_converter_given,
         )
 
     @classmethod
@@ -96,7 +118,8 @@ class AthenaAioResultSet(AthenaResultSet):
             result_set_type_hints: Athena type signatures for complex-type columns,
                 keyed by column name (case-insensitive) or zero-based column index.
             **kwargs: Additional arguments passed to the constructor of ``cls``,
-                such as ``dict_type`` for ``AthenaAioDictResultSet``.
+                such as ``result_fetcher``, and ``dict_type`` for
+                ``AthenaAioDictResultSet``.
 
         Returns:
             A fully initialized ``AthenaAioResultSet``.
@@ -150,13 +173,17 @@ class AthenaAioResultSet(AthenaResultSet):
     async def _async_fetch(self) -> None:
         """Fetch the next page of rows, if any, into the buffer.
 
-        Nothing is fetched when no page remains, as after ``close()``.
+        Nothing is fetched when no page remains, as after ``close()``. The next
+        record batch of the result stream is read in a thread.
 
         Raises:
             ProgrammingError: If the next page is requested and the query ID is
                 missing or the query has not succeeded.
             OperationalError: If the request fails.
         """
+        if self._result_fetcher == "GetQueryResultStream":
+            await asyncio.to_thread(self._fetch_stream_batch)
+            return
         if not self._next_token:
             return
         response = await self._async_get_query_results(self._arraysize, self._next_token)
@@ -166,11 +193,17 @@ class AthenaAioResultSet(AthenaResultSet):
     async def _async_pre_fetch(self) -> None:
         """Fetch the first page of rows along with the result metadata.
 
+        With ``GetQueryResultStream``, the synchronous ``_pre_fetch()`` runs in a
+        thread.
+
         Raises:
             ProgrammingError: If the query ID is missing, the query has not
                 succeeded, or the result set is closed.
             OperationalError: If the request fails.
         """
+        if self._result_fetcher == "GetQueryResultStream":
+            await asyncio.to_thread(self._pre_fetch)
+            return
         response = await self._async_get_query_results(self._arraysize)
         self._process_metadata(response)
         self._process_update_count(response)

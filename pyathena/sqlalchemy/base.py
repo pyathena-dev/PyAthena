@@ -7,15 +7,18 @@ import logging
 import os
 import re
 import weakref
-from collections.abc import Mapping, MutableMapping
+from collections.abc import Callable, Mapping, MutableMapping
+from dataclasses import dataclass
 from re import Pattern
 from typing import (
     TYPE_CHECKING,
     Any,
     ClassVar,
+    Literal,
     cast,
 )
 
+from botocore.exceptions import BotoCoreError, ClientError
 from sqlalchemy import exc, schema, types, util
 from sqlalchemy.engine import Engine, reflection
 from sqlalchemy.engine.default import DefaultDialect, DefaultExecutionContext
@@ -30,13 +33,22 @@ from sqlalchemy.sql.compiler import (
 import pyathena
 from pyathena.connection import Connection as AthenaConnection
 from pyathena.cursor import Cursor
+from pyathena.engine import ENGINE_DUCKDB, ENGINE_VERSION_3, get_engine_profile
+from pyathena.error import OperationalError
 from pyathena.formatter import trino_quoted_identifier, trino_string_literal
+from pyathena.glue import GlueMetadataClient
 from pyathena.sqlalchemy.compiler import (
     AthenaDDLCompiler,
+    AthenaDuckDBDDLCompiler,
+    AthenaDuckDBStatementCompiler,
+    AthenaDuckDBTypeCompiler,
     AthenaStatementCompiler,
     AthenaTypeCompiler,
 )
-from pyathena.sqlalchemy.preparer import AthenaDMLIdentifierPreparer
+from pyathena.sqlalchemy.preparer import (
+    AthenaDMLIdentifierPreparer,
+    AthenaDuckDBIdentifierPreparer,
+)
 from pyathena.sqlalchemy.types import (
     TINYINT,
     AthenaArray,
@@ -91,19 +103,45 @@ ischema_names: dict[str, type[Any]] = {
     "integer": types.INTEGER,
     "int": types.INTEGER,
     "bigint": types.BIGINT,
+    # DuckDB's names of types that Glue stores under another name, which its
+    # information_schema still reports for the columns of a view.
+    "utinyint": TINYINT,
+    "usmallint": types.SMALLINT,
+    "uinteger": types.INTEGER,
+    "ubigint": types.BIGINT,
+    "hugeint": types.DECIMAL,
+    "uhugeint": types.DECIMAL,
+    "timestamp_s": types.TIMESTAMP,
+    "timestamp_ms": types.TIMESTAMP,
+    "timestamp_ns": types.TIMESTAMP,
+    "interval": types.String,
+    "enum": types.String,
+    "bit": types.String,
     "decimal": types.DECIMAL,
     "char": types.CHAR,
     "varchar": types.VARCHAR,
     "string": types.String,
     "date": types.DATE,
+    "time": types.TIME,
     "timestamp": types.TIMESTAMP,
+    # The names of the time zone types of Athena DuckDB, reflected with
+    # timezone=True: Glue's name for a Hive table, and DuckDB's names in its
+    # information_schema.
+    "timestamptz": types.TIMESTAMP,
+    "timestamp with time zone": types.TIMESTAMP,
+    "time with time zone": types.TIME,
     "binary": types.BINARY,
     "varbinary": types.BINARY,
+    # The names of a BLOB column of Athena DuckDB: Glue's for an Iceberg table,
+    # and DuckDB's in its information_schema.
+    "varbyte": types.BINARY,
+    "blob": types.BINARY,
     "array": AthenaArray,
     "map": types.String,
     "struct": AthenaStruct,
     "row": AthenaStruct,
     "json": types.JSON,
+    "uuid": types.String,
 }
 
 
@@ -134,6 +172,70 @@ class _PingConnection:
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._connection, name)
+
+
+@dataclass(frozen=True)
+class _EngineSyntax:
+    """How the dialect compiles SQL for, and reflects tables on, one Athena engine.
+
+    Attributes:
+        statement_compiler: The statement compiler class.
+        ddl_compiler: The DDL compiler class.
+        type_compiler_cls: The type compiler class.
+        preparer: The identifier preparer class.
+        supports_views: Whether the engine has views.
+        supports_comments: Whether SQLAlchemy sets comments with separate statements.
+        information_schema_columns: The columns of ``information_schema.columns``
+            that give a column's position, name, type, comment, and whether it
+            is a partition key.
+        view_definitions_from_glue: Whether view definitions are read from AWS
+            Glue instead of with ``SHOW CREATE VIEW``.
+        json_parse_function: The function that makes a JSON value of JSON text,
+            for the JSON elements of ARRAY parameters and literals.
+    """
+
+    statement_compiler: type[SQLCompiler]
+    ddl_compiler: type[DDLCompiler]
+    type_compiler_cls: type[GenericTypeCompiler]
+    preparer: type[IdentifierPreparer]
+    supports_views: bool
+    supports_comments: bool
+    information_schema_columns: str
+    view_definitions_from_glue: bool
+    json_parse_function: Literal["JSON_PARSE", "json"]
+
+
+# The syntax of each engine, keyed by the name of its EngineProfile.
+_ENGINE_SYNTAXES: dict[str, _EngineSyntax] = {
+    ENGINE_VERSION_3.name: _EngineSyntax(
+        statement_compiler=AthenaStatementCompiler,
+        ddl_compiler=AthenaDDLCompiler,
+        type_compiler_cls=AthenaTypeCompiler,
+        preparer=AthenaDMLIdentifierPreparer,
+        supports_views=True,
+        # The DDL compiler writes comments into CREATE TABLE itself.
+        supports_comments=False,
+        information_schema_columns="ordinal_position, column_name, data_type, comment, extra_info",
+        view_definitions_from_glue=False,
+        json_parse_function="JSON_PARSE",
+    ),
+    ENGINE_DUCKDB.name: _EngineSyntax(
+        statement_compiler=AthenaDuckDBStatementCompiler,
+        ddl_compiler=AthenaDuckDBDDLCompiler,
+        type_compiler_cls=AthenaDuckDBTypeCompiler,
+        preparer=AthenaDuckDBIdentifierPreparer,
+        supports_views=True,
+        supports_comments=True,
+        # DuckDB has no partition information there.
+        information_schema_columns=(
+            "ordinal_position, column_name, data_type, column_comment, NULL AS extra_info"
+        ),
+        # Athena DuckDB has no SHOW CREATE VIEW; Glue keeps the SQL of its views.
+        view_definitions_from_glue=True,
+        # DuckDB has no json_parse(); its json() parses JSON text.
+        json_parse_function="json",
+    ),
+}
 
 
 class AthenaDialect(DefaultDialect):
@@ -176,6 +278,17 @@ class AthenaDialect(DefaultDialect):
         Column-level options:
             - partition: Mark column as partition key
             - cluster: Mark column as clustering key
+
+    Engines:
+        The dialect compiles SQL for the engine that the connection's queries
+        run on: Athena engine version 3, or Athena DuckDB. The first connection
+        of a SQLAlchemy engine decides it, as ``pyathena.connect()`` resolves
+        the engine of a query: from ``engine_version``, else from the
+        workgroup with ``GetWorkGroup``. With ``engine_version`` in the URL
+        query, statements compiled before any connection use that engine too;
+        otherwise they use Athena engine version 3. A later connection that
+        resolves another engine fails, so a workgroup whose engine changes
+        needs a new SQLAlchemy engine.
 
     See Also:
         SQLAlchemy Dialects:
@@ -261,6 +374,12 @@ class AthenaDialect(DefaultDialect):
 
     ischema_names: dict[str, type[Any]] = ischema_names
 
+    # The engine that the dialect compiles for; see _set_engine().
+    _engine_name: str = ENGINE_VERSION_3.name
+    _engine_syntax: _EngineSyntax = _ENGINE_SYNTAXES[ENGINE_VERSION_3.name]
+    # Whether a connection has decided the engine, in initialize().
+    _engine_connected: bool = False
+
     _connect_options: dict[str, Any] = {}  # type: ignore[override]  # noqa: RUF012
     _pattern_column_type: Pattern[str] = re.compile(r"^([a-zA-Z]+)(?:$|[\(|<](.+)[\)|>]$)")
     # Metadata failures that information_schema answers better than a retry.
@@ -305,6 +424,65 @@ class AthenaDialect(DefaultDialect):
         self._connection_arguments: dict[int, tuple[weakref.ref[Any], dict[str, Any]]] = {}
         self._connection_s3_staging_dir: str | None = None
         self._connection_catalog_name: str | None = None
+
+    def _set_engine(self, name: str) -> None:
+        """Compile SQL for, and reflect tables on, an engine.
+
+        Args:
+            name: The name of the engine's ``EngineProfile``.
+        """
+        syntax = _ENGINE_SYNTAXES[name]
+        self._engine_name = name
+        self._engine_syntax = syntax
+        self.statement_compiler = syntax.statement_compiler
+        self.ddl_compiler = syntax.ddl_compiler
+        self.type_compiler_instance = self.type_compiler = syntax.type_compiler_cls(self)
+        self.preparer = syntax.preparer
+        self.identifier_preparer = syntax.preparer(self)
+        self.supports_views = syntax.supports_views
+        self.supports_comments = syntax.supports_comments
+
+    def _connection_engine_name(self, dbapi_connection: Any) -> str:
+        """Return the engine of the queries of a connection's default cursor.
+
+        Args:
+            dbapi_connection: The PyAthena connection, or the async adapter around one.
+
+        Returns:
+            The name of the engine's ``EngineProfile``.
+
+        Raises:
+            OperationalError: If ``GetWorkGroup`` failed in a way that a later
+                request may not, such as throttling.
+        """
+        # As the cursor does, a query without a workgroup targets primary.
+        work_group = self._cursor_option(dbapi_connection, "work_group") or "primary"
+        profile, final = dbapi_connection._lookup_engine_profile(work_group)
+        if not final:
+            raise OperationalError(
+                f"Failed to get the engine of workgroup {work_group!r}. "
+                "Connect again, or pass engine_version in the connection URL to choose "
+                "the engine without GetWorkGroup."
+            )
+        return cast(str, profile.name)
+
+    @override
+    def on_connect(self) -> Callable[[Any], None] | None:
+        def check_engine(dbapi_connection: Any) -> None:
+            # SQLAlchemy calls this before initialize() on the first connection,
+            # which decides the engine.
+            if not self._engine_connected:
+                return
+            name = self._connection_engine_name(dbapi_connection)
+            if name != self._engine_name:
+                raise OperationalError(
+                    f"The connection runs queries on {name!r}, but this SQLAlchemy engine "
+                    f"compiles them for {self._engine_name!r}, the engine of its first "
+                    "connection. Create a new SQLAlchemy engine after the engine of the "
+                    "workgroup changes."
+                )
+
+        return check_engine
 
     @classmethod
     @override
@@ -389,6 +567,12 @@ class AthenaDialect(DefaultDialect):
             and "use_insertmanyvalues" not in self._explicit_engine_options
         ):
             self.use_insertmanyvalues = strtobool(use_insertmanyvalues)
+        # The engine of the connections, so that statements compiled before the
+        # first connection use it; an unknown name fails in connect(). Once a
+        # connection has decided the engine, the URL does not change it.
+        profile = get_engine_profile(opts.get("engine_version"))
+        if profile is not None and not self._engine_connected:
+            self._set_engine(profile.name)
         # The DDL compiler reads the URL's options until the dialect is
         # initialized, and from then on the arguments of the initializing
         # connection if the dialect created it (see initialize()). A copy,
@@ -429,6 +613,11 @@ class AthenaDialect(DefaultDialect):
         # connection with; one that the dialect did not create, such as one
         # that creator= returns, leaves the URL's.
         raw_connection = self._raw_connection(connection)
+        # The connection decides the engine first. A failure here leaves the
+        # engine undecided, and SQLAlchemy initializes the dialect again on the
+        # next connection.
+        self._set_engine(self._connection_engine_name(raw_connection.dbapi_connection))
+        self._engine_connected = True
         s3_staging_dir = self._cursor_option(raw_connection, "s3_staging_dir") or None
         catalog_name = self._cursor_option(raw_connection, "catalog_name")
         created = self._connection_arguments.pop(id(raw_connection.dbapi_connection), None)
@@ -711,12 +900,13 @@ class AthenaDialect(DefaultDialect):
         """Open an API cursor for the queries this dialect parses itself.
 
         Reflection reads these rows directly, so they must not arrive in the
-        result format chosen for user queries: a DataFrame cursor reports a NULL
-        or blank value as NaN, as an empty string, or as a dropped row depending
-        on its backend and on UNLOAD.
+        result format chosen for user queries: ``ArrowCursor``, ``PandasCursor``,
+        ``PolarsCursor``, and their variants can report a NULL or blank value as
+        NaN, as an empty string, or as a dropped row, depending on the cursor and
+        on UNLOAD.
 
-        The converter is pinned too: a connection-level one chosen for a
-        DataFrame cursor would otherwise be applied to this one.
+        The converter is pinned too: a connection-level one chosen for one of those
+        cursors would otherwise be applied to this one.
 
         The async connection adapter maps ``Cursor`` to its own counterpart and
         returns its wrapper, so this is typed by the interface used here rather
@@ -760,7 +950,7 @@ class AthenaDialect(DefaultDialect):
         table_literal = trino_string_literal(table_name.lower())
         with self._internal_cursor(raw_connection) as cursor:
             cursor.execute(
-                "SELECT ordinal_position, column_name, data_type, comment, extra_info "
+                f"SELECT {self._engine_syntax.information_schema_columns} "
                 "FROM information_schema.columns "
                 f"WHERE table_schema = {schema_literal} AND table_name = {table_literal}",
                 result_reuse_enable=False,
@@ -771,7 +961,7 @@ class AthenaDialect(DefaultDialect):
             self._column(
                 column_name,
                 # Athena exposes Hive STRING as unbounded VARCHAR in information_schema.
-                "string" if data_type == "varchar" else data_type,
+                "string" if data_type.lower() == "varchar" else data_type,
                 comment,
                 extra_info == "partition key" or None,
             )
@@ -865,6 +1055,8 @@ class AthenaDialect(DefaultDialect):
     ):
         raw_connection = self._raw_connection(connection)
         schema = self._reflection_schema(raw_connection, schema)
+        if self._engine_syntax.view_definitions_from_glue:
+            return self._view_definition_from_glue(raw_connection, schema, view_name)
         query = (
             f"SHOW CREATE VIEW {trino_quoted_identifier(schema)}."
             f"{trino_quoted_identifier(view_name)};"
@@ -888,6 +1080,43 @@ class AthenaDialect(DefaultDialect):
         # Athena returns the definition one line per row and blank lines as
         # empty values, which are part of the definition.
         return "\n".join(row[0] or "" for row in rows)
+
+    def _view_definition_from_glue(
+        self, raw_connection: PoolProxiedConnection, schema: str | None, view_name: str
+    ) -> str:
+        """Read a view's SQL from AWS Glue.
+
+        Args:
+            raw_connection: The pooled connection.
+            schema: The view's schema.
+            view_name: The view name.
+
+        Returns:
+            The SQL that created the view, without ``CREATE VIEW``.
+
+        Raises:
+            NoSuchTableError: If there is no such view.
+            NotImplementedError: If Glue does not hold the catalog.
+            OperationalError: If the Glue request fails otherwise.
+        """
+        # Without a catalog, the view is read from AwsDataCatalog, as other lookups are.
+        catalog = self._cursor_option(raw_connection, "catalog_name") or "AwsDataCatalog"
+        if not GlueMetadataClient.supports(catalog):
+            raise NotImplementedError(
+                f"View definitions are read from AWS Glue, which does not hold {catalog!r}."
+            )
+        name = self._fold_table_name(catalog, view_name)
+        try:
+            text = raw_connection._get_view_text(catalog, schema, name)
+        except ClientError as e:
+            if _get_error_code(e) == "EntityNotFoundException":
+                raise exc.NoSuchTableError(f"{schema}.{view_name}") from e
+            raise OperationalError(*e.args) from e
+        except BotoCoreError as e:
+            raise OperationalError(*e.args) from e
+        if text is None:
+            raise exc.NoSuchTableError(f"{schema}.{view_name}")
+        return cast(str, text)
 
     @override
     @reflection.cache
@@ -924,15 +1153,29 @@ class AthenaDialect(DefaultDialect):
                 arguments than SQLAlchemy's ``DECIMAL`` accepts.
         """
         type_ = type_.strip()
+        # DuckDB writes an ARRAY type as item[], or item[n] with a fixed size.
+        array = re.fullmatch(r"(.+)\[\d*\]", type_, re.DOTALL)
+        if array:
+            try:
+                return AthenaArray(self._get_column_type(array.group(1), _nested=True))
+            except (TypeError, ValueError):
+                util.warn(f"Did not recognize type '{type_}'")
+                return types.NullType()
         match = self._pattern_column_type.match(type_)
         if match:
             name = match.group(1).lower()
             length = match.group(2)
+            # Hive writes struct<name:type>; Trino row(name type) and DuckDB
+            # STRUCT(name type) separate a field's name from its type by a space.
+            hive_syntax = type_[match.end(1)] == "<" if length else False
         else:
             name = type_.lower()
             length = None
+            hive_syntax = False
 
-        if name == "array":
+        # Glue reports the ARRAY columns of Iceberg tables created on Athena
+        # DuckDB as list<item>.
+        if name in ("array", "list"):
             try:
                 return AthenaArray(self._get_column_type(length, _nested=True) if length else None)
             except (TypeError, ValueError):
@@ -955,7 +1198,7 @@ class AthenaDialect(DefaultDialect):
             for field in _split_type_arguments(length):
                 pattern = (
                     r'\s*("(?:[^"]|"")*"|`(?:[^`]|``)*`|[^:]+)\s*:\s*(.+)'
-                    if name == "struct"
+                    if hive_syntax
                     else r'\s*("(?:[^"]|"")*"|`(?:[^`]|``)*`|[^\s:]+)(?:\s*:\s*|\s+)(.+)'
                 )
                 match = re.fullmatch(
@@ -978,6 +1221,8 @@ class AthenaDialect(DefaultDialect):
             util.warn(f"Did not recognize type '{type_}'")
             col_type = types.NullType
 
+        if name in ("timestamptz", "timestamp with time zone", "time with time zone"):
+            return col_type(timezone=True)
         args = []
         if length:
             if col_type is types.DECIMAL:

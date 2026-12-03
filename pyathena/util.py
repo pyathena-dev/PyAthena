@@ -1,14 +1,17 @@
-"""Helpers for S3 output locations, truth-value parsing, and retrying AWS API calls."""
+"""Helpers for S3 output locations, truth-value parsing, deprecation warnings, and API retries."""
 
 from __future__ import annotations
 
 import logging
 import re
+import sys
 import threading
 import time
+import warnings
 from collections.abc import Callable, Iterable, Iterator
 from concurrent.futures import CancelledError, Future, wait
 from contextlib import contextmanager
+from inspect import CO_VARKEYWORDS, unwrap
 from re import Pattern
 from typing import TYPE_CHECKING, Any, TypeVar
 
@@ -132,6 +135,28 @@ def strtobool(val: str) -> bool:
     raise ValueError(f"invalid truth value {val!r}")
 
 
+def warn_deprecated(message: str) -> None:
+    """Issue a ``DeprecationWarning`` attributed to the first caller outside PyAthena.
+
+    Python shows a ``DeprecationWarning`` by default only when it is attributed
+    to ``__main__``, so the warning skips the frames of PyAthena, such as
+    ``connect()`` and the method that calls this function. A caller in another
+    thread, such as the worker of ``AioConnection.create()``, gets the warning
+    attributed to that thread's first frame outside PyAthena.
+
+    Args:
+        message: The warning message, which should name the replacement.
+    """
+    frame = sys._getframe(1)
+    stacklevel = 2
+    while frame.f_back is not None and (
+        frame.f_globals.get("__name__", "").partition(".")[0] == "pyathena"
+    ):
+        frame = frame.f_back
+        stacklevel += 1
+    warnings.warn(message, DeprecationWarning, stacklevel=stacklevel)
+
+
 class RetryConfig:
     """Configuration for automatic retry behavior on failed API calls.
 
@@ -228,6 +253,57 @@ def _with_exceptions(config: RetryConfig, exceptions: Iterable[str]) -> RetryCon
         max_delay=config.max_delay,
         exponential_base=config.exponential_base,
     )
+
+
+def accepts_keyword(func: Callable[..., Any], name: str) -> bool:
+    """Tell whether a function, or the constructor of a class, takes a keyword argument.
+
+    The code is read, not the signature, whose annotations Python 3.14 can evaluate.
+
+    Args:
+        func: The function or method, or the class, such as a cursor or result set
+            class. For a class, the ``__init__`` methods of its MRO are read in
+            order: one that takes any keyword argument is taken to pass it on to
+            the next, so the first that names the argument, or that takes neither,
+            decides.
+        name: The name of the argument.
+
+    Returns:
+        Whether it takes the argument by keyword.
+    """
+    if not isinstance(func, type):
+        return _keyword_kind(func, name) is not None
+    for base in func.__mro__:
+        init = vars(base).get("__init__")
+        if init is None:
+            continue
+        kind = _keyword_kind(init, name)
+        if kind != "any":
+            return kind == "named"
+    return False
+
+
+def _keyword_kind(func: Callable[..., Any], name: str) -> str | None:
+    """Tell how a function takes a keyword argument.
+
+    Args:
+        func: The function or method.
+        name: The name of the argument.
+
+    Returns:
+        ``"named"`` if it names the argument, ``"any"`` if it takes any keyword
+        argument, and None otherwise, also for a function without Python code,
+        whose parameters are unknown.
+    """
+    code = getattr(unwrap(func), "__code__", None)
+    if code is None:
+        return None
+    keyword_names = code.co_varnames[
+        code.co_posonlyargcount : code.co_argcount + code.co_kwonlyargcount
+    ]
+    if name in keyword_names:
+        return "named"
+    return "any" if code.co_flags & CO_VARKEYWORDS else None
 
 
 def _without_retries(config: RetryConfig, codes: Iterable[str]) -> RetryConfig:

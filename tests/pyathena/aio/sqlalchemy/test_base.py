@@ -1,6 +1,7 @@
 import asyncio
 import logging
 import threading
+import uuid
 from datetime import datetime
 from decimal import Decimal
 from unittest.mock import AsyncMock, MagicMock
@@ -29,6 +30,7 @@ from tests.pyathena.util import (
     DIALECT_EXECUTE_STATEMENTS,
     answered_requests,
     binary_columns,
+    requires_duckdb,
     started_queries,
     throttle_metadata_api,
 )
@@ -113,9 +115,45 @@ class TestAthenaAioDialect:
         assert raised.value.__cause__.response["Error"]["Code"] == "InvalidRequestException"
         assert queries == ["SELECT 1"]
 
+    async def test_adapted_connection_reads_view_text_off_event_loop(self):
+        conn = AioConnection(
+            region_name="us-west-2",
+            s3_staging_dir="s3://bucket/path/",
+            aws_access_key_id="access_key",
+            aws_secret_access_key="secret_key",
+        )
+        threads = []
+        conn._glue.client.meta.events.register(
+            "provide-client-params.glue.GetTable", lambda **_: threads.append(threading.get_ident())
+        )
+        adapted = AthenaAioAdaptedConnection(MagicMock(), conn)
+        try:
+            with Stubber(conn._glue.client) as stubber:
+                stubber.add_response(
+                    "get_table",
+                    {
+                        "Table": {
+                            "Name": "events_v",
+                            "DatabaseName": "analytics",
+                            "TableType": "VIRTUAL_VIEW",
+                            "ViewOriginalText": "SELECT 1 AS x",
+                        }
+                    },
+                    {"DatabaseName": "analytics", "Name": "events_v"},
+                )
+                text_ = await greenlet_spawn(
+                    adapted._get_view_text, "AwsDataCatalog", "analytics", "events_v"
+                )
+        finally:
+            conn.close()
+        assert text_ == "SELECT 1 AS x"
+        assert len(threads) == 1
+        assert threads[0] != threading.get_ident()
+
     @pytest.mark.parametrize(
         ("statement", "parameters", "options", "expected"), DIALECT_EXECUTE_STATEMENTS
     )
+    @pytest.mark.usefixtures("version_3_work_groups")
     async def test_global_qmark_runs_statements_in_pyformat(
         self, monkeypatch, statement, parameters, options, expected
     ):
@@ -141,6 +179,7 @@ class TestAthenaAioDialect:
             await engine.dispose()
         assert started_queries(requests) == [(expected, None)]
 
+    @pytest.mark.usefixtures("version_3_work_groups")
     async def test_create_table_takes_staging_dir_from_connection(self, monkeypatch):
         # GH-1499: the async adapter exposes the staging directory that the
         # connection read from the environment when it was created.
@@ -160,6 +199,7 @@ class TestAthenaAioDialect:
         assert "LOCATION 's3://env-b/default/events/'" in ddl
 
     @pytest.mark.parametrize("driver", ["aiorest", "aiopandas", "aioarrow", "aiopolars", "aios3fs"])
+    @pytest.mark.usefixtures("version_3_work_groups")
     async def test_create_table_takes_connect_args_from_first_connection(self, monkeypatch, driver):
         # GH-1542: DDL takes connect_args from the arguments of the engine's first
         # connection, and a statement compiled before it from the URL, on every
@@ -182,6 +222,7 @@ class TestAthenaAioDialect:
         assert "STORED AS" not in before
         assert "STORED AS PARQUET\nLOCATION 's3://args-location/shared/events/'" in after
 
+    @pytest.mark.usefixtures("version_3_work_groups")
     async def test_default_schema_name_is_cursor_database(self):
         # The async adapter exposes the cursor options that decide the default schema.
         engine = create_async_engine(
@@ -411,3 +452,29 @@ class TestAsyncSQLAlchemyAthena:
         assert result.rowcount == 5
         actual = (await conn.execute(select(table).order_by(table.c.id))).mappings().all()
         assert [dict(row) for row in actual] == rows
+
+    @requires_duckdb
+    @pytest.mark.parametrize("async_engine", [{"work_group": ENV.duckdb_work_group}], indirect=True)
+    async def test_duckdb_work_group_selects_engine(self, async_engine):
+        # The async adapter looks up the workgroup's engine; CREATE TABLE in the
+        # syntax of Athena engine version 3 would fail on Athena DuckDB.
+        _, conn = async_engine
+        # Integer division with // runs on Athena DuckDB only.
+        assert (await conn.execute(text("SELECT 7 // 2"))).scalar() == 3
+        table_name = f"test_duckdb_async_{uuid.uuid4().hex[:8]}"
+        table = Table(
+            table_name,
+            MetaData(schema=ENV.schema),
+            Column("id", types.Integer),
+            awsathena_tblproperties={"table_type": "ICEBERG"},
+        )
+        await conn.run_sync(table.create)
+        try:
+            columns = await conn.run_sync(
+                lambda sync_conn: sqlalchemy.inspect(sync_conn).get_columns(
+                    table_name, schema=ENV.schema
+                )
+            )
+        finally:
+            await conn.run_sync(table.drop)
+        assert [(c["name"], type(c["type"])) for c in columns] == [("id", types.INTEGER)]

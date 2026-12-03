@@ -187,6 +187,12 @@ members = ["benchmarks"]
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
+# Registered here rather than in a conftest.py, which tests/pyathena/util.py
+# may be imported before when pytest starts from a parent directory.
+markers = [
+    "aws: the test uses AWS (added by tests/pyathena/conftest.py from the aws_test_schema fixture or the duckdb_work_group mark)",
+    "duckdb_work_group(attribute): the test runs on the Athena DuckDB workgroup of the tests.ENV attribute, and skips without it",
+]
 norecursedirs = [
     "benchmarks",
     ".venv",
@@ -261,6 +267,7 @@ warn_redundant_casts = true
 warn_no_return = true
 warn_return_any = true
 warn_unreachable = true
+strict_equality = true
 warn_unused_configs = true
 # Overrides are marked with pyathena.util.override (PEP 698).
 enable_error_code = ["explicit-override"]
@@ -276,7 +283,7 @@ exclude = [
 legacy_tox_ini = """
 [tox]
 isolated_build = true
-envlist = py{311,312,313,314,315}-{pyathena,sqla,sqla_async}
+envlist = py{311,312,313,314,315}-{pyathena,sqla,sqla_async,sqla_duckdb}
 
 [gh-actions]
 python =
@@ -291,6 +298,7 @@ TEST_TYPE =
     pyathena: pyathena
     sqla: sqla
     sqla_async: sqla_async
+    sqla_duckdb: sqla_duckdb
 
 [testenv]
 allowlist_externals =
@@ -302,6 +310,7 @@ commands =
     pyathena: just test pyathena
     sqla: just test sqla
     sqla_async: just test sqla-async
+    sqla_duckdb: just test sqla-duckdb
 passenv =
     TOXENV
     PYTEST_ADDOPTS

@@ -49,6 +49,7 @@ PyAthena provides comprehensive support for Amazon Athena's data types and featu
 - **SQLAlchemy Integration**: Native dialect support with table reflection and ORM capabilities
 - **Multiple Cursor Types**: Standard, pandas, Arrow, Polars, S3FS and Spark cursor implementations
 - **Async Support**: Asynchronous query execution for non-blocking operations
+- **Athena Engines**: Queries on Athena engine version 3 and on {ref}`Athena DuckDB <duckdb>`, with the engine of each query taken from `engine_version` or the workgroup
 
 **Data Type Support:**
 

@@ -10,7 +10,7 @@ from abc import ABCMeta, abstractmethod
 from collections.abc import Callable
 from copy import deepcopy
 from dataclasses import dataclass
-from datetime import UTC, date, datetime, timedelta
+from datetime import UTC, date, datetime, time, timedelta
 from decimal import Decimal
 from typing import Any, Literal
 
@@ -24,7 +24,7 @@ _logger = logging.getLogger(__name__)
 class _ComplexParameter:
     """Typed complex value supplied by the SQLAlchemy dialect."""
 
-    constructor: Literal["ARRAY", "MAP", "ROW", "JSON_PARSE", "FROM_HEX"]
+    constructor: Literal["ARRAY", "MAP", "ROW", "JSON_PARSE", "json", "FROM_HEX"]
     values: tuple[Any, ...]
 
 
@@ -123,6 +123,18 @@ class Formatter(metaclass=ABCMeta):
         raise NotImplementedError  # pragma: no cover
 
     @staticmethod
+    def wraps_in_unload(operation: str) -> bool:
+        """Whether ``wrap_unload()`` wraps a query: a SELECT or WITH statement.
+
+        Args:
+            operation: SQL query, also after leading comments.
+
+        Returns:
+            True if the query is a SELECT or WITH statement.
+        """
+        return bool(_UNLOAD_QUERY_PATTERN.match(_strip_leading_comments(operation.strip())))
+
+    @staticmethod
     def wrap_unload(
         operation: str,
         s3_staging_dir: str,
@@ -184,9 +196,9 @@ class Formatter(metaclass=ABCMeta):
         if not operation or not operation.strip():
             raise ProgrammingError("Query is none or empty.")
 
-        query = operation.strip()
-        if not _UNLOAD_QUERY_PATTERN.match(_strip_leading_comments(query)):
+        if not Formatter.wraps_in_unload(operation):
             return operation, None
+        query = operation.strip()
         # A statement terminator would end the query inside the parentheses.
         query = query.removesuffix(";").rstrip()
         now = datetime.now(UTC).strftime("%Y%m%d")
@@ -661,6 +673,50 @@ def _format_complex(
     return f"{val.constructor}{opening}{', '.join(items)}{closing}"
 
 
+def _format_operation(
+    formatter: Formatter,
+    operation: str,
+    parameters: dict[str, Any] | None,
+    get_escaper: Callable[[str], Callable[[str], str]],
+) -> str:
+    """Substitute the formatted parameters into a ``pyformat`` operation.
+
+    Args:
+        formatter: The formatter whose mappings format each parameter.
+        operation: SQL query string.
+        parameters: Query parameters.
+        get_escaper: Returns the string escaper for the stripped operation.
+
+    Returns:
+        The formatted query.
+
+    Raises:
+        ProgrammingError: If the operation is empty or the parameters are not a dict.
+        TypeError: If a parameter has no formatting function.
+    """
+    if not operation or not operation.strip():
+        raise ProgrammingError("Query is none or empty.")
+    operation = operation.strip()
+
+    escaper = get_escaper(operation)
+
+    kwargs: dict[str, Any] | None = None
+    if parameters is not None:
+        kwargs = {}
+        if not parameters:
+            pass
+        elif isinstance(parameters, dict):
+            for k, v in parameters.items():
+                func = formatter.get(v)
+                if not func:
+                    raise TypeError(f"{type(v)} is not defined formatter.")
+                kwargs.update({k: func(formatter, escaper, v)})
+        else:
+            raise ProgrammingError(f"Unsupported parameter (Support for dict only): {parameters}")
+
+    return (operation % kwargs).strip() if kwargs is not None else operation.strip()
+
+
 _DEFAULT_FORMATTERS: dict[type[Any], Callable[[Formatter, Callable[[str], str], Any], Any]] = {
     _ComplexParameter: _format_complex,
     type(None): _format_none,
@@ -714,26 +770,115 @@ class DefaultParameterFormatter(Formatter):
 
     @override
     def format(self, operation: str, parameters: dict[str, Any] | None = None) -> str:
-        if not operation or not operation.strip():
-            raise ProgrammingError("Query is none or empty.")
-        operation = operation.strip()
+        return _format_operation(self, operation, parameters, _get_escaper)
 
-        escaper = _get_escaper(operation)
 
-        kwargs: dict[str, Any] | None = None
-        if parameters is not None:
-            kwargs = {}
-            if not parameters:
-                pass
-            elif isinstance(parameters, dict):
-                for k, v in parameters.items():
-                    func = self.get(v)
-                    if not func:
-                        raise TypeError(f"{type(v)} is not defined formatter.")
-                    kwargs.update({k: func(self, escaper, v)})
-            else:
-                raise ProgrammingError(
-                    f"Unsupported parameter (Support for dict only): {parameters}"
-                )
+def _format_duckdb_float(formatter: Formatter, escaper: Callable[[str], str], val: float) -> Any:
+    # A finite float stays a float, so that numeric placeholders such as %(v).1f
+    # keep working; %s renders its repr(). As on engine version 3, DuckDB reads
+    # a literal without an exponent as a DECIMAL and one with an exponent as a
+    # DOUBLE. NaN and the infinities have no literal.
+    if math.isfinite(val):
+        return val
+    return f"CAST('{val}' AS DOUBLE)"
 
-        return (operation % kwargs).strip() if kwargs is not None else operation.strip()
+
+def _format_duckdb_seq(formatter: Formatter, escaper: Callable[[str], str], val: Any) -> str:
+    # Each element is rendered with str() of its DuckDB literal: a finite float
+    # as its repr(), as _format_seq() renders it, and a Decimal as its CAST.
+    results = []
+    for v in val:
+        func = formatter.get(v)
+        if not func:
+            raise TypeError(f"{type(v)} is not defined formatter.")
+        results.append(str(func(formatter, escaper, v)))
+    return f"({', '.join(results)})"
+
+
+def _format_duckdb_decimal(
+    formatter: Formatter, escaper: Callable[[str], str], val: Decimal
+) -> str:
+    # DuckDB reads DECIMAL '...' as DECIMAL(18,3), which rounds the value, so
+    # the type is spelled out with the precision and scale of the value.
+    if not val.is_finite():
+        raise ProgrammingError(f"A DECIMAL parameter must be finite: {val}")
+    text = f"{val:f}"
+    integer, _, fraction = text.lstrip("-").partition(".")
+    scale = len(fraction)
+    precision = max(len(integer.lstrip("0")) + scale, 1)
+    return f"CAST('{text}' AS DECIMAL({precision},{scale}))"
+
+
+def _format_duckdb_datetime(
+    formatter: Formatter, escaper: Callable[[str], str], val: datetime
+) -> str:
+    # A DuckDB TIMESTAMP always has microsecond precision. An aware value keeps
+    # its offset as a TIMESTAMPTZ literal.
+    text = val.isoformat(sep=" ")
+    if val.utcoffset() is None:
+        return f"TIMESTAMP '{text}'"
+    return f"TIMESTAMPTZ '{text}'"
+
+
+def _format_duckdb_time(formatter: Formatter, escaper: Callable[[str], str], val: time) -> str:
+    text = val.isoformat()
+    if val.utcoffset() is None:
+        return f"TIME '{text}'"
+    return f"TIMETZ '{text}'"
+
+
+_DUCKDB_FORMATTERS: dict[type[Any], Callable[[Formatter, Callable[[str], str], Any], Any]] = {
+    **_DEFAULT_FORMATTERS,
+    datetime: _format_duckdb_datetime,
+    time: _format_duckdb_time,
+    float: _format_duckdb_float,
+    Decimal: _format_duckdb_decimal,
+    list: _format_duckdb_seq,
+    set: _format_duckdb_seq,
+    tuple: _format_duckdb_seq,
+}
+
+
+def _get_duckdb_escaper(operation: str) -> Callable[[str], str]:
+    # DuckDB parses every statement, and like Trino it doubles a single quote
+    # and treats a backslash as an ordinary character.
+    return trino_string_literal
+
+
+class DuckDBParameterFormatter(Formatter):
+    """Formatter of SQL parameters for the Athena DuckDB engine.
+
+    It formats the ``pyformat`` parameters as DuckDB literals, because the
+    engine rejects ``ExecutionParameters``. Strings always have their single
+    quotes doubled, as DuckDB has no Hive DDL statements that use backslash
+    escaping. The other values differ from ``DefaultParameterFormatter`` as
+    follows:
+
+    - ``Decimal``: a ``CAST`` to the precision and scale of the value, for
+      example ``CAST('1.2345' AS DECIMAL(5,4))``. Non-finite values are
+      rejected.
+    - ``float``: its ``repr()`` for ``%s``, also inside a sequence, which
+      DuckDB reads as a DECIMAL without an exponent and as a DOUBLE with one;
+      NaN and the infinities are a ``CAST`` to ``DOUBLE``.
+    - ``datetime``: a ``TIMESTAMP`` literal, or a ``TIMESTAMPTZ`` literal with
+      the offset of an aware value.
+    - ``time``: a ``TIME`` literal, or a ``TIMETZ`` literal for an aware value.
+
+    The operation is sent as given, as one statement; it is not split on
+    semicolons, and the engine rejects a request with more than one statement.
+
+    Example:
+        >>> formatter = DuckDBParameterFormatter()
+        >>> formatter.format(
+        ...     "SELECT * FROM t WHERE price = %(price)s", {"price": Decimal("1.2345")}
+        ... )
+        "SELECT * FROM t WHERE price = CAST('1.2345' AS DECIMAL(5,4))"
+    """
+
+    def __init__(self) -> None:
+        """Initialize the formatter with the DuckDB formatting functions and no default."""
+        super().__init__(mappings=deepcopy(_DUCKDB_FORMATTERS), default=None)
+
+    @override
+    def format(self, operation: str, parameters: dict[str, Any] | None = None) -> str:
+        return _format_operation(self, operation, parameters, _get_duckdb_escaper)

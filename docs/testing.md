@@ -85,6 +85,18 @@ Tests of managed query result storage need a workgroup with managed storage enab
 AWS_ATHENA_MANAGED_WORKGROUP=your-managed-workgroup
 ```
 
+### Athena DuckDB
+
+Tests on Athena DuckDB use a workgroup whose engine is DuckDB with managed query result storage, and another one with an S3 output location:
+
+```ini
+AWS_ATHENA_DUCKDB_WORKGROUP=your-duckdb-workgroup
+AWS_ATHENA_DUCKDB_S3_WORKGROUP=your-duckdb-s3-workgroup
+```
+
+Each test skips when the variable that it needs is absent.
+The SQLAlchemy compliance suite on Athena DuckDB requires `AWS_ATHENA_DUCKDB_WORKGROUP` instead ({ref}`testing-sqlalchemy-suites`).
+
 ### Amazon S3 Tables
 
 SQLAlchemy tests of Amazon S3 Tables need a table bucket integrated with the AWS analytics services and its registered catalog:
@@ -93,7 +105,7 @@ SQLAlchemy tests of Amazon S3 Tables need a table bucket integrated with the AWS
 AWS_ATHENA_S3_TABLES_CATALOG=s3tablescatalog/your-table-bucket
 ```
 
-Each test process that runs a test using AWS creates its own namespace in the table bucket, named like its schema, and deletes it with any remaining tables at the end; with pytest-xdist that is each such worker, not the controller.
+Each test process that runs a test requesting `aws_test_schema`, directly or through a fixture, creates its own namespace in the table bucket, named like its schema, and deletes it with any remaining tables at the end; with pytest-xdist that is each such worker, not the controller.
 The test identity needs `s3tables:CreateNamespace`, `s3tables:DeleteNamespace`, `s3tables:ListTables`, and `s3tables:DeleteTable` on the table bucket.
 A process that is killed before its removals, or whose table or namespace deletion fails, can leave its namespace behind; `scripts/sweep_databases.py` removes such namespaces once they are more than one day old.
 It also removes the database and namespace of a session still running after one day, if they are in the account, region, and table bucket that the sweep covers.
@@ -106,9 +118,9 @@ If a change affects one of these features, configure and run its tests; a skip d
 
 The `aws_test_schema` session fixture uploads fixture data to S3, creates the Athena/Glue database, tables, and views, and removes them at the end of the session.
 It runs only when a selected test uses AWS.
-Such tests under `tests/pyathena/` carry the `aws` mark, which pytest adds from the fixtures that a test requests, so `-m aws` selects them and `-m "not aws"` leaves them out.
+Such tests under `tests/pyathena/` carry the `aws` mark, which pytest adds from the fixtures that a test requests, or from the `requires_duckdb` and `requires_duckdb_s3` marks of `tests/pyathena/util.py`, so `-m aws` selects them and `-m "not aws"` leaves them out.
 The SQLAlchemy compliance suites under `tests/sqlalchemy/` all use AWS and carry no mark.
-A test that reaches AWS without a cursor, engine, or filesystem fixture requests `aws_test_schema` with `@pytest.mark.usefixtures`.
+A test that reaches AWS without a cursor, engine, or filesystem fixture requests `aws_test_schema` with `@pytest.mark.usefixtures`, unless it runs only on an Athena DuckDB workgroup: `requires_duckdb` or `requires_duckdb_s3` marks it `aws` and skips it without the workgroup, without creating the schema.
 A selection under `tests/pyathena/` without `aws` tests creates nothing, but nothing stops its tests from using the AWS credentials in the environment.
 
 Run the suites relevant to the change:
@@ -122,7 +134,7 @@ uv run --env-file .env just test sqla-async
 `just test pyathena` includes the AWS integration tests; `just test offline`, described below, runs only the tests that need no AWS.
 The recipes that use AWS run eight pytest workers, so check your account's Athena concurrency quotas.
 They also rerun a failed test once when its failure message is an Athena internal error or `Invalid S3 request`, and report the first attempt's traceback.
-A failure of the session setup fails each test that uses AWS and is not tried again; a direct `pytest` invocation does not rerun.
+A failure of the session setup fails each test that requests `aws_test_schema` and is not tried again; a direct `pytest` invocation does not rerun.
 Do not overlap test runs that share AWS resources or quota.
 For a focused run with a single worker, for example:
 
@@ -203,9 +215,17 @@ leave buckets behind; remove only the buckets created by that run.
 Ordinary CI does not enable these tests. Its state-specific mock regression tests
 and existing AWS suite still run; report the opt-in results separately.
 
+(testing-sqlalchemy-suites)=
+
 ### SQLAlchemy suites
 
 The SQLAlchemy compliance suites under `tests/sqlalchemy/` run with different configurations: use `sqla` for synchronous dialects and `sqla-async` for native asyncio dialects.
+`sqla-duckdb` runs the synchronous suite on `AWS_ATHENA_DUCKDB_WORKGROUP` with `engine_version=DuckDB`:
+
+```bash
+uv run --env-file .env just test sqla-duckdb
+```
+
 They do not run PyAthena's own dialect regression tests under `tests/pyathena/sqlalchemy/` and `tests/pyathena/aio/sqlalchemy/`.
 Run the relevant PyAthena tests too, either through `just test pyathena` or a focused selection during development:
 
@@ -220,6 +240,8 @@ To invoke the configured tox environments locally:
 ```bash
 uv run --env-file .env just tox
 ```
+
+The tox environments include the `sqla_duckdb` environments, such as `py311-sqla_duckdb`, which need `AWS_ATHENA_DUCKDB_WORKGROUP`.
 
 ### Record results
 

@@ -57,6 +57,7 @@ The connection's `cursor_kwargs` are passed to every cursor that it creates, so 
 A cursor subclass that receives settings of its own must not pass them on to the base class constructor.
 The pandas and Polars cursors pass the `execute()` keyword arguments that they do not use themselves to the reader, such as `pandas.read_csv()`.
 The reader rejects an unknown name when it reads the query results, which PyAthena raises as `OperationalError`; the name is not checked when there are no results to read.
+A query whose rows are read from `GetQueryResultStream` instead raises `ProgrammingError` for any such name when its result set is created, also without results ({ref}`result-fetchers-stream-settings`).
 
 ## Worker settings in PyAthena 4.0
 
@@ -114,9 +115,10 @@ cursor.execute("SELECT * FROM one_row")
 print(cursor.fetchall())
 ```
 
-If the ``AWS_ATHENA_S3_STAGING_DIR`` environment variable is set, pass ``s3_staging_dir=""``
+On an Athena engine version 3 workgroup, if the ``AWS_ATHENA_S3_STAGING_DIR`` environment variable is set, pass ``s3_staging_dir=""``
 to explicitly disable the fallback. Otherwise the API will reject the request because
 ``ResultConfiguration`` and ``ManagedQueryResultsConfiguration`` cannot be set together.
+On Athena DuckDB, PyAthena leaves the result location of the connection and the cursor out of the request ({ref}`duckdb-results`).
 
 ```python
 cursor = connect(work_group="YOUR_MANAGED_WORK_GROUP",
@@ -126,11 +128,126 @@ cursor = connect(work_group="YOUR_MANAGED_WORK_GROUP",
 
 ```{note}
 With managed query result storage, query results are retrieved via the `GetQueryResults` API
-(1000 rows per request) instead of reading S3 files directly. This may be slower for large
-result sets. For large datasets, consider using customer-managed storage or the `UNLOAD` statement.
-The pandas, Arrow, and Polars cursors read these rows as they read a CSV result file, with the
+(1000 rows per request) instead of reading S3 files directly, unless a query on Athena DuckDB reads
+them from `GetQueryResultStream` ({ref}`result-fetchers`). This may be slower for large
+result sets. For large datasets, consider using customer-managed storage, or on Athena engine version 3 the `UNLOAD` statement.
+The pandas, Arrow, and Polars cursors read the rows from `GetQueryResults` as they read a CSV result file, with the
 same types and converters, but not in chunks.
 ```
+
+(result-fetchers)=
+
+## Result fetchers
+
+The `result_fetcher` option chooses where the result set of a query reads its rows from.
+It takes one of four values:
+
+| Value | Rows read from |
+|---|---|
+| `"auto"` | The default: `GetQueryResultStream` when it serves the query and the cursor reads it; otherwise the result file in S3 when the query has an output location and the cursor reads result files, and `GetQueryResults` in every other case |
+| `"GetQueryResults"` | The `GetQueryResults` API, page by page |
+| `"GetQueryResultStream"` | The `GetQueryResultStream` API, which returns the whole result of a query on Athena DuckDB with managed query results as one Apache Arrow stream |
+| `"S3"` | The result file of the query, or the Parquet files of its `UNLOAD`, in S3 |
+
+`connect()`, `cursor_kwargs`, `cursor()`, `ExecuteOptions`, and `execute()` take it; a value given later in that order overrides an earlier one, including an explicit `"auto"`:
+
+```python
+from pyathena import connect
+from pyathena.arrow.cursor import ArrowCursor
+
+conn = connect(work_group="YOUR_WORK_GROUP", region_name="us-west-2")
+cursor = conn.cursor(ArrowCursor)
+cursor.execute("SELECT * FROM many_rows", result_fetcher="GetQueryResults")
+```
+
+Each cursor reads only some of these values:
+
+| Cursor | `"GetQueryResults"` | `"GetQueryResultStream"` | `"S3"` |
+|---|---|---|---|
+| `Cursor`, `DictCursor`, and their Async and Aio variants | Yes | Yes | No |
+| The Arrow, pandas, and Polars cursors and their Async and Aio variants | Yes | Yes | Yes |
+| The S3FS cursors and their Async and Aio variants | Yes | No | Yes |
+
+`"auto"` chooses by the query, the cursor, and the installed packages.
+It reads `GetQueryResultStream` when the query has managed query results and ran on an engine whose profile in the connection supports the stream, such as Athena DuckDB, PyArrow 22.0.0 or later is installed, and the cursor reads the stream; without PyArrow, it reads `GetQueryResults` without an error.
+When the first `GetQueryResultStream` request of a query is denied with `AccessDeniedException`, `"auto"` reads the rows from `GetQueryResults` instead and logs a warning on the `pyathena.result_set` logger for every such query.
+PyAthena keeps no record of the denial, so a permission granted later applies to the next query; pass `result_fetcher="GetQueryResults"` to skip the request.
+`"auto"` does not fall back after any other failure.
+It differs in this from the `auto` value of the `ResultFetcher` option of the Athena [JDBC](https://docs.aws.amazon.com/athena/latest/ug/jdbc-v3-driver-advanced-connection-parameters.html) and [ODBC](https://docs.aws.amazon.com/athena/latest/ug/odbc-v2-driver-advanced-options.html) drivers, which read the result file from S3 and fall back to the API when a direct download is not possible.
+The drivers' `GetQueryResultsStream` value, spelled with one more letter than `GetQueryResultStream`, reads an older streaming service that no botocore model defines, and PyAthena does not support it.
+
+A forced value never falls back to another one.
+It raises `ProgrammingError` before the query starts when:
+
+- the cursor does not read it, such as `"S3"` on `Cursor`;
+- it is `"GetQueryResults"` or `"GetQueryResultStream"` for a query that the cursor wraps in `UNLOAD`;
+- it is `"GetQueryResultStream"` without PyArrow 22.0.0 or later.
+
+It raises `ProgrammingError` after the query has run, when the result set is created, so a statement such as `INSERT` or `CREATE TABLE AS SELECT` has already written its data, when:
+
+- it is `"S3"` for a query without an output location, as with managed query results;
+- it is `"GetQueryResultStream"` for a query with an output location, or for a query that ran on an engine without the stream, such as Athena engine version 3;
+- the rows are read from `GetQueryResultStream`, with a forced value or with `"auto"`, and the cursor has a setting that the stream does not apply ({ref}`result-fetchers-stream-settings`).
+
+With a forced `"GetQueryResults"`, the pandas and Polars cursors do not apply `chunksize`, as for managed query results read from `GetQueryResults`, and the S3FS cursors read all rows when the result set is created.
+The queries that PyAthena runs for itself, such as the reflection queries and pings of the SQLAlchemy dialect and the statements of `pyathena.pandas.util.to_sql()`, always use `"auto"` with the default converter and stream converter of their cursor class, whatever the connection's converters are.
+
+(result-fetchers-stream)=
+
+### GetQueryResultStream
+
+`result_fetcher="GetQueryResultStream"` reads the result of a query on Athena DuckDB with managed query results as an Apache Arrow stream.
+It needs PyArrow 22.0.0 or later (`pip install PyAthena[Arrow]`) and the IAM action `athena:GetQueryResultStream`.
+The column metadata and the update count still come from one `GetQueryResults` request, so `cursor.description` is the same as with `"GetQueryResults"`.
+`"auto"` reads it wherever it can serve the query, as described above.
+
+How the stream is read depends on the cursor:
+
+- `Cursor`, `DictCursor`, and their variants read it one record batch at a time, rather than the whole result at once: the result set reads the first batch when it is created, and a fetch reads as many further batches as the rows it returns need. A stream converter converts the values, as described below.
+- `ArrowCursor` and its variants read the whole stream into the Arrow table.
+- The pandas and Polars cursors and their variants read the whole stream into the DataFrame, or, with `chunksize`, read the stream through its first record batch with rows when the result set is created, or to the end for a result without rows, and the rest chunk by chunk as the chunks are read. A `chunksize` below 1 raises `ProgrammingError`.
+
+The Arrow, pandas, and Polars cursors use no converter.
+Their tables and DataFrames keep the Arrow types of the stream, except the types that each cursor replaces as {ref}`result_stream_frames` lists: for example, `HUGEINT` becomes `decimal256(39, 0)` in the Arrow tables of `ArrowCursor` and `PandasCursor` and `Int128` in Polars, and `INTERVAL` stays an Arrow interval in `ArrowCursor` and becomes DuckDB's text in pandas and Polars.
+pandas converts its table as `pandas.read_parquet()` converts an `UNLOAD` result: without `dtype_backend`, for example, a `decimal256(39, 0)` or other decimal column holds `Decimal` objects, and an integer column with NULL becomes `float64`, which can differ between chunks.
+
+For a large result, the memory that a query holds depends on the cursor:
+
+- `Cursor`, `DictCursor`, and their variants keep the unread converted rows of one record batch, besides the list that a fetch returns, so iteration, `fetchone()`, and `fetchmany()` with a small size keep memory bounded, while `fetchall()` and a large `fetchmany()` build lists of every row they return.
+- `ArrowCursor` and its variants hold the whole result as an Arrow table, which `as_arrow()` returns, and also the table as the stream sent it, from which `as_polars()` builds a DataFrame; the two share the buffers of their values, except that a replaced type whose conversion writes new values, such as `HUGEINT` as `decimal256(39, 0)`, holds its values twice.
+- `PandasCursor`, `PolarsCursor`, and their variants without `chunksize` read the whole result into one Arrow table and build the DataFrame from it, so `PandasCursor` holds both while it converts. With `chunksize`, while the chunks are read one at a time, such as with `iter_chunks()`, the memory depends on the chunk size and on one record batch, whose size the service chooses, rather than on the size of the result; a call that returns a whole DataFrame, such as `PolarsCursor.as_polars()`, collects every remaining chunk.
+
+With `"GetQueryResults"`, `Cursor`, `DictCursor`, and their variants hold one page of up to `arraysize` rows at a time, while the pandas, Arrow, Polars, and S3FS cursors read every row before the first fetch.
+
+A connection can end in the middle of the stream without an error, so PyAthena compares the bytes read with the `Content-Length` of the response.
+After an interruption, it requests the rest of the stream with an HTTP `Range` header, and gives up with `OperationalError` after `RetryConfig.attempt` interruptions in a row without progress.
+A failed stream request raises `OperationalError`, except for the first request of a query under `"auto"` that IAM denies, as described above.
+An unread stream keeps its HTTP connection until it is read to the end or the result set is closed; when the service resets a connection that stayed idle, the next fetch resumes the stream and logs a warning.
+
+In `Cursor`, `DictCursor`, and their variants, the values are converted by the cursor's stream converter, which `connect(stream_converter=...)` and `cursor(stream_converter=...)` replace (see `pyathena.stream.converter`).
+The default converter, `DefaultStreamTypeConverter`, gives each scalar value the type and value that the default converter gives the `GetQueryResults` text of the same value, with two exceptions:
+
+- A `FLOAT` value can differ for some whole numbers between about 3e7 and 6e10, for which DuckDB's text has more digits than the shortest text of the same 32-bit float, such as `34501912` for `34501910`.
+- An `INTERVAL` whose time part exceeds the range of 64-bit nanoseconds raises `DataError` when the overflow is detectable, and can otherwise read as another interval.
+
+The values in arrays, maps, and structs are converted by the functions of their own types, at every depth.
+A map is a `dict` when its key type is one of `pyathena.stream.converter.DICT_KEY_TYPES` and its converted keys are hashable and distinct, and a list of key-value tuples otherwise, such as for a map with list keys.
+
+(result-fetchers-stream-settings)=
+
+#### Settings that the stream does not apply
+
+Some settings of a cursor apply only to `GetQueryResults` or to result files.
+Rather than ignore them, a result set that reads its rows from `GetQueryResultStream`, with a forced value or with `"auto"`, raises `ProgrammingError` when it is created, after the query has run, if the cursor has one of them:
+
+- a `converter` given to `connect()`, `cursor_kwargs`, or `cursor()`, even an instance of the default class, unless a `Cursor`, a `DictCursor`, or one of their variants is also given a `stream_converter`, which then converts the values of the stream (a cursor created directly, without `Connection.cursor()`, counts its converter as given);
+- `result_set_type_hints` on `Cursor`, `DictCursor`, and their variants, which apply them to the `GetQueryResults` text;
+- the read options that `execute()` passes to pandas, except `dtype_backend`, and the CSV settings that `PandasCursor` takes as its own arguments (`keep_default_na`, `na_values`, `quoting`, and `engine`) at values other than their defaults;
+- any read option that `execute()` passes to Polars.
+
+The error is raised after the query, since whether a query has managed query results is known only then.
+`result_fetcher="GetQueryResults"` reads such a query with the settings that apply to `GetQueryResults`; a read option that applies only to result files can still fail there, such as pandas' `columns` for Parquet.
+`ArrowCursor`, `PandasCursor`, `PolarsCursor`, and their variants ignore `result_set_type_hints` with every result fetcher, so the stream ignores them too.
 
 ## Cursor iteration
 
@@ -156,6 +273,7 @@ Calling the methods of one cursor or its result set from several threads, includ
 ## Query with parameters
 
 The default [DB API paramstyle](https://www.python.org/dev/peps/pep-0249/#paramstyle) is `pyformat`; `qmark` is described in [Use parameterized queries](#use-parameterized-queries).
+This section describes the literals of Athena engine version 3; Athena DuckDB formats some values differently ({ref}`duckdb-parameters`).
 `pyformat` only supports [named placeholders](https://pyformat.info/#named_placeholders) with old `%` operator style and parameters specify dictionary format.
 
 ```python
@@ -215,6 +333,7 @@ SELECT CAST(%(param)s AS TIMESTAMP(3)) AS col_timestamp
 ### Use parameterized queries
 
 If you want to use Athena's parameterized queries, you can do so by changing the `paramstyle` to `qmark` as follows.
+Athena DuckDB has no parameterized queries, so a `qmark` query with parameters raises `NotSupportedError` there ({ref}`duckdb-limitations`).
 
 ```python
 import pyathena
@@ -257,7 +376,7 @@ You can find more information about the [considerations and limitations of param
 The `execute()` method of every SQL cursor (`Cursor`, `AsyncCursor`, the aio cursors, and their
 pandas, Arrow, Polars, and S3FS variants) accepts the same set of shared keyword arguments, such as
 `work_group`, `s3_staging_dir`, `cache_size`, `cache_expiration_time`, `result_reuse_enable`,
-`result_reuse_minutes`, `paramstyle`, and `result_set_type_hints`.
+`result_reuse_minutes`, `paramstyle`, `result_set_type_hints`, and `result_fetcher`.
 The synchronous and aio cursors also accept `on_start_query_execution`.
 `AsyncCursor` and its variants return the query ID from `execute()` instead; they do not take
 `on_start_query_execution` as a keyword argument and ignore it in `options`.
@@ -396,6 +515,8 @@ cursor.execute("SELECT * FROM one_row", cache_size=100, cache_expiration_time=36
 
 Results will only be re-used from a succeeded DML query (the assumption being that you always want to re-run queries like `CREATE TABLE` and `DROP TABLE`)
 whose query string (with `pyformat` parameters substituted) matches *exactly*, and that ran with the same schema and catalog as the cursor, where a query whose execution context names no catalog ran in `AwsDataCatalog`.
+The earlier execution must also have run on the engine of the query, as its `EffectiveEngineVersion` reports.
+Athena DuckDB does not report the `StatementType` of its queries, so the cache never reuses them ({ref}`duckdb-limitations`).
 The cache is not used for a `qmark` query with parameters.
 With `unload=True` on the pandas, Arrow, and Polars cursors, a query that is wrapped in `UNLOAD` is written to a new location each time, so the cache never matches it.
 
@@ -736,6 +857,10 @@ column. You can mix both styles in the same dictionary.
 - **Arrow, pandas, and Polars cursors** — These cursors accept `result_set_type_hints`
   but their converters do not currently use the hints because they rely on their own
   type systems. The parameter is passed through for forward compatibility.
+- **GetQueryResultStream** — `Cursor`, `DictCursor`, and their variants raise
+  `ProgrammingError` for `result_set_type_hints` when they read the rows from
+  `GetQueryResultStream`, whose values already have their types
+  ({ref}`result-fetchers-stream-settings`).
 
 ### Breaking change in 3.30.0
 
@@ -744,6 +869,8 @@ complex types using heuristics (e.g. `"123"` → `123`). Starting with 3.30.0, v
 inside complex types are **kept as strings** unless `result_set_type_hints` is provided.
 This change avoids silent misconversion but means existing code that relied on the
 heuristic behavior may see string values where it previously saw integers or floats.
+
+Values read from `GetQueryResultStream` are converted by the types that the stream gives them, without hints ({ref}`result-fetchers-stream`).
 
 To restore typed conversion, pass `result_set_type_hints` with the appropriate type
 signatures for the affected columns.

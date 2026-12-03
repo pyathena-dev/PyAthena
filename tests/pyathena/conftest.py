@@ -11,6 +11,7 @@ import sqlalchemy
 from botocore.client import BaseClient
 
 from pyathena.connection import Connection
+from pyathena.engine import ATHENA_ENGINE_VERSION_3, ENGINE_VERSION_3
 from pyathena.spark.common import SparkBaseCursor
 from tests import ENV
 from tests.pyathena.tables import TABLES, VIEWS, spark_group_by_csv
@@ -23,19 +24,6 @@ from tests.pyathena.util import (
 )
 
 
-def pytest_configure(config):
-    """Register the ``aws`` mark.
-
-    Args:
-        config: The pytest config.
-    """
-    config.addinivalue_line(
-        "markers",
-        "aws: the test uses AWS through the aws_test_schema fixture "
-        "(added from the fixtures that the test requests)",
-    )
-
-
 @pytest.hookimpl(tryfirst=True)
 def pytest_collection_modifyitems(items):
     """Mark the tests that use AWS, before ``-m`` selects tests by mark.
@@ -44,7 +32,12 @@ def pytest_collection_modifyitems(items):
         items: The collected tests.
     """
     for item in items:
-        if "aws_test_schema" in getattr(item, "fixturenames", ()):
+        work_group = item.get_closest_marker("duckdb_work_group")
+        if work_group is not None:
+            item.add_marker(pytest.mark.aws)
+            if not getattr(ENV, work_group.args[0]):
+                item.add_marker(pytest.mark.skip(reason=f"No {work_group.args[0]} configured"))
+        elif "aws_test_schema" in getattr(item, "fixturenames", ()):
             item.add_marker(pytest.mark.aws)
 
 
@@ -327,7 +320,9 @@ def offline_connection(request, offline_connection_class, offline_aws_config):
 
     The connection has placeholder settings and credentials, under
     ``offline_aws_config``, and an indirect parameter gives more connection
-    arguments. A Spark cursor reports a started session without calling AWS.
+    arguments. Its ``engine_version`` is Athena engine version 3 unless the
+    parameter gives another, so that a query needs no ``GetWorkGroup`` request.
+    A Spark cursor reports a started session without calling AWS.
     The Glue and S3 clients are not patched; their requests go to the endpoint
     that ``offline_aws_config`` sets.
 
@@ -339,7 +334,10 @@ def offline_connection(request, offline_connection_class, offline_aws_config):
     Yields:
         The connection, closed on teardown.
     """
-    conn = placeholder_connection(offline_connection_class, **getattr(request, "param", {}))
+    conn = placeholder_connection(
+        offline_connection_class,
+        **{"engine_version": ATHENA_ENGINE_VERSION_3, **getattr(request, "param", {})},
+    )
     try:
         with (
             patch.object(
@@ -455,13 +453,31 @@ def engine(request, aws_test_schema):
 
 
 @pytest.fixture
+def version_3_work_groups(monkeypatch):
+    """Report every workgroup's engine as Athena engine version 3, without ``GetWorkGroup``.
+
+    For the offline tests whose connections give no ``engine_version``, such as
+    those that SQLAlchemy creates from a URL.
+
+    Args:
+        monkeypatch: The pytest monkeypatch fixture.
+    """
+    monkeypatch.setattr(
+        Connection,
+        "_get_work_group_engine_profile",
+        lambda self, work_group: (ENGINE_VERSION_3, True),
+    )
+
+
+@pytest.fixture
 def offline_engine(request, offline_aws_config):
     """Yield an engine with placeholder credentials and a connection of it.
 
     The URL gives the ``s3_staging_dir`` and ``location`` options, as
-    ``create_test_engine()`` does, and an indirect parameter gives more URL query
-    options, under ``offline_aws_config``. The test fails if any botocore client
-    is called meanwhile.
+    ``create_test_engine()`` does, and ``engine_version``, Athena engine version
+    3, so that connecting needs no ``GetWorkGroup`` request. An indirect
+    parameter gives more URL query options, under ``offline_aws_config``. The
+    test fails if any botocore client is called meanwhile.
 
     Args:
         request: The fixture request, whose ``param`` holds more URL query options.
@@ -480,6 +496,7 @@ def offline_engine(request, offline_aws_config):
         query={
             "s3_staging_dir": "s3://bucket/path/",
             "location": "s3://bucket/path/",
+            "engine_version": ATHENA_ENGINE_VERSION_3,
             **getattr(request, "param", {}),
         },
     )

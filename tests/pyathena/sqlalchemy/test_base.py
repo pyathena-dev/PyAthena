@@ -15,9 +15,9 @@ import numpy as np
 import pandas as pd
 import pytest
 import sqlalchemy
-from botocore.exceptions import ClientError
+from botocore.exceptions import ClientError, EndpointConnectionError
 from botocore.stub import Stubber
-from sqlalchemy import create_engine, func, literal_column, select, text, types
+from sqlalchemy import cast, column, create_engine, func, literal_column, select, text, types
 from sqlalchemy.engine.url import make_url
 from sqlalchemy.exc import NoSuchTableError
 from sqlalchemy.sql import expression, type_coerce
@@ -36,6 +36,7 @@ from pyathena.aio.sqlalchemy.base import (
 )
 from pyathena.connection import Connection
 from pyathena.cursor import Cursor
+from pyathena.engine import ATHENA_DUCKDB, ATHENA_ENGINE_VERSION_3
 from pyathena.error import DatabaseError, OperationalError
 from pyathena.formatter import DefaultParameterFormatter
 from pyathena.pandas.cursor import PandasCursor
@@ -61,6 +62,7 @@ from tests.pyathena.util import (
     placeholder_connection,
     record_client_arguments,
     recording_engine,
+    requires_duckdb,
     started_queries,
     throttle_metadata_api,
 )
@@ -90,6 +92,248 @@ def unique_s3tables_table_name(base: str) -> str:
 
 
 class TestAthenaDialect:
+    @pytest.mark.parametrize(
+        ("type_", "expected"),
+        [
+            # The Glue types of the columns of tables created on Athena DuckDB.
+            ("list<int>", AthenaArray(types.INTEGER)),
+            ("list<list<int>>", AthenaArray(AthenaArray(types.INTEGER))),
+            (
+                "struct<a b:int,l:list<int>>",
+                AthenaStruct(("a b", types.INTEGER), ("l", AthenaArray(types.INTEGER))),
+            ),
+            ("map<string,list<int>>", AthenaMap(types.String, AthenaArray(types.INTEGER))),
+            ("varbyte", types.BINARY()),
+            ("uuid", types.String()),
+            ("time", types.TIME()),
+            ("timestamptz", types.TIMESTAMP(timezone=True)),
+            # DuckDB's names, which its information_schema reports for view columns.
+            ("HUGEINT", types.DECIMAL()),
+            ("UTINYINT", TINYINT()),
+            ("UBIGINT", types.BIGINT()),
+            ("TIMESTAMP_NS", types.TIMESTAMP()),
+            ("INTERVAL", types.String()),
+        ],
+    )
+    def test_get_column_type_duckdb(self, type_, expected):
+        actual = AthenaDialect()._get_column_type(type_)
+        assert actual._static_cache_key == expected._static_cache_key
+
+    @staticmethod
+    def _engine(*connections, query="s3_staging_dir=s3%3A%2F%2Fbucket%2Fpath%2F"):
+        """Create an engine whose successive raw connections are ``connections``."""
+        raw_connections = iter(connections)
+        return create_engine(
+            f"awsathena+rest://athena.us-west-2.amazonaws.com/default?{query}",
+            creator=lambda: next(raw_connections),
+        )
+
+    @staticmethod
+    def _connection(*lookups, lookup_work_group="wg", **kwargs):
+        """Build a connection whose GetWorkGroup requests get ``lookups`` in turn.
+
+        Each lookup is an engine name, or an error code that the request fails with.
+        The requests must name ``lookup_work_group``.
+        """
+        conn = Connection(
+            region_name="us-west-2",
+            s3_staging_dir="s3://bucket/path/",
+            aws_access_key_id="access_key",
+            aws_secret_access_key="secret_key",
+            work_group="wg",
+            retry_config=RetryConfig(attempt=1),
+            **kwargs,
+        )
+        stubber = Stubber(conn.client)
+        for lookup in lookups:
+            if lookup in (ATHENA_DUCKDB, ATHENA_ENGINE_VERSION_3):
+                stubber.add_response(
+                    "get_work_group",
+                    {
+                        "WorkGroup": {
+                            "Name": "wg",
+                            "Configuration": {
+                                "EngineVersion": {
+                                    "SelectedEngineVersion": lookup,
+                                    "EffectiveEngineVersion": lookup,
+                                }
+                            },
+                        }
+                    },
+                    {"WorkGroup": lookup_work_group},
+                )
+            else:
+                stubber.add_client_error("get_work_group", service_error_code=lookup)
+        stubber.activate()
+        return conn
+
+    @staticmethod
+    def _binary_cast(engine):
+        # Athena engine version 3 and Athena DuckDB name the binary type differently.
+        return str(cast(column("x"), types.LargeBinary).compile(engine))
+
+    def test_engine_version_in_url_compiles_without_connecting(self):
+        engine = self._engine(query="engine_version=DuckDB")
+        assert self._binary_cast(engine) == "CAST(x AS BLOB)"
+        assert self._binary_cast(self._engine()) == "CAST(x AS VARBINARY)"
+
+    def test_first_connection_selects_engine_per_sqlalchemy_engine(self):
+        duckdb = self._engine(self._connection(ATHENA_DUCKDB))
+        version_3 = self._engine(self._connection(ATHENA_ENGINE_VERSION_3))
+        with duckdb.connect(), version_3.connect():
+            pass
+        assert self._binary_cast(duckdb) == "CAST(x AS BLOB)"
+        assert self._binary_cast(version_3) == "CAST(x AS VARBINARY)"
+
+    def test_connection_engine_replaces_url_engine_version(self):
+        # connect_args or a creator can give the connection another engine than the URL.
+        engine = self._engine(
+            self._connection(ATHENA_ENGINE_VERSION_3),
+            query="engine_version=DuckDB",
+        )
+        with engine.connect():
+            pass
+        assert self._binary_cast(engine) == "CAST(x AS VARBINARY)"
+        # Reading the URL again does not change the engine of the connections.
+        engine.dialect.create_connect_args(engine.url)
+        assert self._binary_cast(engine) == "CAST(x AS VARBINARY)"
+
+    def test_cursor_without_work_group_resolves_primary(self):
+        # The cursor's workgroup replaces the connection's; without one, a query
+        # runs on primary.
+        engine = self._engine(
+            self._connection(
+                ATHENA_DUCKDB, lookup_work_group="primary", cursor_kwargs={"work_group": None}
+            )
+        )
+        with engine.connect():
+            pass
+        assert self._binary_cast(engine) == "CAST(x AS BLOB)"
+
+    def test_transient_lookup_failure_retries_on_next_connection(self):
+        engine = self._engine(
+            self._connection("ThrottlingException"), self._connection(ATHENA_DUCKDB)
+        )
+        with (
+            pytest.raises(sqlalchemy.exc.OperationalError, match="engine of workgroup 'wg'"),
+            engine.connect(),
+        ):
+            pass
+        with engine.connect():
+            pass
+        assert self._binary_cast(engine) == "CAST(x AS BLOB)"
+
+    def test_denied_lookup_assumes_version_3(self):
+        engine = self._engine(self._connection("AccessDeniedException"))
+        with engine.connect():
+            pass
+        assert self._binary_cast(engine) == "CAST(x AS VARBINARY)"
+
+    def test_connection_of_another_engine_raises(self):
+        engine = self._engine(
+            self._connection(ATHENA_DUCKDB), self._connection(ATHENA_ENGINE_VERSION_3)
+        )
+        # The second connection opens while the first is checked out.
+        with (
+            engine.connect(),
+            pytest.raises(
+                sqlalchemy.exc.OperationalError,
+                match="runs queries on 'Athena engine version 3'",
+            ),
+            engine.connect(),
+        ):
+            pass
+
+    @staticmethod
+    def _glue_table(name, table_type, **fields):
+        return {
+            "Table": {"Name": name, "DatabaseName": "analytics", "TableType": table_type, **fields}
+        }
+
+    def test_duckdb_view_definition_from_glue(self):
+        conn = Connection(
+            region_name="us-west-2",
+            s3_staging_dir="s3://bucket/path/",
+            aws_access_key_id="access_key",
+            aws_secret_access_key="secret_key",
+            engine_version=ATHENA_DUCKDB,
+        )
+        engine = self._engine(conn)
+        with Stubber(conn._glue.client) as stubber:
+            # Glue lowercases the names of AwsDataCatalog.
+            stubber.add_response(
+                "get_table",
+                self._glue_table("events_v", "VIRTUAL_VIEW", ViewOriginalText="SELECT 1 AS x"),
+                {"DatabaseName": "analytics", "Name": "events_v"},
+            )
+            # Only the table type tells a view; Glue keeps ViewOriginalText for
+            # Hive compatibility.
+            stubber.add_response(
+                "get_table",
+                self._glue_table("events", "EXTERNAL_TABLE", ViewOriginalText="SELECT 2 AS y"),
+                {"DatabaseName": "analytics", "Name": "events"},
+            )
+            stubber.add_client_error("get_table", service_error_code="EntityNotFoundException")
+            stubber.add_client_error("get_table", service_error_code="AccessDeniedException")
+            insp = sqlalchemy.inspect(engine)
+            assert insp.get_view_definition("Events_V", schema="analytics") == "SELECT 1 AS x"
+            for name in ("events", "missing"):
+                with pytest.raises(NoSuchTableError):
+                    insp.get_view_definition(name, schema="analytics")
+            with pytest.raises(OperationalError):
+                insp.get_view_definition("denied", schema="analytics")
+            stubber.assert_no_pending_responses()
+
+    @pytest.mark.parametrize("catalog_name", [None, ""])
+    def test_duckdb_view_definition_without_catalog(self, catalog_name):
+        # Without a catalog, the view is read from AwsDataCatalog, as tables are.
+        conn = Connection(
+            region_name="us-west-2",
+            s3_staging_dir="s3://bucket/path/",
+            aws_access_key_id="access_key",
+            aws_secret_access_key="secret_key",
+            catalog_name=catalog_name,
+            engine_version=ATHENA_DUCKDB,
+        )
+        with Stubber(conn._glue.client) as stubber:
+            stubber.add_response(
+                "get_table",
+                self._glue_table("events_v", "VIRTUAL_VIEW", ViewOriginalText="SELECT 1 AS x"),
+                {"DatabaseName": "analytics", "Name": "events_v"},
+            )
+            insp = sqlalchemy.inspect(self._engine(conn))
+            assert insp.get_view_definition("Events_V", schema="analytics") == "SELECT 1 AS x"
+            stubber.assert_no_pending_responses()
+
+    def test_duckdb_view_definition_glue_unreachable(self, monkeypatch):
+        conn = Connection(
+            region_name="us-west-2",
+            s3_staging_dir="s3://bucket/path/",
+            aws_access_key_id="access_key",
+            aws_secret_access_key="secret_key",
+            engine_version=ATHENA_DUCKDB,
+        )
+
+        def unreachable(**kwargs):
+            raise EndpointConnectionError(endpoint_url="https://glue.us-west-2.amazonaws.com")
+
+        monkeypatch.setattr(conn._glue.client, "get_table", unreachable)
+        with pytest.raises(OperationalError):
+            sqlalchemy.inspect(self._engine(conn)).get_view_definition("view", schema="analytics")
+
+    def test_duckdb_view_definition_needs_glue_catalog(self):
+        conn = Connection(
+            region_name="us-west-2",
+            s3_staging_dir="s3://bucket/path/",
+            aws_access_key_id="access_key",
+            aws_secret_access_key="secret_key",
+            catalog_name="federated",
+            engine_version=ATHENA_DUCKDB,
+        )
+        # The stubber fails any request.
+        with Stubber(conn._glue.client), pytest.raises(NotImplementedError, match="AWS Glue"):
+            sqlalchemy.inspect(self._engine(conn)).get_view_definition("view", schema="analytics")
+
     def test_bare_scheme_uses_rest_driver(self):
         # The bare awsathena entry point resolves to the REST dialect, like
         # awsathena+rest. Requires the package to be reinstalled (uv sync) so the
@@ -247,6 +491,7 @@ class TestAthenaDialect:
     @pytest.mark.parametrize(
         ("statement", "parameters", "options", "expected"), DIALECT_EXECUTE_STATEMENTS
     )
+    @pytest.mark.usefixtures("version_3_work_groups")
     def test_execute_paths_pass_paramstyle_and_callback(
         self,
         monkeypatch,
@@ -330,6 +575,60 @@ class TestAthenaDialect:
         assert "WHERE table_schema = 'my_schema' AND table_name = 'o''neil'" in operation
         # Reflection reads the catalog as it is now, never a reused result.
         assert result_reuse_enable is False
+
+    def test_duckdb_columns_from_information_schema(self):
+        # DuckDB's information_schema names its comment column column_comment,
+        # has no partition information, and spells types in DuckDB syntax.
+        rows = [
+            ("3", "tags", "VARCHAR[]", None, None),
+            ("1", "id", "INTEGER", "identifier", None),
+            ("2", "payload", 'STRUCT(a INTEGER, "b c" MAP(VARCHAR, BIGINT[]))', None, None),
+            ("4", "label", "VARCHAR", None, None),
+            ("5", "created_at", "TIMESTAMP WITH TIME ZONE", None, None),
+            ("6", "body", "BLOB", None, None),
+            ("7", "amount", "DECIMAL(38,0)", None, None),
+        ]
+        executed = []
+
+        def execute(operation, **kwargs):
+            executed.append(operation)
+
+        cursor = SimpleNamespace(execute=execute, fetchall=lambda: rows)
+        raw_connection = SimpleNamespace(
+            driver_connection=SimpleNamespace(
+                _internal_cursor=lambda cursor_class: contextlib.nullcontext(cursor)
+            )
+        )
+        dialect = create_engine(
+            "awsathena+rest://athena.us-west-2.amazonaws.com/default?engine_version=DuckDB"
+        ).dialect
+
+        columns = dialect._columns_from_information_schema(raw_connection, "analytics", "events")
+
+        expected = [
+            ("id", types.INTEGER()),
+            (
+                "payload",
+                AthenaStruct(
+                    ("a", types.INTEGER),
+                    ("b c", AthenaMap(types.VARCHAR, AthenaArray(types.BIGINT))),
+                ),
+            ),
+            ("tags", AthenaArray(types.VARCHAR)),
+            ("label", types.String()),
+            ("created_at", types.TIMESTAMP(timezone=True)),
+            ("body", types.BINARY()),
+            ("amount", types.DECIMAL(38, 0)),
+        ]
+        assert [(c["name"], c["type"]._static_cache_key) for c in columns] == [
+            (name, type_._static_cache_key) for name, type_ in expected
+        ]
+        assert [column["comment"] for column in columns] == ["identifier"] + [None] * 6
+        assert all(column["dialect_options"]["awsathena_partition"] is None for column in columns)
+        ((operation,),) = [executed]
+        assert operation.startswith(
+            "SELECT ordinal_position, column_name, data_type, column_comment, NULL AS extra_info "
+        )
 
     @pytest.mark.parametrize(
         ("map_type", "struct_type"),
@@ -496,6 +795,7 @@ class TestAthenaDialect:
         ],
         ids=["url_database", "cursor_kwargs", "cursor_kwargs_none"],
     )
+    @pytest.mark.usefixtures("version_3_work_groups")
     def test_default_schema_name_is_cursor_database(self, connect_args, expected):
         # The default schema is the database that unqualified statements run in.
         engine = create_engine(
@@ -581,6 +881,7 @@ class TestAthenaDialect:
             "url_location",
         ],
     )
+    @pytest.mark.usefixtures("version_3_work_groups")
     def test_create_table_follows_first_connection(
         self, monkeypatch, query, connection_kwargs, table_kwargs, expected, unexpected
     ):
@@ -611,6 +912,7 @@ class TestAthenaDialect:
         ],
         ids=["connection_none", "cursor_kwargs_empty"],
     )
+    @pytest.mark.usefixtures("version_3_work_groups")
     def test_create_table_before_and_after_first_connection(self, monkeypatch, connection_kwargs):
         # Before the engine connects, the URL gives the base, and compiling opens
         # no connection. A connection without a staging directory gives none, even
@@ -640,6 +942,7 @@ class TestAthenaDialect:
             engine.dispose()
         assert "LOCATION 's3://url-bucket/default/events/'" in before
 
+    @pytest.mark.usefixtures("version_3_work_groups")
     def test_create_table_takes_staging_dir_from_environment_when_connecting(self, monkeypatch):
         # The connection reads AWS_ATHENA_S3_STAGING_DIR when it is created, not
         # when the engine is created or the statement compiled.
@@ -718,6 +1021,7 @@ class TestAthenaDialect:
             "cluster",
         ],
     )
+    @pytest.mark.usefixtures("version_3_work_groups")
     def test_create_table_takes_connect_args_from_first_connection(
         self, monkeypatch, connect_args, expected
     ):
@@ -747,6 +1051,7 @@ class TestAthenaDialect:
         assert expected in after
 
     @pytest.mark.parametrize("driver", ["pandas", "arrow", "polars", "s3fs"])
+    @pytest.mark.usefixtures("version_3_work_groups")
     def test_create_table_takes_connect_args_with_driver(self, monkeypatch, driver):
         # Each driver dialect builds its connection arguments from the URL; DDL
         # takes connect_args from the first connection.
@@ -768,6 +1073,7 @@ class TestAthenaDialect:
         assert "STORED AS" not in before
         assert "STORED AS PARQUET\nLOCATION 's3://args-location/shared/events/'" in after
 
+    @pytest.mark.usefixtures("version_3_work_groups")
     def test_create_table_follows_do_connect_changes(self, monkeypatch):
         # A do_connect event handler that changes the connection arguments
         # changes those that DDL takes from the first connection; the arguments
@@ -792,6 +1098,7 @@ class TestAthenaDialect:
             engine.dispose()
         assert "LOCATION 's3://handler-first/shared/events/'" in ddl
 
+    @pytest.mark.usefixtures("version_3_work_groups")
     def test_create_table_takes_arguments_of_initializing_connection(self, monkeypatch):
         # A connection that the dialect creates while another initializes it, as a
         # concurrent one can, does not change the arguments that DDL takes.
@@ -816,6 +1123,7 @@ class TestAthenaDialect:
             engine.dispose()
         assert "LOCATION 's3://args-location/shared/events/'" in ddl
 
+    @pytest.mark.usefixtures("version_3_work_groups")
     def test_create_table_ignores_arguments_of_rejected_connection(self, monkeypatch):
         # A first connection that fails to initialize the dialect leaves no DDL
         # options; a retry with a connection that the dialect did not create
@@ -851,6 +1159,7 @@ class TestAthenaDialect:
             engine.dispose()
         assert "LOCATION 's3://url-location/shared/events/'" in ddl
 
+    @pytest.mark.usefixtures("version_3_work_groups")
     def test_create_table_ignores_schema_of_rejected_connection(self):
         # GH-1572: a connection that fails initialize() after SQLAlchemy has set
         # default_schema_name, as a label_length above the limit does, leaves none.
@@ -887,6 +1196,7 @@ class TestAthenaDialect:
         gc.collect()
         assert [reference() for reference in references] == [None] * 5
 
+    @pytest.mark.usefixtures("version_3_work_groups")
     def test_create_connect_args_keeps_first_connection_arguments(self, monkeypatch):
         # Building connection arguments again, as a caller of the public
         # create_connect_args() does, keeps those that DDL took from the first
@@ -907,6 +1217,7 @@ class TestAthenaDialect:
             engine.dispose()
         assert "LOCATION 's3://args-location/shared/events/'" in ddl
 
+    @pytest.mark.usefixtures("version_3_work_groups")
     def test_create_table_with_creator_ignores_connect_args(self, monkeypatch):
         # SQLAlchemy does not pass connect_args to creator=, and neither does the
         # DDL take them: its options come from the URL.
@@ -932,6 +1243,7 @@ class TestAthenaDialect:
         [("shared", {"schema_name": None}), ("shared", {"schema_name": ""}), (None, {})],
         ids=["cursor_kwargs_none", "cursor_kwargs_empty", "connection_none"],
     )
+    @pytest.mark.usefixtures("version_3_work_groups")
     def test_reflection_reads_default_database_without_cursor_schema(
         self, schema_name, cursor_kwargs
     ):
@@ -1840,7 +2152,7 @@ class TestSQLAlchemyAthena:
             conn.execute(text(f"DROP TABLE IF EXISTS {schema}.{table_name}"))
 
     # Reflection reads these rows through the dialect's own API cursor, which
-    # every cursor type shares, so one DataFrame cursor with UNLOAD stands for
+    # every cursor type shares, so PandasCursor with UNLOAD stands for
     # all of them. The Glue fallback is off so that a throttled lookup in
     # AwsDataCatalog reaches information_schema.
     @pytest.mark.parametrize(
@@ -1921,13 +2233,13 @@ class TestSQLAlchemyAthena:
         ]
 
     # The definition is read through the dialect's own API cursor, which every
-    # cursor type shares, so one DataFrame cursor with UNLOAD stands for all of them.
+    # cursor type shares, so PandasCursor with UNLOAD stands for all of them.
     @pytest.mark.parametrize("engine", [{"driver": "pandas", "unload": "true"}], indirect=True)
     def test_get_view_definition_with_unload_cursor(self, engine):
         engine, conn = engine
-        # Athena formats this definition with a blank line. Read through a
-        # DataFrame cursor those rows arrive as NaN, as an empty string, or not
-        # at all, so the definition came back corrupted or raised TypeError.
+        # Athena formats this definition with a blank line. Read through PandasCursor
+        # or PolarsCursor, the blank line arrived as NaN or None, and joining the
+        # lines raised TypeError; through ArrowCursor, the line was dropped.
         view_name = f"test_view_definition_{uuid.uuid4().hex[:8]}"
         conn.execute(
             text(
@@ -2435,6 +2747,7 @@ class TestSQLAlchemyAthena:
         assert connection.poll_interval == 0.5
         assert connection.result_reuse_minutes == 10
 
+    @pytest.mark.usefixtures("version_3_work_groups")
     def test_url_options_reach_sts_and_clients(self, offline_aws_config, monkeypatch):
         # The URL values are strings: unconverted, verify's "false" would be taken
         # as a CA bundle path, use_ssl would stay the string "true", and "1800"
@@ -4114,3 +4427,78 @@ SELECT {ENV.schema}.{table_name}.id, {ENV.schema}.{table_name}.name \n\
         assert len(query_ids) == 1
         assert query_ids[0] is not None
         assert isinstance(query_ids[0], str)
+
+    @requires_duckdb
+    @pytest.mark.parametrize("engine", [{"work_group": ENV.duckdb_work_group}], indirect=True)
+    @pytest.mark.parametrize("table_type", ["HIVE", "ICEBERG"])
+    def test_duckdb_table_lifecycle(self, engine, table_type):
+        # The engine of the workgroup comes from GetWorkGroup.
+        engine, conn = engine
+        # Integer division with // runs on Athena DuckDB only.
+        assert conn.execute(text("SELECT 7 // 2")).scalar() == 3
+        table_name = f"test_duckdb_lifecycle_{table_type.lower()}_{uuid.uuid4().hex[:8]}"
+        table = Table(
+            table_name,
+            MetaData(schema=ENV.schema),
+            Column("id", types.Integer, comment="it's 100% the id"),
+            Column("select", types.String),
+            Column("tags", AthenaArray(types.String)),
+            Column("attrs", AthenaStruct(("a b", types.Integer))),
+            Column("payload", types.LargeBinary),
+            Column("dt", types.String, awsathena_partition=True),
+            comment="it's 100% a table",
+            awsathena_tblproperties={"table_type": table_type},
+        )
+        try:
+            # CREATE TABLE is followed by the comment statements.
+            table.create(bind=conn)
+            insp = sqlalchemy.inspect(conn)
+            columns = {c["name"]: c for c in insp.get_columns(table_name, schema=ENV.schema)}
+            assert insp.get_table_comment(table_name, schema=ENV.schema) == {
+                "text": "it's 100% a table"
+            }
+        finally:
+            table.drop(bind=conn, checkfirst=True)
+        assert list(columns) == ["id", "select", "tags", "attrs", "payload", "dt"]
+        assert columns["id"]["comment"] == "it's 100% the id"
+        assert isinstance(columns["tags"]["type"], AthenaArray)
+        assert isinstance(columns["tags"]["type"].item_type, types.String)
+        assert isinstance(columns["attrs"]["type"], AthenaStruct)
+        assert isinstance(columns["attrs"]["type"].fields["a b"], types.INTEGER)
+        assert isinstance(columns["payload"]["type"], types.BINARY)
+        # Glue reports the partition columns of Hive tables only.
+        assert columns["dt"]["dialect_options"]["awsathena_partition"] is (
+            True if table_type == "HIVE" else None
+        )
+        assert not sqlalchemy.inspect(conn).has_table(table_name, schema=ENV.schema)
+
+    @requires_duckdb
+    @pytest.mark.parametrize(
+        "engine", [{"work_group": ENV.duckdb_work_group, "engine_version": "DuckDB"}], indirect=True
+    )
+    def test_duckdb_view_reflection(self, engine):
+        engine, conn = engine
+        name = f"test_duckdb_view_{uuid.uuid4().hex[:8]}"
+        # Athena DuckDB creates views of Hive tables only.
+        table = Table(name, MetaData(schema=ENV.schema), Column("id", types.Integer))
+        table.create(bind=conn)
+        view = f"{ENV.schema}.{name}_v"
+        # DuckDB keeps a view's SQL in its own normalized form, as written here.
+        definition = f"SELECT id, (id + 1) AS next_id FROM {ENV.schema}.{name}"
+        try:
+            conn.execute(text(f"CREATE VIEW {view} AS {definition}"))
+            try:
+                insp = sqlalchemy.inspect(conn)
+                assert f"{name}_v" in insp.get_view_names(schema=ENV.schema)
+                assert f"{name}_v" not in insp.get_table_names(schema=ENV.schema)
+                assert insp.get_view_definition(f"{name}_v", schema=ENV.schema) == definition
+                assert [c["name"] for c in insp.get_columns(f"{name}_v", schema=ENV.schema)] == [
+                    "id",
+                    "next_id",
+                ]
+                with pytest.raises(NoSuchTableError):
+                    insp.get_view_definition(name, schema=ENV.schema)
+            finally:
+                conn.execute(text(f"DROP VIEW {view}"))
+        finally:
+            table.drop(bind=conn)

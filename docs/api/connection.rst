@@ -23,6 +23,40 @@ Connection
    :members:
    :inherited-members:
 
+Engines
+-------
+
+The engine of each query decides how PyAthena builds its request; see :ref:`duckdb`.
+
+.. autoclass:: pyathena.engine.EngineProfile
+   :no-members:
+   :no-special-members:
+
+.. py:data:: pyathena.engine.ENGINE_VERSION_3
+   :type: EngineProfile
+
+   The built-in profile of Athena engine version 3.
+
+.. py:data:: pyathena.engine.ENGINE_DUCKDB
+   :type: EngineProfile
+
+   The built-in profile of Athena DuckDB.
+
+.. autodata:: pyathena.engine.ATHENA_ENGINE_VERSION_3
+
+   The name of Athena engine version 3, for ``connect(engine_version=...)``.
+
+.. autodata:: pyathena.engine.ATHENA_DUCKDB
+
+   The name of Athena DuckDB, for ``connect(engine_version=...)``.
+
+Result Fetchers
+---------------
+
+.. autodata:: pyathena.result_fetcher.ResultFetcher
+
+   The values of the ``result_fetcher`` option; see :ref:`result-fetchers`.
+
 Execution Options
 -----------------
 

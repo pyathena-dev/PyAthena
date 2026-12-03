@@ -55,15 +55,36 @@ class DBAPITypeObject(frozenset[str]):
 
 
 # https://docs.aws.amazon.com/athena/latest/ug/data-types.html
-STRING: DBAPITypeObject = DBAPITypeObject(("char", "varchar", "map", "array", "row"))
-BINARY: DBAPITypeObject = DBAPITypeObject(("varbinary",))
+# Athena DuckDB adds struct, uuid, interval, bit, blob, the unsigned and 128-bit
+# integers, and the timestamps of second, millisecond, and nanosecond precision.
+STRING: DBAPITypeObject = DBAPITypeObject(
+    ("char", "varchar", "map", "array", "row", "struct", "uuid", "interval", "bit")
+)
+BINARY: DBAPITypeObject = DBAPITypeObject(("varbinary", "blob"))
 BOOLEAN: DBAPITypeObject = DBAPITypeObject(("boolean",))
 NUMBER: DBAPITypeObject = DBAPITypeObject(
-    ("tinyint", "smallint", "bigint", "integer", "real", "double", "float", "decimal")
+    (
+        "tinyint",
+        "smallint",
+        "bigint",
+        "integer",
+        "real",
+        "double",
+        "float",
+        "decimal",
+        "utinyint",
+        "usmallint",
+        "uinteger",
+        "ubigint",
+        "hugeint",
+        "uhugeint",
+    )
 )
 DATE: DBAPITypeObject = DBAPITypeObject(("date",))
 TIME: DBAPITypeObject = DBAPITypeObject(("time", "time with time zone"))
-DATETIME: DBAPITypeObject = DBAPITypeObject(("timestamp", "timestamp with time zone"))
+DATETIME: DBAPITypeObject = DBAPITypeObject(
+    ("timestamp", "timestamp_s", "timestamp_ms", "timestamp_ns", "timestamp with time zone")
+)
 JSON: DBAPITypeObject = DBAPITypeObject(("json",))
 
 Date: type[datetime.date] = datetime.date

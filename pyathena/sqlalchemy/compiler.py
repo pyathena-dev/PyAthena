@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import operator
 import re
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from itertools import chain, product
 from typing import TYPE_CHECKING, Any, ClassVar, cast
 
@@ -12,6 +12,7 @@ from sqlalchemy import exc, select, type_coerce, types, util
 from sqlalchemy.sql import literal_column, operators, visitors
 from sqlalchemy.sql import util as sql_util
 from sqlalchemy.sql.compiler import (
+    OPERATORS,
     DDLCompiler,
     GenericTypeCompiler,
     IdentifierPreparer,
@@ -716,6 +717,61 @@ class AthenaStatementCompiler(SQLCompiler):
         """The type compiler for the Trino types of CAST expressions."""
         return AthenaDMLTypeCompiler(self.dialect)
 
+    # The SQL of the ARRAY operations. AthenaDuckDBStatementCompiler spells
+    # them for DuckDB; the operations built from them are shared.
+
+    def _array_element_sql(self, array: str, index: str) -> str:
+        """Return the element at a one-based index, or NULL when there is none."""
+        return f"element_at({array}, {index})"
+
+    def _array_length_sql(self, array: str) -> str:
+        """Return the number of elements of an array."""
+        return f"cardinality({array})"
+
+    def _array_slice_sql(self, array: str, start: str, length: str) -> str:
+        """Return ``length`` elements from a one-based ``start`` of at least 1.
+
+        ``length`` is never negative.
+        """
+        return f"slice({array}, {start}, {length})"
+
+    def _array_range_sql(self, array: str, start: str | None, stop: str | None) -> str:
+        """Return the elements between inclusive one-based bounds, clipped to the array.
+
+        A bound of None is the beginning or end of the array; a NULL bound gives NULL.
+        """
+        start = f"greatest({'1' if start is None else start}, 1)"
+        stop = self._array_length_sql(array) if stop is None else stop
+        length = f"greatest(least({stop}, {self._array_length_sql(array)}) - {start} + 1, 0)"
+        return self._array_slice_sql(array, start, length)
+
+    def _array_repeat_sql(self, element: str, count: str) -> str:
+        """Return an array of ``count`` copies of an element."""
+        return f"repeat({element}, {count})"
+
+    def _failure_sql(self, message: str) -> str:
+        """Return a BIGINT expression that fails the query with a message.
+
+        Args:
+            message: The SQL of a VARCHAR expression.
+
+        Returns:
+            The SQL of the expression.
+        """
+        return f"CAST({message} AS BIGINT)"
+
+    def _array_failure_sql(self, message: str, empty: Callable[[], str]) -> str:
+        """Return an ARRAY expression that fails the query with a message.
+
+        Args:
+            message: The SQL of a VARCHAR expression.
+            empty: Returns the SQL of an empty array of the expression's type.
+
+        Returns:
+            The SQL of the expression.
+        """
+        return self._array_slice_sql(empty(), self._failure_sql(message), "0")
+
     def visit_char_length_func(self, fn: Function[Any], **kw: Any) -> str:
         """Render ``char_length()`` as Athena ``length()``.
 
@@ -830,48 +886,19 @@ class AthenaStatementCompiler(SQLCompiler):
             else None
         )
         if array_type is not None:
-            # Athena rejects a lambda that contains a subquery, an aggregate, or a
-            # window function, so an operand with a subquery, a function call, or
-            # a window is evaluated outside the lambda and passed in through
-            # zip_with(); both bounds of BETWEEN are passed in one ROW. The values
-            # of IN and the arguments of a function used as a comparison stay
-            # inside it.
-            moved = (
-                not isinstance(binary, FunctionAsBinary)
-                and binary.operator not in (operators.in_op, operators.not_in_op)
-                and any(
-                    isinstance(element, (SelectBase, ScalarValues, FunctionElement, Over))
-                    for element in visitors.iterate(operand)
-                )
-            )
-            variable, *outside = self._array_lambda_names(binary, 3 if moved else 1)
-            predicate = binary._clone()
-            if isinstance(predicate, FunctionAsBinary):
-                # Its left and right are entries of the function's argument list,
-                # which the clone shares with the caller. Copy the function, its
-                # grouping, and the list, not the arguments; an annotated function
-                # copies the list that it memoizes, so drop that.
-                sql_function = predicate.sql_function._clone()
-                grouping = sql_function.clause_expr._clone()
-                arguments = cast(ClauseList, grouping.element)._clone()
-                arguments.clauses = list(arguments.clauses)
-                grouping.element = arguments
-                sql_function.clause_expr = grouping
-                sql_function._reset_memoizations()
-                predicate.sql_function = sql_function
             item_type = _ArrayTypeInspector.item_type(array_type)
-            if aggregate_on_left:
-                predicate.left = Column(variable, item_type)
-            else:
-                predicate.right = Column(variable, item_type)
-                if isinstance(predicate.left, BindParameter) and (
+            if (
+                not aggregate_on_left
+                and isinstance(operand, BindParameter)
+                and (
                     isinstance(item_type, types.ARRAY)
                     or (
-                        predicate.left.type is aggregate.element.type
-                        and predicate.left.type._type_affinity is not types.ARRAY
+                        operand.type is aggregate.element.type
+                        and operand.type._type_affinity is not types.ARRAY
                     )
-                ):
-                    predicate.left = predicate.left._with_binary_element_type(item_type)
+                )
+            ):
+                operand = operand._with_binary_element_type(item_type)
             if from_linter is not None and operators.is_comparison(binary.operator):
                 if lateral_from_linter is not None:
                     enclosing = [kw["enclosing_lateral"]]
@@ -888,35 +915,90 @@ class AthenaStatementCompiler(SQLCompiler):
                             self._original_froms(binary.right._from_objects),
                         )
                     )
-            function = "any_match" if aggregate.operator is operators.any_op else "all_match"
-            if moved:
-                operand_variable, array_variable = outside
-                if binary.operator in (operators.between_op, operators.not_between_op):
-                    low, high = operand.clauses
-                    bounds = operand._clone()
-                    bounds.clauses = (
-                        literal_column(f"{operand_variable}[1]", low.type),
-                        literal_column(f"{operand_variable}[2]", high.type),
-                    )
-                    predicate.right = bounds
-                    value = f"ROW({self.process(low, **kw)}, {self.process(high, **kw)})"
-                else:
-                    placeholder: Column[Any] = Column(operand_variable, operand.type)
-                    if aggregate_on_left:
-                        predicate.right = placeholder
-                    else:
-                        predicate.left = placeholder
-                    value = self.process(operand, **kw)
-            sql = super().visit_binary(predicate, override_operator=override_operator, **kw)
-            array = self.process(aggregate.element, **kw)
-            if not moved:
-                return f"{function}({array}, {variable} -> {sql})"
-            match = f"{function}({array_variable}, {variable} -> {sql})"
-            return (
-                f"zip_with(ARRAY[{value}], ARRAY[{array}], "
-                f"({operand_variable}, {array_variable}) -> {match})[1]"
+            return self._quantified_comparison_sql(
+                binary, operand, aggregate, aggregate_on_left, item_type, override_operator, **kw
             )
         return super().visit_binary(binary, override_operator=override_operator, **kw)
+
+    def _quantified_comparison_sql(
+        self, binary, operand, aggregate, aggregate_on_left, item_type, override_operator, **kw
+    ):
+        """Render a comparison with ``any_()`` or ``all_()`` of an array.
+
+        It renders ``any_match()`` or ``all_match()`` with a lambda that
+        compares each element. An operand that Athena rejects in a lambda, such
+        as a subquery or a function call, is evaluated outside it and passed in
+        through ``zip_with()``.
+
+        Args:
+            binary: The comparison.
+            operand: The value compared with each element.
+            aggregate: The ``any_()`` or ``all_()`` of the array.
+            aggregate_on_left: Whether the aggregate is the left side of the comparison.
+            item_type: The type of the elements.
+            override_operator: The operator to render instead of the comparison's.
+            **kw: Compiler keyword arguments.
+
+        Returns:
+            The SQL of the comparison.
+        """
+        # Athena rejects a lambda that contains a subquery, an aggregate, or a
+        # window function, so an operand with a subquery, a function call, or
+        # a window is evaluated outside the lambda and passed in through
+        # zip_with(); both bounds of BETWEEN are passed in one ROW. The values
+        # of IN and the arguments of a function used as a comparison stay
+        # inside it.
+        moved = (
+            not isinstance(binary, FunctionAsBinary)
+            and binary.operator not in (operators.in_op, operators.not_in_op)
+            and any(
+                isinstance(element, (SelectBase, ScalarValues, FunctionElement, Over))
+                for element in visitors.iterate(operand)
+            )
+        )
+        variable, *outside = self._array_lambda_names(binary, 3 if moved else 1)
+        predicate = binary._clone()
+        if isinstance(predicate, FunctionAsBinary):
+            # Its left and right are entries of the function's argument list,
+            # which the clone shares with the caller. Copy the function, its
+            # grouping, and the list, not the arguments; an annotated function
+            # copies the list that it memoizes, so drop that.
+            sql_function = predicate.sql_function._clone()
+            grouping = sql_function.clause_expr._clone()
+            arguments = cast(ClauseList, grouping.element)._clone()
+            arguments.clauses = list(arguments.clauses)
+            grouping.element = arguments
+            sql_function.clause_expr = grouping
+            sql_function._reset_memoizations()
+            predicate.sql_function = sql_function
+        element: Column[Any] = Column(variable, item_type)
+        compared = operand
+        if moved:
+            operand_variable, array_variable = outside
+            if binary.operator in (operators.between_op, operators.not_between_op):
+                low, high = operand.clauses
+                compared = operand._clone()
+                compared.clauses = (
+                    literal_column(f"{operand_variable}[1]", low.type),
+                    literal_column(f"{operand_variable}[2]", high.type),
+                )
+                value = f"ROW({self.process(low, **kw)}, {self.process(high, **kw)})"
+            else:
+                compared = Column(operand_variable, operand.type)
+                value = self.process(operand, **kw)
+        predicate.left, predicate.right = (
+            (element, compared) if aggregate_on_left else (compared, element)
+        )
+        sql = super().visit_binary(predicate, override_operator=override_operator, **kw)
+        function = "any_match" if aggregate.operator is operators.any_op else "all_match"
+        array = self.process(aggregate.element, **kw)
+        if not moved:
+            return f"{function}({array}, {variable} -> {sql})"
+        match = f"{function}({array_variable}, {variable} -> {sql})"
+        return (
+            f"zip_with(ARRAY[{value}], ARRAY[{array}], "
+            f"({operand_variable}, {array_variable}) -> {match})[1]"
+        )
 
     def visit_getitem_binary(self, binary, operator, **kw):
         """Render an ARRAY index as ``element_at()`` and an ARRAY slice as ``slice()``.
@@ -949,15 +1031,9 @@ class AthenaStatementCompiler(SQLCompiler):
                 and bounds.step.value == 1
             ):
                 raise exc.CompileError("Athena ARRAY slices support only step=None or step=1")
-            start = "1" if isinstance(bounds.start, Null) else self.process(bounds.start, **kw)
-            stop = (
-                f"cardinality({array})"
-                if isinstance(bounds.stop, Null)
-                else self.process(bounds.stop, **kw)
-            )
-            start = f"greatest({start}, 1)"
-            length = f"greatest(least({stop}, cardinality({array})) - {start} + 1, 0)"
-            sql = f"slice({array}, {start}, {length})"
+            start = None if isinstance(bounds.start, Null) else self.process(bounds.start, **kw)
+            stop = None if isinstance(bounds.stop, Null) else self.process(bounds.stop, **kw)
+            sql = self._array_range_sql(array, start, stop)
             return self._array_slice_step(sql, bounds.step, array_type, **kw)
         index_expression = binary.right
         if (
@@ -966,7 +1042,8 @@ class AthenaStatementCompiler(SQLCompiler):
         ):
             index_expression = index_expression._with_binary_element_type(types.Integer())
         index = self.process(index_expression, **kw)
-        return f"element_at({array}, NULLIF(greatest({index}, 0), 0))"
+        # NULLIF and greatest() give NULL for an index below 1 or NULL.
+        return self._array_element_sql(array, f"NULLIF(greatest({index}, 0), 0)")
 
     def _array_slice_step(self, sql, step, array_type, **kw):
         if isinstance(step, Null):
@@ -974,18 +1051,20 @@ class AthenaStatementCompiler(SQLCompiler):
         if isinstance(step, BindParameter):
             step = step._with_binary_element_type(_ArraySliceStepType())
         step_sql = self.process(step, **kw)
-        failure = (
-            "CAST(concat('Unsupported ARRAY slice step: ', "
-            f"coalesce(CAST({step_sql} AS VARCHAR), 'NULL')) AS BIGINT)"
+        message = (
+            "concat('Unsupported ARRAY slice step: ', "
+            f"coalesce(CAST({step_sql} AS VARCHAR), 'NULL'))"
         )
-        if _ArrayTypeInspector.has_unknown_element(array_type):
-            empty = f"slice({sql}, 1, 0)"
-        else:
+
+        def empty() -> str:
+            if _ArrayTypeInspector.has_unknown_element(array_type):
+                return self._array_slice_sql(sql, "1", "0")
             empty_type = self._dml_type_compiler.process_element(
                 array_type, timestamp_precision=False
             )
-            empty = f"CAST(ARRAY[] AS {empty_type})"
-        return f"IF({step_sql} = 1, {sql}, slice({empty}, {failure}, 0))"
+            return f"CAST(ARRAY[] AS {empty_type})"
+
+        return f"IF({step_sql} = 1, {sql}, {self._array_failure_sql(message, empty)})"
 
     @override
     def translate_select_structure(self, select_stmt, **kw):
@@ -2174,3 +2253,530 @@ class AthenaDDLCompiler(DDLCompiler):
                 self._get_table_properties_specification(dialect_opts, connect_opts),
             ]
         return "\n".join([t for t in text if t])
+
+
+class AthenaDuckDBTypeCompiler(AthenaDMLTypeCompiler):
+    """Type compiler for Athena DuckDB.
+
+    DuckDB has one type syntax for DDL statements and queries, so this compiler
+    renders both the column types of CREATE TABLE and the types of CAST
+    expressions. It resolves types as ``AthenaDMLTypeCompiler`` does and spells
+    them for DuckDB: binary types as BLOB, a DateTime or Time type with a time
+    zone as TIMESTAMPTZ or TIMETZ, ``AthenaTimestamp`` as TIMESTAMP whatever its
+    precision, ARRAY as ``item[]``, and ``AthenaStruct`` as
+    ``STRUCT(name type, ...)``. A Numeric type without a precision renders as
+    ``DECIMAL(38, 0)``, the DECIMAL of Athena engine version 3, rather than as
+    DuckDB's default ``DECIMAL(18, 3)``, so that a cast keeps the same value on
+    both engines.
+
+    Whether a table can store a type is left to Athena; for example, DuckDB
+    casts to INTERVAL, which neither Hive nor Iceberg tables store.
+
+    See Also:
+        DuckDB Data Types:
+        https://duckdb.org/docs/stable/sql/data_types/overview
+    """
+
+    @override
+    def process(self, type_: TypeEngine[Any], **kw: Any) -> str:
+        resolved = self._type_inspector.dialect_type(type_)
+        if isinstance(resolved, (types.LargeBinary, types.BINARY, types.VARBINARY)):
+            return "BLOB"
+        return super().process(type_, **kw)
+
+    @override
+    def visit_DECIMAL(self, type_: types.DECIMAL[Any], **kw: Any) -> str:
+        if type_.precision is None:
+            return "DECIMAL(38, 0)"
+        if type_.scale is None:
+            return f"DECIMAL({type_.precision})"
+        return f"DECIMAL({type_.precision}, {type_.scale})"
+
+    @override
+    def visit_TIMESTAMP(self, type_: types.TIMESTAMP, **kw: Any) -> str:
+        if isinstance(type_, types.DateTime) and type_.timezone:
+            return "TIMESTAMPTZ"
+        return "TIMESTAMP"
+
+    @override
+    def visit_TIME(self, type_: types.Time, **kw: Any) -> str:
+        return "TIMETZ" if type_.timezone else "TIME"
+
+    @override
+    def visit_struct(self, type_: Any, **kw: Any) -> str:
+        """Render a STRUCT type as ``STRUCT(name type, ...)``.
+
+        Args:
+            type_: The type to render.
+            **kw: Type-compiler keyword arguments.
+
+        Returns:
+            The STRUCT type clause.
+
+        Raises:
+            CompileError: If the type is not an ``AthenaStruct``, has no fields,
+                or has a field of unknown type.
+        """
+        if not isinstance(type_, AthenaStruct):
+            raise exc.CompileError(f"Cannot render `{type_!r}` as STRUCT")
+        if not type_.fields:
+            raise exc.CompileError("STRUCT requires at least one field")
+        preparer = self.dialect.identifier_preparer
+        fields = ", ".join(
+            f"{preparer.quote(name)} {self.process_element(field_type, **kw)}"
+            for name, field_type in type_.fields.items()
+        )
+        return f"STRUCT({fields})"
+
+    @override
+    def visit_array(self, type_: Any, **kw: Any) -> str:
+        """Render an ARRAY type as ``item[]``.
+
+        A multidimensional ARRAY nests, as ``item[][]``.
+
+        Args:
+            type_: The type to render.
+            **kw: Type-compiler keyword arguments.
+
+        Returns:
+            The ARRAY type clause.
+
+        Raises:
+            CompileError: If the type is not an ARRAY or its item type is unknown.
+        """
+        if not isinstance(type_, types.ARRAY):
+            raise exc.CompileError(f"Cannot render `{type_!r}` as ARRAY")
+        return f"{self.process_element(_ArrayTypeInspector.item_type(type_), **kw)}[]"
+
+
+class AthenaDuckDBStatementCompiler(AthenaStatementCompiler):
+    """Statement compiler for Athena DuckDB.
+
+    It renders the types of CAST expressions with ``AthenaDuckDBTypeCompiler``,
+    and spells the operations that DuckDB names differently from Athena engine
+    version 3:
+
+    - ARRAY operations: ``list_extract()``, ``list_slice()`` with inclusive
+      bounds, ``len()``, ``repeat()`` of a list, and ``error()`` to fail a
+      query with a message.
+    - ``any_()`` and ``all_()``: DuckDB's ``x = ANY (array)`` and ``ALL``, for
+      the comparison operators ``=``, ``<>``, ``<``, ``<=``, ``>``, and ``>=``.
+      A NULL array gives NULL, as on Athena engine version 3.
+    - ARRAY result columns: a JSON envelope built with ``json_object()`` and
+      ``to_json()``.
+    - Division: ``//`` of two integers is DuckDB's integer division, which
+      truncates toward zero. DuckDB divides decimals as DOUBLE, so a Numeric
+      quotient is cast to the DECIMAL type that Athena engine version 3 gives
+      it, ``DECIMAL(min(38, p + s), s)``, and has the precision of a DOUBLE;
+      a floor division of decimals rounds the quotient to the scale version 3
+      gives it before FLOOR. Float operands divide as DOUBLE.
+
+    See Also:
+        DuckDB List Functions:
+        https://duckdb.org/docs/stable/sql/functions/list
+    """
+
+    # Comparisons that DuckDB accepts with ANY and ALL of a list.
+    _QUANTIFIED_OPERATORS = frozenset(
+        (operators.eq, operators.ne, operators.lt, operators.le, operators.gt, operators.ge)
+    )
+
+    @util.memoized_property
+    @override
+    def _dml_type_compiler(self) -> AthenaDMLTypeCompiler:
+        return AthenaDuckDBTypeCompiler(self.dialect)
+
+    @override
+    def _array_element_sql(self, array: str, index: str) -> str:
+        return f"list_extract({array}, {index})"
+
+    @override
+    def _array_length_sql(self, array: str) -> str:
+        # cardinality() returns UBIGINT, whose subtraction overflows below zero.
+        return f"len({array})"
+
+    @override
+    def _array_slice_sql(self, array: str, start: str, length: str) -> str:
+        return f"list_slice({array}, {start}, ({start}) + ({length}) - 1)"
+
+    @override
+    def _array_range_sql(self, array: str, start: str | None, stop: str | None) -> str:
+        # list_slice() counts negative bounds from the end, and greatest() and
+        # least() skip NULL arguments, so CASE clips the bounds.
+        first = "1" if start is None else f"CASE WHEN {start} < 1 THEN 1 ELSE {start} END"
+        last = (
+            self._array_length_sql(array)
+            if stop is None
+            else f"CASE WHEN {stop} < 0 THEN 0 ELSE {stop} END"
+        )
+        return f"list_slice({array}, {first}, {last})"
+
+    @override
+    def _array_repeat_sql(self, element: str, count: str) -> str:
+        return f"repeat([{element}], {count})"
+
+    @override
+    def _failure_sql(self, message: str) -> str:
+        return f"error({message})"
+
+    @override
+    def _array_failure_sql(self, message: str, empty: Callable[[], str]) -> str:
+        return self._failure_sql(message)
+
+    @override
+    def _quantified_comparison_sql(
+        self, binary, operand, aggregate, aggregate_on_left, item_type, override_operator, **kw
+    ):
+        """Render a comparison with ``any_()`` or ``all_()`` as DuckDB's ``ANY`` or ``ALL``.
+
+        Raises:
+            CompileError: If the comparison operator is not ``=``, ``<>``,
+                ``<``, ``<=``, ``>``, or ``>=``.
+        """
+        operator = operators.mirror(binary.operator) if aggregate_on_left else binary.operator
+        if operator not in self._QUANTIFIED_OPERATORS:
+            raise exc.CompileError(
+                "Athena DuckDB compares ARRAY elements with any_() and all_() only with "
+                "=, <>, <, <=, >, and >="
+            )
+        value = self.process(operand.self_group(against=operator), **kw)
+        array = self.process(aggregate.element, **kw)
+        quantifier = "ANY" if aggregate.operator is operators.any_op else "ALL"
+        # DuckDB's ANY of a NULL list is false and its ALL is true.
+        return (
+            f"CASE WHEN {array} IS NULL THEN NULL "
+            f"ELSE {value}{OPERATORS[operator]}{quantifier} ({array}) END"
+        )
+
+    @override
+    def visit_athena_array_json_projection(self, expression, **kw):
+        value = self.process(expression.element, **kw)
+        encoded = self._array_json(value, expression.array_type)
+        return f"CAST(json_object('_pyathena_array', {encoded}) AS VARCHAR)"
+
+    @override
+    def _array_json(self, value, type_, depth=0):
+        type_ = self._array_type_inspector.dialect_type(type_)
+        variable = f"_pyathena_array_{depth}"
+        if isinstance(type_, types.ARRAY):
+            child = self._array_json(variable, _ArrayTypeInspector.item_type(type_), depth + 1)
+            return f"to_json(list_transform({value}, lambda {variable}: {child}))"
+        if isinstance(type_, AthenaMap):
+            key = self._array_json(f"{variable}.key", type_.key_type, depth + 1)
+            item = self._array_json(f"{variable}.value", type_.value_type, depth + 1)
+            return (
+                f"to_json(list_transform(map_entries({value}), lambda {variable}: [{key}, {item}]))"
+            )
+        if isinstance(type_, AthenaStruct) and type_.fields:
+            fields = ", ".join(
+                f"{self.render_literal_value(name, types.String())}, "
+                + self._array_json(f"({value}).{self.preparer.quote(name)}", field_type, depth + 1)
+                for name, field_type in type_.fields.items()
+            )
+            return f"IF({value} IS NULL, CAST(NULL AS JSON), json_object({fields}))"
+        if isinstance(type_, (types.JSON, types.NullType, AthenaStruct)):
+            return f"to_json({value})"
+        if isinstance(type_, (types.LargeBinary, types.BINARY, types.VARBINARY)):
+            return f"to_json(to_hex({value}))"
+        # CAST(varchar AS JSON) parses the text on DuckDB; to_json() keeps it a string.
+        return f"to_json(CAST({value} AS VARCHAR))"
+
+    @staticmethod
+    def _decimal_quotient_type(type_: types.Numeric[Any]) -> str:
+        """Return the DECIMAL type of a quotient on Athena engine version 3.
+
+        Args:
+            type_: The type of both operands; without a precision, DECIMAL(38, 0).
+
+        Returns:
+            ``DECIMAL(min(38, p + s), s)``.
+        """
+        precision = 38 if type_.precision is None else type_.precision
+        scale = type_.scale or 0
+        return f"DECIMAL({min(38, precision + scale)}, {scale})"
+
+    def _exact_scale(self, type_: TypeEngine[Any]) -> int | None:
+        """Return the scale of an integer or decimal type, or None for another type.
+
+        Args:
+            type_: The declared type, resolved for this dialect.
+
+        Returns:
+            0 for an integer type, the scale of a Numeric type that is not a
+            Float (0 without one), or None.
+        """
+        resolved = self._array_type_inspector.dialect_type(type_)
+        if resolved._type_affinity is types.Integer:
+            return 0
+        if isinstance(resolved, types.Float) or not isinstance(resolved, types.Numeric):
+            return None
+        return resolved.scale or 0
+
+    @override
+    def visit_truediv_binary(self, binary, operator, **kw):
+        sql = super().visit_truediv_binary(binary, operator, **kw)
+        # Classified as the base compiler classifies them, a TypeDecorator by its impl.
+        left_type = self._division_operand_type(binary.left)
+        right_type = self._division_operand_type(binary.right)
+        if isinstance(left_type, types.Float) or isinstance(right_type, types.Float):
+            return sql
+        if isinstance(left_type, types.Numeric) or isinstance(right_type, types.Numeric):
+            # AthenaStatementCompiler casts both operands to the result type,
+            # resolved for this dialect, as on Athena engine version 3.
+            result_type = self._array_type_inspector.dialect_type(binary.type)
+            if (
+                isinstance(result_type, types.Numeric)
+                and self._exact_scale(result_type) is not None
+            ):
+                return f"CAST({sql} AS {self._decimal_quotient_type(result_type)})"
+        return sql
+
+    @override
+    def visit_floordiv_binary(self, binary, operator, **kw):
+        left = self.process(binary.left, **kw)
+        right = self.process(binary.right, **kw)
+        resolve = self._array_type_inspector.dialect_type
+        if (
+            resolve(binary.left.type)._type_affinity is types.Integer
+            and resolve(binary.right.type)._type_affinity is types.Integer
+        ):
+            return f"{left} // {right}"
+        quotient = f"{left} / {right}"
+        scales = (self._exact_scale(binary.left.type), self._exact_scale(binary.right.type))
+        if None in scales:
+            return f"FLOOR({quotient})"
+        scale = max(s for s in scales if s is not None)
+        if scale:
+            # FLOOR of the DOUBLE quotient can be one too low (0.29 / 0.01 is
+            # 28.999999999999996), so the quotient is first rounded to the
+            # scale that Athena engine version 3 gives it, max(s1, s2).
+            return f"FLOOR(CAST({quotient} AS DECIMAL(38, {scale})))"
+        return f"CAST(FLOOR({quotient}) AS DECIMAL(38, 0))"
+
+
+class AthenaDuckDBDDLCompiler(AthenaDDLCompiler):
+    """DDL compiler for Athena DuckDB.
+
+    CREATE TABLE takes the same dialect options as on Athena engine version 3
+    and renders DuckDB's syntax::
+
+        CREATE TABLE IF NOT EXISTS my_schema.my_table (
+            id INTEGER,
+            dt VARCHAR
+        )
+        PARTITIONED BY (
+            dt
+        )
+        WITH (
+            type = 'ICEBERG',
+            location = 's3://my-bucket/my_schema/my_table/'
+        )
+
+    - ``type`` is ICEBERG when the ``table_type`` table property is ICEBERG,
+      and HIVE otherwise. The other table properties follow as quoted options.
+    - ``format`` is the file format and ``compression`` the compression.
+    - ``location`` is the table location, or the default location of Athena
+      engine version 3: the ``location`` connection option or the dialect's
+      ``default_s3_staging_dir``, followed by the schema, after the
+      ``schema_translate_map``, and the table name. One of them is required.
+    - Partition columns, with their Iceberg transforms, are listed by name in
+      PARTITIONED BY and keep their place among the columns.
+    - The row format, SerDe properties, and bucketing have no DuckDB
+      counterpart and raise ``CompileError``.
+
+    Identifiers are quoted with the dialect's identifier preparer. Comments are
+    not part of CREATE TABLE: SQLAlchemy sets them with separate statements,
+    ``ALTER TABLE ... SET (comment = ...)`` for the table and
+    ``COMMENT ON COLUMN`` for its columns.
+    """
+
+    # DuckDB parses every statement, so keep the preparer that SQLAlchemy
+    # assigns: the dialect's, or its copy that applies a schema_translate_map,
+    # which DDL on Athena engine version 3 applies too.
+    @property  # type: ignore[explicit-override]  # python/mypy#15900
+    @override
+    def preparer(self) -> IdentifierPreparer:
+        return self._preparer
+
+    @preparer.setter
+    def preparer(self, value: IdentifierPreparer) -> None:
+        self._preparer = value
+
+    @override
+    def get_column_specification(self, column: Column[Any], **kwargs) -> str:
+        type_ = self.dialect.type_compiler_instance.process(column.type, type_expression=column)
+        return f"{self.preparer.format_column(column)} {type_}"
+
+    def _get_table_location_option(
+        self, table: Table, dialect_opts: _DialectArgDict, connect_opts: Mapping[str, Any]
+    ) -> str:
+        """Return the table location, ending with a slash.
+
+        Args:
+            table: The table to create.
+            dialect_opts: The table's ``awsathena_*`` dialect options.
+            connect_opts: The dialect connection options.
+
+        Returns:
+            The location.
+
+        Raises:
+            CompileError: If neither the table nor the connection gives a location.
+        """
+        # The same location as on Athena engine version 3.
+        location = self._get_table_location(table, dialect_opts, connect_opts)
+        if not location:
+            raise exc.CompileError(
+                "Athena DuckDB requires a table location; specify the dialect keyword "
+                "argument `awsathena_location`, the `location` connection option, or an "
+                "S3 staging directory"
+            )
+        return location
+
+    def _get_table_property_options(
+        self, dialect_opts: _DialectArgDict, connect_opts: Mapping[str, Any]
+    ) -> list[tuple[str, str]]:
+        """Return the table properties other than ``table_type`` as key and value pairs.
+
+        Args:
+            dialect_opts: The table's ``awsathena_*`` dialect options.
+            connect_opts: The dialect connection options.
+
+        Returns:
+            The properties, with the quotes and backslash escapes of a property
+            string removed.
+        """
+        properties = self._get_table_option("tblproperties", dialect_opts, connect_opts)
+        if not properties:
+            return []
+        if isinstance(properties, dict):
+            pairs = [(str(key), str(value)) for key, value in properties.items()]
+        else:
+            pairs = [
+                (re.sub(r"\\(.)", r"\1", key[1:-1]), re.sub(r"\\(.)", r"\1", value[1:-1]))
+                for key, value in _TABLE_PROPERTY_PATTERN.findall(properties)
+            ]
+        return [(key, value) for key, value in pairs if key.lower() != "table_type"]
+
+    def _check_unsupported_options(
+        self, table: Table, dialect_opts: _DialectArgDict, connect_opts: Mapping[str, Any]
+    ) -> None:
+        """Reject the table options that Athena DuckDB has no counterpart for.
+
+        Args:
+            table: The table to create.
+            dialect_opts: The table's ``awsathena_*`` dialect options.
+            connect_opts: The dialect connection options.
+
+        Raises:
+            CompileError: If the table has a row format, SerDe properties, a
+                bucket count, or bucketed columns.
+        """
+        options = {
+            "row_format": self._get_table_option("row_format", dialect_opts, connect_opts),
+            "serdeproperties": self._get_table_option(
+                "serdeproperties", dialect_opts, connect_opts
+            ),
+            "bucket_count": self._get_bucket_count(dialect_opts, connect_opts),
+        }
+        unsupported = [f"`{name}`" for name, value in options.items() if value]
+        conn_buckets = self._get_connect_option_buckets(connect_opts)
+        if any(
+            column.dialect_options["awsathena"]["cluster"]
+            or column.name in conn_buckets
+            or f"{table.name}.{column.name}" in conn_buckets
+            for column in table.columns
+        ):
+            unsupported.append("`cluster`")
+        if unsupported:
+            raise exc.CompileError(
+                f"Athena DuckDB does not support the table options {', '.join(unsupported)} "
+                f"(in table '{table.description}')"
+            )
+
+    def _literal(self, value: str) -> str:
+        return self.sql_compiler.render_literal_value(value, types.String())
+
+    @override
+    def visit_create_table(self, create: CreateTable, **kwargs) -> str:
+        table = create.element
+        dialect_opts = table.dialect_options["awsathena"]
+        dialect = cast("AthenaDialect", self.dialect)
+        connect_opts = dialect._connect_options
+        self._check_unsupported_options(table, dialect_opts, connect_opts)
+
+        text = ["\nCREATE TABLE"]
+        if create.if_not_exists:
+            text.append("IF NOT EXISTS")
+        text.append(self.preparer.format_table(table))
+        text.append("(")
+        text = [" ".join(text)]
+
+        columns, partitions = [], []
+        conn_partitions = self._get_connect_option_partitions(connect_opts)
+        for create_column in create.columns:
+            column = create_column.element
+            try:
+                processed = self.process(create_column)
+            except exc.CompileError as e:
+                raise exc.CompileError(
+                    f"(in table '{table.description}', column '{column.name}'): {e.args[0]}"
+                ) from e
+            if processed is not None:
+                columns.append(f"\t{processed}")
+                if (
+                    column.dialect_options["awsathena"]["partition"]
+                    or column.name in conn_partitions
+                    or f"{table.name}.{column.name}" in conn_partitions
+                ):
+                    partitions.extend(self._prepared_partitions(column=column))
+        text.append(",\n".join(columns))
+        text.append(")")
+
+        if partitions:
+            text.append("PARTITIONED BY (")
+            text.append(",\n".join(partitions))
+            text.append(")")
+
+        table_type = "ICEBERG" if self._is_iceberg_table(dialect_opts, connect_opts) else "HIVE"
+        options = [f"\ttype = {self._literal(table_type)}"]
+        file_format = self._get_table_option("file_format", dialect_opts, connect_opts)
+        if file_format:
+            options.append(f"\tformat = {self._literal(file_format)}")
+        compression = self._get_table_option("compression", dialect_opts, connect_opts)
+        if compression:
+            options.append(f"\tcompression = {self._literal(compression)}")
+        location = self._get_table_location_option(table, dialect_opts, connect_opts)
+        options.append(f"\tlocation = {self._literal(location)}")
+        options.extend(
+            f"\t{self._literal(key)} = {self._literal(value)}"
+            for key, value in self._get_table_property_options(dialect_opts, connect_opts)
+        )
+        text.append("WITH (")
+        text.append(",\n".join(options))
+        text.append(")\n")
+        return "\n".join(text)
+
+    def _column_name(self, column: Column[Any]) -> str:
+        return f"{self.preparer.format_table(column.table)}.{self.preparer.format_column(column)}"
+
+    @override
+    def visit_set_table_comment(self, create, **kw: Any) -> str:
+        table = self.preparer.format_table(create.element)
+        return f"ALTER TABLE {table} SET (comment = {self._literal(create.element.comment)})"
+
+    @override
+    def visit_drop_table_comment(self, drop, **kw: Any) -> str:
+        # Athena rejects a NULL comment; reflection reports an empty one as none.
+        table = self.preparer.format_table(drop.element)
+        return f"ALTER TABLE {table} SET (comment = '')"
+
+    @override
+    def visit_set_column_comment(self, create, **kw: Any) -> str:
+        # Qualify the column with the table's schema, which SQLAlchemy leaves out.
+        column = self._column_name(create.element)
+        return f"COMMENT ON COLUMN {column} IS {self._literal(create.element.comment)}"
+
+    @override
+    def visit_drop_column_comment(self, drop, **kw: Any) -> str:
+        return f"COMMENT ON COLUMN {self._column_name(drop.element)} IS NULL"

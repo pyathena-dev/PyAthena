@@ -12,7 +12,7 @@ import random
 import string
 import time
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime
+from datetime import UTC, datetime
 from decimal import Decimal
 from unittest.mock import MagicMock, patch
 
@@ -29,18 +29,35 @@ from pyathena.polars.converter import DefaultPolarsTypeConverter
 from pyathena.polars.cursor import PolarsCursor
 from pyathena.util import RetryConfig
 from tests import ENV
-from tests.pyathena import temporal
+from tests.pyathena import DUCKDB_HUGEINT_MAX, DUCKDB_UHUGEINT_MAX, temporal
 from tests.pyathena.util import (
     AMBIGUOUS_TIME_ZONE_QUERY,
     CONVERTED_VALUES_QUERY,
     CONVERTED_VALUES_ROW,
     RESULT_FILE_VALUES_QUERY,
+    RESULT_STREAM_CHUNKS_QUERY,
+    RESULT_STREAM_FRAME_COLUMNS,
+    RESULT_STREAM_FRAME_POINT,
+    RESULT_STREAM_FRAME_QUERY,
+    RESULT_STREAM_FRAME_T_NS,
+    RESULT_STREAM_FRAME_TEXT,
+    RESULT_STREAM_FRAME_TS_NS,
     cached_file_systems,
     connect,
+    requires_duckdb,
 )
 
 # Polars 2.0 reads INT96 at the time unit of the read schema; Polars 1.x at nanoseconds.
 _POLARS_2 = int(pl.__version__.split(".")[0]) >= 2
+
+
+class _UTCTimestampTextConverter(DefaultPolarsTypeConverter):
+    """Read varchar columns as UTC timestamps."""
+
+    def get_dtype(self, type_, precision=0, scale=0):
+        if type_ == "varchar":
+            return pl.Datetime("us", "UTC")
+        return super().get_dtype(type_, precision, scale)
 
 
 class TestPolarsCursor:
@@ -164,6 +181,20 @@ class TestPolarsCursor:
         row = polars_cursor.fetchone()
         assert row == temporal.fetched_row(unload)
         assert temporal.zones(row) == temporal.zones(temporal.fetched_row(unload))
+
+    @pytest.mark.usefixtures("aws_test_schema")
+    def test_timestamp_dtype_of_text_column_chunked(self):
+        # Only Athena timestamp columns are read as text and cut to their unit; a
+        # varchar column that a converter reads as a timestamp keeps its offset.
+        with (
+            contextlib.closing(connect()) as conn,
+            conn.cursor(
+                PolarsCursor, converter=_UTCTimestampTextConverter(), chunksize=1
+            ) as cursor,
+        ):
+            cursor.execute("SELECT '2024-01-02 03:04:05.123456+02:00' AS v")
+            values = [v for chunk in cursor.iter_chunks() for v in chunk["v"].to_list()]
+        assert values == [datetime(2024, 1, 2, 1, 4, 5, 123456, tzinfo=UTC)]
 
     @pytest.mark.parametrize("polars_cursor", [{"cursor_kwargs": {"chunksize": 1}}], indirect=True)
     def test_temporal_types_chunked(self, polars_cursor):
@@ -1128,3 +1159,52 @@ def test_s3_max_workers_default(cursor_class):
     # S3 client; they used to default to cpu_count() * 5.
     default = inspect.signature(cursor_class.__init__).parameters["s3_max_workers"].default
     assert default is None
+
+
+class TestPolarsCursorAthenaDuckDB:
+    @requires_duckdb
+    def test_get_query_result_stream(self):
+        with (
+            contextlib.closing(connect(work_group=ENV.duckdb_work_group)) as conn,
+            conn.cursor(PolarsCursor) as cursor,
+        ):
+            cursor.execute(RESULT_STREAM_FRAME_QUERY, result_fetcher="GetQueryResultStream")
+            df = cursor.as_polars()
+            row = dict(zip(RESULT_STREAM_FRAME_COLUMNS, cursor.fetchone(), strict=True))
+        assert df.columns == RESULT_STREAM_FRAME_COLUMNS
+        schema = df.schema
+        assert {k: schema[k] for k in ("bo", "n", "hi", "uhi", "dt", "ts", "tstz", "iv", "g")} == {
+            "bo": pl.Boolean,
+            "n": pl.Int32,
+            "hi": pl.Int128,
+            "uhi": pl.UInt128,
+            "dt": pl.Date,
+            "ts": pl.Datetime("us"),
+            "tstz": pl.Datetime("us", "UTC"),
+            "iv": pl.String,
+            "g": pl.Binary,
+        }
+        assert schema["l"] == pl.List(pl.Int128)
+        assert (schema["ts_ns"], schema["t_ns"]) == (pl.Datetime("ns"), pl.Time)
+        assert df["ts_ns"].cast(pl.Int64).to_list() == [RESULT_STREAM_FRAME_TS_NS]
+        assert df["t_ns"].cast(pl.Int64).to_list() == [RESULT_STREAM_FRAME_T_NS]
+        assert {k: row[k] for k in ("hi", "uhi", "dec", "iv", "g", "l")} == {
+            "hi": DUCKDB_HUGEINT_MAX,
+            "uhi": DUCKDB_UHUGEINT_MAX,
+            "dec": Decimal("12.34"),
+            "iv": "1 year 2 months 3 days 04:05:06.789",
+            "g": RESULT_STREAM_FRAME_POINT,
+            "l": [1, None],
+        }
+        assert {k: row[k] for k in RESULT_STREAM_FRAME_TEXT} == RESULT_STREAM_FRAME_TEXT
+
+    @requires_duckdb
+    def test_get_query_result_stream_chunks(self):
+        with (
+            contextlib.closing(connect(work_group=ENV.duckdb_work_group)) as conn,
+            conn.cursor(PolarsCursor, chunksize=3000) as cursor,
+        ):
+            cursor.execute(RESULT_STREAM_CHUNKS_QUERY, result_fetcher="GetQueryResultStream")
+            chunks = list(cursor.iter_chunks())
+        assert [chunk.height for chunk in chunks] == [3000, 2000]
+        assert pl.concat(chunks)["i"].to_list() == list(range(5000))

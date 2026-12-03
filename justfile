@@ -41,7 +41,7 @@ lint: license-headers
 license-headers:
     uv run python scripts/check_license_headers.py
 
-# Run tests: just test (pyathena|offline|offline-sqla SERIES|VERSION|sqla|sqla-async)
+# Run tests: just test (pyathena|offline|offline-sqla SERIES|VERSION|sqla|sqla-async|sqla-duckdb)
 test *args:
     #!/usr/bin/env bash
     set -euo pipefail
@@ -70,6 +70,7 @@ _test-help:
     @echo "              suites on the latest release of a series, such as 2.0, or a version"
     @echo "  sqla        Run SQLAlchemy dialect tests"
     @echo "  sqla-async  Run SQLAlchemy async dialect tests"
+    @echo "  sqla-duckdb Run SQLAlchemy dialect tests on Athena DuckDB"
 
 _test-pyathena: lint
     uv run pytest -n 8 {{PYTEST_RERUN}} --cov pyathena --cov-report html --cov-report term tests/pyathena/
@@ -133,6 +134,9 @@ _test-sqla:
 
 _test-sqla-async:
     uv run pytest -n 8 {{PYTEST_RERUN}} --cov pyathena --cov-report html --cov-report term tests/sqlalchemy/ --dburi async
+
+_test-sqla-duckdb:
+    uv run pytest -n 8 {{PYTEST_RERUN}} --cov pyathena --cov-report html --cov-report term tests/sqlalchemy/ --dburi duckdb
 
 # Run tests across multiple Python versions with tox
 tox:

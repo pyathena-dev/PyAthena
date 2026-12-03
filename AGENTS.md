@@ -60,6 +60,7 @@ just test offline-sqla 2.0     # SQLAlchemy tests that need no AWS on the latest
 just test pyathena    # PyAthena tests, including AWS integration (runs lint first)
 just test sqla        # SQLAlchemy compliance suite
 just test sqla-async  # SQLAlchemy async compliance suite
+just test sqla-duckdb # SQLAlchemy compliance suite on Athena DuckDB
 ```
 
 Run `just test offline` first; it needs no AWS credentials, and the testing guide's [offline section](docs/testing.md#run-the-tests-that-need-no-aws) describes its guard. When a change affects a request to AWS or how a result from AWS is read, also run the affected `aws` tests (`-m aws` with a path) against AWS.
@@ -72,6 +73,8 @@ AWS_ATHENA_S3_STAGING_DIR=s3://<bucket>/<path>/
 AWS_ATHENA_WORKGROUP=<workgroup>
 AWS_ATHENA_SPARK_WORKGROUP=<spark-workgroup>
 ```
+
+Tests on Athena DuckDB use `AWS_ATHENA_DUCKDB_WORKGROUP` (managed query results) and `AWS_ATHENA_DUCKDB_S3_WORKGROUP` (an S3 output location); each test skips without the one it needs, but `just test sqla-duckdb` and the tox environments `py*-sqla_duckdb` require the first.
 
 In a git worktree, run `just worktree-env` once to link the main checkout's
 gitignored `.env` into the worktree.

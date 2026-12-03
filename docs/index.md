@@ -45,6 +45,8 @@ print(cursor.fetchone())
 
 introduction
 usage
+duckdb
+upgrading
 ```
 
 :::

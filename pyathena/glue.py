@@ -11,7 +11,7 @@ from __future__ import annotations
 import threading
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 from botocore.exceptions import BaseEndpointResolverError
 from botocore.exceptions import ConnectionError as BotoConnectionError
@@ -206,6 +206,34 @@ class GlueMetadataClient:
         with self._tracking_reachability():
             response = self.client.get_table(**request)
         return self.table_metadata(response["Table"])
+
+    def get_view_text(
+        self, catalog_name: str | None, schema_name: str | None, view_name: str
+    ) -> str | None:
+        """Get the SQL of a view with ``GetTable``.
+
+        Args:
+            catalog_name: An Athena catalog name that :meth:`supports` accepts.
+            schema_name: The database name.
+            view_name: The view name.
+
+        Returns:
+            The view's original text, or None if the table is not a view.
+
+        Raises:
+            ValueError: If Glue cannot answer for the catalog.
+            botocore.exceptions.ClientError: If Glue rejects the request, for
+                example with ``EntityNotFoundException``.
+            botocore.exceptions.BotoCoreError: If the request fails before a
+                response.
+        """
+        request = {"DatabaseName": schema_name, "Name": view_name}
+        request.update(self._require_catalog(catalog_name))
+        with self._tracking_reachability():
+            table = self.client.get_table(**request)["Table"]
+        if table.get("TableType") != "VIRTUAL_VIEW":
+            return None
+        return cast(str | None, table.get("ViewOriginalText"))
 
     def list_tables(
         self, catalog_name: str | None, schema_name: str | None, expression: str | None = None

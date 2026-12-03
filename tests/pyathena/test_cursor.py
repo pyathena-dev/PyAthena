@@ -9,11 +9,12 @@ import uuid
 from collections import OrderedDict
 from concurrent import futures
 from concurrent.futures.thread import ThreadPoolExecutor
-from datetime import UTC, date, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta, timezone
 from decimal import Decimal
 from random import randint
 from unittest.mock import MagicMock, patch
 
+import pandas as pd
 import pytest
 from botocore.exceptions import ClientError
 
@@ -30,8 +31,15 @@ from pyathena import (
     Binary,
     ExecuteOptions,
 )
+from pyathena.arrow.cursor import ArrowCursor
 from pyathena.async_cursor import AsyncCursor
 from pyathena.cursor import Cursor, DictCursor
+from pyathena.engine import (
+    ATHENA_DUCKDB,
+    ATHENA_ENGINE_VERSION_3,
+    ENGINE_DUCKDB,
+    ENGINE_VERSION_3,
+)
 from pyathena.error import (
     DatabaseError,
     DataError,
@@ -40,10 +48,12 @@ from pyathena.error import (
     ProgrammingError,
 )
 from pyathena.model import AthenaQueryExecution
+from pyathena.pandas.cursor import PandasCursor
+from pyathena.polars.cursor import PolarsCursor
 from pyathena.result_set import AthenaDictResultSet
 from pyathena.util import RetryConfig, stop_retries_on
 from tests import ENV
-from tests.pyathena import temporal
+from tests.pyathena import DUCKDB_HUGEINT_MAX, DUCKDB_HUGEINT_MIN, DUCKDB_UHUGEINT_MAX, temporal
 from tests.pyathena.tables import TABLES, VIEWS
 from tests.pyathena.util import (
     AMBIGUOUS_TIME_ZONE_QUERY,
@@ -58,6 +68,8 @@ from tests.pyathena.util import (
     interrupt_start_waits,
     placeholder_connection,
     query_results_response,
+    requires_duckdb,
+    requires_duckdb_s3,
     started_queries,
     succeeded_query_execution,
     succeeded_query_execution_data,
@@ -88,6 +100,7 @@ def _offline_cursor(kill_on_interrupt, cursor_class=Cursor):
     cursor._prepare_query = MagicMock(return_value=("SELECT 1", None))
     cursor._build_start_query_execution_request = MagicMock(return_value={})
     cursor._find_previous_query_id = MagicMock(return_value=None)
+    cursor._work_group = None
     cursor._connection = MagicMock()
     cursor._connection.client.start_query_execution.return_value = {"QueryExecutionId": "query_id"}
     cursor._retry_config = RetryConfig(attempt=2, multiplier=0)
@@ -148,6 +161,27 @@ class TestCursor:
             cursor.execute("SELECT * FROM one_row")
             assert cursor.fetchall() == [(1,)]
         client.assert_not_called()
+
+    @pytest.mark.skipif(not ENV.managed_work_group, reason="No managed result workgroup")
+    @pytest.mark.usefixtures("aws_test_schema")
+    def test_engine_version(self):
+        # The managed result workgroup runs on version 3; the EngineVersion override
+        # runs the query on DuckDB. The connection's result location from
+        # AWS_ATHENA_S3_STAGING_DIR is left out, which DuckDB would reject.
+        with (
+            contextlib.closing(
+                connect(work_group=ENV.managed_work_group, engine_version=ATHENA_DUCKDB)
+            ) as conn,
+            conn.cursor() as cursor,
+        ):
+            cursor.execute("SELECT 1")
+            assert cursor.effective_engine_version == ATHENA_DUCKDB
+
+    def test_work_group_engine_profile(self, cursor, caplog):
+        # The test workgroup runs on Athena engine version 3, which GetWorkGroup
+        # reports; without the fallback warning, the version is not assumed.
+        assert cursor.connection._resolve_engine_profile() is ENGINE_VERSION_3
+        assert "engine_version" not in caplog.text
 
     def test_fetchone(self, cursor):
         cursor.execute("SELECT * FROM one_row")
@@ -338,6 +372,7 @@ class TestCursor:
                         "Query": query,
                         "StatementType": AthenaQueryExecution.STATEMENT_TYPE_DML,
                         "QueryExecutionContext": {"Database": schema},
+                        "EngineVersion": {"EffectiveEngineVersion": ATHENA_ENGINE_VERSION_3},
                         "Status": {
                             "State": AthenaQueryExecution.STATE_SUCCEEDED,
                             "CompletionDateTime": datetime.now(UTC),
@@ -347,6 +382,7 @@ class TestCursor:
             )
 
         cursor = Cursor.__new__(Cursor)  # bypass __init__ to avoid AWS calls
+        cursor._connection = MagicMock(engine_version=None)
         cursor._catalog_name = None
 
         with patch.object(
@@ -383,6 +419,7 @@ class TestCursor:
             )
 
         cursor = Cursor.__new__(Cursor)
+        cursor._connection = MagicMock(engine_version=None)
         cursor._schema_name = schema
 
         with patch.object(
@@ -411,6 +448,50 @@ class TestCursor:
             assert cursor._find_previous_query_id(query, None, cache_size=100) == "query_id_None"
             cursor._catalog_name = "other_catalog"
             assert cursor._find_previous_query_id(query, None, cache_size=100) is None
+
+    def test_cache_size_different_engine(self):
+        query = "SELECT * FROM one_row"
+
+        def execution(engine):
+            return AthenaQueryExecution(
+                {
+                    "QueryExecution": {
+                        "QueryExecutionId": f"query_id_{engine}",
+                        "Query": query,
+                        "StatementType": AthenaQueryExecution.STATEMENT_TYPE_DML,
+                        "QueryExecutionContext": {"Database": "default"},
+                        "Status": {
+                            "State": AthenaQueryExecution.STATE_SUCCEEDED,
+                            "CompletionDateTime": datetime.now(UTC),
+                        },
+                        "EngineVersion": {"EffectiveEngineVersion": engine},
+                    }
+                }
+            )
+
+        cursor = Cursor.__new__(Cursor)
+        cursor._schema_name = "default"
+        cursor._catalog_name = None
+        with patch.object(
+            Cursor,
+            "_list_query_executions",
+            return_value=(None, [execution(ATHENA_ENGINE_VERSION_3)]),
+        ):
+            # An execution on another engine than the query's is no hit.
+            assert (
+                cursor._find_previous_query_id(query, None, cache_size=100, engine=ENGINE_DUCKDB)
+                is None
+            )
+            assert (
+                cursor._find_previous_query_id(query, None, cache_size=100, engine=ENGINE_VERSION_3)
+                == f"query_id_{ATHENA_ENGINE_VERSION_3}"
+            )
+        # Nor is an execution that does not report its engine.
+        with patch.object(Cursor, "_list_query_executions", return_value=(None, [execution(None)])):
+            assert (
+                cursor._find_previous_query_id(query, None, cache_size=100, engine=ENGINE_VERSION_3)
+                is None
+            )
 
     def test_cache_search_stops_at_expired_execution(self):
         query = "SELECT * FROM one_row"
@@ -461,6 +542,7 @@ class TestCursor:
         query = "SELECT * FROM one_row"
         now = datetime.now(UTC)
         cursor = Cursor.__new__(Cursor)
+        cursor._connection = MagicMock(engine_version=None)
         cursor._schema_name = "this_schema"
         cursor._catalog_name = None
         page = [
@@ -1472,6 +1554,8 @@ class TestCursor:
         }
         cursor._retry_config = RetryConfig()
         cursor._kill_on_interrupt = True
+        cursor._work_group = None
+        engine = cursor._connection._resolve_engine_profile.return_value
 
         with (
             patch.object(
@@ -1501,13 +1585,17 @@ class TestCursor:
             result_reuse_enable=True,
             result_reuse_minutes=5,
             execution_parameters=None,
+            engine=engine,
         )
         cache_mock.assert_called_once_with(
             "SELECT 1",
             "test_work_group",
             cache_size=10,
             cache_expiration_time=100,
+            engine=engine,
         )
+        # The engine is looked up for the query's workgroup.
+        cursor._connection._resolve_engine_profile.assert_called_once_with("test_work_group")
 
     def test_execute_merges_options_once(self, offline_connection):
         """GH-1506: the options of execute() are merged once, as in every cursor."""
@@ -2192,3 +2280,429 @@ class TestDictCursor:
 
         # Row 5: "NULL" string literal should be preserved as-is
         assert rows[4]["value"] == "NULL"
+
+
+@contextlib.contextmanager
+def _duckdb_cursor(work_group, cursor_class=Cursor, **kwargs):
+    # The connection keeps the test environment's AWS_ATHENA_S3_STAGING_DIR, which
+    # the requests to DuckDB leave out.
+    with (
+        contextlib.closing(connect(work_group=work_group)) as conn,
+        conn.cursor(cursor_class, **kwargs) as cursor,
+    ):
+        yield cursor
+
+
+class TestCursorAthenaDuckDB:
+    @requires_duckdb
+    def test_execute_with_managed_results(self):
+        with _duckdb_cursor(ENV.duckdb_work_group) as cursor:
+            cursor.execute("SELECT 1 AS a")
+            assert cursor.effective_engine_version == ATHENA_DUCKDB
+            assert cursor.output_location is None
+            assert [d[0] for d in cursor.description] == ["a"]
+            assert len(cursor.fetchall()) == 1
+
+    @requires_duckdb_s3
+    def test_execute_with_s3_results(self):
+        # The workgroup writes the results to its S3 location, which the request
+        # does not override.
+        with _duckdb_cursor(ENV.duckdb_s3_work_group) as cursor:
+            cursor.execute("SELECT 1 AS a")
+            assert cursor.effective_engine_version == ATHENA_DUCKDB
+            work_group = cursor.connection.client.get_work_group(
+                WorkGroup=ENV.duckdb_s3_work_group
+            )["WorkGroup"]
+            base = work_group["Configuration"]["ResultConfiguration"]["OutputLocation"]
+            assert cursor.output_location.startswith(base.rstrip("/") + "/")
+            assert len(cursor.fetchall()) == 1
+
+    @requires_duckdb
+    def test_execute_pyformat_parameters(self):
+        with _duckdb_cursor(ENV.duckdb_work_group) as cursor:
+            cursor.execute("SELECT %(s)s AS s", {"s": "it's"})
+            assert cursor.fetchall() == [("it's",)]
+
+    @requires_duckdb
+    @pytest.mark.parametrize(
+        ("value", "expected_type", "expected_text"),
+        [
+            (None, '"NULL"', None),
+            (True, "BOOLEAN", "true"),
+            (2**62, "BIGINT", "4611686018427387904"),
+            ("a'b\\c\nd\te 密林", "VARCHAR", "a'b\\c\nd\te 密林"),
+            (b"\x00\xff'", "BLOB", "\\x00\\xFF\\x27"),
+            (date(5, 1, 2), "DATE", "0005-01-02"),
+            (datetime(2017, 1, 1, 12, 0, 0, 789012), "TIMESTAMP", "2017-01-01 12:00:00.789012"),
+            (
+                datetime(2017, 1, 1, 12, 0, 0, 789012, tzinfo=timezone(timedelta(hours=9))),
+                "TIMESTAMP WITH TIME ZONE",
+                "2017-01-01 03:00:00.789012+00",
+            ),
+            (datetime(2017, 1, 1, 3, 4, 5, 123456).time(), "TIME", "03:04:05.123456"),
+            (Decimal("1.2345"), "DECIMAL(5,4)", "1.2345"),
+            (Decimal("-0.0001"), "DECIMAL(4,4)", "-.0001"),
+            (
+                Decimal("12345678901234567890.123456789"),
+                "DECIMAL(29,9)",
+                "12345678901234567890.123456789",
+            ),
+            (1e-10, "DOUBLE", "1e-10"),
+            (float("-inf"), "DOUBLE", "-inf"),
+        ],
+    )
+    def test_execute_parameter_literals(self, value, expected_type, expected_text):
+        # The default cursor returns DuckDB values as text, so the type and the
+        # text of each formatted parameter are read back from DuckDB.
+        with _duckdb_cursor(ENV.duckdb_work_group) as cursor:
+            cursor.execute(
+                "SELECT typeof(v), CAST(v AS VARCHAR) FROM (SELECT %(v)s AS v)", {"v": value}
+            )
+            assert cursor.fetchall() == [(expected_type, expected_text)]
+
+    @requires_duckdb
+    def test_execute_qmark_parameters_rejected(self):
+        with _duckdb_cursor(ENV.duckdb_work_group) as cursor, pytest.raises(NotSupportedError):
+            cursor.execute("SELECT ?", ["'1'"], paramstyle="qmark")
+        assert cursor.query_id is None
+
+    @requires_duckdb
+    def test_execute_result_location_rejected(self):
+        with (
+            _duckdb_cursor(ENV.duckdb_work_group) as cursor,
+            pytest.raises(ProgrammingError, match="result location"),
+        ):
+            cursor.execute("SELECT 1", s3_staging_dir=ENV.s3_staging_dir)
+        assert cursor.query_id is None
+
+    @requires_duckdb
+    def test_execute_unload_rejected(self):
+        with (
+            _duckdb_cursor(ENV.duckdb_work_group, cursor_class=ArrowCursor, unload=True) as cursor,
+            pytest.raises(NotSupportedError, match="unload"),
+        ):
+            cursor.execute("SELECT 1")
+        assert cursor.query_id is None
+
+    @requires_duckdb
+    def test_converters(self):
+        with _duckdb_cursor(ENV.duckdb_work_group) as cursor:
+            cursor.execute(
+                f"""
+                SELECT
+                    true AS bo,
+                    1::TINYINT AS ti,
+                    1::SMALLINT AS si,
+                    1::INTEGER AS i,
+                    1::BIGINT AS bi,
+                    CAST('{DUCKDB_HUGEINT_MAX}' AS HUGEINT) AS hi,
+                    CAST('{DUCKDB_UHUGEINT_MAX}' AS UHUGEINT) AS uhi,
+                    255::UTINYINT AS uti,
+                    65535::USMALLINT AS usi,
+                    4294967295::UINTEGER AS ui,
+                    18446744073709551615::UBIGINT AS ubi,
+                    1.5::FLOAT AS f,
+                    1.5::DOUBLE AS d,
+                    12.3456::DECIMAL(10,4) AS dec,
+                    'x' AS s,
+                    '\\x01\\x02'::BLOB AS bin,
+                    DATE '2024-01-02' AS dt,
+                    TIMESTAMP '2024-01-02 03:04:05.123456' AS ts,
+                    TIMESTAMP_S '2024-01-02 03:04:05' AS ts_s,
+                    TIMESTAMP_MS '2024-01-02 03:04:05.123' AS ts_ms,
+                    TIMESTAMP_NS '2024-01-02 03:04:05.123456789' AS ts_ns,
+                    TIMESTAMPTZ '2024-01-02 03:04:05.123+00' AS tstz,
+                    TIME '03:04:05.123456' AS t,
+                    TIMETZ '03:04:05.123456+05:30' AS timetz,
+                    [1, 2, 3] AS arr,
+                    MAP(['k'], [1]) AS m,
+                    {{'x': 1, 'y': 'y'}} AS st,
+                    uuid() AS u,
+                    INTERVAL 1 DAY AS iv,
+                    '101'::BIT AS bit,
+                    NULL AS n
+                """,
+                # The converter of the GetQueryResults text, which "auto" does not read.
+                result_fetcher="GetQueryResults",
+            )
+            names = [d[0] for d in cursor.description]
+            types = [d[1] for d in cursor.description]
+            row = dict(zip(names, cursor.fetchone(), strict=True))
+
+        assert types == [
+            "boolean",
+            "tinyint",
+            "smallint",
+            "integer",
+            "bigint",
+            "hugeint",
+            "uhugeint",
+            "utinyint",
+            "usmallint",
+            "uinteger",
+            "ubigint",
+            "float",
+            "double",
+            "decimal",
+            "varchar",
+            "blob",
+            "date",
+            "timestamp",
+            "timestamp_s",
+            "timestamp_ms",
+            "timestamp_ns",
+            "timestamp with time zone",
+            "time",
+            "time with time zone",
+            "array",
+            "map",
+            "struct",
+            "uuid",
+            "interval",
+            "bit",
+            "null",
+        ]
+        # The new type codes compare equal to the DB API type objects.
+        assert [types[names.index(n)] for n in ("hi", "uhi", "uti", "usi", "ui", "ubi")] == [
+            NUMBER
+        ] * 6
+        assert [types[names.index(n)] for n in ("ts_s", "ts_ms", "ts_ns")] == [DATETIME] * 3
+        assert (types[names.index("bin")], types[names.index("st")]) == (BINARY, STRING)
+        assert [types[names.index(n)] for n in ("u", "iv", "bit")] == [STRING] * 3
+        assert uuid.UUID(row.pop("u"))
+        assert row == {
+            "bo": True,
+            "ti": 1,
+            "si": 1,
+            "i": 1,
+            "bi": 1,
+            "hi": Decimal(DUCKDB_HUGEINT_MAX),
+            "uhi": Decimal(DUCKDB_UHUGEINT_MAX),
+            "uti": 255,
+            "usi": 65535,
+            "ui": 4294967295,
+            "ubi": 18446744073709551615,
+            "f": 1.5,
+            "d": 1.5,
+            "dec": Decimal("12.3456"),
+            "s": "x",
+            "bin": b"\x01\x02",
+            "dt": date(2024, 1, 2),
+            "ts": datetime(2024, 1, 2, 3, 4, 5, 123456),
+            "ts_s": datetime(2024, 1, 2, 3, 4, 5),
+            "ts_ms": datetime(2024, 1, 2, 3, 4, 5, 123000),
+            "ts_ns": "2024-01-02 03:04:05.123456789",
+            "tstz": datetime(2024, 1, 2, 3, 4, 5, 123000, tzinfo=UTC),
+            "t": datetime(2024, 1, 1, 3, 4, 5, 123456).time(),
+            "timetz": datetime(
+                2024, 1, 1, 3, 4, 5, 123456, tzinfo=timezone(timedelta(hours=5, minutes=30))
+            ).timetz(),
+            "arr": [1, 2, 3],
+            # Untyped nested values are text, as on Athena engine version 3.
+            "m": {"k": "1"},
+            "st": {"x": "1", "y": "y"},
+            "iv": "1 day",
+            "bit": "101",
+            "n": None,
+        }
+
+    @pytest.mark.parametrize(
+        ("work_group", "result_fetcher"),
+        [
+            pytest.param(
+                ENV.duckdb_work_group, "GetQueryResults", id="managed", marks=requires_duckdb
+            ),
+            # "auto" reads the result file of a query with an output location.
+            pytest.param(ENV.duckdb_s3_work_group, "auto", id="s3", marks=requires_duckdb_s3),
+        ],
+    )
+    @pytest.mark.parametrize("cursor_class", [ArrowCursor, PandasCursor, PolarsCursor])
+    def test_dataframe_cursor_converters(self, work_group, result_fetcher, cursor_class):
+        # ArrowCursor, PandasCursor, and PolarsCursor read CSV: PyAthena writes it
+        # from GetQueryResults for managed results, and Athena writes the result file
+        # in the S3 workgroup.
+        with _duckdb_cursor(work_group, cursor_class=cursor_class) as cursor:
+            cursor.execute(
+                f"""
+                SELECT * FROM (
+                    VALUES
+                        (CAST('{DUCKDB_HUGEINT_MAX}' AS HUGEINT),
+                         CAST('{DUCKDB_UHUGEINT_MAX}' AS UHUGEINT),
+                         18446744073709551615::UBIGINT,
+                         '\\x01\\x02'::BLOB,
+                         TIMESTAMPTZ '2024-01-02 03:04:05.123456+00',
+                         TIMESTAMP_MS '2024-01-02 03:04:05.123',
+                         '00101'::BIT),
+                        (CAST('{DUCKDB_HUGEINT_MIN}' AS HUGEINT),
+                         0::UHUGEINT,
+                         0::UBIGINT,
+                         ''::BLOB,
+                         TIMESTAMPTZ '2024-01-02 03:04:05-03:30',
+                         TIMESTAMP_MS '2024-01-02 03:04:05',
+                         '1'::BIT),
+                        (NULL, NULL, NULL, NULL, NULL, NULL, NULL)
+                ) AS t(hi, uhi, ubi, bin, tstz, ts_ms, bit)
+                ORDER BY hi DESC NULLS LAST
+                """,
+                result_fetcher=result_fetcher,
+            )
+            rows = cursor.fetchall()
+
+        assert rows[:2] == [
+            (
+                Decimal(DUCKDB_HUGEINT_MAX),
+                Decimal(DUCKDB_UHUGEINT_MAX),
+                18446744073709551615,
+                b"\x01\x02",
+                datetime(2024, 1, 2, 3, 4, 5, 123456, tzinfo=UTC),
+                datetime(2024, 1, 2, 3, 4, 5, 123000),
+                "00101",
+            ),
+            (
+                Decimal(DUCKDB_HUGEINT_MIN),
+                Decimal(0),
+                0,
+                b"",
+                datetime(2024, 1, 2, 6, 34, 5, tzinfo=UTC),
+                datetime(2024, 1, 2, 3, 4, 5),
+                "1",
+            ),
+        ]
+        assert len(rows) == 3
+        # An empty BLOB and a NULL BLOB stay distinguishable, as for VARBINARY.
+        assert rows[2][3] is None
+        # pandas reports the other NULL values as NaN, NaT, or NA.
+        assert [None if pd.isna(v) else v for v in rows[2]] == [None] * 7
+
+    @requires_duckdb
+    def test_get_query_result_stream(self):
+        # 5,000 rows span three record batches of the stream, which DuckDB writes
+        # with 2,048 rows each; the fetches take rows across their boundaries.
+        query = """
+            SELECT i, 'v' || i::VARCHAR AS s, [i, NULL] AS l, MAP {'k': i} AS m,
+                {'a': i, 'b': NULL} AS st, (i / 4)::DECIMAL(10, 2) AS d
+            FROM range(0, 5000) t(i)
+            ORDER BY i
+        """
+
+        def row(i):
+            return (i, f"v{i}", [i, None], {"k": i}, {"a": i, "b": None}, Decimal(i) / 4)
+
+        with _duckdb_cursor(ENV.duckdb_work_group) as cursor:
+            cursor.execute(query, result_fetcher="GetQueryResults")
+            description = cursor.description
+            cursor.execute(query, result_fetcher="GetQueryResultStream")
+            assert cursor.description == description
+            assert cursor.fetchone() == row(0)
+            assert cursor.fetchmany(3000) == [row(i) for i in range(1, 3001)]
+            assert cursor.fetchall() == [row(i) for i in range(3001, 5000)]
+            assert cursor.fetchone() is None
+            assert cursor.rownumber == 5000
+
+    @requires_duckdb
+    def test_get_query_result_stream_map_with_list_keys(self):
+        # A list cannot be a dict key, so a map with list keys is a list of key-value
+        # pairs; the other maps, also those that hold it, are dicts.
+        with _duckdb_cursor(ENV.duckdb_work_group) as cursor:
+            cursor.execute(
+                """
+                SELECT MAP {[1, 2]: 'v'} AS m, MAP {'k': MAP {[1]: 'v'}} AS n, MAP {'k': 1} AS o
+                """,
+                result_fetcher="GetQueryResultStream",
+            )
+            assert cursor.fetchall() == [([([1, 2], "v")], {"k": [([1], "v")]}, {"k": 1})]
+
+    @requires_duckdb
+    def test_get_query_result_stream_large_result(self):
+        with _duckdb_cursor(ENV.duckdb_work_group) as cursor:
+            cursor.execute(
+                "SELECT i FROM range(0, 1000000) t(i) ORDER BY i",
+                result_fetcher="GetQueryResultStream",
+            )
+            count = 0
+            while rows := cursor.fetchmany(10000):
+                assert rows[0][0] == count
+                count += len(rows)
+            assert count == 1000000
+
+    @requires_duckdb
+    def test_get_query_result_stream_values_match_get_query_results(self):
+        # Each scalar value read from the stream is the one that the converter makes of
+        # the text of GetQueryResults.
+        query = f"""
+            SELECT
+                true AS bo, NULL::BOOLEAN AS bon,
+                CAST('{DUCKDB_HUGEINT_MAX}' AS HUGEINT) AS hi,
+                CAST('{DUCKDB_HUGEINT_MIN}' AS HUGEINT) AS hmin, (-1)::HUGEINT AS hneg,
+                CAST('{DUCKDB_UHUGEINT_MAX}' AS UHUGEINT) AS uhi,
+                18446744073709551615::UBIGINT AS ubi, 255::UTINYINT AS uti,
+                0.1::FLOAT AS f1, 1e20::FLOAT AS f2, '-0.0'::FLOAT AS f3, 'inf'::FLOAT AS f4,
+                123456.7::FLOAT AS f5, 1048576.25::FLOAT AS f6, (-1048576.25)::FLOAT AS f7,
+                (2::FLOAT ** 90)::FLOAT AS f8,
+                0.1::DOUBLE AS d, 12.3456::DECIMAL(10,4) AS dec,
+                'x' AS s, '\\x01\\x5C\\x41'::BLOB AS bin, 'POINT(1 2)'::GEOMETRY AS g,
+                'POINT(9 11.5)'::GEOMETRY AS g2,
+                DATE '2024-01-02' AS dt,
+                TIMESTAMP '2024-01-02 03:04:05.123456' AS ts,
+                TIMESTAMP_S '2024-01-02 03:04:05' AS ts_s,
+                TIMESTAMP_MS '2024-01-02 03:04:05.123' AS ts_ms,
+                TIMESTAMP_NS '2024-01-02 03:04:05.123456789' AS ts_ns1,
+                TIMESTAMP_NS '1900-01-02 03:04:05' AS ts_ns2,
+                TIMESTAMP_NS 'infinity' AS ts_ns3, TIMESTAMP_NS '-infinity' AS ts_ns4,
+                TIMESTAMPTZ '2024-01-02 03:04:05.123+00' AS tstz,
+                TIMESTAMPTZ_NS '2024-01-02 03:04:05.5+00' AS tstz_ns,
+                TIME '03:04:05.123456' AS t, TIME_NS '00:00:00.000000001' AS t_ns,
+                TIMETZ '03:04:05.123456+05:30' AS tz1, TIMETZ '23:59:59-08' AS tz2,
+                TIMETZ '03:04:05+15:59:59' AS tz3,
+                '6fa459ea-ee8a-3ca4-894e-db77e160355e'::UUID AS u,
+                '{{"a": [1, 2]}}'::JSON AS j,
+                INTERVAL '1 year 2 months 3 days 04:05:06.789' AS iv1,
+                INTERVAL '-1 year -2 days -00:00:01' AS iv2, INTERVAL '0 seconds' AS iv3,
+                INTERVAL '-0.5 seconds' AS iv4, INTERVAL '1 month -1 second' AS iv5,
+                INTERVAL '100 hours 5 minutes' AS iv6, INTERVAL '-13 months' AS iv7,
+                '101'::BIT AS bit1, '0000000011110000'::BIT AS bit2,
+                (-256)::BIGNUM AS bn1,
+                '123456789012345678901234567890123456789012345678901234567890'::BIGNUM AS bn2,
+                NULL AS n
+        """
+        with _duckdb_cursor(ENV.duckdb_work_group) as cursor:
+            cursor.execute(query, result_fetcher="GetQueryResults")
+            expected = cursor.fetchall()
+            cursor.execute(query, result_fetcher="GetQueryResultStream")
+            names = [d[0] for d in cursor.description]
+            actual = cursor.fetchall()
+            # repr() tells apart the types, such as Decimal and int, the sign of a
+            # zero, and the time zones.
+            assert {n: repr(v) for n, v in zip(names, actual[0], strict=True)} == {
+                n: repr(v) for n, v in zip(names, expected[0], strict=True)
+            }
+
+    @requires_duckdb
+    def test_get_query_result_stream_nested_values(self):
+        # Values in arrays, maps, and structs are converted as the scalar values are,
+        # and keep their types, unlike the text of GetQueryResults.
+        with _duckdb_cursor(ENV.duckdb_work_group) as cursor:
+            cursor.execute(
+                """
+                SELECT
+                    [1::HUGEINT, NULL] AS l,
+                    {'u': '6fa459ea-ee8a-3ca4-894e-db77e160355e'::UUID, 'f': 0.1::FLOAT} AS st,
+                    MAP {1::HUGEINT: INTERVAL 1 DAY} AS m,
+                    MAP {TIMETZ '03:04:05+00': 1} AS mt
+                """,
+                result_fetcher="GetQueryResultStream",
+            )
+            rows = cursor.fetchall()
+            # repr() also checks the types, such as Decimal for HUGEINT.
+            assert repr(rows) == repr(
+                [
+                    (
+                        [Decimal(1), None],
+                        {"u": "6fa459ea-ee8a-3ca4-894e-db77e160355e", "f": 0.1},
+                        {Decimal(1): "1 day"},
+                        # Aware times at one instant compare equal, so they are not
+                        # dict keys.
+                        [(datetime(2024, 1, 1, 3, 4, 5, tzinfo=UTC).timetz(), 1)],
+                    )
+                ]
+            )

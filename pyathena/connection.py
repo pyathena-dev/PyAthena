@@ -6,7 +6,7 @@ import logging
 import os
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from functools import partial
 from typing import (
     TYPE_CHECKING,
@@ -27,15 +27,37 @@ import pyathena
 from pyathena.common import BaseCursor, CursorIterator, OnPollCallback
 from pyathena.converter import Converter
 from pyathena.cursor import Cursor
+from pyathena.engine import (
+    ENGINE_VERSION_3,
+    KNOWN_ENGINE_NAMES,
+    EngineProfile,
+    get_engine_profile,
+)
 from pyathena.error import NotSupportedError, ProgrammingError
-from pyathena.formatter import DefaultParameterFormatter, Formatter
+from pyathena.formatter import Formatter
 from pyathena.glue import GlueMetadataClient
-from pyathena.util import RetryConfig
+from pyathena.result_fetcher import ResultFetcher, validate_result_fetcher
+from pyathena.stream.converter import StreamConverter
+from pyathena.util import (
+    RetryConfig,
+    _get_error_code,
+    accepts_keyword,
+    retry_api_call,
+    warn_deprecated,
+)
 
 if TYPE_CHECKING:
     from botocore.client import BaseClient
 
 _logger = logging.getLogger(__name__)
+
+
+_FORMATTER_DEPRECATION = (
+    "The formatter argument is deprecated and will be removed in a future major "
+    "version. It is used on every engine; to change the formatter of one engine, "
+    "pass engine_profiles to connect(), such as "
+    "[dataclasses.replace(pyathena.engine.ENGINE_DUCKDB, formatter=...)]."
+)
 
 
 ConnectionCursor = TypeVar("ConnectionCursor", bound=BaseCursor)
@@ -169,6 +191,10 @@ class Connection(Generic[ConnectionCursor]):
         on_poll: OnPollCallback | None = ...,
         glue_metadata_fallback: bool = ...,
         s3_config: Config | None = ...,
+        engine_version: str | None = ...,
+        engine_profiles: Iterable[EngineProfile] | None = ...,
+        result_fetcher: ResultFetcher = ...,
+        stream_converter: StreamConverter | None = ...,
         **kwargs,
     ) -> None: ...
 
@@ -204,6 +230,10 @@ class Connection(Generic[ConnectionCursor]):
         on_poll: OnPollCallback | None = ...,
         glue_metadata_fallback: bool = ...,
         s3_config: Config | None = ...,
+        engine_version: str | None = ...,
+        engine_profiles: Iterable[EngineProfile] | None = ...,
+        result_fetcher: ResultFetcher = ...,
+        stream_converter: StreamConverter | None = ...,
         **kwargs,
     ) -> None: ...
 
@@ -238,6 +268,10 @@ class Connection(Generic[ConnectionCursor]):
         on_poll: OnPollCallback | None = None,
         glue_metadata_fallback: bool = True,
         s3_config: Config | None = None,
+        engine_version: str | None = None,
+        engine_profiles: Iterable[EngineProfile] | None = None,
+        result_fetcher: ResultFetcher = "auto",
+        stream_converter: StreamConverter | None = None,
         **kwargs,
     ) -> None:
         """Initialize a new Athena database connection.
@@ -278,8 +312,18 @@ class Connection(Generic[ConnectionCursor]):
                 need them wait.
             duration_seconds: The duration in seconds of the credentials of
                 ``role_arn`` or ``serial_number``. Defaults to 3600.
-            converter: Custom type converter. Uses DefaultTypeConverter if None.
-            formatter: Custom parameter formatter. Uses DefaultParameterFormatter if None.
+            converter: Custom type converter. If None, the default of each cursor
+                class. A given converter applies to ``GetQueryResults`` and result
+                files; a query whose rows are read from ``GetQueryResultStream``
+                raises ``ProgrammingError`` with it, unless a ``Cursor`` or
+                ``DictCursor``, or one of their variants, is given a
+                ``stream_converter`` (see :mod:`pyathena.result_fetcher`).
+            formatter: Deprecated. A parameter formatter used on every engine.
+                If None, each query uses the formatter of the profile of the
+                engine it runs on: ``DefaultParameterFormatter`` on Athena
+                engine version 3, and ``DuckDBParameterFormatter`` on Athena
+                DuckDB. Pass ``engine_profiles`` to change the formatter of
+                one engine.
             retry_config: Retry configuration for API calls. Uses default if None.
             cursor_class: Default cursor class for this connection.
             cursor_kwargs: Default keyword arguments for cursor creation.
@@ -301,10 +345,34 @@ class Connection(Generic[ConnectionCursor]):
                 retrying it. Defaults to True.
             s3_config: Botocore Config options for the S3 client only, such as
                 ``max_pool_connections``. They are merged over ``config``.
+            engine_version: The Athena engine to run the queries on, such as
+                ``"DuckDB"``, sent as the ``EngineVersion`` of each
+                ``StartQueryExecution`` request; the workgroup's engine if None.
+                With it, the connection needs no ``GetWorkGroup`` call to know
+                the engine.
+            engine_profiles: Profiles that replace the built-in profiles of the
+                same names, such as
+                ``dataclasses.replace(ENGINE_DUCKDB, formatter=MyFormatter())``.
+                The connection uses each one wherever it would use the built-in
+                profile of that engine.
+            result_fetcher: Where the result sets of the cursors read the rows of
+                the queries from: ``"auto"``, ``"GetQueryResults"``,
+                ``"GetQueryResultStream"``, or ``"S3"`` (see
+                :mod:`pyathena.result_fetcher`). ``cursor()`` and ``execute()``
+                can override it.
+            stream_converter: Converter of the values that the cursors read from
+                ``GetQueryResultStream`` (see :mod:`pyathena.stream.converter`). If
+                None, the default of each cursor class. ``cursor()`` can override
+                it. The Arrow, pandas, and Polars cursors do not use it; their frames
+                are built as :ref:`result_stream_frames` describes.
             **kwargs: Additional arguments passed to boto3 Session and client.
 
         Raises:
-            ProgrammingError: If neither s3_staging_dir nor work_group is provided.
+            ProgrammingError: If neither s3_staging_dir nor work_group is provided,
+                ``engine_version`` is not an engine that PyAthena knows, or
+                ``engine_profiles`` has a profile of an unknown engine or two
+                profiles of one engine, or ``result_fetcher`` is not a result
+                fetcher.
 
         Note:
             Either s3_staging_dir or work_group must be specified. Environment
@@ -344,6 +412,29 @@ class Connection(Generic[ConnectionCursor]):
 
         if not self.s3_staging_dir and not self.work_group:
             raise ProgrammingError("Required argument `s3_staging_dir` or `work_group` not found.")
+        if engine_version is not None and get_engine_profile(engine_version) is None:
+            raise ProgrammingError(
+                f"Unknown engine_version {engine_version!r}; "
+                f"expected one of {', '.join(repr(n) for n in KNOWN_ENGINE_NAMES)}."
+            )
+        self.engine_version = engine_version
+        validate_result_fetcher(result_fetcher)
+        self.result_fetcher = result_fetcher
+        # The profiles that replace the built-in ones, keyed by engine name.
+        self._engine_profile_overrides: dict[str, EngineProfile] = {}
+        for profile in engine_profiles or ():
+            if get_engine_profile(profile.name) is None:
+                raise ProgrammingError(
+                    f"Unknown engine profile name {profile.name!r}; "
+                    f"expected one of {', '.join(repr(n) for n in KNOWN_ENGINE_NAMES)}."
+                )
+            if profile.name in self._engine_profile_overrides:
+                raise ProgrammingError(f"Engine profile {profile.name!r} is given more than once.")
+            self._engine_profile_overrides[profile.name] = profile
+        # The engine profile of each workgroup that _resolve_engine_profile()
+        # looked up, keyed by workgroup name.
+        self._engine_profiles: dict[str, EngineProfile] = {}
+        self._engine_profiles_lock = threading.Lock()
 
         if self.s3_staging_dir and not self.s3_staging_dir.endswith("/"):
             self.s3_staging_dir = f"{self.s3_staging_dir}/"
@@ -389,7 +480,10 @@ class Connection(Generic[ConnectionCursor]):
         self._s3_client_lock = threading.Lock()
         self._s3_client: BaseClient | None = None
         self._converter = converter
-        self._formatter = formatter if formatter else DefaultParameterFormatter()
+        self._stream_converter = stream_converter
+        if formatter is not None or (cursor_kwargs or {}).get("formatter") is not None:
+            warn_deprecated(_FORMATTER_DEPRECATION)
+        self._formatter = formatter
         self._retry_config = retry_config if retry_config else RetryConfig()
         self.cursor_class = cursor_class if cursor_class else cast(type[ConnectionCursor], Cursor)
         self.cursor_kwargs = cursor_kwargs if cursor_kwargs else {}
@@ -402,6 +496,150 @@ class Connection(Generic[ConnectionCursor]):
         self._glue = GlueMetadataClient(
             self._session, self.region_name, self.config, self._client_kwargs
         )
+
+    def _resolve_engine_profile(self, work_group: str | None = None) -> EngineProfile:
+        """Return the profile of the engine that a query on a workgroup runs on.
+
+        With ``engine_version``, that engine is returned without a request.
+        Otherwise ``GetWorkGroup`` reports the workgroup's effective engine, once
+        per workgroup for the connection; an execution can override the
+        connection's workgroup, so each one is looked up by name.
+
+        When the engine cannot be determined, Athena engine version 3 is assumed
+        with a warning, so that callers without ``athena:GetWorkGroup`` can run
+        queries: the connection prepares them with its version 3 profile. This
+        applies when the request is denied, the workgroup does not exist, or the
+        engine name is unknown. Any other
+        failure, such as throttling, a server or credential error, or a network
+        failure, is not cached, so a later call asks again.
+
+        Args:
+            work_group: The workgroup of the query; the connection's workgroup,
+                or ``primary``, if None.
+
+        Returns:
+            The engine profile.
+        """
+        profile, _ = self._lookup_engine_profile(work_group)
+        return profile
+
+    def _lookup_engine_profile(self, work_group: str | None = None) -> tuple[EngineProfile, bool]:
+        """Return the engine profile as ``_resolve_engine_profile()`` does, and whether it is final.
+
+        A profile is final unless a throttled or failed ``GetWorkGroup`` request
+        made it assume Athena engine version 3 for this call only, so that a
+        later call may resolve another engine.
+
+        Args:
+            work_group: The workgroup of the query; the connection's workgroup,
+                or ``primary``, if None.
+
+        Returns:
+            The engine profile, and whether it is final.
+        """
+        if self.engine_version:
+            return cast(EngineProfile, self._get_engine_profile(self.engine_version)), True
+        name = work_group or self.work_group or "primary"
+        with self._engine_profiles_lock:
+            profile = self._engine_profiles.get(name)
+            if profile is not None:
+                return profile, True
+            profile, cacheable = self._get_work_group_engine_profile(name)
+            if cacheable:
+                self._engine_profiles[name] = profile
+        return profile, cacheable
+
+    def _get_view_text(
+        self, catalog_name: str | None, schema_name: str | None, view_name: str
+    ) -> str | None:
+        """Get the SQL of a view from AWS Glue, as ``SHOW CREATE VIEW`` cannot on every engine.
+
+        Args:
+            catalog_name: An Athena catalog name that Glue holds.
+            schema_name: The database name.
+            view_name: The view name.
+
+        Returns:
+            The view's original text, or None if the table is not a view.
+
+        Raises:
+            ValueError: If Glue does not hold the catalog.
+            botocore.exceptions.ClientError: If Glue rejects the request.
+        """
+        return self._glue.get_view_text(catalog_name, schema_name, view_name)
+
+    def _get_work_group_engine_profile(self, work_group: str) -> tuple[EngineProfile, bool]:
+        """Look up the effective engine of a workgroup with ``GetWorkGroup``.
+
+        Args:
+            work_group: The workgroup name.
+
+        Returns:
+            The engine profile, Athena engine version 3 if the engine cannot be
+            determined, and whether the result can be cached.
+        """
+        try:
+            response = retry_api_call(
+                self._client.get_work_group,
+                config=self._retry_config,
+                logger=_logger,
+                WorkGroup=work_group,
+            )
+        except Exception as e:
+            _logger.warning(
+                "Failed to get the engine of workgroup %r (%s); assuming %r. "
+                "Pass engine_version to connect() to choose the engine without "
+                "GetWorkGroup.",
+                work_group,
+                e,
+                ENGINE_VERSION_3.name,
+            )
+            # Denial and a missing workgroup are answers for good; throttling, a
+            # server or credential error, or a network failure may pass.
+            return (
+                self._fallback_engine_profile(),
+                _get_error_code(e) in ("AccessDeniedException", "InvalidRequestException"),
+            )
+        name = (
+            response.get("WorkGroup", {})
+            .get("Configuration", {})
+            .get("EngineVersion", {})
+            .get("EffectiveEngineVersion")
+        )
+        profile = self._get_engine_profile(name)
+        if profile is None:
+            _logger.warning(
+                "Workgroup %r runs on an engine that PyAthena does not know (%r); "
+                "assuming %r. Pass engine_version to connect() to choose the engine.",
+                work_group,
+                name,
+                ENGINE_VERSION_3.name,
+            )
+            return self._fallback_engine_profile(), True
+        return profile, True
+
+    def _get_engine_profile(self, name: str | None) -> EngineProfile | None:
+        """Return the connection's profile of an engine name.
+
+        Args:
+            name: The engine name, matched exactly.
+
+        Returns:
+            The profile given in ``engine_profiles``, else the built-in one, or
+            None for an unknown name, ``AUTO``, or None.
+        """
+        profile = get_engine_profile(name)
+        if profile is None:
+            return None
+        return self._engine_profile_overrides.get(profile.name, profile)
+
+    def _fallback_engine_profile(self) -> EngineProfile:
+        """Return the connection's profile of Athena engine version 3.
+
+        Returns:
+            The profile assumed when the engine cannot be determined.
+        """
+        return self._engine_profile_overrides.get(ENGINE_VERSION_3.name, ENGINE_VERSION_3)
 
     def _create_refreshable_session(
         self, sts_client: BaseClient, duration_seconds: int, prompts: bool
@@ -711,6 +949,8 @@ class Connection(Generic[ConnectionCursor]):
             >>> pandas_cursor = connection.cursor(PandasCursor)
             >>> df = pandas_cursor.execute("SELECT * FROM my_table").fetchall()
         """
+        if kwargs.get("formatter") is not None:
+            warn_deprecated(_FORMATTER_DEPRECATION)
         return self._cursor(cursor, **{**self.cursor_kwargs, **kwargs})
 
     def _cursor(
@@ -726,11 +966,26 @@ class Connection(Generic[ConnectionCursor]):
         Returns:
             The created cursor.
         """
+        # Passed only when not "auto", the cursors' default, so that a custom cursor
+        # class with the earlier parameters still works without the option.
+        result_fetcher = kwargs.pop("result_fetcher", self.result_fetcher)
+        if result_fetcher != "auto":
+            kwargs["result_fetcher"] = result_fetcher
         _cursor = cursor or self.cursor_class
         converter = kwargs.pop("converter", self._converter)
-        if not converter:
+        converter_given = converter is not None
+        if not converter_given:
             converter = _cursor.get_default_converter(kwargs.get("unload", False))
-        return _cursor(
+        # The connection's is passed only to a cursor class that takes it, so that a
+        # custom cursor class with the earlier parameters still works without the
+        # option; one given to cursor(), even None, is passed as it is.
+        if (
+            "stream_converter" not in kwargs
+            and self._stream_converter is not None
+            and accepts_keyword(_cursor, "stream_converter")
+        ):
+            kwargs["stream_converter"] = self._stream_converter
+        created = _cursor(
             connection=self,
             converter=converter,
             formatter=kwargs.pop("formatter", self._formatter),
@@ -751,15 +1006,23 @@ class Connection(Generic[ConnectionCursor]):
             on_poll=kwargs.pop("on_poll", self.on_poll),
             **kwargs,
         )
+        # A converter given to the cursor does not apply to GetQueryResultStream; the
+        # class's default is replaced by its stream converter.
+        created._converter_given = converter_given
+        return created
 
     def _internal_cursor(self, cursor: type[FunctionalCursor]) -> FunctionalCursor:
         """Create a cursor for queries that PyAthena runs on its own behalf.
 
         Only the connection's ``cursor_kwargs`` that the cursor class accepts are
         applied, leaving out options of the default cursor class such as ``unload``
-        of a DataFrame cursor. ``arraysize`` is left out too, since a DataFrame
-        cursor allows values above this cursor's page size limit. The cursor
-        class's default converter is used.
+        of ``ArrowCursor``, ``PandasCursor``, ``PolarsCursor``, and their variants.
+        ``arraysize`` is left out too, since those cursors allow values above this
+        cursor's page size limit. The cursor
+        class's default converter and stream converter are used, so that the values
+        do not depend on the converters of the connection, and the ``"auto"`` result
+        fetcher, so that a ``result_fetcher`` that the cursor cannot serve does not
+        fail these queries.
 
         Args:
             cursor: The cursor class.
@@ -769,7 +1032,13 @@ class Connection(Generic[ConnectionCursor]):
         """
         accepted = cursor._constructor_keyword_names() - {"arraysize"}
         kwargs = {k: v for k, v in self.cursor_kwargs.items() if k in accepted}
-        kwargs["converter"] = cursor.get_default_converter()
+        # None stands for the class's default, which is not taken as given, so that
+        # GetQueryResultStream can read the rows.
+        kwargs["converter"] = None
+        if accepts_keyword(cursor, "stream_converter"):
+            kwargs["stream_converter"] = None
+        # PyAthena's own queries read their rows wherever they can be read.
+        kwargs["result_fetcher"] = "auto"
         return cast(FunctionalCursor, self._cursor(cursor, **kwargs))
 
     def close(self) -> None:

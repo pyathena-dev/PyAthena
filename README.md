@@ -25,6 +25,7 @@ SPDX-License-Identifier: MIT
 </div>
 
 PyAthena is a Python [DB API 2.0 (PEP 249)](https://www.python.org/dev/peps/pep-0249/) client for [Amazon Athena](https://docs.aws.amazon.com/athena/latest/APIReference/Welcome.html).
+It runs queries on Athena engine version 3 and on Athena DuckDB.
 
 -----
 

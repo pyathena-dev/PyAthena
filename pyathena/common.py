@@ -12,13 +12,14 @@ from concurrent.futures import Future, wait
 from contextvars import copy_context
 from datetime import UTC, datetime, timedelta
 from inspect import Parameter, signature
-from typing import TYPE_CHECKING, Any, TypeVar, cast
+from typing import TYPE_CHECKING, Any, ClassVar, TypeVar, cast
 
 from botocore.exceptions import BotoCoreError, ClientError
 
 import pyathena
 from pyathena.converter import Converter, DefaultTypeConverter
-from pyathena.error import DatabaseError, OperationalError, ProgrammingError
+from pyathena.engine import ENGINE_VERSION_3, EngineProfile
+from pyathena.error import DatabaseError, NotSupportedError, OperationalError, ProgrammingError
 from pyathena.formatter import Formatter
 from pyathena.glue import GlueMetadataClient
 from pyathena.model import (
@@ -31,10 +32,17 @@ from pyathena.model import (
     AthenaTableMetadata,
 )
 from pyathena.options import ExecuteOptions
+from pyathena.result_fetcher import (
+    ResultFetcher,
+    check_result_fetcher,
+    validate_result_fetcher,
+)
+from pyathena.stream.converter import DefaultStreamTypeConverter, StreamConverter
 from pyathena.util import (
     RetryConfig,
     _get_error_code,
     _is_throttling_error,
+    accepts_keyword,
     retry_api_call,
     unstoppable_retries,
 )
@@ -43,6 +51,7 @@ if TYPE_CHECKING:
     from pyathena.connection import Connection
 
 _logger = logging.getLogger(__name__)
+
 
 _T = TypeVar("_T")
 
@@ -201,12 +210,25 @@ class BaseCursor(metaclass=ABCMeta):
     # Valid Range: Minimum value of 1. Maximum value of 50.
     LIST_DATABASES_MAX_RESULTS = 50
 
+    # Whether the cursor runs its queries as UNLOAD; the Arrow, pandas, and Polars
+    # cursors set it from their ``unload`` option.
+    _unload: bool = False
+    # The result fetchers (see pyathena.result_fetcher) that the cursor's result set
+    # reads its rows with; the cursors whose result sets read result files extend it.
+    _result_fetchers: ClassVar[frozenset[ResultFetcher]] = frozenset({"GetQueryResults"})
+    # The result fetcher of the queries of the cursor; execute() can override it.
+    _result_fetcher: ResultFetcher = "auto"
+    # Whether the converter was given, rather than made from the cursor class's
+    # default; Connection.cursor() clears it when it makes the default. A converter
+    # given to the cursor does not apply to GetQueryResultStream.
+    _converter_given: bool = True
+
     def __init__(
         self,
         *,
         connection: Connection[Any],
         converter: Converter,
-        formatter: Formatter,
+        formatter: Formatter | None,
         retry_config: RetryConfig,
         s3_staging_dir: str | None,
         schema_name: str | None,
@@ -220,13 +242,19 @@ class BaseCursor(metaclass=ABCMeta):
         result_reuse_minutes: int,
         on_start_query_execution: Callable[[str], None] | None = None,
         on_poll: OnPollCallback | None = None,
+        result_fetcher: ResultFetcher = "auto",
+        stream_converter: StreamConverter | None = None,
     ) -> None:
         """Initialize the cursor with the settings it uses to run queries.
 
         Args:
             connection: The connection that created the cursor.
-            converter: Converter for result values.
-            formatter: Formatter for query parameters.
+            converter: Converter for result values. ``Connection.cursor()`` records
+                whether it was given or made from the cursor class's default; a
+                cursor built directly takes it as given (see
+                :mod:`pyathena.result_fetcher`).
+            formatter: Formatter for query parameters on every engine. If None,
+                the formatter of the engine profile of each query.
             retry_config: Retry configuration for API calls.
             s3_staging_dir: S3 location for query results.
             schema_name: Default schema name.
@@ -243,7 +271,17 @@ class BaseCursor(metaclass=ABCMeta):
                 waits for the query, by cursors whose ``execute()`` supports it.
             on_poll: Callback invoked once per poll iteration with the current
                 execution object.
+            result_fetcher: Where the result sets read the rows of the queries from;
+                see :mod:`pyathena.result_fetcher`. ``execute()`` can override it.
+            stream_converter: Converter of the values that the result sets read from
+                ``GetQueryResultStream``. If None, the cursor class's default (see
+                :meth:`get_default_stream_converter`). The result sets of the Arrow,
+                pandas, and Polars cursors do not use it.
+
+        Raises:
+            ProgrammingError: If ``result_fetcher`` is not a result fetcher.
         """
+        validate_result_fetcher(result_fetcher)
         super().__init__()
         self._connection = connection
         self._converter = converter
@@ -264,6 +302,13 @@ class BaseCursor(metaclass=ABCMeta):
         # the query id immediately through their execution model and do not invoke it.
         self._on_start_query_execution = on_start_query_execution
         self._on_poll = on_poll
+        self._result_fetcher = result_fetcher
+        self._stream_converter_given = stream_converter is not None
+        self._stream_converter = (
+            stream_converter
+            if stream_converter is not None
+            else self.get_default_stream_converter()
+        )
         self._closed = False
 
     @staticmethod
@@ -278,6 +323,15 @@ class BaseCursor(metaclass=ABCMeta):
             The default type converter instance for this cursor type.
         """
         return DefaultTypeConverter()
+
+    @staticmethod
+    def get_default_stream_converter() -> StreamConverter:
+        """Get the default converter of ``GetQueryResultStream`` values for this cursor class.
+
+        Returns:
+            The default stream converter instance for this cursor type.
+        """
+        return DefaultStreamTypeConverter()
 
     @classmethod
     def _constructor_keyword_names(cls) -> set[str]:
@@ -317,6 +371,116 @@ class BaseCursor(metaclass=ABCMeta):
         if self._closed:
             raise ProgrammingError("Cursor is closed.")
 
+    def _resolve_engine_profile(self, work_group: str | None = None) -> EngineProfile:
+        """Return the engine that a query of the cursor runs on.
+
+        See ``Connection._resolve_engine_profile()``; it may send a
+        ``GetWorkGroup`` request the first time for a workgroup.
+
+        The workgroup is the one that the request targets: the query's, the
+        cursor's, or ``primary``, which Athena uses without one.
+
+        Args:
+            work_group: The workgroup given for the query; the cursor's if None.
+
+        Returns:
+            The engine profile.
+        """
+        return self._connection._resolve_engine_profile(work_group or self._work_group or "primary")
+
+    def _check_unload(self, engine: EngineProfile) -> None:
+        """Reject the unload option on an engine without ``UNLOAD``. No I/O.
+
+        Args:
+            engine: The engine that the query runs on.
+
+        Raises:
+            NotSupportedError: If the cursor has the unload option and the engine,
+                such as Athena DuckDB, has no ``UNLOAD``.
+        """
+        if self._unload and not engine.supports_unload:
+            raise NotSupportedError(f"{engine.name} does not support the unload option.")
+
+    def _get_result_fetcher(self, options: ExecuteOptions) -> ResultFetcher:
+        """Return the result fetcher of a query: that of ``options``, or the cursor's.
+
+        Args:
+            options: The execution options of the query.
+
+        Returns:
+            The requested result fetcher.
+        """
+        return (
+            options.result_fetcher if options.result_fetcher is not None else self._result_fetcher
+        )
+
+    def _result_fetcher_arguments(
+        self, options: ExecuteOptions, *receivers: Callable[..., Any]
+    ) -> dict[str, Any]:
+        """Get the arguments of a result set that tell it where to read the rows from.
+
+        ``result_fetcher`` is left out for ``"auto"``, the default of the result sets.
+        ``stream_converter`` is passed with ``"GetQueryResultStream"``, and whether
+        the converters were given is passed with it when every receiver takes it;
+        under ``"auto"``, both are passed only then. A custom result set class with
+        the earlier parameters therefore still serves the queries that do not choose
+        a result fetcher, and does not read the stream under ``"auto"``.
+
+        Args:
+            options: The execution options of the query.
+            *receivers: The result set class, and the factory that passes the
+                arguments to it, if any.
+
+        Returns:
+            The keyword arguments.
+        """
+        result_fetcher = self._get_result_fetcher(options)
+        if result_fetcher not in ("auto", "GetQueryResultStream"):
+            return {"result_fetcher": result_fetcher}
+        arguments: dict[str, Any] = (
+            {} if result_fetcher == "auto" else {"result_fetcher": result_fetcher}
+        )
+        settings = all(accepts_keyword(r, "_converter_given") for r in receivers)
+        # A forced stream needs the stream converter; "auto" passes it only with the
+        # settings, without which the result set does not read the stream.
+        if result_fetcher == "auto" and not (
+            settings and "GetQueryResultStream" in self._result_fetchers
+        ):
+            return arguments
+        arguments["stream_converter"] = self._stream_converter
+        if settings:
+            arguments.update(
+                _converter_given=self._converter_given,
+                _stream_converter_given=self._stream_converter_given,
+            )
+        return arguments
+
+    def _check_result_fetcher(self, operation: str, options: ExecuteOptions) -> None:
+        """Reject a result fetcher that cannot serve the query, before it starts. No I/O.
+
+        Args:
+            operation: The query, before it is formatted and wrapped in ``UNLOAD``.
+            options: The execution options of the query.
+
+        Raises:
+            ProgrammingError: If the result fetcher is unknown, the cursor's result set
+                does not read it, it is ``"GetQueryResults"`` or
+                ``"GetQueryResultStream"`` for a query wrapped in ``UNLOAD``, or it is
+                ``"GetQueryResultStream"`` without a supported pyarrow.
+        """
+        result_fetcher = self._get_result_fetcher(options)
+        check_result_fetcher(
+            result_fetcher,
+            self._result_fetchers,
+            # As AthenaUnloadResultSetMetadataReader.is_unload tells an UNLOAD result:
+            # a query that the cursor wraps, or an UNLOAD statement as written.
+            unload_query=self._unload
+            and (
+                Formatter.wraps_in_unload(operation)
+                or operation.strip().upper().startswith("UNLOAD")
+            ),
+        )
+
     def _validate_execute_kwargs(
         self, kwargs: dict[str, Any], allowed: Collection[str] = ()
     ) -> None:
@@ -343,12 +507,16 @@ class BaseCursor(metaclass=ABCMeta):
         result_reuse_enable: bool | None = None,
         result_reuse_minutes: int | None = None,
         execution_parameters: list[str] | None = None,
+        engine: EngineProfile = ENGINE_VERSION_3,
     ) -> dict[str, Any]:
         """Build the parameters of a ``StartQueryExecution`` request. No I/O.
 
         The execution context names the catalog only when it is not
         ``AwsDataCatalog`` (case-insensitive), the catalog that Athena uses when
-        the context names none.
+        the context names none. On an engine that rejects a
+        ``ResultConfiguration``, such as Athena DuckDB, the connection's result
+        location is left out; the results then go where the workgroup sends
+        them, encrypted as the workgroup's managed results are.
 
         Args:
             query: The query string.
@@ -359,10 +527,35 @@ class BaseCursor(metaclass=ABCMeta):
             result_reuse_minutes: The maximum age of a reused result, or None
                 for the cursor's setting.
             execution_parameters: The values of the query's ``?`` placeholders.
+            engine: The engine that the query runs on.
 
         Returns:
             The request parameters.
+
+        Raises:
+            NotSupportedError: If ``execution_parameters`` are given for an engine
+                without them, such as Athena DuckDB.
+            ProgrammingError: If ``s3_staging_dir`` is given, or the cursor sets an
+                encryption option, for an engine that rejects a
+                ``ResultConfiguration``. The encryption is not dropped silently.
         """
+        if execution_parameters and not engine.accepts_execution_parameters:
+            raise NotSupportedError(
+                f"{engine.name} does not support execution parameters (paramstyle "
+                "'qmark'); use the default 'pyformat' paramstyle."
+            )
+        if not engine.accepts_result_configuration:
+            if s3_staging_dir:
+                raise ProgrammingError(
+                    f"{engine.name} does not accept a result location for a query; "
+                    "it writes the results where the workgroup sends them."
+                )
+            if self._encryption_option or self._kms_key:
+                raise ProgrammingError(
+                    f"{engine.name} does not accept the encryption of a query's results; "
+                    "the workgroup's managed query results are encrypted. Remove "
+                    "encryption_option and kms_key, or set the encryption on the workgroup."
+                )
         request: dict[str, Any] = {
             "QueryString": query,
             "QueryExecutionContext": {},
@@ -385,7 +578,7 @@ class BaseCursor(metaclass=ABCMeta):
             if self._kms_key:
                 enc_conf.update({"KmsKey": self._kms_key})
             result_configuration["EncryptionConfiguration"] = enc_conf
-        if result_configuration:
+        if result_configuration and engine.accepts_result_configuration:
             request["ResultConfiguration"] = result_configuration
         if self._result_reuse_enable or result_reuse_enable:
             reuse_conf = {
@@ -399,6 +592,8 @@ class BaseCursor(metaclass=ABCMeta):
             request["ResultReuseConfiguration"] = {"ResultReuseByAgeConfiguration": reuse_conf}
         if execution_parameters:
             request["ExecutionParameters"] = execution_parameters
+        if self._connection.engine_version:
+            request["EngineVersion"] = self._connection.engine_version
         return request
 
     def _build_start_calculation_execution_request(
@@ -1207,12 +1402,15 @@ class BaseCursor(metaclass=ABCMeta):
         query: str,
         query_executions: list[AthenaQueryExecution],
         expiration_time: datetime | None,
+        engine: EngineProfile = ENGINE_VERSION_3,
     ) -> tuple[str | None, bool]:
         """Find the latest reusable execution of a query in one page. No I/O.
 
         Reusable executions are succeeded DML queries with the same query
         string, schema, and catalog (case-insensitive, with no catalog meaning
-        ``AwsDataCatalog``, as in Athena). Executions are checked
+        ``AwsDataCatalog``, as in Athena) that ran on the same engine. An
+        execution without a ``StatementType``, as on Athena DuckDB, is not
+        reused, because a DDL statement would then not run again. Executions are checked
         from the latest completion; the check stops at the first one completed
         before ``expiration_time``.
 
@@ -1221,6 +1419,7 @@ class BaseCursor(metaclass=ABCMeta):
             query_executions: One page of the work group's executions.
             expiration_time: The oldest completion time to accept, or None for
                 no limit.
+            engine: The engine that the query runs on.
 
         Returns:
             The matching query ID or None, and whether the check reached an
@@ -1248,6 +1447,7 @@ class BaseCursor(metaclass=ABCMeta):
                 execution.query == query
                 and execution.database == self._schema_name
                 and (execution.catalog or _DEFAULT_CATALOG).lower() == catalog
+                and execution.effective_engine_version == engine.name
             ):
                 return execution.query_id, False
         return None, False
@@ -1258,6 +1458,7 @@ class BaseCursor(metaclass=ABCMeta):
         work_group: str | None,
         cache_size: int = 0,
         cache_expiration_time: int = 0,
+        engine: EngineProfile = ENGINE_VERSION_3,
     ) -> str | None:
         """Find a previous execution of a query whose result can be reused.
 
@@ -1270,6 +1471,7 @@ class BaseCursor(metaclass=ABCMeta):
             cache_size: The number of recent executions to search, or 0.
             cache_expiration_time: The maximum age of a reused result in
                 seconds, or 0 for no limit.
+            engine: The engine that the query runs on.
 
         Returns:
             The query ID of the latest reusable execution, or None.
@@ -1285,7 +1487,7 @@ class BaseCursor(metaclass=ABCMeta):
                     work_group, next_token=next_token, max_results=max_results
                 )
                 query_id, expired = self._match_previous_query(
-                    query, query_executions, expiration_time
+                    query, query_executions, expiration_time, engine
                 )
                 if query_id or expired or next_token is None:
                     break
@@ -1296,8 +1498,9 @@ class BaseCursor(metaclass=ABCMeta):
     def _prepare_query(
         self,
         operation: str,
-        parameters: dict[str, Any] | list[str] | None = None,
-        paramstyle: str | None = None,
+        parameters: dict[str, Any] | list[str] | None,
+        paramstyle: str | None,
+        engine: EngineProfile,
     ) -> tuple[str, list[str] | None]:
         """Format query and build execution parameters. No I/O.
 
@@ -1306,6 +1509,8 @@ class BaseCursor(metaclass=ABCMeta):
             parameters: Query parameters.
             paramstyle: Parameter style of this call, or ``None`` to use the
                 module-level ``pyathena.paramstyle``.
+            engine: The engine that the query runs on, whose formatter is used
+                unless the cursor has one.
 
         Returns:
             Tuple of (formatted_query, execution_parameters).
@@ -1316,15 +1521,59 @@ class BaseCursor(metaclass=ABCMeta):
             query = operation
             execution_parameters = cast(list[str] | None, parameters)
         else:
-            query = self._formatter.format(operation, cast(dict[str, Any] | None, parameters))
+            formatter = self._formatter if self._formatter is not None else engine.formatter
+            query = formatter.format(operation, cast(dict[str, Any] | None, parameters))
             execution_parameters = None
         return query, execution_parameters
+
+    def _check_query(self, operation: str, options: ExecuteOptions) -> None:
+        """Check a query before its engine is looked up. No I/O.
+
+        Args:
+            operation: SQL query string, before formatting.
+            options: The resolved execution options.
+
+        Raises:
+            ProgrammingError: If the query is empty, if UNLOAD is enabled without a
+                staging directory, or if the result fetcher cannot serve the query.
+        """
+        if not operation or not operation.strip():
+            raise ProgrammingError("Query is none or empty.")
+        if self._unload and not (options.s3_staging_dir or self._s3_staging_dir):
+            raise ProgrammingError("If the unload option is used, s3_staging_dir is required.")
+        self._check_result_fetcher(operation, options)
+
+    def _resolve_query_engine(self, operation: str, options: ExecuteOptions) -> EngineProfile:
+        """Check a query locally, then return the engine that it runs on.
+
+        The local checks of ``_check_query()`` come before the engine lookup,
+        which may send a ``GetWorkGroup`` request; see
+        ``_resolve_engine_profile()``. Formatting errors come after it, because
+        the parameters are formatted for the engine.
+
+        Args:
+            operation: SQL query string, before formatting.
+            options: The resolved execution options.
+
+        Returns:
+            The engine profile.
+
+        Raises:
+            ProgrammingError: See ``_check_query()``.
+            NotSupportedError: If the cursor has the unload option and the engine
+                has no ``UNLOAD``.
+        """
+        self._check_query(operation, options)
+        engine = self._resolve_engine_profile(options.work_group)
+        self._check_unload(engine)
+        return engine
 
     def _prepare_unload(
         self,
         operation: str,
         parameters: dict[str, Any] | list[str] | None,
         options: ExecuteOptions,
+        engine: EngineProfile,
     ) -> tuple[str, list[str] | None, str | None]:
         """Format a query, and wrap it with UNLOAD if enabled. No I/O.
 
@@ -1336,26 +1585,29 @@ class BaseCursor(metaclass=ABCMeta):
             operation: SQL query string.
             parameters: Query parameters.
             options: The resolved execution options.
+            engine: The engine that ``_resolve_query_engine()`` returned for the
+                query.
 
         Returns:
             Tuple of (query, execution_parameters, unload_location). The
             location is ``None`` unless the query was wrapped.
 
         Raises:
-            ProgrammingError: If UNLOAD is enabled without a staging directory,
-                if the formatter rejects the query or its parameters, or if
-                the UNLOAD destination contains a single quote, which Athena
-                removes from it. Other exceptions of the formatter, such as
-                ``KeyError`` for a missing parameter, propagate.
+            ProgrammingError: If the formatter rejects the query or its
+                parameters, or if the UNLOAD destination contains a single
+                quote, which Athena removes from it. Other exceptions of the
+                formatter, such as ``KeyError`` for a missing parameter,
+                propagate.
         """
-        unload = getattr(self, "_unload", False)
-        s3_staging_dir = (options.s3_staging_dir or self._s3_staging_dir) if unload else None
-        if unload and not s3_staging_dir:
-            raise ProgrammingError("If the unload option is used, s3_staging_dir is required.")
-        query, execution_parameters = self._prepare_query(operation, parameters, options.paramstyle)
+        # _resolve_query_engine() has checked that UNLOAD has a staging directory.
+        s3_staging_dir = (options.s3_staging_dir or self._s3_staging_dir) if self._unload else None
+        query, execution_parameters = self._prepare_query(
+            operation, parameters, options.paramstyle, engine
+        )
         if not s3_staging_dir:
             return query, execution_parameters, None
-        query, unload_location = self._formatter.wrap_unload(
+        formatter = self._formatter if self._formatter is not None else engine.formatter
+        query, unload_location = formatter.wrap_unload(
             query,
             s3_staging_dir=s3_staging_dir,
             format_=AthenaFileFormat.FILE_FORMAT_PARQUET,
@@ -1394,7 +1646,7 @@ class BaseCursor(metaclass=ABCMeta):
         *,
         options: ExecuteOptions | None = None,
     ) -> str:
-        """Format a query, then start it or find a previous execution to reuse.
+        """Format a query for its engine, then start it or find a previous execution to reuse.
 
         Args:
             operation: SQL query string.
@@ -1408,21 +1660,29 @@ class BaseCursor(metaclass=ABCMeta):
         Raises:
             KeyboardInterrupt: If interrupted while starting the query; see
                 ``_start_execution()``.
-            ProgrammingError: If the formatter rejects the query or its parameters.
-                Other exceptions of the formatter, such as ``KeyError`` for a
-                missing parameter, propagate.
+            ProgrammingError: If the query is empty, the result fetcher cannot
+                serve the query, the engine rejects a request option, or the
+                formatter rejects the query or its parameters. Other exceptions
+                of the formatter, such as ``KeyError`` for a missing parameter,
+                propagate.
+            NotSupportedError: If the engine does not support the unload option
+                or execution parameters.
             DatabaseError: If the ``StartQueryExecution`` request fails.
         """
         if options is None:
             options = ExecuteOptions()
-        query, execution_parameters = self._prepare_query(operation, parameters, options.paramstyle)
-        return self._execute_query(query, execution_parameters, options=options)
+        engine = self._resolve_query_engine(operation, options)
+        query, execution_parameters = self._prepare_query(
+            operation, parameters, options.paramstyle, engine
+        )
+        return self._execute_query(query, execution_parameters, options=options, engine=engine)
 
     def _build_execute_request(
         self,
         query: str,
         execution_parameters: list[str] | None,
         options: ExecuteOptions,
+        engine: EngineProfile,
     ) -> dict[str, Any]:
         """Build the ``StartQueryExecution`` request of a formatted query. No I/O.
 
@@ -1430,9 +1690,15 @@ class BaseCursor(metaclass=ABCMeta):
             query: The formatted query.
             execution_parameters: The execution parameters (``qmark``), or None.
             options: The resolved execution options.
+            engine: The engine that the query runs on.
 
         Returns:
             The request parameters.
+
+        Raises:
+            ProgrammingError: If the engine rejects a request option; see
+                ``_build_start_query_execution_request()``.
+            NotSupportedError: If the engine has no execution parameters.
         """
         _logger.debug(query)
         return self._build_start_query_execution_request(
@@ -1442,6 +1708,7 @@ class BaseCursor(metaclass=ABCMeta):
             result_reuse_enable=options.result_reuse_enable,
             result_reuse_minutes=options.result_reuse_minutes,
             execution_parameters=execution_parameters,
+            engine=engine,
         )
 
     def _execute_query(
@@ -1450,6 +1717,7 @@ class BaseCursor(metaclass=ABCMeta):
         execution_parameters: list[str] | None,
         *,
         options: ExecuteOptions,
+        engine: EngineProfile,
     ) -> str:
         """Start a formatted query, or find a previous execution to reuse.
 
@@ -1460,6 +1728,8 @@ class BaseCursor(metaclass=ABCMeta):
             query: The formatted query, which is sent as is.
             execution_parameters: The execution parameters (``qmark``), or None.
             options: The resolved execution options.
+            engine: The engine that ``_resolve_query_engine()`` returned for the
+                query.
 
         Returns:
             The query execution ID.
@@ -1467,9 +1737,11 @@ class BaseCursor(metaclass=ABCMeta):
         Raises:
             KeyboardInterrupt: If interrupted while starting the query; see
                 ``_start_execution()``.
+            ProgrammingError: If the engine rejects a request option.
+            NotSupportedError: If the engine has no execution parameters.
             DatabaseError: If the ``StartQueryExecution`` request fails.
         """
-        request = self._build_execute_request(query, execution_parameters, options)
+        request = self._build_execute_request(query, execution_parameters, options, engine)
         query_id = None
         # Athena does not return the ExecutionParameters of earlier executions,
         # so the cache cannot tell which parameters an execution ran with (#941).
@@ -1479,6 +1751,7 @@ class BaseCursor(metaclass=ABCMeta):
                 options.work_group,
                 cache_size=options.cache_size,
                 cache_expiration_time=options.cache_expiration_time,
+                engine=engine,
             )
         if query_id is None:
             query_id = self._start_execution(lambda: self._start_query_execution(request))

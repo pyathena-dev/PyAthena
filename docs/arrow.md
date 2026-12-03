@@ -169,6 +169,7 @@ class CustomArrowTypeConverter(Converter):
 `mappings` is used as a conversion method when fetching data from a cursor object.
 
 Then you simply specify an instance of this class in the `converter` argument when creating a connection or cursor.
+A query whose rows are read from `GetQueryResultStream`, as on Athena DuckDB with managed query results, raises `ProgrammingError` with a given converter ({ref}`result-fetchers-stream-settings`).
 
 ```python
 from pyathena import connect
@@ -195,7 +196,9 @@ The `mappings` are still applied to rows returned by the fetch methods.
 
 ### Unload options
 
-ArrowCursor supports the unload option. When this option is enabled,
+ArrowCursor supports the unload option on Athena engine version 3.
+Athena DuckDB has no `UNLOAD`, so the option raises `NotSupportedError` there ({ref}`duckdb-limitations`).
+When this option is enabled,
 queries that start with SELECT or WITH, also after leading comments, are automatically converted to unload statements and executed to Athena,
 and the results are output in Parquet format (Snappy compressed) under `{s3_staging_dir}unload/<date>/<uuid>/`.
 This option requires `s3_staging_dir`; without it, `execute()` raises `ProgrammingError`.

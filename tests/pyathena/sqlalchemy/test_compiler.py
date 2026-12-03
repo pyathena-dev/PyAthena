@@ -50,10 +50,16 @@ from sqlalchemy.orm import aliased, declarative_base
 from sqlalchemy.sql import ddl as sql_ddl
 from sqlalchemy.sql import literal, literal_column, operators, quoted_name
 from sqlalchemy.sql.compiler import FROM_LINTING, SQLCompiler
-from sqlalchemy.sql.ddl import CreateTable, DropTable
+from sqlalchemy.sql.ddl import (
+    CreateTable,
+    DropColumnComment,
+    DropTable,
+    DropTableComment,
+)
 from sqlalchemy.sql.elements import BinaryExpression
 
-from pyathena.formatter import DefaultParameterFormatter
+from pyathena.engine import ENGINE_DUCKDB
+from pyathena.formatter import DefaultParameterFormatter, DuckDBParameterFormatter
 from pyathena.sqlalchemy.base import AthenaDialect
 from pyathena.sqlalchemy.compiler import AthenaTypeCompiler
 from pyathena.sqlalchemy.pandas import AthenaPandasDialect
@@ -2391,3 +2397,292 @@ class TestAthenaDDLCompiler:
         assert "INTEGER" not in ddl
         assert "REAL" not in ddl
         assert "FLOAT(" not in ddl
+
+
+def _duckdb_engine(query="s3_staging_dir=s3%3A%2F%2Fbucket%2Fpath%2F"):
+    """Create an engine for Athena DuckDB that compiles without connecting."""
+    return create_engine(
+        f"awsathena+rest://athena.us-west-2.amazonaws.com/default?engine_version=DuckDB&{query}"
+    )
+
+
+class TestAthenaDuckDBTypeCompiler:
+    @pytest.mark.parametrize(
+        ("type_", "expected"),
+        [
+            (Integer(), "INTEGER"),
+            (String(10), "VARCHAR"),
+            (types.Text(), "VARCHAR"),
+            (types.LargeBinary(), "BLOB"),
+            (types.VARBINARY(), "BLOB"),
+            (types.DateTime(), "TIMESTAMP"),
+            (types.DateTime(timezone=True), "TIMESTAMPTZ"),
+            (AthenaTimestamp(3), "TIMESTAMP"),
+            (types.Time(), "TIME"),
+            (types.Time(timezone=True), "TIMETZ"),
+            (Numeric(), "DECIMAL(38, 0)"),
+            (Numeric(10), "DECIMAL(10)"),
+            (Numeric(10, 2), "DECIMAL(10, 2)"),
+            (AthenaArray(Integer), "INTEGER[]"),
+            (AthenaArray(Integer, dimensions=2), "INTEGER[][]"),
+            (
+                AthenaStruct(("a b", Integer), ("select", String), ("name", AthenaArray(String))),
+                'STRUCT("a b" INTEGER, "select" VARCHAR, name VARCHAR[])',
+            ),
+            (AthenaMap(String, AthenaArray(Integer)), "MAP(VARCHAR, INTEGER[])"),
+        ],
+    )
+    def test_ddl_and_cast_types(self, type_, expected):
+        dialect = _duckdb_engine().dialect
+        assert type_.compile(dialect=dialect) == expected
+        assert str(cast(column("x"), type_).compile(dialect=dialect)) == f"CAST(x AS {expected})"
+
+
+def _duckdb_sql(element):
+    """Compile an expression or statement for Athena DuckDB with its values inline."""
+    return str(element.compile(_duckdb_engine(), compile_kwargs={"literal_binds": True}))
+
+
+class TestAthenaDuckDBStatementCompiler:
+    def test_array_quantifier_mirrors_operator(self):
+        # SQLAlchemy keeps the aggregate on the left only for == True, so the
+        # comparison is built directly: every element is greater than 2.
+        comparison = BinaryExpression(
+            all_(column("items", AthenaArray(Integer))), literal(2), operators.gt
+        )
+        assert _duckdb_sql(comparison) == (
+            "CASE WHEN (items) IS NULL THEN NULL ELSE 2 < ALL ((items)) END"
+        )
+
+    @pytest.mark.parametrize("decorated_side", ["left", "right"])
+    def test_decimal_division_reads_type_decorators(self, decorated_side):
+        # A TypeDecorator divides as its impl type, on either side, so the quotient
+        # is cast to the decimal type that Athena engine version 3 gives it.
+        decimal = Numeric(10, 2)
+        wrapped = decorated(decimal)
+        left, right = (wrapped, Integer()) if decorated_side == "left" else (Integer(), wrapped)
+        assert _duckdb_sql(column("a", left) / column("b", right)) == (
+            "CAST(a / b AS DECIMAL(12, 2))"
+        )
+
+    def test_floor_division_resolves_variants(self):
+        # DuckDB's // divides DOUBLE values without flooring them.
+        type_ = Integer().with_variant(types.Double(), "awsathena")
+        assert _duckdb_sql(cast(literal(7), type_) // cast(literal(2), type_)) == (
+            "FLOOR(CAST(7 AS DOUBLE) / CAST(2 AS DOUBLE))"
+        )
+
+    def test_array_quantifier_rejects_other_operators(self):
+        tags = column("tags", AthenaArray(String))
+        with pytest.raises(exc.CompileError):
+            _duckdb_sql(tags.any("a%", operator=operators.like_op))
+
+    def test_array_json_elements(self):
+        # The engine of the first connection decides the function, also for a
+        # statement compiled before it.
+        engine, calls = recording_engine(engine_profile=ENGINE_DUCKDB)
+        statement = select(literal([{"a": 1}], AthenaArray(types.JSON)))
+        assert "JSON_PARSE('{\"a\": 1}')" in str(
+            statement.compile(engine, compile_kwargs={"literal_binds": True})
+        )
+        with engine.connect() as connection:
+            connection.execute(statement)
+            literal_sql = str(statement.compile(connection, compile_kwargs={"literal_binds": True}))
+        ((_, operation, parameters),) = calls
+        assert "CAST(ARRAY[json('{\"a\": 1}')] AS JSON[])" in literal_sql
+        assert "CAST(ARRAY[json('{\"a\": 1}')] AS JSON[])" in (
+            DuckDBParameterFormatter().format(operation, parameters)
+        )
+
+
+class TestAthenaDuckDBDDLCompiler:
+    def test_create_hive_table(self):
+        table = Table(
+            "events",
+            MetaData(schema="analytics"),
+            # Comments are set by separate statements, not in CREATE TABLE.
+            Column("id", Integer, comment="identifier"),
+            Column("select", String),
+            Column("join", String),
+            Column("dt", String, awsathena_partition=True),
+            Column("payload", types.LargeBinary),
+            comment="events",
+            awsathena_location="s3://bucket/events",
+            awsathena_file_format="PARQUET",
+            awsathena_compression="SNAPPY",
+            awsathena_tblproperties={"classification": "parquet"},
+        )
+        assert str(CreateTable(table).compile(_duckdb_engine())) == (
+            "\nCREATE TABLE analytics.events (\n"
+            "\tid INTEGER,\n"
+            '\t"select" VARCHAR,\n'
+            '\t"join" VARCHAR,\n'
+            "\tdt VARCHAR,\n"
+            "\tpayload BLOB\n"
+            ")\n"
+            "PARTITIONED BY (\n"
+            "\tdt\n"
+            ")\n"
+            "WITH (\n"
+            "\ttype = 'HIVE',\n"
+            "\tformat = 'PARQUET',\n"
+            "\tcompression = 'SNAPPY',\n"
+            "\tlocation = 's3://bucket/events/',\n"
+            "\t'classification' = 'parquet'\n"
+            ")\n"
+        )
+
+    def test_create_iceberg_table_from_connection_options(self):
+        table = Table(
+            "events",
+            MetaData(),
+            Column(
+                "id",
+                Integer,
+                awsathena_partition=True,
+                awsathena_partition_transform="bucket",
+                awsathena_partition_transform_bucket_count=4,
+            ),
+            Column(
+                "name",
+                String,
+                awsathena_partition=True,
+                awsathena_partition_transform="truncate",
+                awsathena_partition_transform_truncate_length=3,
+            ),
+            # A partition column of the connection, with its transform.
+            Column("ts", types.DateTime, awsathena_partition_transform="day"),
+        )
+        engine = _duckdb_engine(
+            "location=s3%3A%2F%2Fbucket%2Fbase&partition=ts&tblproperties="
+            "%27table_type%27%3D%27ICEBERG%27%2C%27write.target-file-size-bytes%27%3D%27536870912%27"
+        )
+        assert str(CreateTable(table).compile(engine)) == (
+            "\nCREATE TABLE events (\n"
+            "\tid INTEGER,\n"
+            "\tname VARCHAR,\n"
+            "\tts TIMESTAMP\n"
+            ")\n"
+            "PARTITIONED BY (\n"
+            "\tbucket(4, id),\n"
+            "\ttruncate(3, name),\n"
+            "\tday(ts)\n"
+            ")\n"
+            "WITH (\n"
+            "\ttype = 'ICEBERG',\n"
+            "\tlocation = 's3://bucket/base/default/events/',\n"
+            "\t'write.target-file-size-bytes' = '536870912'\n"
+            ")\n"
+        )
+
+    def test_create_table_requires_location(self, monkeypatch):
+        monkeypatch.delenv("AWS_ATHENA_S3_STAGING_DIR", raising=False)
+        table = Table("events", MetaData(), Column("id", Integer))
+        with pytest.raises(exc.CompileError, match="requires a table location"):
+            CreateTable(table).compile(_duckdb_engine("work_group=wg"))
+
+    @pytest.mark.parametrize(
+        ("schema", "schema_translate_map", "cursor_kwargs", "expected_table", "expected_location"),
+        [
+            ("logical", {"logical": "tenant"}, None, "tenant.events", "tenant"),
+            (None, {None: "tenant"}, None, "tenant.events", "tenant"),
+            ("logical", {"logical": None}, {"schema_name": "tenant"}, "tenant.events", "tenant"),
+            (None, None, {"schema_name": "tenant"}, "events", "tenant"),
+        ],
+        ids=["translated", "none_key", "none_target_cursor_kwargs", "unqualified_cursor_kwargs"],
+    )
+    def test_ddl_schema_as_on_version_3(
+        self, schema, schema_translate_map, cursor_kwargs, expected_table, expected_location
+    ):
+        # DDL names the table and its default location with the translated schema,
+        # or the database of the connection that initialized the dialect.
+        engine, calls = recording_engine(
+            query="s3_staging_dir=s3%3A%2F%2Fbucket%2Fpath%2F",
+            cursor_kwargs=cursor_kwargs,
+            engine_profile=ENGINE_DUCKDB,
+        )
+        table = Table("events", MetaData(schema=schema), Column("id", Integer))
+        with engine.connect().execution_options(schema_translate_map=schema_translate_map) as conn:
+            conn.execute(CreateTable(table))
+            conn.execute(DropTable(table))
+
+        (_, create, _), (_, drop, _) = calls
+        assert f"CREATE TABLE {expected_table} (" in create
+        assert f"location = 's3://bucket/path/{expected_location}/events/'" in create
+        assert drop.strip() == f"DROP TABLE {expected_table}"
+
+    def test_create_table_location_from_environment(self, monkeypatch):
+        # Before the dialect is initialized, the staging directory of the
+        # environment gives the default location, as on Athena engine version 3.
+        monkeypatch.setenv("AWS_ATHENA_S3_STAGING_DIR", "s3://bucket/env/")
+        table = Table("events", MetaData(schema="analytics"), Column("id", Integer))
+        sql = str(CreateTable(table).compile(_duckdb_engine("work_group=wg")))
+        assert "location = 's3://bucket/env/analytics/events/'" in sql
+
+    @pytest.mark.parametrize(
+        ("table_kwargs", "column_kwargs", "query", "option"),
+        [
+            ({"awsathena_row_format": "SERDE 'x'"}, {}, "", "row_format"),
+            ({"awsathena_serdeproperties": {"a": "b"}}, {}, "", "serdeproperties"),
+            ({"awsathena_bucket_count": 4}, {}, "", "bucket_count"),
+            ({}, {"awsathena_cluster": True}, "", "cluster"),
+            ({}, {}, "&cluster=id", "cluster"),
+            ({}, {}, "&row_format=SERDE+%27x%27", "row_format"),
+        ],
+    )
+    def test_unsupported_table_options_raise(self, table_kwargs, column_kwargs, query, option):
+        table = Table(
+            "events",
+            MetaData(),
+            Column("id", Integer, **column_kwargs),
+            awsathena_location="s3://bucket/events/",
+            **table_kwargs,
+        )
+        engine = _duckdb_engine(f"s3_staging_dir=s3%3A%2F%2Fbucket%2Fpath%2F{query}")
+        with pytest.raises(
+            exc.CompileError, match=f"does not support the table options `{option}`"
+        ):
+            CreateTable(table).compile(engine)
+
+    def test_create_all_sets_comments(self):
+        engine, calls = recording_engine(
+            query="engine_version=DuckDB", engine_profile=ENGINE_DUCKDB
+        )
+        metadata = MetaData(schema="analytics")
+        Table(
+            "events",
+            metadata,
+            Column("id", Integer, comment="it's 100% the id"),
+            Column("name", String),
+            comment="it's 100% events",
+            awsathena_location="s3://bucket/events/",
+        )
+        metadata.create_all(engine, checkfirst=False)
+        statements = [
+            DuckDBParameterFormatter().format(operation, parameters).strip()
+            for _, operation, parameters in calls
+        ]
+        assert statements[0].startswith("CREATE TABLE analytics.events (")
+        assert statements[1:] == [
+            "ALTER TABLE analytics.events SET (comment = 'it''s 100% events')",
+            "COMMENT ON COLUMN analytics.events.id IS 'it''s 100% the id'",
+        ]
+
+    @pytest.mark.parametrize(
+        ("construct", "expected"),
+        [
+            (DropTableComment, "ALTER TABLE analytics.events SET (comment = '')"),
+            (
+                lambda table: DropColumnComment(table.c.id),
+                "COMMENT ON COLUMN analytics.events.id IS NULL",
+            ),
+        ],
+    )
+    def test_drop_comment_statements(self, construct, expected):
+        table = Table(
+            "events",
+            MetaData(schema="analytics"),
+            Column("id", Integer, comment="identifier"),
+            comment="events",
+        )
+        assert str(construct(table).compile(_duckdb_engine())) == expected

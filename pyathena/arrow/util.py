@@ -2,15 +2,17 @@
 
 This module provides functions to convert PyArrow schema and type information
 to Athena-compatible column metadata, enabling proper type mapping when
-reading query results in Apache Arrow format.
+reading query results in Apache Arrow format, and to split record batches into
+chunks.
 """
 
 from __future__ import annotations
 
+from collections.abc import Iterable, Iterator
 from typing import TYPE_CHECKING, Any, cast
 
 if TYPE_CHECKING:
-    from pyarrow import Schema
+    from pyarrow import RecordBatch, Schema, Table
     from pyarrow.lib import DataType
 
 
@@ -113,3 +115,37 @@ def get_athena_type(type_: DataType) -> tuple[str, int, int]:
     if type_.id in [types.Type_MAP]:  # 30
         return "map", 0, 0
     return "string", 2147483647, 0
+
+
+def get_chunks(batches: Iterable[RecordBatch], chunksize: int) -> Iterator[Table]:
+    """Split record batches into tables of ``chunksize`` rows.
+
+    Args:
+        batches: The record batches, such as those of a ``GetQueryResultStream``
+            result.
+        chunksize: The number of rows of each table; the last one can hold fewer.
+
+    Yields:
+        The tables, which share the buffers of the batches.
+
+    Raises:
+        ValueError: If chunksize is less than or equal to zero.
+    """
+    import pyarrow as pa
+
+    if chunksize <= 0:
+        raise ValueError("Chunk size argument must be greater than zero")
+
+    pending: list[RecordBatch] = []
+    count = 0
+    for batch in batches:
+        pending.append(batch)
+        count += batch.num_rows
+        while count >= chunksize:
+            table = pa.Table.from_batches(pending)
+            yield table.slice(0, chunksize)
+            rest = table.slice(chunksize)
+            pending = rest.to_batches()
+            count = rest.num_rows
+    if count:
+        yield pa.Table.from_batches(pending)

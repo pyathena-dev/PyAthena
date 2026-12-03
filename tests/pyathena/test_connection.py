@@ -8,8 +8,11 @@
 import contextlib
 import inspect
 import threading
+import warnings
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 from inspect import signature
 from typing import Any
 from unittest.mock import MagicMock, patch
@@ -17,6 +20,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 from botocore.awsrequest import AWSResponse
 from botocore.config import Config
+from botocore.stub import Stubber
 
 import pyathena
 from pyathena.aio.arrow.cursor import AioArrowCursor
@@ -32,7 +36,14 @@ from pyathena.async_cursor import AsyncCursor, AsyncDictCursor
 from pyathena.connection import Connection
 from pyathena.converter import DefaultTypeConverter
 from pyathena.cursor import Cursor, DictCursor
-from pyathena.error import OperationalError, ProgrammingError
+from pyathena.engine import (
+    ATHENA_DUCKDB,
+    ATHENA_ENGINE_VERSION_3,
+    ENGINE_DUCKDB,
+    ENGINE_VERSION_3,
+)
+from pyathena.error import NotSupportedError, OperationalError, ProgrammingError
+from pyathena.formatter import DefaultParameterFormatter, DuckDBParameterFormatter
 from pyathena.fs import s3_filesystem
 from pyathena.pandas.async_cursor import AsyncPandasCursor
 from pyathena.pandas.cursor import PandasCursor
@@ -44,12 +55,14 @@ from pyathena.s3fs.cursor import S3FSCursor
 from pyathena.spark.async_cursor import AsyncSparkCursor
 from pyathena.spark.common import SparkBaseCursor
 from pyathena.spark.cursor import SparkCursor
+from pyathena.stream.converter import StreamConverter
 from pyathena.util import RetryConfig
 from tests.pyathena.util import (
     EVENT_TIMEOUT,
     RawBody,
     STSResponder,
     answered_requests,
+    csv_result_responses,
     placeholder_connection,
     record_client_arguments,
     signing_access_key,
@@ -648,6 +661,115 @@ class TestConnection:
         assert conn.cursor().trace_id == "x"
         assert type(conn._internal_cursor(Cursor)) is Cursor
 
+    @pytest.mark.parametrize(
+        "kwargs", [{"result_fetcher": "S3"}, {"cursor_kwargs": {"result_fetcher": "S3"}}]
+    )
+    def test_internal_cursor_reads_with_auto_result_fetcher(self, kwargs):
+        # Cursor cannot read "S3"; PyAthena's own queries read wherever they can.
+        conn = placeholder_connection(**kwargs)
+        cursor = conn._internal_cursor(Cursor)
+        with answered_requests(conn.client, csv_result_responses()):
+            cursor.execute("SELECT 1")
+        assert cursor.fetchall() == []
+
+    @pytest.mark.parametrize("stream_converter", [None, StreamConverter()])
+    def test_cursor_with_earlier_parameters(self, stream_converter):
+        # A custom cursor class with the constructor parameters before result_fetcher
+        # and stream_converter, which a connection's stream_converter skips.
+        class EarlierCursor(Cursor):
+            def __init__(
+                self,
+                *,
+                connection,
+                converter,
+                formatter,
+                retry_config,
+                s3_staging_dir,
+                schema_name,
+                catalog_name,
+                work_group,
+                poll_interval,
+                encryption_option,
+                kms_key,
+                kill_on_interrupt,
+                result_reuse_enable,
+                result_reuse_minutes,
+                on_start_query_execution=None,
+                on_poll=None,
+            ):
+                super().__init__(
+                    connection=connection,
+                    converter=converter,
+                    formatter=formatter,
+                    retry_config=retry_config,
+                    s3_staging_dir=s3_staging_dir,
+                    schema_name=schema_name,
+                    catalog_name=catalog_name,
+                    work_group=work_group,
+                    poll_interval=poll_interval,
+                    encryption_option=encryption_option,
+                    kms_key=kms_key,
+                    kill_on_interrupt=kill_on_interrupt,
+                    result_reuse_enable=result_reuse_enable,
+                    result_reuse_minutes=result_reuse_minutes,
+                    on_start_query_execution=on_start_query_execution,
+                    on_poll=on_poll,
+                )
+
+        conn = placeholder_connection(stream_converter=stream_converter)
+        cursor = conn.cursor(EarlierCursor)
+        with answered_requests(conn.client, csv_result_responses()):
+            cursor.execute("SELECT 1")
+        assert cursor.fetchall() == []
+
+    def test_connection_stream_converter_skips_a_positional_only_parameter(self):
+        # A cursor class whose stream_converter is positional-only cannot take it by
+        # keyword, so the connection's converter is not passed.
+        class PositionalCursor(Cursor):
+            def __init__(
+                self,
+                stream_converter=None,
+                /,
+                *,
+                connection,
+                converter,
+                formatter,
+                retry_config,
+                s3_staging_dir,
+                schema_name,
+                catalog_name,
+                work_group,
+                poll_interval,
+                encryption_option,
+                kms_key,
+                kill_on_interrupt,
+                result_reuse_enable,
+                result_reuse_minutes,
+                on_start_query_execution=None,
+                on_poll=None,
+            ):
+                super().__init__(
+                    connection=connection,
+                    converter=converter,
+                    formatter=formatter,
+                    retry_config=retry_config,
+                    s3_staging_dir=s3_staging_dir,
+                    schema_name=schema_name,
+                    catalog_name=catalog_name,
+                    work_group=work_group,
+                    poll_interval=poll_interval,
+                    encryption_option=encryption_option,
+                    kms_key=kms_key,
+                    kill_on_interrupt=kill_on_interrupt,
+                    result_reuse_enable=result_reuse_enable,
+                    result_reuse_minutes=result_reuse_minutes,
+                    on_start_query_execution=on_start_query_execution,
+                    on_poll=on_poll,
+                )
+
+        conn = placeholder_connection(stream_converter=StreamConverter())
+        assert isinstance(conn.cursor(PositionalCursor), PositionalCursor)
+
     def test_cursor_kwargs_named_cursor(self):
         class CustomCursor(Cursor):
             def __init__(self, *, cursor: Any = None, **kwargs: Any) -> None:
@@ -657,3 +779,368 @@ class TestConnection:
         conn = placeholder_connection(cursor_class=CustomCursor, cursor_kwargs={"cursor": "x"})
 
         assert conn.cursor().custom_cursor == "x"
+
+
+def _work_group_response(engine: str | None) -> dict[str, Any]:
+    configuration: dict[str, Any] = {}
+    if engine is not None:
+        configuration["EngineVersion"] = {
+            "SelectedEngineVersion": engine,
+            "EffectiveEngineVersion": engine,
+        }
+    return {"WorkGroup": {"Name": "wg", "Configuration": configuration}}
+
+
+def _count_get_work_group(conn: Connection[Any]) -> list[str]:
+    """Record the workgroup of each GetWorkGroup request that the client sends.
+
+    The lookup turns any error into the version 3 profile, so a request that
+    the Stubber has no response for would otherwise go unnoticed.
+    """
+    calls: list[str] = []
+    conn.client.meta.events.register(
+        "provide-client-params.athena.GetWorkGroup",
+        lambda params, **_: calls.append(params["WorkGroup"]),
+    )
+    return calls
+
+
+class TestEngineResolution:
+    @pytest.mark.parametrize("engine_version", ["duckdb", "AUTO", "Athena engine version 2"])
+    def test_unknown_engine_version(self, engine_version):
+        with pytest.raises(ProgrammingError, match="Unknown engine_version"):
+            placeholder_connection(engine_version=engine_version)
+
+    def test_engine_version_without_request(self):
+        conn = placeholder_connection(engine_version=ATHENA_DUCKDB)
+        calls = _count_get_work_group(conn)
+        with Stubber(conn.client):
+            assert conn._resolve_engine_profile("wg") is ENGINE_DUCKDB
+        assert calls == []
+
+    @pytest.mark.parametrize(
+        ("engine", "expected"),
+        [(ATHENA_DUCKDB, ENGINE_DUCKDB), (ATHENA_ENGINE_VERSION_3, ENGINE_VERSION_3)],
+    )
+    def test_work_group_engine_cached(self, engine, expected):
+        conn = placeholder_connection(work_group="wg")
+        calls = _count_get_work_group(conn)
+        with Stubber(conn.client) as stubber:
+            stubber.add_response(
+                "get_work_group", _work_group_response(engine), {"WorkGroup": "wg"}
+            )
+            assert conn._resolve_engine_profile() is expected
+            assert conn._resolve_engine_profile("wg") is expected
+            stubber.assert_no_pending_responses()
+        assert calls == ["wg"]
+
+    def test_each_work_group_looked_up(self):
+        conn = placeholder_connection()
+        calls = _count_get_work_group(conn)
+        with Stubber(conn.client) as stubber:
+            stubber.add_response(
+                "get_work_group", _work_group_response(ATHENA_DUCKDB), {"WorkGroup": "primary"}
+            )
+            stubber.add_response(
+                "get_work_group",
+                _work_group_response(ATHENA_ENGINE_VERSION_3),
+                {"WorkGroup": "other"},
+            )
+            assert conn._resolve_engine_profile() is ENGINE_DUCKDB
+            assert conn._resolve_engine_profile("other") is ENGINE_VERSION_3
+            stubber.assert_no_pending_responses()
+        assert calls == ["primary", "other"]
+
+    @pytest.mark.parametrize("engine", [None, "AUTO", "Athena engine version 9"])
+    def test_unknown_work_group_engine_assumes_version_3(self, engine, caplog):
+        conn = placeholder_connection(work_group="wg")
+        calls = _count_get_work_group(conn)
+        with Stubber(conn.client) as stubber:
+            stubber.add_response(
+                "get_work_group", _work_group_response(engine), {"WorkGroup": "wg"}
+            )
+            assert conn._resolve_engine_profile() is ENGINE_VERSION_3
+            assert conn._resolve_engine_profile() is ENGINE_VERSION_3
+            stubber.assert_no_pending_responses()
+        assert calls == ["wg"]
+        assert "engine_version" in caplog.text
+
+    @pytest.mark.parametrize(
+        ("code", "status", "cached"),
+        [
+            ("AccessDeniedException", 400, True),
+            ("InvalidRequestException", 400, True),
+            ("ThrottlingException", 400, False),
+            ("InternalServerException", 500, False),
+            ("ExpiredTokenException", 400, False),
+        ],
+    )
+    def test_failed_lookup_assumes_version_3(self, code, status, cached, caplog):
+        conn = placeholder_connection(work_group="wg", retry_config=RetryConfig(attempt=1))
+        calls = _count_get_work_group(conn)
+        with Stubber(conn.client) as stubber:
+            stubber.add_client_error(
+                "get_work_group", service_error_code=code, http_status_code=status
+            )
+            if not cached:
+                stubber.add_response(
+                    "get_work_group", _work_group_response(ATHENA_DUCKDB), {"WorkGroup": "wg"}
+                )
+            assert conn._resolve_engine_profile() is ENGINE_VERSION_3
+            # A denial or a missing workgroup is not asked again; other failures are.
+            expected = ENGINE_VERSION_3 if cached else ENGINE_DUCKDB
+            assert conn._resolve_engine_profile() is expected
+            stubber.assert_no_pending_responses()
+        assert calls == (["wg"] if cached else ["wg", "wg"])
+        assert "engine_version" in caplog.text
+
+    @pytest.mark.parametrize(
+        ("kwargs", "lookup", "expected"),
+        [
+            ({"engine_version": ATHENA_DUCKDB}, None, "SELECT DECIMAL '1.2345'"),
+            ({}, ATHENA_DUCKDB, "SELECT DECIMAL '1.2345'"),
+            ({}, ATHENA_ENGINE_VERSION_3, "SELECT CAST('1.2345' AS DECIMAL(5,4))"),
+            ({}, "AUTO", "SELECT CAST('1.2345' AS DECIMAL(5,4))"),
+            ({}, "AccessDeniedException", "SELECT CAST('1.2345' AS DECIMAL(5,4))"),
+        ],
+    )
+    def test_engine_profiles_replace_built_in(self, kwargs, lookup, expected):
+        # A given profile is used wherever the built-in one would be: with
+        # engine_version, from GetWorkGroup, and as the fallback. Each engine
+        # gets the other's formatter, so the query shows which profile ran.
+        conn = placeholder_connection(
+            work_group="wg",
+            engine_profiles=[
+                replace(ENGINE_VERSION_3, formatter=DuckDBParameterFormatter()),
+                replace(ENGINE_DUCKDB, formatter=DefaultParameterFormatter()),
+            ],
+            retry_config=RetryConfig(attempt=1),
+            **kwargs,
+        )
+        queries: list[str] = []
+        conn.client.meta.events.register(
+            "provide-client-params.athena.StartQueryExecution",
+            lambda params, **_: queries.append(params["QueryString"]),
+        )
+        with Stubber(conn.client) as stubber:
+            if lookup == "AccessDeniedException":
+                stubber.add_client_error("get_work_group", service_error_code=lookup)
+            elif lookup is not None:
+                stubber.add_response(
+                    "get_work_group", _work_group_response(lookup), {"WorkGroup": "wg"}
+                )
+            stubber.add_response("start_query_execution", {"QueryExecutionId": "query_id"})
+            conn.cursor()._execute("SELECT %(d)s", {"d": Decimal("1.2345")})
+            stubber.assert_no_pending_responses()
+        assert queries == [expected]
+
+    @pytest.mark.parametrize(
+        "profiles",
+        [
+            [replace(ENGINE_DUCKDB, name="duckdb")],
+            [ENGINE_DUCKDB, replace(ENGINE_DUCKDB)],
+        ],
+    )
+    def test_invalid_engine_profiles(self, profiles):
+        # An unknown engine name and a second profile of one engine are rejected.
+        with pytest.raises(ProgrammingError):
+            placeholder_connection(engine_profiles=profiles)
+
+    def test_start_query_execution_engine_version(self):
+        conn = placeholder_connection(engine_version=ATHENA_DUCKDB)
+        request = conn.cursor()._build_start_query_execution_request("SELECT 1")
+        assert request["EngineVersion"] == ATHENA_DUCKDB
+
+    def test_start_query_execution_without_engine_version(self):
+        request = placeholder_connection().cursor()._build_start_query_execution_request("SELECT 1")
+        assert "EngineVersion" not in request
+
+
+class TestEngineAwareRequests:
+    @pytest.mark.parametrize(
+        ("engine", "expected"), [(ENGINE_VERSION_3, True), (ENGINE_DUCKDB, False)]
+    )
+    def test_result_configuration(self, engine, expected):
+        # The connection's result location is sent only to an engine that accepts it.
+        request = (
+            placeholder_connection()
+            .cursor()
+            ._build_start_query_execution_request("SELECT 1", engine=engine)
+        )
+        assert ("ResultConfiguration" in request) is expected
+
+    @pytest.mark.parametrize(
+        "kwargs",
+        [{"encryption_option": "SSE_S3"}, {"encryption_option": "SSE_KMS", "kms_key": "key"}],
+    )
+    def test_encryption_rejected_on_duckdb(self, kwargs):
+        # An encryption option is not dropped silently where it cannot be sent.
+        cursor = placeholder_connection(**kwargs).cursor()
+        request = cursor._build_start_query_execution_request("SELECT 1", engine=ENGINE_VERSION_3)
+        assert "EncryptionConfiguration" in request["ResultConfiguration"]
+        with pytest.raises(ProgrammingError, match="encryption"):
+            cursor._build_start_query_execution_request("SELECT 1", engine=ENGINE_DUCKDB)
+
+    def test_result_location_rejected_on_duckdb(self):
+        cursor = placeholder_connection().cursor()
+        with pytest.raises(ProgrammingError, match="result location"):
+            cursor._build_start_query_execution_request(
+                "SELECT 1", s3_staging_dir="s3://bucket/other/", engine=ENGINE_DUCKDB
+            )
+
+    def test_qmark_parameters(self):
+        cursor = placeholder_connection().cursor()
+        request = cursor._build_start_query_execution_request(
+            "SELECT ?", execution_parameters=["1"], engine=ENGINE_VERSION_3
+        )
+        assert request["ExecutionParameters"] == ["1"]
+        # A qmark query without parameters sends no ExecutionParameters.
+        cursor._build_start_query_execution_request("SELECT 1", engine=ENGINE_DUCKDB)
+        with pytest.raises(NotSupportedError, match="execution parameters"):
+            cursor._build_start_query_execution_request(
+                "SELECT ?", execution_parameters=["1"], engine=ENGINE_DUCKDB
+            )
+
+    def test_unload_rejected_on_duckdb(self):
+        cursor = placeholder_connection().cursor(ArrowCursor, unload=True)
+        cursor._check_unload(ENGINE_VERSION_3)
+        with pytest.raises(NotSupportedError, match="unload"):
+            cursor._check_unload(ENGINE_DUCKDB)
+        # Without the unload option, any engine is accepted.
+        placeholder_connection().cursor(ArrowCursor)._check_unload(ENGINE_DUCKDB)
+
+    def test_execute_uses_work_group_engine(self):
+        # The connection's result location is left out for the DuckDB workgroup,
+        # and the parameters are formatted as DuckDB literals.
+        conn = placeholder_connection(work_group="wg")
+        with Stubber(conn.client) as stubber:
+            stubber.add_response(
+                "get_work_group", _work_group_response(ATHENA_DUCKDB), {"WorkGroup": "wg"}
+            )
+            stubber.add_response(
+                "start_query_execution",
+                {"QueryExecutionId": "query_id"},
+                {
+                    "QueryString": "SELECT CAST('1.2345' AS DECIMAL(5,4))",
+                    "QueryExecutionContext": {"Database": "default"},
+                    "WorkGroup": "wg",
+                },
+            )
+            query_id = conn.cursor()._execute("SELECT %(d)s", {"d": Decimal("1.2345")})
+            assert query_id == "query_id"
+            stubber.assert_no_pending_responses()
+
+    @pytest.mark.filterwarnings("ignore::DeprecationWarning")
+    @pytest.mark.parametrize("given_to", ["connection", "cursor"])
+    def test_execute_given_formatter_on_duckdb(self, given_to):
+        # A formatter given to the connection or the cursor is used on every engine.
+        formatter = DefaultParameterFormatter()
+        conn = placeholder_connection(
+            engine_version=ATHENA_DUCKDB,
+            **({"formatter": formatter} if given_to == "connection" else {}),
+        )
+        cursor = conn.cursor(**({"formatter": formatter} if given_to == "cursor" else {}))
+        with Stubber(conn.client) as stubber:
+            stubber.add_response(
+                "start_query_execution",
+                {"QueryExecutionId": "query_id"},
+                {
+                    "QueryString": "SELECT DECIMAL '1.2345'",
+                    "QueryExecutionContext": {"Database": "default"},
+                    "EngineVersion": ATHENA_DUCKDB,
+                },
+            )
+            assert cursor._execute("SELECT %(d)s", {"d": Decimal("1.2345")}) == "query_id"
+            stubber.assert_no_pending_responses()
+
+    @pytest.mark.parametrize("given_to", ["connect", "connection", "cursor_kwargs", "cursor"])
+    def test_formatter_deprecated(self, given_to):
+        # The warning is attributed to the caller, not to PyAthena's frames.
+        kwargs: dict[str, Any] = {
+            "region_name": "us-east-1",
+            "s3_staging_dir": "s3://bucket/path/",
+            "aws_access_key_id": "access_key",
+            "aws_secret_access_key": "secret_key",
+        }
+        formatter = DefaultParameterFormatter()
+        with warnings.catch_warnings(record=True) as record:
+            warnings.simplefilter("always")
+            if given_to == "connect":
+                pyathena.connect(formatter=formatter, **kwargs)
+            elif given_to == "connection":
+                Connection(formatter=formatter, **kwargs)
+            elif given_to == "cursor_kwargs":
+                Connection(cursor_kwargs={"formatter": formatter}, **kwargs)
+            else:
+                Connection(**kwargs).cursor(formatter=formatter)
+        deprecations = [w for w in record if issubclass(w.category, DeprecationWarning)]
+        assert [(w.filename, "engine_profiles" in str(w.message)) for w in deprecations] == [
+            (__file__, True)
+        ]
+
+    def test_formatter_none_not_deprecated(self):
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", DeprecationWarning)
+            placeholder_connection(formatter=None, cursor_kwargs={"formatter": None}).cursor(
+                formatter=None
+            )
+
+    def test_cursor_without_work_group_uses_primary(self):
+        # A cursor that clears the connection's workgroup sends no WorkGroup, which
+        # Athena runs on primary, so the engine of primary is looked up.
+        conn = placeholder_connection(work_group="wg")
+        calls = _count_get_work_group(conn)
+        with Stubber(conn.client) as stubber:
+            stubber.add_response(
+                "get_work_group",
+                _work_group_response(ATHENA_ENGINE_VERSION_3),
+                {"WorkGroup": "primary"},
+            )
+            assert conn.cursor(work_group=None)._resolve_engine_profile() is ENGINE_VERSION_3
+        assert calls == ["primary"]
+
+    @pytest.mark.parametrize("unload", [False, True])
+    def test_empty_query_fails_before_lookup(self, offline_connection, unload):
+        # An empty query needs no GetWorkGroup request, with or without the
+        # unload option; offline_connection fails the test on any request.
+        cursor = offline_connection.cursor(ArrowCursor, unload=unload)
+        with cursor, pytest.raises(ProgrammingError):
+            cursor.execute("")
+
+    def test_unload_rejected_after_one_lookup(self):
+        # On a DuckDB workgroup the query wrapped in UNLOAD is rejected after the
+        # one lookup and never started.
+        conn = placeholder_connection()
+        calls = _count_get_work_group(conn)
+        with Stubber(conn.client) as stubber:
+            stubber.add_response(
+                "get_work_group", _work_group_response(ATHENA_DUCKDB), {"WorkGroup": "primary"}
+            )
+            with pytest.raises(NotSupportedError, match="unload"):
+                conn.cursor(ArrowCursor, unload=True).execute("SELECT 1")
+            stubber.assert_no_pending_responses()
+        assert calls == ["primary"]
+
+    def test_unload_engine_looked_up_once(self):
+        # The lookup is throttled and falls back to version 3, which is not cached,
+        # so a second lookup would ask again. The query is wrapped for, and sent to,
+        # the engine of the one lookup.
+        conn = placeholder_connection(retry_config=RetryConfig(attempt=1))
+        calls = _count_get_work_group(conn)
+        queries: list[str] = []
+        conn.client.meta.events.register(
+            "provide-client-params.athena.StartQueryExecution",
+            lambda params, **_: queries.append(params["QueryString"]),
+        )
+        with Stubber(conn.client) as stubber:
+            stubber.add_client_error("get_work_group", service_error_code="ThrottlingException")
+            stubber.add_response("start_query_execution", {"QueryExecutionId": "query_id"})
+            stubber.add_client_error(
+                "get_query_execution", service_error_code="InvalidRequestException"
+            )
+            with pytest.raises(OperationalError):
+                conn.cursor(ArrowCursor, unload=True).execute("SELECT 1")
+            stubber.assert_no_pending_responses()
+        assert calls == ["primary"]
+        assert len(queries) == 1
+        assert queries[0].startswith("UNLOAD")

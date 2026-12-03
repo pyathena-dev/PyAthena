@@ -12,6 +12,7 @@ from botocore.exceptions import BotoCoreError, ClientError
 
 from pyathena.aio.util import async_retry_api_call, close_in_thread, run_in_thread_or_close
 from pyathena.common import BaseCursor, CursorIterator
+from pyathena.engine import ENGINE_VERSION_3, EngineProfile
 from pyathena.error import DatabaseError, OperationalError, ProgrammingError
 from pyathena.glue import GlueMetadataClient
 from pyathena.model import AthenaDatabase, AthenaQueryExecution, AthenaTableMetadata
@@ -35,6 +36,42 @@ class AioBaseCursor(BaseCursor):
     to use ``asyncio.to_thread`` / ``asyncio.sleep``.
     """
 
+    async def _async_resolve_engine_profile(self, work_group: str | None = None) -> EngineProfile:
+        """Return the engine that a query of the cursor runs on, without blocking.
+
+        The lookup may send a ``GetWorkGroup`` request, so it runs in a thread.
+
+        Args:
+            work_group: The workgroup given for the query; the cursor's if None.
+
+        Returns:
+            The engine profile.
+        """
+        return await asyncio.to_thread(self._resolve_engine_profile, work_group)
+
+    @override
+    async def _resolve_query_engine(  # type: ignore[override]
+        self, operation: str, options: ExecuteOptions
+    ) -> EngineProfile:
+        """Check a query locally, then return the engine that it runs on, without blocking.
+
+        Args:
+            operation: SQL query string, before formatting.
+            options: The resolved execution options.
+
+        Returns:
+            The engine profile.
+
+        Raises:
+            ProgrammingError: See ``_check_query()``.
+            NotSupportedError: If the cursor has the unload option and the engine
+                has no ``UNLOAD``.
+        """
+        self._check_query(operation, options)
+        engine = await self._async_resolve_engine_profile(options.work_group)
+        self._check_unload(engine)
+        return engine
+
     @override
     async def _execute(  # type: ignore[override]
         self,
@@ -43,7 +80,7 @@ class AioBaseCursor(BaseCursor):
         *,
         options: ExecuteOptions | None = None,
     ) -> str:
-        """Format a query, then start it or find a previous execution to reuse.
+        """Format a query for its engine, then start it or find a previous execution to reuse.
 
         Args:
             operation: SQL query string.
@@ -57,15 +94,24 @@ class AioBaseCursor(BaseCursor):
         Raises:
             asyncio.CancelledError: If the task is cancelled while starting the
                 query; see ``_start_execution()``.
-            ProgrammingError: If the formatter rejects the query or its parameters.
-                Other exceptions of the formatter, such as ``KeyError`` for a
-                missing parameter, propagate.
+            ProgrammingError: If the query is empty, the result fetcher cannot
+                serve the query, the engine rejects a request option, or the
+                formatter rejects the query or its parameters. Other exceptions
+                of the formatter, such as ``KeyError`` for a missing parameter,
+                propagate.
+            NotSupportedError: If the engine does not support the unload option
+                or execution parameters.
             DatabaseError: If the ``StartQueryExecution`` request fails.
         """
         if options is None:
             options = ExecuteOptions()
-        query, execution_parameters = self._prepare_query(operation, parameters, options.paramstyle)
-        return await self._execute_query(query, execution_parameters, options=options)
+        engine = await self._resolve_query_engine(operation, options)
+        query, execution_parameters = self._prepare_query(
+            operation, parameters, options.paramstyle, engine
+        )
+        return await self._execute_query(
+            query, execution_parameters, options=options, engine=engine
+        )
 
     @override
     async def _execute_query(  # type: ignore[override]
@@ -74,6 +120,7 @@ class AioBaseCursor(BaseCursor):
         execution_parameters: list[str] | None,
         *,
         options: ExecuteOptions,
+        engine: EngineProfile,
     ) -> str:
         """Start a formatted query, or find a previous execution to reuse.
 
@@ -84,6 +131,8 @@ class AioBaseCursor(BaseCursor):
             query: The formatted query, which is sent as is.
             execution_parameters: The execution parameters (``qmark``), or None.
             options: The resolved execution options.
+            engine: The engine that ``_resolve_query_engine()`` returned for the
+                query.
 
         Returns:
             The query execution ID.
@@ -91,9 +140,11 @@ class AioBaseCursor(BaseCursor):
         Raises:
             asyncio.CancelledError: If the task is cancelled while starting the
                 query; see ``_start_execution()``.
+            ProgrammingError: If the engine rejects a request option.
+            NotSupportedError: If the engine has no execution parameters.
             DatabaseError: If the ``StartQueryExecution`` request fails.
         """
-        request = self._build_execute_request(query, execution_parameters, options)
+        request = self._build_execute_request(query, execution_parameters, options, engine)
         query_id = None
         # Athena does not return the ExecutionParameters of earlier executions,
         # so the cache cannot tell which parameters an execution ran with (#941).
@@ -103,6 +154,7 @@ class AioBaseCursor(BaseCursor):
                 options.work_group,
                 cache_size=options.cache_size,
                 cache_expiration_time=options.cache_expiration_time,
+                engine=engine,
             )
         if query_id is None:
             query_id = await self._start_execution(lambda: self._start_query_execution(request))
@@ -362,6 +414,7 @@ class AioBaseCursor(BaseCursor):
         work_group: str | None,
         cache_size: int = 0,
         cache_expiration_time: int = 0,
+        engine: EngineProfile = ENGINE_VERSION_3,
     ) -> str | None:
         """Find a previous execution of a query whose result can be reused.
 
@@ -374,6 +427,7 @@ class AioBaseCursor(BaseCursor):
             cache_size: The number of recent executions to search, or 0.
             cache_expiration_time: The maximum age of a reused result in
                 seconds, or 0 for no limit.
+            engine: The engine that the query runs on.
 
         Returns:
             The query ID of the latest reusable execution, or None.
@@ -389,7 +443,7 @@ class AioBaseCursor(BaseCursor):
                     work_group, next_token=next_token, max_results=max_results
                 )
                 query_id, expired = self._match_previous_query(
-                    query, query_executions, expiration_time
+                    query, query_executions, expiration_time, engine
                 )
                 if query_id or expired or next_token is None:
                     break
