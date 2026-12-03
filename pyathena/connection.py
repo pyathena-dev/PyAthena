@@ -435,10 +435,10 @@ class Connection(Generic[ConnectionCursor]):
         # The engine profile of each workgroup that _resolve_engine_profile()
         # looked up, keyed by workgroup name.
         self._engine_profiles: dict[str, EngineProfile] = {}
-        # The lock of each workgroup's lookup, so that a lookup waits only for
-        # that of the same workgroup, and the lock that guards this dict.
-        self._engine_profile_locks: dict[str, threading.Lock] = {}
-        self._engine_profiles_lock = threading.Lock()
+        # The lock of each workgroup's lookup, keyed by workgroup name, which a
+        # lookup holds across its GetWorkGroup request and retries, so that a
+        # lookup waits only for that of the same workgroup.
+        self._engine_lookup_locks: dict[str, threading.Lock] = {}
 
         if self.s3_staging_dir and not self.s3_staging_dir.endswith("/"):
             self.s3_staging_dir = f"{self.s3_staging_dir}/"
@@ -558,11 +558,10 @@ class Connection(Generic[ConnectionCursor]):
         if self.engine_version:
             return cast(EngineProfile, self._get_engine_profile(self.engine_version)), True
         name = work_group or self.work_group or "primary"
-        with self._engine_profiles_lock:
-            profile = self._engine_profiles.get(name)
-            if profile is not None:
-                return profile, True
-            lock = self._engine_profile_locks.setdefault(name, threading.Lock())
+        profile = self._engine_profiles.get(name)
+        if profile is not None:
+            return profile, True
+        lock = self._engine_lookup_locks.setdefault(name, threading.Lock())
         with acquire_unless_stopped(lock, f"look up the engine of workgroup {name!r}"):
             profile = self._engine_profiles.get(name)
             if profile is not None:

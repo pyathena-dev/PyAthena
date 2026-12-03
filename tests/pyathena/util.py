@@ -241,9 +241,9 @@ class WatchedLookupLock:
             connection: The connection, whose lookup of the workgroup has started.
             work_group: The workgroup name.
         """
-        self._lock = connection._engine_profile_locks[work_group]
+        self._lock = connection._engine_lookup_locks[work_group]
         self.waiting = threading.Event()
-        connection._engine_profile_locks[work_group] = self
+        connection._engine_lookup_locks[work_group] = self
 
     def acquire(self, blocking=True, timeout=-1):
         self.waiting.set()
