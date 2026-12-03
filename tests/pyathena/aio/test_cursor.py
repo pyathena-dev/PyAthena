@@ -26,13 +26,13 @@ from tests.pyathena.util import (
     FAILED_EXECUTION_RESPONSES,
     QueryExecutionHistory,
     ThrottledOperation,
+    WatchedLookupLock,
     answered_requests,
     cache_search_cursor,
     placeholder_connection,
     succeeded_query_execution_data,
     throttle_metadata_api,
     wait_until,
-    watch_engine_lookup,
 )
 
 
@@ -401,8 +401,9 @@ class TestAioCursor:
         """GH-1679: a cancellation stops the retries of GetWorkGroup (no AWS).
 
         Another execution on the workgroup, waiting for that lookup when it is
-        cancelled, sends no request. Without the stop, the retries would wait at
-        least EVENT_TIMEOUT seconds before the next attempt.
+        cancelled, stops waiting before the lookup ends and sends no request.
+        Without the stop, the retries would wait at least EVENT_TIMEOUT seconds
+        before the next attempt.
         """
         executor = ThreadPoolExecutor()
         asyncio.get_running_loop().set_default_executor(executor)
@@ -414,13 +415,18 @@ class TestAioCursor:
         first = asyncio.create_task(conn.cursor().execute("SELECT 1", work_group="wg"))
         try:
             assert await asyncio.to_thread(operation.started.wait, EVENT_TIMEOUT)
-            waiting = watch_engine_lookup(conn, "wg")
+            lock = WatchedLookupLock(conn, "wg")
             second = asyncio.create_task(conn.cursor().execute("SELECT 1", work_group="wg"))
-            assert await asyncio.to_thread(waiting.wait, EVENT_TIMEOUT)
-            for task in (first, second):
-                task.cancel()
-                with pytest.raises(asyncio.CancelledError):
-                    await task
+            assert await asyncio.to_thread(lock.waiting.wait, EVENT_TIMEOUT)
+            second.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await second
+            lock.stopped.set()
+            # The waiting lookup gives up its thread while the first one still runs.
+            assert await asyncio.to_thread(lock.gave_up.wait, EVENT_TIMEOUT)
+            first.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await first
         finally:
             operation.release.set()
         executor.shutdown(wait=True)

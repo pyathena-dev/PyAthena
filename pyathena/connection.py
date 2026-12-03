@@ -42,7 +42,7 @@ from pyathena.util import (
     RetryConfig,
     _get_error_code,
     accepts_keyword,
-    raise_if_stopped,
+    acquire_unless_stopped,
     retry_api_call,
     warn_deprecated,
 )
@@ -539,9 +539,10 @@ class Connection(Generic[ConnectionCursor]):
 
         Concurrent lookups of a workgroup send one request at a time, and a
         lookup that waited for another returns the profile that the other
-        cached; lookups of other workgroups do not wait for it. A lookup in a
-        :func:`~pyathena.util.stop_retries_on` scope whose event is set while it
-        waits sends no request.
+        cached; lookups of other workgroups do not wait for it. A lookup that
+        waits in a :func:`~pyathena.util.stop_retries_on` scope, such as that of
+        a cancelled asyncio task, stops waiting once its event is set, and sends
+        no request (see :func:`~pyathena.util.acquire_unless_stopped`).
 
         Args:
             work_group: The workgroup of the query; the connection's workgroup,
@@ -552,7 +553,7 @@ class Connection(Generic[ConnectionCursor]):
 
         Raises:
             concurrent.futures.CancelledError: If the retries of the lookup were
-                stopped before it could send its request.
+                stopped while it waited for another lookup of the workgroup.
         """
         if self.engine_version:
             return cast(EngineProfile, self._get_engine_profile(self.engine_version)), True
@@ -562,14 +563,16 @@ class Connection(Generic[ConnectionCursor]):
             if profile is not None:
                 return profile, True
             lock = self._engine_profile_locks.setdefault(name, threading.Lock())
-        with lock:
+        acquire_unless_stopped(lock, f"look up the engine of workgroup {name!r}")
+        try:
             profile = self._engine_profiles.get(name)
             if profile is not None:
                 return profile, True
-            raise_if_stopped(f"look up the engine of workgroup {name!r}")
             profile, cacheable = self._get_work_group_engine_profile(name)
             if cacheable:
                 self._engine_profiles[name] = profile
+        finally:
+            lock.release()
         return profile, cacheable
 
     def _get_view_text(

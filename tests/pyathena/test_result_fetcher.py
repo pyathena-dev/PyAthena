@@ -1076,9 +1076,9 @@ async def test_aio_cursor_reads_get_query_result_stream(cursor_class, result_fet
 async def test_aio_cursor_cancelled_while_opening_the_stream(throttled):
     """GH-1679: a cancellation stops the retries of the first GetQueryResultStream request.
 
-    The result set, which never reaches the cursor, is closed with the response that
-    the request returns after the cancellation. Without the stop, the retries would
-    wait at least EVENT_TIMEOUT seconds before the next attempt.
+    The result set, which never reaches the cursor, is closed once the request ends,
+    with the response that it returns after the cancellation. Without the stop, the
+    retries would wait at least EVENT_TIMEOUT seconds before the next attempt.
     """
     executor = ThreadPoolExecutor()
     asyncio.get_running_loop().set_default_executor(executor)
@@ -1100,18 +1100,29 @@ async def test_aio_cursor_cancelled_while_opening_the_stream(throttled):
             return answer(operation_name, parameters)
 
         conn.client._make_api_call.side_effect = blocking
+        # Whether the request had ended when each result set was closed.
+        closes = []
+        close = AthenaAioResultSet.close
+
+        def record_close(result_set):
+            closes.append(operation.release.is_set())
+            close(result_set)
+
         task = asyncio.create_task(
             cursor.execute("SELECT 1", result_fetcher="GetQueryResultStream")
         )
         try:
-            assert await asyncio.to_thread(operation.started.wait, EVENT_TIMEOUT)
-            task.cancel()
-            with pytest.raises(asyncio.CancelledError):
-                await task
+            with patch.object(AthenaAioResultSet, "close", record_close):
+                assert await asyncio.to_thread(operation.started.wait, EVENT_TIMEOUT)
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+                operation.release.set()
+                executor.shutdown(wait=True)
         finally:
             operation.release.set()
-        executor.shutdown(wait=True)
     assert operation.calls == 1
+    assert closes == [True]
     assert [body.closed for body in requests.bodies] == ([] if throttled else [True])
 
 

@@ -225,32 +225,40 @@ def retried(operation, config, retry=s3_retry.retry_api_call):
     return request
 
 
-def watch_engine_lookup(connection, work_group):
-    """Signal when a lookup of a workgroup's engine waits for an earlier one.
+class WatchedLookupLock:
+    """The lock of a workgroup's engine lookup, which tells when a later lookup waits.
 
-    Replaces the lock of the workgroup's lookup, which an earlier lookup holds,
-    with one that sets an event before it takes the lock.
+    Replaces the lock of the workgroup's lookup, which an earlier lookup holds.
 
-    Args:
-        connection: The connection, whose lookup of the workgroup has started.
-        work_group: The workgroup name.
-
-    Returns:
-        The event, set when a later lookup of the workgroup starts waiting.
+    Attributes:
+        waiting: Set when a later lookup starts waiting for the lock.
+        stopped: Set by the test once the waiting lookup has been stopped.
+        gave_up: Set when a wait for the lock ends without it after ``stopped``,
+            after which a stopped lookup gives up.
     """
-    lock = connection._engine_profile_locks[work_group]
-    waiting = threading.Event()
 
-    class _WatchedLock:
-        def __enter__(self):
-            waiting.set()
-            return lock.__enter__()
+    def __init__(self, connection, work_group):
+        """Replace the lock of a workgroup's lookup.
 
-        def __exit__(self, *exc_info):
-            return lock.__exit__(*exc_info)
+        Args:
+            connection: The connection, whose lookup of the workgroup has started.
+            work_group: The workgroup name.
+        """
+        self._lock = connection._engine_profile_locks[work_group]
+        self.waiting = threading.Event()
+        self.stopped = threading.Event()
+        self.gave_up = threading.Event()
+        connection._engine_profile_locks[work_group] = self
 
-    connection._engine_profile_locks[work_group] = _WatchedLock()
-    return waiting
+    def acquire(self, blocking=True, timeout=-1):
+        self.waiting.set()
+        acquired = self._lock.acquire(blocking, timeout)
+        if not acquired and self.stopped.is_set():
+            self.gave_up.set()
+        return acquired
+
+    def release(self):
+        self._lock.release()
 
 
 class StoppingOperation:

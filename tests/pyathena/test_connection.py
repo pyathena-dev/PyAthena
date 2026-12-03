@@ -56,17 +56,17 @@ from pyathena.spark.async_cursor import AsyncSparkCursor
 from pyathena.spark.common import SparkBaseCursor
 from pyathena.spark.cursor import SparkCursor
 from pyathena.stream.converter import StreamConverter
-from pyathena.util import RetryConfig
+from pyathena.util import RetryConfig, stop_retries_on
 from tests.pyathena.util import (
     EVENT_TIMEOUT,
     RawBody,
     STSResponder,
+    WatchedLookupLock,
     answered_requests,
     csv_result_responses,
     placeholder_connection,
     record_client_arguments,
     signing_access_key,
-    watch_engine_lookup,
 )
 
 # Cursors whose arraysize is the GetQueryResults page size, capped at 1000.
@@ -895,6 +895,19 @@ class TestEngineResolution:
         assert calls == (["wg"] if cached else ["wg", "wg"])
         assert "engine_version" in caplog.text
 
+    def test_stopped_lookup_sends_its_first_attempt(self):
+        # GH-1679: a stop scope stops the retries of a lookup that does not wait for
+        # another, not its first attempt.
+        conn = placeholder_connection(work_group="wg")
+        stop = threading.Event()
+        stop.set()
+        with Stubber(conn.client) as stubber, stop_retries_on(stop):
+            stubber.add_response(
+                "get_work_group", _work_group_response(ATHENA_DUCKDB), {"WorkGroup": "wg"}
+            )
+            assert conn._resolve_engine_profile() is ENGINE_DUCKDB
+            stubber.assert_no_pending_responses()
+
     def test_lookup_waits_only_for_the_same_work_group(self):
         # GH-1679: a lookup of another workgroup does not wait for a slow one, and
         # a lookup of the same workgroup waits for it and sends no request.
@@ -917,9 +930,9 @@ class TestEngineResolution:
             try:
                 first = executor.submit(conn._resolve_engine_profile, "slow")
                 assert started.wait(EVENT_TIMEOUT)
-                waiting = watch_engine_lookup(conn, "slow")
+                lock = WatchedLookupLock(conn, "slow")
                 second = executor.submit(conn._resolve_engine_profile, "slow")
-                assert waiting.wait(EVENT_TIMEOUT)
+                assert lock.waiting.wait(EVENT_TIMEOUT)
                 other = executor.submit(conn._resolve_engine_profile, "other")
                 assert other.result(EVENT_TIMEOUT) is ENGINE_DUCKDB
                 assert not second.done()
