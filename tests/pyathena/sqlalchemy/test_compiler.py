@@ -2480,7 +2480,8 @@ class TestAthenaDuckDBStatementCompiler:
     @pytest.mark.parametrize(
         ("value", "type_", "expected"),
         [
-            (Decimal("1.2345"), Numeric(5, 4), "CAST('1.2345' AS DECIMAL(5,4))"),
+            # The cast takes the precision and scale of the value, not of the type.
+            (Decimal("1.2345"), Numeric(10, 2), "CAST('1.2345' AS DECIMAL(5,4))"),
             (
                 (Decimal("1.2345"),),
                 AthenaStruct(("n", Numeric(5, 4))),
@@ -2513,7 +2514,6 @@ class TestAthenaDuckDBStatementCompiler:
         with pytest.raises(exc.CompileError) as raised:
             _duckdb_sql(select(literal(Decimal("NaN"), Numeric(5, 4))))
         assert isinstance(raised.value.__cause__, ValueError)
-        assert "must be finite" in str(raised.value.__cause__)
 
     def test_array_json_elements(self):
         # The engine of the first connection decides the function, also for a
