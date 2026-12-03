@@ -289,6 +289,16 @@ class _NestedDecoratedDateTime(types.TypeDecorator):
     cache_ok = True
 
 
+class _DialectScaleZeroNumeric(types.TypeDecorator):
+    """A NUMERIC(10, 2) whose Athena implementation is NUMERIC(10, 0)."""
+
+    impl = Numeric(10, 2)
+    cache_ok = True
+
+    def load_dialect_impl(self, dialect):
+        return dialect.type_descriptor(Numeric(10, 0))
+
+
 class _DialectNumericFloat(types.TypeDecorator):
     """A FLOAT whose Athena implementation is a scale-0 NUMERIC."""
 
@@ -2457,13 +2467,47 @@ class TestAthenaDuckDBStatementCompiler:
     @pytest.mark.parametrize("decorated_side", ["left", "right"])
     def test_decimal_division_reads_type_decorators(self, decorated_side):
         # A TypeDecorator divides as its impl type, on either side, so the quotient
-        # is cast to the decimal type that Athena engine version 3 gives it.
+        # is cast with the scale that Athena engine version 3 gives it.
         decimal = Numeric(10, 2)
         wrapped = decorated(decimal)
         left, right = (wrapped, Integer()) if decorated_side == "left" else (Integer(), wrapped)
         assert _duckdb_sql(column("a", left) / column("b", right)) == (
-            "CAST(a / b AS DECIMAL(12, 2))"
+            "CAST(a / b AS DECIMAL(38, 2))"
         )
+
+    @pytest.mark.parametrize(
+        ("left", "right"),
+        [
+            # The scale of Athena engine version 3 is the larger scale of the two;
+            # SQLAlchemy types the quotient as the right operand.
+            (Numeric(10, 2), Numeric(10, 0)),
+            (Numeric(10, 0), Numeric(10, 2)),
+            # The Athena variant of a with_variant() type gives its scale.
+            (Numeric(10, 0).with_variant(Numeric(10, 2), "awsathena"), Numeric(10, 0)),
+            # An operand of another type has no scale.
+            (Numeric(10, 2), None),
+        ],
+        ids=["larger_dividend_scale", "larger_divisor_scale", "variant", "untyped_divisor"],
+    )
+    def test_decimal_quotient_scale(self, left, right):
+        assert _duckdb_sql(column("a", left) / column("b", right)) == (
+            "CAST(a / b AS DECIMAL(38, 2))"
+        )
+
+    def test_decimal_quotient_reads_type_decorator_impls(self):
+        # The operands divide as the declared impl, Numeric(10, 2), so the quotient
+        # takes its scale from it too, not from load_dialect_impl().
+        operand = _DialectScaleZeroNumeric()
+        assert _duckdb_sql(literal_column("1.00", operand) / literal_column("4.00", operand)) == (
+            "CAST(CAST(1.00 AS DECIMAL(38, 2)) / CAST(4.00 AS DECIMAL(38, 2)) AS DECIMAL(38, 2))"
+        )
+
+    def test_interval_quotient_is_not_cast(self):
+        # SQLAlchemy types an INTERVAL divided by a number as an INTERVAL.
+        quotient = literal_column("INTERVAL '6 hours'", types.Interval()) / column(
+            "n", Numeric(4, 0)
+        )
+        assert _duckdb_sql(quotient) == "INTERVAL '6 hours' / n"
 
     def test_floor_division_resolves_variants(self):
         # DuckDB's // divides DOUBLE values without flooring them.
