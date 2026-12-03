@@ -20,6 +20,7 @@ from pyathena.formatter import (
     date_literal,
     decimal_literal,
     double_literal,
+    duckdb_interval_literal,
     hive_partition_value,
     hive_quoted_identifier,
     hive_string_literal,
@@ -766,6 +767,7 @@ class TestDuckDBParameterFormatter:
             (float("nan"), "CAST('nan' AS DOUBLE)"),
             (float("-inf"), "CAST('-inf' AS DOUBLE)"),
             ([1e-10, Decimal("1.5"), "a"], "(1e-10, CAST('1.5' AS DECIMAL(2,1)), 'a')"),
+            (timedelta(hours=-2), "INTERVAL '-0 days -02:00:00.000000'"),
         ],
     )
     def test_format(self, value, expected):
@@ -945,6 +947,21 @@ def test_temporal_and_double_literals(function, args, kwargs, expected):
 )
 def test_interval_literal(value, expected):
     assert interval_literal(value) == expected
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        (timedelta(days=1, hours=2, microseconds=3), "INTERVAL '1 day 02:00:00.000003'"),
+        (timedelta(days=40), "INTERVAL '40 days 00:00:00.000000'"),
+        # The sign applies to both parts, not only to Python's negative days.
+        (-timedelta(days=1, hours=2), "INTERVAL '-1 day -02:00:00.000000'"),
+        (-timedelta(microseconds=1), "INTERVAL '-0 days -00:00:00.000001'"),
+        (timedelta(0), "INTERVAL '0 days 00:00:00.000000'"),
+    ],
+)
+def test_duckdb_interval_literal(value, expected):
+    assert duckdb_interval_literal(value) == expected
 
 
 class _DisplayDecimal(Decimal):
