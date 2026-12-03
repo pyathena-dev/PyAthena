@@ -66,9 +66,12 @@ class AthenaNumeric(types.Numeric):  # type: ignore[type-arg]
     def literal_processor(self, dialect: Dialect) -> _LiteralProcessorType[Any]:
         """Return a processor that renders a value as an Athena literal.
 
-        A ``Decimal`` renders as a DECIMAL literal with ``decimal_literal()``, a
-        float as a DOUBLE with ``double_literal()``, and other values, such as
-        an ``int``, with the literal processor of SQLAlchemy's ``Numeric``.
+        A ``Decimal`` renders as a DECIMAL literal of the dialect's engine:
+        ``decimal_literal()`` on Athena engine version 3 and
+        ``duckdb_decimal_literal()`` on Athena DuckDB, read when the value is
+        rendered, since the first connection decides the engine. A float renders
+        as a DOUBLE with ``double_literal()``, and other values, such as an
+        ``int``, with the literal processor of SQLAlchemy's ``Numeric``.
 
         Args:
             dialect: The dialect rendering the value.
@@ -80,7 +83,9 @@ class AthenaNumeric(types.Numeric):  # type: ignore[type-arg]
 
         def process(value: Any) -> str:
             if isinstance(value, Decimal):
-                return decimal_literal(value)
+                syntax = getattr(dialect, "_engine_syntax", None)
+                render = decimal_literal if syntax is None else syntax.decimal_literal
+                return render(value)
             if isinstance(value, float):
                 return double_literal(value)
             return fallback(value)

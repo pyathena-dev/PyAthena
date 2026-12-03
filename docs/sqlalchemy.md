@@ -681,6 +681,7 @@ A catalog that Glue does not hold raises `NotImplementedError`, a table that is 
 The dialect compiles the ARRAY operations, quantifiers, and division for DuckDB; SQL for Athena engine version 3 is unchanged.
 
 - **`any_()` and `all_()`** accept only `=`, `<>`, `<`, `<=`, `>`, and `>=`; another operator, such as `LIKE`, raises `CompileError`. A NULL array gives NULL, and an empty one false for `ANY` and true for `ALL`, as on Athena engine version 3. The array expression appears twice in the SQL, for the NULL check, so use deterministic expressions, as for slices.
+- **Inline `Decimal` values** of a fixed-point type are cast to their own precision and scale, such as `CAST('1.2345' AS DECIMAL(5,4))`, since Athena DuckDB reads `DECIMAL '1.2345'` as `DECIMAL(18,3)` ([Fixed-point types](#fixed-point-types)).
 - **Division.** `//` of two integers truncates toward zero, as the integer `/` of Athena engine version 3 does. A `Numeric` quotient is a `Decimal` of the type that version 3 gives it, `DECIMAL(min(38, p + s), s)`, but Athena DuckDB computes it as a `DOUBLE`, so it can differ from version 3 beyond about 15 significant digits and in rounding: the quotient of the `Numeric(10, 2)` values 0.29 and 2 is 0.15 on version 3 and 0.14 on Athena DuckDB. A floor division of decimals rounds the quotient to the larger scale of its operands before `FLOOR`, or takes `FLOOR` first when both scales are 0, so `3 // 2` in `DECIMAL(2, 0)` is 2 on version 3 and 1 on Athena DuckDB. `Float` and `Double` operands divide as `DOUBLE`.
 - **`filter()`** passes the lambda text through to the SQL, so write it in DuckDB's syntax, `lambda x: x > 1`; Athena DuckDB rejects `x -> x > 1`.
 - **`func.cardinality()`** returns `UBIGINT` on Athena DuckDB, and subtracting from it fails when the result is negative, as in `cardinality([1]) - 3`. `func.len()` returns `BIGINT`.
@@ -1019,13 +1020,16 @@ Use `Double` for 64-bit values.
 A value of a floating-point type rendered inline, as with `literal_binds`, `literal_execute`, or in an ARRAY literal, is written with Python's `repr()` for a `float`, which Athena reads as the same `DOUBLE` value, and as `nan()`, `infinity()`, and `-infinity()` for NaN and infinity, also of a `Decimal` or a NumPy value.
 A value that is not a real number, such as a string, is written by SQLAlchemy's `Float`, which writes a numeric string such as `"1.250"` as is and rejects a value for which `decimal.Decimal(value)` raises, such as `"1 OR 1=1"`.
 
+(fixed-point-types)=
+
 ## Fixed-point types
 
 The dialect adapts `Numeric`, `NUMERIC`, and `DECIMAL` to `AthenaNumeric`.
 A `Decimal` of a fixed-point type rendered inline, as with `literal_binds`, `literal_execute`, or in an ARRAY literal, is written with `decimal_literal()`: a DECIMAL literal with the value's own scale and no exponent, such as `DECIMAL '5.520'` for `Decimal("5.520")` and `DECIMAL '1000'` for `Decimal("1E+3")`.
+On Athena DuckDB, which reads `DECIMAL '...'` as `DECIMAL(18,3)` and so would round `1.2345` to `1.235`, it is written with `duckdb_decimal_literal()` instead, as a cast to the value's own precision and scale, such as `CAST('1.2345' AS DECIMAL(5,4))`, as a bound `Decimal` is, and the dialect rejects a NaN or infinite `Decimal`.
 Athena rejects a DECIMAL literal whose precision or scale is above 38, such as the one for `Decimal("1E-39")`, with scale 39, and a NaN or infinity, such as `DECIMAL 'NaN'` or `DECIMAL '-Infinity'`.
 A `float` is written as for a floating-point type, and other values, such as an `int` or a numeric string, as SQLAlchemy's `Numeric` writes them; it rejects a value for which `decimal.Decimal(value)` raises, such as `"1 OR 1=1"` or a NumPy integer.
-SQLAlchemy raises such a rejection as `CompileError` when the statement is compiled, and, for a `literal_execute` parameter, as a `StatementError` whose `orig` is the `CompileError` when the statement is executed.
+SQLAlchemy raises a rejection of the dialect, also of a NaN or infinite `Decimal` on Athena DuckDB, as `CompileError` when the statement is compiled, and, for a `literal_execute` parameter, as a `StatementError` whose `orig` is the `CompileError` when the statement is executed.
 
 A subclass of `Numeric` other than a floating-point type is adapted to `AthenaNumeric` too, so its own processors, such as `literal_processor()` and `result_processor()`, are not used.
 To change how a value is processed, subclass `AthenaNumeric`, or use a `TypeDecorator` with a `Numeric` implementation.

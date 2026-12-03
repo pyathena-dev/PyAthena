@@ -653,6 +653,33 @@ def decimal_literal(value: Decimal) -> str:
     return f"DECIMAL '{Decimal.__format__(value, 'f')}'"
 
 
+def duckdb_decimal_literal(value: Decimal) -> str:
+    """Render a finite Decimal as an Athena DuckDB DECIMAL literal.
+
+    DuckDB reads ``DECIMAL '...'`` as ``DECIMAL(18,3)``, which rounds a value
+    with more fractional digits, so the literal casts the text to the precision
+    and scale of the value.
+
+    Args:
+        value: The Decimal to render, which may be a subclass.
+
+    Returns:
+        ``CAST('<value>' AS DECIMAL(<precision>,<scale>))`` with the value in
+        fixed-point notation, such as ``CAST('1.2345' AS DECIMAL(5,4))``. The
+        value is read directly, so ``__format__`` of a subclass does not apply.
+
+    Raises:
+        ValueError: If the value is NaN or infinite, which a DECIMAL cannot hold.
+    """
+    if not value.is_finite():
+        raise ValueError(f"A DECIMAL value must be finite: {value}")
+    text = Decimal.__format__(value, "f")
+    integer, _, fraction = text.lstrip("-").partition(".")
+    scale = len(fraction)
+    precision = max(len(integer.lstrip("0")) + scale, 1)
+    return f"CAST('{text}' AS DECIMAL({precision},{scale}))"
+
+
 def _format_decimal(formatter: Formatter, escaper: Callable[[str], str], val: Any) -> Any:
     return decimal_literal(val)
 
@@ -798,15 +825,9 @@ def _format_duckdb_seq(formatter: Formatter, escaper: Callable[[str], str], val:
 def _format_duckdb_decimal(
     formatter: Formatter, escaper: Callable[[str], str], val: Decimal
 ) -> str:
-    # DuckDB reads DECIMAL '...' as DECIMAL(18,3), which rounds the value, so
-    # the type is spelled out with the precision and scale of the value.
     if not val.is_finite():
         raise ProgrammingError(f"A DECIMAL parameter must be finite: {val}")
-    text = f"{val:f}"
-    integer, _, fraction = text.lstrip("-").partition(".")
-    scale = len(fraction)
-    precision = max(len(integer.lstrip("0")) + scale, 1)
-    return f"CAST('{text}' AS DECIMAL({precision},{scale}))"
+    return duckdb_decimal_literal(val)
 
 
 def _format_duckdb_datetime(

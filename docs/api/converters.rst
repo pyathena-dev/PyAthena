@@ -97,6 +97,8 @@ SQL Literals
 
 These functions render a Python value as an Athena SQL literal, or, for NaN and infinity in
 ``double_literal``, as an expression such as ``nan()`` or ``-infinity()``.
+``duckdb_decimal_literal`` renders a ``Decimal`` for Athena DuckDB, which reads the literal of
+``decimal_literal`` as ``DECIMAL(18,3)``.
 ``hive_quoted_identifier`` renders a name as a quoted identifier, and ``hive_partition_value`` a
 partition value of ``ALTER TABLE ... ADD PARTITION``.
 The string literal, identifier, and partition value functions do not double ``%``.
@@ -118,6 +120,8 @@ The string literal, identifier, and partition value functions do not double ``%`
 .. autofunction:: pyathena.formatter.double_literal
 
 .. autofunction:: pyathena.formatter.decimal_literal
+
+.. autofunction:: pyathena.formatter.duckdb_decimal_literal
 
 .. autofunction:: pyathena.formatter.varbinary_literal
 

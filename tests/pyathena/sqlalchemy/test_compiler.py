@@ -2477,6 +2477,44 @@ class TestAthenaDuckDBStatementCompiler:
         with pytest.raises(exc.CompileError):
             _duckdb_sql(tags.any("a%", operator=operators.like_op))
 
+    @pytest.mark.parametrize(
+        ("value", "type_", "expected"),
+        [
+            # The cast takes the precision and scale of the value, not of the type.
+            (Decimal("1.2345"), Numeric(10, 2), "CAST('1.2345' AS DECIMAL(5,4))"),
+            (
+                (Decimal("1.2345"),),
+                AthenaStruct(("n", Numeric(5, 4))),
+                "CAST(ROW(CAST('1.2345' AS DECIMAL(5,4))) AS STRUCT(n DECIMAL(5, 4)))",
+            ),
+            (
+                [Decimal("1.2345")],
+                AthenaArray(Numeric(5, 4)),
+                "CAST(ARRAY[CAST('1.2345' AS DECIMAL(5,4))] AS DECIMAL(5, 4)[])",
+            ),
+        ],
+        ids=["scalar", "row_field", "array_element"],
+    )
+    def test_inline_decimal_keeps_its_scale(self, value, type_, expected):
+        # DuckDB reads DECIMAL '1.2345' as DECIMAL(18,3), which rounds it to 1.235.
+        assert expected in _duckdb_sql(select(literal(value, type_)))
+
+    def test_inline_decimal_follows_the_connected_engine(self):
+        # An engine without engine_version renders for version 3 until its first
+        # connection reports Athena DuckDB.
+        engine, _ = recording_engine(engine_profile=ENGINE_DUCKDB)
+        statement = select(literal(Decimal("1.2345"), Numeric(5, 4)))
+        compile_kwargs = {"literal_binds": True}
+        assert "DECIMAL '1.2345'" in str(statement.compile(engine, compile_kwargs=compile_kwargs))
+        with engine.connect() as connection:
+            sql = str(statement.compile(connection, compile_kwargs=compile_kwargs))
+        assert "CAST('1.2345' AS DECIMAL(5,4))" in sql
+
+    def test_inline_decimal_must_be_finite(self):
+        with pytest.raises(exc.CompileError) as raised:
+            _duckdb_sql(select(literal(Decimal("NaN"), Numeric(5, 4))))
+        assert isinstance(raised.value.__cause__, ValueError)
+
     def test_array_json_elements(self):
         # The engine of the first connection decides the function, also for a
         # statement compiled before it.
