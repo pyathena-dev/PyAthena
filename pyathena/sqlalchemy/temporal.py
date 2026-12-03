@@ -404,7 +404,7 @@ def _months_message(value: Any) -> str:
     """
     return (
         f"The interval {value!r} has months or years, which a timedelta cannot hold; "
-        "read it as text, such as with type_coerce(expression, String())"
+        "read it as text, such as with cast(expression, String())"
     )
 
 
