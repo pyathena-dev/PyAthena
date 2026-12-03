@@ -2562,6 +2562,50 @@ class TestAthenaDuckDBStatementCompiler:
         )
         assert f"AS DECIMAL(38, {scale}))" in sql
 
+    @pytest.mark.parametrize(
+        ("quotient", "expected"),
+        [
+            (
+                column("a", Numeric(4, 2)) // column("b", Numeric(4, 2)),
+                "FLOOR(CAST(a / b AS DECIMAL(38, 2)))",
+            ),
+            (
+                column("a", Numeric(2, 0)) // column("b", Numeric(2, 0)),
+                "CAST(FLOOR(a / b) AS DECIMAL(38, 0))",
+            ),
+        ],
+        ids=["scale", "no_scale"],
+    )
+    def test_decimal_floor_division(self, quotient, expected):
+        # FLOOR of the DOUBLE quotient can be one too low, so a quotient with a
+        # scale is rounded to it first.
+        assert _duckdb_sql(quotient) == expected
+
+    @pytest.mark.parametrize(
+        ("quotient", "scale"),
+        [
+            # Both operands are typed Numeric(), with scale 0, but the values have
+            # scale 1 and 2, so the quotient is rounded to it before FLOOR, as on
+            # Athena engine version 3: 2.9 // 3 is 1 and 0.29 // 0.01 is 29.
+            (literal(Decimal("2.9")) // literal(Decimal("3")), 1),
+            (literal(Decimal("0.29")) // literal(Decimal("0.01")), 2),
+            (literal(Decimal("3")) // literal(Decimal("2")), 0),
+        ],
+        ids=["scale_1", "scale_2", "no_scale"],
+    )
+    def test_bound_decimal_floor_division(self, quotient, scale):
+        engine, calls = recording_engine(engine_profile=ENGINE_DUCKDB)
+        with engine.connect() as connection:
+            connection.execute(select(quotient))
+            sql = str(select(quotient).compile(connection, compile_kwargs={"literal_binds": True}))
+        ((_, operation, parameters),) = calls
+        assert f"CASE WHEN {scale} = 0 THEN" in DuckDBParameterFormatter().format(
+            operation, parameters
+        )
+        # With literal_binds, the form of the scale is written alone.
+        assert "CASE" not in sql
+        assert (f"AS DECIMAL(38, {scale})))" if scale else "AS DECIMAL(38, 0))") in sql
+
     def test_postcompile_quotient_keeps_the_scale_of_its_literal(self):
         # render_postcompile writes the literal_execute value into the SQL, and
         # the parameters keep the scale it was written with.
