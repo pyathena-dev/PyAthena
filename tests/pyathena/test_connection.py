@@ -66,6 +66,7 @@ from tests.pyathena.util import (
     placeholder_connection,
     record_client_arguments,
     signing_access_key,
+    watch_engine_lookup,
 )
 
 # Cursors whose arraysize is the GetQueryResults page size, capped at 1000.
@@ -893,6 +894,40 @@ class TestEngineResolution:
             stubber.assert_no_pending_responses()
         assert calls == (["wg"] if cached else ["wg", "wg"])
         assert "engine_version" in caplog.text
+
+    def test_lookup_waits_only_for_the_same_work_group(self):
+        # GH-1679: a lookup of another workgroup does not wait for a slow one, and
+        # a lookup of the same workgroup waits for it and sends no request.
+        conn = placeholder_connection()
+        started = threading.Event()
+        release = threading.Event()
+        calls = []
+
+        def answer(operation, parameters):
+            calls.append(parameters["WorkGroup"])
+            if parameters["WorkGroup"] == "slow":
+                started.set()
+                assert release.wait(EVENT_TIMEOUT)
+            return _work_group_response(ATHENA_DUCKDB)
+
+        with (
+            patch.object(conn.client, "_make_api_call", side_effect=answer),
+            ThreadPoolExecutor(3) as executor,
+        ):
+            try:
+                first = executor.submit(conn._resolve_engine_profile, "slow")
+                assert started.wait(EVENT_TIMEOUT)
+                waiting = watch_engine_lookup(conn, "slow")
+                second = executor.submit(conn._resolve_engine_profile, "slow")
+                assert waiting.wait(EVENT_TIMEOUT)
+                other = executor.submit(conn._resolve_engine_profile, "other")
+                assert other.result(EVENT_TIMEOUT) is ENGINE_DUCKDB
+                assert not second.done()
+            finally:
+                release.set()
+            assert first.result(EVENT_TIMEOUT) is ENGINE_DUCKDB
+            assert second.result(EVENT_TIMEOUT) is ENGINE_DUCKDB
+        assert calls == ["slow", "other"]
 
     @pytest.mark.parametrize(
         ("kwargs", "lookup", "expected"),

@@ -166,7 +166,7 @@ async with await aio_connect(s3_staging_dir="s3://YOUR_S3_BUCKET/path/to/",
             print(f"Query timed out: {cursor.query_id}")
 ```
 
-Cancelling a task also stops the retries of the Athena API requests that the asyncio cursors make in a thread for it, such as the status polling of `execute()` and the page requests of `AioCursor`.
+Cancelling a task also stops the retries of the Athena API requests that the asyncio cursors make in a thread for it, such as the status polling of `execute()`, the `GetWorkGroup` request that looks up the engine of the workgroup ({ref}`duckdb-engine-selection`), and the page and result stream requests of `AioCursor`.
 No further attempt is made, and the wait before the next attempt ends.
 A request that has already been sent still runs to its end in its thread.
 The requests that stop a query or a calculation and the request that terminates a Spark session keep their retries.

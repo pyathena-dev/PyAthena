@@ -2,6 +2,7 @@ import asyncio
 import logging
 import threading
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from decimal import Decimal
 from unittest.mock import AsyncMock, MagicMock
@@ -25,9 +26,12 @@ from pyathena.aio.sqlalchemy.base import (
 )
 from pyathena.error import DatabaseError
 from pyathena.sqlalchemy.types import AthenaArray
+from pyathena.util import RetryConfig
 from tests import ENV
 from tests.pyathena.util import (
     DIALECT_EXECUTE_STATEMENTS,
+    EVENT_TIMEOUT,
+    ThrottledOperation,
     answered_requests,
     binary_columns,
     requires_duckdb,
@@ -149,6 +153,38 @@ class TestAthenaAioDialect:
         assert text_ == "SELECT 1 AS x"
         assert len(threads) == 1
         assert threads[0] != threading.get_ident()
+
+    async def test_adapted_connection_engine_lookup_cancelled_stops_retries(self):
+        """GH-1679: a cancellation stops the retries of the GetWorkGroup request.
+
+        Without the stop, the retries would wait at least EVENT_TIMEOUT seconds
+        before the next attempt.
+        """
+        executor = ThreadPoolExecutor()
+        asyncio.get_running_loop().set_default_executor(executor)
+        conn = AioConnection(
+            region_name="us-west-2",
+            s3_staging_dir="s3://bucket/path/",
+            aws_access_key_id="access_key",
+            aws_secret_access_key="secret_key",
+            retry_config=RetryConfig(attempt=2, multiplier=EVENT_TIMEOUT),
+        )
+        operation = ThrottledOperation(block=True, operation_name="GetWorkGroup")
+        conn.client._make_api_call = MagicMock(side_effect=operation)
+        adapted = AthenaAioAdaptedConnection(MagicMock(), conn)
+        try:
+            task = asyncio.create_task(greenlet_spawn(adapted._lookup_engine_profile, "wg"))
+            try:
+                assert await asyncio.to_thread(operation.started.wait, EVENT_TIMEOUT)
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+            finally:
+                operation.release.set()
+            executor.shutdown(wait=True)
+        finally:
+            conn.close()
+        assert operation.calls == 1
 
     @pytest.mark.parametrize(
         ("statement", "parameters", "options", "expected"), DIALECT_EXECUTE_STATEMENTS

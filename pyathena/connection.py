@@ -42,6 +42,7 @@ from pyathena.util import (
     RetryConfig,
     _get_error_code,
     accepts_keyword,
+    raise_if_stopped,
     retry_api_call,
     warn_deprecated,
 )
@@ -434,6 +435,9 @@ class Connection(Generic[ConnectionCursor]):
         # The engine profile of each workgroup that _resolve_engine_profile()
         # looked up, keyed by workgroup name.
         self._engine_profiles: dict[str, EngineProfile] = {}
+        # The lock of each workgroup's lookup, so that a lookup waits only for
+        # that of the same workgroup, and the lock that guards this dict.
+        self._engine_profile_locks: dict[str, threading.Lock] = {}
         self._engine_profiles_lock = threading.Lock()
 
         if self.s3_staging_dir and not self.s3_staging_dir.endswith("/"):
@@ -519,6 +523,9 @@ class Connection(Generic[ConnectionCursor]):
 
         Returns:
             The engine profile.
+
+        Raises:
+            concurrent.futures.CancelledError: See ``_lookup_engine_profile()``.
         """
         profile, _ = self._lookup_engine_profile(work_group)
         return profile
@@ -530,12 +537,22 @@ class Connection(Generic[ConnectionCursor]):
         made it assume Athena engine version 3 for this call only, so that a
         later call may resolve another engine.
 
+        Concurrent lookups of a workgroup send one request at a time, and a
+        lookup that waited for another returns the profile that the other
+        cached; lookups of other workgroups do not wait for it. A lookup in a
+        :func:`~pyathena.util.stop_retries_on` scope whose event is set while it
+        waits sends no request.
+
         Args:
             work_group: The workgroup of the query; the connection's workgroup,
                 or ``primary``, if None.
 
         Returns:
             The engine profile, and whether it is final.
+
+        Raises:
+            concurrent.futures.CancelledError: If the retries of the lookup were
+                stopped before it could send its request.
         """
         if self.engine_version:
             return cast(EngineProfile, self._get_engine_profile(self.engine_version)), True
@@ -544,6 +561,12 @@ class Connection(Generic[ConnectionCursor]):
             profile = self._engine_profiles.get(name)
             if profile is not None:
                 return profile, True
+            lock = self._engine_profile_locks.setdefault(name, threading.Lock())
+        with lock:
+            profile = self._engine_profiles.get(name)
+            if profile is not None:
+                return profile, True
+            raise_if_stopped(f"look up the engine of workgroup {name!r}")
             profile, cacheable = self._get_work_group_engine_profile(name)
             if cacheable:
                 self._engine_profiles[name] = profile

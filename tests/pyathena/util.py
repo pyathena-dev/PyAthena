@@ -225,6 +225,34 @@ def retried(operation, config, retry=s3_retry.retry_api_call):
     return request
 
 
+def watch_engine_lookup(connection, work_group):
+    """Signal when a lookup of a workgroup's engine waits for an earlier one.
+
+    Replaces the lock of the workgroup's lookup, which an earlier lookup holds,
+    with one that sets an event before it takes the lock.
+
+    Args:
+        connection: The connection, whose lookup of the workgroup has started.
+        work_group: The workgroup name.
+
+    Returns:
+        The event, set when a later lookup of the workgroup starts waiting.
+    """
+    lock = connection._engine_profile_locks[work_group]
+    waiting = threading.Event()
+
+    class _WatchedLock:
+        def __enter__(self):
+            waiting.set()
+            return lock.__enter__()
+
+        def __exit__(self, *exc_info):
+            return lock.__exit__(*exc_info)
+
+    connection._engine_profile_locks[work_group] = _WatchedLock()
+    return waiting
+
+
 class StoppingOperation:
     """A stubbed AWS API operation that always throttles and stops its retries.
 

@@ -5,8 +5,10 @@
 #
 # SPDX-License-Identifier: MIT
 
+import asyncio
 import io
 import logging
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import replace
 from datetime import UTC, datetime
@@ -48,6 +50,7 @@ from pyathena.util import RetryConfig
 from tests.pyathena.util import (
     EVENT_TIMEOUT,
     FAILED_EXECUTION_RESPONSES,
+    ThrottledOperation,
     answered_result_stream,
     succeeded_query_execution_data,
 )
@@ -1067,6 +1070,50 @@ async def test_aio_cursor_reads_get_query_result_stream(cursor_class, result_fet
         values = await cursor.fetchall()
     assert _row_source(requests) == "GetQueryResultStream"
     assert values == [(1,), (2,)]
+
+
+@pytest.mark.parametrize("throttled", [True, False], ids=["throttled", "answered"])
+async def test_aio_cursor_cancelled_while_opening_the_stream(throttled):
+    """GH-1679: a cancellation stops the retries of the first GetQueryResultStream request.
+
+    The result set, which never reaches the cursor, is closed with the response that
+    the request returns after the cancellation. Without the stop, the retries would
+    wait at least EVENT_TIMEOUT seconds before the next attempt.
+    """
+    executor = ThreadPoolExecutor()
+    asyncio.get_running_loop().set_default_executor(executor)
+    conn = _connection(
+        AioConnection,
+        engine_version=ATHENA_DUCKDB,
+        retry_config=RetryConfig(attempt=2, multiplier=EVENT_TIMEOUT),
+    )
+    cursor = conn.cursor(AioCursor)
+    operation = ThrottledOperation(
+        block=True, failures=1 if throttled else 0, operation_name="GetQueryResultStream"
+    )
+    with _answered(conn, None, engine_version=ATHENA_DUCKDB) as requests:
+        answer = conn.client._make_api_call.side_effect
+
+        def blocking(operation_name, parameters):
+            if operation_name == "GetQueryResultStream":
+                operation()
+            return answer(operation_name, parameters)
+
+        conn.client._make_api_call.side_effect = blocking
+        task = asyncio.create_task(
+            cursor.execute("SELECT 1", result_fetcher="GetQueryResultStream")
+        )
+        try:
+            assert await asyncio.to_thread(operation.started.wait, EVENT_TIMEOUT)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        finally:
+            operation.release.set()
+        executor.shutdown(wait=True)
+    assert operation.calls == 1
+    assert cursor.result_set is None
+    assert [body.closed for body in requests.bodies] == ([] if throttled else [True])
 
 
 @pytest.mark.parametrize(

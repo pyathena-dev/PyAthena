@@ -32,6 +32,7 @@ from tests.pyathena.util import (
     succeeded_query_execution_data,
     throttle_metadata_api,
     wait_until,
+    watch_engine_lookup,
 )
 
 
@@ -395,6 +396,35 @@ class TestAioCursor:
         executor.shutdown(wait=True)
         assert operation.calls == 1
         cancel.assert_not_awaited()
+
+    async def test_execute_cancelled_while_engine_lookup_is_retried(self):
+        """GH-1679: a cancellation stops the retries of GetWorkGroup (no AWS).
+
+        Another execution on the workgroup, waiting for that lookup when it is
+        cancelled, sends no request. Without the stop, the retries would wait at
+        least EVENT_TIMEOUT seconds before the next attempt.
+        """
+        executor = ThreadPoolExecutor()
+        asyncio.get_running_loop().set_default_executor(executor)
+        conn = placeholder_connection(
+            AioConnection, retry_config=RetryConfig(attempt=2, multiplier=EVENT_TIMEOUT)
+        )
+        operation = ThrottledOperation(block=True, operation_name="GetWorkGroup")
+        conn.client._make_api_call = MagicMock(side_effect=operation)
+        first = asyncio.create_task(conn.cursor().execute("SELECT 1", work_group="wg"))
+        try:
+            assert await asyncio.to_thread(operation.started.wait, EVENT_TIMEOUT)
+            waiting = watch_engine_lookup(conn, "wg")
+            second = asyncio.create_task(conn.cursor().execute("SELECT 1", work_group="wg"))
+            assert await asyncio.to_thread(waiting.wait, EVENT_TIMEOUT)
+            for task in (first, second):
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+        finally:
+            operation.release.set()
+        executor.shutdown(wait=True)
+        assert operation.calls == 1
 
     async def test_cancel_cancelled_while_retrying(self):
         """GH-1202: a cancellation does not stop the retries of StopQueryExecution (no AWS)."""

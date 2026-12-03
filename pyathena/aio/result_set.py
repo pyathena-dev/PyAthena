@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import logging
 import operator
 from typing import (
@@ -12,7 +11,7 @@ from typing import (
     cast,
 )
 
-from pyathena.aio.util import async_retry_api_call
+from pyathena.aio.util import async_retry_api_call, run_in_thread, run_in_thread_or_close
 from pyathena.converter import Converter
 from pyathena.error import OperationalError, ProgrammingError
 from pyathena.model import AthenaQueryExecution
@@ -174,7 +173,8 @@ class AthenaAioResultSet(AthenaResultSet):
         """Fetch the next page of rows, if any, into the buffer.
 
         Nothing is fetched when no page remains, as after ``close()``. The next
-        record batch of the result stream is read in a thread.
+        record batch of the result stream is read in a thread, and a
+        cancellation stops the retries of its requests.
 
         Raises:
             ProgrammingError: If the next page is requested and the query ID is
@@ -182,7 +182,7 @@ class AthenaAioResultSet(AthenaResultSet):
             OperationalError: If the request fails.
         """
         if self._result_fetcher == "GetQueryResultStream":
-            await asyncio.to_thread(self._fetch_stream_batch)
+            await run_in_thread(self._fetch_stream_batch)
             return
         if not self._next_token:
             return
@@ -194,7 +194,8 @@ class AthenaAioResultSet(AthenaResultSet):
         """Fetch the first page of rows along with the result metadata.
 
         With ``GetQueryResultStream``, the synchronous ``_pre_fetch()`` runs in a
-        thread.
+        thread. A cancellation stops the retries of its requests and closes the
+        result set, which never reaches the cursor, once ``_pre_fetch()`` ends.
 
         Raises:
             ProgrammingError: If the query ID is missing, the query has not
@@ -202,7 +203,7 @@ class AthenaAioResultSet(AthenaResultSet):
             OperationalError: If the request fails.
         """
         if self._result_fetcher == "GetQueryResultStream":
-            await asyncio.to_thread(self._pre_fetch)
+            await run_in_thread_or_close(self, self._pre_fetch)
             return
         response = await self._async_get_query_results(self._arraysize)
         self._process_metadata(response)

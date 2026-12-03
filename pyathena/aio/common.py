@@ -10,7 +10,12 @@ from typing import Any, NoReturn, TypeVar, cast
 
 from botocore.exceptions import BotoCoreError, ClientError
 
-from pyathena.aio.util import async_retry_api_call, close_in_thread, run_in_thread_or_close
+from pyathena.aio.util import (
+    async_retry_api_call,
+    close_in_thread,
+    run_in_thread,
+    run_in_thread_or_close,
+)
 from pyathena.common import BaseCursor, CursorIterator
 from pyathena.engine import ENGINE_VERSION_3, EngineProfile
 from pyathena.error import DatabaseError, OperationalError, ProgrammingError
@@ -39,7 +44,8 @@ class AioBaseCursor(BaseCursor):
     async def _async_resolve_engine_profile(self, work_group: str | None = None) -> EngineProfile:
         """Return the engine that a query of the cursor runs on, without blocking.
 
-        The lookup may send a ``GetWorkGroup`` request, so it runs in a thread.
+        The lookup may send a ``GetWorkGroup`` request, so it runs in a thread,
+        and a cancellation stops the retries of that request.
 
         Args:
             work_group: The workgroup given for the query; the cursor's if None.
@@ -47,7 +53,7 @@ class AioBaseCursor(BaseCursor):
         Returns:
             The engine profile.
         """
-        return await asyncio.to_thread(self._resolve_engine_profile, work_group)
+        return await run_in_thread(self._resolve_engine_profile, work_group)
 
     @override
     async def _resolve_query_engine(  # type: ignore[override]
