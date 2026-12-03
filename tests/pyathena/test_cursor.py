@@ -163,6 +163,7 @@ class TestCursor:
         client.assert_not_called()
 
     @pytest.mark.skipif(not ENV.managed_work_group, reason="No managed result workgroup")
+    @pytest.mark.usefixtures("aws_test_schema")
     def test_engine_version(self):
         # The managed result workgroup runs on version 3; the EngineVersion override
         # runs the query on DuckDB. The connection's result location from

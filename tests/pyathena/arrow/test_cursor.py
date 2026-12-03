@@ -863,7 +863,7 @@ class TestArrowCursor:
                 datetime(2024, 1, 2, 1, 4, 5, 123456, tzinfo=UTC)
             ]
 
-    @pytest.mark.skipif(not ENV.duckdb_work_group, reason="No Athena DuckDB workgroup")
+    @requires_duckdb
     def test_duckdb_null_hugeint(self):
         # HUGEINT and UHUGEINT are read as text; NULL stays NULL in the Arrow table.
         with (

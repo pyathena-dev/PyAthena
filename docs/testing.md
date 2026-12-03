@@ -118,9 +118,9 @@ If a change affects one of these features, configure and run its tests; a skip d
 
 The `aws_test_schema` session fixture uploads fixture data to S3, creates the Athena/Glue database, tables, and views, and removes them at the end of the session.
 It runs only when a selected test uses AWS.
-Such tests under `tests/pyathena/` carry the `aws` mark, which pytest adds from the fixtures that a test requests, so `-m aws` selects them and `-m "not aws"` leaves them out.
+Such tests under `tests/pyathena/` carry the `aws` mark, which pytest adds from the fixtures that a test requests, or from the `requires_duckdb` and `requires_duckdb_s3` marks of `tests/pyathena/util.py`, so `-m aws` selects them and `-m "not aws"` leaves them out.
 The SQLAlchemy compliance suites under `tests/sqlalchemy/` all use AWS and carry no mark.
-A test that reaches AWS without a cursor, engine, or filesystem fixture requests `aws_test_schema` with `@pytest.mark.usefixtures`.
+A test that reaches AWS without a cursor, engine, or filesystem fixture requests `aws_test_schema` with `@pytest.mark.usefixtures`, unless it runs only on an Athena DuckDB workgroup: `requires_duckdb` or `requires_duckdb_s3` marks it `aws` and skips it without the workgroup, without creating the schema.
 A selection under `tests/pyathena/` without `aws` tests creates nothing, but nothing stops its tests from using the AWS credentials in the environment.
 
 Run the suites relevant to the change:

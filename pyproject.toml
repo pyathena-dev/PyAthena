@@ -187,6 +187,12 @@ members = ["benchmarks"]
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
+# Registered here rather than in a conftest.py, which tests/pyathena/util.py
+# may be imported before when pytest starts from a parent directory.
+markers = [
+    "aws: the test uses AWS (added by tests/pyathena/conftest.py from the aws_test_schema fixture or the duckdb_work_group mark)",
+    "duckdb_work_group(attribute): the test runs on the Athena DuckDB workgroup of the tests.ENV attribute, and skips without it",
+]
 norecursedirs = [
     "benchmarks",
     ".venv",

@@ -24,24 +24,6 @@ from tests.pyathena.util import (
 )
 
 
-def pytest_configure(config):
-    """Register the ``aws`` mark.
-
-    Args:
-        config: The pytest config.
-    """
-    config.addinivalue_line(
-        "markers",
-        "aws: the test uses AWS through the aws_test_schema fixture or an Athena "
-        "DuckDB workgroup (added from the fixtures and marks of the test)",
-    )
-    config.addinivalue_line(
-        "markers",
-        "duckdb_work_group(attribute): the test runs on the Athena DuckDB workgroup "
-        "of the ENV attribute, and skips without it",
-    )
-
-
 @pytest.hookimpl(tryfirst=True)
 def pytest_collection_modifyitems(items):
     """Mark the tests that use AWS, before ``-m`` selects tests by mark.
