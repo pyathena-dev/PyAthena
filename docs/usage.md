@@ -319,6 +319,7 @@ cursor.execute("SELECT %(a)s, %(b)s",
 
 A `timedelta` parameter is rendered as an `INTERVAL ... DAY TO SECOND` literal with milliseconds, such as `INTERVAL '-1 02:00:00.000' DAY TO SECOND` for `-timedelta(days=1, hours=2)`.
 Digits below a millisecond are truncated toward zero, as Athena truncates them.
+On Athena DuckDB, it is rendered as days and a time with microseconds, such as `INTERVAL '-1 day -02:00:00.000000'` ({ref}`duckdb-parameters`).
 
 Athena pads a `timestamp(3)` value with zeros when it meets a `timestamp(6)` value, and truncates a value written to a lower precision.
 Iceberg `TIMESTAMP` columns store microseconds, while Hive `TIMESTAMP` columns store milliseconds and truncate sub-millisecond digits on write.

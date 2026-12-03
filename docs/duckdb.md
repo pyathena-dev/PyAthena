@@ -121,6 +121,7 @@ They differ as follows:
 | naive `datetime` | `TIMESTAMP` with three or six fractional digits | `TIMESTAMP` with the digits of `isoformat()` |
 | aware `datetime` | `TIMESTAMP` of its wall time; the offset is dropped | `TIMESTAMPTZ` with its offset |
 | `time` | Not supported (`TypeError`) | `TIME`, or `TIMETZ` for an aware value |
+| `timedelta(days=-1, hours=-2)` | `INTERVAL '-1 02:00:00.000' DAY TO SECOND`, with milliseconds | `INTERVAL '-1 day -02:00:00.000000'`, with microseconds |
 
 Other values, such as `None`, `bool`, `int`, `date`, and `bytes`, are formatted the same way.
 A `Decimal` keeps its precision on Athena DuckDB because a `DECIMAL '...'` literal there is a `DECIMAL(18,3)`, which would round `1.2345` to `1.235`.

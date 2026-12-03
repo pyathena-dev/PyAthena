@@ -9,6 +9,7 @@ import re
 import weakref
 from collections.abc import Callable, Mapping, MutableMapping
 from dataclasses import dataclass
+from datetime import timedelta
 from decimal import Decimal
 from re import Pattern
 from typing import (
@@ -39,6 +40,8 @@ from pyathena.error import OperationalError
 from pyathena.formatter import (
     decimal_literal,
     duckdb_decimal_literal,
+    duckdb_interval_literal,
+    interval_literal,
     trino_quoted_identifier,
     trino_string_literal,
 )
@@ -199,6 +202,9 @@ class _EngineSyntax:
         json_parse_function: The function that makes a JSON value of JSON text,
             for the JSON elements of ARRAY parameters and literals.
         decimal_literal: The function that renders a ``Decimal`` inline.
+        interval_literal: The function that renders a ``timedelta`` inline.
+        interval_qualifier: The qualifier that follows the text of an INTERVAL
+            literal of a value that is not a ``timedelta``.
     """
 
     statement_compiler: type[SQLCompiler]
@@ -211,6 +217,8 @@ class _EngineSyntax:
     view_definitions_from_glue: bool
     json_parse_function: Literal["JSON_PARSE", "json"]
     decimal_literal: Callable[[Decimal], str]
+    interval_literal: Callable[[timedelta], str]
+    interval_qualifier: str
 
 
 # The syntax of each engine, keyed by the name of its EngineProfile.
@@ -227,6 +235,8 @@ _ENGINE_SYNTAXES: dict[str, _EngineSyntax] = {
         view_definitions_from_glue=False,
         json_parse_function="JSON_PARSE",
         decimal_literal=decimal_literal,
+        interval_literal=interval_literal,
+        interval_qualifier=" DAY TO SECOND",
     ),
     ENGINE_DUCKDB.name: _EngineSyntax(
         statement_compiler=AthenaDuckDBStatementCompiler,
@@ -245,6 +255,9 @@ _ENGINE_SYNTAXES: dict[str, _EngineSyntax] = {
         json_parse_function="json",
         # DuckDB reads DECIMAL '...' as DECIMAL(18,3).
         decimal_literal=duckdb_decimal_literal,
+        # DuckDB rejects DAY TO SECOND.
+        interval_literal=duckdb_interval_literal,
+        interval_qualifier="",
     ),
 }
 

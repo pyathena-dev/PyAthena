@@ -5,7 +5,7 @@ import runpy
 import textwrap
 import uuid
 import weakref
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
@@ -4521,3 +4521,22 @@ SELECT {ENV.schema}.{table_name}.id, {ENV.schema}.{table_name}.name \n\
                 conn.execute(text(f"DROP VIEW {view}"))
         finally:
             table.drop(bind=conn)
+
+    @requires_duckdb
+    @pytest.mark.parametrize(
+        "engine", [{"work_group": ENV.duckdb_work_group, "engine_version": "DuckDB"}], indirect=True
+    )
+    def test_duckdb_interval(self, engine):
+        engine, conn = engine
+        delta = -timedelta(days=1, hours=2, microseconds=1)
+        row = conn.execute(
+            select(
+                sqlalchemy.literal(delta, types.Interval()),
+                sqlalchemy.literal(delta, types.Interval(), literal_execute=True),
+                type_coerce(
+                    literal_column("TIMESTAMP '2024-01-01' - TIMESTAMP '2024-01-31 00:00:01'"),
+                    types.Interval(),
+                ),
+            )
+        ).one()
+        assert list(row) == [delta, delta, -timedelta(days=30, seconds=1)]

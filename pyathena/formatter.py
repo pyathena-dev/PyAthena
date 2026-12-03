@@ -566,8 +566,41 @@ def interval_literal(value: timedelta) -> str:
     )
 
 
+def duckdb_interval_literal(value: timedelta) -> str:
+    """Render a timedelta as an Athena DuckDB INTERVAL literal.
+
+    DuckDB rejects the ``DAY TO SECOND`` qualifier of ``interval_literal()``,
+    so the literal gives whole days and a time with microseconds, which DuckDB
+    intervals keep. The sign of the value applies to both parts, such as
+    ``INTERVAL '-1 day -02:00:00.000001'`` for
+    ``-timedelta(days=1, hours=2, microseconds=1)``.
+
+    Args:
+        value: The timedelta to render.
+
+    Returns:
+        The INTERVAL literal, such as ``INTERVAL '1 day 02:00:00.000000'``.
+    """
+    microseconds = abs(value) // timedelta(microseconds=1)
+    sign = "-" if value < timedelta(0) else ""
+    seconds, micros = divmod(microseconds, 1_000_000)
+    minutes, seconds = divmod(seconds, 60)
+    hours, minutes = divmod(minutes, 60)
+    days, hours = divmod(hours, 24)
+    unit = "day" if days == 1 else "days"
+    return (
+        f"INTERVAL '{sign}{days} {unit} {sign}{hours:02d}:{minutes:02d}:{seconds:02d}.{micros:06d}'"
+    )
+
+
 def _format_timedelta(formatter: Formatter, escaper: Callable[[str], str], val: Any) -> Any:
     return interval_literal(val)
+
+
+def _format_duckdb_timedelta(
+    formatter: Formatter, escaper: Callable[[str], str], val: timedelta
+) -> str:
+    return duckdb_interval_literal(val)
 
 
 def _format_bool(formatter: Formatter, escaper: Callable[[str], str], val: Any) -> Any:
@@ -854,6 +887,7 @@ _DUCKDB_FORMATTERS: dict[type[Any], Callable[[Formatter, Callable[[str], str], A
     time: _format_duckdb_time,
     float: _format_duckdb_float,
     Decimal: _format_duckdb_decimal,
+    timedelta: _format_duckdb_timedelta,
     list: _format_duckdb_seq,
     set: _format_duckdb_seq,
     tuple: _format_duckdb_seq,
@@ -884,6 +918,8 @@ class DuckDBParameterFormatter(Formatter):
     - ``datetime``: a ``TIMESTAMP`` literal, or a ``TIMESTAMPTZ`` literal with
       the offset of an aware value.
     - ``time``: a ``TIME`` literal, or a ``TIMETZ`` literal for an aware value.
+    - ``timedelta``: an ``INTERVAL`` literal of days and a time with
+      microseconds, for example ``INTERVAL '1 day 02:00:00.000000'``.
 
     The operation is sent as given, as one statement; it is not split on
     semicolons, and the engine rejects a request with more than one statement.

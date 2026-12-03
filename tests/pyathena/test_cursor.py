@@ -2349,6 +2349,7 @@ class TestCursorAthenaDuckDB:
             ),
             (1e-10, "DOUBLE", "1e-10"),
             (float("-inf"), "DOUBLE", "-inf"),
+            (-timedelta(days=1, hours=2, microseconds=1), "INTERVAL", "-1 day -02:00:00.000001"),
         ],
     )
     def test_execute_parameter_literals(self, value, expected_type, expected_text):

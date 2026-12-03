@@ -2305,6 +2305,10 @@ class AthenaDuckDBTypeCompiler(AthenaDMLTypeCompiler):
         return "TIMETZ" if type_.timezone else "TIME"
 
     @override
+    def visit_INTERVAL(self, type_: TypeEngine[Any], **kw: Any) -> str:
+        return "INTERVAL"
+
+    @override
     def visit_struct(self, type_: Any, **kw: Any) -> str:
         """Render a STRUCT type as ``STRUCT(name type, ...)``.
 

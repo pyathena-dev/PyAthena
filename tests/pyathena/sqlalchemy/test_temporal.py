@@ -2,6 +2,7 @@ import warnings
 from datetime import date, datetime, timedelta
 
 import pandas as pd
+import pyarrow as pa
 import pytest
 from sqlalchemy import (
     Column,
@@ -9,6 +10,7 @@ from sqlalchemy import (
     Table,
     cast,
     column,
+    create_engine,
     exc,
     literal,
     literal_column,
@@ -18,12 +20,21 @@ from sqlalchemy import (
 from sqlalchemy.schema import CreateTable
 from sqlalchemy.sql import operators
 
+from pyathena.engine import ENGINE_DUCKDB
 from pyathena.sqlalchemy.base import AthenaDialect
 from pyathena.sqlalchemy.types import (
     AthenaDate,
     AthenaTimestamp,
 )
-from tests.pyathena.util import executed_sql, fetched_scalar
+from tests.pyathena.util import executed_sql, fetched_scalar, recording_engine
+
+
+def _duckdb_sql(statement):
+    """Compile a statement for Athena DuckDB with its values inline."""
+    engine = create_engine(
+        "awsathena+rest://athena.us-west-2.amazonaws.com/default?engine_version=DuckDB"
+    )
+    return str(statement.compile(engine, compile_kwargs={"literal_binds": True}))
 
 
 class TestAthenaDate:
@@ -235,6 +246,68 @@ class TestAthenaInterval:
     )
     def test_result(self, value, expected):
         assert fetched_scalar(select(column("i", types.Interval())), value) == expected
+
+    @pytest.mark.parametrize(
+        ("statement", "expected"),
+        [
+            (
+                select(literal(-timedelta(days=1, hours=2, microseconds=1), types.Interval())),
+                "SELECT INTERVAL '-1 day -02:00:00.000001' AS anon_1",
+            ),
+            (
+                select(column("c", types.DateTime()) + timedelta(hours=2)),
+                "SELECT c + INTERVAL '0 days 02:00:00.000000' AS anon_1",
+            ),
+            (
+                select(literal("1 day", types.Interval())),
+                "SELECT INTERVAL '1 day' AS anon_1",
+            ),
+            (select(cast(column("x"), types.Interval())), "SELECT CAST(x AS INTERVAL) AS x"),
+        ],
+        ids=["timedelta", "operand", "string", "cast"],
+    )
+    def test_duckdb_sql(self, statement, expected):
+        # DuckDB rejects the DAY TO SECOND qualifier.
+        assert _duckdb_sql(statement) == expected
+
+    def test_literal_follows_the_connected_engine(self):
+        # An engine without engine_version renders for version 3 until its first
+        # connection reports Athena DuckDB.
+        engine, _ = recording_engine(engine_profile=ENGINE_DUCKDB)
+        statement = select(literal(timedelta(hours=2), types.Interval()))
+        compile_kwargs = {"literal_binds": True}
+        assert "DAY TO SECOND" in str(statement.compile(engine, compile_kwargs=compile_kwargs))
+        with engine.connect() as connection:
+            sql = str(statement.compile(connection, compile_kwargs=compile_kwargs))
+        assert sql == "SELECT INTERVAL '0 days 02:00:00.000000' AS anon_1"
+
+    @pytest.mark.parametrize(
+        ("value", "expected"),
+        [
+            # Athena DuckDB writes days and a time, each with its own sign.
+            ("-1 day -02:00:00.000001", -timedelta(days=1, hours=2, microseconds=1)),
+            ("29 days 23:59:59", timedelta(days=29, hours=23, minutes=59, seconds=59)),
+            ("1 day -02:00:00", timedelta(hours=22)),
+            ("40 days", timedelta(days=40)),
+            ("36:00:00", timedelta(hours=36)),
+            ("-00:00:00.000001", -timedelta(microseconds=1)),
+            # The Arrow cursor returns the interval of GetQueryResultStream as is.
+            (
+                pa.MonthDayNano([0, -1, -7_200_000_001_000]),
+                -timedelta(days=1, hours=2, microseconds=1),
+            ),
+        ],
+    )
+    def test_duckdb_result(self, value, expected):
+        assert fetched_scalar(select(column("i", types.Interval())), value) == expected
+
+    @pytest.mark.parametrize(
+        "value", ["2 months 14 days", "1 year 00:00:01", pa.MonthDayNano([2, 14, 0])]
+    )
+    def test_duckdb_result_with_months_is_rejected(self, value):
+        # A timedelta cannot hold months.
+        with pytest.raises(ValueError):  # noqa: PT011 - the message is not part of the contract.
+            fetched_scalar(select(column("i", types.Interval())), value)
 
     def test_interval_column_is_rejected_in_ddl(self):
         table = Table(
