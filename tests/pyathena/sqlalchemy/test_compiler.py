@@ -289,6 +289,16 @@ class _NestedDecoratedDateTime(types.TypeDecorator):
     cache_ok = True
 
 
+class _DialectScaleZeroNumeric(types.TypeDecorator):
+    """A NUMERIC(10, 2) whose Athena implementation is NUMERIC(10, 0)."""
+
+    impl = Numeric(10, 2)
+    cache_ok = True
+
+    def load_dialect_impl(self, dialect):
+        return dialect.type_descriptor(Numeric(10, 0))
+
+
 class _DialectNumericFloat(types.TypeDecorator):
     """A FLOAT whose Athena implementation is a scale-0 NUMERIC."""
 
@@ -2454,15 +2464,39 @@ class TestAthenaDuckDBStatementCompiler:
             "CASE WHEN (items) IS NULL THEN NULL ELSE 2 < ALL ((items)) END"
         )
 
-    @pytest.mark.parametrize("decorated_side", ["left", "right"])
-    def test_decimal_division_reads_type_decorators(self, decorated_side):
+    @pytest.mark.parametrize(
+        ("decorated_side", "expected"),
+        [("left", "DECIMAL(10, 2)"), ("right", "DECIMAL(14, 2)")],
+    )
+    def test_decimal_division_reads_type_decorators(self, decorated_side, expected):
         # A TypeDecorator divides as its impl type, on either side, so the quotient
-        # is cast to the decimal type that Athena engine version 3 gives it.
+        # is cast to the decimal type that Athena engine version 3 gives it, with
+        # the INTEGER operand as DECIMAL(10, 0).
         decimal = Numeric(10, 2)
         wrapped = decorated(decimal)
         left, right = (wrapped, Integer()) if decorated_side == "left" else (Integer(), wrapped)
-        assert _duckdb_sql(column("a", left) / column("b", right)) == (
-            "CAST(a / b AS DECIMAL(12, 2))"
+        assert _duckdb_sql(column("a", left) / column("b", right)) == (f"CAST(a / b AS {expected})")
+
+    @pytest.mark.parametrize(
+        ("left", "right", "expected"),
+        [
+            # Athena engine version 3: DECIMAL(min(38, p1 + s2 + max(0, s2 - s1)), max(s1, s2)).
+            (Numeric(10, 2), Numeric(10, 0), "DECIMAL(10, 2)"),
+            (Numeric(10, 0), Numeric(10, 2), "DECIMAL(14, 2)"),
+            # An operand of another type is read as the decimal operand.
+            (Numeric(10, 2), None, "DECIMAL(12, 2)"),
+        ],
+        ids=["larger_dividend_scale", "larger_divisor_scale", "untyped_divisor"],
+    )
+    def test_decimal_quotient_type(self, left, right, expected):
+        assert _duckdb_sql(column("a", left) / column("b", right)) == (f"CAST(a / b AS {expected})")
+
+    def test_decimal_quotient_reads_type_decorator_impls(self):
+        # The operands divide as the declared impl, Numeric(10, 2), so the quotient
+        # takes its type from it too, not from load_dialect_impl().
+        operand = _DialectScaleZeroNumeric()
+        assert _duckdb_sql(literal_column("1.00", operand) / literal_column("4.00", operand)) == (
+            "CAST(CAST(1.00 AS DECIMAL(38, 2)) / CAST(4.00 AS DECIMAL(38, 2)) AS DECIMAL(12, 2))"
         )
 
     def test_floor_division_resolves_variants(self):

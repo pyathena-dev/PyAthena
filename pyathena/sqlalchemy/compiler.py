@@ -60,6 +60,7 @@ from pyathena.sqlalchemy.types import (
     AthenaMap,
     AthenaStruct,
     AthenaTimestamp,
+    Tinyint,
 )
 from pyathena.sqlalchemy.util import _split_type_arguments
 from pyathena.util import override
@@ -2367,9 +2368,10 @@ class AthenaDuckDBStatementCompiler(AthenaStatementCompiler):
     - Division: ``//`` of two integers is DuckDB's integer division, which
       truncates toward zero. DuckDB divides decimals as DOUBLE, so a Numeric
       quotient is cast to the DECIMAL type that Athena engine version 3 gives
-      it, ``DECIMAL(min(38, p + s), s)``, and has the precision of a DOUBLE;
-      a floor division of decimals rounds the quotient to the scale version 3
-      gives it before FLOOR. Float operands divide as DOUBLE.
+      it, ``DECIMAL(min(38, p1 + s2 + max(0, s2 - s1)), max(s1, s2))`` from
+      the types of both operands, and has the precision of a DOUBLE; a floor
+      division of decimals rounds the quotient to the scale version 3 gives
+      it before FLOOR. Float operands divide as DOUBLE.
 
     See Also:
         DuckDB List Functions:
@@ -2482,18 +2484,45 @@ class AthenaDuckDBStatementCompiler(AthenaStatementCompiler):
         return f"to_json(CAST({value} AS VARCHAR))"
 
     @staticmethod
-    def _decimal_quotient_type(type_: types.Numeric[Any]) -> str:
-        """Return the DECIMAL type of a quotient on Athena engine version 3.
+    def _decimal_operand(type_: TypeEngine[Any]) -> tuple[int, int] | None:
+        """Return the precision and scale of a division operand on Athena engine version 3.
 
         Args:
-            type_: The type of both operands; without a precision, DECIMAL(38, 0).
+            type_: The operand type, from ``_division_operand_type()``.
 
         Returns:
-            ``DECIMAL(min(38, p + s), s)``.
+            The precision and scale of a DECIMAL type, 38 and 0 when it gives
+            none; those of the DECIMAL type to which Athena converts an integer
+            type, ``DECIMAL(3, 0)`` for TINYINT, ``DECIMAL(5, 0)`` for SMALLINT,
+            ``DECIMAL(19, 0)`` for BIGINT, and ``DECIMAL(10, 0)`` for another
+            integer type; or None for another type.
         """
-        precision = 38 if type_.precision is None else type_.precision
-        scale = type_.scale or 0
-        return f"DECIMAL({min(38, precision + scale)}, {scale})"
+        if isinstance(type_, types.Integer):
+            if isinstance(type_, Tinyint):
+                return 3, 0
+            if isinstance(type_, types.SmallInteger):
+                return 5, 0
+            if isinstance(type_, types.BigInteger):
+                return 19, 0
+            return 10, 0
+        if isinstance(type_, types.Float) or not isinstance(type_, types.Numeric):
+            return None
+        return 38 if type_.precision is None else type_.precision, type_.scale or 0
+
+    @staticmethod
+    def _decimal_quotient_type(dividend: tuple[int, int], divisor: tuple[int, int]) -> str:
+        """Return the DECIMAL type of a decimal quotient on Athena engine version 3.
+
+        Args:
+            dividend: The precision and scale of the dividend.
+            divisor: The precision and scale of the divisor.
+
+        Returns:
+            ``DECIMAL(min(38, p1 + s2 + max(0, s2 - s1)), max(s1, s2))``.
+        """
+        (precision, scale), (_, divisor_scale) = dividend, divisor
+        precision = min(38, precision + divisor_scale + max(0, divisor_scale - scale))
+        return f"DECIMAL({precision}, {max(scale, divisor_scale)})"
 
     def _exact_scale(self, type_: TypeEngine[Any]) -> int | None:
         """Return the scale of an integer or decimal type, or None for another type.
@@ -2521,14 +2550,14 @@ class AthenaDuckDBStatementCompiler(AthenaStatementCompiler):
         if isinstance(left_type, types.Float) or isinstance(right_type, types.Float):
             return sql
         if isinstance(left_type, types.Numeric) or isinstance(right_type, types.Numeric):
-            # AthenaStatementCompiler casts both operands to the result type,
-            # resolved for this dialect, as on Athena engine version 3.
-            result_type = self._array_type_inspector.dialect_type(binary.type)
-            if (
-                isinstance(result_type, types.Numeric)
-                and self._exact_scale(result_type) is not None
-            ):
-                return f"CAST({sql} AS {self._decimal_quotient_type(result_type)})"
+            # The quotient takes the type that Athena engine version 3 gives it,
+            # from both operands; an operand of another type, such as NullType,
+            # is read as the decimal operand.
+            dividend = self._decimal_operand(left_type)
+            divisor = self._decimal_operand(right_type)
+            dividend, divisor = dividend or divisor, divisor or dividend
+            if dividend is not None and divisor is not None:
+                return f"CAST({sql} AS {self._decimal_quotient_type(dividend, divisor)})"
         return sql
 
     @override
