@@ -24,7 +24,7 @@ PyAthena requires boto3 and botocore 1.44.17 or later, the first releases that s
 
 ## Choosing the engine
 
-A workgroup selects the engine of its queries, as [Workgroups and query controls](https://docs.aws.amazon.com/athena/latest/ug/duckdb-workgroups.html) in the Athena User Guide describes for Athena DuckDB.
+[Workgroups and query controls](https://docs.aws.amazon.com/athena/latest/ug/duckdb-workgroups.html) in the Athena User Guide shows how to set the engine version of a workgroup to DuckDB.
 The engine of a query is the engine of its workgroup, unless the connection names another one with `engine_version`:
 
 ```python
