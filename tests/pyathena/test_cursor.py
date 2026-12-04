@@ -1005,9 +1005,10 @@ class TestCursor:
                     ),
                 )
             finally:
-                # Release the thread if the query never started.
+                # Release the thread if the query never started, and report what
+                # the cancellation raised even when execute() did not raise.
                 started.set()
-            future.result()
+                future.result()
 
     def test_cancel_initial(self, offline_connection):
         with offline_connection.cursor(Cursor) as cursor:
