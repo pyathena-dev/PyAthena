@@ -11,7 +11,6 @@ from concurrent import futures
 from concurrent.futures.thread import ThreadPoolExecutor
 from datetime import UTC, date, datetime, timedelta, timezone
 from decimal import Decimal
-from random import randint
 from unittest.mock import MagicMock, patch
 
 import pandas as pd
@@ -51,7 +50,7 @@ from pyathena.model import AthenaQueryExecution
 from pyathena.pandas.cursor import PandasCursor
 from pyathena.polars.cursor import PolarsCursor
 from pyathena.result_set import AthenaDictResultSet
-from pyathena.util import RetryConfig, stop_retries_on
+from pyathena.util import RetryConfig, retry_api_call, stop_retries_on
 from tests import ENV
 from tests.pyathena import DUCKDB_HUGEINT_MAX, DUCKDB_HUGEINT_MIN, DUCKDB_UHUGEINT_MAX, temporal
 from tests.pyathena.tables import TABLES, VIEWS
@@ -1205,23 +1204,33 @@ class TestCursor:
         )
 
     def test_cancel(self, cursor):
+        # GH-1687: cancel from another thread once the query has started, as a
+        # start request can be retried for longer than any fixed delay.
+        started = threading.Event()
+
         def cancel(c):
-            time.sleep(randint(5, 10))
+            started.wait()
             c.cancel()
 
         with ThreadPoolExecutor(max_workers=1) as executor:
-            executor.submit(cancel, cursor)
-
-            pytest.raises(
-                DatabaseError,
-                lambda: cursor.execute(
-                    """
-                    SELECT a.a * rand(), b.a * rand()
-                    FROM many_rows a
-                    CROSS JOIN many_rows b
-                    """
-                ),
-            )
+            future = executor.submit(cancel, cursor)
+            try:
+                pytest.raises(
+                    DatabaseError,
+                    lambda: cursor.execute(
+                        """
+                        SELECT a.a * rand(), b.a * rand()
+                        FROM many_rows a
+                        CROSS JOIN many_rows b
+                        """,
+                        on_start_query_execution=lambda _: started.set(),
+                    ),
+                )
+            finally:
+                # Release the thread if the query never started, and report what
+                # the cancellation raised even when execute() did not raise.
+                started.set()
+                future.result()
 
     def test_cancel_initial(self, offline_connection):
         with offline_connection.cursor(Cursor) as cursor:
@@ -2310,8 +2319,11 @@ class TestCursorAthenaDuckDB:
         with _duckdb_cursor(ENV.duckdb_s3_work_group) as cursor:
             cursor.execute("SELECT 1 AS a")
             assert cursor.effective_engine_version == ATHENA_DUCKDB
-            work_group = cursor.connection.client.get_work_group(
-                WorkGroup=ENV.duckdb_s3_work_group
+            # GH-1687: retried as PyAthena's own requests are.
+            work_group = retry_api_call(
+                cursor.connection.client.get_work_group,
+                cursor.connection.retry_config,
+                WorkGroup=ENV.duckdb_s3_work_group,
             )["WorkGroup"]
             base = work_group["Configuration"]["ResultConfiguration"]["OutputLocation"]
             assert cursor.output_location.startswith(base.rstrip("/") + "/")
