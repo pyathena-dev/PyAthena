@@ -1,7 +1,7 @@
 import contextlib
 import random
 import string
-import time
+import threading
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from decimal import Decimal
@@ -124,22 +124,32 @@ class TestS3FSCursor:
         ]
 
     def test_cancel(self, s3fs_cursor):
+        # GH-1687: cancel from another thread once the query has started, as a
+        # start request can be retried for longer than any fixed delay.
+        started = threading.Event()
+
         def cancel(c):
-            time.sleep(random.randint(5, 10))
+            started.wait()
             c.cancel()
 
         with ThreadPoolExecutor(max_workers=1) as executor:
-            executor.submit(cancel, s3fs_cursor)
-            pytest.raises(
-                DatabaseError,
-                lambda: s3fs_cursor.execute(
-                    """
-                    SELECT a.a * rand(), b.a * rand()
-                    FROM many_rows a
-                    CROSS JOIN many_rows b
-                    """
-                ),
-            )
+            future = executor.submit(cancel, s3fs_cursor)
+            try:
+                pytest.raises(
+                    DatabaseError,
+                    lambda: s3fs_cursor.execute(
+                        """
+                        SELECT a.a * rand(), b.a * rand()
+                        FROM many_rows a
+                        CROSS JOIN many_rows b
+                        """,
+                        on_start_query_execution=lambda _: started.set(),
+                    ),
+                )
+            finally:
+                # Release the thread if the query never started.
+                started.set()
+            future.result()
 
     def test_closed(self, offline_connection):
         """GH-1207: a closed cursor rejects execute()."""
