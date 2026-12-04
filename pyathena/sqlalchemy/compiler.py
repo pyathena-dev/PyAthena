@@ -774,26 +774,25 @@ class AthenaStatementCompiler(SQLCompiler):
         operand: Any,
         aggregate: CollectionAggregate[Any],
         item_type: TypeEngine[Any],
-        in_lambda: bool,
+        element_comparison: bool,
     ) -> Any:
         """Give a bind parameter compared with an ARRAY quantifier the element type.
 
-        The lambda of ``any_match()`` and ``all_match()`` compares the operand
-        with an element, while SQLAlchemy types a bind parameter for the
-        comparison with the quantifier: an untyped one gets the quantifier's
-        BOOLEAN type, and a value gets the array's scalar item type, or the
-        declared type of a column that is an array only in this dialect. A
-        BOOLEAN value of IN or argument of a function used as a comparison is
-        not retyped for being BOOLEAN, and a bind parameter with another type
-        keeps it, as one compared with a column does.
+        The SQL compares the operand with each element, while SQLAlchemy types
+        a bind parameter for the comparison with the quantifier: an untyped one
+        gets the quantifier's BOOLEAN type, and a value gets the array's scalar
+        item type, or the declared type of a column that is an array only in
+        this dialect. A BOOLEAN value of IN or argument of a function used as a
+        comparison is not retyped for being BOOLEAN, and a bind parameter with
+        another type keeps it, as one compared with a column does.
 
         Args:
             operand: An operand compared with the quantifier.
             aggregate: The ``any_()`` or ``all_()`` of the comparison.
             item_type: The array's element type in this dialect.
-            in_lambda: Whether the comparison is rendered inside the lambda as
-                an element comparison, which IN and a function used as a
-                comparison are not.
+            element_comparison: Whether the comparison compares the operand
+                with an element, which IN and a function used as a comparison
+                do not.
 
         Returns:
             The operand, or a copy of the bind parameter with the element type.
@@ -805,7 +804,7 @@ class AthenaStatementCompiler(SQLCompiler):
                 and operand.type._type_affinity is not types.ARRAY
             )
             or (
-                in_lambda
+                element_comparison
                 and type(operand.type) is types.Boolean
                 and type(item_type) is not types.Boolean
             )
@@ -855,9 +854,8 @@ class AthenaStatementCompiler(SQLCompiler):
                 sql_function._reset_memoizations()
                 predicate.sql_function = sql_function
             item_type = _ArrayTypeInspector.item_type(array_type)
-            in_lambda = not isinstance(binary, FunctionAsBinary) and binary.operator not in (
-                operators.in_op,
-                operators.not_in_op,
+            element_comparison = not isinstance(binary, FunctionAsBinary) and (
+                binary.operator not in (operators.in_op, operators.not_in_op)
             )
             if aggregate_on_left:
                 predicate.left = Column(variable, item_type)
@@ -871,7 +869,7 @@ class AthenaStatementCompiler(SQLCompiler):
                     for bound in predicate.right.clauses:
                         if id(bound) not in elements:
                             elements[id(bound)] = self._compared_as_element(
-                                bound, aggregate, item_type, in_lambda
+                                bound, aggregate, item_type, element_comparison
                             )
                     bounds = predicate.right._clone()
                     bounds.clauses = tuple(elements[id(bound)] for bound in predicate.right.clauses)
@@ -879,7 +877,7 @@ class AthenaStatementCompiler(SQLCompiler):
             else:
                 predicate.right = Column(variable, item_type)
                 predicate.left = self._compared_as_element(
-                    predicate.left, aggregate, item_type, in_lambda
+                    predicate.left, aggregate, item_type, element_comparison
                 )
             if from_linter is not None and operators.is_comparison(binary.operator):
                 if lateral_from_linter is not None:
