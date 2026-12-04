@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any, ClassVar
 
 from sqlalchemy import cast, exc, types, util
 from sqlalchemy.sql import operators, sqltypes
+from sqlalchemy.sql.cache_key import NO_CACHE
 from sqlalchemy.sql.elements import BinaryExpression, BindParameter, ColumnElement, Null, Slice
 from sqlalchemy.sql.schema import Column
 from sqlalchemy.sql.type_api import TypeEngine
@@ -176,7 +177,7 @@ class AthenaArray(sqltypes.ARRAY[Any]):
     def _static_cache_key(self):
         return (
             super()._static_cache_key,
-            _ArrayTypeInspector.element_variant_keys([self.item_type]),
+            _ArrayTypeInspector.element_keys([self.item_type]),
         )
 
     @override
@@ -257,6 +258,34 @@ class _ArrayJSONProjection(ColumnElement[Any]):
         self.element = element
         self.type = element.type
         self.array_type = type_
+
+
+class _TypeIdentityKey:
+    """A cache key component that equals only the component of the same type object.
+
+    It compares the type with ``is``, also when a type class defines its own
+    equality. It holds a strong reference to the type, so a cache that keeps
+    the key keeps the type alive, and its ``id()`` is not reused while the key
+    exists.
+    """
+
+    __slots__ = ("type_",)
+
+    def __init__(self, type_: TypeEngine[Any]) -> None:
+        """Create the component for a type object.
+
+        Args:
+            type_: The type object.
+        """
+        self.type_ = type_
+
+    @override
+    def __eq__(self, other: object) -> bool:
+        return isinstance(other, _TypeIdentityKey) and other.type_ is self.type_
+
+    @override
+    def __hash__(self) -> int:
+        return id(self.type_)
 
 
 class _ArrayTypeInspector:
@@ -420,40 +449,56 @@ class _ArrayTypeInspector:
         return isinstance(type_, types.Numeric) and type_.precision is None
 
     @staticmethod
-    def element_variant_keys(element_types: list[TypeEngine[Any]]) -> tuple[Any, ...]:
-        """Return the cache keys of the ``with_variant()`` types of element types.
+    def element_keys(element_types: list[TypeEngine[Any]]) -> tuple[Any, ...]:
+        """Return what the cache keys of element types omit.
 
         SQLAlchemy's cache key of a type omits its variants, but the cast of an
         ARRAY, MAP, or ROW value names the element type of the Athena variant,
         and its value processors use that type, so the keys of these types add
         the keys of their elements' Athena variants. Variants for other
-        dialects do not change the Athena SQL. The key of an ARRAY, MAP, or ROW
-        element of PyAthena includes the variants of its own elements; the item
-        type of SQLAlchemy's ARRAY, also as a variant, is read here.
+        dialects do not change the Athena SQL.
+
+        The key of a type that cannot produce one, such as a TypeDecorator
+        with ``cache_ok=False``, is ``NO_CACHE``, and SQLAlchemy does not detect
+        it nested in another key, so two types with different elements of that
+        kind would have equal keys, and a statement would use the compiled SQL
+        and bind processors of the other one. The keys of these types therefore
+        add the identity of such an element type, so a statement uses only the
+        compiled statements of the same element objects. An element type with
+        an Athena variant is not used for Athena, so only its variant is read.
+        ``NO_CACHE`` is not used as the key of the whole type: a bound
+        parameter includes its type's key without detecting ``NO_CACHE``, so
+        values of different types would share a statement.
+
+        The key of an ARRAY, MAP, or ROW element of PyAthena already includes
+        these keys of its own elements, so it is not read again; for the item
+        type of SQLAlchemy's ARRAY, also as a variant, these keys are read here.
 
         Args:
             element_types: The declared element types.
 
         Returns:
-            For each element type, the key of its Athena variant, with that
-            variant's own variant, and those of the item type of a SQLAlchemy
-            ARRAY.
+            For each element type, the key of its Athena variant with these
+            keys of that variant, or else these keys of the item type of a
+            SQLAlchemy ARRAY, or else its identity if it cannot produce a key.
         """
-        return tuple(
-            (
-                ()
-                if (variant := element._variant_mapping.get(_ArrayTypeInspector.dialect_name))
-                is None
-                else (
-                    variant._static_cache_key,
-                    _ArrayTypeInspector.element_variant_keys([variant]),
-                ),
-                _ArrayTypeInspector.element_variant_keys([element.item_type])
-                if isinstance(element, sqltypes.ARRAY) and not isinstance(element, AthenaArray)
-                else (),
-            )
-            for element in element_types
-        )
+        keys: list[Any] = []
+        for element in element_types:
+            variant = element._variant_mapping.get(_ArrayTypeInspector.dialect_name)
+            if variant is not None:
+                keys.append(
+                    (variant._static_cache_key, _ArrayTypeInspector.element_keys([variant]))
+                )
+            elif isinstance(element, sqltypes.ARRAY) and not isinstance(element, AthenaArray):
+                keys.append(_ArrayTypeInspector.element_keys([element.item_type]))
+            elif (
+                not isinstance(element, (AthenaArray, _CompositeValueType))
+                and element._static_cache_key is NO_CACHE
+            ):
+                keys.append(_TypeIdentityKey(element))
+            else:
+                keys.append(())
+        return tuple(keys)
 
     @staticmethod
     def has_unknown_element(type_: TypeEngine[Any]) -> bool:
