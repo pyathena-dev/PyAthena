@@ -456,38 +456,34 @@ class _ArrayTypeInspector:
         parameter includes its type's key without detecting ``NO_CACHE``, so
         values of different types would share a statement.
 
-        The key of an ARRAY, MAP, or ROW element of PyAthena includes these
-        keys of its own elements, and is never ``NO_CACHE``; the item type of
-        SQLAlchemy's ARRAY, also as a variant, is read here.
+        The key of an ARRAY, MAP, or ROW element of PyAthena already includes
+        these keys of its own elements, so it is not read again; for the item
+        type of SQLAlchemy's ARRAY, also as a variant, these keys are read here.
 
         Args:
             element_types: The declared element types.
 
         Returns:
             For each element type, the key of its Athena variant with these
-            keys of that variant, or else its identity if it cannot produce a
-            key, and these keys of the item type of a SQLAlchemy ARRAY.
+            keys of that variant, or else these keys of the item type of a
+            SQLAlchemy ARRAY, or else its identity if it cannot produce a key.
         """
-        keys = []
+        keys: list[Any] = []
         for element in element_types:
             variant = element._variant_mapping.get(_ArrayTypeInspector.dialect_name)
             if variant is not None:
-                key: Any = (variant._static_cache_key, _ArrayTypeInspector.element_keys([variant]))
+                keys.append(
+                    (variant._static_cache_key, _ArrayTypeInspector.element_keys([variant]))
+                )
+            elif isinstance(element, sqltypes.ARRAY) and not isinstance(element, AthenaArray):
+                keys.append(_ArrayTypeInspector.element_keys([element.item_type]))
             elif (
                 not isinstance(element, (AthenaArray, _CompositeValueType))
                 and element._static_cache_key is NO_CACHE
             ):
-                key = _TypeIdentityKey(element)
+                keys.append(_TypeIdentityKey(element))
             else:
-                key = ()
-            keys.append(
-                (
-                    key,
-                    _ArrayTypeInspector.element_keys([element.item_type])
-                    if isinstance(element, sqltypes.ARRAY) and not isinstance(element, AthenaArray)
-                    else (),
-                )
-            )
+                keys.append(())
         return tuple(keys)
 
     @staticmethod
