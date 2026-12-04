@@ -10,7 +10,7 @@ import inspect
 import logging
 import random
 import string
-import time
+import threading
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from decimal import Decimal
@@ -573,23 +573,33 @@ class TestPolarsCursor:
         )
 
     def test_cancel(self, polars_cursor):
+        # GH-1687: cancel from another thread once the query has started, as a
+        # start request can be retried for longer than any fixed delay.
+        started = threading.Event()
+
         def cancel(c):
-            time.sleep(random.randint(5, 10))
+            started.wait()
             c.cancel()
 
         with ThreadPoolExecutor(max_workers=1) as executor:
-            executor.submit(cancel, polars_cursor)
-
-            pytest.raises(
-                DatabaseError,
-                lambda: polars_cursor.execute(
-                    """
-                    SELECT a.a * rand(), b.a * rand()
-                    FROM many_rows a
-                    CROSS JOIN many_rows b
-                    """
-                ),
-            )
+            future = executor.submit(cancel, polars_cursor)
+            try:
+                pytest.raises(
+                    DatabaseError,
+                    lambda: polars_cursor.execute(
+                        """
+                        SELECT a.a * rand(), b.a * rand()
+                        FROM many_rows a
+                        CROSS JOIN many_rows b
+                        """,
+                        on_start_query_execution=lambda _: started.set(),
+                    ),
+                )
+            finally:
+                # Release the thread if the query never started, and report what
+                # the cancellation raised even when execute() did not raise.
+                started.set()
+                future.result()
 
     def test_closed(self, polars_cursor):
         """GH-1207: a closed cursor rejects operations."""
