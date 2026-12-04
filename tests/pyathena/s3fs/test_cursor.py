@@ -147,9 +147,10 @@ class TestS3FSCursor:
                     ),
                 )
             finally:
-                # Release the thread if the query never started.
+                # Release the thread if the query never started, and report what
+                # the cancellation raised even when execute() did not raise.
                 started.set()
-            future.result()
+                future.result()
 
     def test_closed(self, offline_connection):
         """GH-1207: a closed cursor rejects execute()."""
