@@ -450,39 +450,45 @@ class _ArrayTypeInspector:
         kind would have equal keys, and a statement would use the compiled SQL
         and bind processors of the other one. The keys of these types therefore
         add the identity of such an element type, so a statement uses only the
-        compiled statements of the same element objects. ``NO_CACHE`` is not
-        used as the key of the whole type: a bound parameter includes its
-        type's key without detecting ``NO_CACHE``, so values of different types
-        would share a statement.
+        compiled statements of the same element objects. An element type with
+        an Athena variant is not used for Athena, so only its variant is read.
+        ``NO_CACHE`` is not used as the key of the whole type: a bound
+        parameter includes its type's key without detecting ``NO_CACHE``, so
+        values of different types would share a statement.
 
         The key of an ARRAY, MAP, or ROW element of PyAthena includes these
-        keys of its own elements; the item type of SQLAlchemy's ARRAY, also as
-        a variant, is read here.
+        keys of its own elements, and is never ``NO_CACHE``; the item type of
+        SQLAlchemy's ARRAY, also as a variant, is read here.
 
         Args:
             element_types: The declared element types.
 
         Returns:
-            For each element type, its identity if it cannot produce a key, the
-            key of its Athena variant with these keys of that variant, and
-            these keys of the item type of a SQLAlchemy ARRAY.
+            For each element type, the key of its Athena variant with these
+            keys of that variant, or else its identity if it cannot produce a
+            key, and these keys of the item type of a SQLAlchemy ARRAY.
         """
-        return tuple(
-            (
-                _TypeIdentityKey(element) if element._static_cache_key is NO_CACHE else (),
-                ()
-                if (variant := element._variant_mapping.get(_ArrayTypeInspector.dialect_name))
-                is None
-                else (
-                    variant._static_cache_key,
-                    _ArrayTypeInspector.element_keys([variant]),
-                ),
-                _ArrayTypeInspector.element_keys([element.item_type])
-                if isinstance(element, sqltypes.ARRAY) and not isinstance(element, AthenaArray)
-                else (),
+        keys = []
+        for element in element_types:
+            variant = element._variant_mapping.get(_ArrayTypeInspector.dialect_name)
+            if variant is not None:
+                key: Any = (variant._static_cache_key, _ArrayTypeInspector.element_keys([variant]))
+            elif (
+                not isinstance(element, (AthenaArray, _CompositeValueType))
+                and element._static_cache_key is NO_CACHE
+            ):
+                key = _TypeIdentityKey(element)
+            else:
+                key = ()
+            keys.append(
+                (
+                    key,
+                    _ArrayTypeInspector.element_keys([element.item_type])
+                    if isinstance(element, sqltypes.ARRAY) and not isinstance(element, AthenaArray)
+                    else (),
+                )
             )
-            for element in element_types
-        )
+        return tuple(keys)
 
     @staticmethod
     def has_unknown_element(type_: TypeEngine[Any]) -> bool:
