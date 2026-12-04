@@ -405,6 +405,99 @@ def test_uncacheable_elements_of_different_types_are_not_served_from_compiled_ca
     assert calls[-1][1] == "SELECT CAST(%(param_1)s AS MAP(VARCHAR, VARCHAR)) AS anon_1"
 
 
+class PrefixedString(UncacheableString):
+    cache_ok = False
+
+    def __init__(self, prefix):
+        super().__init__()
+        self.prefix = prefix
+
+    def process_bind_param(self, value, dialect):
+        return self.prefix + value
+
+
+@pytest.mark.parametrize(
+    ("make_type", "value", "expected"),
+    [
+        (
+            lambda element: AthenaStruct(("x", String().with_variant(element, "awsathena"))),
+            ("v",),
+            "ROW('second:v')",
+        ),
+        (lambda element: AthenaStruct(("x", element)), ("v",), "ROW('second:v')"),
+        (
+            lambda element: AthenaStruct(("y", AthenaStruct(("x", element)))),
+            (("v",),),
+            "ROW(ROW('second:v'))",
+        ),
+        (lambda element: AthenaArray(element), ["v"], "ARRAY['second:v']"),
+        (
+            lambda element: AthenaMap(element, String),
+            {"v": "k"},
+            "MAP(ARRAY['second:v'], ARRAY['k'])",
+        ),
+        (
+            lambda element: AthenaMap(String, element),
+            {"k": "v"},
+            "MAP(ARRAY['k'], ARRAY['second:v'])",
+        ),
+        (
+            lambda element: AthenaStruct(("x", types.ARRAY(element))),
+            (["v"],),
+            "ROW(ARRAY['second:v'])",
+        ),
+    ],
+    ids=[
+        "row-field-variant",
+        "row-field",
+        "nested-row-field",
+        "array-item",
+        "map-key",
+        "map-value",
+        "row-field-array-item",
+    ],
+)
+def test_different_uncacheable_elements_do_not_share_compiled_statement(make_type, value, expected):
+    engine, calls = recording_engine()
+    with engine.connect() as conn:
+        for prefix in ("first:", "second:"):
+            conn.execute(select(literal(value, make_type(PrefixedString(prefix)))))
+    (_, operation, parameters) = calls[-1]
+    assert expected in DefaultParameterFormatter().format(operation, parameters)
+
+
+@pytest.mark.parametrize(
+    ("make_statement"),
+    [
+        lambda element: select(
+            literal(("v",), AthenaStruct(("x", String().with_variant(element, "awsathena"))))
+        ),
+        lambda element: select(literal(("v",), AthenaStruct(("x", element)))),
+        lambda element: select(
+            literal((("v",),), AthenaStruct(("y", AthenaStruct(("x", element)))))
+        ),
+        lambda element: select(literal((["v"],), AthenaStruct(("x", types.ARRAY(element))))),
+        lambda element: select(literal(["v"], AthenaArray(element))),
+        lambda element: select(column("c", AthenaArray(element, dimensions=2))[1]),
+    ],
+    ids=[
+        "row-field-variant",
+        "row-field",
+        "nested-row-field",
+        "row-field-array-item",
+        "array-item",
+        "array-index",
+    ],
+)
+def test_same_uncacheable_element_shares_compiled_statement(make_statement):
+    element = UncacheableString()
+    engine, _ = recording_engine()
+    with engine.connect() as conn:
+        conn.execute(make_statement(element))
+        result = conn.execute(make_statement(element))
+    assert result.context.cache_hit == AthenaDialect.CACHE_HIT
+
+
 def test_map_subclass_arguments_are_part_of_cache_key():
     engine, calls = recording_engine()
     with engine.connect() as conn:
