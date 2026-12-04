@@ -16,6 +16,7 @@ The SQL cursors of PyAthena run queries on both engines; the Spark cursors run c
 Before a query starts, PyAthena determines the engine that it runs on, because Athena DuckDB rejects some request parameters that version 3 accepts and reads some parameter literals differently.
 PyAthena does not translate SQL between the two dialects: each query must be written in the SQL of its engine.
 The SQLAlchemy dialect is the exception, as it compiles statements for the engine of its connections ({ref}`sqlalchemy-duckdb`).
+The Athena User Guide lists the [SQL differences from Athena engine version 3](https://docs.aws.amazon.com/athena/latest/ug/duckdb-functions-and-schemas.html) and the [table formats, file formats, and SerDes](https://docs.aws.amazon.com/athena/latest/ug/duckdb-data-formats.html) of Athena DuckDB.
 
 PyAthena requires boto3 and botocore 1.44.17 or later, the first releases that support Athena DuckDB: their Athena model has the `EngineVersion` parameter of `StartQueryExecution`, which `engine_version` sends, and the `GetQueryResultStream` operation, from which the cursors other than the S3FS cursors can read the managed query results of Athena DuckDB ({ref}`duckdb-results`).
 
@@ -23,6 +24,7 @@ PyAthena requires boto3 and botocore 1.44.17 or later, the first releases that s
 
 ## Choosing the engine
 
+[Workgroups and query controls](https://docs.aws.amazon.com/athena/latest/ug/duckdb-workgroups.html) in the Athena User Guide shows how to set the engine version of a workgroup to DuckDB.
 The engine of a query is the engine of its workgroup, unless the connection names another one with `engine_version`:
 
 ```python
