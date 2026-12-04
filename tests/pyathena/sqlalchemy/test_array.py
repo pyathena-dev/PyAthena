@@ -479,6 +479,9 @@ def test_different_uncacheable_elements_do_not_share_compiled_statement(make_typ
         lambda element: select(literal((["v"],), AthenaStruct(("x", types.ARRAY(element))))),
         lambda element: select(literal(["v"], AthenaArray(element))),
         lambda element: select(column("c", AthenaArray(element, dimensions=2))[1]),
+        lambda element: select(
+            literal(["v"], AthenaArray(element.with_variant(String(), "awsathena")))
+        ),
     ],
     ids=[
         "row-field-variant",
@@ -487,6 +490,7 @@ def test_different_uncacheable_elements_do_not_share_compiled_statement(make_typ
         "row-field-array-item",
         "array-item",
         "array-index",
+        "array-item-with-athena-variant",
     ],
 )
 def test_same_uncacheable_element_shares_compiled_statement(make_statement):
