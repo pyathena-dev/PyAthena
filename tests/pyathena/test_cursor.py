@@ -11,7 +11,6 @@ from concurrent import futures
 from concurrent.futures.thread import ThreadPoolExecutor
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
-from random import randint
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -983,23 +982,33 @@ class TestCursor:
         )
 
     def test_cancel(self, cursor):
+        # GH-1687: cancel from another thread once the query has started, as a
+        # start request can be retried for longer than any fixed delay.
+        started = threading.Event()
+
         def cancel(c):
-            time.sleep(randint(5, 10))
+            started.wait()
             c.cancel()
 
         with ThreadPoolExecutor(max_workers=1) as executor:
-            executor.submit(cancel, cursor)
-
-            pytest.raises(
-                DatabaseError,
-                lambda: cursor.execute(
-                    """
-                    SELECT a.a * rand(), b.a * rand()
-                    FROM many_rows a
-                    CROSS JOIN many_rows b
-                    """
-                ),
-            )
+            future = executor.submit(cancel, cursor)
+            try:
+                pytest.raises(
+                    DatabaseError,
+                    lambda: cursor.execute(
+                        """
+                        SELECT a.a * rand(), b.a * rand()
+                        FROM many_rows a
+                        CROSS JOIN many_rows b
+                        """,
+                        on_start_query_execution=lambda _: started.set(),
+                    ),
+                )
+            finally:
+                # Release the thread if the query never started, and report what
+                # the cancellation raised even when execute() did not raise.
+                started.set()
+                future.result()
 
     def test_cancel_initial(self, offline_connection):
         with offline_connection.cursor(Cursor) as cursor:
