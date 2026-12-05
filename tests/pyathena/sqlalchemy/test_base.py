@@ -1680,6 +1680,27 @@ class TestSQLAlchemyAthena:
         assert "`bernoulli`" not in query
         assert "`current_catalog`" not in query
 
+    @pytest.mark.parametrize(
+        "word",
+        [
+            "alter",
+            "json_array",
+            "json_exists",
+            "json_object",
+            "json_query",
+            "json_table",
+            "json_value",
+            "listagg",
+            "skip",
+            "trim",
+        ],
+    )
+    def test_trino_reserved_words(self, word):
+        # Trino reserved words that Athena rejects unquoted (GH-1634).
+        table = Table(word, MetaData(), Column(word, types.Integer()))
+        query = str(select(table.c[word]).compile(dialect=AthenaRestDialect()))
+        assert f'"{word}"."{word}"' in query
+
     def test_get_column_type(self):
         dialect = AthenaRestDialect()
         assert isinstance(dialect._get_column_type("boolean"), types.BOOLEAN)

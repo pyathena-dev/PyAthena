@@ -26,8 +26,9 @@ class AthenaDMLIdentifierPreparer(IdentifierPreparer):
     It uses double quotes for identifiers and recognizes Athena's SELECT
     statement reserved words to determine when quoting is necessary.
 
-    Athena's DML syntax follows Presto/Trino conventions, which differ from
-    DDL syntax (which uses Hive conventions with backticks).
+    Athena parses DML with Trino, which differs from the Hive syntax of most
+    DDL (backticks). ``AthenaDDLCompiler`` also uses this preparer for the DDL
+    statements that Athena parses with Trino.
 
     See Also:
         :class:`AthenaDDLIdentifierPreparer`: Preparer for DDL statements.
@@ -39,9 +40,10 @@ class AthenaDMLIdentifierPreparer(IdentifierPreparer):
 
 
 class AthenaDDLIdentifierPreparer(IdentifierPreparer):
-    """Identifier preparer for Athena DDL (CREATE, ALTER, DROP) statements.
+    """Identifier preparer for the Athena DDL statements that Hive parses.
 
-    This preparer handles quoting and escaping of identifiers in DDL statements.
+    This preparer handles quoting and escaping of identifiers in DDL statements
+    such as ``CREATE TABLE``, ``ALTER TABLE``, and ``DROP TABLE``.
     It uses backticks for identifiers (Hive convention) rather than double
     quotes (Presto/Trino convention used in DML).
 
