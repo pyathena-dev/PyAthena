@@ -25,6 +25,7 @@ from sqlalchemy.sql.elements import (
     ClauseList,
     CollectionAggregate,
     ColumnClause,
+    ExpressionClauseList,
     Null,
     Over,
     Slice,
@@ -862,6 +863,45 @@ class AthenaStatementCompiler(SQLCompiler):
         self._array_lambda_index = index
         return variables
 
+    def _compared_as_element(
+        self,
+        operand: Any,
+        aggregate: CollectionAggregate[Any],
+        item_type: TypeEngine[Any],
+        element_comparison: bool,
+    ) -> Any:
+        """Give a bind parameter compared with an ARRAY quantifier the element type.
+
+        The SQL compares the operand with each element, while SQLAlchemy types
+        a bind parameter for the comparison with the quantifier: an untyped one
+        gets the quantifier's BOOLEAN type, and a value gets the array's scalar
+        item type, or the declared type of a column that is an array only in
+        this dialect. A BOOLEAN value of IN or argument of a function used as a
+        comparison is not retyped for being BOOLEAN, and a bind parameter with
+        another type keeps it, as one compared with a column does.
+
+        Args:
+            operand: An operand compared with the quantifier.
+            aggregate: The ``any_()`` or ``all_()`` of the comparison.
+            item_type: The array's element type in this dialect.
+            element_comparison: Whether the comparison compares the operand
+                with an element, which IN and a function used as a comparison
+                do not.
+
+        Returns:
+            The operand, or a copy of the bind parameter with the element type.
+        """
+        if isinstance(operand, BindParameter) and (
+            isinstance(item_type, types.ARRAY)
+            or (
+                operand.type is aggregate.element.type
+                and operand.type._type_affinity is not types.ARRAY
+            )
+            or (element_comparison and type(operand.type) is types.Boolean)
+        ):
+            return operand._with_binary_element_type(item_type)
+        return operand
+
     @override
     def visit_binary(
         self,
@@ -889,18 +929,24 @@ class AthenaStatementCompiler(SQLCompiler):
         )
         if array_type is not None:
             item_type = _ArrayTypeInspector.item_type(array_type)
-            if (
-                not aggregate_on_left
-                and isinstance(operand, BindParameter)
-                and (
-                    isinstance(item_type, types.ARRAY)
-                    or (
-                        operand.type is aggregate.element.type
-                        and operand.type._type_affinity is not types.ARRAY
-                    )
+            element_comparison = not isinstance(binary, FunctionAsBinary) and (
+                binary.operator not in (operators.in_op, operators.not_in_op)
+            )
+            if not aggregate_on_left:
+                operand = self._compared_as_element(
+                    operand, aggregate, item_type, element_comparison
                 )
-            ):
-                operand = operand._with_binary_element_type(item_type)
+            elif binary.operator in (
+                operators.between_op,
+                operators.not_between_op,
+            ) and isinstance(operand, ExpressionClauseList):
+                # Replace the bounds in a copy, not in the caller's list.
+                bounds = operand._clone()
+                bounds.clauses = tuple(
+                    self._compared_as_element(bound, aggregate, item_type, element_comparison)
+                    for bound in operand.clauses
+                )
+                operand = bounds
             if from_linter is not None and operators.is_comparison(binary.operator):
                 if lateral_from_linter is not None:
                     enclosing = [kw["enclosing_lateral"]]
@@ -918,12 +964,27 @@ class AthenaStatementCompiler(SQLCompiler):
                         )
                     )
             return self._quantified_comparison_sql(
-                binary, operand, aggregate, aggregate_on_left, item_type, override_operator, **kw
+                binary,
+                operand,
+                aggregate,
+                aggregate_on_left,
+                item_type,
+                element_comparison,
+                override_operator,
+                **kw,
             )
         return super().visit_binary(binary, override_operator=override_operator, **kw)
 
     def _quantified_comparison_sql(
-        self, binary, operand, aggregate, aggregate_on_left, item_type, override_operator, **kw
+        self,
+        binary,
+        operand,
+        aggregate,
+        aggregate_on_left,
+        item_type,
+        element_comparison,
+        override_operator,
+        **kw,
     ):
         """Render a comparison with ``any_()`` or ``all_()`` of an array.
 
@@ -938,6 +999,9 @@ class AthenaStatementCompiler(SQLCompiler):
             aggregate: The ``any_()`` or ``all_()`` of the array.
             aggregate_on_left: Whether the aggregate is the left side of the comparison.
             item_type: The type of the elements.
+            element_comparison: Whether the comparison compares the operand
+                with an element, which IN and a function used as a comparison
+                do not.
             override_operator: The operator to render instead of the comparison's.
             **kw: Compiler keyword arguments.
 
@@ -950,13 +1014,9 @@ class AthenaStatementCompiler(SQLCompiler):
         # zip_with(); both bounds of BETWEEN are passed in one ROW. The values
         # of IN and the arguments of a function used as a comparison stay
         # inside it.
-        moved = (
-            not isinstance(binary, FunctionAsBinary)
-            and binary.operator not in (operators.in_op, operators.not_in_op)
-            and any(
-                isinstance(element, (SelectBase, ScalarValues, FunctionElement, Over))
-                for element in visitors.iterate(operand)
-            )
+        moved = element_comparison and any(
+            isinstance(element, (SelectBase, ScalarValues, FunctionElement, Over))
+            for element in visitors.iterate(operand)
         )
         variable, *outside = self._array_lambda_names(binary, 3 if moved else 1)
         predicate = binary._clone()
@@ -2435,7 +2495,15 @@ class AthenaDuckDBStatementCompiler(AthenaStatementCompiler):
 
     @override
     def _quantified_comparison_sql(
-        self, binary, operand, aggregate, aggregate_on_left, item_type, override_operator, **kw
+        self,
+        binary,
+        operand,
+        aggregate,
+        aggregate_on_left,
+        item_type,
+        element_comparison,
+        override_operator,
+        **kw,
     ):
         """Render a comparison with ``any_()`` or ``all_()`` as DuckDB's ``ANY`` or ``ALL``.
 

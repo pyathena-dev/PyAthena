@@ -7,6 +7,7 @@ from types import SimpleNamespace
 
 import pytest
 from sqlalchemy import (
+    JSON,
     LABEL_STYLE_TABLENAME_PLUS_COL,
     Column,
     Integer,
@@ -57,6 +58,14 @@ class OffsetInteger(types.TypeDecorator):
 
     def process_result_value(self, value, dialect):
         return value + 1 if value is not None else None
+
+
+class YesNoBoolean(types.TypeDecorator):
+    impl = types.Boolean
+    cache_ok = True
+
+    def process_bind_param(self, value, dialect):
+        return value == "Y" if isinstance(value, str) else value
 
 
 class DelegatingInterval(types.TypeDecorator):
@@ -566,6 +575,105 @@ def test_imprecise_decimal_map_value_is_not_rounded_after_null():
     assert DefaultParameterFormatter().format(operation, parameters) == (
         "INSERT INTO t (c) VALUES (MAP(ARRAY['a'], ARRAY[DECIMAL '1.5']))"
     )
+
+
+@pytest.mark.parametrize(
+    ("comparison", "parameters", "expected"),
+    [
+        (
+            any_(column("items", AthenaArray(OffsetInteger()))) == bindparam("v"),
+            {"v": 3},
+            "2 = _pyathena_element_0",
+        ),
+        (
+            any_(column("items", AthenaArray(YesNoBoolean()))) == bindparam("v"),
+            {"v": "Y"},
+            "True = _pyathena_element_0",
+        ),
+        (
+            any_(column("items", AthenaArray(OffsetInteger())))
+            == bindparam("v", type_=types.Boolean()),
+            {"v": 3},
+            "2 = _pyathena_element_0",
+        ),
+        (
+            any_(column("items", AthenaArray(OffsetInteger()))).between(
+                bindparam("low"), bindparam("high")
+            ),
+            {"low": 3, "high": 5},
+            "_pyathena_element_0 BETWEEN 2 AND 4",
+        ),
+        (
+            any_(column("items", AthenaArray(Integer, dimensions=2))).between([1, 2], [3, 4]),
+            None,
+            "_pyathena_element_0 BETWEEN CAST(ARRAY[1, 2] AS ARRAY(INTEGER)) "
+            "AND CAST(ARRAY[3, 4] AS ARRAY(INTEGER))",
+        ),
+        (
+            any_(
+                column("items", Integer().with_variant(AthenaArray(Integer), "awsathena"))
+            ).between(1, 3),
+            None,
+            "_pyathena_element_0 BETWEEN 1 AND 3",
+        ),
+        (
+            any_(column("items", AthenaArray(OffsetInteger()))).between(bindparam("v", 3), 3),
+            None,
+            "_pyathena_element_0 BETWEEN 3 AND 2",
+        ),
+        (
+            bindparam("v") == any_(column("items", AthenaArray(OffsetInteger()))),
+            {"v": 3},
+            "3 = _pyathena_element_0",
+        ),
+        (
+            any_(column("items", AthenaArray(OffsetInteger()))) == literal(3, Integer()),
+            None,
+            "3 = _pyathena_element_0",
+        ),
+        (
+            func.json_array_contains(
+                any_(column("items", AthenaArray(JSON))), literal(True)
+            ).as_comparison(2, 1),
+            None,
+            "json_array_contains(_pyathena_element_0, True)",
+        ),
+    ],
+    ids=[
+        "untyped_comparison",
+        "decorated_boolean_element",
+        "explicit_boolean",
+        "untyped_between",
+        "two_dimensional_between",
+        "variant_between",
+        "value_keeps_its_type",
+        "bind_written_first",
+        "explicit_type",
+        "function_argument",
+    ],
+)
+def test_quantified_comparison_bind_types(comparison, parameters, expected):
+    # A bind parameter compared with an element gets the element type when
+    # SQLAlchemy typed it for the quantifier; one with its own type keeps it.
+    assert executed_sql(select(comparison), parameters) == (
+        f"SELECT any_match((items), _pyathena_element_0 -> {expected}) AS anon_1"
+    )
+
+
+def test_quantified_between_moved_bounds_compile_again():
+    items = column("items", AthenaArray(OffsetInteger()))
+    moved = select(any_(items).between(func.abs(column("x", Integer)), bindparam("high")))
+    expected = (
+        "SELECT zip_with(ARRAY[ROW(abs(x), 4)], ARRAY[(items)], "
+        "(_pyathena_element_1, _pyathena_element_2) -> any_match(_pyathena_element_2, "
+        "_pyathena_element_0 -> _pyathena_element_0 BETWEEN "
+        "_pyathena_element_1[1] AND _pyathena_element_1[2]))[1] AS anon_1"
+    )
+    # Compiling leaves the caller's bounds as they were, including their types.
+    original = str(moved.params(high=True).compile(compile_kwargs={"literal_binds": True}))
+    assert executed_sql(moved, {"high": 5}) == expected
+    assert executed_sql(moved, {"high": 5}) == expected
+    assert str(moved.params(high=True).compile(compile_kwargs={"literal_binds": True})) == original
 
 
 def test_in_requires_numeric_precision():

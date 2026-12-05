@@ -2474,6 +2474,19 @@ class TestAthenaDuckDBStatementCompiler:
             "CASE WHEN (items) IS NULL THEN NULL ELSE 2 < ALL ((items)) END"
         )
 
+    def test_array_quantifier_bind_parameter_has_element_type(self):
+        # SQLAlchemy types an untyped bind parameter written after the
+        # quantifier as BOOLEAN; it is compared with an element.
+        engine, calls = recording_engine(engine_profile=ENGINE_DUCKDB)
+        with engine.connect() as connection:
+            connection.execute(
+                select(any_(column("items", AthenaArray(Integer))) == bindparam("v")), {"v": 3}
+            )
+        ((_, operation, parameters),) = calls
+        assert DuckDBParameterFormatter().format(operation, parameters) == (
+            "SELECT CASE WHEN (items) IS NULL THEN NULL ELSE 3 = ANY ((items)) END AS anon_1"
+        )
+
     @pytest.mark.parametrize("decorated_side", ["left", "right"])
     def test_decimal_division_reads_type_decorators(self, decorated_side):
         # A TypeDecorator divides as its impl type, on either side, so the quotient
