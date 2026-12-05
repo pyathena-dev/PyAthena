@@ -90,7 +90,7 @@ class AthenaStruct(_CompositeValueType, TypeEngine[dict[str, Any]]):
         return (
             type(self),
             tuple((name, type_._static_cache_key) for name, type_ in self.fields.items()),
-            _ArrayTypeInspector.element_variant_keys(self._element_types()),
+            _ArrayTypeInspector.element_keys(self._element_types()),
         )
 
     @override

@@ -85,7 +85,7 @@ class AthenaMap(_CompositeValueType, TypeEngine[dict[str, Any]]):
     def _static_cache_key(self):
         return (
             super()._static_cache_key,
-            _ArrayTypeInspector.element_variant_keys(self._element_types()),
+            _ArrayTypeInspector.element_keys(self._element_types()),
         )
 
     @override
