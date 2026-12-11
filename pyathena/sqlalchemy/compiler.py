@@ -22,6 +22,7 @@ from sqlalchemy.sql.elements import (
     Cast,
     ClauseList,
     CollectionAggregate,
+    ExpressionClauseList,
     Null,
     Slice,
     TextClause,
@@ -768,6 +769,45 @@ class AthenaStatementCompiler(SQLCompiler):
         self._array_lambda_index = index + 1
         return f"_pyathena_element_{index}"
 
+    def _compared_as_element(
+        self,
+        operand: Any,
+        aggregate: CollectionAggregate[Any],
+        item_type: TypeEngine[Any],
+        element_comparison: bool,
+    ) -> Any:
+        """Give a bind parameter compared with an ARRAY quantifier the element type.
+
+        The SQL compares the operand with each element, while SQLAlchemy types
+        a bind parameter for the comparison with the quantifier: an untyped one
+        gets the quantifier's BOOLEAN type, and a value gets the array's scalar
+        item type, or the declared type of a column that is an array only in
+        this dialect. A BOOLEAN value of IN or argument of a function used as a
+        comparison is not retyped for being BOOLEAN, and a bind parameter with
+        another type keeps it, as one compared with a column does.
+
+        Args:
+            operand: An operand compared with the quantifier.
+            aggregate: The ``any_()`` or ``all_()`` of the comparison.
+            item_type: The array's element type in this dialect.
+            element_comparison: Whether the comparison compares the operand
+                with an element, which IN and a function used as a comparison
+                do not.
+
+        Returns:
+            The operand, or a copy of the bind parameter with the element type.
+        """
+        if isinstance(operand, BindParameter) and (
+            isinstance(item_type, types.ARRAY)
+            or (
+                operand.type is aggregate.element.type
+                and operand.type._type_affinity is not types.ARRAY
+            )
+            or (element_comparison and type(operand.type) is types.Boolean)
+        ):
+            return operand._with_binary_element_type(item_type)
+        return operand
+
     @override
     def visit_binary(
         self,
@@ -810,18 +850,27 @@ class AthenaStatementCompiler(SQLCompiler):
                 sql_function._reset_memoizations()
                 predicate.sql_function = sql_function
             item_type = _ArrayTypeInspector.item_type(array_type)
+            element_comparison = not isinstance(binary, FunctionAsBinary) and (
+                binary.operator not in (operators.in_op, operators.not_in_op)
+            )
             if aggregate_on_left:
                 predicate.left = Column(variable, item_type)
+                if binary.operator in (
+                    operators.between_op,
+                    operators.not_between_op,
+                ) and isinstance(predicate.right, ExpressionClauseList):
+                    # Replace the bounds in a copy, not in the caller's list.
+                    bounds = predicate.right._clone()
+                    bounds.clauses = tuple(
+                        self._compared_as_element(bound, aggregate, item_type, element_comparison)
+                        for bound in predicate.right.clauses
+                    )
+                    predicate.right = bounds
             else:
                 predicate.right = Column(variable, item_type)
-                if isinstance(predicate.left, BindParameter) and (
-                    isinstance(item_type, types.ARRAY)
-                    or (
-                        predicate.left.type is aggregate.element.type
-                        and predicate.left.type._type_affinity is not types.ARRAY
-                    )
-                ):
-                    predicate.left = predicate.left._with_binary_element_type(item_type)
+                predicate.left = self._compared_as_element(
+                    predicate.left, aggregate, item_type, element_comparison
+                )
             if from_linter is not None and operators.is_comparison(binary.operator):
                 if lateral_from_linter is not None:
                     enclosing = [kw["enclosing_lateral"]]
