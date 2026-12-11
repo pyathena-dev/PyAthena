@@ -2,8 +2,8 @@
 
 # SQLAlchemy
 
-Install SQLAlchemy with `pip install "SQLAlchemy>=2.0.44"` or `pip install PyAthena[sqlalchemy]`.
-Supported SQLAlchemy is 2.0.44 or higher.
+Install SQLAlchemy with `pip install "SQLAlchemy>=2.0.52"` or `pip install PyAthena[sqlalchemy]`.
+Supported SQLAlchemy is 2.0.52 or higher.
 
 For async support (`create_async_engine`), install with `pip install PyAthena[aiosqlalchemy]`.
 
@@ -218,7 +218,7 @@ location
   Without this option, the location is `<base>/<schema>/<table>/`.
   `<base>` is the `location` connection option or, when that option is not set, the S3 staging directory from the engine's connection options: `s3_staging_dir` in `cursor_kwargs` if given, otherwise the `s3_staging_dir` connection option, otherwise the `AWS_ATHENA_S3_STAGING_DIR` environment variable when the statement is compiled.
   `<schema>` is the table's schema after the connection's `schema_translate_map` execution option is applied; for a table left without one, or mapped to `None`, it is the default schema described in [Reflection and identifiers](#reflection-and-identifiers).
-  Before the engine first connects, a table left without a schema uses the `schema_name` connection option (which `cursor_kwargs` can override), or `default` when that is not set.
+  Before the engine first connects, a table left without a schema uses the `schema_name` query parameter of the connection string, otherwise its database, or `default` when neither is set.
   Except for [Amazon S3 Tables](#amazon-s3-tables), which take no location, compiling `CREATE TABLE` raises `CompileError` when neither `location` nor an S3 staging directory is available.
 
   value: s3://bucket/path/to/
@@ -374,7 +374,7 @@ Within a string literal, escape a backslash or a single quote with a backslash.
 Write `%` as `%%` under the default `pyformat` parameter style, which is `%25%25` when url encoded.
 
 Connection options given in `connect_args`, such as the table options, `s3_staging_dir`, `catalog_name`, and `cursor_kwargs`, apply to DDL once the dialect is initialized, which normally happens on the engine's first connection: DDL then uses the options that the dialect passed to the connection that initialized it, including changes that a `do_connect` event handler makes to them.
-Before that, and for an engine whose initializing connection the dialect did not create, such as one that `creator=`, `pool=`, or a `do_connect` event handler returns, DDL uses the options that `create_engine()` gave the dialect: those of the connection string, which SQLAlchemy 2.0.47 and earlier also update in place with `connect_args` and with the changes of `do_connect` event handlers.
+Before that, and for an engine whose initializing connection the dialect did not create, such as one that `creator=`, `pool=`, or a `do_connect` event handler returns, DDL uses the options that `create_engine()` gave the dialect: those of the connection string.
 
 Under the `pyformat` parameter style with the `no_parameters` execution option, the cursor does not format the statement.
 Write `%` once in these strings and in dict keys and values; a `%` in a comment or a location reaches Athena doubled.
@@ -838,6 +838,8 @@ An `AthenaStruct` without fields raises `CompileError` in both.
 Athena `FLOAT` and `REAL` are the same 32-bit floating-point type, which keeps about seven significant digits.
 Use `Double` for 64-bit values.
 `Float(precision)` does not change the Athena type.
+A value of a floating-point or fixed-point type rendered inline, as with `literal_binds` or `literal_execute`, is written by SQLAlchemy, which writes a numeric string such as `"1.250"` as is and rejects a value for which `decimal.Decimal(value)` raises, such as `"1 OR 1=1"` or a NumPy integer.
+SQLAlchemy raises such a rejection as `CompileError` when the statement is compiled, and, for a `literal_execute` parameter, as a `StatementError` whose `orig` is the `CompileError` when the statement is executed.
 
 ## Bulk inserts
 

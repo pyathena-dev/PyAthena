@@ -377,10 +377,9 @@ class AthenaDialect(DefaultDialect):
         # (e.g. catalog_name for S3 Tables detection). Assigned here rather than
         # in create_connect_args because subclass dialects call this method
         # directly and mutate the returned dict afterwards; sharing the same
-        # object keeps _connect_options in sync with their updates, and with
-        # connect_args on SQLAlchemy 2.0.47 and earlier, which update it in
-        # place. Once the engine has connected, the options are those of its
-        # first connection (see initialize()).
+        # object keeps _connect_options in sync with their updates. Once the
+        # engine has connected, the options are those of its first connection
+        # (see initialize()).
         if not self._connected:
             self._connect_options = opts
         return opts
@@ -400,13 +399,13 @@ class AthenaDialect(DefaultDialect):
 
     @override
     def initialize(self, connection: Connection) -> None:
-        # SQLAlchemy calls this on an engine's first connection. From SQLAlchemy
-        # 2.0.48, create_engine() passes connect_args to the connection without
-        # adding them to the dict that create_connect_args() returned, so the
-        # DDL options are taken from the arguments that connect() created the
-        # initializing connection with. A connection that the dialect did not
-        # create, such as one that creator= returns, leaves the connection
-        # options as they are.
+        # SQLAlchemy calls this on an engine's first connection. create_engine()
+        # passes connect_args to the connection without adding them to the dict
+        # that create_connect_args() returned, so the DDL options are taken
+        # from the arguments that connect() created the initializing
+        # connection with. A connection that the dialect did not create, such
+        # as one that creator= returns, leaves the connection options as they
+        # are.
         created = self._connection_arguments.pop(
             id(self._raw_connection(connection).dbapi_connection), None
         )

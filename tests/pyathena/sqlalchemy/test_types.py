@@ -1,7 +1,8 @@
 import json
 
+import numpy as np
 import pytest
-from sqlalchemy import types
+from sqlalchemy import exc, literal, select, types
 
 from pyathena.sqlalchemy.rest import AthenaRestDialect
 
@@ -41,3 +42,24 @@ class TestAthenaJSON:
             {"a": 1},
         )
         assert self._process(types.JSON(), {"a": 1}, "json", dialect) == {"a": 1}
+
+
+def _literal_sql(expression, compile_kwargs):
+    statement = select(expression)
+    return str(statement.compile(dialect=AthenaRestDialect(), compile_kwargs=compile_kwargs))
+
+
+@pytest.mark.parametrize(
+    "type_", [types.Numeric(10, 2), types.DECIMAL(10, 2), types.Float(), types.Double()]
+)
+@pytest.mark.parametrize("value", ["1 OR 1=1", np.int64(7)], ids=["string", "numpy_int64"])
+@pytest.mark.parametrize(
+    ("literal_execute", "compile_kwargs"),
+    [(False, {"literal_binds": True}), (True, {"render_postcompile": True})],
+)
+def test_non_numeric_literal_raises(type_, value, literal_execute, compile_kwargs):
+    # SQLAlchemy's own literal processor checks that decimal.Decimal() reads the
+    # value as a number.
+    expression = literal(value, type_, literal_execute=literal_execute)
+    with pytest.raises(exc.CompileError):
+        _literal_sql(expression, compile_kwargs)
