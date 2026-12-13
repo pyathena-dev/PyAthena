@@ -1109,18 +1109,19 @@ class TestAthenaDialect:
             connect_args={"location": "s3://args-location/"},
         )
 
-        @sqlalchemy.event.listens_for(engine.pool, "first_connect")
-        def connect_another(dbapi_connection, connection_record):
-            _, arguments = engine.dialect.create_connect_args(engine.url)
-            engine.dialect.connect(**arguments, location="s3://other-location/").close()
+        with contextlib.ExitStack() as stack:
+            stack.callback(engine.dispose)
 
-        table = Table("events", MetaData(), Column("id", types.Integer))
-        try:
+            @sqlalchemy.event.listens_for(engine.pool, "first_connect")
+            def connect_another(dbapi_connection, connection_record):
+                _, arguments = engine.dialect.create_connect_args(engine.url)
+                other = engine.dialect.connect(**arguments, location="s3://other-location/")
+                stack.callback(other.close)
+
+            table = Table("events", MetaData(), Column("id", types.Integer))
             with engine.connect():
                 pass
             ddl = str(CreateTable(table).compile(engine))
-        finally:
-            engine.dispose()
         assert "LOCATION 's3://args-location/shared/events/'" in ddl
 
     @pytest.mark.usefixtures("version_3_work_groups")

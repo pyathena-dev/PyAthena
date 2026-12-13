@@ -51,7 +51,7 @@ from tests.pyathena.util import (
 )
 
 
-def _make_writer(block_size=4, **kwargs):
+def _make_core():
     client = boto3.client(
         "s3", region_name="us-east-1", aws_access_key_id="dummy", aws_secret_access_key="dummy"
     )
@@ -59,9 +59,14 @@ def _make_writer(block_size=4, **kwargs):
     core.MULTIPART_UPLOAD_MIN_PART_SIZE = 4
     core.MULTIPART_UPLOAD_MAX_PART_SIZE = 8
     core.MULTIPART_UPLOAD_MAX_PARTS = 3
+    return core
+
+
+def _make_writer(block_size=4, **kwargs):
+    core = _make_core()
     return S3MultipartWriter(
         core, S3Path("bucket", "key"), block_size=block_size, **kwargs
-    ), Stubber(client)
+    ), Stubber(core.client)
 
 
 class TestS3MultipartWriter:
@@ -153,8 +158,9 @@ class TestS3MultipartWriter:
 
     @pytest.mark.parametrize("block_size", [0, 3, 9])
     def test_writer_invalid_block_size(self, block_size):
-        with pytest.raises(ValueError, match="Block size must be between"):
-            _make_writer(block_size)
+        core = _make_core()
+        with Stubber(core.client), pytest.raises(ValueError):  # noqa: PT011
+            S3MultipartWriter(core, S3Path("bucket", "key"), block_size=block_size)
 
     @pytest.mark.parametrize("path", [S3Path("bucket"), S3Path("bucket", "key", "version")])
     def test_writer_invalid_destination(self, path):

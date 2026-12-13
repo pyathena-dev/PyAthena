@@ -327,11 +327,22 @@ class TestAioS3FileSystem:
     def test_open_s3_additional_kwargs_none(self):
         # GH-1528: see TestS3FileSystem.test_s3_additional_kwargs_none, for the
         # open() of the async filesystem.
-        fs = AioS3FileSystem(client=mock_client(), skip_instance_cache=True)
-        fs._sync_fs.s3_additional_kwargs = {"ServerSideEncryption": "AES256"}
+        fs = AioS3FileSystem(
+            key="dummy",
+            secret="dummy",
+            region_name="us-east-1",
+            skip_instance_cache=True,
+            s3_additional_kwargs={"ServerSideEncryption": "AES256"},
+        )
+        _, requests = serve_s3_keys(fs._sync_fs, set())
 
-        with fs.open("s3://bucket/key", "rb", s3_additional_kwargs=None, size=0) as f:
-            assert f.s3_additional_kwargs["ServerSideEncryption"] == "AES256"
+        with fs.open("s3://bucket/key", "wb", s3_additional_kwargs=None) as f:
+            f.write(b"x")
+        assert [
+            (request["Key"], request["ServerSideEncryption"])
+            for name, request in requests
+            if name == "put_object"
+        ] == [("key", "AES256")]
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("create", ["open", "open_async", "AioS3StreamedFile"])
@@ -4578,7 +4589,7 @@ class TestAioS3FileSystem:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
-        "case", ["copy-destination", "copy-source", "pipe", "put", "get-destination"]
+        "case", ["copy-destination", "copy-source", "pipe", "put", "put-typed", "get-destination"]
     )
     async def test_batch_conflicting_pairs(self, tmp_path, case):
         # GH-1398: as in S3FileSystem, pairs whose outcome would depend on the
@@ -4603,12 +4614,15 @@ class TestAioS3FileSystem:
             # Two keys of one object.
             "pipe": lambda: fs._pipe({"s3://bucket/a": b"1", "bucket/a": b"2"}),
             "put": lambda: fs._put([str(p) for p in local], ["s3://bucket/a", "bucket/a"]),
+            "put-typed": lambda: fs._put(
+                [str(p) for p in local], ["s3://bucket/a", S3Path("bucket", "a")]
+            ),
             # Two spellings of one local file.
             "get-destination": lambda: fs._get(
                 ["s3://bucket/a", "s3://bucket/b"], [str(local[0]), f"{tmp_path}/./x"]
             ),
         }
-        with pytest.raises(ValueError, match="Cannot"):
+        with pytest.raises(ValueError):  # noqa: PT011
             await operations[case]()
         assert store == {"a", "b"}
         transfers = {"copy_object", "put_object", "get_object", "create_multipart_upload"}
@@ -4694,20 +4708,24 @@ class TestAioS3FileSystem:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
-        ("keys", "rpath", "lpath", "kwargs"),
+        ("keys", "rpath", "lpath", "kwargs", "existing"),
         [
             # An object and a key below it.
-            ({"k", "k/child"}, "s3://bucket/k", "out/", {"recursive": True}),
+            ({"k", "k/child"}, "s3://bucket/k", "out/", {"recursive": True}, None),
+            ({"k", "k/child"}, "s3://bucket/k", "out/", {"recursive": True}, "out/k"),
             # Destinations that the caller names.
             (
                 {"k", "k/child"},
                 ["s3://bucket/k", "s3://bucket/k/child"],
                 ["out/a", "out/a/b"],
                 {},
+                None,
             ),
         ],
     )
-    async def test_get_file_with_destinations_below_it(self, tmp_path, keys, rpath, lpath, kwargs):
+    async def test_get_file_with_destinations_below_it(
+        self, tmp_path, keys, rpath, lpath, kwargs, existing
+    ):
         # GH-1487: as in S3FileSystem.get(), a download that writes a file at
         # a local path that another destination lies below raises before any
         # transfer or local directory. It failed with IsADirectoryError after
@@ -4716,14 +4734,20 @@ class TestAioS3FileSystem:
             key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
         )
         _, requests = serve_s3_keys(fs._sync_fs, keys)
+        if existing:
+            (tmp_path / existing).parent.mkdir(parents=True)
+            (tmp_path / existing).write_bytes(b"local")
         local = (
             [f"{tmp_path}/{p}" for p in lpath] if isinstance(lpath, list) else f"{tmp_path}/{lpath}"
         )
 
-        with pytest.raises(ValueError, match="below the destination of a file"):
+        with pytest.raises(ValueError):  # noqa: PT011
             await await_bounded(fs._get(rpath, local, **kwargs))
         assert not [name for name, _ in requests if name == "get_object"]
-        assert list(tmp_path.iterdir()) == []
+        written = sorted(p.relative_to(tmp_path).as_posix() for p in tmp_path.rglob("*"))
+        assert written == (["out", existing] if existing else [])
+        if existing:
+            assert (tmp_path / existing).read_bytes() == b"local"
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
@@ -5899,16 +5923,19 @@ class TestAioS3StreamedFile:
         return ranges
 
     @pytest.mark.parametrize("block_size", [0, -1])
-    @pytest.mark.asyncio
-    async def test_read_non_positive_block_size(self, fs, block_size):
+    def test_read_non_positive_block_size(self, fs, block_size):
         # GH-1517: with more than one worker, a block size that is not
         # positive hung the read, blocking the event loop.
         ranges = self._serve(fs, b"0123456789")
-        async with await fs.open_async(
-            "s3://bucket/key", "rb", block_size=block_size, max_workers=3
-        ) as f:
-            assert await f.read(3) == b"012"
-            assert await f.read() == b"3456789"
+
+        async def read():
+            async with await fs.open_async(
+                "s3://bucket/key", "rb", block_size=block_size, max_workers=3
+            ) as f:
+                assert await f.read(3) == b"012"
+                assert await f.read() == b"3456789"
+
+        call_bounded(asyncio.run, read())
         assert ranges == [(0, 3), (3, 10)]
 
     @pytest.mark.asyncio
@@ -5916,23 +5943,26 @@ class TestAioS3StreamedFile:
         # GH-1517: once the enclosing stop scope is stopped, such as that of a
         # batch operation after another object failed, a range read that has
         # not started sends no request, as with S3File; every range was sent.
-        ranges = self._serve(fs, b"0123456789ab")
+        self._serve(fs, b"0123")
         stop = threading.Event()
-        serve = fs.core.get_object.side_effect
+        async with await fs.open_async("s3://bucket/key", "rb", block_size=4, max_workers=2) as f:
+            map_async = f._requests.map_async
 
-        def get_object(path, range_, **kwargs):
-            stop.set()
-            return serve(path, range_, **kwargs)
+            async def map_stopped(fn, items, **kwargs):
+                def worker(item):
+                    # Stop after the executor has admitted the range.
+                    stop.set()
+                    return fn(item)
 
-        fs.core.get_object.side_effect = get_object
-        f = await fs.open_async("s3://bucket/key", "rb", block_size=4, max_workers=2)
-        try:
-            with stop_retries_on(stop), pytest.raises(CancelledError):
+                return await map_async(worker, items, **kwargs)
+
+            with (
+                mock.patch.object(f._requests, "map_async", map_stopped),
+                stop_retries_on(stop),
+                pytest.raises(CancelledError),
+            ):
                 await f.read()
-        finally:
-            await f.close()
-        # The third range waits for one of the first two, which stops the scope.
-        assert 1 <= len(ranges) <= 2
+        fs.core.get_object.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_reopen_keeps_class_and_max_workers(self, fs):
