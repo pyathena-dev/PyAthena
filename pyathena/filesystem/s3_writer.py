@@ -664,9 +664,10 @@ class S3WriteSession:
         """Return the error of the first failure of a request, if any, instead of raising it.
 
         For a caller that reports the outcome of the write without continuing
-        it. As :meth:`check` raises it: the first failure itself if it has not
-        been raised yet, which the session then no longer keeps, and otherwise
-        an :class:`S3WriteStateError` that describes it.
+        it. Like :meth:`check`, it is the first failure itself if it has not
+        been raised yet, which the session then no longer keeps, and
+        otherwise an :class:`S3WriteStateError` that describes it, here as a
+        write that cannot be committed.
 
         Returns:
             The error, or None if no request of the write has failed.
