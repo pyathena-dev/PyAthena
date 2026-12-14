@@ -49,6 +49,22 @@ Passing along an AI-generated answer without checking it does not resolve a revi
 Self-review and independent review can help find defects, but neither is evidence that an unrun test passed.
 Report only checks that actually ran, distinguish local results from CI results, and disclose skipped or incomplete validation.
 
+Using AI tools is optional, and a commit written without them needs no marker.
+A commit that an AI model wrote or helped write names the model and its version in one of these trailers:
+
+```text
+Co-authored-by: Claude Opus 5.5 <noreply@anthropic.com>
+Generated-by: Claude Opus 5.5
+Assisted-by: GPT-5.4
+```
+
+`Co-authored-by` lists the model as a co-author on GitHub; write `Generated-by` or `Assisted-by` if you do not want that.
+A bare `AI` or a tool name alone, such as `Claude Code`, does not name the model.
+When you squash commits, copy these trailers into the squashed commit's message.
+
+Pull requests that appear to be AI-generated but carry no such trailer are closed without review.
+Disclosure does not oblige a review either: a pull request whose author cannot explain the change or investigate review questions, as described above, may also be closed.
+
 ## Validate in your own environment
 
 Follow the [testing guide](testing.md) to install the development tools and prepare an AWS test environment.
