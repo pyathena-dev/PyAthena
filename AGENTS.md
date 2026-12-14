@@ -28,6 +28,7 @@ Preserve existing and upstream copyright notices; do not apply the new original-
 - Follow [independent-review](.agents/skills/independent-review/SKILL.md) after both rounds; Codex-authored changes use Claude Code `claude-fable-5-1`, profile `max`, effort `high`, never Enterprise.
 - Post new review records inline on relevant diff lines using the GitHub review API's `comments` array with an empty review body; record repairs with the review-comment reply API.
 - Use `gh` for GitHub operations, and write commits, PR text, and review comments in English.
+- A commit that an agent wrote or helped write names the model and its version in a `Co-authored-by`, `Generated-by`, or `Assisted-by` trailer, never a bare `AI` or a tool name; a squash copies those trailers into its message ([AI-assisted contributions](docs/contributing.md#ai-assisted-contributions)).
 - During PR delivery, fix the bugs and problems found while working as [Resolve found defects](.agents/skills/development-workflow/SKILL.md#resolve-found-defects) describes; an issue alone does not resolve them.
 - A review-only request keeps its specified scope and side-effect limits; it does not start PR delivery.
 
