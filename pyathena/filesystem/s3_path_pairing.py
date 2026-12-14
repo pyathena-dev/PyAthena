@@ -45,8 +45,9 @@ class S3PathPairing:
 
     The pairing is a frozen dataclass of the paths as given, and holds no
     filesystem. The caller makes the lookups that it asks for
-    (:attr:`expands`, :attr:`skips_directories`, :attr:`looks_up_destination`
-    and :meth:`conflict_candidates`) with its own requests and cache: it
+    (:attr:`expands`, :attr:`skips_directories`,
+    :meth:`looks_up_destination_for` and :meth:`conflict_candidates`) with
+    its own requests and cache: it
     expands the sources, leaves out the directories when
     :attr:`skips_directories` says so, and passes the results in. A
     ``sources``, ``destination_is_dir`` or ``missing`` that a rule needs and
@@ -100,7 +101,8 @@ class S3PathPairing:
         True for an ``S3Path`` source or a string source that is neither a
         glob pattern nor ends with a slash, copied to an ``S3Path`` or a
         string destination that does not end with a slash. :meth:`copy_pairs`
-        then needs ``destination_is_dir``.
+        then needs ``destination_is_dir``, also in the cases that
+        :meth:`looks_up_destination_for` adds.
         """
         return (
             isinstance(self.path1, S3Path)
@@ -196,7 +198,7 @@ class S3PathPairing:
         source_is_str = isinstance(path1, (str, S3Path))
         glob = isinstance(path1, str) and S3Path.is_glob(path1)
         # As in fsspec's copy(); destination_is_dir is None only when
-        # looks_up_destination is false, where the other terms decide.
+        # looks_up_destination_for() is false, where the other terms decide.
         dest_is_dir = (isinstance(path2, str) and trailing_sep(path2)) or (
             isinstance(path2, (str, S3Path)) and bool(destination_is_dir)
         )
