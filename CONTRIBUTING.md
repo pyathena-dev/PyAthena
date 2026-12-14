@@ -10,7 +10,7 @@ SPDX-License-Identifier: MIT
 # Contributing
 
 Contributions, including AI-assisted contributions, are welcome.
-Disclose AI assistance and name the model, as the contribution guide describes; pull requests that appear to be AI-generated but do not disclose it are closed without review.
+If AI tools wrote any part of a change, disclose it and name the model, as the contribution guide describes; pull requests that appear to be AI-generated but do not disclose it are closed without review.
 Except for trivial fixes such as typos, [start with an issue](https://github.com/pyathena-dev/PyAthena/issues/new/choose) and agree on the problem and approach before implementing a change.
 
 Contributors are responsible for understanding, testing, and maintaining their proposed changes through review.
