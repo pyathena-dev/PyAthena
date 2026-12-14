@@ -6286,7 +6286,7 @@ class TestAioS3StreamedFile:
         f = await fs.open_async("s3://bucket/key", "wb", block_size=block_size, max_workers=1)
         await f.write(b"a" * block_size)
         # Resolves once the part has failed, with max_workers=1.
-        await asyncio.wrap_future(f._session.ready())
+        await await_bounded(asyncio.wrap_future(f._session.ready()))
         first = asyncio.ensure_future(f.close())
         try:
             assert await asyncio.to_thread(aborting.wait, EVENT_TIMEOUT)
@@ -6340,13 +6340,57 @@ class TestAioS3StreamedFile:
             first.cancel()
             with pytest.raises(asyncio.CancelledError):
                 await await_bounded(first)
-            with pytest.raises(S3WriteStateError, match="PermissionError: Access Denied"):
+            with pytest.raises(S3WriteStateError, match="Access Denied"):
                 await await_bounded(close)
         finally:
             release.set()
         assert f.closed
         fs.core.abort_multipart_upload.assert_called_once()
         fs.core.complete_multipart_upload.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_cancelled_final_flush_leaves_part_failure_to_its_commit(self, fs):
+        # GH-1692: a final flush cancelled while its commit waits to run, with
+        # no close waiting for it, leaves the failure of a part to the commit,
+        # which raises it and evicts the missing bucket. The cancelled flush
+        # took the failure, so that the commit raised S3WriteStateError, which
+        # evicted nothing.
+        block_size = S3Core.MULTIPART_UPLOAD_MIN_PART_SIZE
+        uploading, release_part = threading.Event(), threading.Event()
+        committing, release_commit = threading.Event(), threading.Event()
+
+        def upload_part(**kwargs):
+            uploading.set()
+            release_part.wait(EVENT_TIMEOUT)
+            raise s3_client_error("NoSuchBucket", 404, bucket_name="bucket")
+
+        fs.core.upload_part = mock.MagicMock(side_effect=upload_part)
+        self._cache_file(fs, "other")
+        f = await fs.open_async("s3://bucket/key", "wb", block_size=block_size, max_workers=1)
+        complete_upload = f._complete_upload
+
+        def held_complete_upload(buffer):
+            committing.set()
+            release_commit.wait(EVENT_TIMEOUT)
+            complete_upload(buffer)
+
+        f._complete_upload = held_complete_upload
+        await f.write(b"a" * block_size)
+        assert await asyncio.to_thread(uploading.wait, EVENT_TIMEOUT)
+        flush = asyncio.ensure_future(f.flush(force=True))
+        try:
+            assert await asyncio.to_thread(committing.wait, EVENT_TIMEOUT)
+            release_part.set()
+            await wait_until(lambda: f._session._failure_summary is not None)
+            flush.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await await_bounded(flush)
+            release_commit.set()
+            await await_bounded(f.close())
+        finally:
+            release_part.set()
+            release_commit.set()
+        assert fs._sync_fs._listing_cache.get_lookup(S3Path("bucket", "other"), {}) is None
 
     @pytest.mark.parametrize("exit_", ["during the abort", "afterwards"])
     @pytest.mark.asyncio

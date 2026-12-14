@@ -3155,8 +3155,9 @@ class AioS3StreamedFile(AbstractAsyncStreamedFile):
         of the one that it waited for, if any, unless its task was cancelled;
         if the task of a close or a final flush that it waited for was
         cancelled, it raises the failure of the write that the cancellation
-        masked, such as that of the commit or of a part, and returns if no
-        request of the write failed, also when the write was not committed.
+        masked, such as that of the commit or of a part, or an
+        ``S3WriteStateError`` that describes a failed part, and returns if the
+        write had not failed, also when the write was not committed.
         The file is closed when a close that waits returns, also after a final
         flush, which then closes the file before it ends. An exit with an
         exception that waits begins the abort of the write first, unless its
@@ -3293,24 +3294,25 @@ class AioS3StreamedFile(AbstractAsyncStreamedFile):
 
         For an owner that commits the write, a close or a final flush: it
         raises its cancellation instead, and the closes that wait for it
-        raise this failure (see :meth:`_close_once`). The failure is that of
-        the commit, once the commit has ended; otherwise that of the step
-        whose cleanup the cancellation interrupted (see
-        :meth:`_close_without_commit_after`); otherwise the first failure of
-        a request of the write that no step has raised yet, or an
-        :class:`~pyathena.filesystem.s3_writer.S3WriteStateError` that
+        raise this failure (see :meth:`_close_once`). Once the commit has
+        been submitted, it is the failure of the commit, which owns the
+        outcome of the write, once the commit has ended, and none while the
+        commit runs, as for a final flush that no close waits for.
+        Otherwise it is that of the step whose cleanup the cancellation
+        interrupted (see :meth:`_close_without_commit_after`), or else the
+        first failure of a request of the write that no step has raised, or
+        an :class:`~pyathena.filesystem.s3_writer.S3WriteStateError` that
         describes it (see
         :meth:`~pyathena.filesystem.s3_writer.S3WriteSession.first_failure`).
 
         Returns:
-            The failure, or None if no request of the write has failed.
+            The failure, or None if the write has not failed.
         """
         commit = self._commit_future
-        # A commit cancelled before it started has no outcome.
-        if commit is not None and commit.done() and not commit.cancelled():
-            failure = commit.exception()
-            if isinstance(failure, Exception):
-                return failure
+        if commit is not None and self._commit_submitted():
+            # The session's failure is left to a commit that still runs.
+            failure = commit.exception() if commit.done() else None
+            return failure if isinstance(failure, Exception) else None
         if self._masked_failure is not None:
             return self._masked_failure
         failure = self._session.first_failure() if self._session is not None else None
