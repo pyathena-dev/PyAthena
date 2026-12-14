@@ -957,9 +957,10 @@ written and the path is a directory: `get_file` of `dir/` downloads a folder mar
 `dir/`.
 
 A single source string of `copy`, `mv`, or `get` that ends in a slash, such as
-`s3://YOUR_S3_BUCKET/src/`, names the contents of the directory `src`, as in fsspec:
-they are written below the destination under their keys below `src`, also when
-`maxdepth` leaves a single one. Where it names the object `src` instead, the object is
+`s3://YOUR_S3_BUCKET/src/`, names the contents of the directory `src`, as in fsspec.
+They are written below the destination under their keys below `src`, unlike fsspec
+also when `maxdepth` leaves a single key or keys that share a longer prefix, which
+fsspec names after that prefix. Where it names the object `src` instead, the object is
 copied as `s3://YOUR_S3_BUCKET/src` would be: into a destination that ends in a slash
 or is an existing directory, as `src` in it, and otherwise to the destination itself.
 It names the object `src` when `src` is an object, without `recursive` or with

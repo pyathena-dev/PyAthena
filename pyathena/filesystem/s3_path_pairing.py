@@ -11,7 +11,7 @@ from __future__ import annotations
 
 from collections import Counter
 from collections.abc import Collection, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from typing import Any, cast
 
 from fsspec.implementations.local import trailing_sep
@@ -111,9 +111,16 @@ class S3PathPairing:
                 and not S3Path.is_glob(self.path1)
                 and not self.ends_with_separator(self.path1)
             )
-        ) and (
-            isinstance(self.path2, S3Path)
-            or (isinstance(self.path2, str) and not trailing_sep(self.path2))
+        ) and self._destination_may_be_directory
+
+    @property
+    def _destination_may_be_directory(self) -> bool:
+        """Whether ``path2`` is a single path that may be a directory without ending with a slash.
+
+        True for an ``S3Path`` or a string that does not end with a slash.
+        """
+        return isinstance(self.path2, S3Path) or (
+            isinstance(self.path2, str) and not trailing_sep(self.path2)
         )
 
     def looks_up_destination_for(self, sources: Sequence[str | S3Path]) -> bool:
@@ -122,7 +129,9 @@ class S3PathPairing:
         As :attr:`looks_up_destination`, and also true for a ``path1`` that
         ends with a separator and whose expansion names the object of its key
         (see :meth:`copy_pairs`), which is paired as a ``path1`` without the
-        separator is. :meth:`copy_pairs` then needs ``destination_is_dir``.
+        separator is. :meth:`copy_pairs` then takes ``destination_is_dir``
+        into account, and pairs the object as with a destination that is no
+        directory without it.
 
         Args:
             sources: The expansion of ``path1``, as for :meth:`copy_pairs`.
@@ -131,10 +140,9 @@ class S3PathPairing:
             Whether :meth:`copy_pairs` of the sources needs
             ``destination_is_dir``.
         """
-        if self.looks_up_destination:
-            return True
-        source = self._contents_object(sources)
-        return source is not None and replace(self, path1=source).looks_up_destination
+        return self.looks_up_destination or (
+            self._contents_index(sources) is not None and self._destination_may_be_directory
+        )
 
     def copy_pairs(
         self,
@@ -163,8 +171,10 @@ class S3PathPairing:
                 :attr:`skips_directories` leaves out; needed when
                 :attr:`expands`.
             destination_is_dir: Whether ``path2`` is a directory; needed when
-                :meth:`looks_up_destination_for` the sources is true and there
-                are sources.
+                :attr:`looks_up_destination` is true and there are sources.
+                It also decides the pairing when
+                :meth:`looks_up_destination_for` the sources is true; None is
+                taken as False there.
 
         Returns:
             The sources and their destinations, which keep the form of
@@ -193,12 +203,12 @@ class S3PathPairing:
             raise ValueError("sources is needed to pair the paths.")
         if not sources:
             return []
-        if destination_is_dir is None and self.looks_up_destination_for(sources):
+        if destination_is_dir is None and self.looks_up_destination:
             raise ValueError("destination_is_dir is needed to pair the paths.")
         source_is_str = isinstance(path1, (str, S3Path))
         glob = isinstance(path1, str) and S3Path.is_glob(path1)
         # As in fsspec's copy(); destination_is_dir is None only when
-        # looks_up_destination_for() is false, where the other terms decide.
+        # looks_up_destination is false, where the other terms decide.
         dest_is_dir = (isinstance(path2, str) and trailing_sep(path2)) or (
             isinstance(path2, (str, S3Path)) and bool(destination_is_dir)
         )
@@ -231,10 +241,9 @@ class S3PathPairing:
         destinations = other_paths(root + names, target, exists=exists, flatten=not source_is_str)[
             len(root) :
         ]
-        source = self._contents_object(sources)
-        if source is not None and dest_is_dir:
+        i = self._contents_index(sources)
+        if i is not None and dest_is_dir:
             # Into the directory by its name, as a path1 without the separator.
-            i = list(sources).index(source)
             destinations[i] = other_paths([names[i]], target, exists=True)[0]
         if isinstance(path2, S3Path):
             # The destination that is path2 itself is its key as written.
@@ -350,8 +359,8 @@ class S3PathPairing:
         directory = S3Path.parse(S3Path._split_trailing_separators(path1)[0])
         return directory if directory.key else None
 
-    def _contents_object(self, sources: Sequence[str | S3Path]) -> str | S3Path | None:
-        """Return the source that names the object of the key of a ``path1`` with a separator.
+    def _contents_index(self, sources: Sequence[str | S3Path]) -> int | None:
+        """Return the index of the source naming the object of a ``path1`` ending with a separator.
 
         The sources left after :attr:`skips_directories` has left out the
         directories are no directories. A recursive expansion that lists keys
@@ -362,12 +371,13 @@ class S3PathPairing:
             sources: The expansion of ``path1``, as for :meth:`copy_pairs`.
 
         Returns:
-            The source, or None if the expansion names no such object.
+            The index of the source, or None if ``path1`` does not end with a
+            separator, or its expansion names no such object.
         """
         directory = self._contents_path()
         if directory is None or (not self.skips_directories and len(sources) != 1):
             return None
-        return next((s for s in sources if S3Path.of(s) == directory), None)
+        return next((i for i, s in enumerate(sources) if S3Path.of(s) == directory), None)
 
     @staticmethod
     def _destination_name(path2: S3Path) -> str:

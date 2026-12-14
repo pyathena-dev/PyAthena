@@ -149,8 +149,10 @@ class TestS3PathPairing:
             ),
             # or as the only source of a recursive copy,
             (True, None, [S3Path("bucket", "src")], True, [(S3Path("bucket", "src"), "dir/src")]),
-            # and onto a destination that is no directory.
+            # and onto a destination that is no directory, also when that is
+            # not given, as before GH-1655.
             (False, None, ["bucket/src"], False, [("bucket/src", "dir")]),
+            (False, None, ["bucket/src"], None, [("bucket/src", "dir")]),
             # A recursive copy that lists keys below it copies the directory
             # and its contents.
             (
