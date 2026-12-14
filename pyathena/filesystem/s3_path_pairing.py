@@ -141,7 +141,7 @@ class S3PathPairing:
             ``destination_is_dir``.
         """
         return self.looks_up_destination or (
-            self._contents_index(sources) is not None and self._destination_may_be_directory
+            self._destination_may_be_directory and self._contents_index(sources) is not None
         )
 
     def copy_pairs(
@@ -170,11 +170,10 @@ class S3PathPairing:
             sources: The expansion of ``path1``, without the directories that
                 :attr:`skips_directories` leaves out; needed when
                 :attr:`expands`.
-            destination_is_dir: Whether ``path2`` is a directory; needed when
-                :attr:`looks_up_destination` is true and there are sources.
-                It also decides the pairing when
-                :meth:`looks_up_destination_for` the sources is true; None is
-                taken as False there.
+            destination_is_dir: Whether ``path2`` is a directory, which
+                decides the pairing when :meth:`looks_up_destination_for` the
+                sources is true. Needed when :attr:`looks_up_destination` is
+                true and there are sources; None is taken as False otherwise.
 
         Returns:
             The sources and their destinations, which keep the form of
@@ -225,24 +224,24 @@ class S3PathPairing:
         # trailing slashes: fsspec names them after the common prefix of the
         # names. A version names one object, which a recursive copy to a
         # new path writes at that path.
-        root = (
-            [S3Object.directory_of(path1).to_path().name]
-            if isinstance(path1, S3Path)
+        directory = self._contents_path()
+        if (
+            isinstance(path1, S3Path)
             and isinstance(path2, (str, S3Path))
             and (exists or (self.recursive and not path1.version_id))
-            else []
-        )
-        # Likewise, the contents of a directory are named after their keys
-        # below it, not after the common prefix of the sources.
-        directory = self._contents_path()
-        if directory is not None and isinstance(path2, (str, S3Path)):
+        ):
+            root = [S3Object.directory_of(path1).to_path().name]
+        elif directory is not None and isinstance(path2, (str, S3Path)):
+            # Likewise, the contents of a directory are named after their keys
+            # below it, not after the common prefix of the sources.
             root = [directory.name]
+        else:
+            root = []
         target = self._destination_name(path2) if isinstance(path2, S3Path) else path2
         destinations = other_paths(root + names, target, exists=exists, flatten=not source_is_str)[
             len(root) :
         ]
-        i = self._contents_index(sources)
-        if i is not None and dest_is_dir:
+        if dest_is_dir and (i := self._contents_index(sources)) is not None:
             # Into the directory by its name, as a path1 without the separator.
             destinations[i] = other_paths([names[i]], target, exists=True)[0]
         if isinstance(path2, S3Path):
@@ -356,7 +355,7 @@ class S3PathPairing:
             isinstance(path1, str) and not S3Path.is_glob(path1) and self.ends_with_separator(path1)
         ):
             return None
-        directory = S3Path.parse(S3Path._split_trailing_separators(path1)[0])
+        directory = S3Path.parse(S3Path.strip_protocol(path1))
         return directory if directory.key else None
 
     def _contents_index(self, sources: Sequence[str | S3Path]) -> int | None:

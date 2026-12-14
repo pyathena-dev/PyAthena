@@ -958,15 +958,18 @@ written and the path is a directory: `get_file` of `dir/` downloads a folder mar
 
 A single source string of `copy`, `mv`, or `get` that ends in a slash, such as
 `s3://YOUR_S3_BUCKET/src/`, names the contents of the directory `src`, as in fsspec.
-They are written below the destination under their keys below `src`, unlike fsspec
-also when `maxdepth` leaves a single key or keys that share a longer prefix, which
-fsspec names after that prefix. Where it names the object `src` instead, the object is
-copied as `s3://YOUR_S3_BUCKET/src` would be: into a destination that ends in a slash
-or is an existing directory, as `src` in it, and otherwise to the destination itself.
-It names the object `src` when `src` is an object, without `recursive` or with
-`maxdepth`, and with `recursive` alone when no key starts with `src/`. A recursive copy
-of `src/` when keys start with `src/` copies the directory `src`, with the object `src`,
-if it exists, to the destination itself.
+The contents are written below the destination under their keys below `src`. Unlike
+fsspec, this also holds when `maxdepth` leaves a single key, or keys that share a longer
+prefix.
+
+Such a source names the object `src` instead when `src` is an object and the call has
+no `recursive`, or has `maxdepth`. With `recursive` alone, it names the object when no
+key starts with `src/`. The object is then copied as `s3://YOUR_S3_BUCKET/src` would be:
+into a destination that ends in a slash or is an existing directory, as `src` in it,
+and otherwise to the destination itself.
+
+A recursive copy of `src/` when keys start with `src/` copies the directory `src`. The
+object `src`, if it exists, goes to the destination itself.
 
 A recursive `chmod()` of `s3://YOUR_S3_BUCKET//` changes the ACLs of the objects that
 `find()` lists, including the key `/`, and not the ACL of the bucket. With a `version_id`
