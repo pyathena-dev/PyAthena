@@ -239,8 +239,9 @@ def to_sql(
     with the default codes also retries the S3 error codes of
     :attr:`~pyathena.filesystem.s3_core.S3Core.RETRY_ERROR_CODES`. The deletion
     is retried as a whole: a retry lists the objects that remain and deletes them.
-    With ``if_exists="replace"``, an error after the table is dropped, such as one
-    of the Parquet conversion or the uploads, leaves it dropped.
+    With ``if_exists="replace"``, an error after the table is dropped and before
+    the new one is created, such as one of the Parquet conversion or the uploads,
+    leaves it dropped.
 
     The SQL statements run on a ``pyathena.cursor.Cursor``, whatever the connection's
     cursor class is, with the connection's query settings, such as ``work_group``,
