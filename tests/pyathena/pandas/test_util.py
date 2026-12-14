@@ -37,6 +37,7 @@ from tests.pyathena.util import (
     STSResponder,
     answered_requests,
     connect,
+    placeholder_connection,
     query_results_response,
     succeeded_query_execution_data,
 )
@@ -932,6 +933,111 @@ def test_to_sql_with_multiple_partitions(cursor):
     ]
     cursor.execute(f"SELECT COUNT(*) FROM {table_name}")
     assert cursor.fetchall() == [(10,)]
+
+
+def _record_to_sql(df, name, schema, requests, rows=None, **kwargs):
+    """Run ``to_sql`` against an existing table, recording what it sends.
+
+    Args:
+        df: The DataFrame to write.
+        name: The table name.
+        schema: The schema name.
+        requests: A list that receives ``("query", query string)`` for each query,
+            ``("s3", operation name)`` for each S3 request, and
+            ``("upload", key prefix)`` for each Parquet upload.
+        rows: A list that receives ``(key prefix, {column: values})`` for each
+            Parquet upload, if given.
+        **kwargs: Other arguments of ``to_sql``.
+    """
+    conn = placeholder_connection()
+
+    def send(request, event_name, **_):
+        requests.append(("s3", event_name.rsplit(".", 1)[-1]))
+        body = b"<ListBucketResult><Name>bucket</Name><IsTruncated>false</IsTruncated>"
+        return AWSResponse(request.url, 200, {}, RawBody(body + b"</ListBucketResult>"))
+
+    conn.session.events.register("before-send.s3", send)
+    answer = answer_existing_table([])
+
+    def record(operation, parameters):
+        if operation == "StartQueryExecution":
+            requests.append(("query", parameters["QueryString"]))
+        return answer(operation, parameters)
+
+    def upload(df, bucket_name, prefix, *args):
+        requests.append(("upload", prefix))
+        if rows is not None:
+            rows.append((prefix, df.to_dict("list")))
+
+    try:
+        with (
+            patch.object(conn.client, "_make_api_call", side_effect=record),
+            patch.object(util, "to_parquet", side_effect=upload),
+        ):
+            to_sql(df, name, conn, "s3://bucket/data/", schema=schema, **kwargs)
+    finally:
+        conn.close()
+
+
+def _unknown_type(col):
+    raise TypeError(f"Unknown type of {col.name}")
+
+
+@pytest.mark.parametrize(
+    ("df", "kwargs", "error"),
+    [
+        pytest.param(
+            pd.DataFrame({"a": [1]}),
+            {"index": True, "index_label": "a"},
+            ValueError,
+            id="duplicate-index-label",
+        ),
+        pytest.param(
+            pd.DataFrame({"p": [1]}, index=pd.MultiIndex.from_tuples([(1, "x")], names=["p", "n"])),
+            {"index": True},
+            ValueError,
+            id="index-level-named-like-column",
+        ),
+        pytest.param(
+            pd.DataFrame({"a": [datetime(2020, 1, 1).time()]}),
+            {},
+            ValueError,
+            id="unsupported-type",
+        ),
+        pytest.param(
+            pd.DataFrame({"a": [1]}),
+            {"type_mappings": _unknown_type},
+            TypeError,
+            id="type-mappings",
+        ),
+        pytest.param(pd.DataFrame({"a": [1]}), {"chunksize": 0}, ValueError, id="chunksize"),
+    ],
+)
+def test_to_sql_rejects_dataframe_before_requests(df, kwargs, error):
+    # GH-1605: these raised after the existing table had been dropped.
+    expected = df.copy()
+    requests = []
+    with pytest.raises(error):
+        _record_to_sql(df, "existing", "default", requests, if_exists="replace", **kwargs)
+    # The table is not dropped, nothing is deleted or written, and the
+    # DataFrame keeps its index and columns.
+    assert requests == []
+    pd.testing.assert_frame_equal(df, expected)
+
+
+def test_to_sql_with_index_keeps_dataframe():
+    df = pd.DataFrame({"col": np.int64([1, 2])}, index=pd.Index([10, 20], name="orig"))
+    expected = df.copy()
+    requests, rows = [], []
+    _record_to_sql(
+        df, "existing", "default", requests, rows, if_exists="replace", index=True, index_label="i"
+    )
+    assert rows == [("data/", {"i": [10, 20], "col": [1, 2]})]
+    queries = [value for kind, value in requests if kind == "query"]
+    assert queries[-1].startswith(
+        "CREATE EXTERNAL TABLE IF NOT EXISTS `default`.`existing` (\n`i` BIGINT,\n`col` BIGINT\n)"
+    )
+    pd.testing.assert_frame_equal(df, expected)
 
 
 def test_to_sql_invalid_args(offline_connection):
