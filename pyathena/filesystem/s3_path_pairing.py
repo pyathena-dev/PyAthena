@@ -28,7 +28,8 @@ class S3PathPairing:
     The sources are paired with their destinations as fsspec's ``copy()``
     pairs them, except that a path with a version ID names that version of an
     object: it is not a glob pattern, and its destination is named after its
-    key without the version. A source may also be an
+    key without the version, and that a string ``path1`` that ends with a
+    separator is paired as :meth:`copy_pairs` describes. A source may also be an
     :class:`~pyathena.filesystem.s3_path.S3Path`, such as a key that a listing
     returns, which names its bucket and key as they are, also when the key
     ends in what looks like a version ID query, and which is never parsed

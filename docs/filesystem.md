@@ -1352,7 +1352,8 @@ except Exception:
 `S3PathPairing` pairs the paths of one `copy()`, `get()` or `mv()`. Its `delete_paths()`
 splits the paths of an `rm()` into those deleted as given and those expanded. The
 pairing is fsspec's, except that a path with a version ID names that version, and its
-destination is named after its key.
+destination is named after its key, and that a source string that ends in a slash is
+paired as described under Trailing slashes.
 
 A source may also be an `S3Path`, as the filesystems pass the keys that their listings
 return. It names its bucket and key as they are, also a key that ends in what looks
