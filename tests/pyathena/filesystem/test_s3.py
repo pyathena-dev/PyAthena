@@ -3932,7 +3932,9 @@ class TestS3FileSystem:
     def test_missing_version_keeps_other_lookups_with_parameters(self):
         # GH-1525: a version found missing removes, of the results of a path
         # with lookup parameters, only those that name it. On 4.x, only a
-        # version-aware lookup records the version (GH-1697).
+        # version-aware lookup records the version, and one whose cached
+        # result has no version is sent again, so the kept lookup is read
+        # from the cache (GH-1697).
         fs = self._make_fs()
         fs.version_aware = True
 
@@ -3944,9 +3946,6 @@ class TestS3FileSystem:
                 response["VersionId"] = "v1"
             elif request.get("VersionId"):
                 raise FileNotFoundError(request["Key"])
-            else:
-                # A version-aware lookup is sent again without a version.
-                response["VersionId"] = "v0"
             return response
 
         requests = self._record_requests(fs, responses={"head_object": head_object})
@@ -3954,12 +3953,13 @@ class TestS3FileSystem:
         owner = {"ExpectedBucketOwner": "111122223333"}
         payer = {"RequestPayer": "requester"}
         assert fs.info(path, **owner).version_id == "v1"
-        assert fs.info(path, **payer).version_id == "v0"
+        assert fs.info(path, **payer).version_id is None
+        cache = fs._listing_cache
+        assert cache.get_lookup(S3Path("bucket", "key"), owner) is not None
 
         assert not fs.exists(f"{path}?versionId=v1")
+        assert cache.get_lookup(S3Path("bucket", "key"), payer) is not None
         requests.clear()
-        fs.info(path, **payer)
-        assert requests == []
         fs.info(path, **owner)
         assert [name for name, _ in requests] == ["head_object"]
 
