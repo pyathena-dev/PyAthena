@@ -423,6 +423,8 @@ class _S3WriteSession:
         self._reservation: _S3WriteState | None = None
         # Set by begin_abort() until abort() takes over the abort that it began.
         self._abort_pending = False
+        # The commit requests that have started to be sent.
+        self._commit_attempts = 0
         # The thread of the abort() call that is aborting the upload, until
         # that call records its outcome.
         self._abort_owner: threading.Thread | None = None
@@ -441,6 +443,21 @@ class _S3WriteSession:
     def upload(self) -> S3MultipartUpload | None:
         """The multipart upload, from its creation until it is aborted."""
         return self._writer.upload
+
+    @property
+    def commit_attempts(self) -> int:
+        """The number of the commit requests that have started to be sent.
+
+        A request is the PutObject of :meth:`put` or the
+        CompleteMultipartUpload of :meth:`complete`, counted right before the
+        call that sends it, whatever its outcome: a failed or interrupted
+        request may still have committed the write, and one that botocore
+        rejects before sending it is counted too. A commit that is refused,
+        stopped, or ended by a failed part before its request is not
+        counted, nor one that returns the result of an earlier successful
+        commit.
+        """
+        return self._commit_attempts
 
     @property
     def completed_parts(self) -> tuple[S3MultipartUploadPart, ...]:
@@ -948,6 +965,7 @@ class _S3WriteSession:
                 been stopped.
         """
         raise_if_stopped(f"put {self._path.uri}")
+        self._commit_attempts += 1
         return self._core.put_object(self._path, body, **self._params("put_object"))
 
     def _commit(self, state: _S3WriteState, send: Callable[[], T]) -> T:
@@ -1022,6 +1040,7 @@ class _S3WriteSession:
         # commit, so that a stopped completion leaves the write failed for
         # the caller to abort.
         raise_if_stopped(f"complete the multipart upload to {self._path.uri}")
+        self._commit_attempts += 1
         return self._writer.complete(parts, **self._params("complete_multipart_upload"))
 
     def _on_created(self, creation: Future[S3MultipartUpload]) -> None:
