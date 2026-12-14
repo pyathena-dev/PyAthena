@@ -3600,7 +3600,7 @@ class S3FileSystem(AbstractFileSystem):
         isdir = LocalFileSystem().isdir if local else self.isdir
         destination_is_dir = (
             # A single path, as looks_up_destination checks.
-            isdir(pairing.path2) if sources and pairing.looks_up_destination else None
+            isdir(pairing.path2) if sources and pairing.looks_up_destination_for(sources) else None
         )
         if local:
             return list(pairing.copy_pairs(sources, destination_is_dir))

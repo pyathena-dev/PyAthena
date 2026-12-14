@@ -130,6 +130,72 @@ class TestS3PathPairing:
     def test_copy_pairs(self, path1, path2, sources, destination_is_dir, expected):
         assert S3PathPairing(path1, path2).copy_pairs(sources, destination_is_dir) == expected
 
+    @pytest.mark.parametrize(
+        ("recursive", "maxdepth", "sources", "destination_is_dir", "expected"),
+        [
+            # GH-1655: the object that a path ending with a separator names is
+            # copied into a destination directory by its name, as the source
+            # that the directories were left out of,
+            (False, None, ["bucket/src"], True, [("bucket/src", "dir/src")]),
+            (
+                True,
+                1,
+                ["bucket/src", "bucket/src/a"],
+                True,
+                [
+                    ("bucket/src", "dir/src"),
+                    ("bucket/src/a", "dir/a"),
+                ],
+            ),
+            # or as the only source of a recursive copy,
+            (True, None, [S3Path("bucket", "src")], True, [(S3Path("bucket", "src"), "dir/src")]),
+            # and onto a destination that is no directory.
+            (False, None, ["bucket/src"], False, [("bucket/src", "dir")]),
+            # A recursive copy that lists keys below it copies the directory
+            # and its contents.
+            (
+                True,
+                None,
+                [S3Path("bucket", "src"), S3Path("bucket", "src/a")],
+                True,
+                [(S3Path("bucket", "src"), "dir"), (S3Path("bucket", "src/a"), "dir/a")],
+            ),
+            # The contents are named below the directory, also when one is
+            # left within maxdepth; it was paired with the destination itself.
+            (True, 1, [S3Path("bucket", "src/a")], True, [(S3Path("bucket", "src/a"), "dir/a")]),
+        ],
+    )
+    def test_copy_pairs_of_contents(
+        self, recursive, maxdepth, sources, destination_is_dir, expected
+    ):
+        pairing = S3PathPairing("s3://bucket/src/", "dir", recursive, maxdepth)
+        assert pairing.copy_pairs(sources, destination_is_dir) == expected
+
+    @pytest.mark.parametrize(
+        ("path1", "path2", "recursive", "sources", "expected"),
+        [
+            # GH-1655: the object that a path ending with a separator names
+            # is copied into a destination directory by its name.
+            ("s3://bucket/src/", "s3://bucket/dir", False, ["bucket/src"], True),
+            ("s3://bucket/src/", "s3://bucket/dir", True, [S3Path("bucket", "src")], True),
+            # A trailing slash of the destination names a directory.
+            ("s3://bucket/src/", "s3://bucket/dir/", False, ["bucket/src"], False),
+            # The directory and its contents are copied onto the destination.
+            (
+                "s3://bucket/src/",
+                "s3://bucket/dir",
+                True,
+                [S3Path("bucket", "src"), S3Path("bucket", "src/a")],
+                False,
+            ),
+            # A source without a separator, as looks_up_destination.
+            ("s3://bucket/src", "s3://bucket/dir", False, ["bucket/src"], True),
+        ],
+    )
+    def test_looks_up_destination_for(self, path1, path2, recursive, sources, expected):
+        pairing = S3PathPairing(path1, path2, recursive)
+        assert pairing.looks_up_destination_for(sources) is expected
+
     def test_copy_pairs_names_path_sources_by_key(self):
         # GH-1403: an S3Path source, such as a listed key, is named after its
         # bucket and key as they are, while a source string with a version ID
@@ -256,11 +322,13 @@ class TestS3PathPairing:
             pairing.s3_copy_pairs(["bucket/key?versionId="])
 
     def test_s3_copy_pairs_contents_into_versioned_destination(self):
-        # GH-1491: the contents of a directory copied to path2 itself, without
-        # a suffix, are paired as copy_pairs() names them; cp_file() checks
-        # the destination when it copies.
-        pairing = S3PathPairing("s3://src/k/", "s3://dst/out?versionId=v1/", recursive=True)
-        assert pairing.s3_copy_pairs(["src/k"]) == [("src/k", "s3://dst/out?versionId=v1")]
+        # GH-1491: a source copied to path2 itself, without a suffix, is
+        # paired as copy_pairs() names it; cp_file() checks the destination
+        # when it copies. GH-1655: the only source of a recursive copy of a
+        # path that ends with a separator is the object of its key, copied to
+        # a destination that is no directory.
+        pairing = S3PathPairing("s3://src/k/", "s3://dst/out?versionId=v1", recursive=True)
+        assert pairing.s3_copy_pairs(["src/k"], False) == [("src/k", "s3://dst/out?versionId=v1")]
 
     def test_s3_copy_pairs_versioned_destination(self):
         pairing = S3PathPairing("s3://bucket/d", "s3://bucket/out?versionId=v1", recursive=True)

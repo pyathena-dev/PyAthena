@@ -11,7 +11,7 @@ from __future__ import annotations
 
 from collections import Counter
 from collections.abc import Collection, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, cast
 
 from fsspec.implementations.local import trailing_sep
@@ -114,6 +114,26 @@ class S3PathPairing:
             or (isinstance(self.path2, str) and not trailing_sep(self.path2))
         )
 
+    def looks_up_destination_for(self, sources: Sequence[str | S3Path]) -> bool:
+        """Return whether the pairing of the sources depends on the destination being a directory.
+
+        As :attr:`looks_up_destination`, and also true for a ``path1`` that
+        ends with a separator and whose expansion names the object of its key
+        (see :meth:`copy_pairs`), which is paired as a ``path1`` without the
+        separator is. :meth:`copy_pairs` then needs ``destination_is_dir``.
+
+        Args:
+            sources: The expansion of ``path1``, as for :meth:`copy_pairs`.
+
+        Returns:
+            Whether :meth:`copy_pairs` of the sources needs
+            ``destination_is_dir``.
+        """
+        if self.looks_up_destination:
+            return True
+        source = self._contents_object(sources)
+        return source is not None and replace(self, path1=source).looks_up_destination
+
     def copy_pairs(
         self,
         sources: Sequence[str | S3Path] | None = None,
@@ -125,12 +145,24 @@ class S3PathPairing:
         version, and an ``S3Path`` source after its bucket and key (its
         ``name``), whose suffix the destination keeps as it is.
 
+        A string ``path1`` that ends with a separator, such as
+        ``bucket/src/``, names the contents of the directory ``src``, whose
+        destinations are named after their keys below ``src``, also when a
+        single one is left, such as when ``maxdepth`` leaves out the
+        directories. Where the expansion names the object ``src`` instead,
+        the object is paired as ``bucket/src`` would be: into a destination
+        directory by its name. It does so for a source that
+        :attr:`skips_directories` keeps, and for the only source of a
+        recursive copy; a recursive copy that lists keys below ``src`` copies
+        the directory ``src``.
+
         Args:
             sources: The expansion of ``path1``, without the directories that
                 :attr:`skips_directories` leaves out; needed when
                 :attr:`expands`.
             destination_is_dir: Whether ``path2`` is a directory; needed when
-                :attr:`looks_up_destination` is true and there are sources.
+                :meth:`looks_up_destination_for` the sources is true and there
+                are sources.
 
         Returns:
             The sources and their destinations, which keep the form of
@@ -159,7 +191,7 @@ class S3PathPairing:
             raise ValueError("sources is needed to pair the paths.")
         if not sources:
             return []
-        if destination_is_dir is None and self.looks_up_destination:
+        if destination_is_dir is None and self.looks_up_destination_for(sources):
             raise ValueError("destination_is_dir is needed to pair the paths.")
         source_is_str = isinstance(path1, (str, S3Path))
         glob = isinstance(path1, str) and S3Path.is_glob(path1)
@@ -188,10 +220,20 @@ class S3PathPairing:
             and (exists or (self.recursive and not path1.version_id))
             else []
         )
+        # Likewise, the contents of a directory are named after their keys
+        # below it, not after the common prefix of the sources.
+        directory = self._contents_path()
+        if directory is not None and isinstance(path2, (str, S3Path)):
+            root = [directory.name]
         target = self._destination_name(path2) if isinstance(path2, S3Path) else path2
         destinations = other_paths(root + names, target, exists=exists, flatten=not source_is_str)[
             len(root) :
         ]
+        source = self._contents_object(sources)
+        if source is not None and dest_is_dir:
+            # Into the directory by its name, as a path1 without the separator.
+            i = list(sources).index(source)
+            destinations[i] = other_paths([names[i]], target, exists=True)[0]
         if isinstance(path2, S3Path):
             # The destination that is path2 itself is its key as written.
             destinations = [path2 if d == target else d for d in destinations]
@@ -289,6 +331,41 @@ class S3PathPairing:
                 return named
 
         return [(p1, destination(p1, p2)) for p1, p2 in pairs]
+
+    def _contents_path(self) -> S3Path | None:
+        """Return the directory whose contents a ``path1`` that ends with a separator names.
+
+        Returns:
+            The path of a string ``path1`` that ends with a separator and is
+            no glob pattern, without the trailing slashes, or None for other
+            ``path1`` forms and for a bucket.
+        """
+        path1 = self.path1
+        if not (
+            isinstance(path1, str) and not S3Path.is_glob(path1) and self.ends_with_separator(path1)
+        ):
+            return None
+        directory = S3Path.parse(S3Path._split_trailing_separators(path1)[0])
+        return directory if directory.key else None
+
+    def _contents_object(self, sources: Sequence[str | S3Path]) -> str | S3Path | None:
+        """Return the source that names the object of the key of a ``path1`` with a separator.
+
+        The sources left after :attr:`skips_directories` has left out the
+        directories are no directories. A recursive expansion that lists keys
+        below the key lists the key as their directory; alone, it is the
+        object that the expansion found.
+
+        Args:
+            sources: The expansion of ``path1``, as for :meth:`copy_pairs`.
+
+        Returns:
+            The source, or None if the expansion names no such object.
+        """
+        directory = self._contents_path()
+        if directory is None or (not self.skips_directories and len(sources) != 1):
+            return None
+        return next((s for s in sources if S3Path.of(s) == directory), None)
 
     @staticmethod
     def _destination_name(path2: S3Path) -> str:

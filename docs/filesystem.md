@@ -956,6 +956,17 @@ written. `get_file` creates a local directory only when no object has the key as
 written and the path is a directory: `get_file` of `dir/` downloads a folder marker
 `dir/`.
 
+A single source string of `copy`, `mv`, or `get` that ends in a slash, such as
+`s3://YOUR_S3_BUCKET/src/`, names the contents of the directory `src`, as in fsspec:
+they are written below the destination under their keys below `src`, also when
+`maxdepth` leaves a single one. Where it names the object `src` instead, the object is
+copied as `s3://YOUR_S3_BUCKET/src` would be: into a destination that ends in a slash
+or is an existing directory, as `src` in it, and otherwise to the destination itself.
+It names the object `src` when `src` is an object, without `recursive` or with
+`maxdepth`, and with `recursive` alone when no key starts with `src/`. A recursive copy
+of `src/` when keys start with `src/` copies the directory `src`, with the object `src`,
+if it exists, to the destination itself.
+
 A recursive `chmod()` of `s3://YOUR_S3_BUCKET//` changes the ACLs of the objects that
 `find()` lists, including the key `/`, and not the ACL of the bucket. With a `version_id`
 argument, `cat_file()` and `get_file()` read that version of the key `/`, while `info()`
@@ -1358,7 +1369,7 @@ trailing slashes, and otherwise its key as written. `delete_paths()` accepts an
 
 A pairing is a frozen dataclass of `path1`, `path2`, `recursive` and `maxdepth`, and
 holds no filesystem. The filesystems read from it what to look up (`expands`,
-`skips_directories`, `looks_up_destination` and `conflict_candidates()`), expand the
+`skips_directories`, `looks_up_destination_for()` and `conflict_candidates()`), expand the
 sources, leave out the directories when `skips_directories` is true, look up the
 paths, and pass the results to `copy_pairs()` and `move_pairs()`. A `sources`,
 `destination_is_dir` or `missing` that a rule needs and that is not passed raises
