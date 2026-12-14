@@ -348,16 +348,15 @@ class S3PathPairing:
 
         Returns:
             The path of a string ``path1`` that ends with a separator and is
-            no glob pattern, without the trailing slashes, or None for other
-            ``path1`` forms and for a bucket.
+            no glob pattern, without the trailing slashes, such as a bucket,
+            or None for other ``path1`` forms.
         """
         path1 = self.path1
         if not (
             isinstance(path1, str) and not S3Path.is_glob(path1) and self.ends_with_separator(path1)
         ):
             return None
-        directory = S3Path.parse(S3Path.strip_protocol(path1))
-        return directory if directory.key else None
+        return S3Path.parse(S3Path.strip_protocol(path1))
 
     def _contents_index(self, sources: Sequence[str | S3Path]) -> int | None:
         """Return the index of the source naming the object of a ``path1`` ending with a separator.
@@ -375,7 +374,12 @@ class S3PathPairing:
             separator, or its expansion names no such object.
         """
         directory = self._contents_path()
-        if directory is None or (not self.skips_directories and len(sources) != 1):
+        # A bucket names no object.
+        if (
+            directory is None
+            or not directory.key
+            or (not self.skips_directories and len(sources) != 1)
+        ):
             return None
         return next((i for i, s in enumerate(sources) if S3Path.of(s) == directory), None)
 

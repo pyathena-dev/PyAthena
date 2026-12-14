@@ -3005,15 +3005,23 @@ class TestS3FileSystem:
         assert store == {"k", "key?versionId=/k"}
 
     @pytest.mark.parametrize(
-        ("keys", "path2", "kwargs", "copied"),
+        ("keys", "path1", "path2", "kwargs", "copied"),
         [
-            pytest.param({"src", "dir"}, "dir/", {}, {"src": "dir/src"}, id="into-slash"),
-            pytest.param({"src", "dir/x"}, "dir", {}, {"src": "dir/src"}, id="into-directory"),
+            pytest.param({"src", "dir"}, "src/", "dir/", {}, {"src": "dir/src"}, id="into-slash"),
             pytest.param(
-                {"src", "dir"}, "dir/", {"recursive": True}, {"src": "dir/src"}, id="recursive"
+                {"src", "dir/x"}, "src/", "dir", {}, {"src": "dir/src"}, id="into-directory"
+            ),
+            pytest.param(
+                {"src", "dir"},
+                "src/",
+                "dir/",
+                {"recursive": True},
+                {"src": "dir/src"},
+                id="recursive",
             ),
             pytest.param(
                 {"src/a", "src/b/c", "dir"},
+                "src/",
                 "dir/",
                 {"recursive": True, "maxdepth": 1},
                 {"src/a": "dir/a"},
@@ -3021,29 +3029,38 @@ class TestS3FileSystem:
             ),
             pytest.param(
                 {"src/b/c", "src/b/d"},
+                "src/",
                 "dir/",
                 {"recursive": True, "maxdepth": 2},
                 {"src/b/c": "dir/b/c", "src/b/d": "dir/b/d"},
                 id="shared-prefix-within-maxdepth",
             ),
+            pytest.param(
+                {"a"},
+                "",
+                "dir/",
+                {"recursive": True, "maxdepth": 1},
+                {"a": "dir/a"},
+                id="one-within-maxdepth-of-bucket",
+            ),
         ],
     )
     @pytest.mark.parametrize("operation", ["copy", "mv"])
     def test_copy_source_ending_with_slash_into_directory(
-        self, operation, keys, path2, kwargs, copied
+        self, operation, keys, path1, path2, kwargs, copied
     ):
         # GH-1655: the object that a source ending with a slash names is
         # copied into a destination directory by its name, and the keys that
-        # maxdepth keeps below the source by their keys below it. The object
-        # and a single kept key were copied onto the key of the directory,
-        # replacing the object dir, and mv() then deleted the source; keys
-        # with a shared prefix lost it.
+        # maxdepth keeps below the source, also a bucket, by their keys below
+        # it. The object and a single kept key were copied onto the key of the
+        # directory, replacing the object dir, and mv() then deleted the
+        # source; keys with a shared prefix lost it.
         fs = S3FileSystem(
             key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
         )
         store, requests = serve_s3_keys(fs, keys)
 
-        getattr(fs, operation)("s3://bucket/src/", f"s3://bucket/{path2}", **kwargs)
+        getattr(fs, operation)(f"s3://bucket/{path1}", f"s3://bucket/{path2}", **kwargs)
         assert [(s, d) for s, _, d in s3_copy_targets(requests)] == sorted(copied.items())
         moved = set(copied) if operation == "mv" else set()
         assert store == (keys - moved) | set(copied.values())
