@@ -49,6 +49,14 @@ Passing along an AI-generated answer without checking it does not resolve a revi
 Self-review and independent review can help find defects, but neither is evidence that an unrun test passed.
 Report only checks that actually ran, distinguish local results from CI results, and disclose skipped or incomplete validation.
 
+If AI tools wrote any part of the code, tests, documentation, or pull request text, disclose it and name the model in either of these ways:
+
+- a `Co-authored-by:` trailer on the commits that names the model, such as `Co-authored-by: Claude Opus 5.5 <noreply@anthropic.com>`;
+- a line in the pull request description that names the tool and the model, such as `Generated with Claude Code (Claude Opus 5.5)`.
+
+A tool name alone, such as `Generated with Claude Code`, does not name the model.
+Pull requests that appear to be AI-generated but do not disclose it are closed without review.
+
 ## Validate in your own environment
 
 Follow the [testing guide](testing.md) to install the development tools and prepare an AWS test environment.
