@@ -239,6 +239,8 @@ def to_sql(
     with the default codes also retries the S3 error codes of
     :attr:`~pyathena.filesystem.s3_core.S3Core.RETRY_ERROR_CODES`. The deletion
     is retried as a whole: a retry lists the objects that remain and deletes them.
+    With ``if_exists="replace"``, an error after the table is dropped, such as one
+    of the Parquet conversion or the uploads, leaves it dropped.
 
     The SQL statements run on a ``pyathena.cursor.Cursor``, whatever the connection's
     cursor class is, with the connection's query settings, such as ``work_group``,
@@ -278,9 +280,7 @@ def to_sql(
             of the existing objects; this answer is not retried. The table has
             been dropped then, and no data is written. A later call deletes the
             objects under ``location`` only when the table exists, so delete the
-            remaining objects before calling it again. Other errors after the table
-            is dropped, such as those of the Parquet conversion or the uploads,
-            also leave it dropped.
+            remaining objects before calling it again.
     """
     if if_exists not in ("fail", "replace", "append"):
         raise ValueError(f"`{if_exists}` is not valid for if_exists")
@@ -304,12 +304,13 @@ def to_sql(
             )
 
     if index:
-        # The index is reset on a DataFrame with its own index, so the caller's
-        # DataFrame keeps its index and columns.
+        # reset_index() renames the index and inserts columns in place, so it runs
+        # on a DataFrame with its own index object to leave the caller's as it is.
         df = df.set_axis(df.index.copy(), axis="index")
         reset_index(df, index_label)
-    # Made before any request too, so that a DataFrame that the table cannot
-    # declare leaves the table and the data as they are. It runs after the uploads.
+    # Built before any request too, so that a DataFrame that the table cannot
+    # declare leaves the table and the data as they are. The statement itself
+    # runs after the uploads.
     ddl = generate_ddl(
         df=df,
         name=name,
