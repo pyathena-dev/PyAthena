@@ -6358,10 +6358,12 @@ class TestAioS3StreamedFile:
         block_size = S3Core.MULTIPART_UPLOAD_MIN_PART_SIZE
         uploading, release_part = threading.Event(), threading.Event()
         committing, release_commit = threading.Event(), threading.Event()
+        # Released by the test, not by the timeout of a stalled event loop.
+        released = []
 
         def upload_part(**kwargs):
             uploading.set()
-            release_part.wait(EVENT_TIMEOUT)
+            released.append(release_part.wait(EVENT_TIMEOUT))
             raise s3_client_error("NoSuchBucket", 404, bucket_name="bucket")
 
         fs.core.upload_part = mock.MagicMock(side_effect=upload_part)
@@ -6371,7 +6373,7 @@ class TestAioS3StreamedFile:
 
         def held_complete_upload(buffer):
             committing.set()
-            release_commit.wait(EVENT_TIMEOUT)
+            released.append(release_commit.wait(EVENT_TIMEOUT))
             complete_upload(buffer)
 
         f._complete_upload = held_complete_upload
@@ -6390,6 +6392,7 @@ class TestAioS3StreamedFile:
         finally:
             release_part.set()
             release_commit.set()
+        assert released == [True, True]
         assert fs._sync_fs._listing_cache.get_lookup(S3Path("bucket", "other"), {}) is None
 
     @pytest.mark.parametrize("exit_", ["during the abort", "afterwards"])
