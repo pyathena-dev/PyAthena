@@ -3153,9 +3153,11 @@ class AioS3StreamedFile(AbstractAsyncStreamedFile):
         to end, also if its task is cancelled, which it raises afterwards; a
         final flush raises ``ValueError``. A close that waits raises the error
         of the one that it waited for, if any, unless its task was cancelled;
-        if the task of that one was cancelled, it raises the failure of the
-        write that the cancellation masked, such as that of the commit. The
-        file is closed when a close that waits returns, also after a final
+        if the task of a close or a final flush that it waited for was
+        cancelled, it raises the failure of the write that the cancellation
+        masked, such as that of the commit or of a part, and returns if no
+        request of the write failed, also when the write was not committed.
+        The file is closed when a close that waits returns, also after a final
         flush, which then closes the file before it ends. An exit with an
         exception that waits begins the abort of the write first, unless its
         commit has been submitted, and raises its own exception. A close after a close has ended
@@ -3203,8 +3205,9 @@ class AioS3StreamedFile(AbstractAsyncStreamedFile):
         once the owner has ended, instead of the error of the owner, as
         :meth:`_drain` does. A close raises the error of the owner; a close
         without commit does not, as its caller raises its own. A cancellation
-        of the owner is not passed to those that wait for it, which get the
-        failure of the write that it masked instead, if any (see
+        of the owner is not passed to those that wait for it; when the owner
+        commits the write, a close that waits raises the failure of the write
+        that the cancellation masked instead, if any (see
         :meth:`_failure_masked_by_cancellation`). The owner
         itself, such as a final flush that fails and closes the file without
         committing it, runs ``close`` without waiting for itself.
@@ -3274,7 +3277,8 @@ class AioS3StreamedFile(AbstractAsyncStreamedFile):
                 error = e
                 raise
             except asyncio.CancelledError:
-                error = self._failure_masked_by_cancellation()
+                if close != self._discard_and_drain:
+                    error = self._failure_masked_by_cancellation()
                 raise
         finally:
             closing.set_result(error)
@@ -3287,21 +3291,30 @@ class AioS3StreamedFile(AbstractAsyncStreamedFile):
     def _failure_masked_by_cancellation(self) -> Exception | None:
         """Return the failure of the write that a cancellation of the final phase's owner masks.
 
-        The owner raises its cancellation instead, and the closes that wait
-        for it raise this failure (see :meth:`_close_once`): the failure of
-        the commit, once the commit has ended, or that of the step whose
-        cleanup the cancellation interrupted (see
-        :meth:`_close_without_commit_after`).
+        For an owner that commits the write, a close or a final flush: it
+        raises its cancellation instead, and the closes that wait for it
+        raise this failure (see :meth:`_close_once`). The failure is that of
+        the commit, once the commit has ended; otherwise that of the step
+        whose cleanup the cancellation interrupted (see
+        :meth:`_close_without_commit_after`); otherwise the first failure of
+        a request of the write that no step has raised yet, or an
+        :class:`~pyathena.filesystem.s3_writer.S3WriteStateError` that
+        describes it (see
+        :meth:`~pyathena.filesystem.s3_writer.S3WriteSession.first_failure`).
 
         Returns:
-            The failure, or None if the write has not failed.
+            The failure, or None if no request of the write has failed.
         """
         commit = self._commit_future
-        if commit is not None and self._commit_submitted() and commit.done():
+        # A commit cancelled before it started has no outcome.
+        if commit is not None and commit.done() and not commit.cancelled():
             failure = commit.exception()
             if isinstance(failure, Exception):
                 return failure
-        return self._masked_failure
+        if self._masked_failure is not None:
+            return self._masked_failure
+        failure = self._session.first_failure() if self._session is not None else None
+        return failure if isinstance(failure, Exception) else None
 
     async def _drain(self, cancelled: asyncio.CancelledError | None = None) -> None:
         """Wait, without blocking the event loop, for the requests, commit, and abort of the file.
@@ -3381,11 +3394,10 @@ class AioS3StreamedFile(AbstractAsyncStreamedFile):
         except asyncio.CancelledError:
             if isinstance(error, asyncio.CancelledError):
                 raise error from None
-            if (
-                isinstance(error, Exception)
-                and self._masked_failure is None
-                and self._closing_task is asyncio.current_task()
-            ):
+            if isinstance(error, Exception) and self._closing_task is asyncio.current_task():
+                # Only a step of the owner, whose phase publishes it; the
+                # phase of a close without commit that this call started has
+                # ended already.
                 self._masked_failure = error
             raise
 

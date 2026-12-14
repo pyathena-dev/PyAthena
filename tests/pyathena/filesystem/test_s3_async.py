@@ -49,7 +49,7 @@ from pyathena.filesystem.s3_object import (
 )
 from pyathena.filesystem.s3_path import S3Path
 from pyathena.filesystem.s3_retry import raise_if_stopped, retries_stopped
-from pyathena.filesystem.s3_writer import S3WriteSession, S3WriteStateError
+from pyathena.filesystem.s3_writer import S3WriteSession, S3WriteState, S3WriteStateError
 from pyathena.fs import s3_filesystem
 from pyathena.util import RetryConfig, stop_retries_on
 from tests import ENV
@@ -6299,6 +6299,48 @@ class TestAioS3StreamedFile:
             with pytest.raises(asyncio.CancelledError):
                 await await_bounded(first)
             with pytest.raises(PermissionError, match="Access Denied"):
+                await await_bounded(close)
+        finally:
+            release.set()
+        assert f.closed
+        fs.core.abort_multipart_upload.assert_called_once()
+        fs.core.complete_multipart_upload.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_close_raises_failed_part_of_owner_cancelled_before_raising_it(self, fs):
+        # GH-1692: a close while another task's close waits to submit a part
+        # raises the failure of an earlier part, also when that task is
+        # cancelled after the part failed and before a step raised the
+        # failure. It returned as if the data had been committed.
+        block_size = S3Core.MULTIPART_UPLOAD_MIN_PART_SIZE
+        started, release = threading.Event(), threading.Event()
+
+        def upload_part(**kwargs):
+            started.set()
+            release.wait(EVENT_TIMEOUT)
+            raise PermissionError("Access Denied")
+
+        fs.core.upload_part = mock.MagicMock(side_effect=upload_part)
+        f = await fs.open_async("s3://bucket/key", "wb", block_size=block_size, max_workers=1)
+        await f.write(b"a" * block_size)
+        await f.write(b"a")
+        # Waits for part 1 before it submits the last byte.
+        first = asyncio.ensure_future(f.close())
+        try:
+            assert await asyncio.to_thread(started.wait, EVENT_TIMEOUT)
+            close = asyncio.ensure_future(f.close())
+            await asyncio.sleep(0.1)
+            release.set()
+            # Blocks the event loop, so that the first close cannot resume and
+            # raise the failure before it is cancelled.
+            deadline = time.monotonic() + EVENT_TIMEOUT
+            while f._session.state is not S3WriteState.FAILED:
+                assert time.monotonic() < deadline
+                time.sleep(0.01)
+            first.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await await_bounded(first)
+            with pytest.raises(S3WriteStateError, match="PermissionError: Access Denied"):
                 await await_bounded(close)
         finally:
             release.set()
