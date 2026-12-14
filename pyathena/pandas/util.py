@@ -257,7 +257,8 @@ def to_sql(
         conn: PyAthena connection object.
         location: S3 location for the table data (e.g., "s3://bucket/path/").
         schema: Database schema name. Defaults to "default".
-        index: If True, include the DataFrame index as a column.
+        index: If True, include the DataFrame index as a column. The index is reset
+            on a copy, so ``df`` keeps its index and columns.
         index_label: Name for the index column if index=True.
         partitions: List of column names to use as partition keys.
         chunksize: Number of rows per Parquet file. None for single file.
@@ -275,8 +276,12 @@ def to_sql(
             :func:`~pyathena.formatter.hive_partition_value`.
 
     Raises:
-        ValueError: If if_exists is invalid, compression is unsupported,
-            or partition keys contain None values.
+        ValueError: If if_exists is invalid, compression is unsupported, chunksize
+            is zero or negative, partition keys contain None values, the name of an
+            index column that ``index=True`` adds is also a column name, or
+            ``type_mappings`` does not support the type of a column. It is raised
+            before any request is sent, as is any other exception from
+            ``type_mappings``.
         ProgrammingError: If ``repair_table`` is True and a partition value cannot
             be written in ALTER TABLE ADD PARTITION (see
             :func:`~pyathena.formatter.hive_partition_value`). It is raised before
@@ -286,12 +291,16 @@ def to_sql(
             of the existing objects; this answer is not retried. The table has
             been dropped then, and no data is written. A later call deletes the
             objects under ``location`` only when the table exists, so delete the
-            remaining objects before calling it again.
+            remaining objects before calling it again. Other errors after the table
+            is dropped, such as those of the Parquet conversion or the uploads,
+            also leave it dropped.
     """
     if if_exists not in ("fail", "replace", "append"):
         raise ValueError(f"`{if_exists}` is not valid for if_exists")
     if compression is not None and not AthenaCompression.is_valid(compression):
         raise ValueError(f"`{compression}` is not valid for compression")
+    if chunksize is not None and chunksize <= 0:
+        raise ValueError("Chunk size argument must be greater than zero")
     if partitions is None:
         partitions = []
     if not location.endswith("/"):
@@ -340,6 +349,24 @@ def to_sql(
                     f"ADD IF NOT EXISTS PARTITION ({partition_spec}) LOCATION {partition_location}"
                 )
 
+    if index:
+        # The index is reset on a DataFrame with its own index, so the caller's
+        # DataFrame keeps its index and columns.
+        df = df.set_axis(df.index.copy(), axis="index")
+        reset_index(df, index_label)
+    # Made before any request too, so that a DataFrame that the table cannot
+    # declare leaves the table and the data as they are. It runs after the uploads.
+    ddl = generate_ddl(
+        df=df,
+        name=name,
+        location=location,
+        schema=schema,
+        partitions=partitions,
+        compression=compression,
+        type_mappings=type_mappings,
+        flavor=flavor,
+    )
+
     bucket_name, key_prefix = parse_output_location(location)
     bucket = conn.session.resource(
         "s3", region_name=conn.region_name, config=conn.s3_config, **conn._s3_client_kwargs
@@ -380,8 +407,6 @@ def to_sql(
                         f"Failed to delete objects under {location}: {', '.join(errors)}"
                     )
 
-    if index:
-        reset_index(df, index_label)
     with executor_class(max_workers=max_workers) as e:
         futures: list[concurrent.futures.Future[Any]] = []
         # The workers build their own sessions from these arguments, which
@@ -445,16 +470,6 @@ def to_sql(
             result = future.result()
             _logger.info(f"to_parquet: {result}")
 
-    ddl = generate_ddl(
-        df=df,
-        name=name,
-        location=location,
-        schema=schema,
-        partitions=partitions,
-        compression=compression,
-        type_mappings=type_mappings,
-        flavor=flavor,
-    )
     _logger.info(ddl)
     with conn._internal_cursor(Cursor) as cursor:
         cursor.execute(ddl)

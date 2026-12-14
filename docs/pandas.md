@@ -133,6 +133,9 @@ A policy whose `exceptions` are the default codes also retries the S3 error code
 The deletion is retried as a whole: a retry lists the objects that remain and deletes them.
 If S3 answers that it could not delete some of the objects, `to_sql` does not retry the deletion: it raises `OperationalError`, which lists them, before it writes any data, and the table remains dropped.
 `to_sql` deletes the objects under `location` only when the table exists, so delete the remaining objects before calling it again.
+`to_sql` checks the arguments and builds the `CREATE EXTERNAL TABLE` statement before it sends any request, so an invalid `chunksize`, the name of an index column that `index=True` adds that is also a column name, or a column type that `type_mappings` does not support raises before the existence check and leaves an existing table and its data as they are.
+Other errors after `if_exists="replace"` drops the table, such as those of the Parquet conversion or the uploads, leave the table dropped.
+With `index=True`, `to_sql` resets the index on a copy of the DataFrame, so the DataFrame keeps its index and columns.
 
 ```python
 import pandas as pd
