@@ -5469,16 +5469,37 @@ class S3FileTarget:
             return [(start, end)]
         return [(offset, min(offset + block_size, end)) for offset in range(start, end, block_size)]
 
-    def read_range(self, fs: S3FileSystem, range_: tuple[int, int], /, **kwargs: Any) -> bytes:
+    def read_range(self, core: S3Core, range_: tuple[int, int], /, **kwargs: Any) -> bytes:
         """Read a byte range of the object with GetObject unless the read has been stopped.
 
         A range that waited behind other requests checks the stop scopes of
         its context when it starts, since the retry stop does not cover the
-        first attempt. A range that finds the object missing, or replaced
-        since the ETag of its condition was looked up, evicts the cached
-        entries of the object in the thread that reads it, so that the next
-        open looks it up again, also when another range has failed first or
-        the read has been cancelled.
+        first attempt.
+
+        Args:
+            core: The S3 core of the filesystem.
+            range_: The range, with an exclusive end.
+            **kwargs: The GetObject parameters.
+
+        Returns:
+            The bytes of the range.
+
+        Raises:
+            concurrent.futures.CancelledError: If an enclosing stop scope has
+                been stopped.
+        """
+        path = S3Path(self.bucket, self.key, self.version_id)
+        raise_if_stopped(f"read {path.uri}")
+        return core.get_object(path, range_, **kwargs)
+
+    def _read_range(self, fs: S3FileSystem, range_: tuple[int, int], /, **kwargs: Any) -> bytes:
+        """Read a byte range of the object as :meth:`read_range` does, for a file of the filesystem.
+
+        A range that finds the object missing, or replaced since the ETag of
+        its condition was looked up, evicts the cached entries of the object
+        in the thread that reads it, so that the next open looks it up again,
+        also when another range has failed first or the read has been
+        cancelled.
 
         Args:
             fs: The filesystem, which sends the request and caches the
@@ -5493,10 +5514,10 @@ class S3FileTarget:
             concurrent.futures.CancelledError: If an enclosing stop scope has
                 been stopped.
         """
-        path = S3Path(self.bucket, self.key, self.version_id)
-        raise_if_stopped(f"read {path.uri}")
-        with fs._evicting_stale(path, self.if_match_from_lookup):
-            return fs.core.get_object(path, range_, **kwargs)
+        with fs._evicting_stale(
+            S3Path(self.bucket, self.key, self.version_id), self.if_match_from_lookup
+        ):
+            return self.read_range(fs.core, range_, **kwargs)
 
 
 class S3File(AbstractBufferedFile):
@@ -6563,7 +6584,7 @@ class S3File(AbstractBufferedFile):
         if not ranges:
             return b""
         read = functools.partial(
-            target.read_range, self.fs, **self._get_request_kwargs("get_object")
+            target._read_range, self.fs, **self._get_request_kwargs("get_object")
         )
         if len(ranges) > 1:
             # Not kept by a variable of this frame, which the traceback of an
@@ -6612,7 +6633,7 @@ class S3File(AbstractBufferedFile):
         block = self.blocksize if self.blocksize > 0 else max(size, 1)
         window = min(self.max_workers, self.fs._request_pool.max_workers)
         read = functools.partial(
-            target.read_range, self.fs, **self._get_request_kwargs("get_object")
+            target._read_range, self.fs, **self._get_request_kwargs("get_object")
         )
         wave = window * block
         result: S3MapResult[bytes] | None = None

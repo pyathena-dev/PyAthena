@@ -10776,12 +10776,20 @@ class TestS3FileTarget:
     def test_read_range_stopped_sends_no_request(self):
         # GH-1322 (B2): a range read whose scope has stopped, such as one that
         # waited behind other requests of a stopped batch, sends no GetObject.
-        fs = mock.MagicMock()
+        core = mock.MagicMock()
         stop = threading.Event()
         stop.set()
         with stop_retries_on(stop), pytest.raises(CancelledError):
-            self._target(10).read_range(fs, (0, 1))
-        fs.core.get_object.assert_not_called()
+            self._target(10).read_range(core, (0, 1))
+        core.get_object.assert_not_called()
+
+    def test_read_range_with_core(self):
+        # GH-1697: on 4.x, read_range() keeps the S3Core argument of 4.4.1,
+        # and sends GetObject with the parameters given.
+        core = mock.MagicMock()
+        core.get_object.return_value = b"0"
+        assert self._target(10).read_range(core, (0, 1), IfMatch='"e"') == b"0"
+        core.get_object.assert_called_once_with(S3Path("bucket", "key"), (0, 1), IfMatch='"e"')
 
 
 class TestS3File:

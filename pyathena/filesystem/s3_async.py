@@ -3482,7 +3482,7 @@ class AioS3StreamedFile(AbstractAsyncStreamedFile):
         if not ranges:
             return b""
         read = functools.partial(
-            target.read_range, self.fs._sync_fs, **self._get_request_kwargs("get_object")
+            target._read_range, self.fs._sync_fs, **self._get_request_kwargs("get_object")
         )
         # Not kept by a variable of this frame, which the traceback of a
         # cancellation keeps (F5).
