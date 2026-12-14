@@ -4722,11 +4722,15 @@ class S3FileSystem(AbstractFileSystem):
             # The request is a lookup, whose result the cache compares and
             # keeps; other parameters, such as PartNumber, ResponseContentType
             # or a VersionId that the path does not name, change what it
-            # returns or how it is named.
+            # returns or how it is named. The entry records the version as
+            # _head_object() records it.
+            version_id = looked_up.version_id
+            if self.version_aware and not version_id:
+                version_id = metadata.version_id
             self._listing_cache.put_lookup(
                 looked_up,
                 self._lookup_params(lookup_kwargs, looked_up),
-                S3Object.from_metadata(metadata),
+                S3Object.from_metadata(metadata, version_id=version_id),
                 since,
             )
         return metadata

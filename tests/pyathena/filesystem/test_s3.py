@@ -3856,9 +3856,11 @@ class TestS3FileSystem:
 
     def test_metadata_with_version_parameter_is_not_cached(self):
         # GH-1525: a VersionId parameter names a version that the path does
-        # not name, so its result is not cached as the lookup of the version,
-        # which info() names with the version.
+        # not name, so its result is not cached as the lookup of the key. On
+        # 4.x, a lookup records the version that it observes only when the
+        # filesystem is version-aware (GH-1697).
         fs = self._make_fs()
+        fs.version_aware = True
         self._record_requests(
             fs,
             responses={
@@ -3871,14 +3873,41 @@ class TestS3FileSystem:
         )
 
         assert fs.metadata("s3://bucket/key", VersionId="v1").version_id == "v1"
-        assert fs.info("s3://bucket/key?versionId=v1")["name"] == "bucket/key?versionId=v1"
         assert fs.info("s3://bucket/key").version_id == "v2"
+
+    @pytest.mark.parametrize("version_aware", [False, True])
+    def test_metadata_lookup_records_version_as_info(self, version_aware):
+        # GH-1697: on 4.x, the lookup that metadata() caches records the
+        # version as info() records it: the version of the path, or the one
+        # that a version-aware lookup pins for the reads.
+        fs = self._make_fs()
+        fs.version_aware = version_aware
+        requests = self._record_requests(
+            fs,
+            responses={
+                "head_object": lambda request: {
+                    "ContentLength": 2,
+                    "ETag": '"e"',
+                    "VersionId": request.get("VersionId", "v2"),
+                }
+            },
+        )
+        fs.metadata("s3://bucket/key")
+        fs.metadata("s3://bucket/key?versionId=v1")
+        requests.clear()
+
+        assert fs.info("s3://bucket/key").version_id == ("v2" if version_aware else None)
+        assert fs.info("s3://bucket/key?versionId=v1").version_id == "v1"
+        assert requests == []
 
     @pytest.mark.parametrize("version_aware", [False, True])
     @pytest.mark.parametrize(("missing", "evicted"), [("v1", True), ("v0", False)])
     def test_missing_version_evicts_current_entry_naming_it(self, version_aware, missing, evicted):
         # GH-1525: a version found missing evicts the cached lookup of the
-        # object that names it as the current version.
+        # object that names it as the current version. On 4.x, only a
+        # version-aware lookup records the version (GH-1697), so the lookup of
+        # another filesystem names none and is kept.
+        evicted = evicted and version_aware
         fs = self._make_fs()
         fs.version_aware = version_aware
         current = ["v1"]
@@ -3889,19 +3918,23 @@ class TestS3FileSystem:
             return {"ContentLength": 2, "ETag": '"e"', "VersionId": current[0]}
 
         requests = self._record_requests(fs, responses={"head_object": head_object})
-        assert fs.info("s3://bucket/key").version_id == "v1"
+        assert fs.info("s3://bucket/key").version_id == ("v1" if version_aware else None)
         # Another client deletes v1, and v2 becomes current.
         current[0] = "v2"
 
         assert not fs.exists(f"s3://bucket/key?versionId={missing}")
         requests.clear()
-        assert fs.info("s3://bucket/key").version_id == ("v2" if evicted else "v1")
+        assert fs.info("s3://bucket/key").version_id == (
+            ("v2" if evicted else "v1") if version_aware else None
+        )
         assert len(requests) == int(evicted)
 
     def test_missing_version_keeps_other_lookups_with_parameters(self):
         # GH-1525: a version found missing removes, of the results of a path
-        # with lookup parameters, only those that name it.
+        # with lookup parameters, only those that name it. On 4.x, only a
+        # version-aware lookup records the version (GH-1697).
         fs = self._make_fs()
+        fs.version_aware = True
 
         def head_object(request):
             response = {"ContentLength": 2, "ETag": '"e"'}
@@ -3911,6 +3944,9 @@ class TestS3FileSystem:
                 response["VersionId"] = "v1"
             elif request.get("VersionId"):
                 raise FileNotFoundError(request["Key"])
+            else:
+                # A version-aware lookup is sent again without a version.
+                response["VersionId"] = "v0"
             return response
 
         requests = self._record_requests(fs, responses={"head_object": head_object})
@@ -3918,7 +3954,7 @@ class TestS3FileSystem:
         owner = {"ExpectedBucketOwner": "111122223333"}
         payer = {"RequestPayer": "requester"}
         assert fs.info(path, **owner).version_id == "v1"
-        assert fs.info(path, **payer).version_id is None
+        assert fs.info(path, **payer).version_id == "v0"
 
         assert not fs.exists(f"{path}?versionId=v1")
         requests.clear()
@@ -3949,7 +3985,9 @@ class TestS3FileSystem:
         # Other values are cached apart, by all the parameters that the
         # request carries.
         fs = self._make_fs()
-        fs._core = fs.core.with_request_kwargs(own)
+        # 4.x has no S3Core.with_request_kwargs() (GH-1697).
+        fs._core = S3Core(fs.core.client, retry_config=RetryConfig(), request_kwargs=own)
+        fs.core.call = mock.MagicMock()
         requests = self._record_requests(fs, responses=self._store_responses({"dir/a": (1, '"a"')}))
         fs.ls("s3://bucket/dir")
         requests.clear()
@@ -4020,7 +4058,9 @@ class TestS3FileSystem:
         # HeadBucket instead of answering from the bucket listing.
         fs = self._make_fs()
         owner = {"ExpectedBucketOwner": "111122223333"}
-        fs._core = fs.core.with_request_kwargs(owner)
+        # 4.x has no S3Core.with_request_kwargs() (GH-1697).
+        fs._core = S3Core(fs.core.client, retry_config=RetryConfig(), request_kwargs=owner)
+        fs.core.call = mock.MagicMock()
         requests = self._record_requests(
             fs,
             responses={
@@ -4034,13 +4074,15 @@ class TestS3FileSystem:
         assert fs.exists("s3://bucket")
         assert requests == []
         assert fs.exists("s3://bucket", **owner)
-        assert requests == [("head_bucket", {"Bucket": "bucket", **owner})]
+        # On 4.x, the requests are recorded before the core adds its
+        # request_kwargs (GH-1697).
+        assert requests == [("head_bucket", {"Bucket": "bucket"})]
         # Only the bucket listing cached again, which the lookup of the
         # bucket does not remove.
         fs.invalidate_cache("s3://bucket")
         requests.clear()
         assert fs.info("s3://bucket", **owner)["name"] == "bucket"
-        assert requests == [("head_bucket", {"Bucket": "bucket", **owner})]
+        assert requests == [("head_bucket", {"Bucket": "bucket"})]
 
     @pytest.mark.parametrize(
         ("change", "cached"),
