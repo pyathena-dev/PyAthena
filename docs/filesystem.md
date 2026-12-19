@@ -287,9 +287,10 @@ write only adds the text to the buffer of the file, which the close that the col
 hands over uploads, or a later `commit()` of the file while it is open; if the collection
 runs while a flush of the same file that is not its final flush uploads the buffer, the
 text is refused, and that flush closes the file without committing it. Text written while
-the file is committed or discarded in the same thread raises `ValueError`, and so does text
-written once the final flush has begun, as fsspec does after `flush(force=True)`; neither
-is committed.
+the file is committed or discarded in the same thread is refused too, with `ValueError`, or
+with `S3MultipartStateError` once the commit or discard has changed the state of the write.
+Text written once the final flush has begun raises `ValueError`, as fsspec does after
+`flush(force=True)`. Neither is committed.
 Otherwise, the write waits as any write does, so in a thread of an `S3ThreadPool` it can
 wait forever for a part of the file that is queued behind that thread.
 
