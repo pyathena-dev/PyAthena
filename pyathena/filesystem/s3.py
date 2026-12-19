@@ -70,7 +70,12 @@ from pyathena.filesystem.s3_retry import (
     raise_if_stopped,
     unstoppable_retries,
 )
-from pyathena.filesystem.s3_writer import _S3WriteSession, _S3WriteState
+from pyathena.filesystem.s3_writer import (
+    _RECHECK_INTERVAL,
+    S3MultipartStateError,
+    _S3WriteSession,
+    _S3WriteState,
+)
 from pyathena.filesystem.util import override, user_agent_extra
 
 if TYPE_CHECKING:
@@ -112,9 +117,10 @@ _CONNECTION_DEPRECATION_MESSAGE = (
 # files that it handed over (S3File._track_collection).
 _collecting = threading.local()
 
-# The ends of the closes that run in threads of the _thread module, which an
-# exit waits for (S3File._wait_for_handed_over_closes), and whether it has.
-_handed_over_closes: set[threading.Event] = set()
+# The ends of the closes that run in threads of the _thread module, with the
+# files that they close, which an exit waits for
+# (S3File._wait_for_handed_over_closes), and whether it has.
+_handed_over_closes: dict[threading.Event, S3File] = {}
 _handed_over_closes_waited = False
 
 # The keyword arguments of the expansion of paths, which are not request
@@ -3956,7 +3962,15 @@ class S3FileSystem(AbstractFileSystem):
             file = (open_file or self._open_path)(
                 path, "xb" if mode == "create" else "wb", **kwargs
             )
-            file._write_and_close(value)
+            try:
+                file._write_and_close(value)
+            except BaseException:
+                if not file.closed:
+                    # For an interrupt on entry to the call. A failed close
+                    # has closed the file without committing it, unless its
+                    # final flush ended, which leaves the write complete.
+                    file._close_without_commit()
+                raise
             return
         s3_path = S3Path.parse(path)
         if s3_path.version_id:
@@ -4525,13 +4539,22 @@ class S3FileSystem(AbstractFileSystem):
         # The local file is opened first, so that an unreadable one fails
         # before the remote file is opened.
         with open(lpath, "rb") as local:
-            open_file(
+            file = open_file(
                 target,
                 "xb" if mode == "create" else "wb",
                 block_size=block_size,
                 max_workers=max_workers,
                 s3_additional_kwargs=s3_additional_kwargs,
-            )._write_file_and_close(local, callback)
+            )
+            try:
+                file._write_file_and_close(local, callback)
+            except BaseException:
+                if not file.closed:
+                    # For an interrupt on entry to the call. A failed close
+                    # has closed the file without committing it, unless its
+                    # final flush ended, which leaves the write complete.
+                    file._close_without_commit()
+                raise
 
     def get_file(
         self,
@@ -5694,9 +5717,20 @@ class S3File(AbstractBufferedFile):
     #: The commit requests of the write session counted when the cache of
     #: the path was last invalidated after a commit.
     _invalidated_commit_attempts = 0
+    #: Whether an abort may have changed the listings above the upload
+    #: since they were last invalidated (see _abort_write()).
+    _abort_listings_stale = False
 
     fs: S3FileSystem
     buffer: BytesIO | None
+    # Whether a flush uploads the buffer, and whether a write during a
+    # garbage collection was refused or interrupted, which the next flush
+    # discards (see write()).
+    _flushing = False
+    _collected_write_failed = False
+    # Whether a flush, commit, or discard of the file runs in this thread,
+    # which a garbage collection may interrupt (see close()).
+    _operating = False
 
     def __init__(
         self,
@@ -5850,7 +5884,14 @@ class S3File(AbstractBufferedFile):
         self._append_size = 0
         if target.appended is not None:
             if target.append_data is not None:
-                self.write(target.append_data)
+                try:
+                    self.write(target.append_data)
+                except BaseException:
+                    # Also for an interrupt on entry to the write, which would
+                    # leave an empty buffer that the close of the file, at its
+                    # finalization, commits in place of the object.
+                    self._close_without_commit()
+                    raise
             else:
                 # Copied with UploadPartCopy as the leading part(s).
                 self.append_block = True
@@ -5933,7 +5974,13 @@ class S3File(AbstractBufferedFile):
     def close(self) -> None:
         """Close the file, flushing any written data, and shut down its executor.
 
-        A file whose write has been discarded, which an interrupt of
+        If the final flush of a file opened for writing, or fsspec's close
+        around it, fails or is interrupted, the file is closed without
+        committing it, as after a failed write, so that a later
+        :meth:`commit` raises
+        :class:`~pyathena.filesystem.s3_writer.S3MultipartStateError`, unless
+        the flush has committed it with ``autocommit``. A file
+        whose write has been discarded, which an interrupt of
         :meth:`discard` can leave open, is closed without committing it, as
         :meth:`discard` closes it. In
         a forked child process, a file that the parent opened is only
@@ -5941,15 +5988,29 @@ class S3File(AbstractBufferedFile):
         upload is not aborted, since they belong to the parent. Called by
         another finalizer while the cyclic garbage collector runs in this
         thread, such as that of a ``TextIOWrapper``, the file is closed in a
-        new thread once the collection has ended (see :meth:`__del__`), and
-        this returns before that. A close handed over to another thread is
-        waited for, except during a collection or in a thread of an
-        :class:`S3ThreadPool`, where this returns without waiting.
+        new thread once the collection has ended (see :meth:`__del__`), or
+        once a later close, commit, or discard in another thread starts it
+        (see :meth:`_wait_for_close_or_start`), and this returns without
+        waiting for it. A close during a collection that interrupted a flush, commit,
+        or discard of the file in this thread is left to that operation, and
+        one of a closed file does nothing then. A close handed over to
+        another thread is waited for, except during a collection or in a
+        thread of an :class:`S3ThreadPool`, where this returns without
+        waiting.
         """
         if self._inherited():
             self.closed = True
             return
+        if self.closed and S3File._in_collection():
+            # Its close, if any, runs outside the collection, whose thread may
+            # hold the lock of its executor that a shutdown takes.
+            return
         if not self.closed and S3File._in_collection():
+            if self._flushing or self._operating:
+                # The flush, commit, or discard that the collection
+                # interrupted owns the file, which a close in another thread
+                # would close meanwhile.
+                return
             self._close_later()
             return
         if self._wait_for_close_later():
@@ -5962,7 +6023,9 @@ class S3File(AbstractBufferedFile):
         once the write was discarded, or once the buffered data of a write
         that :meth:`commit` committed was dropped, is closed without
         committing it: the discard runs again, logging a failure of the abort
-        instead of raising it.
+        instead of raising it. A file that is closed already is not waited
+        for again: an interrupt may have stopped the wait for its running
+        requests.
         """
         session = self._session
         if (
@@ -5979,11 +6042,36 @@ class S3File(AbstractBufferedFile):
         ):
             self._discard_write(log_abort_failure=True)
             return
+        if self.closed:
+            # Closed without committing it, or closed already: an interrupt
+            # may have stopped the wait for its running requests, which this
+            # does not repeat, or the invalidation of the listings after its
+            # abort.
+            self._executor.shutdown(wait=False)
+            if session is not None and session.state is _S3WriteState.ABORTED:
+                # Not while an abort runs, such as one that a collection
+                # interrupted in this thread, which invalidates them itself.
+                self._invalidate_aborted_listings()
+            return
+        flushed = False
         try:
             super().close()
+            flushed = True
+        except BaseException:
+            if self._session is not None:
+                # fsspec marks the file closed also when the close fails or
+                # is interrupted, so that commit() would commit the write
+                # without the data that the final flush did not upload. Also
+                # for an interrupt outside the cleanup of the steps of the
+                # flush, and around the flush.
+                self._close_without_commit()
+            raise
         finally:
-            # The executor is shut down even if the final flush fails.
-            self._executor.shutdown()
+            # The executor is shut down even if the final flush fails. The
+            # abort of a failed one has waited for the running parts, unless
+            # an interrupt stopped that wait, which this does not repeat; the
+            # range reads of a file opened for reading are waited for.
+            self._executor.shutdown(wait=flushed or self._session is None)
 
     def __del__(self) -> None:
         """Close the file when it is finalized without having been closed.
@@ -5996,7 +6084,9 @@ class S3File(AbstractBufferedFile):
         one that runs the collection, and this thread may hold a lock that
         the close takes. During a collection, the thread starts once the
         collection has ended, after the other finalizers of the collection,
-        such as that of a ``TextIOWrapper``, have written to the file.
+        such as that of a ``TextIOWrapper``, have written to the file,
+        unless a waiter in another thread starts it first (see
+        :meth:`_wait_for_close_or_start`).
         """
         if getattr(self, "closed", True) or self._inherited():
             # The upload of a file inherited across a fork is the parent's.
@@ -6044,12 +6134,27 @@ class S3File(AbstractBufferedFile):
         closes it. If the buffer is already closed, the data is incomplete,
         so the write is discarded instead of committed. During a collection,
         the thread starts once the collection has ended, so that the other
-        finalizers of the collection can still write to the file.
+        finalizers of the collection can still write to the file, unless a
+        waiter in another thread starts it first. The close
+        is registered before the buffer is copied, with the attempts that
+        claim it, so that a waiter can start a close that an interrupt kept
+        from being started (see :meth:`_start_unclaimed_close`).
         """
-        if getattr(self, "_closing_later", False):
+        if getattr(self, "_close_claims", None) is not None:
             return
-        self._closing_later = True
-        self._closed_later = threading.Event()
+        # Built first, so that the state below is set without an interrupt
+        # point in between; a close that a collection in the construction
+        # handed over meanwhile is the one.
+        closed_later = threading.Event()
+        origin = threading.get_ident()
+        if getattr(self, "_close_claims", None) is not None:
+            return
+        # The attempts to run the close, the first of which runs it (see
+        # _close_collected).
+        self._close_claims: list[object] = []
+        self._close_origin = origin
+        self._closed_later = closed_later
+        _handed_over_closes[closed_later] = self
         complete = True
         if self.mode != "rb" and self.buffer is not None:
             if self.buffer.closed:
@@ -6058,7 +6163,6 @@ class S3File(AbstractBufferedFile):
                 buffer = BytesIO(self.buffer.getvalue())
                 buffer.seek(self.buffer.tell())
                 self.buffer = buffer
-        _handed_over_closes.add(self._closed_later)
         if S3File._in_collection():
             if not hasattr(_collecting, "pending"):
                 _collecting.pending = []
@@ -6096,31 +6200,48 @@ class S3File(AbstractBufferedFile):
             # left alone.
             self.closed = True
             return
+        attempt = object()
         if sys.is_finalizing() or _handed_over_closes_waited:
-            self._close_collected(complete)
+            self._close_collected(complete, attempt)
             return
         try:
-            _thread.start_new_thread(contextvars.Context().run, (self._close_collected, complete))
-        except Exception:
-            # Such as RuntimeError, when no more threads can be started.
-            _logger.warning(
-                f"s3://{self.bucket}/{self.key} was not closed, and no thread could be "
-                "started to close it when it was finalized; its data was not committed."
+            _thread.start_new_thread(
+                contextvars.Context().run, (self._close_collected, complete, attempt)
             )
-            self._unstarted_close: bool | None = complete
-            _handed_over_closes.discard(self._closed_later)
+        except Exception:
+            # Such as RuntimeError, when no more threads can be started. A
+            # claim of its own, as the thread may have started all the same.
+            attempt = object()
+            if not self._claim_close(attempt):
+                # Another attempt runs the close.
+                return
+            # Published before the warning, which an interrupt can stop.
+            self._unstarted_close: tuple[bool, object] | None = (complete, attempt)
+            _handed_over_closes.pop(self._closed_later, None)
             # Wakes the callers that wait for it, which then close the file.
             self._closed_later.set()
+            _logger.warning(
+                f"s3://{self.bucket}/{self.key} was not closed, and no thread could be "
+                "started to close it when it was finalized; a later close(), commit(), "
+                "or discard() of the file closes it."
+            )
 
-    def _close_collected(self, complete: bool) -> None:
+    def _close_collected(self, complete: bool, attempt: object) -> None:
         """Close a finalized file, logging a failure instead of raising it.
+
+        Runs once: the first attempt that claims the close runs it, and the
+        others return.
 
         Args:
             complete: Whether the written data is complete. If not, the
                 write is discarded instead of committed.
+            attempt: The attempt that claims the close.
         """
-        self._closer_ident = threading.get_ident()
+        claims = self._close_claims
         try:
+            if not self._claim_close(attempt):
+                return
+            self._closer_ident = threading.get_ident()
             if complete:
                 self._close()
             else:
@@ -6134,12 +6255,43 @@ class S3File(AbstractBufferedFile):
         except Exception:
             _logger.exception(f"Failed to close s3://{self.bucket}/{self.key}.")
         finally:
-            self._end_close_later()
+            if claims and claims[0] is attempt:
+                self._end_close_later()
+
+    def _claim_close(self, attempt: object) -> bool:
+        """Claim the handed-over close for an attempt to run it.
+
+        Args:
+            attempt: The attempt, which claims the close again when it runs
+                a close that it claimed earlier.
+
+        Returns:
+            Whether the attempt runs the close: it is the first to claim it.
+        """
+        self._close_claims.append(attempt)
+        return self._close_claims[0] is attempt
 
     def _end_close_later(self) -> None:
         """Mark the close that :meth:`_close_later` handed over as ended."""
-        _handed_over_closes.discard(self._closed_later)
+        _handed_over_closes.pop(self._closed_later, None)
         self._closed_later.set()
+
+    def _start_unclaimed_close(self) -> None:
+        """Start the handed-over close unless an attempt has claimed it.
+
+        An interrupt can stop :meth:`_close_later`, or the start of the
+        closes at the end of a collection, before the close is started;
+        nothing would end it then. A close that is started again runs once
+        (see :meth:`_close_collected`). The caller waits first for a close
+        handed over in another thread, whose collection starts it once it
+        ends: a later finalizer of that collection may still write to the
+        file.
+        """
+        if not self._close_claims:
+            # The data is incomplete if the collection has finalized the
+            # buffer, which _close_later() did not copy.
+            buffer = None if self.mode == "rb" else self.buffer
+            self._start_close(not (buffer is not None and buffer.closed))
 
     @staticmethod
     def _wait_for_handed_over_closes() -> None:
@@ -6148,12 +6300,13 @@ class S3File(AbstractBufferedFile):
         Registered with :mod:`atexit`, since the interpreter does not join
         these threads when it exits. Also waits for the closes that are
         handed over while it waits; later ones, such as in an exit handler
-        that runs after it, are closed in the finalizing thread.
+        that runs after it, are closed in the finalizing thread. A close
+        that an interrupt kept from being started is started here.
         """
         global _handed_over_closes_waited
         while _handed_over_closes:
-            for closed in list(_handed_over_closes):
-                closed.wait()
+            for file in list(_handed_over_closes.values()):
+                file._wait_for_close_or_start()
         _handed_over_closes_waited = True
 
     def _wait_for_close_later(self) -> bool:
@@ -6162,8 +6315,9 @@ class S3File(AbstractBufferedFile):
         It is not waited for in the thread that runs it, during a
         collection, whose end starts it, or in a thread of an
         :class:`S3ThreadPool`, since it may wait for a request queued behind
-        that thread. A close for which no thread could be started is run
-        here instead, where it can be waited for.
+        that thread. A close that an interrupt kept from being started is
+        started here, and a close for which no thread could be started is
+        run here instead, where it can be waited for.
 
         Returns:
             False if a handed-over close has not ended and cannot be waited
@@ -6176,13 +6330,32 @@ class S3File(AbstractBufferedFile):
         if not closed_later.is_set():
             if unsafe:
                 return False
-            closed_later.wait()
+            self._wait_for_close_or_start()
         if getattr(self, "_unstarted_close", None) is not None:
             if unsafe:
                 return False
-            unstarted, self._unstarted_close = self._unstarted_close, None
-            self._close_collected(cast(bool, unstarted))
+            complete, attempt = cast(tuple[bool, object], self._unstarted_close)
+            self._close_collected(complete, attempt)
+            # Kept until it has run, as an interrupt on entry to the call
+            # leaves it to the next caller.
+            self._unstarted_close = None
         return True
+
+    def _wait_for_close_or_start(self) -> None:
+        """Wait for the handed-over close to end, starting it if nothing does.
+
+        A close handed over in this thread, outside a collection, is started
+        at once unless an attempt has claimed it: the collection or the
+        finalizer that handed it over has ended. One handed over in another
+        thread is started once it is still unclaimed after a recheck, as its
+        collection starts it when it ends (see
+        :meth:`_start_unclaimed_close`).
+        """
+        closed_later = self._closed_later
+        if getattr(self, "_close_origin", None) == threading.get_ident():
+            self._start_unclaimed_close()
+        while not closed_later.wait(_RECHECK_INTERVAL):
+            self._start_unclaimed_close()
 
     def _raise_unless_closed_later(self) -> None:
         """Wait for a handed-over close to end, or raise if it cannot be waited for here.
@@ -6220,17 +6393,64 @@ class S3File(AbstractBufferedFile):
     def flush(self, force: bool = False) -> None:
         """Upload the buffered data as a part once a block is full, or all of it with ``force``.
 
+        If the flush of a file opened for writing fails or is interrupted,
+        the file is closed without committing it, as after a failed write. A
+        flush without ``force`` after the final flush does nothing.
+
         Args:
             force: Whether to upload the remaining data and commit the file,
                 after which it cannot be written.
 
         Raises:
+            BaseException: The error that stopped the flush, after which the
+                file is closed without committing it.
             RuntimeError: In a forked child process of the process that
                 opened the file.
-            ValueError: If ``force`` is given again after a forced flush.
+            RuntimeError: Also with ``force`` during a garbage collection
+                that interrupted a flush, commit, or discard of the file in
+                this thread.
+            ValueError: If the file is closed, or if ``force`` is given again
+                after a forced flush; or, after which the file is closed
+                without committing it, if a write during a garbage collection
+                was refused or interrupted (see :meth:`write`).
         """
         self._check_process()
-        super().flush(force=force)
+        if force:
+            self._raise_if_operating_in_collection()
+        if (
+            not force
+            and not self.closed
+            # fsspec sets forced for a file opened for writing only.
+            and (getattr(self, "forced", False) or S3File._in_collection())
+        ):
+            # The final flush has uploaded the buffer, which it keeps for
+            # commit(). During a collection, see write(): the close that the
+            # collection hands over uploads the buffered data.
+            return
+        if self._session is None or self.closed or (force and self.forced):
+            # Nothing to upload, or fsspec raises ValueError, which leaves the
+            # write unchanged.
+            super().flush(force=force)
+            return
+        # Refuses the writes of a collection meanwhile (see write()).
+        self._flushing = True
+        try:
+            if not self._collected_write_failed:
+                super().flush(force=force)
+            if self._collected_write_failed:
+                raise ValueError(
+                    f"s3://{self.bucket}/{self.key} was written during a garbage collection "
+                    "that refused or interrupted the write; its write is discarded."
+                )
+        except BaseException:
+            # Also for an interrupt outside the cleanup of the steps, such as
+            # after a part was submitted and before fsspec reset the buffer,
+            # which the next flush would upload again, or after fsspec marked
+            # the flush forced and before it uploaded the rest of the data.
+            self._close_without_commit()
+            raise
+        finally:
+            self._flushing = False
 
     def _inherited(self) -> bool:
         """Whether this process is a forked child of the process that opened the file.
@@ -6259,6 +6479,20 @@ class S3File(AbstractBufferedFile):
     def write(self, data: bytes | bytearray | memoryview) -> int:
         """Write data to the buffer, uploading each full block as a part.
 
+        If the write fails or is interrupted after it added data to the
+        buffer, the file is closed without committing it, as after a failed
+        flush. During a garbage collection in this thread, such as when the
+        finalizer of a ``TextIOWrapper`` writes its remaining text, the data
+        is only added to the buffer, which the close that the collection
+        hands over uploads (see :meth:`close`), or the next write or flush
+        outside a collection, unless the write cannot continue, which raises
+        :class:`~pyathena.filesystem.s3_writer.S3MultipartStateError`. If the
+        collection runs while a flush of the file other than its final flush
+        uploads the buffer, the data is refused, and that flush closes the
+        file without committing it; so does the next flush after a
+        write during a collection that is interrupted after it added data
+        to the buffer.
+
         Args:
             data: The bytes to write.
 
@@ -6267,26 +6501,88 @@ class S3File(AbstractBufferedFile):
 
         Raises:
             BaseException: The error of a request of the write that failed
-                since the last write, after which the file is closed without
-                committing it.
+                since the last write, or the error that stopped the write
+                after it added data to the buffer, after which the file is
+                closed without committing it.
             RuntimeError: In a forked child process of the process that
                 opened the file.
             S3MultipartStateError: If the write was committed while the file
                 stayed open: by ``flush(force=True)`` with ``autocommit``, or
-                by :meth:`commit`.
+                by :meth:`commit`; or discarded while it stayed open, as an
+                interrupt of :meth:`discard` can leave it.
             ValueError: If the file is not open for writing, also after
-                :meth:`discard` or a :meth:`commit` that closed it, or if it
-                was flushed with ``flush(force=True)`` and not committed.
+                :meth:`discard` or a :meth:`commit` that closed it, if it
+                was flushed with ``flush(force=True)`` and not committed, or
+                if it is written during a garbage collection while a flush of
+                the file uploads the buffer.
         """
         self._check_process()
-        if self._session is not None and not self.closed:
+        if self._session is None or self.closed:
+            # fsspec raises ValueError.
+            return cast(int, super().write(data))
+        if S3File._in_collection():
+            # The collection may run in a thread that holds the lock of the
+            # write session, which the check and the upload of a part take,
+            # and which is not reentrant.
+            if self.forced:
+                # fsspec raises ValueError.
+                return cast(int, super().write(data))
+            if self._session.state not in (
+                _S3WriteState.IDLE,
+                _S3WriteState.CREATING,
+                _S3WriteState.ACTIVE,
+            ):
+                # Read without the lock, which check() takes to raise.
+                raise S3MultipartStateError(
+                    f"Cannot write: the write to s3://{self.bucket}/{self.key} has been "
+                    f"committed, discarded, or has failed ({self._session.state.name})."
+                )
+            if self._flushing:
+                # The flush reads the buffer from its position, and replaces
+                # it once it has read it.
+                self._collected_write_failed = True
+                raise ValueError(
+                    f"s3://{self.bucket}/{self.key} cannot be written during a garbage "
+                    "collection while a flush of the file uploads its buffer."
+                )
+            if self._operating:
+                # The commit reads the buffer as it is, and the discard drops
+                # it, so that the data would be lost; the write is refused
+                # without changing the write of the file.
+                raise ValueError(
+                    f"s3://{self.bucket}/{self.key} cannot be written during a garbage "
+                    "collection while the file is being committed or discarded."
+                )
+            buffer = cast(BytesIO, self.buffer)
+            position = buffer.tell()
             try:
-                with self.fs._evicting_stale(S3Path(self.bucket, self.key)):
-                    self._session.check()
+                buffered = buffer.write(data)
+                self.loc += buffered
             except BaseException:
-                self._close_without_commit()
+                if buffer.tell() != position:
+                    # As below; discarded by the next flush, outside the
+                    # collection, whose thread may hold the lock that the
+                    # discard takes.
+                    self._collected_write_failed = True
                 raise
-        written: int = super().write(data)
+            return buffered
+        try:
+            with self.fs._evicting_stale(S3Path(self.bucket, self.key)):
+                self._session.check()
+        except BaseException:
+            self._close_without_commit()
+            raise
+        buffer = cast(BytesIO, self.buffer)
+        position = buffer.tell()
+        try:
+            written: int = super().write(data)
+        except BaseException:
+            if self.buffer is not buffer or buffer.tell() != position:
+                # Also for an interrupt after fsspec added the data to the
+                # buffer and before it counted the data, which the choice of
+                # an upload reads, as tell().
+                self._close_without_commit()
+            raise
         return written
 
     def _close_without_commit(self) -> None:
@@ -6327,13 +6623,18 @@ class S3File(AbstractBufferedFile):
         except Exception:
             self._log_abort_failure()
         finally:
-            self._executor.shutdown()
+            # The abort has waited for the running parts, unless an interrupt
+            # stopped that wait, which this does not repeat, or it cannot
+            # wait here.
+            self._executor.shutdown(wait=False)
 
     def _write_and_close(self, value: bytes | bytearray | memoryview) -> None:
         """Write the whole value and close the file.
 
         Unlike a ``with`` block, a failed write closes the file without
-        committing it, so the existing object is left unchanged.
+        committing it, so the existing object is left unchanged; the caller
+        does so for an interrupt on entry, and a failed close is handled by
+        :meth:`close`.
 
         Args:
             value: The bytes to write.
@@ -6352,8 +6653,11 @@ class S3File(AbstractBufferedFile):
         """Write the rest of a local file and close the file.
 
         Unlike a ``with`` block, a failed read, write, or progress update
-        closes the file without committing it, so the existing object is
-        left unchanged.
+        closes the file without committing it, also when it closed the file
+        itself, so the existing object is left unchanged unless the write was
+        committed already, as a progress update that closes a file with
+        ``autocommit`` does; the caller does so for an interrupt on entry,
+        and a failed close is handled by :meth:`close`.
 
         Args:
             local: The local file to read from.
@@ -6443,7 +6747,7 @@ class S3File(AbstractBufferedFile):
         if not self.append_block and self.tell() < self.blocksize:
             # Files smaller than block size in size cannot be multipart uploaded.
             if self.autocommit and final:
-                self.commit()
+                self._commit()
             return not final
 
         session = cast(_S3WriteSession, self._session)
@@ -6463,7 +6767,7 @@ class S3File(AbstractBufferedFile):
             raise
 
         if self.autocommit and final:
-            self.commit()
+            self._commit()
         return not final
 
     def commit(self) -> None:
@@ -6484,7 +6788,10 @@ class S3File(AbstractBufferedFile):
         refused, stopped, or ended by a failed part before its request does
         not invalidate it itself. Does nothing for a file
         opened for reading. Waits first for a close of the file that was
-        handed over to another thread (see :meth:`close`).
+        handed over to another thread (see :meth:`close`). The file is left
+        open; data that a write during a garbage collection only added to
+        the buffer is uploaded first, as the write would otherwise have
+        uploaded it.
 
         Raises:
             FileExistsError: If an object was created at the path after the
@@ -6492,16 +6799,41 @@ class S3File(AbstractBufferedFile):
             RuntimeError: In a forked child process of the process that
                 opened the file, or if a close of the file that was handed
                 over to another thread runs and this is called during a
-                garbage collection or in a thread of an :class:`S3ThreadPool`.
+                garbage collection or in a thread of an :class:`S3ThreadPool`,
+                or during a garbage collection that interrupted a flush,
+                commit, or discard of the file in this thread.
             S3MultipartStateError: If the write was discarded, or the write
                 or an earlier commit failed.
+            ValueError: If a write during a garbage collection was refused or
+                interrupted, after which the file is closed without
+                committing it (see :meth:`write`).
         """
         self._check_process()
+        self._raise_if_operating_in_collection()
         self._raise_unless_closed_later()
         if self._session is None:
             # A file opened for reading has nothing to commit.
             return
-        session = self._session
+        operating, self._operating = self._operating, True
+        try:
+            if not self.closed and not self.forced and self.buffer is not None:
+                # Uploads the full blocks that writes during a collection
+                # only added to the buffer, and closes the file without
+                # committing it if such a write failed, as the final flush
+                # of close() does; otherwise, the buffer is less than a
+                # block, and this sends nothing.
+                self.flush()
+            self._commit()
+        finally:
+            self._operating = operating
+
+    def _commit(self) -> None:
+        """Send the commit of the written data.
+
+        The part of :meth:`commit` that the final flush of an ``autocommit``
+        file also runs. See :meth:`commit`.
+        """
+        session = cast(_S3WriteSession, self._session)
         try:
             with self.fs._evicting_stale(S3Path(self.bucket, self.key)):
                 if not session.multipart:
@@ -6531,6 +6863,24 @@ class S3File(AbstractBufferedFile):
                 self.fs._invalidate(S3Path(self.bucket, self.key))
                 self._invalidated_commit_attempts = session.commit_attempts
 
+    def _raise_if_operating_in_collection(self) -> None:
+        """Refuse to end the write during a collection that interrupted an operation of the file.
+
+        For a commit, a discard, or a final flush, which the interrupted
+        flush, commit, or discard of the file in this thread would race.
+
+        Raises:
+            RuntimeError: If this is called during a garbage collection that
+                runs while a flush, commit, or discard of the file runs in
+                this thread.
+        """
+        if S3File._in_collection() and (self._flushing or self._operating):
+            raise RuntimeError(
+                f"s3://{self.bucket}/{self.key} is being flushed, committed, or discarded "
+                "in this thread, which a garbage collection interrupted; it cannot be "
+                "committed, discarded, or force-flushed during the collection."
+            )
+
     def discard(self) -> None:
         """Discard the written data, close the file, and abort the multipart upload, if any.
 
@@ -6547,16 +6897,20 @@ class S3File(AbstractBufferedFile):
         discarded leaves the write and its data unchanged. The part requests
         that have not started are cancelled, and the running ones make no
         further attempt and are waited for before the abort, whose own
-        retries are not stopped. If the abort fails or is interrupted, the
-        upload is kept, and calling this again retries the abort.
+        retries are not stopped. If the abort fails, or an interrupt stops
+        it before S3 aborted the upload, the upload is kept, and calling this
+        again retries the abort.
 
         Raises:
             RuntimeError: In a forked child process of the process that
                 opened the file, or if a close of the file that was handed
                 over to another thread runs and this is called during a
-                garbage collection or in a thread of an :class:`S3ThreadPool`.
+                garbage collection or in a thread of an :class:`S3ThreadPool`,
+                or during a garbage collection that interrupted a flush,
+                commit, or discard of the file in this thread.
         """
         self._check_process()
+        self._raise_if_operating_in_collection()
         self._raise_unless_closed_later()
         if self._session is not None:
             self._discard_write(log_abort_failure=False)
@@ -6572,20 +6926,24 @@ class S3File(AbstractBufferedFile):
                 instead of raised; an interrupt is raised either way.
         """
         session = cast(_S3WriteSession, self._session)
-        # Before the buffer is dropped, as in _close_without_commit().
-        session.begin_abort()
-        self.buffer = None
-        self.closed = True
+        operating, self._operating = self._operating, True
         try:
-            self._abort_write()
-        except Exception:
-            if not log_abort_failure:
-                raise
-            self._log_abort_failure()
+            # Before the buffer is dropped, as in _close_without_commit().
+            session.begin_abort()
+            self.buffer = None
+            self.closed = True
+            try:
+                self._abort_write()
+            except Exception:
+                if not log_abort_failure:
+                    raise
+                self._log_abort_failure()
+            finally:
+                # The abort has waited for the running parts, unless an
+                # interrupt stopped that wait, which this does not repeat.
+                self._executor.shutdown(wait=False)
         finally:
-            # The abort has waited for the running parts, unless an interrupt
-            # stopped that wait, which this does not repeat.
-            self._executor.shutdown(wait=False)
+            self._operating = operating
 
     def _log_abort_failure(self) -> None:
         """Log the failure of the abort that is being handled, with its upload, if any."""
@@ -6601,22 +6959,30 @@ class S3File(AbstractBufferedFile):
         """Abort the write, and invalidate the cached listings that the abort changes.
 
         The abort of :meth:`discard`, which :meth:`_close_without_commit`
-        also runs for a file that it has closed itself.
+        also runs for a file that it has closed itself. The listings above a
+        multipart upload of a directory bucket are invalidated unless the
+        write is committed instead, or was already discarded and its
+        listings invalidated since, as the abort then sends nothing; an
+        interrupt of that invalidation leaves it to the next abort.
         """
         session = cast(_S3WriteSession, self._session)
-        discarded = session.state is _S3WriteState.ABORTED
+        if session.multipart and session.state is not _S3WriteState.ABORTED:
+            self._abort_listings_stale = True
         try:
             with self.fs._evicting_stale(S3Path(self.bucket, self.key)):
                 session.abort()
         finally:
-            # Unless the write was already discarded, or is committed
-            # instead, as the abort then sends nothing.
-            if (
-                session.multipart
-                and not discarded
-                and session.state not in (_S3WriteState.COMPLETING, _S3WriteState.COMPLETED)
-            ):
-                self.fs._invalidate_upload_listings(S3Path(self.bucket, self.key))
+            self._invalidate_aborted_listings()
+
+    def _invalidate_aborted_listings(self) -> None:
+        """Invalidate the listings that an abort of the write changed, unless done since."""
+        session = cast(_S3WriteSession, self._session)
+        if self._abort_listings_stale and session.state not in (
+            _S3WriteState.COMPLETING,
+            _S3WriteState.COMPLETED,
+        ):
+            self.fs._invalidate_upload_listings(S3Path(self.bucket, self.key))
+            self._abort_listings_stale = False
 
     def _lookup_kwargs(self) -> dict[str, Any]:
         """Select the parameters of the file on which the access to its object depends.
