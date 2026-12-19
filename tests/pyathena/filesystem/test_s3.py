@@ -3081,6 +3081,45 @@ class TestS3FileSystem:
             "dir/src",
         ]
 
+    @pytest.mark.parametrize(
+        ("keys", "rpath", "lpath", "kwargs", "downloaded"),
+        [
+            pytest.param(
+                {"r[1]/q/a", "r[1]/q/b"},
+                "r[1]",
+                "out/",
+                {"recursive": True},
+                ["out/r[1]/q/a", "out/r[1]/q/b"],
+                id="directory",
+            ),
+            pytest.param(
+                {"r[1]/q/a", "r[1]/q/b"},
+                "r[1]/",
+                "out/",
+                {"recursive": True, "maxdepth": 2},
+                ["out/q/a", "out/q/b"],
+                id="contents-within-maxdepth",
+            ),
+            pytest.param({"a[1]"}, "a[1]", "out", {}, ["out"], id="onto-new-path"),
+            pytest.param({"a[1]"}, "a[1]", "dir", {}, ["dir/a[1]"], id="into-directory"),
+        ],
+    )
+    def test_get_literal_source(self, tmp_path, keys, rpath, lpath, kwargs, downloaded):
+        # GH-1706: get() with assume_literal names the destinations of a
+        # source with glob characters as those of a path without them, as it
+        # expands the source. The directory of the source, the shared prefix
+        # of its contents, or the new path were left out or taken as a
+        # directory, as for a glob pattern.
+        fs = S3FileSystem(
+            key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
+        )
+        serve_s3_keys(fs, keys)
+        (tmp_path / "dir").mkdir()
+
+        fs.get(f"s3://bucket/{rpath}", f"{tmp_path}/{lpath}", assume_literal=True, **kwargs)
+        files = [p.relative_to(tmp_path).as_posix() for p in tmp_path.rglob("*") if p.is_file()]
+        assert sorted(files) == downloaded
+
     def test_mv_into_bucket_path_with_version_keeps_source(self):
         # GH-1491: the destination is rejected before anything is copied or
         # deleted, also for a list of sources named below it.

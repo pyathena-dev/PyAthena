@@ -2493,13 +2493,16 @@ class S3FileSystem(AbstractFileSystem):
         of an object: it is not a glob pattern, although its ``?`` is one in
         fsspec, nor is anything expanded below it. With ``recursive``, it is
         included only if the version exists, as fsspec includes a path that
-        exists.
+        exists. ``assume_literal`` takes a single path string as a path too,
+        which fsspec expands as a glob pattern.
 
         Args:
             path: S3 path, glob pattern, or list of them.
             recursive: Whether to include the paths below the directories.
             maxdepth: Maximum depth of the expansion, at least 1.
-            **kwargs: Additional arguments passed to ``glob`` and ``find``.
+            **kwargs: Additional arguments passed to ``glob`` and ``find``,
+                and ``assume_literal``, with which the path strings are paths,
+                not glob patterns.
 
         Returns:
             The sorted matching paths.
@@ -3773,7 +3776,10 @@ class S3FileSystem(AbstractFileSystem):
                 ``copy()``.
             **kwargs: Additional parameters passed to ``get_file()`` and, as
                 in fsspec, to the expansion of the sources, such as
-                ``prefix``.
+                ``prefix``, or ``assume_literal``, with which a source string
+                with glob characters names that path, also in the names of
+                its destinations (see
+                :attr:`~pyathena.filesystem.s3_path_pairing.S3PathPairing.assume_literal`).
 
         Raises:
             ValueError: If a destination named after a source lies outside
@@ -3900,7 +3906,11 @@ class S3FileSystem(AbstractFileSystem):
                 destination lies below.
         """
         pairing = S3PathPairing(
-            rpath, self._local_root(lpath), recursive=recursive, maxdepth=maxdepth
+            rpath,
+            self._local_root(lpath),
+            recursive=recursive,
+            maxdepth=maxdepth,
+            assume_literal=bool(kwargs.get("assume_literal", False)),
         )
         # Positional, so that the keyword arguments of the expansion cannot
         # collide with them.
