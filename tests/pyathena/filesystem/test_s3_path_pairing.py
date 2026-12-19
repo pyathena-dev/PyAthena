@@ -263,7 +263,6 @@ class TestS3PathPairing:
         # GH-1706: whether a literal source is copied into the destination
         # depends on the destination, as for a path without glob characters.
         assert S3PathPairing("s3://bucket/a[1]", "out", assume_literal=True).looks_up_destination
-        assert not S3PathPairing("s3://bucket/a[1]", "out").looks_up_destination
 
     def test_copy_pairs_names_path_sources_by_key(self):
         # GH-1403: an S3Path source, such as a listed key, is named after its

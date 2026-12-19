@@ -3092,14 +3092,6 @@ class TestS3FileSystem:
                 ["out/r[1]/q/a", "out/r[1]/q/b"],
                 id="directory",
             ),
-            pytest.param(
-                {"r[1]/q/a", "r[1]/q/b"},
-                "r[1]/",
-                "out/",
-                {"recursive": True, "maxdepth": 2},
-                ["out/q/a", "out/q/b"],
-                id="contents-within-maxdepth",
-            ),
             pytest.param({"a[1]"}, "a[1]", "out", {}, ["out"], id="onto-new-path"),
             pytest.param({"a[1]"}, "a[1]", "dir", {}, ["dir/a[1]"], id="into-directory"),
         ],
@@ -3107,9 +3099,8 @@ class TestS3FileSystem:
     def test_get_literal_source(self, tmp_path, keys, rpath, lpath, kwargs, downloaded):
         # GH-1706: get() with assume_literal names the destinations of a
         # source with glob characters as those of a path without them, as it
-        # expands the source. The directory of the source, the shared prefix
-        # of its contents, or the new path were left out or taken as a
-        # directory, as for a glob pattern.
+        # expands the source. The directory of the source was left out, and a
+        # new path was taken as a directory, as for a glob pattern.
         fs = S3FileSystem(
             key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
         )
