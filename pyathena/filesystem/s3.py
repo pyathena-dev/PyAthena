@@ -6060,10 +6060,10 @@ class S3File(AbstractBufferedFile):
         except BaseException:
             if self._session is not None:
                 # fsspec marks the file closed also when the close fails or
-                # is interrupted, so that commit() would skip the close and
-                # commit the write without the data that the final flush did
-                # not upload. Also for an interrupt outside the cleanup of the
-                # steps of the flush, and around the flush.
+                # is interrupted, so that commit() would commit the write
+                # without the data that the final flush did not upload. Also
+                # for an interrupt outside the cleanup of the steps of the
+                # flush, and around the flush.
                 self._close_without_commit()
             raise
         finally:

@@ -311,8 +311,7 @@ A file returned by `open` whose write, flush, or commit has failed, also in the 
 flush of `close()`, or which has been discarded, cannot be committed: its `commit()`
 raises `S3MultipartStateError`, or first an error of the write that has not been raised yet,
 such as that of a failed request. An interrupt that stops a flush, also the final flush of
-`close()` or `commit()`, or a write after it added data to the buffer, does the same as
-a failure. Inside a
+`close()`, or a write after it added data to the buffer, does the same as a failure. Inside a
 transaction, a write error that the caller catches therefore makes the transaction fail
 when it commits, and fsspec discards the files of the transaction that are not
 committed yet.
