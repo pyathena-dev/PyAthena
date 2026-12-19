@@ -1050,6 +1050,81 @@ def test_to_sql_rejects_partition_value_before_requests():
     assert requests == []
 
 
+def _unknown_type(col):
+    raise TypeError(f"Unknown type of {col.name}")
+
+
+@pytest.mark.parametrize(
+    ("df", "kwargs", "error"),
+    [
+        pytest.param(
+            pd.DataFrame({"a": [1]}),
+            {"index": True, "index_label": "a"},
+            ValueError,
+            id="duplicate-index-label",
+        ),
+        pytest.param(
+            pd.DataFrame({"p": [1]}, index=pd.MultiIndex.from_tuples([(1, "x")], names=["p", "n"])),
+            {"index": True},
+            ValueError,
+            id="index-level-named-like-column",
+        ),
+        pytest.param(
+            pd.DataFrame({"a": [datetime(2020, 1, 1).time()]}),
+            {},
+            ValueError,
+            id="unsupported-type",
+        ),
+        pytest.param(
+            pd.DataFrame({"a": [1]}),
+            {"type_mappings": _unknown_type},
+            TypeError,
+            id="type-mappings",
+        ),
+        pytest.param(pd.DataFrame({"a": [1]}), {"chunksize": 0}, ValueError, id="chunksize"),
+    ],
+)
+def test_to_sql_rejects_dataframe_before_requests(df, kwargs, error):
+    # GH-1605: these raised after the existing table had been dropped.
+    expected = df.copy()
+    requests = []
+    with pytest.raises(error):
+        _record_to_sql(df, "existing", "default", requests, if_exists="replace", **kwargs)
+    # The table is not dropped, nothing is deleted or written, and the
+    # DataFrame keeps its index and columns.
+    assert requests == []
+    pd.testing.assert_frame_equal(df, expected)
+
+
+def test_to_sql_empty_dataframe_accepts_any_chunksize():
+    requests = []
+    _record_to_sql(
+        pd.DataFrame({"a": np.int64([])}),
+        "existing",
+        "default",
+        requests,
+        if_exists="append",
+        chunksize=0,
+    )
+    assert [kind for kind, _ in requests] == ["query", "query"]
+    assert requests[-1][1].startswith("CREATE EXTERNAL TABLE")
+
+
+def test_to_sql_with_index_keeps_dataframe():
+    df = pd.DataFrame({"col": np.int64([1, 2])}, index=pd.Index([10, 20], name="orig"))
+    expected = df.copy()
+    requests, rows = [], []
+    _record_to_sql(
+        df, "existing", "default", requests, rows, if_exists="replace", index=True, index_label="i"
+    )
+    assert rows == [("data/", {"i": [10, 20], "col": [1, 2]})]
+    queries = [value for kind, value in requests if kind == "query"]
+    assert queries[-1].startswith(
+        "CREATE EXTERNAL TABLE IF NOT EXISTS `default`.`existing` (\n`i` BIGINT,\n`col` BIGINT\n)"
+    )
+    pd.testing.assert_frame_equal(df, expected)
+
+
 def test_to_sql_without_repair_table_writes_any_partition_value():
     df = pd.DataFrame({"col": np.int64([1]), "p": ["a\\"]})
     requests = []
