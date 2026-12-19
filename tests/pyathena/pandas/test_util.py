@@ -1096,6 +1096,20 @@ def test_to_sql_rejects_dataframe_before_requests(df, kwargs, error):
     pd.testing.assert_frame_equal(df, expected)
 
 
+def test_to_sql_empty_dataframe_accepts_any_chunksize():
+    requests = []
+    _record_to_sql(
+        pd.DataFrame({"a": np.int64([])}),
+        "existing",
+        "default",
+        requests,
+        if_exists="append",
+        chunksize=0,
+    )
+    assert [kind for kind, _ in requests] == ["query", "query"]
+    assert requests[-1][1].startswith("CREATE EXTERNAL TABLE")
+
+
 def test_to_sql_with_index_keeps_dataframe():
     df = pd.DataFrame({"col": np.int64([1, 2])}, index=pd.Index([10, 20], name="orig"))
     expected = df.copy()
