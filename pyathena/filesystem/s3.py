@@ -6545,6 +6545,14 @@ class S3File(AbstractBufferedFile):
                     f"s3://{self.bucket}/{self.key} cannot be written during a garbage "
                     "collection while a flush of the file uploads its buffer."
                 )
+            if self._operating:
+                # The commit reads the buffer as it is, and the discard drops
+                # it, so that the data would be lost; the write is refused
+                # without changing the write of the file.
+                raise ValueError(
+                    f"s3://{self.bucket}/{self.key} cannot be written during a garbage "
+                    "collection while the file is being committed or discarded."
+                )
             buffer = cast(BytesIO, self.buffer)
             position = buffer.tell()
             try:
@@ -6739,7 +6747,7 @@ class S3File(AbstractBufferedFile):
         if not self.append_block and self.tell() < self.blocksize:
             # Files smaller than block size in size cannot be multipart uploaded.
             if self.autocommit and final:
-                self.commit()
+                self._commit()
             return not final
 
         session = cast(_S3WriteSession, self._session)
@@ -6759,7 +6767,7 @@ class S3File(AbstractBufferedFile):
             raise
 
         if self.autocommit and final:
-            self.commit()
+            self._commit()
         return not final
 
     def commit(self) -> None:
@@ -6780,7 +6788,10 @@ class S3File(AbstractBufferedFile):
         refused, stopped, or ended by a failed part before its request does
         not invalidate it itself. Does nothing for a file
         opened for reading. Waits first for a close of the file that was
-        handed over to another thread (see :meth:`close`).
+        handed over to another thread (see :meth:`close`). The file is left
+        open; data that a write during a garbage collection only added to
+        the buffer is uploaded first, as the write would otherwise have
+        uploaded it.
 
         Raises:
             FileExistsError: If an object was created at the path after the
@@ -6793,6 +6804,9 @@ class S3File(AbstractBufferedFile):
                 commit, or discard of the file in this thread.
             S3MultipartStateError: If the write was discarded, or the write
                 or an earlier commit failed.
+            ValueError: If a write during a garbage collection was refused or
+                interrupted, after which the file is closed without
+                committing it (see :meth:`write`).
         """
         self._check_process()
         self._raise_if_operating_in_collection()
@@ -6800,8 +6814,26 @@ class S3File(AbstractBufferedFile):
         if self._session is None:
             # A file opened for reading has nothing to commit.
             return
-        session = self._session
         operating, self._operating = self._operating, True
+        try:
+            if not self.closed and not self.forced and self.buffer is not None:
+                # Uploads the full blocks that writes during a collection
+                # only added to the buffer, and closes the file without
+                # committing it if such a write failed, as the final flush
+                # of close() does; otherwise, the buffer is less than a
+                # block, and this sends nothing.
+                self.flush()
+            self._commit()
+        finally:
+            self._operating = operating
+
+    def _commit(self) -> None:
+        """Send the commit of the written data.
+
+        The part of :meth:`commit` that the final flush of an ``autocommit``
+        file also runs. See :meth:`commit`.
+        """
+        session = cast(_S3WriteSession, self._session)
         try:
             with self.fs._evicting_stale(S3Path(self.bucket, self.key)):
                 if not session.multipart:
@@ -6820,7 +6852,6 @@ class S3File(AbstractBufferedFile):
                         self._close_without_commit()
                         raise
         finally:
-            self._operating = operating
             if session.commit_attempts != self._invalidated_commit_attempts:
                 # Once a commit request has started to be sent since the
                 # last invalidation, also after a failure, which may have

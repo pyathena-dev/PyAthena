@@ -284,10 +284,12 @@ A file opened in text mode is closed by its text wrapper when the wrapper is fin
 The wrapper writes its remaining text to the file in the thread that finalizes it, and
 then closes the file there, or as above during a collection. During a collection, that
 write only adds the text to the buffer of the file, which the close that the collection
-hands over uploads; if the collection runs while a flush of the same file that is not
-its final flush uploads the buffer, the text is refused, and that flush closes the file
-without committing it. Text written once the final flush has begun raises `ValueError`,
-as fsspec does after `flush(force=True)`, and is not committed.
+hands over uploads, or a later `commit()` of the file while it is open; if the collection
+runs while a flush of the same file that is not its final flush uploads the buffer, the
+text is refused, and that flush closes the file without committing it. Text written while
+the file is committed or discarded in the same thread raises `ValueError`, and so does text
+written once the final flush has begun, as fsspec does after `flush(force=True)`; neither
+is committed.
 Otherwise, the write waits as any write does, so in a thread of an `S3ThreadPool` it can
 wait forever for a part of the file that is queued behind that thread.
 

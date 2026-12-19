@@ -13890,6 +13890,146 @@ class TestS3File:
         tail = b"y" * block_size + b"z" * 3 if during == "write" else b"y" * 3
         assert objects["key"] == b"x" * block_size + tail
 
+    @pytest.mark.parametrize("interrupted", [False, True], ids=["buffered", "interrupted"])
+    def test_commit_of_open_file_after_collected_write(self, interrupted):
+        # GH-1697 (4.x only): a write during a garbage collection only adds
+        # its data to the buffer, which the final flush of close() uploads,
+        # but 4.x's commit() of an open file, as that of a transaction, runs
+        # no final flush: it completed the upload without a full block that
+        # such a write added, and committed an empty object over the
+        # existing one after such a write was interrupted. It uploads the
+        # full blocks first, and refuses the commit after an interrupted
+        # write, closing the file without committing it.
+        block_size = S3Core.MULTIPART_UPLOAD_MIN_PART_SIZE
+        fs = S3FileSystem(
+            key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
+        )
+        objects, _ = store_s3_objects(fs, {"key": b"old"})
+
+        class InterruptedBuffer(io.BytesIO):
+            # Interrupts the first write after it added the data.
+            interrupt = interrupted
+
+            def write(self, data):
+                written = super().write(data)
+                if InterruptedBuffer.interrupt:
+                    InterruptedBuffer.interrupt = False
+                    raise KeyboardInterrupt
+                return written
+
+        class Writer:
+            def __init__(self, file):
+                self.file = file
+                self.cycle = self
+
+            def __del__(self):
+                with contextlib.suppress(KeyboardInterrupt):
+                    self.file.write(b"z")
+
+        def write_in_transaction():
+            with fs.transaction:
+                file = fs.open("s3://bucket/key", "wb", block_size=block_size)
+                file.write(b"x" * block_size)
+                file.write(b"y" * (block_size - 1))
+                buffer = InterruptedBuffer(file.buffer.getvalue())
+                buffer.seek(0, io.SEEK_END)
+                file.buffer = buffer
+                Writer(file)
+                gc.collect()
+
+        gc.disable()
+        try:
+            if interrupted:
+                with pytest.raises(ValueError, match="garbage collection"):
+                    write_in_transaction()
+            else:
+                write_in_transaction()
+        finally:
+            gc.enable()
+            fs.close()
+        if interrupted:
+            assert objects["key"] == b"old"
+        else:
+            assert objects["key"] == b"x" * block_size + b"y" * (block_size - 1) + b"z"
+
+    def test_collected_write_during_commit_is_refused(self):
+        # GH-1697 (4.x only): 4.x's commit() of an open file reads its buffer
+        # as it is, so that a write during a garbage collection that
+        # interrupted the commit after it read the buffer added data that
+        # the commit did not upload, although the write returned its count.
+        # The write is refused, and the commit goes on.
+        fs = S3FileSystem(
+            key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
+        )
+        objects, _ = store_s3_objects(fs)
+        refused = []
+
+        class Writer:
+            def __init__(self, file):
+                self.file = file
+                self.cycle = self
+
+            def __del__(self):
+                try:
+                    self.file.write(b"later")
+                except ValueError as e:
+                    refused.append(e)
+
+        put = _S3WriteSession.put
+
+        def collect_and_put(session, body):
+            gc.collect()
+            return put(session, body)
+
+        gc.disable()
+        try:
+            file = S3File(fs, "s3://bucket/key", "wb", autocommit=False)
+            file.write(b"abc")
+            Writer(file)
+            with mock.patch.object(_S3WriteSession, "put", collect_and_put):
+                file.commit()
+            file.close()
+        finally:
+            gc.enable()
+            fs.close()
+        assert len(refused) == 1
+        assert objects["key"] == b"abc"
+
+    def test_collected_forced_flush_commits_autocommit_file(self):
+        # GH-1697 (4.x only): the final flush of an autocommit file commits
+        # it, which 4.x's _upload_chunk() did through the public commit(), so
+        # that a flush(force=True) by a finalizer during a garbage collection
+        # refused its own commit and discarded the write. It commits the file.
+        fs = S3FileSystem(
+            key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
+        )
+        objects, _ = store_s3_objects(fs)
+        errors = []
+
+        class Flusher:
+            def __init__(self, file):
+                self.file = file
+                self.cycle = self
+
+            def __del__(self):
+                try:
+                    self.file.flush(force=True)
+                except Exception as e:
+                    errors.append(e)
+
+        gc.disable()
+        try:
+            file = S3File(fs, "s3://bucket/key", "wb")
+            file.write(b"abc")
+            Flusher(file)
+            gc.collect()
+            file.close()
+        finally:
+            gc.enable()
+            fs.close()
+        assert errors == []
+        assert objects["key"] == b"abc"
+
     def test_put_file_interrupted_after_its_close_stays_committable(self, tmp_path):
         # GH-1638: put_file() closes the file without committing it for an
         # interrupt on entry to its write, but not after the close of the
