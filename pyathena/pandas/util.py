@@ -271,11 +271,11 @@ def to_sql(
 
     Raises:
         ValueError: If if_exists is invalid, compression is unsupported, chunksize
-            is zero or negative, partition keys contain None values, the name of an
-            index column that ``index=True`` adds is also a column name, or
-            ``type_mappings`` does not support the type of a column. It is raised
-            before any request is sent, as is any other exception from
-            ``type_mappings``.
+            is zero or negative and ``df`` has rows, partition keys contain None
+            values, the name of an index column that ``index=True`` adds is also a
+            column name, or ``type_mappings`` does not support the type of a
+            column. It is raised before any request is sent, as is any other
+            exception from ``type_mappings``.
         OperationalError: If if_exists="fail" and table already exists, or if
             if_exists="replace" and S3 answers that it could not delete some
             of the existing objects; this answer is not retried. The table has
@@ -287,7 +287,9 @@ def to_sql(
         raise ValueError(f"`{if_exists}` is not valid for if_exists")
     if compression is not None and not AthenaCompression.is_valid(compression):
         raise ValueError(f"`{compression}` is not valid for compression")
-    if chunksize is not None and chunksize <= 0:
+    # get_chunks() checks it only when there are rows, so an empty DataFrame
+    # still accepts any chunksize.
+    if len(df) and chunksize is not None and chunksize <= 0:
         raise ValueError("Chunk size argument must be greater than zero")
     if partitions is None:
         partitions = []
