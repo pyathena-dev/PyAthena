@@ -198,6 +198,72 @@ class TestS3PathPairing:
         pairing = S3PathPairing(path1, path2, recursive)
         assert pairing.looks_up_destination_for(sources) is expected
 
+    @pytest.mark.parametrize(
+        ("path1", "path2", "recursive", "maxdepth", "sources", "destination_is_dir", "expected"),
+        [
+            # GH-1706: the directory of a literal source is named below the
+            # destination directory, as that of a path without glob
+            # characters; as a glob pattern that matches several paths, it
+            # was left out,
+            (
+                "s3://bucket/r[1]",
+                "out/",
+                True,
+                None,
+                ["bucket/r[1]", "bucket/r[1]/q", "bucket/r[1]/q/a"],
+                None,
+                [
+                    ("bucket/r[1]", "out/r[1]"),
+                    ("bucket/r[1]/q", "out/r[1]/q"),
+                    ("bucket/r[1]/q/a", "out/r[1]/q/a"),
+                ],
+            ),
+            # and the contents of a literal source ending with a separator
+            # are named after their keys below it, which the common prefix of
+            # a glob pattern's matches left out.
+            (
+                "s3://bucket/r[1]/",
+                "out/",
+                True,
+                2,
+                ["bucket/r[1]/q/a", "bucket/r[1]/q/b"],
+                None,
+                [("bucket/r[1]/q/a", "out/q/a"), ("bucket/r[1]/q/b", "out/q/b")],
+            ),
+            # A single literal source is copied onto a destination that is no
+            # directory, as a single match of a glob pattern is not,
+            (
+                "s3://bucket/a[1].csv",
+                "out/a.csv",
+                False,
+                None,
+                ["bucket/a[1].csv"],
+                False,
+                [("bucket/a[1].csv", "out/a.csv")],
+            ),
+            # and into a destination directory by its name.
+            (
+                "s3://bucket/a[1].csv",
+                "out",
+                False,
+                None,
+                ["bucket/a[1].csv"],
+                True,
+                [("bucket/a[1].csv", "out/a[1].csv")],
+            ),
+        ],
+    )
+    def test_copy_pairs_of_literal_source(
+        self, path1, path2, recursive, maxdepth, sources, destination_is_dir, expected
+    ):
+        pairing = S3PathPairing(path1, path2, recursive, maxdepth, assume_literal=True)
+        assert pairing.copy_pairs(sources, destination_is_dir) == expected
+
+    def test_looks_up_destination_of_literal_source(self):
+        # GH-1706: whether a literal source is copied into the destination
+        # depends on the destination, as for a path without glob characters.
+        assert S3PathPairing("s3://bucket/a[1]", "out", assume_literal=True).looks_up_destination
+
     def test_copy_pairs_names_path_sources_by_key(self):
         # GH-1403: an S3Path source, such as a listed key, is named after its
         # bucket and key as they are, while a source string with a version ID

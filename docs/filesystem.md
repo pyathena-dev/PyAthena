@@ -1355,6 +1355,18 @@ pairing is fsspec's, except that a path with a version ID names that version, an
 destination is named after its key, and that a source string that ends in a slash is
 paired as described under Trailing slashes.
 
+`get()` passes its `assume_literal` keyword argument to the expansion of the sources,
+as fsspec's `get()` does, and also to the pairing. With `assume_literal=True`, a source
+string with glob characters, such as `s3://YOUR_S3_BUCKET/reports[2025]`, names that
+path, and its destinations are named as those of a path without glob characters:
+`get("s3://YOUR_S3_BUCKET/reports[2025]", "out/", recursive=True, assume_literal=True)`
+downloads the key `reports[2025]/q1/a.csv` to `out/reports[2025]/q1/a.csv`, and
+`get("s3://YOUR_S3_BUCKET/a[1].csv", "out/a.csv", assume_literal=True)` downloads the
+object to `out/a.csv` when `out/a.csv` is no directory. A trailing slash and a version ID
+keep their meaning. `copy()` and `mv()` pass their keyword arguments to the copies,
+which do not take `assume_literal`: a source string with glob characters is a glob
+pattern for them, and an `S3Path` source names such a key as written.
+
 A source may also be an `S3Path`, as the filesystems pass the keys that their listings
 return. It names its bucket and key as they are, also a key that ends in what looks
 like a version ID query, such as `a/x?versionId=null`, and its destination is named
@@ -1372,11 +1384,11 @@ trailing slashes, and otherwise its key as written. `delete_paths()` accepts an
 `S3Path` too, and `S3Path("YOUR_S3_BUCKET", "/")` is the key `/` there, while the string
 `YOUR_S3_BUCKET//` is the bucket.
 
-A pairing is a frozen dataclass of `path1`, `path2`, `recursive` and `maxdepth`, and
-holds no filesystem. The filesystems read from it what to look up (`expands`,
-`skips_directories`, `looks_up_destination_for()` and `conflict_candidates()`), expand the
-sources, leave out the directories when `skips_directories` is true, look up the
-paths, and pass the results to `copy_pairs()` and `move_pairs()`. A `sources`,
+A pairing is a frozen dataclass of `path1`, `path2`, `recursive`, `maxdepth` and
+`assume_literal`, and holds no filesystem. The filesystems read from it what to look up
+(`expands`, `skips_directories`, `looks_up_destination_for()` and `conflict_candidates()`),
+expand the sources, leave out the directories when `skips_directories` is true, look up
+the paths, and pass the results to `copy_pairs()` and `move_pairs()`. A `sources`,
 `destination_is_dir` or `missing` that a rule needs and that is not passed raises
 `ValueError`.
 
