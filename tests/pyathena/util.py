@@ -542,7 +542,7 @@ def interrupt_each_opcode(target, case, limit=2000):
             return n - 1
 
 
-def s3_client_error(code, status, condition=None):
+def s3_client_error(code, status, condition=None, bucket_name=None):
     """Return the error that ``S3Core.call`` raises for an S3 error response.
 
     Args:
@@ -550,6 +550,8 @@ def s3_client_error(code, status, condition=None):
         status: The HTTP status code of the response.
         condition: The ``Condition`` of the error, such as ``If-None-Match``
             for a write that must not replace an object, if any.
+        bucket_name: The ``BucketName`` of the error, such as the missing
+            bucket of ``NoSuchBucket``, if any.
 
     Returns:
         The translated ``OSError``, raised from the botocore ``ClientError``,
@@ -558,6 +560,8 @@ def s3_client_error(code, status, condition=None):
     error_info = {"Code": code, "Message": "The message of the error."}
     if condition:
         error_info["Condition"] = condition
+    if bucket_name:
+        error_info["BucketName"] = bucket_name
     error = ClientError(
         {"Error": error_info, "ResponseMetadata": {"HTTPStatusCode": status}}, "operation"
     )
@@ -1824,7 +1828,9 @@ def stub_move_with_source_params(stubber):
     stubber.add_client_error("head_object", **missing_a)
     stubber.add_response(
         "list_objects_v2",
-        {"KeyCount": 1, "Contents": [{"Key": "a/x"}]},
+        # As the lookup of bucket/a/x found it (GH-1525: a probe that lists it
+        # otherwise evicts that lookup).
+        {"KeyCount": 1, "Contents": [{"Key": "a/x", "Size": 1}]},
         {
             "Bucket": "bucket",
             "Prefix": "a/",

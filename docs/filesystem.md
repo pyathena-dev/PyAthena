@@ -429,8 +429,17 @@ with fs.open("s3://YOUR_S3_BUCKET/path/to/data.csv", "wb", ContentType="text/csv
 `SSECustomer*` parameters of an object encrypted with a customer-provided key (SSE-C)
 as keyword arguments, and ignore other request parameters. The lookups of the object
 by `open`, and the existence checks of `"xb"`, `mode="create"` and
-`touch(truncate=False)`, send these parameters of the file or the write. A lookup with them uses only the cached results of lookups with the same
-values, not cached listings. The existence checks do not use the listing cache.
+`touch(truncate=False)`, send these parameters of the file or the write. A lookup
+whose parameters, over those of `s3_additional_kwargs` and `requester_pays`, are the
+filesystem's own uses the cached results of lookups without them. It also uses the cached
+listings, except that a lookup that gives the `SSECustomer*` parameters does not use the
+listings of objects, which do not check a customer-provided key, and a bucket lookup that
+gives `ExpectedBucketOwner` does not use the bucket listing (ListBuckets), which does not
+check it.
+A lookup with other values uses only the cached results of lookups with the same values,
+not cached listings. HeadBucket sends only `ExpectedBucketOwner`, so a bucket lookup uses
+the cached results of lookups with the same `ExpectedBucketOwner`. The existence checks
+do not use the listing cache.
 
 ```python
 sse_c = {"SSECustomerAlgorithm": "AES256", "SSECustomerKey": YOUR_32_BYTE_KEY}
@@ -543,7 +552,9 @@ operations raise natural errors instead of botocore's `ClientError`:
 | Others | `OSError` with the matching `errno` |
 
 `S3ClientError.code_of()` returns the S3 error code of a translated error, or `None` for
-an error that is not translated from an S3 error response:
+an error that is not translated from an S3 error response. `S3ClientError.of()` returns
+the `S3ClientError` of that response, or `None`; its `bucket_name` is the bucket that the
+response names, such as the missing bucket of `NoSuchBucket`:
 
 ```python
 from pyathena.filesystem.s3_errors import S3ClientError
@@ -803,6 +814,12 @@ fs.rmdir("s3://YOUR_NEW_BUCKET")  # The bucket must be empty.
 
 Creating a key prefix under an existing bucket requires no operation (S3 has no real
 directories below the bucket level) and is always a no-op.
+`mkdir` of a bucket, and `mkdir` of a key prefix on a filesystem with
+`allow_bucket_creation=True`, check whether the bucket exists with a HeadBucket request,
+not with the listing cache; `mkdir` of a key prefix otherwise checks it as `exists` does,
+from the cache if it holds the bucket. A bucket that HeadBucket denies access to (403)
+exists, as for `exists`, so `mkdir` of it raises `FileExistsError` and `mkdir` of a key
+prefix under it does nothing.
 
 ## Typed S3 operations
 
@@ -832,7 +849,8 @@ metadata replacement requests with. It can also be built on a boto3 S3 client. E
 operation sends one request (one per page for the iterators and
 `list_object_annotations()`); `plan_multipart_copy()` and `copy_object_annotation()`,
 described below, send several, and `generate_presigned_url()` signs a URL locally
-without a request. The requests are sent with the retry policy (see "Retries" above). An
+without a request of its own (signing can refresh the credentials, such as the S3 Express
+session of a directory bucket). The requests are sent with the retry policy (see "Retries" above). An
 operation raises `FileNotFoundError` for a missing bucket or multipart upload, or for a
 missing object or version that it reads, and caches nothing. `copy_object()` and
 `upload_part_copy()` with a source version that is a delete marker raise `OSError` with
@@ -840,6 +858,8 @@ missing object or version that it reads, and caches nothing. `copy_object()` and
 missing file.
 Requests sent through `fs.core` do not invalidate the filesystem's cache: call
 `fs.invalidate_cache()` after a change, or make it through the filesystem.
+`fs.invalidate_cache(path)` of a key keeps the cached lookup of its bucket; call
+`fs.exists(bucket, refresh=True)` to check a bucket again.
 
 ```python
 import boto3
@@ -924,7 +944,8 @@ core.replace_object_metadata(path, head, {**head, "attr1": "value1"})
 ```
 
 `generate_presigned_url()` signs a URL locally, for `get_object` unless another client
-method is given, and sends no request. Its parameters take precedence over the
+method is given, and sends no request of its own; signing can refresh the credentials,
+such as the S3 Express session of a directory bucket. Its parameters take precedence over the
 `Bucket`, `Key` and `VersionId` of the path. The `request_kwargs` of the core, such as
 `RequestPayer`, are not included in the signed parameters; pass them as parameters
 of `generate_presigned_url()` to sign them.
