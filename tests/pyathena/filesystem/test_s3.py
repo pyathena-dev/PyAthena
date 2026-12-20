@@ -11823,7 +11823,7 @@ class TestS3FileSystem:
 
         def interrupted_wait_for(future):
             entered.set()
-            future.exception()
+            future.exception(timeout=EVENT_TIMEOUT)
             raise KeyboardInterrupt
 
         def case(interrupt):

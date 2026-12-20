@@ -26,7 +26,7 @@ from concurrent.futures import CancelledError, Future
 from concurrent.futures.thread import ThreadPoolExecutor
 from dataclasses import dataclass
 from multiprocessing import cpu_count
-from types import FrameType, TracebackType
+from types import TracebackType
 from typing import Any, ClassVar, Generic, TypeVar, cast
 
 from pyathena.filesystem.s3_retry import retries_stopped, stop_retries_on
@@ -34,6 +34,9 @@ from pyathena.filesystem.util import override
 
 T = TypeVar("T")
 ItemT = TypeVar("ItemT")
+
+# The code flags of the functions whose frames can be suspended.
+_SUSPENDABLE = inspect.CO_GENERATOR | inspect.CO_COROUTINE | inspect.CO_ASYNC_GENERATOR
 
 
 class _S3WorkItem(Generic[T]):
@@ -111,37 +114,39 @@ class _S3WorkItem(Generic[T]):
         try:
             result = cast(Callable[..., T], self._fn)(*self._args, **self._kwargs)
         except BaseException as e:
-            # Passed, not kept by a variable, which would make this frame
-            # refer to itself.
-            self._clear_frames(e.__traceback__, inspect.currentframe())
+            # The frames below this one hold the arguments.
+            self._clear_frames(e.__traceback__)
             self._take().set_exception(e)
         else:
             self._take().set_result(result)
 
     @staticmethod
-    def _clear_frames(tb: TracebackType | None, caller: FrameType | None) -> None:
-        """Clear the frames of a traceback that the callable ran, which hold its arguments.
+    def _clear_frames(tb: TracebackType | None) -> None:
+        """Clear the frames of the traceback of the error of the callable, which hold its arguments.
 
-        Those are the frames below the caller, which reach it through
-        ``f_back``. An error that another thread raises too, such as the
-        error of a failed upstream future that the items of a map also
-        retrieve, has one traceback with the frames of both threads; those of
-        the other thread are left alone, since clearing a suspended one, such
-        as the frame of :meth:`S3Executor.map_async` that handles the error,
-        closes its coroutine on Python 3.11 and 3.12. The frame of a finished
-        generator reaches the frame that last resumed it only on Python 3.12,
-        so elsewhere such a frame of the callable keeps its local variables.
+        As :func:`traceback.clear_frames`, which skips the frames that are
+        executing, such as that of :meth:`run`. An error that another thread
+        raises too, such as the error of a failed upstream future that the
+        items of a map also retrieve, has one traceback with the frames of
+        both threads, including a suspended frame, such as that of
+        :meth:`S3Executor.map_async` that handles the error. Python 3.13 and
+        later refuse to clear a suspended frame, but Python 3.11 and 3.12 close
+        its generator or coroutine, so there the frames of generators and
+        coroutines without ``f_back``, which a suspended one has, are skipped;
+        a finished generator of the callable has none on Python 3.11 either.
 
         Args:
             tb: The traceback of the error of the callable.
-            caller: The frame of :meth:`run`, which is executing.
         """
         while tb is not None:
-            back = tb.tb_frame.f_back
-            while back is not None and back is not caller:
-                back = back.f_back
-            if back is not None:
-                tb.tb_frame.clear()
+            frame = tb.tb_frame
+            if not (
+                sys.version_info < (3, 13)
+                and frame.f_back is None
+                and frame.f_code.co_flags & _SUSPENDABLE
+            ):
+                with contextlib.suppress(RuntimeError):
+                    frame.clear()
             tb = tb.tb_next
 
     def settle(self, submitted: Future[Any]) -> None:
@@ -451,10 +456,12 @@ class _S3Batch(Generic[ItemT, T]):
 
         As :meth:`drain`.
         """
+        self._release_conditions()
         self._stop()
         waiters = [S3Executor.waiter(future) for future in self.futures if not future.done()]
         try:
             while not all(future.done() for future in self.futures):
+                self._release_conditions()
                 await asyncio.wait(waiters, timeout=1.0)
         finally:
             # Not kept by this frame, which the traceback of an interrupt keeps.
@@ -889,9 +896,9 @@ class S3Executor(metaclass=ABCMeta):
         executor reported.
 
         The arguments of a failed callable, such as the body of a part, are
-        freed when it fails: its error keeps the frames that it ran, without
-        their local variables, apart from those of finished generators on
-        Python versions other than 3.12. The errors that it was raised
+        freed when it fails: its error keeps the frames that it was raised
+        from, without their local variables, apart from those of finished
+        generators on Python 3.11. The errors that it was raised
         from keep theirs; :meth:`S3Core.call()
         <pyathena.filesystem.s3_core.S3Core.call>` clears those of the
         ``ClientError`` of a request.
