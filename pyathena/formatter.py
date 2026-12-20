@@ -786,7 +786,7 @@ def _format_partition_value(
         The partition value as a string literal.
 
     Raises:
-        ProgrammingError: If the escaper cannot write the value.
+        ProgrammingError: If the value cannot be written in the statement.
     """
     if escaper is hive_string_literal:
         return hive_partition_value(val.value)
