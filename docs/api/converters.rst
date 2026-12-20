@@ -92,6 +92,8 @@ Parameter Formatters
 .. autoclass:: pyathena.formatter.DuckDBParameterFormatter
    :members:
 
+.. autoclass:: pyathena.formatter.HivePartitionValue
+
 SQL Literals
 ------------
 
@@ -101,7 +103,8 @@ These functions render a Python value as an Athena SQL literal, or, for NaN and 
 ``decimal_literal`` as ``DECIMAL(18,3)``, and ``duckdb_interval_literal`` a ``timedelta``, since
 Athena DuckDB rejects the ``DAY TO SECOND`` qualifier of ``interval_literal``.
 ``hive_quoted_identifier`` renders a name as a quoted identifier, and ``hive_partition_value`` a
-partition value of ``ALTER TABLE ... ADD PARTITION``.
+partition value of a partition spec of ``ALTER TABLE``, such as ``ADD PARTITION``,
+``DROP PARTITION``, or ``PARTITION (...) SET LOCATION``.
 The string literal, identifier, and partition value functions do not double ``%``.
 
 .. autofunction:: pyathena.formatter.trino_string_literal

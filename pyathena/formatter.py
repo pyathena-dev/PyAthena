@@ -306,16 +306,19 @@ _HIVE_QUOTED_TEXT_PATTERNS = {
 
 
 def hive_partition_value(value: str) -> str:
-    r"""Render a string as a partition value of ``ALTER TABLE ... ADD PARTITION``.
+    r"""Render a string as a partition value of a partition spec of ``ALTER TABLE``.
 
-    Athena (engine version 3) stores a partition value as the text between its
-    quotes, without reading a backslash as an escape, so ``'it\'s'`` is stored
-    as ``it\'s``. When the query execution context names the catalog, as it
-    does for a ``catalog_name`` other than ``awsdatacatalog``, Athena may store
-    a run of spaces as one space. This function writes the value as it is, in
-    quotes that the value can stand between. Other string literals of the
-    statement, such as its ``LOCATION``, are written by
-    ``hive_string_literal()``.
+    Athena (engine version 3) stores a partition value of
+    ``ALTER TABLE ... ADD PARTITION`` as the text between its quotes, without
+    reading a backslash as an escape, so ``'it\'s'`` is stored as ``it\'s``.
+    ``ALTER TABLE ... DROP PARTITION`` and
+    ``ALTER TABLE ... PARTITION (...) SET LOCATION`` match a partition by that
+    text too. When the query execution context names the catalog, as it does
+    for a ``catalog_name`` other than ``awsdatacatalog``, Athena may store a run
+    of spaces as one space. This function writes the value as it is, in quotes
+    that the value can stand between. Other string literals of the statement,
+    such as its ``LOCATION``, are written by ``hive_string_literal()``. To pass
+    a partition value as a query parameter, wrap it in ``HivePartitionValue``.
 
     Args:
         value: The partition value to render.
@@ -338,10 +341,41 @@ def hive_partition_value(value: str) -> str:
             # __add__, such as a str Enum's or MarkupSafe's, renders another.
             return f"{quote}{str.__str__(value)}{quote}"
     raise ProgrammingError(
-        f"The partition value {value!r} cannot be written in ALTER TABLE ... ADD PARTITION: "
+        f"The partition value {value!r} cannot be written in a partition spec: "
         "it has an odd number of consecutive backslashes at its end, or both a single quote "
         "and a double quote that no odd number of consecutive backslashes precedes."
     )
+
+
+@dataclass(frozen=True)
+class HivePartitionValue:
+    """A query parameter that is a partition value of a partition spec of ``ALTER TABLE``.
+
+    A ``str`` parameter of an ``ALTER TABLE`` statement is written by
+    ``hive_string_literal()``, whose backslashes Athena stores and matches as
+    part of a partition value. Wrap a partition value in this class to have
+    ``DefaultParameterFormatter`` write it by ``hive_partition_value()``, as
+    Athena stores it:
+
+    .. code-block:: python
+
+        cursor.execute(
+            "ALTER TABLE t ADD PARTITION (p = %(p)s) LOCATION %(location)s",
+            {
+                "p": HivePartitionValue("O'Brien"),
+                "location": "s3://bucket/t/p=O'Brien/",
+            },
+        )
+
+    In a statement that Athena parses with Trino, and with
+    ``DuckDBParameterFormatter``, the value is written as a ``str`` parameter
+    of the statement is.
+
+    Attributes:
+        value: The partition value.
+    """
+
+    value: str
 
 
 # Whitespace and comments, such as those between the keywords of a statement.
@@ -733,6 +767,32 @@ def _format_complex(
     return f"{val.constructor}{opening}{', '.join(items)}{closing}"
 
 
+def _format_partition_value(
+    formatter: Formatter, escaper: Callable[[str], str], val: HivePartitionValue
+) -> str:
+    """Format a ``HivePartitionValue`` parameter.
+
+    The value is written by ``hive_partition_value()`` only in a statement
+    that Athena parses with Hive. In any other statement, the closing quote of
+    that literal could be escaped or doubled differently, so the value is
+    written by the escaper of the statement, as a ``str`` parameter is.
+
+    Args:
+        formatter: The formatter in use.
+        escaper: The string escaper of the statement.
+        val: The partition value.
+
+    Returns:
+        The partition value as a string literal.
+
+    Raises:
+        ProgrammingError: If the escaper cannot write the value.
+    """
+    if escaper is hive_string_literal:
+        return hive_partition_value(val.value)
+    return escaper(val.value)
+
+
 def _format_operation(
     formatter: Formatter,
     operation: str,
@@ -779,6 +839,7 @@ def _format_operation(
 
 _DEFAULT_FORMATTERS: dict[type[Any], Callable[[Formatter, Callable[[str], str], Any], Any]] = {
     _ComplexParameter: _format_complex,
+    HivePartitionValue: _format_partition_value,
     type(None): _format_none,
     date: _format_date,
     datetime: _format_datetime,
@@ -807,6 +868,7 @@ class DefaultParameterFormatter(Formatter):
     Supported types:
         - None: Converts to SQL NULL
         - Strings: Properly escaped and quoted
+        - HivePartitionValue: A partition value as Athena stores it
         - Binary data: bytes, bytearray, memoryview as hexadecimal literals
         - Numbers: int, float, Decimal
         - Dates and timestamps: date (DATE literal), datetime (TIMESTAMP literal)

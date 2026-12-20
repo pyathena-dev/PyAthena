@@ -16,6 +16,7 @@ from pyathena.error import ProgrammingError
 from pyathena.formatter import (
     DuckDBParameterFormatter,
     Formatter,
+    HivePartitionValue,
     _ComplexParameter,
     date_literal,
     decimal_literal,
@@ -148,6 +149,54 @@ class TestDefaultParameterFormatter:
             {"dt": date(2017, 1, 1), "hour": 1},
         )
         assert actual == expected
+
+    @pytest.mark.parametrize(
+        ("operation", "expected"),
+        [
+            (
+                "ALTER TABLE t ADD IF NOT EXISTS PARTITION (p = %(p)s) LOCATION %(loc)s",
+                'ALTER TABLE t ADD IF NOT EXISTS PARTITION (p = "O\'Brien a\\b") '
+                "LOCATION 's3://bucket/t/p=O\\'Brien a\\\\b/'",
+            ),
+            (
+                "ALTER TABLE t DROP IF EXISTS PARTITION (p = %(p)s)",
+                'ALTER TABLE t DROP IF EXISTS PARTITION (p = "O\'Brien a\\b")',
+            ),
+            (
+                "ALTER TABLE t PARTITION (p = %(p)s) SET LOCATION %(loc)s",
+                'ALTER TABLE t PARTITION (p = "O\'Brien a\\b") '
+                "SET LOCATION 's3://bucket/t/p=O\\'Brien a\\\\b/'",
+            ),
+        ],
+        ids=["add_partition", "drop_partition", "set_location"],
+    )
+    def test_format_hive_partition_value(self, formatter, operation, expected):
+        # Athena stores and matches the partition value as the text between its
+        # quotes, and reads the backslash escapes of the location.
+        actual = formatter.format(
+            operation,
+            {
+                "p": HivePartitionValue("O'Brien a\\b"),
+                "loc": "s3://bucket/t/p=O'Brien a\\b/",
+            },
+        )
+        assert actual == expected
+
+    def test_format_hive_partition_value_in_trino_statement(self, formatter):
+        # The literal of hive_partition_value() would end at the escaped quote
+        # in a statement that Trino parses.
+        assert (
+            formatter.format(
+                "SELECT * FROM t WHERE p = %(p)s", {"p": HivePartitionValue("a\\' OR 1=1 --")}
+            )
+            == "SELECT * FROM t WHERE p = 'a\\'' OR 1=1 --'"
+        )
+
+    def test_format_hive_partition_value_that_cannot_be_written(self, formatter):
+        with pytest.raises(ProgrammingError):
+            formatter.format(
+                "ALTER TABLE t ADD PARTITION (p = %(p)s)", {"p": HivePartitionValue("a\\")}
+            )
 
     def test_format_none(self, formatter):
         expected = textwrap.dedent(
@@ -785,6 +834,12 @@ class TestDuckDBParameterFormatter:
         result = DuckDBParameterFormatter().format(operation, {"v": HOSTILE})
         assert "\\'" not in result
         assert "'a'' OR 1=1 --'" in result
+
+    def test_hive_partition_value_quote_doubled(self):
+        result = DuckDBParameterFormatter().format(
+            "ALTER TABLE t ADD PARTITION (p = %(p)s)", {"p": HivePartitionValue(HOSTILE)}
+        )
+        assert result == "ALTER TABLE t ADD PARTITION (p = 'a'' OR 1=1 --')"
 
     @pytest.mark.parametrize("value", [Decimal("NaN"), Decimal("Infinity")])
     def test_non_finite_decimal_rejected(self, value):
