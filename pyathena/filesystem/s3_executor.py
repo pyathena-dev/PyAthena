@@ -26,7 +26,7 @@ from concurrent.futures import CancelledError, Future
 from concurrent.futures.thread import ThreadPoolExecutor
 from dataclasses import dataclass
 from multiprocessing import cpu_count
-from types import TracebackType
+from types import FrameType, TracebackType
 from typing import Any, ClassVar, Generic, TypeVar, cast
 
 from pyathena.filesystem.s3_retry import retries_stopped, stop_retries_on
@@ -117,38 +117,43 @@ class _S3WorkItem(Generic[T]):
         try:
             result = cast(Callable[..., T], self._fn)(*self._args, **self._kwargs)
         except BaseException as e:
-            # The frames below this one hold the arguments.
-            self._clear_frames(e.__traceback__)
+            # The frames below this one hold the arguments. This frame is
+            # passed, not kept by a variable, which would make it refer to
+            # itself.
+            self._clear_frames(e.__traceback__, inspect.currentframe())
             self._take().set_exception(e)
         else:
             self._take().set_result(result)
 
     @staticmethod
-    def _clear_frames(tb: TracebackType | None) -> None:
+    def _clear_frames(tb: TracebackType | None, caller: FrameType | None) -> None:
         """Clear the frames of the traceback of the error of the callable, which hold its arguments.
 
         As :func:`traceback.clear_frames`, which skips the frames that are
         executing, such as that of :meth:`run`. An error that another thread
         raises too, such as the error of a failed upstream future that the
         items of a map also retrieve, has one traceback with the frames of
-        both threads, including a suspended frame, such as that of
-        :meth:`S3Executor.map_async` that handles the error. Python 3.13 and
-        later refuse to clear a suspended frame, but Python 3.11 and 3.12 close
-        its generator or coroutine, so there the frames of generators and
-        coroutines without ``f_back``, which a suspended one has, are skipped;
-        a finished generator of the callable has none on Python 3.11 either.
+        both threads, including that of :meth:`S3Executor.map_async` that
+        handles the error, which can be suspended by the time it would be
+        cleared. Python 3.13 and later refuse to clear a suspended frame, but
+        Python 3.11 and 3.12 close its generator or coroutine, so there the
+        frame of a generator or coroutine is cleared only if it reaches the
+        caller through ``f_back``: a frame that the callable ran, which has
+        ended. A finished generator frame has no ``f_back`` on Python 3.11, so
+        there it keeps its local variables.
 
         Args:
             tb: The traceback of the error of the callable.
+            caller: The frame of :meth:`run`.
         """
         while tb is not None:
             frame, tb = tb.tb_frame, tb.tb_next
-            if (
-                _CLEAR_CLOSES_SUSPENDED
-                and frame.f_back is None
-                and frame.f_code.co_flags & _SUSPENDABLE
-            ):
-                continue
+            if _CLEAR_CLOSES_SUSPENDED and frame.f_code.co_flags & _SUSPENDABLE:
+                back = frame.f_back
+                while back is not None and back is not caller:
+                    back = back.f_back
+                if back is None:
+                    continue
             with contextlib.suppress(RuntimeError):
                 frame.clear()
 
@@ -502,13 +507,17 @@ class _S3Batch(Generic[ItemT, T]):
         of all its futures at once and installs a waiter in each for the
         wait, the wait holds at most the condition of this future, which
         :meth:`_release_conditions` releases if an interrupt leaves it
-        acquired.
+        acquired. It waits on that condition, as ``Future.exception()`` does,
+        without taking an error raised during the wait, such as a
+        ``TimeoutError`` of a signal handler, for the end of its timeout.
 
         Args:
             future: The future.
         """
-        with contextlib.suppress(CancelledError, TimeoutError):
-            future.exception(timeout=1.0)
+        condition = future._condition
+        with condition:
+            if not future.done():
+                condition.wait(1.0)
 
     def _release_conditions(self) -> None:
         """Release the conditions of the futures that an interrupt left acquired by this thread.
