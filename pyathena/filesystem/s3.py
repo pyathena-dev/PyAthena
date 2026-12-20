@@ -4095,7 +4095,7 @@ class S3FileSystem(AbstractFileSystem):
                 OSError: If the lookup fails, such as for a missing source,
                     which also stops the other lookups.
             """
-            if not self._is_directory_source(rpath, file_kwargs, raise_errors=True):
+            if not self._is_directory_source(rpath, file_kwargs):
                 raise ValueError(errors[rpath])
 
         if lookups:
@@ -4108,7 +4108,6 @@ class S3FileSystem(AbstractFileSystem):
         self,
         rpath: str | os.PathLike[str] | S3Path,
         file_kwargs: Mapping[str, Any] | None = None,
-        raise_errors: bool = False,
     ) -> bool:
         """Return whether ``get_file()`` creates a local directory for a source.
 
@@ -4117,7 +4116,8 @@ class S3FileSystem(AbstractFileSystem):
         version does not exist. The source is looked up with the request
         parameters of the file that authorize the lookup (see
         :meth:`S3Core.authorization_params`), such as
-        ``ExpectedBucketOwner``, as ``open()`` looks it up.
+        ``ExpectedBucketOwner``, as ``open()`` looks it up, and a lookup that
+        fails raises its error, which ``open()`` would raise for the source.
 
         Args:
             rpath: The S3 source, or an ``S3Path``, as for ``get_file()``.
@@ -4125,16 +4125,13 @@ class S3FileSystem(AbstractFileSystem):
                 receives: its ``version_id``, or a non-empty ``VersionId``
                 among the request parameters of the file (see
                 :meth:`S3FileTarget.resolve`), requests a version.
-            raise_errors: Whether a lookup that fails, such as for a missing
-                source or one that S3 denies, raises its error. Otherwise it
-                finds no directory, as in ``isdir()``, and ``open()`` then
-                raises it.
 
         Returns:
             True if the source has no version and is a directory.
 
         Raises:
-            OSError: If the lookup fails and ``raise_errors`` is True.
+            OSError: If the lookup fails, such as ``FileNotFoundError`` for a
+                missing source or ``PermissionError`` for one that S3 denies.
         """
         # The key as written, as get_file() reads it.
         path = self._written_path(rpath)
@@ -4145,14 +4142,9 @@ class S3FileSystem(AbstractFileSystem):
         # lookup adds those of the filesystem itself, so that it uses the
         # cached listings as a lookup without parameters does.
         params = {**(file_kwargs.get("s3_additional_kwargs") or {}), **file_kwargs}
-        try:
-            # Selected here, so that arguments of the file such as refresh
-            # are not taken for options of the lookup.
-            info = self._info_entry(path, **self.core.authorization_params(params))
-        except OSError:
-            if raise_errors:
-                raise
-            return False
+        # Selected here, so that arguments of the file such as refresh are not
+        # taken for options of the lookup.
+        info = self._info_entry(path, **self.core.authorization_params(params))
         return bool(info.type == S3ObjectType.S3_OBJECT_TYPE_DIRECTORY)
 
     def _requests_version(self, file_kwargs: Mapping[str, Any] | None) -> bool:

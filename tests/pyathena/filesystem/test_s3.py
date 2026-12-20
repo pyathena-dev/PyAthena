@@ -7714,8 +7714,8 @@ class TestS3FileSystem:
     @pytest.mark.parametrize(
         ("keys", "rpath", "lpath", "existing"),
         [
-            # An object, after another one.
-            ({"k", "k2"}, ["s3://bucket/k2", "s3://bucket/k"], ["out/x", "out"], "out"),
+            # An object, after another one to an unrelated destination.
+            ({"k", "k2"}, ["s3://bucket/k2", "s3://bucket/k"], ["x", "out"], "out"),
             # The key dir/ paired as written, an object since GH-1511.
             ({"dir/", "dir/x"}, ["s3://bucket/dir/x", "s3://bucket/dir/"], ["out/x", "out"], "out"),
             # GH-1565: an object whose key another key lies below.
@@ -7762,6 +7762,18 @@ class TestS3FileSystem:
         assert not [name for name, _ in requests if name == "get_object"]
         assert not (tmp_path / "out" / "x").exists()
 
+    def test_get_file_lookup_error_of_a_bucket(self, tmp_path):
+        # GH-1654: get_file() raises the error of the lookup of its source.
+        # A missing bucket raised ValueError, as a path without a key.
+        fs = S3FileSystem(
+            key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
+        )
+        serve_s3_keys(fs, set())
+
+        with pytest.raises(FileNotFoundError):
+            fs.get_file("s3://other", str(tmp_path / "out"))
+        assert not (tmp_path / "out").exists()
+
     def test_get_directories_to_existing_directories(self, tmp_path):
         # GH-1654: the check finds the sources of the existing local
         # directories of an earlier recursive get() to be directories, so the
@@ -7771,9 +7783,11 @@ class TestS3FileSystem:
         )
         serve_s3_keys(fs, {"t/a", "t/d/f", "t/e/"})
 
-        for _ in range(2):
-            fs.get("s3://bucket/t", f"{tmp_path}/out/", recursive=True)
         out = tmp_path / "out"
+        fs.get("s3://bucket/t", f"{tmp_path}/out/", recursive=True)
+        (out / "t" / "d" / "f").write_bytes(b"local")
+        fs.get("s3://bucket/t", f"{tmp_path}/out/", recursive=True)
+        assert (out / "t" / "d" / "f").read_bytes() == b"aa"
         assert sorted(
             p.relative_to(out).as_posix() + ("/" if p.is_dir() else "") for p in out.rglob("*")
         ) == ["t/", "t/a", "t/d/", "t/d/f", "t/e/"]
