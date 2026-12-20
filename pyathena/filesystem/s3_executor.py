@@ -37,6 +37,9 @@ ItemT = TypeVar("ItemT")
 
 # The code flags of the functions whose frames can be suspended.
 _SUSPENDABLE = inspect.CO_GENERATOR | inspect.CO_COROUTINE | inspect.CO_ASYNC_GENERATOR
+# Whether frame.clear() closes the generator or coroutine of a suspended frame,
+# which Python 3.13 and later refuse to clear instead.
+_CLEAR_CLOSES_SUSPENDED = sys.version_info < (3, 13)
 
 
 class _S3WorkItem(Generic[T]):
@@ -139,15 +142,15 @@ class _S3WorkItem(Generic[T]):
             tb: The traceback of the error of the callable.
         """
         while tb is not None:
-            frame = tb.tb_frame
-            if not (
-                sys.version_info < (3, 13)
+            frame, tb = tb.tb_frame, tb.tb_next
+            if (
+                _CLEAR_CLOSES_SUSPENDED
                 and frame.f_back is None
                 and frame.f_code.co_flags & _SUSPENDABLE
             ):
-                with contextlib.suppress(RuntimeError):
-                    frame.clear()
-            tb = tb.tb_next
+                continue
+            with contextlib.suppress(RuntimeError):
+                frame.clear()
 
     def settle(self, submitted: Future[Any]) -> None:
         """Resolve the future if the executor dropped the callable before it ran.
@@ -434,21 +437,10 @@ class _S3Batch(Generic[ItemT, T]):
         The futures stay with the batch until it is released, so that a
         drain after one that an interrupt stopped waits for the calls again.
         The states are also checked every second, since an interrupt of a
-        cancellation can skip its notification, and the conditions of the
-        futures that an interrupt left acquired are released (see
-        :meth:`_release_conditions`).
+        cancellation can skip its notification.
         """
-        # Before the stop, whose cancellations take the lock of the batch,
-        # which a thread that waits for such a condition can hold.
-        self._release_conditions()
         self._stop()
-        while True:
-            # Also after the cancellations, whose callbacks record an interrupt
-            # instead of raising it.
-            self._release_conditions()
-            pending = next((future for future in self.futures if not future.done()), None)
-            if pending is None:
-                return
+        while (pending := next((f for f in self.futures if not f.done()), None)) is not None:
             self._wait_for(pending)
 
     async def drain_async(self) -> None:
@@ -456,12 +448,10 @@ class _S3Batch(Generic[ItemT, T]):
 
         As :meth:`drain`.
         """
-        self._release_conditions()
         self._stop()
         waiters = [S3Executor.waiter(future) for future in self.futures if not future.done()]
         try:
             while not all(future.done() for future in self.futures):
-                self._release_conditions()
                 await asyncio.wait(waiters, timeout=1.0)
         finally:
             # Not kept by this frame, which the traceback of an interrupt keeps.
@@ -534,11 +524,9 @@ class _S3Batch(Generic[ItemT, T]):
         """
         futures: list[Future[Any]] = [self._ended, *self.futures]
         for future in futures:
-            try:
+            with contextlib.suppress(RuntimeError):
                 while True:
                     future._condition.release()
-            except RuntimeError:
-                continue
 
     def _stop(self) -> None:
         """Stop the batch and cancel the calls that have not started.
@@ -546,10 +534,17 @@ class _S3Batch(Generic[ItemT, T]):
         The stop is set first, so that a further interrupt during the
         cancellation still stops the retries of the running calls; a thread
         that the cancellation frees finds the stop before it starts a call.
+        The conditions of the futures that an interrupt left acquired are
+        released (see :meth:`_release_conditions`) before the cancellations,
+        which take the lock of the batch that a thread waiting for such a
+        condition can hold, and after them, since their callbacks record an
+        interrupt instead of raising it.
         """
         self.stop.set()
+        self._release_conditions()
         for future in self.futures:
             future.cancel()
+        self._release_conditions()
 
     def _ended_or_settled(self) -> bool:
         """Return whether the wait of the waiting thread can end.

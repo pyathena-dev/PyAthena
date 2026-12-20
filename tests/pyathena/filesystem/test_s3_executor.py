@@ -1025,20 +1025,65 @@ class _HoldingExecutor(S3Executor):
     def __init__(self, running: int) -> None:
         self.running = running
         self.pool = ThreadPoolExecutor(running)
+        self.held: list[Future[Any]] = []
         # Set once a call is held.
-        self.queued = threading.Event()
+        self.holding = threading.Event()
 
     @override
     def submit(self, fn, *args, **kwargs):
         if self.running == 0:
-            self.queued.set()
-            return Future()
+            self.held.append(Future())
+            self.holding.set()
+            return self.held[-1]
         self.running -= 1
-        return self.pool.submit(fn, *args, **kwargs)
+        return self.pool.submit(contextvars.copy_context().run, fn, *args, **kwargs)
 
     @override
     def shutdown(self, wait=True):
-        self.pool.shutdown(wait)
+        self.pool.shutdown(wait=wait)
+
+
+class _ConditionInterrupter:
+    """Raises ``KeyboardInterrupt`` right after a thread acquires an armed condition.
+
+    ``threading.Condition.__enter__``, through which a future locks its state,
+    is a Python function, so a signal checked after its ``acquire()`` returns
+    raises the interrupt before the ``with`` block is entered, and the
+    interrupted thread keeps the lock. The interrupt is raised once, in the
+    thread that armed it.
+    """
+
+    def __init__(self) -> None:
+        self.fired = threading.Event()
+        self._thread: int | None = None
+        self._conditions: set[threading.Condition] = set()
+
+    def arm(self, conditions) -> None:
+        """Interrupt the calling thread once it acquires one of the conditions.
+
+        Args:
+            conditions: The conditions.
+        """
+        self._conditions = set(conditions)
+        self._thread = threading.get_ident()
+
+    def patch(self):
+        """Patch ``threading.Condition.__enter__`` to raise the armed interrupt.
+
+        Returns:
+            The patch, a context manager.
+        """
+        enter = threading.Condition.__enter__
+
+        def interrupted_enter(condition):
+            entered = enter(condition)
+            if self._thread == threading.get_ident() and condition in self._conditions:
+                self._thread = None
+                self.fired.set()
+                raise KeyboardInterrupt
+            return entered
+
+        return mock.patch.object(threading.Condition, "__enter__", interrupted_enter)
 
 
 class _RejectingExecutor(S3Executor):
@@ -1320,29 +1365,7 @@ class TestS3Executor:
         # GH-1332 (B2): a failure cancels the calls that have not started
         # without waiting for them to start, also when the executor would
         # never start them.
-        class Holding(S3Executor):
-            # Runs the first call, and holds the others until they are
-            # cancelled.
-            def __init__(self):
-                self._pool = ThreadPoolExecutor(1)
-                self.held: list[Future[Any]] = []
-                self.holding = threading.Event()
-                self.calls = 0
-
-            @override
-            def submit(self, fn, *args, **kwargs):
-                self.calls += 1
-                if self.calls > 1:
-                    self.held.append(Future())
-                    self.holding.set()
-                    return self.held[-1]
-                return self._pool.submit(contextvars.copy_context().run, fn, *args, **kwargs)
-
-            @override
-            def shutdown(self, wait=True):
-                self._pool.shutdown(wait=wait)
-
-        with Holding() as executor:
+        with _HoldingExecutor(1) as executor:
 
             def call(i):
                 # Fails once the second call is held (GH-1472: the map takes
@@ -2350,69 +2373,58 @@ class TestS3Executor:
             shutdown_bounded(scope)
             pool.shutdown()
 
-    @pytest.mark.parametrize("case", ["call", "end", "recorded", "twice"])
-    def test_map_interrupted_holding_condition(self, case):
-        # GH-1656: a future locks its state through
-        # threading.Condition.__enter__, a Python function, so an interrupt
-        # raised right after it acquires the lock skips __exit__ and leaves
-        # the lock to the interrupted thread. An interrupt of the waiting
-        # thread that leaves acquired the condition of a future of the map
-        # keeps no thread that sets that future waiting forever:
-        # - "call": that of a running call, after a failure;
-        # - "end": that of the end of the batch, while the calls run; a call
-        #   then fails, and its thread waits for the condition while it holds
-        #   the lock of the batch, which the cancellation of a queued call
-        #   takes;
-        # - "recorded": that of the end of the batch, in the callback of the
-        #   cancellation of a queued call after a failure, which records the
-        #   interrupt instead of raising it; a running call then fails, and
-        #   its thread waits for the condition before it sets its future;
-        # - "twice": that of a running call, by a second interrupt, which stops
-        #   the wait for the calls after an interrupt of the wait of the map.
-        executor = _HoldingExecutor({"call": 3, "twice": 1}.get(case, 2))
+    @pytest.mark.parametrize(
+        ("case", "running", "parties", "error", "context", "ended"),
+        [
+            # The condition of a running call, after a failure.
+            ("call", 3, 3, KeyboardInterrupt, ValueError, [1, 2]),
+            # That of the end of the batch, while the calls run; a call then
+            # fails, and its thread waits for the condition while it holds the
+            # lock of the batch, which the cancellation of a queued call takes.
+            ("end", 2, 3, KeyboardInterrupt, None, [1]),
+            # That of the end of the batch, in the callback of the cancellation
+            # of a queued call after a failure, which records the interrupt
+            # instead of raising it (and drops it, GH-1656 item 4); a running
+            # call then fails, and its thread waits for the condition before
+            # it sets its future.
+            ("recorded", 2, 2, ValueError, None, [1]),
+            # That of a running call, by a second interrupt, which stops the
+            # wait for the calls after an interrupt of the wait of the map.
+            ("twice", 1, 2, KeyboardInterrupt, KeyboardInterrupt, None),
+        ],
+        ids=["call", "end", "recorded", "twice"],
+    )
+    def test_map_interrupted_holding_condition(self, case, running, parties, error, context, ended):
+        # GH-1656: an interrupt of the waiting thread that leaves acquired the
+        # condition of a future of the map (see _ConditionInterrupter) keeps no
+        # thread that sets that future waiting forever, and is raised once the
+        # running calls have ended.
+        executor = _HoldingExecutor(running)
+        interrupter = _ConditionInterrupter()
         # The running calls, and the waiting thread for "end" and "twice".
-        parties = {"recorded": 2, "twice": 2}.get(case, 3)
         started = threading.Barrier(parties, timeout=EVENT_TIMEOUT)
         fail = threading.Event()
         release = threading.Event()
-        fired = threading.Event()
-        enter = threading.Condition.__enter__
         wait_ = _S3Batch.wait
         drain = _S3Batch.drain
-        # The waiting thread and the conditions that it is interrupted in.
-        armed: dict[str, Any] = {}
         drains = []
-        ended = []
+        done = []
         raised = []
 
-        def interrupted_enter(self):
-            entered = enter(self)
-            if armed.get("thread") == threading.get_ident() and self in armed["conditions"]:
-                armed.clear()
-                fired.set()
-                raise KeyboardInterrupt
-            return entered
-
-        def arm(conditions):
-            armed.update(thread=threading.get_ident(), conditions=conditions)
-
         def watched_wait(self):
+            if case in ("end", "twice"):
+                started.wait()
             if case == "end":
-                started.wait()
-                arm({self._ended._condition})
+                interrupter.arm({self._ended._condition})
             elif case == "twice":
-                started.wait()
                 raise KeyboardInterrupt
             wait_(self)
 
         def watched_drain(self):
             drains.append(None)
-            if case in ("call", "twice"):
-                if len(drains) == 1:
-                    arm({f._condition for f in self.futures if not f.done()})
-                else:
-                    # The calls end once the map waits for them again.
-                    release.set()
+            if len(drains) > 1:
+                # The calls end once the map waits for them again.
+                release.set()
             elif case == "end":
                 fail.set()
                 # The thread of the failed call waits for the condition.
@@ -2421,128 +2433,107 @@ class TestS3Executor:
                     "the failed call did not wait for the end of the batch",
                 )
                 release.set()
-            elif len(drains) == 1:
-                arm({self._ended._condition})
+            elif case == "recorded":
+                interrupter.arm({self._ended._condition})
+            else:
+                interrupter.arm({f._condition for f in self.futures if not f.done()})
             drain(self)
 
         def call(i):
             started.wait()
-            if i == 0:
-                if case == "end":
-                    # Once the map has been interrupted.
-                    assert fail.wait(EVENT_TIMEOUT)
-                elif case == "recorded":
-                    # Once the map has submitted the queued call.
-                    assert executor.queued.wait(EVENT_TIMEOUT)
+            if case != "twice" and i == 0:
+                # Once the map has been interrupted, or has held a call.
+                if gate := {"end": fail, "recorded": executor.holding}.get(case):
+                    assert gate.wait(EVENT_TIMEOUT)
                 raise ValueError(i)
-            if case in ("recorded", "twice"):
-                assert fired.wait(EVENT_TIMEOUT)
-                ended.append(i)
-                if case == "twice":
-                    return i
+            assert (interrupter.fired if case in ("recorded", "twice") else release).wait(
+                EVENT_TIMEOUT
+            )
+            done.append(i)
+            if case == "recorded":
                 raise ValueError(i)
-            assert release.wait(EVENT_TIMEOUT)
-            ended.append(i)
             return i
 
         def map_():
             try:
                 return executor.map(call, range(3))
             except (KeyboardInterrupt, ValueError):
-                raised.append(sorted(ended))
+                raised.append(sorted(done))
                 raise
 
         try:
             with (
-                mock.patch.object(threading.Condition, "__enter__", interrupted_enter),
+                interrupter.patch(),
                 mock.patch.object(_S3Batch, "wait", watched_wait),
                 mock.patch.object(_S3Batch, "drain", watched_drain),
-                pytest.raises((KeyboardInterrupt, ValueError)) as info,
+                pytest.raises(error) as info,
             ):
                 call_bounded(map_)
-            assert fired.is_set()
-            if case == "recorded":
-                # The failure that stopped the batch (GH-1656 item 4).
-                assert isinstance(info.value, ValueError)
-                assert info.value.args == (0,)
-            else:
-                assert isinstance(info.value, KeyboardInterrupt)
-                # The failure, or the first interrupt, that was handled first;
-                # the call of "end" fails after the interrupt.
-                context = {"call": ValueError, "end": type(None), "twice": KeyboardInterrupt}
-                assert isinstance(info.value.__context__, context[case])
-            if case != "twice":
-                # The calls that had ended when the map raised; the second
-                # interrupt stops the wait for them.
-                assert raised == ([[1, 2]] if case == "call" else [[1]])
+            assert interrupter.fired.is_set()
+            assert type(info.value.__context__) is (type(None) if context is None else context)
+            if ended is not None:
+                # The calls that had ended when the map raised; for "twice",
+                # the second interrupt stops the wait for them.
+                assert raised == [ended]
             # The threads have set the futures and left the calls.
             shutdown_bounded(executor.pool)
         finally:
             fail.set()
             release.set()
-            fired.set()
-            armed.clear()
+            interrupter.fired.set()
             # Without waiting for a thread that a regression blocks.
             executor.pool.shutdown(wait=False)
 
-    @pytest.mark.parametrize("case", ["end", "recorded"])
-    def test_map_async_interrupted_holding_condition(self, case):
+    @pytest.mark.parametrize(
+        ("case", "parties", "error"),
+        [
+            # As the cases of test_map_interrupted_holding_condition.
+            ("end", 3, KeyboardInterrupt),
+            ("recorded", 2, ValueError),
+        ],
+        ids=["end", "recorded"],
+    )
+    def test_map_async_interrupted_holding_condition(self, case, parties, error):
         # GH-1656: as test_map_interrupted_holding_condition, for an interrupt
         # raised in the task of map_async(), such as a Ctrl-C that the event
         # loop does not turn into a cancellation.
         executor = _HoldingExecutor(2)
+        interrupter = _ConditionInterrupter()
         # The running calls, and the waiting task for "end".
-        started = threading.Barrier(3 if case == "end" else 2, timeout=EVENT_TIMEOUT)
+        started = threading.Barrier(parties, timeout=EVENT_TIMEOUT)
         fail = threading.Event()
         release = threading.Event()
-        fired = threading.Event()
-        enter = threading.Condition.__enter__
         wait_async = _S3Batch.wait_async
         drain_async = _S3Batch.drain_async
-        # The thread of the event loop and the conditions that it is
-        # interrupted in.
-        armed: dict[str, Any] = {}
         drains = []
-        ended = []
+        done = []
         raised = []
-
-        def interrupted_enter(self):
-            entered = enter(self)
-            if armed.get("thread") == threading.get_ident() and self in armed["conditions"]:
-                armed.clear()
-                fired.set()
-                raise KeyboardInterrupt
-            return entered
-
-        def arm(conditions):
-            armed.update(thread=threading.get_ident(), conditions=conditions)
 
         async def watched_wait_async(self):
             if case == "end":
                 await asyncio.to_thread(started.wait)
-                arm({self._ended._condition})
+                interrupter.arm({self._ended._condition})
             await wait_async(self)
 
         async def watched_drain_async(self):
             drains.append(None)
-            if case == "end":
+            if len(drains) == 1 and case == "end":
                 fail.set()
                 # The thread of the failed call waits for the condition.
                 await wait_until(lambda: self._raised is not None and self._lock.locked())
                 release.set()
             elif len(drains) == 1:
-                arm({self._ended._condition})
+                interrupter.arm({self._ended._condition})
             await drain_async(self)
 
         def call(i):
             started.wait()
             if i == 0:
-                # Once the map has been interrupted, or has submitted the
-                # queued call.
-                assert (fail if case == "end" else executor.queued).wait(EVENT_TIMEOUT)
+                # Once the map has been interrupted, or has held a call.
+                assert (fail if case == "end" else executor.holding).wait(EVENT_TIMEOUT)
                 raise ValueError(i)
-            assert (release if case == "end" else fired).wait(EVENT_TIMEOUT)
-            ended.append(i)
+            assert (release if case == "end" else interrupter.fired).wait(EVENT_TIMEOUT)
+            done.append(i)
             if case == "recorded":
                 raise ValueError(i)
             return i
@@ -2551,32 +2542,25 @@ class TestS3Executor:
             try:
                 return await executor.map_async(call, range(3))
             except (KeyboardInterrupt, ValueError):
-                raised.append(sorted(ended))
+                raised.append(sorted(done))
                 raise
 
         try:
             with (
-                mock.patch.object(threading.Condition, "__enter__", interrupted_enter),
+                interrupter.patch(),
                 mock.patch.object(_S3Batch, "wait_async", watched_wait_async),
                 mock.patch.object(_S3Batch, "drain_async", watched_drain_async),
-                pytest.raises((KeyboardInterrupt, ValueError)) as info,
+                pytest.raises(error),
             ):
                 run_bounded(main)
-            assert fired.is_set()
-            if case == "end":
-                assert isinstance(info.value, KeyboardInterrupt)
-            else:
-                # The failure that stopped the batch (GH-1656 item 4).
-                assert isinstance(info.value, ValueError)
-                assert info.value.args == (0,)
+            assert interrupter.fired.is_set()
             assert raised == [[1]]
             # The threads have set the futures and left the calls.
             shutdown_bounded(executor.pool)
         finally:
             fail.set()
             release.set()
-            fired.set()
-            armed.clear()
+            interrupter.fired.set()
             # Without waiting for a thread that a regression blocks.
             executor.pool.shutdown(wait=False)
 
