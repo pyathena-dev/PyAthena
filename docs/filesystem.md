@@ -956,6 +956,21 @@ written. `get_file` creates a local directory only when no object has the key as
 written and the path is a directory: `get_file` of `dir/` downloads a folder marker
 `dir/`.
 
+A single source string of `copy`, `mv`, or `get` that ends in a slash, such as
+`s3://YOUR_S3_BUCKET/src/`, names the contents of the directory `src`, as in fsspec.
+The contents are written below the destination under their keys below `src`. Unlike
+fsspec, this also holds when `maxdepth` leaves a single key, or keys that share a longer
+prefix.
+
+Such a source names the object `src` instead when `src` is an object and the call has
+no `recursive`, or has `maxdepth`. With `recursive` alone, it names the object when no
+key starts with `src/`. The object is then copied as `s3://YOUR_S3_BUCKET/src` would be:
+into a destination that ends in a slash or is an existing directory, as `src` in it,
+and otherwise to the destination itself.
+
+A recursive copy of `src/` when keys start with `src/` copies the directory `src`. The
+object `src`, if it exists, goes to the destination itself.
+
 A recursive `chmod()` of `s3://YOUR_S3_BUCKET//` changes the ACLs of the objects that
 `find()` lists, including the key `/`, and not the ACL of the bucket. With a `version_id`
 argument, `cat_file()` and `get_file()` read that version of the key `/`, while `info()`
@@ -1337,7 +1352,8 @@ except Exception:
 `S3PathPairing` pairs the paths of one `copy()`, `get()` or `mv()`. Its `delete_paths()`
 splits the paths of an `rm()` into those deleted as given and those expanded. The
 pairing is fsspec's, except that a path with a version ID names that version, and its
-destination is named after its key.
+destination is named after its key, and that a source string that ends in a slash is
+paired as described under Trailing slashes.
 
 A source may also be an `S3Path`, as the filesystems pass the keys that their listings
 return. It names its bucket and key as they are, also a key that ends in what looks
@@ -1358,7 +1374,7 @@ trailing slashes, and otherwise its key as written. `delete_paths()` accepts an
 
 A pairing is a frozen dataclass of `path1`, `path2`, `recursive` and `maxdepth`, and
 holds no filesystem. The filesystems read from it what to look up (`expands`,
-`skips_directories`, `looks_up_destination` and `conflict_candidates()`), expand the
+`skips_directories`, `looks_up_destination_for()` and `conflict_candidates()`), expand the
 sources, leave out the directories when `skips_directories` is true, look up the
 paths, and pass the results to `copy_pairs()` and `move_pairs()`. A `sources`,
 `destination_is_dir` or `missing` that a rule needs and that is not passed raises
