@@ -196,12 +196,9 @@ class AthenaS3FSResultSet(AthenaResultSet):
         if not self.output_location.endswith((".csv", ".txt")):
             return
 
-        # Skip for UPDATE/DELETE/MERGE/VACUUM operations
-        if self.substatement_type and self.substatement_type.upper() in (
-            "UPDATE",
-            "DELETE",
-            "MERGE",
-            "VACUUM_TABLE",
+        if (
+            self.substatement_type
+            and self.substatement_type.upper() in self._SKIP_CSV_SUBSTATEMENT_TYPES
         ):
             return
 
