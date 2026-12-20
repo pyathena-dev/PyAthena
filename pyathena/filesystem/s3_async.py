@@ -14,6 +14,7 @@ import contextlib
 import functools
 import logging
 import os
+import sys
 import threading
 import warnings
 from collections.abc import Awaitable, Callable, Iterable, Mapping
@@ -2829,6 +2830,10 @@ class AioS3StreamedFile(AbstractAsyncStreamedFile):
         # cancellation interrupted, or of a request that no step raised; see
         # _close_without_commit_after.
         self._masked_failure: Exception | None = None
+        # Whether a final flush was cancelled after it submitted the commit,
+        # with no close waiting for it, so that the first close afterwards
+        # raises the failure of the commit; see _close_once.
+        self._is_commit_unreported = False
         self.max_workers = max_workers
         # The process that opened the file; a forked child rejects it.
         self._pid = os.getpid()
@@ -3024,11 +3029,14 @@ class AioS3StreamedFile(AbstractAsyncStreamedFile):
         :meth:`close`): a close in another task meanwhile waits for it, and
         it waits for a flush in progress in another task, such as that of a
         write, before it uploads the buffer. Unless a close waits for it, it
-        leaves the file open. A flush that is not forced does nothing while
+        leaves the file open. A final flush that is cancelled after it
+        submitted the commit, with no close waiting for it, leaves the
+        commit running, and the next close raises its failure (see
+        :meth:`close`). A flush that is not forced does nothing while
         the final flush or another flush is in progress, which uploads the
-        buffer. If a flush fails or is interrupted, the written data is not
-        committed: the file is closed without committing it, then or by the
-        next write or close.
+        buffer. If a flush fails or is interrupted before the commit has been
+        submitted, the written data is not committed: the file is closed
+        without committing it, then or by the next write or close.
 
         Args:
             force: Whether this is the final flush of the file, after which
@@ -3163,9 +3171,15 @@ class AioS3StreamedFile(AbstractAsyncStreamedFile):
         The file is closed when a close that waits returns, also after a final
         flush, which then closes the file before it ends. An exit with an
         exception that waits begins the abort of the write first, unless its
-        commit has been submitted, and raises its own exception. A close after a close has ended
-        returns. In a forked child process, a file that the parent opened is
-        only marked closed, without committing or aborting anything.
+        commit has been submitted, and raises its own exception. After a final
+        flush that was cancelled once it had submitted the commit, with no
+        close waiting for it, the first close waits for the commit and raises
+        its failure, if any, as do the closes that wait for it; a close does
+        not while its task handles its own cancellation, which propagates
+        instead, such as a close in a ``finally`` block of that flush's
+        cancelled task. A close after a close has ended returns. In a forked
+        child process, a file that the parent opened is only marked closed,
+        without committing or aborting anything.
         """
         await self._close_once(self._commit_and_close)
 
@@ -3211,7 +3225,12 @@ class AioS3StreamedFile(AbstractAsyncStreamedFile):
         of the owner is not passed to those that wait for it; when the owner
         commits the write, a close that waits raises the failure of the write
         that the cancellation masked instead, if any (see
-        :meth:`_failure_masked_by_cancellation`). The owner
+        :meth:`_failure_masked_by_cancellation`). A close that owns the phase
+        after a final flush that was cancelled once it had submitted the
+        commit, with no close waiting for it, raises the failure of that
+        commit, and a close that waits for it raises it too, unless the task
+        of the close handles its own cancellation, which takes precedence;
+        the owner publishes the failure also then. The owner
         itself, such as a final flush that fails and closes the file without
         committing it, runs ``close`` without waiting for itself.
 
@@ -3223,12 +3242,23 @@ class AioS3StreamedFile(AbstractAsyncStreamedFile):
         Raises:
             Exception: The error of the owner, also in the closes that waited
                 for it; in those, also the failure of the write that a
-                cancellation of the owner masked.
+                cancellation of the owner masked; and the failure of a commit
+                that a cancelled final flush left unreported.
         """
         if self._inherited():
             # The close of the parent, if any, is not this process's.
             self.closed = True
             return
+        # Whether this close leaves the failure of a commit that a cancelled
+        # final flush left unreported to the closes that wait for it, instead
+        # of raising it: while its task handles its own cancellation, such as
+        # in a finally block of the cancelled task, which takes precedence.
+        is_handling_cancellation = (
+            self._is_commit_unreported
+            and close == self._commit_and_close
+            and cast(asyncio.Task[Any], asyncio.current_task()).cancelling() > 0
+            and isinstance(sys.exception(), asyncio.CancelledError)
+        )
         closing = self._closing
         if closing is not None and self._closing_task is asyncio.current_task():
             if not self.closed:
@@ -3253,7 +3283,13 @@ class AioS3StreamedFile(AbstractAsyncStreamedFile):
                     cancellation = cancellation or e
             if cancellation is not None:
                 raise cancellation
-            if not discard and (failure := closing.result()) is not None:
+            if (
+                not discard
+                and (failure := closing.result()) is not None
+                # With a commit left unreported, the owner, a close, publishes
+                # only the failure of that commit.
+                and not is_handling_cancellation
+            ):
                 raise failure
             return
         if self.closed:
@@ -3276,12 +3312,22 @@ class AioS3StreamedFile(AbstractAsyncStreamedFile):
                         # A final flush that a close waits for.
                         self.closed = True
                         await self._drain(cancelled)
+                if close == self._commit_and_close and self._is_commit_unreported:
+                    # The commit of a cancelled final flush, which has ended in
+                    # the drain of the close; published also when this close
+                    # does not raise it.
+                    error = self._failure_masked_by_cancellation()
+                    if error is not None and not is_handling_cancellation:
+                        raise error
             except Exception as e:
                 error = e
                 raise
             except asyncio.CancelledError:
                 if close != self._discard_and_drain:
                     error = self._failure_masked_by_cancellation()
+                if close == self._final_flush and not self.closed and self._commit_submitted():
+                    # No close waited for the commit, which runs on.
+                    self._is_commit_unreported = True
                 raise
         finally:
             closing.set_result(error)
@@ -3296,7 +3342,9 @@ class AioS3StreamedFile(AbstractAsyncStreamedFile):
 
         For an owner that commits the write, a close or a final flush: it
         raises its cancellation instead, and the closes that wait for it
-        raise this failure (see :meth:`_close_once`). Once the commit has
+        raise this failure (see :meth:`_close_once`). It is also the failure
+        of a commit that a cancelled final flush left unreported, which the
+        next close raises. Once the commit has
         been submitted, it is the failure of the commit, which owns the
         outcome of the write, once the commit has ended, and none while the
         commit runs, as for a final flush that no close waits for.
