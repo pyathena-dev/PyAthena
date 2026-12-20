@@ -5283,7 +5283,7 @@ class S3FileSystem(AbstractFileSystem):
         of a list paired with a list of local paths is passed on as given, so
         that ``put_file()`` writes its key as written, also one that ends in a
         slash, as paired ``copy()`` and ``mv()`` write theirs. Any other
-        destination, such as a string ``rpath`` itself, one of a list of
+        destination, such as a string ``rpath`` itself, a string of a list of
         destinations paired with an expanded source, or that of an expanded
         local directory, is a string without the protocol and the trailing
         slashes, as fsspec's ``put()`` strips it.
