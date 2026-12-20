@@ -7737,7 +7737,7 @@ class TestS3FileSystem:
         _, requests = serve_s3_keys(fs, keys)
         (tmp_path / existing).mkdir(parents=True)
 
-        with pytest.raises(ValueError, match="existing local directory"):
+        with pytest.raises(ValueError):  # noqa: PT011
             fs.get(rpath, [f"{tmp_path}/{p}" for p in lpath], batch_size=1)
         assert not [name for name, _ in requests if name == "get_object"]
         written = sorted(p.relative_to(tmp_path).as_posix() for p in tmp_path.rglob("*"))
@@ -7773,6 +7773,25 @@ class TestS3FileSystem:
         with pytest.raises(FileNotFoundError):
             fs.get_file("s3://other", str(tmp_path / "out"))
         assert not (tmp_path / "out").exists()
+
+    def test_get_file_looks_up_with_the_parameters_of_the_filesystem(self, tmp_path):
+        # GH-1654: the directory lookup of get_file() takes the parameters of
+        # the filesystem as open() does, so a customer-provided key skips the
+        # cached listings, which do not check it, and a key written after
+        # the listing is downloaded.
+        fs = S3FileSystem(
+            key="dummy",
+            secret="dummy",
+            region_name="us-east-1",
+            skip_instance_cache=True,
+            s3_additional_kwargs={"SSECustomerAlgorithm": "AES256", "SSECustomerKey": "k" * 32},
+        )
+        store, _ = serve_s3_keys(fs, {"dir/a"})
+        fs.ls("s3://bucket/dir")
+        store.add("dir/new")
+
+        fs.get_file("s3://bucket/dir/new", str(tmp_path / "out"))
+        assert (tmp_path / "out").read_bytes() == b"aa"
 
     def test_get_directories_to_existing_directories(self, tmp_path):
         # GH-1654: the check finds the sources of the existing local

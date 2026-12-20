@@ -4116,8 +4116,9 @@ class S3FileSystem(AbstractFileSystem):
         version does not exist. The source is looked up with the request
         parameters of the file that authorize the lookup (see
         :meth:`S3Core.authorization_params`), such as
-        ``ExpectedBucketOwner``, as ``open()`` looks it up, and a lookup that
-        fails raises its error, which ``open()`` would raise for the source.
+        ``ExpectedBucketOwner``, those of the filesystem included, as
+        ``open()`` looks up a key, and a lookup that fails raises its error,
+        as that of ``open()`` would for a key.
 
         Args:
             rpath: The S3 source, or an ``S3Path``, as for ``get_file()``.
@@ -4137,14 +4138,10 @@ class S3FileSystem(AbstractFileSystem):
         path = self._written_path(rpath)
         if path.version_id or self._requests_version(file_kwargs):
             return False
-        file_kwargs = file_kwargs or {}
-        # The request parameters of the call, as open() merges them. The
-        # lookup adds those of the filesystem itself, so that it uses the
-        # cached listings as a lookup without parameters does.
-        params = {**(file_kwargs.get("s3_additional_kwargs") or {}), **file_kwargs}
         # Selected here, so that arguments of the file such as refresh are not
         # taken for options of the lookup.
-        info = self._info_entry(path, **self.core.authorization_params(params))
+        lookup_kwargs = self.core.authorization_params(self._file_request_params(file_kwargs))
+        info = self._info_entry(path, **lookup_kwargs)
         return bool(info.type == S3ObjectType.S3_OBJECT_TYPE_DIRECTORY)
 
     def _requests_version(self, file_kwargs: Mapping[str, Any] | None) -> bool:
@@ -4159,15 +4156,27 @@ class S3FileSystem(AbstractFileSystem):
         Returns:
             Whether a version is requested.
         """
+        params = self._file_request_params(file_kwargs)
+        return bool((file_kwargs or {}).get("version_id") or params.get("VersionId"))
+
+    def _file_request_params(self, file_kwargs: Mapping[str, Any] | None) -> dict[str, Any]:
+        """Return the request parameters of the file that ``get_file()`` opens.
+
+        Args:
+            file_kwargs: The arguments of ``get_file()``, which ``open()``
+                receives.
+
+        Returns:
+            The ``s3_additional_kwargs`` of the filesystem, overridden by
+            those of the arguments and then by the other arguments, as
+            :meth:`S3FileTarget.resolve` merges them.
+        """
         file_kwargs = file_kwargs or {}
-        # The request parameters of the file, as S3FileTarget.resolve() merges
-        # them.
-        params = {
+        return {
             **self.s3_additional_kwargs,
             **(file_kwargs.get("s3_additional_kwargs") or {}),
             **file_kwargs,
         }
-        return bool(file_kwargs.get("version_id") or params.get("VersionId"))
 
     def cp_file(
         self,
