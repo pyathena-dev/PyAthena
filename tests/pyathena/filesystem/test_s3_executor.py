@@ -2478,8 +2478,10 @@ class TestS3Executor:
             pool.shutdown()
 
     @pytest.mark.skipif(
-        threading.current_thread() is not threading.main_thread(),
-        reason="A signal handler runs in the main thread.",
+        threading.current_thread() is not threading.main_thread()
+        or not hasattr(signal, "SIGALRM")
+        or not hasattr(signal, "pthread_kill"),
+        reason="A signal handler runs in the main thread, with SIGALRM and pthread_kill.",
     )
     def test_map_wait_interrupted_by_signal_error(self):
         # GH-1656: an error that a signal handler raises while the map waits,
@@ -2499,13 +2501,19 @@ class TestS3Executor:
                 handled.append(signum)
                 raise TimeoutError("alarm")
 
+        def waiting():
+            # Whether the map blocks in its wait for the running call, not in
+            # another wait, such as that of the start of a thread.
+            frame = sys._current_frames()[main]
+            if frame.f_code is not threading.Condition.wait.__code__:
+                return False
+            while frame is not None and frame.f_code is not _S3Batch._wait_for.__code__:
+                frame = frame.f_back
+            return frame is not None
+
         def alarm():
-            # Once the map blocks in its wait for the running call.
             assert started.wait(EVENT_TIMEOUT)
-            poll_until(
-                lambda: sys._current_frames()[main].f_code is threading.Condition.wait.__code__,
-                "the map did not wait",
-            )
+            poll_until(waiting, "the map did not wait")
             while not handled and not release.is_set():
                 signal.pthread_kill(main, signal.SIGALRM)
                 time.sleep(0.05)
