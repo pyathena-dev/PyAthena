@@ -2537,6 +2537,43 @@ class TestS3FileSystem:
         ]
         assert s3_copy_targets(requests) == copied
 
+    @pytest.mark.parametrize("warm", [False, True], ids=["cold", "warm"])
+    @pytest.mark.parametrize(
+        ("call", "expected"),
+        [
+            # The directory is skipped.
+            pytest.param(
+                lambda fs: fs.cp_file("s3://bucket/dir/", "s3://bucket/dst"), None, id="cp_file"
+            ),
+            # With the filesystem's own parameters given explicitly, which
+            # use the cached listings as a call without them does.
+            pytest.param(
+                lambda fs: fs.info(S3Path("bucket", "dir/"), RequestPayer="requester")["type"],
+                "directory",
+                id="info_params",
+            ),
+        ],
+    )
+    def test_directory_key_missing_from_cached_listing(self, warm, call, expected):
+        # GH-1695: a key that ends in a slash, which a cached listing of its
+        # own key prefix does not hold when only keys below it exist, is
+        # looked up and found as the directory with a warm cache as with a
+        # cold one. The cached listing raised FileNotFoundError.
+        fs = S3FileSystem(
+            key="dummy",
+            secret="dummy",
+            region_name="us-east-1",
+            requester_pays=True,
+            skip_instance_cache=True,
+        )
+        store, requests = serve_s3_keys(fs, {"dir/child"})
+        if warm:
+            assert fs.ls("s3://bucket/dir", detail=False) == ["bucket/dir/child"]
+
+        assert call(fs) == expected
+        assert s3_copy_targets(requests) == []
+        assert store == {"dir/child"}
+
     @pytest.mark.parametrize(
         ("method", "path1", "keys", "copied", "stored"),
         [
