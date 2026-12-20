@@ -5401,6 +5401,19 @@ class TestAioS3StreamedFile:
         fs.core.put_object.assert_called_once()
 
     @pytest.mark.asyncio
+    async def test_close_after_failed_final_flush_returns(self, fs):
+        # GH-1702: a close after a flush(force=True) that raised the failure
+        # of its commit returns, as the failure has been raised once.
+        fs.core.put_object = mock.MagicMock(side_effect=PermissionError("Access Denied"))
+        f = await fs.open_async("s3://bucket/key", "wb")
+        await f.write(b"abc")
+        with pytest.raises(PermissionError, match="Access Denied"):
+            await await_bounded(f.flush(force=True))
+        await await_bounded(f.close())
+        assert f.closed
+        fs.core.put_object.assert_called_once()
+
+    @pytest.mark.asyncio
     async def test_close_after_timed_out_final_flush_raises_failed_commit(self, fs):
         # GH-1702: a close in the task whose flush(force=True) a timeout
         # stopped while the commit ran raises the failure of the commit, as
