@@ -28,8 +28,10 @@ class S3PathPairing:
     The sources are paired with their destinations as fsspec's ``copy()``
     pairs them, except that a path with a version ID names that version of an
     object: it is not a glob pattern, and its destination is named after its
-    key without the version, and that a string ``path1`` that ends with a
-    separator is paired as :meth:`copy_pairs` describes. A source may also be an
+    key without the version, that a string ``path1`` that ends with a
+    separator is paired as :meth:`copy_pairs` describes, and that a string
+    ``path1`` with glob characters is no glob pattern with
+    :attr:`assume_literal`. A source may also be an
     :class:`~pyathena.filesystem.s3_path.S3Path`, such as a key that a listing
     returns, which names its bucket and key as they are, also when the key
     ends in what looks like a version ID query, and which is never parsed
@@ -60,6 +62,11 @@ class S3PathPairing:
         path2: The destination path or ``S3Path``, or list of them.
         recursive: Whether the copy includes the contents of directories.
         maxdepth: The maximum depth of the expansion.
+        assume_literal: Whether the expansion takes a string ``path1`` as a
+            path, as the expansion with ``assume_literal=True`` does, so that
+            one with glob characters, such as ``bucket/reports[2025]``, is
+            paired as a path without them is. A trailing separator and a
+            version ID keep their meaning.
 
     Example:
         >>> pairing = S3PathPairing("s3://bucket/dir/", "s3://bucket/copy/", recursive=True)
@@ -71,6 +78,7 @@ class S3PathPairing:
     path2: str | S3Path | list[str | S3Path]
     recursive: bool = False
     maxdepth: int | None = None
+    assume_literal: bool = False
 
     @property
     def expands(self) -> bool:
@@ -109,10 +117,22 @@ class S3PathPairing:
             isinstance(self.path1, S3Path)
             or (
                 isinstance(self.path1, str)
-                and not S3Path.is_glob(self.path1)
+                and not self._is_glob
                 and not self.ends_with_separator(self.path1)
             )
         ) and self._is_destination_without_separator
+
+    @property
+    def _is_glob(self) -> bool:
+        """Whether ``path1`` is a glob pattern.
+
+        True for a string with glob characters (see
+        :meth:`~pyathena.filesystem.s3_path.S3Path.is_glob`), unless
+        :attr:`assume_literal`.
+        """
+        return (
+            isinstance(self.path1, str) and not self.assume_literal and S3Path.is_glob(self.path1)
+        )
 
     @property
     def _is_destination_without_separator(self) -> bool:
@@ -207,7 +227,7 @@ class S3PathPairing:
         if destination_is_dir is None and self.looks_up_destination:
             raise ValueError("destination_is_dir is needed to pair the paths.")
         source_is_str = isinstance(path1, (str, S3Path))
-        glob = isinstance(path1, str) and S3Path.is_glob(path1)
+        glob = self._is_glob
         # As in fsspec's copy(); destination_is_dir is None only when
         # looks_up_destination is false, where the other terms decide.
         dest_is_dir = (isinstance(path2, str) and trailing_sep(path2)) or (
@@ -353,9 +373,7 @@ class S3PathPairing:
             or None for other ``path1`` forms.
         """
         path1 = self.path1
-        if not (
-            isinstance(path1, str) and not S3Path.is_glob(path1) and self.ends_with_separator(path1)
-        ):
+        if not (isinstance(path1, str) and not self._is_glob and self.ends_with_separator(path1)):
             return None
         return S3Path.parse(S3Path.strip_protocol(path1))
 

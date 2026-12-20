@@ -2493,13 +2493,16 @@ class S3FileSystem(AbstractFileSystem):
         of an object: it is not a glob pattern, although its ``?`` is one in
         fsspec, nor is anything expanded below it. With ``recursive``, it is
         included only if the version exists, as fsspec includes a path that
-        exists.
+        exists. ``assume_literal`` takes a single path string as a path too,
+        which fsspec expands as a glob pattern.
 
         Args:
             path: S3 path, glob pattern, or list of them.
             recursive: Whether to include the paths below the directories.
             maxdepth: Maximum depth of the expansion, at least 1.
-            **kwargs: Additional arguments passed to ``glob`` and ``find``.
+            **kwargs: Additional arguments passed to ``glob`` and ``find``,
+                and ``assume_literal``, with which the path strings are paths,
+                not glob patterns.
 
         Returns:
             The sorted matching paths.
@@ -3575,7 +3578,8 @@ class S3FileSystem(AbstractFileSystem):
                 ends in a separator, which names a local directory, is left
                 out as a directory.
             **kwargs: Passed to the expansion, as fsspec's ``get()`` passes its
-                keyword arguments to ``expand_path()``.
+                keyword arguments to ``expand_path()``, with ``recursive``,
+                ``maxdepth`` and ``assume_literal`` of the pairing.
 
         Returns:
             The sources and their destinations.
@@ -3585,7 +3589,11 @@ class S3FileSystem(AbstractFileSystem):
         sources = [
             target
             for name, target in self._expand_paths(
-                pairing.path1, recursive=pairing.recursive, maxdepth=pairing.maxdepth, **kwargs
+                pairing.path1,
+                recursive=pairing.recursive,
+                maxdepth=pairing.maxdepth,
+                assume_literal=pairing.assume_literal,
+                **kwargs,
             )
             if not (
                 pairing.skips_directories
@@ -3773,7 +3781,8 @@ class S3FileSystem(AbstractFileSystem):
                 ``copy()``.
             **kwargs: Additional parameters passed to ``get_file()`` and, as
                 in fsspec, to the expansion of the sources, such as
-                ``prefix``.
+                ``prefix`` or ``assume_literal`` (see
+                :attr:`~pyathena.filesystem.s3_path_pairing.S3PathPairing.assume_literal`).
 
         Raises:
             ValueError: If a destination named after a source lies outside
@@ -3866,6 +3875,7 @@ class S3FileSystem(AbstractFileSystem):
         *,
         recursive: bool = False,
         maxdepth: int | None = None,
+        assume_literal: bool = False,
         **kwargs: Any,
     ) -> tuple[list[tuple[str | S3Path, Any]], set[tuple[str | S3Path, Any]]]:
         """Expand, pair and check the paths of a ``get()``.
@@ -3886,6 +3896,9 @@ class S3FileSystem(AbstractFileSystem):
             limit: The number of lookups of the check that may run at once.
             recursive: Whether to copy the directories with their contents.
             maxdepth: Maximum depth of a recursive copy.
+            assume_literal: Whether the expansion and the pairing take a
+                source string as a path (see
+                :attr:`S3PathPairing.assume_literal`).
             **kwargs: Passed to the expansion of the sources.
 
         Returns:
@@ -3900,7 +3913,11 @@ class S3FileSystem(AbstractFileSystem):
                 destination lies below.
         """
         pairing = S3PathPairing(
-            rpath, self._local_root(lpath), recursive=recursive, maxdepth=maxdepth
+            rpath,
+            self._local_root(lpath),
+            recursive=recursive,
+            maxdepth=maxdepth,
+            assume_literal=assume_literal,
         )
         # Positional, so that the keyword arguments of the expansion cannot
         # collide with them.
