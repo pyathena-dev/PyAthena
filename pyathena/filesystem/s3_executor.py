@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import contextvars
 import inspect
 import os
@@ -21,7 +22,7 @@ import weakref
 from abc import ABCMeta, abstractmethod
 from collections import deque
 from collections.abc import Callable, Iterable
-from concurrent.futures import CancelledError, Future, wait
+from concurrent.futures import CancelledError, Future
 from concurrent.futures.thread import ThreadPoolExecutor
 from dataclasses import dataclass
 from multiprocessing import cpu_count
@@ -333,7 +334,7 @@ class _S3Batch(Generic[ItemT, T]):
             # Before the wait, so that a batch that has ended returns its
             # results whenever the scopes stop.
             self._watch_scopes()
-            wait([self._ended], timeout=1.0)
+            self._wait_for(self._ended)
         if self._stopped():
             # GH-1613: a call records its failure before its thread clears the
             # frames of the traceback of the error (_S3WorkItem.run). Raised
@@ -428,14 +429,22 @@ class _S3Batch(Generic[ItemT, T]):
         The futures stay with the batch until it is released, so that a
         drain after one that an interrupt stopped waits for the calls again.
         The states are also checked every second, since an interrupt of a
-        cancellation can skip the notification that ``wait()`` relies on.
+        cancellation can skip its notification, and the conditions of the
+        futures that an interrupt left acquired are released (see
+        :meth:`_release_conditions`).
         """
+        # Before the stop, whose cancellations take the lock of the batch,
+        # which a thread that waits for such a condition can hold.
+        self._release_conditions()
         self._stop()
-        while not all(future.done() for future in self.futures):
-            # Only the futures that have not ended: wait() counts a cancelled
-            # future as done once an executor marks it as notified, which none
-            # does for a call that the executor rejected.
-            wait([future for future in self.futures if not future.done()], timeout=1.0)
+        while True:
+            # Also after the cancellations, whose callbacks record an interrupt
+            # instead of raising it.
+            self._release_conditions()
+            pending = next((future for future in self.futures if not future.done()), None)
+            if pending is None:
+                return
+            self._wait_for(pending)
 
     async def drain_async(self) -> None:
         """Stop the batch, cancel the calls that have not started, and await the others.
@@ -469,6 +478,9 @@ class _S3Batch(Generic[ItemT, T]):
             if (propagating := sys.exception()) is not None and propagating is not error:
                 traceback.clear_frames(propagating.__traceback__)
         finally:
+            # Also if a further interrupt stopped the drain, so that the calls
+            # that it did not wait for can still end.
+            self._release_conditions()
             # Also if a further interrupt stopped the drain before its stop.
             self.stop.set()
             self.clear()
@@ -484,6 +496,42 @@ class _S3Batch(Generic[ItemT, T]):
         """
         self.futures.clear()
         self._raised = None
+
+    @staticmethod
+    def _wait_for(future: Future[Any]) -> None:
+        """Wait up to a second for a future to end.
+
+        Unlike ``concurrent.futures.wait()``, which acquires the conditions
+        of all its futures at once and leaves a waiter in each, the wait
+        holds at most the condition of this future, which
+        :meth:`_release_conditions` releases if an interrupt leaves it
+        acquired.
+
+        Args:
+            future: The future.
+        """
+        with contextlib.suppress(CancelledError, TimeoutError):
+            future.exception(timeout=1.0)
+
+    def _release_conditions(self) -> None:
+        """Release the conditions of the futures that an interrupt left acquired by this thread.
+
+        A future locks its state through ``threading.Condition.__enter__``, a
+        Python function, so an interrupt raised after it has acquired the
+        lock skips ``__exit__``, and a thread that then sets the future, or
+        ends the wait of the batch, waits for the lock forever (GH-1656). The
+        thread that waits for the batch holds no such condition where this is
+        called, so any that it owns was left by an interrupt. The lock of the
+        condition of a future is an ``RLock``, whose ``release()`` raises
+        ``RuntimeError`` in a thread that does not own it.
+        """
+        futures: list[Future[Any]] = [self._ended, *self.futures]
+        for future in futures:
+            try:
+                while True:
+                    future._condition.release()
+            except RuntimeError:
+                continue
 
     def _stop(self) -> None:
         """Stop the batch and cancel the calls that have not started.
@@ -886,7 +934,12 @@ class S3Executor(metaclass=ABCMeta):
         the same, and is raised once the running calls have ended, also after
         a failure has stopped the batch, with that failure as its context
         unless it has one. A further interrupt stops that wait; the running
-        calls then end in the executor.
+        calls then end in the executor. An interrupt raised right after the
+        standard library has acquired one of its locks leaves that lock
+        acquired; the map releases those of the conditions of its futures,
+        but another one, such as that of the stop of the batch or of the
+        executor that the calls are submitted to, can then keep the map or
+        the executor waiting forever.
 
         A thread of a scope's pool that maps on that scope runs the calls
         itself. A thread of a bare :class:`S3ThreadPool` that maps on that
