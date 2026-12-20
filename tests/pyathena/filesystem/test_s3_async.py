@@ -6624,7 +6624,8 @@ class TestAioS3StreamedFile:
                 other = asyncio.ensure_future(f.close())
                 await wait_until(lambda: f.closed)
                 cancelled.cancel()
-            await asyncio.sleep(0.1)
+            # The second close waits for the first.
+            await wait_until(lambda: f._close_requested)
             assert not cancelled.done()
             assert not other.done()
             release.set()
