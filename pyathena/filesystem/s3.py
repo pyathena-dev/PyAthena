@@ -6217,7 +6217,8 @@ class S3FileSystem(AbstractFileSystem):
 
         Raises:
             FileNotFoundError: If a cached listing of the parent directory of
-                a key path does not contain the path.
+                a key path does not contain the path, unless the key ends in
+                a slash.
         """
         return self._listing_cache.get_entries(path)
 
