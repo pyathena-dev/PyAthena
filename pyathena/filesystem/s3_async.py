@@ -2687,6 +2687,10 @@ class AioS3StreamedFile(AbstractAsyncStreamedFile):
         # cancellation interrupted, or of a request that no step raised; see
         # _close_without_commit_after.
         self._masked_failure: Exception | None = None
+        # Whether a final flush was cancelled after it submitted the commit,
+        # with no close waiting for it, so that the first close afterwards
+        # raises the failure of the commit; see _commit_and_close.
+        self._is_commit_unreported = False
         self.max_workers = max_workers
         # The process that opened the file; a forked child rejects it.
         self._pid = os.getpid()
@@ -2887,7 +2891,10 @@ class AioS3StreamedFile(AbstractAsyncStreamedFile):
         :meth:`close`): a close in another task meanwhile waits for it, and
         it waits for a flush in progress in another task, such as that of a
         write, before it uploads the buffer. Unless a close waits for it, it
-        leaves the file open. A flush that is not forced does nothing while
+        leaves the file open. A final flush that is cancelled after it
+        submitted the commit, with no close waiting for it, leaves the
+        commit running, and the next close raises its failure (see
+        :meth:`close`). A flush that is not forced does nothing while
         the final flush or another flush is in progress, which uploads the
         buffer. If a flush fails or is interrupted, the written data is not
         committed: the file is closed without committing it, then or by the
@@ -3026,9 +3033,15 @@ class AioS3StreamedFile(AbstractAsyncStreamedFile):
         The file is closed when a close that waits returns, also after a final
         flush, which then closes the file before it ends. An exit with an
         exception that waits begins the abort of the write first, unless its
-        commit has been submitted, and raises its own exception. A close after a close has ended
-        returns. In a forked child process, a file that the parent opened is
-        only marked closed, without committing or aborting anything.
+        commit has been submitted, and raises its own exception. After a final
+        flush that was cancelled once it had submitted the commit, with no
+        close waiting for it, the first close waits for the commit and raises
+        its failure, if any, unless the task of the close is being cancelled
+        (see :meth:`asyncio.Task.cancelling`), such as a close in a
+        ``finally`` block of that flush's cancelled task. A close after a
+        close has ended returns. In a forked child process, a file that the
+        parent opened is only marked closed, without committing or aborting
+        anything.
         """
         await self._close_once(self._commit_and_close)
 
@@ -3050,6 +3063,14 @@ class AioS3StreamedFile(AbstractAsyncStreamedFile):
         finally:
             self.closed = True
             await self._drain(cancellation)
+        task = asyncio.current_task()
+        if self._is_commit_unreported and not (task is not None and task.cancelling()):
+            # The commit of a cancelled final flush, which has ended in the
+            # drain above. A cancellation of this task, such as a close in a
+            # finally block of the cancelled task, takes precedence.
+            failure = cast(Future[None], self._commit_future).exception()
+            if isinstance(failure, Exception):
+                raise failure
 
     async def _close_once(self, close: Callable[[], Awaitable[None]]) -> None:
         """Run the final phase of the file once, or wait for the one in progress.
@@ -3145,6 +3166,9 @@ class AioS3StreamedFile(AbstractAsyncStreamedFile):
             except asyncio.CancelledError:
                 if close != self._discard_and_drain:
                     error = self._failure_masked_by_cancellation()
+                if close == self._final_flush and not self.closed and self._commit_submitted():
+                    # No close waited for the commit, which runs on.
+                    self._is_commit_unreported = True
                 raise
         finally:
             closing.set_result(error)
