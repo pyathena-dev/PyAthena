@@ -892,11 +892,9 @@ class AthenaPolarsResultSet(AthenaResultSet):
         result_file = self._result_file_location
         if result_file and not result_file.endswith((".csv", ".txt")):
             return False
-        if self.substatement_type and self.substatement_type.upper() in (
-            "UPDATE",
-            "DELETE",
-            "MERGE",
-            "VACUUM_TABLE",
+        if (
+            self.substatement_type
+            and self.substatement_type.upper() in self._SKIP_CSV_SUBSTATEMENT_TYPES
         ):
             return False
         return not result_file or self._get_content_length() != 0

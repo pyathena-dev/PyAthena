@@ -49,7 +49,15 @@ class AthenaResultSetMetadataReader:
     resources to close.
     """
 
-    _DML_SUBSTATEMENT_TYPES: frozenset[str] = frozenset({"INSERT", "UPDATE", "DELETE", "MERGE"})
+    # The SubstatementType of the statements whose results have no column descriptions.
+    _DML_SUBSTATEMENT_TYPES: frozenset[str] = frozenset(
+        {
+            AthenaQueryExecution.SUBSTATEMENT_TYPE_INSERT,
+            AthenaQueryExecution.SUBSTATEMENT_TYPE_UPDATE,
+            AthenaQueryExecution.SUBSTATEMENT_TYPE_DELETE,
+            AthenaQueryExecution.SUBSTATEMENT_TYPE_MERGE,
+        }
+    )
 
     def __init__(
         self,
@@ -401,6 +409,25 @@ class AthenaResultSet(CursorIterator):
     # https://docs.aws.amazon.com/athena/latest/ug/data-types.html
     # Athena complex types that benefit from type hint conversion.
     _COMPLEX_TYPES: frozenset[str] = frozenset({"array", "map", "row", "struct"})
+    # The SubstatementType of the statements whose UpdateCount is the row count.
+    _UPDATE_COUNT_SUBSTATEMENT_TYPES: frozenset[str] = frozenset(
+        {
+            AthenaQueryExecution.SUBSTATEMENT_TYPE_INSERT,
+            AthenaQueryExecution.SUBSTATEMENT_TYPE_UPDATE,
+            AthenaQueryExecution.SUBSTATEMENT_TYPE_DELETE,
+            AthenaQueryExecution.SUBSTATEMENT_TYPE_MERGE,
+            AthenaQueryExecution.SUBSTATEMENT_TYPE_CREATE_TABLE_AS_SELECT,
+        }
+    )
+    # The SubstatementType of the statements whose CSV result file is not read.
+    _SKIP_CSV_SUBSTATEMENT_TYPES: frozenset[str] = frozenset(
+        {
+            AthenaQueryExecution.SUBSTATEMENT_TYPE_UPDATE,
+            AthenaQueryExecution.SUBSTATEMENT_TYPE_DELETE,
+            AthenaQueryExecution.SUBSTATEMENT_TYPE_MERGE,
+            AthenaQueryExecution.SUBSTATEMENT_TYPE_VACUUM_TABLE,
+        }
+    )
     # The class that reads the metadata of the result set, which the result set class
     # determines; AsyncCursor.description() reads with it too.
     _metadata_reader_class: ClassVar[type[AthenaResultSetMetadataReader]] = (
@@ -1174,14 +1201,7 @@ class AthenaResultSet(CursorIterator):
         if (
             update_count is not None
             and self.substatement_type
-            and self.substatement_type.upper()
-            in (
-                "INSERT",
-                "UPDATE",
-                "DELETE",
-                "MERGE",
-                "CREATE_TABLE_AS_SELECT",
-            )
+            and self.substatement_type.upper() in self._UPDATE_COUNT_SUBSTATEMENT_TYPES
         ):
             self._rowcount = update_count
 

@@ -34,6 +34,11 @@ class AthenaQueryExecution:
         - DML: Data Manipulation Language (SELECT, INSERT, UPDATE, DELETE)
         - UTILITY: Utility statements (SHOW, DESCRIBE, EXPLAIN)
 
+    Substatement Types:
+        The Athena API defines no enumeration for ``SubstatementType``. The
+        ``SUBSTATEMENT_TYPE_*`` constants are the values that PyAthena reads;
+        Athena reports others too, which :attr:`substatement_type` returns as is.
+
     Example:
         >>> # AsyncCursor returns the query execution through a Future
         >>> query_id, future = cursor.execute("SELECT COUNT(*) FROM my_table")
@@ -57,6 +62,14 @@ class AthenaQueryExecution:
     STATEMENT_TYPE_DDL: str = "DDL"
     STATEMENT_TYPE_DML: str = "DML"
     STATEMENT_TYPE_UTILITY: str = "UTILITY"
+
+    SUBSTATEMENT_TYPE_SELECT: str = "SELECT"
+    SUBSTATEMENT_TYPE_INSERT: str = "INSERT"
+    SUBSTATEMENT_TYPE_UPDATE: str = "UPDATE"
+    SUBSTATEMENT_TYPE_DELETE: str = "DELETE"
+    SUBSTATEMENT_TYPE_MERGE: str = "MERGE"
+    SUBSTATEMENT_TYPE_CREATE_TABLE_AS_SELECT: str = "CREATE_TABLE_AS_SELECT"
+    SUBSTATEMENT_TYPE_VACUUM_TABLE: str = "VACUUM_TABLE"
 
     ENCRYPTION_OPTION_SSE_S3: str = "SSE_S3"
     ENCRYPTION_OPTION_SSE_KMS: str = "SSE_KMS"
