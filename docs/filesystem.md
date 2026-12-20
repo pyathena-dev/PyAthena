@@ -157,12 +157,15 @@ destination, including two paths of one existing local file or one file-like obj
 and a `cp` destination that is another source. A local directory, which `put` skips,
 does not conflict, and neither do two directories that `get` creates at one local path.
 A source of `get` that writes a file at a local path that another destination lies below,
-such as the object `key` with the key `key/child`, conflicts; a directory does not. A
-listed key that ends in a slash, such as a folder marker, is a local directory when `get`
-pairs it with a local path, so `get` creates the directory instead of downloading the key;
-into a file-like destination or `outfile`, the key is downloaded. The other sources of `get` are looked up for these checks only when their local paths are
-the same or another destination lies below them, and `get` creates the directories among
-them without looking them up again. Local paths that do not exist yet are
+such as the object `key` with the key `key/child`, or that is an existing local directory,
+conflicts; a directory does not. A listed key that ends in a slash, such as a folder
+marker, is a local directory when `get` pairs it with a local path, so `get` creates the
+directory instead of downloading the key; into a file-like destination or `outfile`, the
+key is downloaded. The other sources of `get` are looked up for these checks only when
+their local paths are the same, are existing directories, or another destination lies
+below them; a lookup that fails, such as that of a missing source, raises its error, such
+as `FileNotFoundError`, before any download. `get` creates the directories among them
+without looking them up again. Local paths that do not exist yet are
 compared as strings, after `os.path.normcase`, so on a case-insensitive filesystem other
 than Windows, such as the default one of macOS, give `get` destinations that differ by
 more than case. A `cp` of an object onto itself, such as with
@@ -512,7 +515,8 @@ with fs.open("s3://YOUR_S3_BUCKET/path/to/data.csv", "wb", ContentType="text/csv
 `info` and `exists` accept `ExpectedBucketOwner`, `RequestPayer`, and the
 `SSECustomer*` parameters of an object encrypted with a customer-provided key (SSE-C)
 as keyword arguments, and ignore other request parameters. The lookups of the object
-by `open`, and the existence checks of `"xb"`, `mode="create"` and
+by `open`, the lookups by which `get_file`, and the check of `get` before its downloads,
+find a source to be a directory, and the existence checks of `"xb"`, `mode="create"` and
 `touch(truncate=False)`, send these parameters of the file or the write. A lookup
 whose parameters, over those of `s3_additional_kwargs` and `requester_pays`, are the
 filesystem's own uses the cached results of lookups without them. It also uses the cached

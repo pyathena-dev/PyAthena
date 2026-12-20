@@ -7711,6 +7711,131 @@ class TestS3FileSystem:
         assert not [name for name, _ in requests if name == "get_object"]
         assert (tmp_path / "out" / "k").read_bytes() == b"local"
 
+    @pytest.mark.parametrize(
+        ("keys", "rpath", "lpath", "existing"),
+        [
+            # An object, after another one to an unrelated destination.
+            ({"k", "k2"}, ["s3://bucket/k2", "s3://bucket/k"], ["x", "out"], "out"),
+            # The key dir/ paired as written, an object since GH-1511.
+            ({"dir/", "dir/x"}, ["s3://bucket/dir/x", "s3://bucket/dir/"], ["out/x", "out"], "out"),
+            # GH-1565: an object whose key another key lies below.
+            (
+                {"k", "k/child"},
+                ["s3://bucket/k/child", "s3://bucket/k"],
+                ["out/k/child", "out/k"],
+                "out/k",
+            ),
+        ],
+    )
+    def test_get_file_to_an_existing_directory(self, tmp_path, keys, rpath, lpath, existing):
+        # GH-1654: a source that is not a directory, paired with an existing
+        # local directory, raises before any download. get_file() raised
+        # IsADirectoryError for it after the other files were downloaded.
+        fs = S3FileSystem(
+            key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
+        )
+        _, requests = serve_s3_keys(fs, keys)
+        (tmp_path / existing).mkdir(parents=True)
+
+        with pytest.raises(ValueError):  # noqa: PT011
+            fs.get(rpath, [f"{tmp_path}/{p}" for p in lpath], batch_size=1)
+        assert not [name for name, _ in requests if name == "get_object"]
+        written = sorted(p.relative_to(tmp_path).as_posix() for p in tmp_path.rglob("*"))
+        assert written == sorted({"out", existing})
+
+    def test_get_missing_source_to_an_existing_directory(self, tmp_path):
+        # GH-1654: the check raises the error of a lookup that fails before
+        # any download, instead of taking the source for one that is not a
+        # directory.
+        fs = S3FileSystem(
+            key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
+        )
+        _, requests = serve_s3_keys(fs, {"k2"})
+        (tmp_path / "out").mkdir()
+
+        with pytest.raises(FileNotFoundError):
+            fs.get(
+                ["s3://bucket/k2", "s3://bucket/missing"],
+                [f"{tmp_path}/out/x", f"{tmp_path}/out"],
+                batch_size=1,
+            )
+        assert not [name for name, _ in requests if name == "get_object"]
+        assert not (tmp_path / "out" / "x").exists()
+
+    def test_get_file_lookup_error_of_a_bucket(self, tmp_path):
+        # GH-1654: get_file() raises the error of the lookup of its source.
+        # A missing bucket raised ValueError, as a path without a key.
+        fs = S3FileSystem(
+            key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
+        )
+        serve_s3_keys(fs, set())
+
+        with pytest.raises(FileNotFoundError):
+            fs.get_file("s3://other", str(tmp_path / "out"))
+        assert not (tmp_path / "out").exists()
+
+    def test_get_file_looks_up_with_the_parameters_of_the_filesystem(self, tmp_path):
+        # GH-1654: the directory lookup of get_file() takes the parameters of
+        # the filesystem as open() does, so a customer-provided key skips the
+        # cached listings, which do not check it, and a key written after
+        # the listing is downloaded.
+        fs = S3FileSystem(
+            key="dummy",
+            secret="dummy",
+            region_name="us-east-1",
+            skip_instance_cache=True,
+            s3_additional_kwargs={"SSECustomerAlgorithm": "AES256", "SSECustomerKey": "k" * 32},
+        )
+        store, _ = serve_s3_keys(fs, {"dir/a"})
+        fs.ls("s3://bucket/dir")
+        store.add("dir/new")
+
+        fs.get_file("s3://bucket/dir/new", str(tmp_path / "out"))
+        assert (tmp_path / "out").read_bytes() == b"aa"
+
+    def test_get_directories_to_existing_directories(self, tmp_path):
+        # GH-1654: the check finds the sources of the existing local
+        # directories of an earlier recursive get() to be directories, so the
+        # download can be repeated into its local tree.
+        fs = S3FileSystem(
+            key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
+        )
+        serve_s3_keys(fs, {"t/a", "t/d/f", "t/e/"})
+
+        out = tmp_path / "out"
+        fs.get("s3://bucket/t", f"{tmp_path}/out/", recursive=True)
+        (out / "t" / "d" / "f").write_bytes(b"local")
+        fs.get("s3://bucket/t", f"{tmp_path}/out/", recursive=True)
+        assert (out / "t" / "d" / "f").read_bytes() == b"aa"
+        assert sorted(
+            p.relative_to(out).as_posix() + ("/" if p.is_dir() else "") for p in out.rglob("*")
+        ) == ["t/", "t/a", "t/d/", "t/d/f", "t/e/"]
+
+    @pytest.mark.parametrize(
+        "kwargs",
+        [{"ExpectedBucketOwner": "o"}, {"s3_additional_kwargs": {"ExpectedBucketOwner": "o"}}],
+    )
+    @pytest.mark.parametrize("call", ["get_file", "get"])
+    def test_get_directory_lookup_parameters(self, tmp_path, call, kwargs):
+        # GH-1654: the lookup that finds a source to be a directory sends the
+        # parameters of the call that authorize it, as the read of an object
+        # does. It sent only those of the filesystem.
+        fs = S3FileSystem(
+            key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
+        )
+        _, requests = serve_s3_keys(fs, {"dir/child"})
+        out = tmp_path / "out"
+        if call == "get":
+            # The check of get() looks up the source of an existing directory.
+            out.mkdir()
+            fs.get(["s3://bucket/dir/"], [str(out)], **kwargs)
+        else:
+            fs.get_file("s3://bucket/dir/", str(out), **kwargs)
+        assert out.is_dir()
+        lookups = [r for name, r in requests if name in {"head_object", "list_objects_v2"}]
+        assert lookups
+        assert {r.get("ExpectedBucketOwner") for r in lookups} == {"o"}
+
     def test_get_versions_of_a_recursion_to_separate_destinations(self, tmp_path):
         # GH-1467: with a requested version, the directories of a recursion
         # with maxdepth are downloaded as versions of objects, also to

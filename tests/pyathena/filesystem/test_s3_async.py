@@ -1648,18 +1648,11 @@ class TestAioS3FileSystem:
         fs = AioS3FileSystem(
             key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
         )
-        serve_s3_keys(fs._sync_fs, {"a"})
-        (tmp_path / "dir").mkdir()
+        serve_s3_keys(fs._sync_fs, set())
         if method == "get":
-            # A directory cannot be written as a file; Windows raises
-            # PermissionError.
-            args, error = (
-                (["bucket/a"], [str(tmp_path / "dir")]),
-                (
-                    IsADirectoryError,
-                    PermissionError,
-                ),
-            )
+            # A missing object. GH-1654: not an object paired with an existing
+            # local directory, which the check rejects before any download.
+            args, error = (["bucket/missing"], [str(tmp_path / "out")]), FileNotFoundError
         else:
             args, error = ([str(tmp_path / "missing")], ["bucket/x"]), FileNotFoundError
         callback = _RecordingCallback()
