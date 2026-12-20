@@ -163,9 +163,7 @@ marker, is a local directory when `get` pairs it with a local path, so `get` cre
 directory instead of downloading the key; into a file-like destination or `outfile`, the
 key is downloaded. The other sources of `get` are looked up for these checks only when
 their local paths are the same, are existing directories, or another destination lies
-below them, with the parameters of the call that authorize the lookup, such as
-`ExpectedBucketOwner`, and `get` creates the directories among them without looking them
-up again. Local paths that do not exist yet are
+below them, and `get` creates the directories among them without looking them up again. Local paths that do not exist yet are
 compared as strings, after `os.path.normcase`, so on a case-insensitive filesystem other
 than Windows, such as the default one of macOS, give `get` destinations that differ by
 more than case. A `cp` of an object onto itself, such as with
@@ -515,8 +513,9 @@ with fs.open("s3://YOUR_S3_BUCKET/path/to/data.csv", "wb", ContentType="text/csv
 `info` and `exists` accept `ExpectedBucketOwner`, `RequestPayer`, and the
 `SSECustomer*` parameters of an object encrypted with a customer-provided key (SSE-C)
 as keyword arguments, and ignore other request parameters. The lookups of the object
-by `open`, and the existence checks of `"xb"`, `mode="create"` and
-`touch(truncate=False)`, send these parameters of the file or the write. A lookup
+by `open`, the lookups by which `get_file` and `get` find a source to be a directory, and
+the existence checks of `"xb"`, `mode="create"` and `touch(truncate=False)`, send these
+parameters of the file or the write. A lookup
 whose parameters, over those of `s3_additional_kwargs` and `requester_pays`, are the
 filesystem's own uses the cached results of lookups without them. It also uses the cached
 listings, except that a lookup that gives the `SSECustomer*` parameters does not use the
