@@ -4030,8 +4030,11 @@ class S3FileSystem(AbstractFileSystem):
         # The sources of each resolved local path that is not an existing
         # directory, to find the destinations that others lie below.
         paths: dict[str, list[str | S3Path]] = {}
-        # The sources whose local path is an existing directory.
-        existing: list[str | S3Path] = []
+        # The sources that must be directories, with the error that each one
+        # that is not raises: those of existing local directories, those of
+        # the local paths that other destinations lie below, and those of a
+        # shared file or resolved local path.
+        errors: dict[str | S3Path, str] = {}
         for rpath, destination in pairs:
             key: tuple[Any, ...]
             if isfilelike(destination):
@@ -4057,7 +4060,7 @@ class S3FileSystem(AbstractFileSystem):
                 if stat is not None and S_ISDIR(stat.st_mode):
                     # Directories are created, not written, so that only a
                     # source that is a directory may name one.
-                    existing.append(rpath)
+                    errors[rpath] = "Cannot get a file to an existing local directory."
                     continue
                 resolved = os.path.normcase(os.path.realpath(path))
                 key = ("path", resolved) if stat is None else ("file", stat.st_dev, stat.st_ino)
@@ -4066,14 +4069,7 @@ class S3FileSystem(AbstractFileSystem):
         shared = {key: rpaths for key, rpaths in sources.items() if len(rpaths) > 1}
         if shared.keys() & streams:
             raise ValueError("Cannot get several paths to the same destination.")
-        # The sources that must be directories, with the error that each one
-        # that is not raises: those of existing local directories, those of
-        # the local paths that other destinations lie below, walking up each
-        # path until a directory already walked, and those of a shared file or
-        # resolved local path.
-        errors: dict[str | S3Path, str] = dict.fromkeys(
-            existing, "Cannot get a file to an existing local directory."
-        )
+        # Walk up each local path until a directory already walked.
         walked: set[str] = set()
         for path in paths:
             child, parent = path, os.path.dirname(path)
@@ -4150,6 +4146,8 @@ class S3FileSystem(AbstractFileSystem):
         # cached listings as a lookup without parameters does.
         params = {**(file_kwargs.get("s3_additional_kwargs") or {}), **file_kwargs}
         try:
+            # Selected here, so that arguments of the file such as refresh
+            # are not taken for options of the lookup.
             info = self._info_entry(path, **self.core.authorization_params(params))
         except OSError:
             if raise_errors:
