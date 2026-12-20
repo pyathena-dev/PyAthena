@@ -367,7 +367,7 @@ cursor = connect(s3_staging_dir="s3://YOUR_S3_BUCKET/path/to/",
 cursor.execute("SELECT * FROM one_row", cache_expiration_time=3600)  # Use queries executed within 1 hour as cache.
 ```
 
-If `cache_size` is not specified, the value of `sys.maxsize` will be automatically set and all query results executed up to one hour ago will be checked.
+If `cache_size` is not specified, the search has no limit on the number of executions: it reads the executions from the latest and stops at the first succeeded execution that completed before the expiration time, whatever its statement.
 Therefore, it is recommended to specify `cache_expiration_time` together with `cache_size` like the following.
 
 ```python
@@ -378,10 +378,12 @@ cursor = connect(s3_staging_dir="s3://YOUR_S3_BUCKET/path/to/",
 cursor.execute("SELECT * FROM one_row", cache_size=100, cache_expiration_time=3600)  # Use the last 100 queries within 1 hour as cache.
 ```
 
-Results will only be re-used from a succeeded DML query (the assumption being that you always want to re-run queries like `CREATE TABLE` and `DROP TABLE`)
+Results will only be re-used from a succeeded `SELECT` query, including `WITH ... SELECT` and `VALUES`,
 whose query string (with `pyformat` parameters substituted) matches *exactly*, and that ran with the same schema and catalog as the cursor.
+A `SELECT` query is an execution whose `SubstatementType` Athena reports as `SELECT`.
+Every other statement, such as `EXPLAIN`, `INSERT INTO`, `UNLOAD`, and `CREATE TABLE AS SELECT`, runs each time.
 The cache is not used for a `qmark` query with parameters.
-With `unload=True` on the pandas, Arrow, and Polars cursors, a query that is wrapped in `UNLOAD` is written to a new location each time, so the cache never matches it.
+With `unload=True` on the pandas, Arrow, and Polars cursors, a query that is wrapped in `UNLOAD` is never reused.
 
 The S3 staging directory is not checked, so it's possible that the location of the results is not in your provided `s3_staging_dir`.
 

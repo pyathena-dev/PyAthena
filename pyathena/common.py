@@ -51,6 +51,10 @@ _T = TypeVar("_T")
 # interrupted by signals (Windows before Python 3.14).
 _INTERRUPT_CHECK_INTERVAL = 0.1
 
+# The SubstatementType of the executions whose results the client-side cache
+# reuses; Athena reports it for SELECT, WITH ... SELECT, and VALUES.
+_REUSABLE_SUBSTATEMENT_TYPE = "SELECT"
+
 OnPollCallback = Callable[[AthenaQueryExecution | AthenaCalculationExecutionStatus], None]
 """Type of the optional ``on_poll`` callback.
 
@@ -1186,10 +1190,12 @@ class BaseCursor(metaclass=ABCMeta):
     ) -> tuple[str | None, bool]:
         """Find the latest reusable execution of a query in one page. No I/O.
 
-        Reusable executions are succeeded DML queries with the same query
-        string, schema, and catalog (case-insensitive). Executions are checked
-        from the latest completion; the check stops at the first one completed
-        before ``expiration_time``.
+        Reusable executions are succeeded executions whose ``SubstatementType``
+        is ``SELECT`` (Athena reports ``WITH ... SELECT`` and ``VALUES`` so too)
+        with the same query string, schema, and catalog (case-insensitive).
+        Succeeded executions are checked from the latest completion; the check
+        stops at the first one completed before ``expiration_time``, whatever
+        its type.
 
         Args:
             query: The query string.
@@ -1202,12 +1208,7 @@ class BaseCursor(metaclass=ABCMeta):
             expired execution.
         """
         for execution in sorted(
-            (
-                e
-                for e in query_executions
-                if e.state == AthenaQueryExecution.STATE_SUCCEEDED
-                and e.statement_type == AthenaQueryExecution.STATEMENT_TYPE_DML
-            ),
+            (e for e in query_executions if e.state == AthenaQueryExecution.STATE_SUCCEEDED),
             # https://github.com/python/mypy/issues/9656
             key=lambda e: e.completion_date_time,  # type: ignore[arg-type, return-value]
             reverse=True,
@@ -1219,7 +1220,8 @@ class BaseCursor(metaclass=ABCMeta):
             ):
                 return None, True
             if (
-                execution.query == query
+                execution.substatement_type == _REUSABLE_SUBSTATEMENT_TYPE
+                and execution.query == query
                 and execution.database == self._schema_name
                 and (execution.catalog or "").lower() == (self._catalog_name or "").lower()
             ):
