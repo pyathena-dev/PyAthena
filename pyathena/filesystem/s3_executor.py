@@ -10,7 +10,9 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import contextvars
+import inspect
 import os
 import sys
 import threading
@@ -20,10 +22,11 @@ import weakref
 from abc import ABCMeta, abstractmethod
 from collections import deque
 from collections.abc import Callable, Iterable
-from concurrent.futures import CancelledError, Future, wait
+from concurrent.futures import CancelledError, Future
 from concurrent.futures.thread import ThreadPoolExecutor
 from dataclasses import dataclass
 from multiprocessing import cpu_count
+from types import FrameType, TracebackType
 from typing import Any, ClassVar, Generic, TypeVar, cast
 
 from pyathena.filesystem.s3_retry import retries_stopped, stop_retries_on
@@ -31,6 +34,12 @@ from pyathena.filesystem.util import override
 
 T = TypeVar("T")
 ItemT = TypeVar("ItemT")
+
+# The code flags of the functions whose frames can be suspended.
+_SUSPENDABLE = inspect.CO_GENERATOR | inspect.CO_COROUTINE | inspect.CO_ASYNC_GENERATOR
+# Whether frame.clear() closes the generator or coroutine of a suspended frame,
+# which Python 3.13 and later refuse to clear instead.
+_CLEAR_CLOSES_SUSPENDED = sys.version_info < (3, 13)
 
 
 class _S3WorkItem(Generic[T]):
@@ -108,12 +117,45 @@ class _S3WorkItem(Generic[T]):
         try:
             result = cast(Callable[..., T], self._fn)(*self._args, **self._kwargs)
         except BaseException as e:
-            # The frames below this one hold the arguments. clear_frames()
-            # skips this frame, which is still executing.
-            traceback.clear_frames(e.__traceback__)
+            # The frames below this one hold the arguments. This frame is
+            # passed, not kept by a variable, which would make it refer to
+            # itself.
+            self._clear_frames(e.__traceback__, inspect.currentframe())
             self._take().set_exception(e)
         else:
             self._take().set_result(result)
+
+    @staticmethod
+    def _clear_frames(tb: TracebackType | None, caller: FrameType | None) -> None:
+        """Clear the frames of the traceback of the error of the callable, which hold its arguments.
+
+        As :func:`traceback.clear_frames`, which skips the frames that are
+        executing, such as that of :meth:`run`. An error that another thread
+        raises too, such as the error of a failed upstream future that the
+        items of a map also retrieve, has one traceback with the frames of
+        both threads, including that of :meth:`S3Executor.map_async` that
+        handles the error, which can be suspended by the time it would be
+        cleared. Python 3.13 and later refuse to clear a suspended frame, but
+        Python 3.11 and 3.12 close its generator or coroutine, so there the
+        frame of a generator or coroutine is cleared only if it reaches the
+        caller through ``f_back``: a frame that the callable ran, which has
+        ended. A finished generator frame has no ``f_back`` on Python 3.11, so
+        there it keeps its local variables.
+
+        Args:
+            tb: The traceback of the error of the callable.
+            caller: The frame of :meth:`run`.
+        """
+        while tb is not None:
+            frame, tb = tb.tb_frame, tb.tb_next
+            if _CLEAR_CLOSES_SUSPENDED and frame.f_code.co_flags & _SUSPENDABLE:
+                back = frame.f_back
+                while back is not None and back is not caller:
+                    back = back.f_back
+                if back is None:
+                    continue
+            with contextlib.suppress(RuntimeError):
+                frame.clear()
 
     def settle(self, submitted: Future[Any]) -> None:
         """Resolve the future if the executor dropped the callable before it ran.
@@ -305,7 +347,7 @@ class _S3Batch(Generic[ItemT, T]):
             # Before the wait, so that a batch that has ended returns its
             # results whenever the scopes stop.
             self._watch_scopes()
-            wait([self._ended], timeout=1.0)
+            self._wait_for(self._ended)
         if self._stopped():
             # GH-1613: a call records its failure before its thread clears the
             # frames of the traceback of the error (_S3WorkItem.run). Raised
@@ -400,14 +442,11 @@ class _S3Batch(Generic[ItemT, T]):
         The futures stay with the batch until it is released, so that a
         drain after one that an interrupt stopped waits for the calls again.
         The states are also checked every second, since an interrupt of a
-        cancellation can skip the notification that ``wait()`` relies on.
+        cancellation can skip its notification.
         """
         self._stop()
-        while not all(future.done() for future in self.futures):
-            # Only the futures that have not ended: wait() counts a cancelled
-            # future as done once an executor marks it as notified, which none
-            # does for a call that the executor rejected.
-            wait([future for future in self.futures if not future.done()], timeout=1.0)
+        while (pending := next((f for f in self.futures if not f.done()), None)) is not None:
+            self._wait_for(pending)
 
     async def drain_async(self) -> None:
         """Stop the batch, cancel the calls that have not started, and await the others.
@@ -441,6 +480,9 @@ class _S3Batch(Generic[ItemT, T]):
             if (propagating := sys.exception()) is not None and propagating is not error:
                 traceback.clear_frames(propagating.__traceback__)
         finally:
+            # Also if a further interrupt stopped the drain, so that the calls
+            # that it did not wait for can still end.
+            self._release_conditions()
             # Also if a further interrupt stopped the drain before its stop.
             self.stop.set()
             self.clear()
@@ -457,16 +499,61 @@ class _S3Batch(Generic[ItemT, T]):
         self.futures.clear()
         self._raised = None
 
+    @staticmethod
+    def _wait_for(future: Future[Any]) -> None:
+        """Wait up to a second for a future to end.
+
+        Unlike ``concurrent.futures.wait()``, which acquires the conditions
+        of all its futures at once and installs a waiter in each for the
+        wait, the wait holds at most the condition of this future, which
+        :meth:`_release_conditions` releases if an interrupt leaves it
+        acquired. It waits on that condition, as ``Future.exception()`` does,
+        without taking an error raised during the wait, such as a
+        ``TimeoutError`` of a signal handler, for the end of its timeout.
+
+        Args:
+            future: The future.
+        """
+        condition = future._condition
+        with condition:
+            if not future.done():
+                condition.wait(1.0)
+
+    def _release_conditions(self) -> None:
+        """Release the conditions of the futures that an interrupt left acquired by this thread.
+
+        A future locks its state through ``threading.Condition.__enter__``, a
+        Python function, so an interrupt raised after it has acquired the
+        lock skips ``__exit__``, and a thread that then sets the future, or
+        ends the wait of the batch, waits for the lock forever (GH-1656). The
+        thread that waits for the batch holds no such condition where this is
+        called, so any that it owns was left by an interrupt. The lock of the
+        condition of a future is an ``RLock``, whose ``release()`` raises
+        ``RuntimeError`` in a thread that does not own it.
+        """
+        futures: list[Future[Any]] = [self._ended, *self.futures]
+        for future in futures:
+            with contextlib.suppress(RuntimeError):
+                while True:
+                    future._condition.release()
+
     def _stop(self) -> None:
         """Stop the batch and cancel the calls that have not started.
 
         The stop is set first, so that a further interrupt during the
         cancellation still stops the retries of the running calls; a thread
         that the cancellation frees finds the stop before it starts a call.
+        The conditions of the futures that an interrupt left acquired are
+        released (see :meth:`_release_conditions`) before the cancellations,
+        which take the lock of the batch that a thread waiting for such a
+        condition can hold, and after them, since their callbacks record an
+        interrupt instead of raising it.
         """
         self.stop.set()
+        self._release_conditions()
         for future in self.futures:
             future.cancel()
+        self._release_conditions()
 
     def _ended_or_settled(self) -> bool:
         """Return whether the wait of the waiting thread can end.
@@ -814,7 +901,8 @@ class S3Executor(metaclass=ABCMeta):
 
         The arguments of a failed callable, such as the body of a part, are
         freed when it fails: its error keeps the frames that it was raised
-        from, without their local variables. The errors that it was raised
+        from, without their local variables, apart from those of finished
+        generators on Python 3.11. The errors that it was raised
         from keep theirs; :meth:`S3Core.call()
         <pyathena.filesystem.s3_core.S3Core.call>` clears those of the
         ``ClientError`` of a request.
@@ -857,7 +945,12 @@ class S3Executor(metaclass=ABCMeta):
         the same, and is raised once the running calls have ended, also after
         a failure has stopped the batch, with that failure as its context
         unless it has one. A further interrupt stops that wait; the running
-        calls then end in the executor.
+        calls then end in the executor. An interrupt raised right after the
+        standard library has acquired one of its locks leaves that lock
+        acquired; the map releases those of the conditions of its futures,
+        but another one, such as that of the stop of the batch or of the
+        executor that the calls are submitted to, can then keep the map or
+        the executor waiting forever.
 
         A thread of a scope's pool that maps on that scope runs the calls
         itself. A thread of a bare :class:`S3ThreadPool` that maps on that

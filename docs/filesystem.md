@@ -357,7 +357,9 @@ until the request pool is idle. These guarantees hold for one interrupt at a tim
 an error runs, the call still does not wait forever, but the cleanup may stop early:
 the data of finished requests can stay referenced until the garbage collector frees it,
 and a multipart upload can be left incomplete. `clear_multipart_uploads` removes such
-uploads.
+uploads. An interrupt that arrives right after Python's standard library has acquired one
+of its own locks, such as while a request is submitted to the request pool, can leave that
+lock held, and the operation or the shutdown of the request pool can then wait forever.
 
 A file returned by `open` whose write, flush, or commit has failed, also in the final
 flush of `close()`, or which has been discarded, cannot be committed: its `commit()`
