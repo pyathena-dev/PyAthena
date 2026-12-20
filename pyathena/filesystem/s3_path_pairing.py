@@ -112,13 +112,14 @@ class S3PathPairing:
                 and not S3Path.is_glob(self.path1)
                 and not self.ends_with_separator(self.path1)
             )
-        ) and self._destination_may_be_directory
+        ) and self._is_destination_without_separator
 
     @property
-    def _destination_may_be_directory(self) -> bool:
-        """Whether ``path2`` is a single path that may be a directory without ending with a slash.
+    def _is_destination_without_separator(self) -> bool:
+        """Whether ``path2`` is a single path that does not end with a slash.
 
-        True for an ``S3Path`` or a string that does not end with a slash.
+        True for an ``S3Path`` or a string that does not end with a slash,
+        which may name a directory.
         """
         return isinstance(self.path2, S3Path) or (
             isinstance(self.path2, str) and not trailing_sep(self.path2)
@@ -142,7 +143,7 @@ class S3PathPairing:
             ``destination_is_dir``.
         """
         return self.looks_up_destination or (
-            self._destination_may_be_directory and self._contents_index(sources) is not None
+            self._is_destination_without_separator and self._contents_index(sources) is not None
         )
 
     def copy_pairs(
