@@ -1580,6 +1580,43 @@ class TestAioS3FileSystem:
 
     @pytest.mark.parametrize("run", ["sync", "async"])
     @pytest.mark.parametrize(
+        ("sources", "destinations", "uploaded"),
+        [
+            pytest.param(["a"], ["s3://bucket/dir/"], {"dir/"}, id="slash"),
+            pytest.param(["a"], ["s3://bucket//"], {"/"}, id="root-key"),
+            # Two keys, which were the same destination.
+            pytest.param(["a", "b"], ["s3://bucket/d", "s3://bucket/d/"], {"d", "d/"}, id="pair"),
+            # A source that is expanded is paired as in fsspec, which strips
+            # the destinations.
+            pytest.param("a*", ["s3://bucket/dir/"], {"dir"}, id="expanded"),
+        ],
+    )
+    @pytest.mark.asyncio
+    async def test_put_paired_destinations_key_as_written(
+        self, tmp_path, run, sources, destinations, uploaded
+    ):
+        # GH-1647: put() with lists of both local files and destinations
+        # writes each destination at its key as written, as put_file() and
+        # paired copy() and mv() do. It wrote the key without the trailing
+        # slashes.
+        fs = AioS3FileSystem(
+            key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
+        )
+        store, _ = serve_s3_keys(fs._sync_fs, set())
+        (tmp_path / "a").write_bytes(b"a")
+        (tmp_path / "b").write_bytes(b"b")
+        if isinstance(sources, list):
+            lpath = [str(tmp_path / name) for name in sources]
+        else:
+            lpath = f"{tmp_path}/{sources}"
+        if run == "sync":
+            fs._sync_fs.put(lpath, destinations)
+        else:
+            await await_bounded(fs._put(lpath, destinations))
+        assert store == uploaded
+
+    @pytest.mark.parametrize("run", ["sync", "async"])
+    @pytest.mark.parametrize(
         ("destination", "match", "uploaded"),
         [
             pytest.param("https://bad/key", "Invalid S3 path", set(), id="not-s3"),
