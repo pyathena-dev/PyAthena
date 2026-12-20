@@ -485,6 +485,18 @@ class TestCursor:
                 cursor._find_previous_query_id(query, None, cache_size=100, engine=ENGINE_VERSION_3)
                 == f"query_id_{ATHENA_ENGINE_VERSION_3}"
             )
+        # An execution on Athena DuckDB is a hit for a query on Athena DuckDB only.
+        with patch.object(
+            Cursor, "_list_query_executions", return_value=(None, [execution(ATHENA_DUCKDB)])
+        ):
+            assert (
+                cursor._find_previous_query_id(query, None, cache_size=100, engine=ENGINE_DUCKDB)
+                == f"query_id_{ATHENA_DUCKDB}"
+            )
+            assert (
+                cursor._find_previous_query_id(query, None, cache_size=100, engine=ENGINE_VERSION_3)
+                is None
+            )
         # Nor is an execution that does not report its engine.
         with patch.object(Cursor, "_list_query_executions", return_value=(None, [execution(None)])):
             assert (
@@ -2328,6 +2340,27 @@ class TestCursorAthenaDuckDB:
             base = work_group["Configuration"]["ResultConfiguration"]["OutputLocation"]
             assert cursor.output_location.startswith(base.rstrip("/") + "/")
             assert len(cursor.fetchall()) == 1
+
+    @pytest.mark.parametrize(
+        "work_group",
+        [
+            pytest.param(ENV.duckdb_work_group, id="managed", marks=requires_duckdb),
+            pytest.param(ENV.duckdb_s3_work_group, id="s3", marks=requires_duckdb_s3),
+        ],
+    )
+    def test_cache_size(self, work_group):
+        """GH-1625: Athena reports a SELECT on Athena DuckDB as one, so it is reused."""
+        token = uuid.uuid4().hex
+        query = f"SELECT 1 AS a, '{token}' AS b"
+        with _duckdb_cursor(work_group) as cursor:
+            cursor.execute(query)
+            first_query_id = cursor.query_id
+            assert cursor.fetchall() == [(1, token)]
+
+            cursor.execute(query, cache_size=100)
+
+            assert cursor.query_id == first_query_id
+            assert cursor.fetchall() == [(1, token)]
 
     @requires_duckdb
     def test_execute_pyformat_parameters(self):

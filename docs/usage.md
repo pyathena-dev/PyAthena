@@ -517,7 +517,7 @@ cursor.execute("SELECT * FROM one_row", cache_size=100, cache_expiration_time=36
 Results will only be re-used from a succeeded DML query (the assumption being that you always want to re-run queries like `CREATE TABLE` and `DROP TABLE`)
 whose query string (with `pyformat` parameters substituted) matches *exactly*, and that ran with the same schema and catalog as the cursor, where a query whose execution context names no catalog ran in `AwsDataCatalog`.
 The earlier execution must also have run on the engine of the query, as its `EffectiveEngineVersion` reports.
-Athena DuckDB does not report the `StatementType` of its queries, so the cache never reuses them ({ref}`duckdb-limitations`).
+Queries on Athena DuckDB are reused by the same rule.
 The cache is not used for a `qmark` query with parameters.
 With `unload=True` on the pandas, Arrow, and Polars cursors, a query that is wrapped in `UNLOAD` is written to a new location each time, so the cache never matches it.
 

@@ -61,7 +61,6 @@ Reflection on Athena engine version 3 now recognizes the column types `time`, `u
 
 `cache_size` and `cache_expiration_time` now reuse an earlier execution only when its `EffectiveEngineVersion` equals the engine of the query.
 An execution that an `engine_version` override ran on another engine is no longer reused, and neither is one that does not report its engine.
-Queries on Athena DuckDB are not reused at all ({ref}`duckdb-limitations`).
 
 (upgrading-formatter)=
 
