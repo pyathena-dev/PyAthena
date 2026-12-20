@@ -50,7 +50,7 @@ from pyathena.filesystem.s3_object import (
 )
 from pyathena.filesystem.s3_path import S3Path
 from pyathena.filesystem.s3_retry import raise_if_stopped, retries_stopped
-from pyathena.filesystem.s3_writer import S3MultipartStateError, _S3WriteSession
+from pyathena.filesystem.s3_writer import S3MultipartStateError, _S3WriteSession, _S3WriteState
 from pyathena.fs import s3_filesystem
 from pyathena.util import RetryConfig, stop_retries_on
 from tests import ENV
@@ -5193,6 +5193,167 @@ class TestAioS3StreamedFile:
         assert results[0] is results[1]
         assert isinstance(results[0], PermissionError)
         assert f.closed
+
+    @pytest.mark.parametrize("owner", ["close", "flush"])
+    @pytest.mark.asyncio
+    async def test_close_raises_failed_commit_of_cancelled_owner(self, fs, owner):
+        # GH-1692: a close while another task's close or flush(force=True)
+        # commits raises the error of that commit, also when that task is
+        # cancelled while the commit runs. It returned as if the data had been
+        # committed.
+        committing, release = threading.Event(), threading.Event()
+
+        def put_object(*args, **kwargs):
+            committing.set()
+            release.wait(EVENT_TIMEOUT)
+            raise PermissionError("Access Denied")
+
+        fs.core.put_object = mock.MagicMock(side_effect=put_object)
+        f = await fs.open_async("s3://bucket/key", "wb")
+        await f.write(b"abc")
+        first = asyncio.ensure_future(f.close() if owner == "close" else f.flush(force=True))
+        try:
+            assert await asyncio.to_thread(committing.wait, EVENT_TIMEOUT)
+            close = asyncio.ensure_future(f.close())
+            await asyncio.sleep(0.1)
+            first.cancel()
+            await asyncio.sleep(0.1)
+            assert not close.done()
+            release.set()
+            with pytest.raises(asyncio.CancelledError):
+                await await_bounded(first)
+            with pytest.raises(PermissionError, match="Access Denied"):
+                await await_bounded(close)
+        finally:
+            release.set()
+        assert f.closed
+        fs.core.put_object.assert_called_once()
+
+    @pytest.mark.asyncio
+    async def test_close_raises_failed_part_of_owner_cancelled_during_abort(self, fs):
+        # GH-1692: a close while another task's close aborts the upload after
+        # a part failed raises that failure, also when that task is cancelled
+        # during the abort. It returned as if the data had been committed.
+        block_size = S3Core.MULTIPART_UPLOAD_MIN_PART_SIZE
+        aborting, release = threading.Event(), threading.Event()
+
+        def abort_multipart_upload(*args, **kwargs):
+            aborting.set()
+            release.wait(EVENT_TIMEOUT)
+
+        fs.core.upload_part = mock.MagicMock(side_effect=PermissionError("Access Denied"))
+        fs.core.abort_multipart_upload = mock.MagicMock(side_effect=abort_multipart_upload)
+        f = await fs.open_async("s3://bucket/key", "wb", block_size=block_size, max_workers=1)
+        await f.write(b"a" * block_size)
+        # Resolves once the part has failed, with max_workers=1.
+        await await_bounded(asyncio.wrap_future(f._session.ready()))
+        first = asyncio.ensure_future(f.close())
+        try:
+            assert await asyncio.to_thread(aborting.wait, EVENT_TIMEOUT)
+            close = asyncio.ensure_future(f.close())
+            await asyncio.sleep(0.1)
+            first.cancel()
+            await asyncio.sleep(0.1)
+            assert not close.done()
+            release.set()
+            with pytest.raises(asyncio.CancelledError):
+                await await_bounded(first)
+            with pytest.raises(PermissionError, match="Access Denied"):
+                await await_bounded(close)
+        finally:
+            release.set()
+        assert f.closed
+        fs.core.abort_multipart_upload.assert_called_once()
+        fs.core.complete_multipart_upload.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_close_raises_failed_part_of_owner_cancelled_before_raising_it(self, fs):
+        # GH-1692: a close while another task's close waits to submit a part
+        # raises the failure of an earlier part, also when that task is
+        # cancelled after the part failed and before a step raised the
+        # failure. It returned as if the data had been committed.
+        block_size = S3Core.MULTIPART_UPLOAD_MIN_PART_SIZE
+        started, release = threading.Event(), threading.Event()
+
+        def upload_part(**kwargs):
+            started.set()
+            release.wait(EVENT_TIMEOUT)
+            raise PermissionError("Access Denied")
+
+        fs.core.upload_part = mock.MagicMock(side_effect=upload_part)
+        f = await fs.open_async("s3://bucket/key", "wb", block_size=block_size, max_workers=1)
+        await f.write(b"a" * block_size)
+        await f.write(b"a")
+        # Waits for part 1 before it submits the last byte.
+        first = asyncio.ensure_future(f.close())
+        try:
+            assert await asyncio.to_thread(started.wait, EVENT_TIMEOUT)
+            close = asyncio.ensure_future(f.close())
+            await asyncio.sleep(0.1)
+            release.set()
+            # Blocks the event loop, so that the first close cannot resume and
+            # raise the failure before it is cancelled.
+            deadline = time.monotonic() + EVENT_TIMEOUT
+            while f._session.state is not _S3WriteState.FAILED:
+                assert time.monotonic() < deadline
+                time.sleep(0.01)
+            first.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await await_bounded(first)
+            with pytest.raises(PermissionError, match="Access Denied"):
+                await await_bounded(close)
+        finally:
+            release.set()
+        assert f.closed
+        fs.core.abort_multipart_upload.assert_called_once()
+        fs.core.complete_multipart_upload.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_cancelled_final_flush_leaves_part_failure_to_its_commit(self, fs):
+        # GH-1692: a final flush cancelled while its commit waits to run, with
+        # no close waiting for it, leaves the failure of a part to the commit,
+        # which raises it and evicts the missing bucket. The cancelled flush
+        # took the failure, so that the commit raised S3MultipartStateError, which
+        # evicted nothing.
+        block_size = S3Core.MULTIPART_UPLOAD_MIN_PART_SIZE
+        uploading, release_part = threading.Event(), threading.Event()
+        committing, release_commit = threading.Event(), threading.Event()
+        # Released by the test, not by the timeout of a stalled event loop.
+        released = []
+
+        def upload_part(**kwargs):
+            uploading.set()
+            released.append(release_part.wait(EVENT_TIMEOUT))
+            raise s3_client_error("NoSuchBucket", 404, bucket_name="bucket")
+
+        fs.core.upload_part = mock.MagicMock(side_effect=upload_part)
+        self._cache_file(fs, "other")
+        f = await fs.open_async("s3://bucket/key", "wb", block_size=block_size, max_workers=1)
+        complete_upload = f._complete_upload
+
+        def held_complete_upload(buffer):
+            committing.set()
+            released.append(release_commit.wait(EVENT_TIMEOUT))
+            complete_upload(buffer)
+
+        f._complete_upload = held_complete_upload
+        await f.write(b"a" * block_size)
+        assert await asyncio.to_thread(uploading.wait, EVENT_TIMEOUT)
+        flush = asyncio.ensure_future(f.flush(force=True))
+        try:
+            assert await asyncio.to_thread(committing.wait, EVENT_TIMEOUT)
+            release_part.set()
+            await wait_until(lambda: f._session._failure_summary is not None)
+            flush.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await await_bounded(flush)
+            release_commit.set()
+            await await_bounded(f.close())
+        finally:
+            release_part.set()
+            release_commit.set()
+        assert released == [True, True]
+        assert fs._sync_fs._listing_cache.get_lookup(S3Path("bucket", "other"), {}) is None
 
     @pytest.mark.parametrize("exit_", ["during the abort", "afterwards"])
     @pytest.mark.asyncio

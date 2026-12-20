@@ -2682,6 +2682,11 @@ class AioS3StreamedFile(AbstractAsyncStreamedFile):
         self._closing: asyncio.Future[Exception | None] | None = None
         # The task of the close in progress.
         self._closing_task: asyncio.Task[Any] | None = None
+        # The failure of the write that a cancellation of the owner of the
+        # close in progress masks: that of a step whose cleanup the
+        # cancellation interrupted, or of a request that no step raised; see
+        # _close_without_commit_after.
+        self._masked_failure: Exception | None = None
         self.max_workers = max_workers
         # The process that opened the file; a forked child rejects it.
         self._pid = os.getpid()
@@ -3011,12 +3016,17 @@ class AioS3StreamedFile(AbstractAsyncStreamedFile):
         exit of an ``async with`` block with an exception, runs. A close or a
         close without commit that another task starts meanwhile waits for it
         to end, also if its task is cancelled, which it raises afterwards; a
-        final flush raises ``ValueError``. A close that waits raises the error of the one that
-        it waited for, if any, unless its task was cancelled, and the file is
-        closed when it returns, also after a final flush, which then closes
-        the file before it ends. An exit with an exception that waits begins
-        the abort of the write first, unless its commit has been submitted,
-        and raises its own exception. A close after a close has ended
+        final flush raises ``ValueError``. A close that waits raises the error
+        of the one that it waited for, if any, unless its task was cancelled;
+        if the task of a close or a final flush that it waited for was
+        cancelled, it raises the failure of the write that the cancellation
+        masked, such as that of the commit or of a part, or an
+        ``S3MultipartStateError`` that describes a failed part, and returns if the
+        write had not failed, also when the write was not committed.
+        The file is closed when a close that waits returns, also after a final
+        flush, which then closes the file before it ends. An exit with an
+        exception that waits begins the abort of the write first, unless its
+        commit has been submitted, and raises its own exception. A close after a close has ended
         returns. In a forked child process, a file that the parent opened is
         only marked closed, without committing or aborting anything.
         """
@@ -3061,7 +3071,10 @@ class AioS3StreamedFile(AbstractAsyncStreamedFile):
         once the owner has ended, instead of the error of the owner, as
         :meth:`_drain` does. A close raises the error of the owner; a close
         without commit does not, as its caller raises its own. A cancellation
-        of the owner is not passed to those that wait for it. The owner
+        of the owner is not passed to those that wait for it; when the owner
+        commits the write, a close that waits raises the failure of the write
+        that the cancellation masked instead, if any (see
+        :meth:`_failure_masked_by_cancellation`). The owner
         itself, such as a final flush that fails and closes the file without
         committing it, runs ``close`` without waiting for itself.
 
@@ -3072,7 +3085,8 @@ class AioS3StreamedFile(AbstractAsyncStreamedFile):
 
         Raises:
             Exception: The error of the owner, also in the closes that waited
-                for it.
+                for it; in those, also the failure of the write that a
+                cancellation of the owner masked.
         """
         if self._inherited():
             # The close of the parent, if any, is not this process's.
@@ -3128,12 +3142,39 @@ class AioS3StreamedFile(AbstractAsyncStreamedFile):
             except Exception as e:
                 error = e
                 raise
+            except asyncio.CancelledError:
+                if close != self._discard_and_drain:
+                    error = self._failure_masked_by_cancellation()
+                raise
         finally:
             closing.set_result(error)
             # Not kept with the error once the waiting closes have it, by the
             # file or by this frame, which the traceback of the error keeps.
             self._closing = self._closing_task = None
+            self._masked_failure = None
             del closing, error, cancelled
+
+    def _failure_masked_by_cancellation(self) -> Exception | None:
+        """Return the failure of the write that a cancellation of the final phase's owner masks.
+
+        For an owner that commits the write, a close or a final flush: it
+        raises its cancellation instead, and the closes that wait for it
+        raise this failure (see :meth:`_close_once`). Once the commit has
+        been submitted, it is the failure of the commit, which owns the
+        outcome of the write, once the commit has ended, and none while the
+        commit runs, as for a final flush that no close waits for.
+        Otherwise it is the failure that the cleanup of the step that the
+        cancellation stopped kept (see :meth:`_close_without_commit_after`).
+
+        Returns:
+            The failure, or None if the write has not failed.
+        """
+        commit = self._commit_future
+        if commit is not None and self._commit_submitted():
+            # The session's failure is left to a commit that still runs.
+            failure = commit.exception() if commit.done() else None
+            return failure if isinstance(failure, Exception) else None
+        return self._masked_failure
 
     async def _drain(self, cancelled: asyncio.CancelledError | None = None) -> None:
         """Wait, without blocking the event loop, for the requests, commit, and abort of the file.
@@ -3196,7 +3237,17 @@ class AioS3StreamedFile(AbstractAsyncStreamedFile):
         A cancellation of the cleanup while ``error`` is itself a
         cancellation raises ``error``, so that the first cancellation, with
         its message, reaches the caller; otherwise the caller re-raises
-        ``error``.
+        ``error``. A cancellation of the cleanup while ``error`` is another
+        error raises the cancellation.
+
+        In the owner of the final phase, it keeps the failure that the
+        cancellation masks for the closes that wait for it (see
+        :meth:`_failure_masked_by_cancellation`): ``error`` if the cleanup
+        is cancelled, or, if ``error`` is a cancellation, the failure of a
+        request of the write that no step raised, which the discard would
+        drop. That is the failure itself if it has not been raised yet, and
+        otherwise an :class:`~pyathena.filesystem.s3_writer.S3MultipartStateError`
+        that describes it.
 
         Args:
             error: The error that stopped the step.
@@ -3205,11 +3256,29 @@ class AioS3StreamedFile(AbstractAsyncStreamedFile):
             asyncio.CancelledError: ``error``, or a cancellation of the
                 cleanup while ``error`` is another error.
         """
+        # Only a step of the owner, whose phase publishes it; the phase of a
+        # close without commit that this call starts ends within it.
+        owner = self._closing_task is asyncio.current_task()
+        session = self._session
+        if (
+            owner
+            and isinstance(error, asyncio.CancelledError)
+            and session is not None
+            and session.state is _S3WriteState.FAILED
+        ):
+            try:
+                # Raises the recorded failure, as a write does.
+                with self.fs._evicting_stale(S3Path(self.bucket, self.key)):
+                    session.check()
+            except Exception as e:
+                self._masked_failure = e
         try:
             await self._close_without_commit()
         except asyncio.CancelledError:
             if isinstance(error, asyncio.CancelledError):
                 raise error from None
+            if owner and isinstance(error, Exception):
+                self._masked_failure = error
             raise
 
     async def _discard_and_drain(self) -> None:
