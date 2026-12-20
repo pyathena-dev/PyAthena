@@ -78,7 +78,11 @@ def _connection(connection_class=Connection, **kwargs):
 
 
 def _responses(
-    output_location, query="SELECT 1", engine_version=ATHENA_ENGINE_VERSION_3, described=True
+    output_location,
+    query="SELECT 1",
+    engine_version=ATHENA_ENGINE_VERSION_3,
+    described=True,
+    statement_types=("DML", "SELECT"),
 ):
     """Build the responses of a query that succeeds with one integer column ``a`` = 1.
 
@@ -89,12 +93,20 @@ def _responses(
         engine_version: The engine that ran the query.
         described: Whether ``GetQueryResults`` describes the column; without it, the
             metadata has no columns and no rows, as for a statement without rows.
+        statement_types: The ``StatementType`` and ``SubstatementType`` of the query.
 
     Returns:
         The response to each operation name. ``GetQueryResults`` returns the column
         labels and the row, and the result file on S3 is empty.
     """
-    query_execution = succeeded_query_execution_data("query-id", query, datetime.now(UTC))
+    statement_type, substatement_type = statement_types
+    query_execution = succeeded_query_execution_data(
+        "query-id",
+        query,
+        datetime.now(UTC),
+        statement_type=statement_type,
+        substatement_type=substatement_type,
+    )
     query_execution["EngineVersion"] = {"EffectiveEngineVersion": engine_version}
     if output_location:
         query_execution["ResultConfiguration"] = {"OutputLocation": output_location}
@@ -169,6 +181,7 @@ def _answered(
     stream_data=None,
     stream_errors=(),
     described=True,
+    statement_types=("DML", "SELECT"),
 ):
     """Answer the Athena and S3 requests of a connection without AWS, and record them.
 
@@ -183,12 +196,13 @@ def _answered(
             turn, or None for a response; the requests after them are answered.
         described: Whether ``GetQueryResults`` describes the column; see
             ``_responses()``.
+        statement_types: The ``StatementType`` and ``SubstatementType`` of the query.
 
     Yields:
         The operation name and parameters of each request, in order, with the bodies
         of the ``GetQueryResultStream`` responses in ``bodies``.
     """
-    responses = _responses(output_location, query, engine_version, described)
+    responses = _responses(output_location, query, engine_version, described, statement_types)
     requests = _Requests()
     data = _stream_data() if stream_data is None else stream_data
     errors = list(stream_errors)
@@ -285,7 +299,9 @@ def test_get_query_results_reads_ddl_result_with_txt_output(cursor_class):
     # The rows from GetQueryResults are read as CSV, not as the tab-separated .txt file.
     conn = _connection()
     cursor = conn.cursor(cursor_class)
-    with _answered(conn, _DDL_OUTPUT_LOCATION, "SHOW TABLES") as requests:
+    with _answered(
+        conn, _DDL_OUTPUT_LOCATION, "SHOW TABLES", statement_types=("UTILITY", "SHOW_TABLES")
+    ) as requests:
         cursor.execute("SHOW TABLES", result_fetcher="GetQueryResults")
         values = _fetched_values(cursor)
     assert _row_source(requests) == "GetQueryResults"
@@ -997,7 +1013,9 @@ def test_get_query_results_on_unload_cursor_for_unwrapped_query():
     # Only SELECT and WITH are wrapped in UNLOAD; other statements have GetQueryResults rows.
     conn = _connection()
     cursor = conn.cursor(ArrowCursor, unload=True)
-    with _answered(conn, _OUTPUT_LOCATION, "SHOW TABLES") as requests:
+    with _answered(
+        conn, _OUTPUT_LOCATION, "SHOW TABLES", statement_types=("UTILITY", "SHOW_TABLES")
+    ) as requests:
         cursor.execute("SHOW TABLES", result_fetcher="GetQueryResults")
         values = _fetched_values(cursor)
     assert _row_source(requests) == "GetQueryResults"
