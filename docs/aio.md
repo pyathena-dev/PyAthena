@@ -465,7 +465,10 @@ async with await fs.open_async("s3://my-bucket/data/file.bin", "rb") as f:
   the cancellation afterward; a final flush meanwhile raises `ValueError`, as a second
   final flush does. A close that waits raises the error of the one that it waited for,
   if any, unless the task was cancelled, and returns with the file closed, also after a
-  final flush.
+  final flush. If the task of a close or a final flush that it waited for was cancelled,
+  it raises the error of the write that the cancellation hid, such as that of a failed
+  commit or part, or an `S3MultipartStateError` that describes a failed part; if the write
+  had not failed, it returns, also when the write was not committed.
   Leaving the block with an exception meanwhile aborts the upload unless its commit
   has begun, and raises its own exception.
 - A close or a final flush while a write in another task uploads a part waits for that
