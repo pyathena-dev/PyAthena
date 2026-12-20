@@ -351,11 +351,11 @@ def hive_partition_value(value: str) -> str:
 class HivePartitionValue:
     """A query parameter that is a partition value of a partition spec of ``ALTER TABLE``.
 
-    A ``str`` parameter of an ``ALTER TABLE`` statement is written by
-    ``hive_string_literal()``, whose backslashes Athena stores and matches as
-    part of a partition value. Wrap a partition value in this class to have
-    ``DefaultParameterFormatter`` write it by ``hive_partition_value()``, as
-    Athena stores it:
+    A ``str`` parameter of a statement that Athena parses with Hive, such as
+    ``ALTER TABLE``, is written by ``hive_string_literal()``, whose backslashes
+    Athena stores and matches as part of a partition value. In such a
+    statement, ``DefaultParameterFormatter`` writes this class by
+    ``hive_partition_value()``, as Athena stores the value:
 
     .. code-block:: python
 

@@ -193,12 +193,17 @@ class TestDefaultParameterFormatter:
             operation, {"v": HOSTILE}
         )
 
-    @pytest.mark.parametrize("value", UNWRITABLE_PARTITION_VALUES)
-    def test_format_hive_partition_value_that_cannot_be_written(self, formatter, value):
+    @pytest.mark.parametrize(
+        ("operation", "value"),
+        [
+            *(("ALTER TABLE t ADD PARTITION (p = %(p)s)", v) for v in UNWRITABLE_PARTITION_VALUES),
+            # Athena may parse it as CREATE TABLE AS SELECT or as Hive DDL.
+            ("CREATE TABLE t AS SELECT %(p)s AS c", "a\\'b"),
+        ],
+    )
+    def test_format_hive_partition_value_that_cannot_be_written(self, formatter, operation, value):
         with pytest.raises(ProgrammingError):
-            formatter.format(
-                "ALTER TABLE t ADD PARTITION (p = %(p)s)", {"p": HivePartitionValue(value)}
-            )
+            formatter.format(operation, {"p": HivePartitionValue(value)})
 
     def test_format_none(self, formatter):
         expected = textwrap.dedent(

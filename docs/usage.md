@@ -303,7 +303,7 @@ A `CREATE TABLE` statement that contains the word `AS` may be either `CREATE TAB
 When Athena parses such a statement as Hive DDL, the statement fails for a value with a single quote, and a backslash in a value starts an escape sequence.
 
 Athena stores a partition value of `ALTER TABLE ... ADD PARTITION` as the text between its quotes, without reading a backslash as an escape, and `DROP PARTITION` and `PARTITION (...) SET LOCATION` match a partition by that text.
-So a `str` parameter with a single quote, a backslash, a carriage return, a newline, or a tab, which is escaped with a backslash, is stored with those backslashes, and it does not match the partition of the value itself, such as one that `to_sql` adds: `DROP IF EXISTS PARTITION` with it drops nothing and does not fail.
+So a `str` parameter with a single quote, a backslash, a carriage return, a newline, or a tab, which is escaped with a backslash, is stored with those backslashes, and it matches only a partition stored with the same backslashes, such as one that an earlier `str` parameter added, not the partition of the value itself, such as one that `to_sql` adds: `DROP IF EXISTS PARTITION` with it does not drop that partition and does not fail.
 Wrap a partition value in `HivePartitionValue` to write it as Athena stores it, with `hive_partition_value()`; the other string parameters of the statement, such as its `LOCATION`, stay escaped with a backslash.
 
 ```python
