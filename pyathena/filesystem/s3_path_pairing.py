@@ -9,6 +9,7 @@
 
 from __future__ import annotations
 
+import re
 from collections import Counter
 from collections.abc import Collection, Sequence
 from dataclasses import dataclass
@@ -310,7 +311,9 @@ class S3PathPairing:
             isinstance(path1, str) and not S3Path.is_glob(path1) and self.ends_with_separator(path1)
         ):
             return None
-        return S3Path.parse(S3Path.split_trailing_separators(path1)[0])
+        # Also without a protocol that fsspec chains with "::", such as
+        # "s3::bucket/src/", which S3Path.parse() does not read.
+        return S3Path.parse(re.sub(r"^s3a?::", "", S3Path.split_trailing_separators(path1)[0]))
 
     def _contents_index(self, sources: Sequence[str | S3Path]) -> int | None:
         """Return the index of the source naming the object of a ``path1`` ending with a separator.

@@ -2917,6 +2917,28 @@ class TestS3FileSystem:
         moved = set(copied) if operation == "mv" else set()
         assert store == (keys - moved) | set(copied.values())
 
+    @pytest.mark.parametrize(
+        ("keys", "kwargs", "copied"),
+        [
+            ({"src", "dir"}, {}, {"src": "dir/src"}),
+            ({"src/a", "src/b"}, {"recursive": True}, {"src/a": "dir/a", "src/b": "dir/b"}),
+        ],
+    )
+    @pytest.mark.parametrize("protocol", ["s3::", "s3a::"])
+    def test_copy_source_ending_with_slash_with_chained_protocol(
+        self, protocol, keys, kwargs, copied
+    ):
+        # GH-1655: a source that ends with a slash may start with a protocol
+        # that fsspec chains with "::", as the expansion reads it.
+        fs = S3FileSystem(
+            key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
+        )
+        store, requests = serve_s3_keys(fs, keys)
+
+        fs.copy(f"{protocol}bucket/src/", "s3://bucket/dir/", **kwargs)
+        assert [(s, d) for s, _, d in s3_copy_targets(requests)] == sorted(copied.items())
+        assert store == keys | set(copied.values())
+
     def test_get_source_ending_with_slash_into_directory(self, tmp_path):
         # GH-1655: get() downloads the object into the local directory by its
         # name, as copy() copies it; it was written at the path of the
