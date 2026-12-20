@@ -7743,6 +7743,25 @@ class TestS3FileSystem:
         written = sorted(p.relative_to(tmp_path).as_posix() for p in tmp_path.rglob("*"))
         assert written == sorted({"out", existing})
 
+    def test_get_missing_source_to_an_existing_directory(self, tmp_path):
+        # GH-1654: the check raises the error of a lookup that fails before
+        # any download, instead of taking the source for one that is not a
+        # directory.
+        fs = S3FileSystem(
+            key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
+        )
+        _, requests = serve_s3_keys(fs, {"k2"})
+        (tmp_path / "out").mkdir()
+
+        with pytest.raises(FileNotFoundError):
+            fs.get(
+                ["s3://bucket/k2", "s3://bucket/missing"],
+                [f"{tmp_path}/out/x", f"{tmp_path}/out"],
+                batch_size=1,
+            )
+        assert not [name for name, _ in requests if name == "get_object"]
+        assert not (tmp_path / "out" / "x").exists()
+
     def test_get_directories_to_existing_directories(self, tmp_path):
         # GH-1654: the check finds the sources of the existing local
         # directories of an earlier recursive get() to be directories, so the
