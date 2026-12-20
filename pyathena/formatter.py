@@ -351,12 +351,12 @@ def hive_partition_value(value: str) -> str:
 class HivePartitionValue:
     """A query parameter that is a partition value of a partition spec of ``ALTER TABLE``.
 
-    A ``str`` parameter of a Hive DDL statement, such as ``ALTER TABLE``, is
-    written by ``hive_string_literal()``, whose backslashes Athena stores and
-    matches as part of a partition value. In a statement whose ``str``
-    parameters ``DefaultParameterFormatter`` writes by
-    ``hive_string_literal()``, it writes this class by
-    ``hive_partition_value()``, as Athena stores the value:
+    A ``str`` parameter of an ``ALTER TABLE`` statement is written by
+    ``hive_string_literal()``, whose backslashes Athena stores and matches as
+    part of a partition value. In a statement whose ``str`` parameters
+    ``DefaultParameterFormatter`` writes by ``hive_string_literal()``, it
+    writes this class by ``hive_partition_value()``, as Athena stores the
+    value:
 
     .. code-block:: python
 
@@ -775,9 +775,10 @@ def _format_partition_value(
     """Format a ``HivePartitionValue`` parameter.
 
     The value is written by ``hive_partition_value()`` only in a statement
-    that Athena parses with Hive. In any other statement, the closing quote of
-    that literal could be escaped or doubled differently, so the value is
-    written by the escaper of the statement, as a ``str`` parameter is.
+    whose ``str`` parameters are written by ``hive_string_literal()``. In any
+    other statement, the closing quote of that literal could be escaped or
+    doubled differently, so the value is written by the escaper of the
+    statement, as a ``str`` parameter is.
 
     Args:
         formatter: The formatter in use.

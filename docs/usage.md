@@ -315,7 +315,7 @@ cursor.execute("ALTER TABLE t ADD PARTITION (p = %(p)s) LOCATION %(location)s",
 # ALTER TABLE t ADD PARTITION (p = "O'Brien") LOCATION 's3://YOUR_S3_BUCKET/t/p=O\'Brien/'
 ```
 
-In a Hive DDL statement, a partition value that `hive_partition_value()` cannot write raises `ProgrammingError`.
+In a Hive DDL statement other than a `CREATE TABLE` statement that contains the word `AS`, a partition value that `hive_partition_value()` cannot write raises `ProgrammingError`.
 In other statements, including a `CREATE TABLE` statement that contains the word `AS`, `HivePartitionValue` is quoted as a `str` parameter is.
 
 A `float` parameter with a plain `%(param)s` placeholder, also in a list, is rendered with Python's `repr()`, which reads back as the same value, such as `0.1`, `1e-20`, or `1e+22`.
