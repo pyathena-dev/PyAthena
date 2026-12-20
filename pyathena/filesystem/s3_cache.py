@@ -1359,7 +1359,8 @@ class S3ListingCache:
 
         Raises:
             FileNotFoundError: If a cached listing of the parent directory of
-                a key path does not contain the path.
+                a key path does not contain the path, unless the key ends in
+                a slash.
         """
         dircache = self.dircache
         cache = self._get(dircache, self._lookup_key(path))
@@ -1373,10 +1374,14 @@ class S3ListingCache:
             files = [f for f in parent_cache if f["name"] == name]
             if files:
                 return files
-            if path.key:
+            if path.key and not path.key.endswith("/"):
                 raise FileNotFoundError(str(path))
-            # The bucket listing holds only the buckets that the caller owns,
-            # so a bucket missing from it is looked up with HeadBucket.
+            # A key that ends in a slash, such as the folder marker dir/, is
+            # missing from the listing of its own key prefix, bucket/dir, when
+            # only keys below it exist; a lookup then finds the directory, so
+            # it is looked up. The bucket listing holds only the buckets that
+            # the caller owns, so a bucket missing from it is looked up with
+            # HeadBucket.
         return None
 
     def clear(self) -> None:
