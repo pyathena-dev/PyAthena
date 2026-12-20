@@ -897,9 +897,15 @@ def throttle_metadata_api(
 
 
 def succeeded_query_execution_data(
-    query_id, query, completion_date_time, schema="this_schema", catalog=None
+    query_id,
+    query,
+    completion_date_time,
+    schema="this_schema",
+    catalog=None,
+    statement_type=AthenaQueryExecution.STATEMENT_TYPE_DML,
+    substatement_type="SELECT",
 ):
-    """Build a succeeded DML query execution as ``BatchGetQueryExecution`` returns it.
+    """Build a succeeded query execution as ``BatchGetQueryExecution`` returns it.
 
     Args:
         query_id: The query execution ID.
@@ -907,6 +913,8 @@ def succeeded_query_execution_data(
         completion_date_time: The completion time.
         schema: The database the query ran against.
         catalog: The catalog named in the execution context, or None for none.
+        statement_type: The ``StatementType``, or None to leave it out.
+        substatement_type: The ``SubstatementType``, or None to leave it out.
 
     Returns:
         The ``QueryExecution`` dictionary.
@@ -914,10 +922,9 @@ def succeeded_query_execution_data(
     context = {"Database": schema}
     if catalog is not None:
         context["Catalog"] = catalog
-    return {
+    execution = {
         "QueryExecutionId": query_id,
         "Query": query,
-        "StatementType": AthenaQueryExecution.STATEMENT_TYPE_DML,
         "QueryExecutionContext": context,
         "EngineVersion": {"EffectiveEngineVersion": "Athena engine version 3"},
         "Status": {
@@ -925,12 +932,17 @@ def succeeded_query_execution_data(
             "CompletionDateTime": completion_date_time,
         },
     }
+    if statement_type is not None:
+        execution["StatementType"] = statement_type
+    if substatement_type is not None:
+        execution["SubstatementType"] = substatement_type
+    return execution
 
 
 def succeeded_query_execution(
     query_id, query, completion_date_time, schema="this_schema", catalog=None
 ):
-    """Build a succeeded DML query execution, as the result cache search lists it.
+    """Build a succeeded SELECT query execution, as the result cache search lists it.
 
     Args:
         query_id: The query execution ID.
@@ -962,7 +974,8 @@ def cache_search_cursor(cursor_class, client):
         The cursor, for the schema ``this_schema``.
     """
     cursor = cursor_class.__new__(cursor_class)  # bypass __init__ to avoid AWS calls
-    # Without engine_version, the search does not compare engines.
+    # The search compares engines with the default of its engine argument,
+    # Athena engine version 3, which succeeded_query_execution_data() reports.
     cursor._connection = MagicMock(_client=client, engine_version=None)
     cursor._retry_config = RetryConfig(attempt=1)
     cursor._work_group = None

@@ -103,7 +103,6 @@ The following Athena DuckDB behaviors differ from Athena engine version 3 for Py
 - **One statement per query.** Athena DuckDB rejects a request with more than one statement. PyAthena sends the query as given and does not split it on semicolons.
 - **No execution parameters.** Athena DuckDB rejects `ExecutionParameters`, so the `qmark` paramstyle with parameters raises `NotSupportedError` before the query starts. A `qmark` query without parameters runs. Use the default `pyformat` paramstyle ({ref}`duckdb-parameters`).
 - **No UNLOAD.** The `unload=True` option of the Arrow, pandas, and Polars cursors raises `NotSupportedError` before the query starts, whatever the statement. Other configuration errors can raise `ProgrammingError` first, such as a cursor without the `s3_staging_dir` that the option requires.
-- **No client-side result reuse.** `cache_size` and `cache_expiration_time` reuse an earlier execution only when Athena reports its `StatementType` as `DML` and its `EffectiveEngineVersion` equals the engine of the query. Athena DuckDB does not report a `StatementType` for its queries, so they are not reused, although the search still sends its `ListQueryExecutions` requests, and `BatchGetQueryExecution` requests for the executions they list. Athena's server-side result reuse (`result_reuse_enable`) is a separate option.
 - **ENUM results.** A query whose result has an `ENUM` column fails with managed query results.
 
 The SQLAlchemy dialect has its own limitations on Athena DuckDB, such as views over Hive tables only ({ref}`sqlalchemy-duckdb`).

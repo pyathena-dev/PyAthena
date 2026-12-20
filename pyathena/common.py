@@ -64,6 +64,9 @@ _INTERRUPT_CHECK_INTERVAL = 0.1
 # context. Named in the context, it makes Athena store a run of spaces in a
 # string literal of Hive DDL as one space (measured on engine version 3).
 _DEFAULT_CATALOG = "awsdatacatalog"
+# The SubstatementType of the executions whose results the client-side cache
+# reuses; Athena reports it for SELECT, WITH ... SELECT, and VALUES.
+_REUSABLE_SUBSTATEMENT_TYPE = "SELECT"
 
 OnPollCallback = Callable[[AthenaQueryExecution | AthenaCalculationExecutionStatus], None]
 """Type of the optional ``on_poll`` callback.
@@ -1406,13 +1409,13 @@ class BaseCursor(metaclass=ABCMeta):
     ) -> tuple[str | None, bool]:
         """Find the latest reusable execution of a query in one page. No I/O.
 
-        Reusable executions are succeeded DML queries with the same query
-        string, schema, and catalog (case-insensitive, with no catalog meaning
-        ``AwsDataCatalog``, as in Athena) that ran on the same engine. An
-        execution without a ``StatementType``, as on Athena DuckDB, is not
-        reused, because a DDL statement would then not run again. Executions are checked
-        from the latest completion; the check stops at the first one completed
-        before ``expiration_time``.
+        Reusable executions are succeeded executions whose ``SubstatementType``
+        is ``SELECT`` (Athena reports ``WITH ... SELECT`` and ``VALUES`` so too)
+        with the same query string, schema, and catalog (case-insensitive, with
+        no catalog meaning ``AwsDataCatalog``, as in Athena) that ran on the same
+        engine. Succeeded executions are checked from the latest completion; the
+        check stops at the first one completed before ``expiration_time``,
+        whatever its type.
 
         Args:
             query: The query string.
@@ -1427,12 +1430,7 @@ class BaseCursor(metaclass=ABCMeta):
         """
         catalog = (self._catalog_name or _DEFAULT_CATALOG).lower()
         for execution in sorted(
-            (
-                e
-                for e in query_executions
-                if e.state == AthenaQueryExecution.STATE_SUCCEEDED
-                and e.statement_type == AthenaQueryExecution.STATEMENT_TYPE_DML
-            ),
+            (e for e in query_executions if e.state == AthenaQueryExecution.STATE_SUCCEEDED),
             # https://github.com/python/mypy/issues/9656
             key=lambda e: e.completion_date_time,  # type: ignore[arg-type, return-value]
             reverse=True,
@@ -1444,7 +1442,8 @@ class BaseCursor(metaclass=ABCMeta):
             ):
                 return None, True
             if (
-                execution.query == query
+                execution.substatement_type == _REUSABLE_SUBSTATEMENT_TYPE
+                and execution.query == query
                 and execution.database == self._schema_name
                 and (execution.catalog or _DEFAULT_CATALOG).lower() == catalog
                 and execution.effective_engine_version == engine.name
