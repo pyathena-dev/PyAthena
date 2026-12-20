@@ -2221,6 +2221,42 @@ class TestS3Executor:
         finally:
             await asyncio.to_thread(shutdown_bounded, pool)
 
+    @pytest.mark.asyncio
+    async def test_map_async_items_raise_error_of_call(self):
+        # GH-1656: a call and the items retrieve the same error from a failed
+        # upstream future, whose traceback gets the frames of both threads.
+        # The items raise it while the call holds it, and the map raises it
+        # once the call has ended; on Python 3.11 and 3.12, the thread of the
+        # call clearing the suspended frame of the map would close it, and
+        # its task would never end.
+        upstream: Future[None] = Future()
+        upstream.set_exception(ValueError("upstream"))
+        classifying = threading.Event()
+        draining = threading.Event()
+
+        def call(i):
+            upstream.result()
+
+        def counts(error):
+            classifying.set()
+            # Leaves the call only once the map waits for it.
+            assert draining.wait(EVENT_TIMEOUT)
+            return True
+
+        def items():
+            yield 0
+            assert classifying.wait(EVENT_TIMEOUT)
+            asyncio.get_running_loop().call_soon(draining.set)
+            upstream.result()
+
+        pool = S3ThreadPool(1)
+        try:
+            with pytest.raises(ValueError, match=r"^upstream$"):
+                await await_bounded(pool.map_async(call, items(), counts=counts))
+        finally:
+            draining.set()
+            await asyncio.to_thread(shutdown_bounded, pool)
+
     def test_map_interrupted_after_failure(self):
         # GH-1613: an interrupt of the wait for the running calls after a
         # failure has stopped the batch is raised once they have ended, with
