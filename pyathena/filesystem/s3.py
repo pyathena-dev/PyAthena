@@ -5310,8 +5310,6 @@ class S3FileSystem(AbstractFileSystem):
                 writes nothing, is not checked.
         """
         if isinstance(lpath, list) and isinstance(rpath, list):
-            # Each destination is the key as written, as put_file() writes
-            # it, also one that ends in a slash.
             pairs: list[tuple[str, str | S3Path]] = list(zip(lpath, rpath, strict=False))
             directories = [os.path.isdir(lp) for lp, _ in pairs]
         else:
