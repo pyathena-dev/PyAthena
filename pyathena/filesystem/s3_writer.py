@@ -660,27 +660,6 @@ class S3WriteSession:
         with self._lock:
             self._refuse_unless(*_WRITABLE_STATES, operation="write")
 
-    def first_failure(self) -> BaseException | None:
-        """Return the error of the first failure of a request, if any, instead of raising it.
-
-        For a caller that reports the outcome of the write without continuing
-        it. Like :meth:`check`, it is the first failure itself if it has not
-        been raised yet, which the session then no longer keeps, and
-        otherwise an :class:`S3WriteStateError` that describes it, here as a
-        write that cannot be committed.
-
-        Returns:
-            The error, or None if no request of the write has failed.
-        """
-        with self._lock:
-            if self._failure_summary is None:
-                return None
-            try:
-                self._refuse_unless(operation="commit")
-            except BaseException as e:
-                return e
-        return None
-
     def submit_part(self, part_number: int, body: bytes) -> None:
         """Schedule the upload of a part.
 

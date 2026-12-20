@@ -6340,7 +6340,7 @@ class TestAioS3StreamedFile:
             first.cancel()
             with pytest.raises(asyncio.CancelledError):
                 await await_bounded(first)
-            with pytest.raises(S3WriteStateError, match="Access Denied"):
+            with pytest.raises(PermissionError, match="Access Denied"):
                 await await_bounded(close)
         finally:
             release.set()

@@ -2824,8 +2824,10 @@ class AioS3StreamedFile(AbstractAsyncStreamedFile):
         self._closing: asyncio.Future[Exception | None] | None = None
         # The task of the close in progress.
         self._closing_task: asyncio.Task[Any] | None = None
-        # The failure of a step of the close in progress whose cleanup a
-        # cancellation of its task interrupted; see _close_once.
+        # The failure of the write that a cancellation of the owner of the
+        # close in progress masks: that of a step whose cleanup the
+        # cancellation interrupted, or of a request that no step raised; see
+        # _close_without_commit_after.
         self._masked_failure: Exception | None = None
         self.max_workers = max_workers
         # The process that opened the file; a forked child rejects it.
@@ -3298,12 +3300,8 @@ class AioS3StreamedFile(AbstractAsyncStreamedFile):
         been submitted, it is the failure of the commit, which owns the
         outcome of the write, once the commit has ended, and none while the
         commit runs, as for a final flush that no close waits for.
-        Otherwise it is that of the step whose cleanup the cancellation
-        interrupted (see :meth:`_close_without_commit_after`), or else the
-        first failure of a request of the write that no step has raised, or
-        an :class:`~pyathena.filesystem.s3_writer.S3WriteStateError` that
-        describes it (see
-        :meth:`~pyathena.filesystem.s3_writer.S3WriteSession.first_failure`).
+        Otherwise it is the failure that the cleanup of the step that the
+        cancellation stopped kept (see :meth:`_close_without_commit_after`).
 
         Returns:
             The failure, or None if the write has not failed.
@@ -3313,10 +3311,7 @@ class AioS3StreamedFile(AbstractAsyncStreamedFile):
             # The session's failure is left to a commit that still runs.
             failure = commit.exception() if commit.done() else None
             return failure if isinstance(failure, Exception) else None
-        if self._masked_failure is not None:
-            return self._masked_failure
-        failure = self._session.first_failure() if self._session is not None else None
-        return failure if isinstance(failure, Exception) else None
+        return self._masked_failure
 
     async def _drain(self, cancelled: asyncio.CancelledError | None = None) -> None:
         """Wait, without blocking the event loop, for the requests, commit, and abort of the file.
@@ -3380,9 +3375,16 @@ class AioS3StreamedFile(AbstractAsyncStreamedFile):
         cancellation raises ``error``, so that the first cancellation, with
         its message, reaches the caller; otherwise the caller re-raises
         ``error``. A cancellation of the cleanup while ``error`` is another
-        error raises the cancellation, and, in the owner of the final phase,
-        keeps ``error`` for the closes that wait for it (see
-        :meth:`_failure_masked_by_cancellation`).
+        error raises the cancellation.
+
+        In the owner of the final phase, it keeps the failure that the
+        cancellation masks for the closes that wait for it (see
+        :meth:`_failure_masked_by_cancellation`): ``error`` if the cleanup
+        is cancelled, or, if ``error`` is a cancellation, the failure of a
+        request of the write that no step raised, which the discard would
+        drop. That is the failure itself if it has not been raised yet, and
+        otherwise an :class:`~pyathena.filesystem.s3_writer.S3WriteStateError`
+        that describes it.
 
         Args:
             error: The error that stopped the step.
@@ -3391,15 +3393,28 @@ class AioS3StreamedFile(AbstractAsyncStreamedFile):
             asyncio.CancelledError: ``error``, or a cancellation of the
                 cleanup while ``error`` is another error.
         """
+        # Only a step of the owner, whose phase publishes it; the phase of a
+        # close without commit that this call starts ends within it.
+        owner = self._closing_task is asyncio.current_task()
+        session = self._session
+        if (
+            owner
+            and isinstance(error, asyncio.CancelledError)
+            and session is not None
+            and session.state is S3WriteState.FAILED
+        ):
+            try:
+                # Raises the recorded failure, as a write does.
+                with self.fs._evicting_stale(S3Path(self.bucket, self.key)):
+                    session.check()
+            except Exception as e:
+                self._masked_failure = e
         try:
             await self._close_without_commit()
         except asyncio.CancelledError:
             if isinstance(error, asyncio.CancelledError):
                 raise error from None
-            if isinstance(error, Exception) and self._closing_task is asyncio.current_task():
-                # Only a step of the owner, whose phase publishes it; the
-                # phase of a close without commit that this call started has
-                # ended already.
+            if owner and isinstance(error, Exception):
                 self._masked_failure = error
             raise
 
