@@ -1649,17 +1649,10 @@ class TestAioS3FileSystem:
             key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
         )
         serve_s3_keys(fs._sync_fs, {"a"})
-        (tmp_path / "dir").mkdir()
         if method == "get":
-            # A directory cannot be written as a file; Windows raises
-            # PermissionError.
-            args, error = (
-                (["bucket/a"], [str(tmp_path / "dir")]),
-                (
-                    IsADirectoryError,
-                    PermissionError,
-                ),
-            )
+            # GH-1654: not an existing local directory, which the check of
+            # the destinations rejects before any download.
+            args, error = (["bucket/missing"], [str(tmp_path / "out")]), FileNotFoundError
         else:
             args, error = ([str(tmp_path / "missing")], ["bucket/x"]), FileNotFoundError
         callback = _RecordingCallback()

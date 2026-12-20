@@ -3788,7 +3788,8 @@ class S3FileSystem(AbstractFileSystem):
             ValueError: If a destination named after a source lies outside
                 ``lpath``, two downloads write the same local file, a download
                 writes a file at a local path that another destination lies
-                below, or ``batch_size`` is neither positive, -1, nor None.
+                below or that is an existing directory, or ``batch_size`` is
+                neither positive, -1, nor None.
         """
         rpath = self._batch_paths(
             rpath, isinstance(rpath, (list, tuple)) and isinstance(lpath, (list, tuple))
@@ -3910,7 +3911,7 @@ class S3FileSystem(AbstractFileSystem):
             ValueError: If a destination named after a source lies outside
                 the local destination, two downloads write the same local
                 file, or a download writes a file at a local path that another
-                destination lies below.
+                destination lies below or that is an existing directory.
         """
         pairing = S3PathPairing(
             rpath,
@@ -3974,9 +3975,10 @@ class S3FileSystem(AbstractFileSystem):
         by their resolved paths, such as an existing file and that path with
         a trailing slash. A source that ``get_file()`` creates as a local
         directory writes no file, so several of them may share a local path,
-        and other destinations may lie below it, while a file may not be
-        written at a local path that another destination lies below, such as
-        an object ``key`` with the key ``key/child``.
+        other destinations may lie below it, and it may already exist, while a
+        file may not be written at a local path that another destination lies
+        below, such as an object ``key`` with the key ``key/child``, or that
+        is an existing directory.
 
         A listed key that ends in a slash, such as a folder marker, names a
         local directory, also with a requested version, and is not looked
@@ -3985,9 +3987,10 @@ class S3FileSystem(AbstractFileSystem):
         for one, such as a backslash on Windows. A caller's ``S3Path`` outside
         a recursive expansion, and an ``S3Path`` with a version, name their
         objects, which ``get_file()`` downloads.
-        The other sources are looked up only when their local path is shared
-        or another destination lies below it, at most ``limit`` at once, and
-        the first one that is not a directory stops the lookups.
+        The other sources are looked up only when their local path is shared,
+        is an existing directory, or another destination lies below it, at
+        most ``limit`` at once, and the first one that is not a directory
+        stops the lookups.
 
         Args:
             pairs: The S3 sources and their local paths or file-like objects.
@@ -4006,7 +4009,8 @@ class S3FileSystem(AbstractFileSystem):
         Raises:
             ValueError: If two downloads write the same file, one creates
                 a directory where another writes a file, or one writes a
-                file at a local path that another destination lies below.
+                file at a local path that another destination lies below or
+                that is an existing directory.
         """
         # The listed keys that name a local directory.
         markers = {
@@ -4024,6 +4028,8 @@ class S3FileSystem(AbstractFileSystem):
         # The sources of each resolved local path that is not an existing
         # directory, to find the destinations that others lie below.
         paths: dict[str, list[str | S3Path]] = {}
+        # The sources whose local path is an existing directory.
+        existing: list[str | S3Path] = []
         for rpath, destination in pairs:
             key: tuple[Any, ...]
             if isfilelike(destination):
@@ -4047,7 +4053,9 @@ class S3FileSystem(AbstractFileSystem):
                 except OSError:
                     stat = None
                 if stat is not None and S_ISDIR(stat.st_mode):
-                    # Directories are created, not written.
+                    # Directories are created, not written, so that only a
+                    # source that is a directory may name one.
+                    existing.append(rpath)
                     continue
                 resolved = os.path.normcase(os.path.realpath(path))
                 key = ("path", resolved) if stat is None else ("file", stat.st_dev, stat.st_ino)
@@ -4057,10 +4065,13 @@ class S3FileSystem(AbstractFileSystem):
         if shared.keys() & streams:
             raise ValueError("Cannot get several paths to the same destination.")
         # The sources that must be directories, with the error that each one
-        # that is not raises: those of the local paths that other destinations
-        # lie below, walking up each path until a directory already walked,
-        # and those of a shared file or resolved local path.
-        errors: dict[str | S3Path, str] = {}
+        # that is not raises: those of existing local directories, those of
+        # the local paths that other destinations lie below, walking up each
+        # path until a directory already walked, and those of a shared file or
+        # resolved local path.
+        errors: dict[str | S3Path, str] = dict.fromkeys(
+            existing, "Cannot get a file to an existing local directory."
+        )
         walked: set[str] = set()
         for path in paths:
             child, parent = path, os.path.dirname(path)
@@ -4102,7 +4113,12 @@ class S3FileSystem(AbstractFileSystem):
 
         A requested version always names an object, while ``isdir()`` would
         look up the latest version, or the prefix of the same name when the
-        version does not exist.
+        version does not exist. The source is looked up with the request
+        parameters of the file that authorize the lookup (see
+        :meth:`S3Core.authorization_params`), such as
+        ``ExpectedBucketOwner``, as ``open()`` looks it up, and a lookup that
+        fails, such as one that S3 denies, finds no directory, as in
+        ``isdir()``.
 
         Args:
             rpath: The S3 source, or an ``S3Path``, as for ``get_file()``.
@@ -4118,7 +4134,15 @@ class S3FileSystem(AbstractFileSystem):
         path = self._written_path(rpath)
         if path.version_id or self._requests_version(file_kwargs):
             return False
-        return bool(self.isdir(path))
+        file_kwargs = file_kwargs or {}
+        # The request parameters of the file, as open() merges them; the
+        # lookup adds those of the filesystem.
+        params = {**(file_kwargs.get("s3_additional_kwargs") or {}), **file_kwargs}
+        try:
+            info = self._info_entry(path, **self.core.authorization_params(params))
+        except OSError:
+            return False
+        return bool(info.type == S3ObjectType.S3_OBJECT_TYPE_DIRECTORY)
 
     def _requests_version(self, file_kwargs: Mapping[str, Any] | None) -> bool:
         """Return whether the arguments of ``get_file()`` request a version.

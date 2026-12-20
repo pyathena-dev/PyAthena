@@ -157,12 +157,15 @@ destination, including two paths of one existing local file or one file-like obj
 and a `cp` destination that is another source. A local directory, which `put` skips,
 does not conflict, and neither do two directories that `get` creates at one local path.
 A source of `get` that writes a file at a local path that another destination lies below,
-such as the object `key` with the key `key/child`, conflicts; a directory does not. A
-listed key that ends in a slash, such as a folder marker, is a local directory when `get`
-pairs it with a local path, so `get` creates the directory instead of downloading the key;
-into a file-like destination or `outfile`, the key is downloaded. The other sources of `get` are looked up for these checks only when their local paths are
-the same or another destination lies below them, and `get` creates the directories among
-them without looking them up again. Local paths that do not exist yet are
+such as the object `key` with the key `key/child`, or that is an existing local directory,
+conflicts; a directory does not. A listed key that ends in a slash, such as a folder
+marker, is a local directory when `get` pairs it with a local path, so `get` creates the
+directory instead of downloading the key; into a file-like destination or `outfile`, the
+key is downloaded. The other sources of `get` are looked up for these checks only when
+their local paths are the same, are existing directories, or another destination lies
+below them, with the parameters of the call that authorize the lookup, such as
+`ExpectedBucketOwner`, and `get` creates the directories among them without looking them
+up again. Local paths that do not exist yet are
 compared as strings, after `os.path.normcase`, so on a case-insensitive filesystem other
 than Windows, such as the default one of macOS, give `get` destinations that differ by
 more than case. A `cp` of an object onto itself, such as with

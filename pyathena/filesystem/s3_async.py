@@ -1167,8 +1167,9 @@ class AioS3FileSystem(AsyncFileSystem):
             ValueError: If a destination named after a source lies outside
                 ``lpath``, two downloads write the same local file, a
                 download writes a file at a local path that another
-                destination lies below, or ``batch_size`` is neither
-                positive, -1, nor None, which is checked before any request.
+                destination lies below or that is an existing directory, or
+                ``batch_size`` is neither positive, -1, nor None, which is
+                checked before any request.
         """
         rpath = self._batch_paths(
             rpath, isinstance(rpath, (list, tuple)) and isinstance(lpath, (list, tuple))
