@@ -182,15 +182,29 @@ class TestDefaultParameterFormatter:
         )
         assert actual == expected
 
-    def test_format_hive_partition_value_in_trino_statement(self, formatter):
-        # The literal of hive_partition_value() would end at the escaped quote
-        # in a statement that Trino parses.
-        assert (
-            formatter.format(
-                "SELECT * FROM t WHERE p = %(p)s", {"p": HivePartitionValue("a\\' OR 1=1 --")}
-            )
-            == "SELECT * FROM t WHERE p = 'a\\'' OR 1=1 --'"
-        )
+    @pytest.mark.parametrize(
+        ("operation", "value", "expected"),
+        [
+            (
+                "SELECT * FROM t WHERE p = %(p)s",
+                "a\\' OR 1=1 --",
+                "SELECT * FROM t WHERE p = 'a\\'' OR 1=1 --'",
+            ),
+            # Athena may parse it with Trino as CREATE TABLE AS SELECT.
+            (
+                "CREATE TABLE t AS SELECT %(p)s AS p",
+                "O'Brien",
+                "CREATE TABLE t AS SELECT 'O''Brien' AS p",
+            ),
+        ],
+        ids=["select", "create_table_as"],
+    )
+    def test_format_hive_partition_value_in_trino_statement(
+        self, formatter, operation, value, expected
+    ):
+        # The literal of hive_partition_value() would end at the escaped quote,
+        # or be read as an identifier, in a statement that Trino parses.
+        assert formatter.format(operation, {"p": HivePartitionValue(value)}) == expected
 
     def test_format_hive_partition_value_that_cannot_be_written(self, formatter):
         with pytest.raises(ProgrammingError):

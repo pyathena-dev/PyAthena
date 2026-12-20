@@ -303,7 +303,7 @@ A `CREATE TABLE` statement that contains the word `AS` may be either `CREATE TAB
 When Athena parses such a statement as Hive DDL, the statement fails for a value with a single quote, and a backslash in a value starts an escape sequence.
 
 Athena stores a partition value of `ALTER TABLE ... ADD PARTITION` as the text between its quotes, without reading a backslash as an escape, and `DROP PARTITION` and `PARTITION (...) SET LOCATION` match a partition by that text.
-So a `str` parameter with a single quote or a backslash, which is written with a backslash before each, is stored with those backslashes, and it does not match the partition of the value itself, such as one that `to_sql` adds: `DROP IF EXISTS PARTITION` with it drops nothing and does not fail.
+So a `str` parameter with a single quote, a backslash, a carriage return, a newline, or a tab, which is escaped with a backslash, is stored with those backslashes, and it does not match the partition of the value itself, such as one that `to_sql` adds: `DROP IF EXISTS PARTITION` with it drops nothing and does not fail.
 Wrap a partition value in `HivePartitionValue` to write it as Athena stores it, with `hive_partition_value()`; the other string parameters of the statement, such as its `LOCATION`, stay escaped with a backslash.
 
 ```python
@@ -315,7 +315,8 @@ cursor.execute("ALTER TABLE t ADD PARTITION (p = %(p)s) LOCATION %(location)s",
 # ALTER TABLE t ADD PARTITION (p = "O'Brien") LOCATION 's3://YOUR_S3_BUCKET/t/p=O\'Brien/'
 ```
 
-A partition value with an odd number of consecutive backslashes at its end, or with both a single quote and a double quote that no odd number of consecutive backslashes precedes, cannot be written and raises `ProgrammingError`.
+In a Hive DDL statement, a partition value with an odd number of consecutive backslashes at its end, or with both a single quote and a double quote that no odd number of consecutive backslashes precedes, cannot be written and raises `ProgrammingError`.
+In other statements, `HivePartitionValue` is quoted as a `str` parameter is.
 
 A `float` parameter with a plain `%(param)s` placeholder, also in a list, is rendered with Python's `repr()`, which reads back as the same value, such as `0.1`, `1e-20`, or `1e+22`.
 NaN and infinity are rendered as `nan()`, `infinity()`, and `-infinity()`, so use a plain `%(param)s` placeholder for a value that may not be finite.

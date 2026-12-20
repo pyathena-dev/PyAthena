@@ -367,9 +367,9 @@ class HivePartitionValue:
             },
         )
 
-    In a statement that Athena parses with Trino, and with
-    ``DuckDBParameterFormatter``, the value is written as a ``str`` parameter
-    of the statement is.
+    In any other statement, such as one that Athena parses with Trino, and
+    with ``DuckDBParameterFormatter``, the value is written as a ``str``
+    parameter of the statement is.
 
     Attributes:
         value: The partition value.
