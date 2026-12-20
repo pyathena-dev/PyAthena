@@ -499,8 +499,8 @@ class _S3Batch(Generic[ItemT, T]):
         """Wait up to a second for a future to end.
 
         Unlike ``concurrent.futures.wait()``, which acquires the conditions
-        of all its futures at once and leaves a waiter in each, the wait
-        holds at most the condition of this future, which
+        of all its futures at once and installs a waiter in each for the
+        wait, the wait holds at most the condition of this future, which
         :meth:`_release_conditions` releases if an interrupt leaves it
         acquired.
 
