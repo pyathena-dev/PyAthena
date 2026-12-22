@@ -31,10 +31,11 @@ jobs:
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           fetch-depth: 0  # Fetch all history for sphinx-multiversion
-      # sphinx-multiversion builds every version tag in the checkout. A tag
-      # gets its GitHub release only after the Release workflow's tests and
-      # PyPI upload succeed, so drop tags without one: a release still in
-      # progress or refused by its tests is not documented.
+      # sphinx-multiversion builds the version tags in the checkout that
+      # docs/conf.py selects. A tag gets its GitHub release only after the
+      # Release workflow's tests and PyPI upload succeed, so drop tags without
+      # one: a release still in progress or refused by its tests is not
+      # documented.
       - name: Drop unreleased version tags
         env:
           GH_TOKEN: ${{ github.token }}

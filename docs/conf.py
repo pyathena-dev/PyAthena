@@ -110,8 +110,8 @@ def add_versions_newest_first(app, pagename, templatename, context, doctree):
 
     Adds ``versions_newest_first`` to the template context: the branches
     (``master``) first, then the tags from the newest version to the oldest.
-    sphinx-multiversion's own ``versions`` lists tags in ref name order, which
-    puts the oldest first and would sort ``v4.10.0`` before ``v4.9.0``.
+    sphinx-multiversion's own ``versions`` lists the tags from the oldest version
+    to the newest.
 
     Args:
         app: Sphinx application.

@@ -44,3 +44,6 @@ jobs:
       - run: |
           uv sync --locked --group dev
           just docs build
+      # sphinx-multiversion builds master and release tags, not the pull request's
+      # documentation; build the checked-out tree as well.
+      - run: uv run --locked sphinx-build -b html docs docs/_build/current
