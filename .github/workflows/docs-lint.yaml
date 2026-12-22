@@ -15,6 +15,8 @@ on:
       - '.rumdl.toml'
       - '.mise.toml'
       - 'justfile'
+      - 'pyproject.toml'
+      - 'uv.lock'
       - '.github/workflows/docs-lint.yaml'
 
 permissions:
@@ -37,7 +39,8 @@ jobs:
       - uses: jdx/mise-action@1648a7812b9aeae629881980618f079932869151 # v4.0.1
       - uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7.6.0
         with:
+          python-version: '3.14'
           enable-cache: true
       - run: |
-          uv sync --group dev
+          uv sync --locked --group dev
           just docs build

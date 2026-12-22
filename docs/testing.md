@@ -27,10 +27,12 @@ just lint
 ```
 
 Run `just lint` before tests, including when invoking pytest directly.
-For documentation checks, use Python 3.11.5 or later, which the Furo theme's dependencies require, and install the tools pinned in `.mise.toml` with [mise](https://mise.jdx.dev/):
+For documentation checks, use Python 3.13 or later; the `dev` dependency group installs the documentation tools only on those versions.
+Install the tools pinned in `.mise.toml`, including Python 3.14, with [mise](https://mise.jdx.dev/), and sync the environment on that Python; `uv sync --python 3.14` recreates an environment that uses an earlier Python:
 
 ```bash
 mise install
+uv sync --python 3.14
 just docs lint
 just docs build
 ```
