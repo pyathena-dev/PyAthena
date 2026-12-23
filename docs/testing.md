@@ -27,10 +27,12 @@ just lint
 ```
 
 Run `just lint` before tests, including when invoking pytest directly.
-For documentation checks, use Python 3.11.5 or later, which the Furo theme's dependencies require, and install the tools pinned in `.mise.toml` with [mise](https://mise.jdx.dev/):
+For documentation checks, use Python 3.13 or later; the `dev` dependency group installs the documentation tools only on those versions.
+Install the tools pinned in `.mise.toml`, including Python 3.14, with [mise](https://mise.jdx.dev/), and select that Python for uv with `UV_PYTHON`; `uv run` then recreates an environment that uses an earlier Python:
 
 ```bash
 mise install
+export UV_PYTHON=3.14
 just docs lint
 just docs build
 ```
@@ -310,7 +312,8 @@ The AWS suites start only after the offline checks pass, and run as follows:
 | Trigger | PyAthena suite | SQLAlchemy tests | Spark tests | Python versions |
 | --- | --- | --- | --- | --- |
 | Draft pull request | No | No | No | None |
-| Ready pull request from a branch of this repository | When related files change | When related files change | When related files change | Newest supported |
+| Dependabot pull request | No | No | No | None |
+| Other ready pull request from a branch of this repository | When related files change | When related files change | When related files change | Newest supported |
 | Weekly schedule | Yes | Yes | Yes | Newest supported |
 | Manual dispatch | Yes | Yes | Yes | Requested, or all supported |
 | Release tag (Release workflow) | Yes | Yes | Yes | All supported |
@@ -322,8 +325,8 @@ For the PyAthena suite, the related files are `pyathena/`, `tests/`, and `setup.
 For the SQLAlchemy tests, they are `pyathena/sqlalchemy/`, `pyathena/aio/sqlalchemy/`, `tests/sqlalchemy/`, their PyAthena suite test directories, and `setup.cfg`.
 For the Spark tests, they are `pyathena/spark/`, `pyathena/aio/spark/`, and their PyAthena suite test directories.
 Changes to the modules directly under `pyathena/` and `pyathena/aio/`, the shared test fixtures such as `tests/pyathena/conftest.py` and `tests/resources/`, `pyproject.toml`, `uv.lock`, `justfile`, or the Test workflows run all three.
-For a pull request from a branch of this repository that still changes files other than `docs/` and Markdown, marking the Draft ready for review starts any AWS jobs its changed files select, and converting it back to Draft cancels AWS jobs still running.
-To run every suite on a branch, dispatch the workflow; it tests every supported Python version unless `python-versions` lists some of them:
+For a pull request from a branch of this repository, other than a Dependabot pull request, that still changes files other than `docs/` and Markdown, marking the Draft ready for review starts any AWS jobs its changed files select, and converting it back to Draft cancels AWS jobs still running.
+To run every suite on a branch, such as the branch of a Dependabot pull request, dispatch the workflow; it tests every supported Python version unless `python-versions` lists some of them:
 
 ```bash
 gh workflow run test.yaml --ref <branch>

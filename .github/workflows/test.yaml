@@ -133,8 +133,9 @@ jobs:
           tool: just
       - run: just test offline-sqla ${{ matrix.sqlalchemy }}
 
-  # Selects the AWS suites and Python versions. Draft and external-fork pull
-  # requests run none. A ready pull request runs the PyAthena suite only when
+  # Selects the AWS suites and Python versions. Draft, external-fork, and
+  # Dependabot pull requests run none; a dispatch on a Dependabot branch runs
+  # every suite. A ready pull request runs the PyAthena suite only when
   # the package, the tests, setup.cfg, the dependencies, or this workflow
   # change; it runs the SQLAlchemy tests (the compliance suites and the
   # PyAthena suite's SQLAlchemy tests) and the Spark tests only when their
@@ -149,7 +150,8 @@ jobs:
     if: >-
       github.event_name != 'pull_request' ||
       (!github.event.pull_request.draft &&
-       github.event.pull_request.head.repo.full_name == github.repository)
+       github.event.pull_request.head.repo.full_name == github.repository &&
+       github.event.pull_request.user.login != 'dependabot[bot]')
     runs-on: ubuntu-latest
     permissions:
       pull-requests: read

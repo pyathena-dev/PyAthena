@@ -106,16 +106,21 @@ dev = [
     "pytest-xdist",
     "pytest-dependency",
     "pytest-rerunfailures",
-    "sphinx",
-    "sphinx-multiversion",
-    "sphinxext-opengraph",
-    # Furo depends on soupsieve through beautifulsoup4. Soupsieve 4.0, the first
-    # release that fixes all of GHSA-mmhr-3c5m-f64f, GHSA-6655-6qjp-jx7x, and
-    # GHSA-7g44-g9rc-x53w, requires Python 3.11.5 or later, so earlier Python 3.11
-    # releases leave out Furo and cannot build the documentation.
-    "furo; python_full_version >= '3.11.5'",
-    "myst-parser",
-    "sphinx-design",
+    # The documentation tools install on Python 3.13 and later only. Docutils 0.23.1,
+    # the first release that fixes GHSA-c3cf-rq9c-2hg9 and GHSA-v94f-35v7-v735, needs
+    # Sphinx 9.2 or later, which requires Python 3.13. Without the Sphinx floor, the
+    # resolver can satisfy the docutils floor with Sphinx releases from 2021, which
+    # have no upper bound on docutils. sphinx-multiversion 0.2.4, its last release,
+    # fails on Sphinx 9 (sphinx-contrib/multiversion#201); the
+    # sphinx-multiversion-scylla fork installs the same sphinx_multiversion package
+    # with Sphinx 9 support.
+    "sphinx>=9.2.0; python_version >= '3.13'",
+    "docutils>=0.23.1; python_version >= '3.13'",
+    "sphinx-multiversion-scylla>=0.3.9; python_version >= '3.13'",
+    "sphinxext-opengraph; python_version >= '3.13'",
+    "furo; python_version >= '3.13'",
+    "myst-parser; python_version >= '3.13'",
+    "sphinx-design; python_version >= '3.13'",
     "cfn-lint>=1",
 ]
 
@@ -151,6 +156,10 @@ version-file = "pyathena/_version.py"
 # and PyAthena requires 1.44.17 or later. The dependency-metadata entry below
 # repeats the requirements of that release without the upper bound of botocore,
 # so that the benchmark's s3fs and filesystem groups resolve with PyAthena.
+# Its requires-python is the workspace's minimum instead of the release's
+# (>=3.10): Dependabot's uv records the workspace's minimum for this entry in
+# uv.lock, and the --locked check of the local uv rejects a lock that records a
+# value different from this one.
 conflicts = [
     [
         { package = "pyathena", group = "dev" },
@@ -179,7 +188,7 @@ requires-dist = [
     "httpx2>=2.0,<3.0.0; extra == 'httpx2'",
 ]
 provides-extra = ["httpx", "httpx2"]
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 
 [tool.uv.workspace]
 members = ["benchmarks"]
