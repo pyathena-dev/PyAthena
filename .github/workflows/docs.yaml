@@ -25,16 +25,17 @@ jobs:
   build:
     runs-on: ubuntu-latest
     env:
-      PYTHON_VERSION: '3.12'
+      PYTHON_VERSION: '3.14'
     steps:
       - name: Checkout
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           fetch-depth: 0  # Fetch all history for sphinx-multiversion
-      # sphinx-multiversion builds every version tag in the checkout. A tag
-      # gets its GitHub release only after the Release workflow's tests and
-      # PyPI upload succeed, so drop tags without one: a release still in
-      # progress or refused by its tests is not documented.
+      # sphinx-multiversion builds the version tags in the checkout that
+      # docs/conf.py selects. A tag gets its GitHub release only after the
+      # Release workflow's tests and PyPI upload succeed, so drop tags without
+      # one: a release still in progress or refused by its tests is not
+      # documented.
       - name: Drop unreleased version tags
         env:
           GH_TOKEN: ${{ github.token }}
@@ -58,7 +59,7 @@ jobs:
         with:
           tool: just
       - run: |
-          uv sync --group dev
+          uv sync --locked --group dev
           just docs build
       - name: Upload artifact
         uses: actions/upload-pages-artifact@7b1f4a764d45c48632c6b24a0339c27f5614fb0b # v4.0.0
