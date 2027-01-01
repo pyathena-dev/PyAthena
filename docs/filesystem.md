@@ -630,6 +630,58 @@ of the filesystem that reads their results; see {ref}`pandas-s3-read-options` an
 {ref}`polars-s3-read-options`. For the cache that S3FSCursor uses, see
 {ref}`s3fs-s3-read-options`.
 
+(filesystem-listing-cache)=
+
+## Listing cache
+
+The filesystem caches what it learns from S3 about paths:
+
+- the listings of directories (ListObjectsV2), and the bucket listing (ListBuckets);
+- the lookups of objects (HeadObject) and buckets (HeadBucket).
+
+`ls`, `find`, `walk`, `glob`, `du`, `info`, `exists`, `isfile`, `isdir` and `open` answer
+from these entries without a request where they can. A cached listing also answers the
+lookups of the paths directly in its directory, and shows that a key it does not list does
+not exist. Empty listings, missing paths, and the listings of `find` with a `prefix` are not
+cached. Lookups with request parameters such as `SSECustomerKey` or `ExpectedBucketOwner`
+are cached apart; see the description of `info` and `exists` above.
+
+Cached entries do not expire by default. These arguments of `S3FileSystem` and
+`AioS3FileSystem` configure the cache:
+
+- `use_listings_cache`: `False` caches nothing; `True` by default.
+- `listings_expiry_time`: the time in seconds after which an entry is no longer used;
+  `None`, no expiry, by default.
+- `max_paths`: limits the cache to the entries stored or read last, `max_paths` + 1 of them;
+  `None`, no limit, by default.
+
+```python
+fs = S3FileSystem(listings_expiry_time=60)
+```
+
+The changes that the filesystem makes remove the cached entries that they affect: writing,
+copying, moving or deleting an object, or replacing its metadata with `setxattr`, removes
+the lookups of the object and the listings of the directories above it, also when the
+request fails; creating or deleting a bucket removes the entries of the bucket and the
+bucket listing. A response of S3 that contradicts cached entries, such as a listing that
+shows another size of an object, or a missing object, removes those entries.
+
+A change that another client or another filesystem instance makes is not seen while a cached
+entry answers, until the entry expires or is removed. To see it, pass `refresh=True` to
+`ls`, `find`, `walk`, `glob`, `du`, `info` or `exists`, which sends the requests and caches
+their results, or remove the entries with `invalidate_cache`:
+
+```python
+fs.ls("s3://YOUR_S3_BUCKET/path/to/", refresh=True)
+fs.invalidate_cache("s3://YOUR_S3_BUCKET/path/to/data.csv")  # The path and its parents.
+fs.invalidate_cache()  # Everything.
+```
+
+`invalidate_cache` of a path removes the lookup of the path, and the listings and lookups of
+the path and of the directories above it, but not the entries below the path. The bucket
+listing is removed only by the root path (`""` or `"s3://"`), and the lookup of a bucket
+only by the path of the bucket.
+
 ## Error translation
 
 S3 error responses are translated into standard Python exceptions, so filesystem

@@ -2611,12 +2611,12 @@ class AioS3FileSystem(AsyncFileSystem):
             self._sync_fs._invalidate_name(self._strip_protocol(path), stringify_path(path))
 
     def _invalidate(self, path: S3Path) -> None:
-        """Remove the cached entries of a path and of the directories above it.
+        """Remove the cached entries that a write of an object makes stale.
 
         See :meth:`S3FileSystem._invalidate`.
 
         Args:
-            path: The path of the bucket or the object.
+            path: The path of the object.
         """
         self._sync_fs._invalidate(path)
 

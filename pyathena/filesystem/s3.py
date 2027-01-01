@@ -993,7 +993,7 @@ class S3FileSystem(AbstractFileSystem):
             except FileNotFoundError as e:
                 if S3ClientError.code_of(e) is None:
                     # An error that S3 returned has been evicted above.
-                    self._listing_cache.evict_missing(path)
+                    self._listing_cache.bucket_missing(bucket)
                 return None
             file = S3Object.from_bucket(bucket_entry)
             self._listing_cache.put_lookup(path, lookup_kwargs, file, since)
@@ -1041,7 +1041,7 @@ class S3FileSystem(AbstractFileSystem):
             except FileNotFoundError as e:
                 if S3ClientError.code_of(e) is None:
                     # An error that S3 returned has been evicted above.
-                    self._listing_cache.evict_missing(path)
+                    self._listing_cache.object_missing(path)
                 return None
             file = S3Object.from_metadata(metadata)
             # Cached under the path as looked up, apart from the lookups of
@@ -1153,7 +1153,7 @@ class S3FileSystem(AbstractFileSystem):
                 )
                 files.extend(S3Object.from_summary(o) for o in page.objects)
         if use_cache:
-            self._listing_cache.put_listing(name, delimiter, files, since)
+            self._listing_cache.listed(name, delimiter, files, since)
         return files
 
     def ls(
@@ -1463,38 +1463,49 @@ class S3FileSystem(AbstractFileSystem):
         lookup_kwargs = lookup_kwargs or {}
         use_listings = self._listings_check(lookup_kwargs, path)
         lookup_kwargs = self._lookup_params(lookup_kwargs, path)
-        name = path.name
         # Cached entries describe the current version of a path as looked up
         # without lookup parameters, so an explicit version or lookup
         # parameters use only the HeadObject cache of that version and those
         # parameters.
         if not refresh and not version_id and not lookup_kwargs and use_listings:
-            caches: list[S3Object] | S3Object | None = self._ls_from_cache(path)
-            if caches is not None:
-                if isinstance(caches, list):
-                    matches = [c for c in caches if c["name"] == name]
-                    # A key can be both an object and a key prefix.
-                    cache = next(
-                        (c for c in matches if c.type == S3ObjectType.S3_OBJECT_TYPE_FILE),
-                        next(iter(matches), None),
-                    )
-                elif caches.name == name:
-                    cache = caches
+            cache = self._listing_cache.get_entry(path)
+            if cache is not None:
+                if (
+                    self.version_aware
+                    and cache.get("type") == S3ObjectType.S3_OBJECT_TYPE_FILE
+                    and not cache.get("version_id")
+                ):
+                    # A version-aware lookup needs the version to pin;
+                    # treat a version-less cached entry (e.g., populated
+                    # by a listing) as stale and head the object again.
+                    refresh = True
                 else:
-                    cache = None
+                    return cache
+        return self._request_info(path, refresh, lookup_kwargs)
 
-                if cache:
-                    if (
-                        self.version_aware
-                        and cache.get("type") == S3ObjectType.S3_OBJECT_TYPE_FILE
-                        and not cache.get("version_id")
-                    ):
-                        # A version-aware lookup needs the version to pin;
-                        # treat a version-less cached entry (e.g., populated
-                        # by a listing) as stale and head the object again.
-                        refresh = True
-                    else:
-                        return cache
+    def _request_info(
+        self, path: S3Path, refresh: bool, lookup_kwargs: Mapping[str, Any]
+    ) -> S3Object:
+        """Return information about a path that no cached listing describes.
+
+        The part of :meth:`_path_info` after the cached entry of the path
+        (see :meth:`S3ListingCache.get_entry`): the lookup of the path, which
+        uses the cached lookup made with the same parameters, and then the
+        probe for keys below it.
+
+        Args:
+            path: The path, with the version to look up, if any.
+            refresh: If True, bypass the cache and query S3.
+            lookup_kwargs: The lookup parameters, as :meth:`_lookup_params`
+                selects them.
+
+        Returns:
+            S3Object describing the bucket, directory, or file.
+
+        Raises:
+            FileNotFoundError: If the path does not exist.
+        """
+        version_id = path.version_id
         if path.key:
             object_info = None
             if self.version_aware and not version_id and not refresh:
@@ -1519,7 +1530,6 @@ class S3FileSystem(AbstractFileSystem):
 
         # A stopped lookup does not list the keys below the path either.
         raise_if_stopped(f"look up {path.uri}")
-        since = self._listing_cache.generation(path.bucket)
         with self._evicting_stale(S3Path(path.bucket)):
             page = self.core.list_objects_page(
                 path.bucket,
@@ -1545,7 +1555,7 @@ class S3FileSystem(AbstractFileSystem):
             # parent may predate it. A key that ends in a slash, such as dir/,
             # names the directory dir, which the listing of the parent of dir
             # holds, not the listing of dir itself.
-            self._listing_cache.evict_listing_without_directory(
+            self._listing_cache.directory_found(
                 S3Path(path.bucket, directory_key) if directory_key else path,
                 directory.name,
                 listed,
@@ -1554,7 +1564,7 @@ class S3FileSystem(AbstractFileSystem):
             return directory
         if complete:
             # The probe lists the prefix of the directory, which has no keys.
-            self._listing_cache.put_listing(directory.name, "/", [], since, below=False)
+            self._listing_cache.prefix_empty(directory.name)
         raise FileNotFoundError(str(path))
 
     def _find(
@@ -2762,17 +2772,12 @@ class S3FileSystem(AbstractFileSystem):
         use_listings = not refresh and not lookup_kwargs and listed
         if s3_path.key:
             try:
-                if use_listings and self._ls_from_cache(s3_path):
+                if use_listings and self._listing_cache.get_entry(s3_path) is not None:
                     return True
-                # The call's own parameters, which tell whether the listings
-                # may answer.
-                info = self._info_entry(
-                    s3_path, refresh=refresh, **self.core.authorization_params(kwargs)
-                )
-                return bool(info)
+                return bool(self._request_info(s3_path, refresh, lookup_kwargs))
             except FileNotFoundError:
                 return False
-        if use_listings and self._ls_from_cache(S3Path(s3_path.bucket)):
+        if use_listings and self._listing_cache.get_entry(s3_path) is not None:
             return True
         try:
             file = self._head_bucket(s3_path.bucket, refresh=refresh, lookup_kwargs=lookup_kwargs)
@@ -2834,7 +2839,7 @@ class S3FileSystem(AbstractFileSystem):
                 )
         finally:
             # Also after a failure, which may have deleted the object.
-            self.invalidate_cache(path)
+            self._listing_cache.written(s3_path)
 
     def rm(self, path, recursive=False, maxdepth=None, batch_size=None, **kwargs) -> None:
         """Delete objects with DeleteObjects requests.
@@ -3175,7 +3180,7 @@ class S3FileSystem(AbstractFileSystem):
                 return self.core.delete_objects(batch, **kwargs)
         finally:
             for path in batch.objects:
-                self._invalidate(path)
+                self._listing_cache.written(path)
 
     def mkdir(
         self, path: str | os.PathLike[str] | S3Path, create_parents: bool = True, **kwargs
@@ -3242,10 +3247,7 @@ class S3FileSystem(AbstractFileSystem):
                 region_name=kwargs.pop("region_name", None),
                 **self.core.operation_params("create_bucket", kwargs),
             )
-            # invalidate_cache() is still called for the subclasses that
-            # override it.
-            self._listing_cache.evict_bucket(s3_path.bucket)
-            self.invalidate_cache(s3_path.bucket)
+            self._listing_cache.written(S3Path(s3_path.bucket))
         else:
             # exists() has already confirmed the bucket does not exist,
             # and it is not requested to be created.
@@ -3312,12 +3314,9 @@ class S3FileSystem(AbstractFileSystem):
             self.core.delete_bucket(s3_path.bucket)
         except FileNotFoundError:
             # NoSuchBucket: the entries cached of the bucket are stale too.
-            self._listing_cache.evict_bucket(s3_path.bucket)
+            self._listing_cache.written(s3_path)
             raise
-        # invalidate_cache() is still called for the subclasses that override
-        # it.
-        self.invalidate_cache(s3_path.bucket)
-        self._listing_cache.evict_bucket(s3_path.bucket)
+        self._listing_cache.written(s3_path)
 
     def touch(
         self, path: str | os.PathLike[str] | S3Path, truncate: bool = True, **kwargs
@@ -3368,7 +3367,7 @@ class S3FileSystem(AbstractFileSystem):
         finally:
             # Also after a failure, which may have written the object, and
             # after a 412, which shows that the object exists.
-            self.invalidate_cache(path)
+            self._listing_cache.written(s3_path)
 
     def mv(self, path1, path2, recursive=False, maxdepth=None, batch_size=None, **kwargs) -> None:
         """Move files from one S3 location to another.
@@ -4331,7 +4330,7 @@ class S3FileSystem(AbstractFileSystem):
                         if not condition or not S3ClientError.is_copy_source_precondition_failed(e):
                             raise
                         # The entry of the condition is stale.
-                        self._listing_cache.invalidate(source)
+                        self._listing_cache.written(source)
                         if not retry:
                             raise
                         # A stopped copy does not look the source up again.
@@ -4348,7 +4347,7 @@ class S3FileSystem(AbstractFileSystem):
         finally:
             # A multipart copy that fails to copy an annotation has already
             # written the destination.
-            self._invalidate(destination)
+            self._listing_cache.written(destination)
         if not matched:
             return source, None
         # The ETag that the copy was bound to, or, with the caller's
@@ -4874,11 +4873,8 @@ class S3FileSystem(AbstractFileSystem):
                 core.put_object(s3_path, value, **kwargs)
         finally:
             # Also after a failure, which may have written the object, and
-            # after a 412, which shows that an object exists. Through the
-            # public method, by the name that a file of the path invalidates
-            # when it closes, which is invalidated with and without its
-            # trailing slashes.
-            self.invalidate_cache(str(s3_path))
+            # after a 412, which shows that an object exists.
+            self._listing_cache.written(s3_path)
 
     def cat(self, path, recursive=False, on_error="raise", batch_size=None, **kwargs):
         """Read the contents of one or more paths.
@@ -5794,7 +5790,7 @@ class S3FileSystem(AbstractFileSystem):
                 self.core.replace_object_metadata(s3_path, head, metadata, **copy_kwargs)
         finally:
             # Also after a failure, which may have rewritten the object.
-            self._invalidate(s3_path)
+            self._listing_cache.written(s3_path)
 
     def get_tags(self, path: str | os.PathLike[str] | S3Path) -> dict[str, str]:
         """Retrieve the tag key/values for the given path.
@@ -6073,7 +6069,7 @@ class S3FileSystem(AbstractFileSystem):
                 has been sent, whatever its outcome.
         """
         if path.is_directory_bucket:
-            self._invalidate(path)
+            self._listing_cache.written(path)
 
     def created(self, path: str | os.PathLike[str] | S3Path) -> datetime | None:
         """Return the creation time of the path.
@@ -6137,7 +6133,7 @@ class S3FileSystem(AbstractFileSystem):
         if path is None:
             self._listing_cache.clear()
         elif isinstance(path, S3Path):
-            self._listing_cache.invalidate(path)
+            self._listing_cache.forget_path(path)
         else:
             self._invalidate_name(self._strip_protocol(path), stringify_path(path))
 
@@ -6149,17 +6145,17 @@ class S3FileSystem(AbstractFileSystem):
                 :meth:`_strip_protocol` returns it.
             raw: The path string as given, whose trailing slashes are counted.
         """
-        self._listing_cache.invalidate_path(name, len(S3Path._split_trailing_separators(raw)[1]))
+        self._listing_cache.forget(name, len(S3Path._split_trailing_separators(raw)[1]))
 
     def _invalidate(self, path: S3Path) -> None:
-        """Remove the cached entries of a path and of the directories above it.
+        """Remove the cached entries that a write of an object makes stale.
 
-        See :meth:`S3ListingCache.invalidate`.
+        For the files of the filesystem; see :meth:`S3ListingCache.written`.
 
         Args:
-            path: The path of the bucket or the object.
+            path: The path of the object.
         """
-        self._listing_cache.invalidate(path)
+        self._listing_cache.written(path)
 
     @contextlib.contextmanager
     def _evicting_stale(
@@ -6170,11 +6166,12 @@ class S3FileSystem(AbstractFileSystem):
         Only an error that S3 returned is considered, and is raised again.
         ``NoSuchBucket`` evicts the bucket that the error names, or else the
         bucket of the path and the other bucket, if any, and every entry
-        cached below them, as :meth:`S3ListingCache.evict_missing` does for
-        a bucket. Another ``FileNotFoundError``, such as one translated from
+        cached below them, as :meth:`S3ListingCache.bucket_missing` does.
+        Another ``FileNotFoundError``, such as one translated from
         ``NoSuchKey`` or a HeadObject 404, evicts the entries of the path as
-        :meth:`S3ListingCache.evict_missing` does; ``NoSuchUpload``, of a
-        multipart upload that no longer exists, says nothing about the path.
+        :meth:`S3ListingCache.object_missing` does, or those of the bucket if
+        the path has no key; ``NoSuchUpload``, of a multipart upload that no
+        longer exists, says nothing about the path.
 
         Args:
             path: The path of the bucket or the object that the requests
@@ -6196,16 +6193,19 @@ class S3FileSystem(AbstractFileSystem):
                 raise
             code = response.code
             if if_match_from_lookup and code == "PreconditionFailed":
-                self._listing_cache.invalidate(path)
+                self._listing_cache.written(path)
             elif code == "NoSuchBucket":
                 if response.bucket_name:
                     buckets = {response.bucket_name}
                 else:
                     buckets = {b for b in (path.bucket, other_bucket) if b}
                 for bucket in buckets:
-                    self._listing_cache.evict_missing(S3Path(bucket))
+                    self._listing_cache.bucket_missing(bucket)
             elif isinstance(e, FileNotFoundError) and code != "NoSuchUpload":
-                self._listing_cache.evict_missing(path)
+                if path.key:
+                    self._listing_cache.object_missing(path)
+                else:
+                    self._listing_cache.bucket_missing(path.bucket)
             raise
 
     def _key_exists(self, path: S3Path, lookup_kwargs: Mapping[str, Any]) -> bool:
@@ -6246,31 +6246,6 @@ class S3FileSystem(AbstractFileSystem):
         """
         s3_path = self._lookup_path(path)
         return self._head_object(s3_path, refresh=True, lookup_kwargs=lookup_kwargs) is not None
-
-    def _ls_from_cache(self, path: S3Path) -> list[S3Object] | S3Object | None:
-        """Check the listing cache for a cached entry of the path.
-
-        fsspec's implementation looks up listings under the path itself, but
-        S3FileSystem caches the lookups and the listings under the keys of
-        its listing cache (see :meth:`S3ListingCache.get_entries`).
-
-        Args:
-            path: The path of the bucket or the object.
-
-        Returns:
-            The cached entry of the path, the entries of a cached parent
-            listing named as the path, or None if no cached entry describes
-            the path. A listing of the path itself is not used, because it
-            cannot tell whether an object of the same name exists. A path
-            with a version uses only its own entry, because listings
-            describe the current versions.
-
-        Raises:
-            FileNotFoundError: If a cached listing of the parent directory of
-                a key path does not contain the path, unless the key ends in
-                a slash.
-        """
-        return self._listing_cache.get_entries(path)
 
     def open(
         self,

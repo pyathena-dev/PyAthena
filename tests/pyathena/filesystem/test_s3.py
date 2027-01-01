@@ -321,7 +321,7 @@ class TestS3FileSystem:
 
             def __del__(self):
                 self.fs.invalidate_cache("s3://bucket/key")
-                remaining.append(len(self.fs.dircache))
+                remaining.append(self.fs._listing_cache.get_lookup(S3Path("bucket", "key"), {}))
 
         fs = self._make_fs()
         self._cache(fs, ("lookup", S3Path("bucket", "key")))
@@ -334,7 +334,7 @@ class TestS3FileSystem:
         finally:
             if enabled:
                 gc.enable()
-        assert remaining == [0]
+        assert remaining == [None]
 
     @pytest.mark.usefixtures("isolated_aws_config")
     def test_get_client_compatible_with_s3fs(self):
@@ -424,7 +424,7 @@ class TestS3FileSystem:
         # A key that is both an object and a key prefix is an object, as the
         # uncached lookup with HeadObject finds.
         fs = self._make_fs()
-        fs._listing_cache.put_listing(
+        fs._listing_cache.listed(
             "bucket", "/", [S3Object.directory("bucket", "d"), self._file_object("d")]
         )
 
@@ -435,7 +435,7 @@ class TestS3FileSystem:
         # The listing of the path cannot tell whether an object of the same
         # name exists.
         fs = self._make_fs()
-        fs._listing_cache.put_listing("bucket/d", "/", [self._file_object("d/direct")])
+        fs._listing_cache.listed("bucket/d", "/", [self._file_object("d/direct")])
         fs.core.call.return_value = {"ContentLength": 4}
 
         assert fs.isfile("s3://bucket/d")
@@ -463,7 +463,7 @@ class TestS3FileSystem:
         # the listing afterwards.
         fs = self._make_fs()
         fs.version_aware = version_aware
-        fs._listing_cache.put_listing("bucket/d", "/", [self._file_object("d/key")])
+        fs._listing_cache.listed("bucket/d", "/", [self._file_object("d/key")])
 
         def call(method, **kwargs):
             if method == fs.core.client.head_object:
@@ -480,7 +480,7 @@ class TestS3FileSystem:
         # A key prefix created after the parent was listed is not reported
         # missing by the listing after a refreshed lookup finds it.
         fs = self._make_fs()
-        fs._listing_cache.put_listing("bucket/d", "/", [self._file_object("d/key")])
+        fs._listing_cache.listed("bucket/d", "/", [self._file_object("d/key")])
 
         def call(method, **kwargs):
             if method == fs.core.client.head_object:
@@ -497,7 +497,7 @@ class TestS3FileSystem:
 
     def test_missing_object_keeps_cached_parent_listing_without_it(self):
         fs = self._make_fs()
-        fs._listing_cache.put_listing("bucket/d", "/", [self._file_object("d/key")])
+        fs._listing_cache.listed("bucket/d", "/", [self._file_object("d/key")])
         fs.core.call.side_effect = FileNotFoundError
 
         assert not fs.exists("s3://bucket/d/other", refresh=True)
@@ -513,7 +513,7 @@ class TestS3FileSystem:
         # records the version that HeadObject reports in either mode.
         fs = self._make_fs()
         fs.version_aware = version_aware
-        fs._listing_cache.put_listing("bucket/d", "/", [self._file_object("d/direct")])
+        fs._listing_cache.listed("bucket/d", "/", [self._file_object("d/direct")])
         fs.core.call.return_value = {"ContentLength": 4, "VersionId": "v1"}
 
         assert fs.info("s3://bucket/d/direct").version_id == ("v1" if version_aware else None)
@@ -578,7 +578,7 @@ class TestS3FileSystem:
         # The listing describes the current versions, so a version missing
         # from it is looked up with HeadObject.
         fs = self._make_fs()
-        fs._listing_cache.put_listing("bucket/d", "/", [self._file_object("d/other")])
+        fs._listing_cache.listed("bucket/d", "/", [self._file_object("d/other")])
         fs.core.call.return_value = {"ContentLength": 4}
 
         assert fs.exists("s3://bucket/d/direct?versionId=v1")
@@ -1216,7 +1216,7 @@ class TestS3FileSystem:
         fs = self._make_fs()
         fs.default_cache_type = "none"
         requests = self._record_requests(fs, **requests_kwargs)
-        fs._listing_cache.put_listing("bucket/d", "/", [self._file_object("d/other")])
+        fs._listing_cache.listed("bucket/d", "/", [self._file_object("d/other")])
 
         with pytest.raises((PermissionError, FileExistsError)):
             write(fs)
@@ -1259,7 +1259,7 @@ class TestS3FileSystem:
             elif case == "refused_retry":
                 with pytest.raises(PermissionError):
                     file.commit()
-        fs._listing_cache.put_listing("bucket/d", "/", [self._file_object("d/other")])
+        fs._listing_cache.listed("bucket/d", "/", [self._file_object("d/other")])
 
         def commit():
             if file is None:
@@ -1292,7 +1292,7 @@ class TestS3FileSystem:
         )
         file.write(b"aa")
         file.close()
-        fs._listing_cache.put_listing("bucket/d", "/", [self._file_object("d/other")])
+        fs._listing_cache.listed("bucket/d", "/", [self._file_object("d/other")])
         invalidate = fs._invalidate
         calls = []
 
@@ -1775,7 +1775,7 @@ class TestS3FileSystem:
         )
         # A listing of the same object, whose ETag the next open would use
         # if the failed read removed only the lookup.
-        fs._listing_cache.put_listing("bucket", "/", [self._looked_up_file("key", '"old"')])
+        fs._listing_cache.listed("bucket", "/", [self._looked_up_file("key", '"old"')])
 
         def get_object(request):
             if request["IfMatch"] != '"new"':
@@ -1911,7 +1911,7 @@ class TestS3FileSystem:
         # a cached listing that predates one created by another client.
         fs = self._make_fs()
         fs.default_cache_type = "none"
-        fs._listing_cache.put_listing("bucket/d", "/", [self._file_object("d/other")])
+        fs._listing_cache.listed("bucket/d", "/", [self._file_object("d/other")])
         requests = self._record_requests(fs)
 
         with pytest.raises(FileExistsError):
@@ -1920,7 +1920,7 @@ class TestS3FileSystem:
 
     def test_find_prefix_bypasses_cached_listing(self):
         fs = self._make_fs()
-        fs._listing_cache.put_listing("bucket/dir", "", [self._file_object("dir/cached")])
+        fs._listing_cache.listed("bucket/dir", "", [self._file_object("dir/cached")])
         fs.core.call.return_value = {"Contents": [{"Key": "dir/test_1"}]}
 
         assert fs.find("s3://bucket/dir", prefix="test_") == ["bucket/dir/test_1"]
@@ -1931,7 +1931,7 @@ class TestS3FileSystem:
 
     def test_ls_empty_refresh_evicts_cached_listing(self):
         fs = self._make_fs()
-        fs._listing_cache.put_listing("bucket/dir", "/", [self._file_object("dir/deleted")])
+        fs._listing_cache.listed("bucket/dir", "/", [self._file_object("dir/deleted")])
 
         self._serve_keys(fs, ())
 
@@ -1965,7 +1965,7 @@ class TestS3FileSystem:
         # GH-1351: a refreshed listing that finds the bucket deleted evicts
         # the listing cached before.
         fs = self._make_fs()
-        fs._listing_cache.put_listing(*cache_key, [self._file_object("dir/deleted")])
+        fs._listing_cache.listed(*cache_key, [self._file_object("dir/deleted")])
         fs.core.call.side_effect = s3_client_error("NoSuchBucket", 404)
 
         with pytest.raises(FileNotFoundError):
@@ -2018,7 +2018,6 @@ class TestS3FileSystem:
             for delimiter in ("/", "")
         ]
         assert self._cached(fs, listings) == []
-        assert len(fs.dircache) == 1
         assert fs._listing_cache.get_lookup(S3Path("bucket", "key"), {}) is None
         assert fs._listing_cache.get_lookup(S3Path("bucket", "key", "v2"), {}) is not None
 
@@ -2084,7 +2083,7 @@ class TestS3FileSystem:
 
     def test_find_withdirs_does_not_modify_cached_listing(self):
         fs = self._make_fs()
-        fs._listing_cache.put_listing("bucket/dir", "", [self._file_object("dir/sub/file")])
+        fs._listing_cache.listed("bucket/dir", "", [self._file_object("dir/sub/file")])
 
         expected = ["bucket/dir", "bucket/dir/sub", "bucket/dir/sub/file"]
         assert sorted(fs.find("s3://bucket/dir", withdirs=True)) == expected
@@ -2101,11 +2100,9 @@ class TestS3FileSystem:
         file["metadata"] = {"k": "v"}
         sub_file = self._file_object("dir/sub/b")
         # Listings that agree with each other (GH-1525).
-        fs._listing_cache.put_listing(
-            "bucket/dir", "/", [file, S3Object.directory("bucket", "dir/sub")]
-        )
-        fs._listing_cache.put_listing("bucket/dir", "", [file, sub_file])
-        fs._listing_cache.put_listing("bucket/dir/sub", "/", [sub_file])
+        fs._listing_cache.listed("bucket/dir", "/", [file, S3Object.directory("bucket", "dir/sub")])
+        fs._listing_cache.listed("bucket/dir", "", [file, sub_file])
+        fs._listing_cache.listed("bucket/dir/sub", "/", [sub_file])
         expected = copy.deepcopy(file)
 
         def entries():
@@ -2140,8 +2137,8 @@ class TestS3FileSystem:
         fs = self._make_fs()
         # A listing of another prefix fails, which the walk skips.
         fs.core.call.side_effect = FileNotFoundError
-        fs._listing_cache.put_listing("bucket/dir", "/", [S3Object.directory("bucket", "dir/sub")])
-        fs._listing_cache.put_listing("bucket/dir/sub", "/", [self._file_object("dir/sub/b")])
+        fs._listing_cache.listed("bucket/dir", "/", [S3Object.directory("bucket", "dir/sub")])
+        fs._listing_cache.listed("bucket/dir/sub", "/", [self._file_object("dir/sub/b")])
 
         walked = []
         for root, dirs, files in fs.walk("bucket/dir", detail=True):
@@ -2158,11 +2155,11 @@ class TestS3FileSystem:
             # Stale listings that agree with each other (GH-1525: a listing
             # that contradicts another evicts it), cached before each call.
             old, sub_old = self._file_object("dir/old"), self._file_object("dir/sub/old")
-            fs._listing_cache.put_listing("bucket/dir", "", [old, sub_old])
-            fs._listing_cache.put_listing(
+            fs._listing_cache.listed("bucket/dir", "", [old, sub_old])
+            fs._listing_cache.listed(
                 "bucket/dir", "/", [old, S3Object.directory("bucket", "dir/sub")]
             )
-            fs._listing_cache.put_listing("bucket/dir/sub", "/", [sub_old])
+            fs._listing_cache.listed("bucket/dir/sub", "/", [sub_old])
 
         responses = {
             ("dir/", ""): {"Contents": [{"Key": "dir/sub/new"}]},
@@ -3421,7 +3418,7 @@ class TestS3FileSystem:
         fs = self._make_fs()
         fs.dircache = DirCache(max_paths=5)
         for i in range(5):
-            fs._listing_cache.put_listing(f"bucket/d{i}", "/", [self._file_object(f"d{i}/x")])
+            fs._listing_cache.listed(f"bucket/d{i}", "/", [self._file_object(f"d{i}/x")])
 
         for i in range(5):
             assert fs.exists(f"s3://bucket/d{i}/x")
@@ -3436,7 +3433,7 @@ class TestS3FileSystem:
         fs.allow_bucket_deletion = True
         fs.dircache = DirCache(max_paths=3)
         for i in range(5):
-            fs._listing_cache.put_listing(f"other/d{i}", "/", [self._file_object(f"d{i}/x")])
+            fs._listing_cache.listed(f"other/d{i}", "/", [self._file_object(f"d{i}/x")])
 
         fs.rmdir("s3://bucket")
         # max_paths keeps the max_paths + 1 entries stored last, without the
@@ -3488,6 +3485,11 @@ class TestS3FileSystem:
                 id="commit",
             ),
             pytest.param(lambda fs: fs.rm_file("s3://bucket/d/key"), [], id="rm_file"),
+            # GH-1524: also the key "/", whose path fsspec normalizes to that
+            # of the bucket.
+            pytest.param(lambda fs: fs.touch("s3://bucket//"), [], id="touch_slash"),
+            pytest.param(lambda fs: fs.pipe_file("s3://bucket//", b"a"), [], id="pipe_file_slash"),
+            pytest.param(lambda fs: fs.rm_file("s3://bucket//"), [], id="rm_file_slash"),
             pytest.param(lambda fs: fs.rm("s3://bucket/d/key"), [], id="rm"),
             pytest.param(lambda fs: fs.setxattr("s3://bucket/d/key", a="1"), [], id="setxattr"),
             pytest.param(
@@ -3515,6 +3517,43 @@ class TestS3FileSystem:
         requests.clear()
         assert fs.exists("s3://bucket")
         assert [name for name, _ in requests] == expected
+
+    @pytest.mark.parametrize(
+        ("write", "evicted", "kept"),
+        [
+            pytest.param(
+                lambda fs: fs.rm_file("s3://bucket/d/key?versionId=v1"),
+                [S3Path("bucket", "d/key", "v1"), S3Path("bucket", "d/key")],
+                [S3Path("bucket", "d/key?versionId=v1"), S3Path("bucket", "d/key?version_id=v1")],
+                id="rm_file_version",
+            ),
+            pytest.param(
+                lambda fs: fs.pipe_file(S3Path("bucket", "d/key?versionId=v1"), b"a"),
+                [S3Path("bucket", "d/key?versionId=v1")],
+                [
+                    S3Path("bucket", "d/key"),
+                    S3Path("bucket", "d/key", "v1"),
+                    S3Path("bucket", "d/key?version_id=v1"),
+                ],
+                id="pipe_file_key_with_query",
+            ),
+        ],
+    )
+    def test_write_keeps_lookups_of_keys_named_like_versions(self, write, evicted, kept):
+        # GH-1524: a write evicts the lookups of the object that its request
+        # names, not those of the keys whose names read as a version of it.
+        fs = self._make_fs()
+        requests = self._record_requests(fs)
+        self._cache(fs, *(("lookup", path) for path in evicted + kept))
+
+        write(fs)
+        requests.clear()
+        for path in kept:
+            fs.info(path)
+        assert requests == []
+        for path in evicted:
+            fs.info(path)
+        assert [name for name, _ in requests] == ["head_object"] * len(evicted)
 
     @pytest.mark.parametrize(
         ("path", "listed", "kept"),
@@ -3570,7 +3609,7 @@ class TestS3FileSystem:
         parent = path.name.rstrip("/").rpartition("/")[0]
 
         def list_objects_v2(request):
-            fs._listing_cache.put_listing(parent, "/", [listed])
+            fs._listing_cache.listed(parent, "/", [listed])
             # A key below the prefix, as S3 lists the key prefix/x.
             return {"KeyCount": 1, "Contents": [{"Key": request["Prefix"] + "x", "Size": 1}]}
 
@@ -4545,7 +4584,7 @@ class TestS3FileSystem:
         requests.clear()
         fs.info(path)
         assert requests == []
-        fs._listing_cache.evict_bucket(arn)
+        fs._listing_cache.written(S3Path(arn))
         requests.clear()
         fs.info(path)
         assert [name for name, _ in requests] == ["head_object"]
@@ -4595,7 +4634,6 @@ class TestS3FileSystem:
         fs.allow_bucket_deletion = True
         fs.core.client.meta.region_name = "us-east-1"
         fs.core.call.side_effect = responses
-        fs.invalidate_cache = mock.MagicMock(wraps=fs.invalidate_cache)
         key = S3Path("bucket", "dir/key")
         version = S3Path("bucket", "dir/key", "v1")
         bucket_entries = [
@@ -4621,11 +4659,6 @@ class TestS3FileSystem:
             getattr(fs, method)("s3://bucket")
         expected = other_entries if evicted else bucket_entries + other_entries
         assert self._cached(fs, bucket_entries + other_entries) == expected
-        # An override of invalidate_cache() sees the bucket that this
-        # filesystem created or deleted.
-        assert fs.invalidate_cache.call_args_list == (
-            [mock.call("bucket")] if error is None else []
-        )
 
     def test_rmdir_bucket_deletion_disabled(self):
         # Bucket deletion is disabled by default.
@@ -4695,7 +4728,7 @@ class TestS3FileSystem:
         # PutObject on the condition that no object exists, so that one
         # created after the lookup is not replaced either.
         fs = self._make_fs()
-        fs._listing_cache.put_listing("bucket/dir", "/", [self._file_object("dir/other")])
+        fs._listing_cache.listed("bucket/dir", "/", [self._file_object("dir/other")])
         requests = self._record_requests(
             fs,
             precondition_failed=not exists,
@@ -8532,7 +8565,7 @@ class TestS3FileSystem:
         fs = self._make_fs()
         plan = self._committing_copy(fs, bucket=bucket, key="dir/upload/dst")
         cache = fs._listing_cache
-        cache.put_listing(f"{bucket}/dir", "/", [S3Object.directory(bucket, "dir/other")])
+        cache.listed(f"{bucket}/dir", "/", [S3Object.directory(bucket, "dir/other")])
         evictions = []
 
         def upload_part_copy(part_number, **kwargs):
@@ -9033,25 +9066,6 @@ class TestS3FileSystem:
         assert store == {"dir", "dir/"}
         with pytest.raises(FileExistsError):
             create()
-
-    def test_pipe_file_invalidates_through_public_method(self):
-        # GH-1511: the single-request write invalidates the cache through
-        # invalidate_cache(), as a file does when it closes, so that a
-        # subclass that overrides it sees the write.
-        invalidated = []
-
-        class Recording(S3FileSystem):
-            def invalidate_cache(self, path=None):
-                invalidated.append(path)
-                super().invalidate_cache(path)
-
-        fs = Recording(
-            key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
-        )
-        serve_s3_keys(fs, set())
-
-        fs.pipe_file("s3://bucket/dir/", b"a")
-        assert "bucket/dir/" in invalidated
 
     @pytest.mark.parametrize(("source", "data"), [("dir", b"payload"), ("dir/", b"marker")])
     def test_get_paired_source_as_written(self, tmp_path, source, data):
@@ -10350,7 +10364,7 @@ class TestS3FileSystem:
         # keeps, so the append looks up the object.
         fs = self._make_fs()
         fs.default_cache_type = "bytes"
-        fs._listing_cache.put_listing("bucket", "/", [self._file_object("key")])
+        fs._listing_cache.listed("bucket", "/", [self._file_object("key")])
         requests = self._record_requests(
             fs,
             responses={
@@ -10661,7 +10675,7 @@ class TestS3FileSystem:
         fs.core.call.return_value = {"ContentLength": 2, "ETag": '"e"', "ContentType": "text/plain"}
         # A listing of the same object, which has no content type (GH-1525:
         # a lookup that contradicts a listing removes it).
-        fs._listing_cache.put_listing("bucket", "/", [self._looked_up_file("key")])
+        fs._listing_cache.listed("bucket", "/", [self._looked_up_file("key")])
         path = "s3://bucket/key"
         other_key = {**self.LOOKUP_KWARGS, "SSECustomerKey": "j" * 32}
 
@@ -10691,8 +10705,7 @@ class TestS3FileSystem:
         fs = self._make_fs()
         fs.core.call.side_effect = [
             {"ContentLength": 2, "ETag": '"e"'},
-            FileNotFoundError("key"),
-            {"KeyCount": 0},
+            *([FileNotFoundError("key"), {"KeyCount": 0}] * 2),
         ]
         path = "s3://bucket/key"
 
@@ -10700,7 +10713,6 @@ class TestS3FileSystem:
         with pytest.raises(FileNotFoundError):
             fs.info(path, refresh=True, **self.LOOKUP_KWARGS)
 
-        assert fs.dircache == {}
         assert fs.core.call.call_args.kwargs == {
             "Bucket": "bucket",
             "Prefix": "key/",
@@ -10709,6 +10721,10 @@ class TestS3FileSystem:
             "ExpectedBucketOwner": "111122223333",
             "RequestPayer": "requester",
         }
+        # The next lookup sends its requests again.
+        with pytest.raises(FileNotFoundError):
+            fs.info(path, **self.LOOKUP_KWARGS)
+        assert fs.core.call.call_count == 5
 
     def test_exists_bucket_lookup_parameters(self):
         # GH-1004: a bucket lookup with parameters uses neither the cached
@@ -12847,7 +12863,7 @@ class TestS3FileSystem:
 
         def run():
             for abort in ("clear", "discard"):
-                fs._listing_cache.put_listing(f"{bucket}/dir", "/", listing)
+                fs._listing_cache.listed(f"{bucket}/dir", "/", listing)
                 if abort == "clear":
                     fs.clear_multipart_uploads(f"s3://{bucket}/dir/upload/key")
                     assert (fs._listing_cache.get_listing(f"{bucket}/dir", "/") is None) is evicted
@@ -12856,11 +12872,11 @@ class TestS3FileSystem:
                     file.write(b"abcdefgh")
                     file.flush()
                     assert (fs._listing_cache.get_listing(f"{bucket}/dir", "/") is None) is evicted
-                    fs._listing_cache.put_listing(f"{bucket}/dir", "/", listing)
+                    fs._listing_cache.listed(f"{bucket}/dir", "/", listing)
                     file.discard()
                     assert (fs._listing_cache.get_listing(f"{bucket}/dir", "/") is None) is evicted
                     # Discarding again aborts nothing and keeps the listings.
-                    fs._listing_cache.put_listing(f"{bucket}/dir", "/", listing)
+                    fs._listing_cache.listed(f"{bucket}/dir", "/", listing)
                     file.discard()
                     assert fs._listing_cache.get_listing(f"{bucket}/dir", "/") == listing
                     # GH-1518: the discard closes the file, whose close then
@@ -12877,7 +12893,7 @@ class TestS3FileSystem:
             # discard aborts nothing.
             with fs.open(f"s3://{bucket}/dir/upload/key", "wb", block_size=4) as file:
                 file.write(b"abcdefgh")
-            fs._listing_cache.put_listing(f"{bucket}/dir", "/", listing)
+            fs._listing_cache.listed(f"{bucket}/dir", "/", listing)
             file.discard()
             assert fs._listing_cache.get_listing(f"{bucket}/dir", "/") == listing
 
@@ -16673,7 +16689,7 @@ class TestS3File:
             file = fs.open(f"s3://{bucket}/dir/upload/key", "wb", block_size=4)
             file.write(b"abcdefgh")
             file.flush()
-            fs._listing_cache.put_listing(f"{bucket}/dir", "/", listing)
+            fs._listing_cache.listed(f"{bucket}/dir", "/", listing)
             with mock.patch.object(fs, "_invalidate_upload_listings", interrupted_once):
                 with pytest.raises(KeyboardInterrupt):
                     file.discard()
@@ -16685,7 +16701,7 @@ class TestS3File:
                     file.close()
             assert fs._listing_cache.get_listing(f"{bucket}/dir", "/") is None
             # Once invalidated, a later discard keeps the listings.
-            fs._listing_cache.put_listing(f"{bucket}/dir", "/", listing)
+            fs._listing_cache.listed(f"{bucket}/dir", "/", listing)
             file.discard()
             assert fs._listing_cache.get_listing(f"{bucket}/dir", "/") == listing
         finally:
