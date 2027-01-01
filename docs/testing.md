@@ -368,9 +368,13 @@ aws --region us-west-2 cloudformation create-stack \
     ParameterKey=S3TablesBucketName,ParameterValue=YOUR_UNIQUE_TABLE_BUCKET \
     ParameterKey=RoleName,ParameterValue=pyathena-test-ci \
     ParameterKey=SparkRoleName,ParameterValue=pyathena-test-spark \
+    ParameterKey=Spark35RoleName,ParameterValue=pyathena-test-spark35 \
     ParameterKey=WorkGroupName,ParameterValue=pyathena-test \
     ParameterKey=SparkWorkGroupName,ParameterValue=pyathena-test-spark \
-    ParameterKey=ManagedWorkGroupName,ParameterValue=pyathena-test-managed
+    ParameterKey=Spark35WorkGroupName,ParameterValue=pyathena-test-spark35 \
+    ParameterKey=ManagedWorkGroupName,ParameterValue=pyathena-test-managed \
+    ParameterKey=DuckDBWorkGroupName,ParameterValue=pyathena-test-duckdb \
+    ParameterKey=DuckDBS3WorkGroupName,ParameterValue=pyathena-test-duckdb-s3
 ```
 
 If the account already has the GitHub OIDC provider, supply its ARN as the `OIDCProviderArn` parameter.
