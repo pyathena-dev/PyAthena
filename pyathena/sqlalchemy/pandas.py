@@ -28,6 +28,7 @@ class AthenaPandasDialect(AthenaDialect):
 
     Query Parameters:
         In addition to the base dialect parameters:
+
         - unload: If "true", use UNLOAD for Parquet output (better performance
           for large datasets)
         - engine: CSV parsing engine ("c", "python", or "pyarrow")
@@ -43,7 +44,7 @@ class AthenaPandasDialect(AthenaDialect):
 
     See Also:
         :class:`~pyathena.pandas.cursor.PandasCursor`: The underlying cursor
-            implementation.
+        implementation.
         :class:`~pyathena.sqlalchemy.base.AthenaDialect`: Base dialect class.
     """
 

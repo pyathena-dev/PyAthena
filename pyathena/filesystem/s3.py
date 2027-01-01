@@ -1176,10 +1176,11 @@ class S3FileSystem(AbstractFileSystem):
             detail: If True, return S3Object instances; if False, return paths as strings.
             refresh: If True, bypass cache and fetch fresh results from S3.
             **kwargs: Additional arguments including:
-                versions: If True, list all versions of the objects, named
-                    ``bucket/key?versionId=<id>`` except for the ``null``
-                    version. Requires the filesystem to be constructed with
-                    ``version_aware=True``.
+
+                - ``versions``: If True, list all versions of the objects,
+                  named ``bucket/key?versionId=<id>`` except for the ``null``
+                  version. Requires the filesystem to be constructed with
+                  ``version_aware=True``.
 
         Returns:
             Copies of the entries (if detail=True; see :meth:`S3Object.copy`),
@@ -1758,11 +1759,12 @@ class S3FileSystem(AbstractFileSystem):
             withdirs: Whether to include directories in results (None = default behavior).
             detail: If True, return dict of {path: S3Object}; if False, return list of paths.
             **kwargs: Additional arguments including:
-                prefix: Key prefix, relative to the path, to filter the listed keys
-                    by. Each slash in the prefix counts as one level of maxdepth.
-                    With withdirs, the directories above the prefix, such as
-                    ``sub`` for ``sub/deep/``, are not included.
-                refresh: If True, bypass the cache and list from S3.
+
+                - ``prefix``: Key prefix, relative to the path, to filter the
+                  listed keys by. Each slash in the prefix counts as one level
+                  of maxdepth. With withdirs, the directories above the prefix,
+                  such as ``sub`` for ``sub/deep/``, are not included.
+                - ``refresh``: If True, bypass the cache and list from S3.
 
         Returns:
             Dictionary mapping paths to copies of their entries (if
@@ -3195,9 +3197,11 @@ class S3FileSystem(AbstractFileSystem):
             create_parents: If True, create the bucket when it does not exist,
                 even if the path contains a key prefix.
             **kwargs: Additional arguments including:
-                acl: Canned ACL to apply to the bucket.
-                region_name: Region to create the bucket in. Defaults to the
-                    client's region.
+
+                - ``acl``: Canned ACL to apply to the bucket.
+                - ``region_name``: Region to create the bucket in. Defaults to
+                  the client's region.
+
                 Other parameters that the CreateBucket API accepts, such as
                 ``ObjectLockEnabledForBucket``, are passed to it; the others
                 are ignored, for fsspec compatibility.
@@ -5639,9 +5643,11 @@ class S3FileSystem(AbstractFileSystem):
                 ``S3Path``, whose bucket, key and version are used as they are.
             expiration: URL expiration time in seconds. Defaults to 3600 (1 hour).
             **kwargs: Additional parameters including:
-                client_method: S3 operation ('get_object', 'put_object', etc.).
-                             Defaults to 'get_object'.
-                Additional parameters passed to the S3 operation.
+
+                - ``client_method``: S3 operation ('get_object', 'put_object',
+                  etc.). Defaults to 'get_object'.
+
+                The other parameters are passed to the S3 operation.
 
         Returns:
             Presigned URL string that provides temporary access to the S3 object.

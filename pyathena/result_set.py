@@ -389,6 +389,7 @@ class AthenaResultSet(CursorIterator):
 
     This is the base result set implementation used by the standard Cursor.
     Specialized implementations exist for different output formats:
+
         - :class:`~pyathena.arrow.result_set.AthenaArrowResultSet`: Apache Arrow format
         - :class:`~pyathena.pandas.result_set.AthenaPandasResultSet`: Pandas DataFrame
         - :class:`~pyathena.s3fs.result_set.AthenaS3FSResultSet`: S3 file-based access

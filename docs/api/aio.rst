@@ -16,8 +16,7 @@ This section covers the native asyncio connection, cursors, and base classes.
 Connection
 ----------
 
-.. automodule:: pyathena
-   :members: aio_connect
+.. autofunction:: pyathena.aio_connect
 
 .. autoclass:: pyathena.aio.connection.AioConnection
    :members:

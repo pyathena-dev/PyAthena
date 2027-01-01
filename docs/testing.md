@@ -34,15 +34,14 @@ Install the tools pinned in `.mise.toml`, including Python 3.14, with [mise](htt
 mise install
 export UV_PYTHON=3.14
 just docs lint
+just docs check
 just docs build
 ```
 
+`just docs check` builds the working tree, including uncommitted documentation changes, under `docs/_build/current`, and fails on any Sphinx warning.
+It downloads the inventories of the projects in `intersphinx_mapping` (`docs/conf.py`), and a failed download is a warning.
 `just docs build` builds `master`, the latest patch release of the newest minor versions (`SMV_MINOR_VERSIONS` in `docs/conf.py`), and the latest release of the previous major version if that tag contains `docs/conf.py`, with sphinx-multiversion.
-To check the working tree, including uncommitted documentation changes, also run:
-
-```bash
-uv run sphinx-build -b html docs docs/_build/current
-```
+It does not fail on warnings, because the released versions keep theirs.
 
 ## AWS environment
 

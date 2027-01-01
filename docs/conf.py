@@ -6,6 +6,8 @@ import re
 import subprocess
 from datetime import UTC, datetime
 
+from docutils import nodes
+
 
 def get_version():
     """Get version from git tags.
@@ -131,6 +133,8 @@ def add_versions_newest_first(app, pagename, templatename, context, doctree):
 def setup(app):
     """Sphinx setup hook."""
     app.connect("config-inited", config_inited)
+    # SQLAlchemy's own role, in the docstrings that the dialects inherit
+    app.add_generic_role("paramref", nodes.literal)
     # Run after sphinx-multiversion adds ``versions`` at the default priority
     app.connect("html-page-context", add_versions_newest_first, priority=600)
 
@@ -185,7 +189,9 @@ napoleon_include_special_with_doc = True
 napoleon_use_admonition_for_examples = False
 napoleon_use_admonition_for_notes = False
 napoleon_use_admonition_for_references = False
-napoleon_use_ivar = False
+# Attributes sections become a field list; an attribute directive for each entry would
+# duplicate the member that autodoc documents.
+napoleon_use_ivar = True
 napoleon_use_param = True
 napoleon_use_rtype = True
 napoleon_preprocess_types = False
@@ -210,6 +216,7 @@ intersphinx_mapping = {
     "python": ("https://docs.python.org/3", None),
     "pandas": ("https://pandas.pydata.org/pandas-docs/stable", None),
     "pyarrow": ("https://arrow.apache.org/docs/", None),
+    "sqlalchemy": ("https://docs.sqlalchemy.org/en/20/", None),
 }
 
 templates_path = ["_templates"]

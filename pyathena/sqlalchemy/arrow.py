@@ -29,6 +29,7 @@ class AthenaArrowDialect(AthenaDialect):
 
     Query Parameters:
         In addition to the base dialect parameters:
+
         - unload: If "true", use UNLOAD for Parquet output (better performance
           for large datasets)
 
@@ -42,7 +43,7 @@ class AthenaArrowDialect(AthenaDialect):
 
     See Also:
         :class:`~pyathena.arrow.cursor.ArrowCursor`: The underlying cursor
-            implementation.
+        implementation.
         :class:`~pyathena.sqlalchemy.base.AthenaDialect`: Base dialect class.
     """
 

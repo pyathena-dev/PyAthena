@@ -437,11 +437,9 @@ class AsyncCursor(BaseCursor):
             **kwargs: Unknown keyword arguments raise TypeError.
 
         Returns:
-            Tuple of (query_id, future) where:
-            - query_id: Athena query execution ID for tracking
-            - future: Future object for result retrieval, which raises
-              ``ProgrammingError`` if the cursor closes before the query finishes
-              (see :meth:`close`)
+            Tuple of the Athena query execution ID, for tracking, and a future for
+            result retrieval, which raises ``ProgrammingError`` if the cursor closes
+            before the query finishes (see :meth:`close`).
 
         Raises:
             ProgrammingError: If the cursor is closed.
