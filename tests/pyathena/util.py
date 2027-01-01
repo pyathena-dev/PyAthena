@@ -61,7 +61,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 import pyathena
 from pyathena.aio.connection import AioConnection
 from pyathena.connection import Connection
-from pyathena.engine import ATHENA_DUCKDB, ENGINE_VERSION_3
+from pyathena.engine import ATHENA_DUCKDB, ATHENA_ENGINE_VERSION_3, ENGINE_VERSION_3
 from pyathena.error import ProgrammingError
 from pyathena.filesystem import s3_retry
 from pyathena.filesystem.s3 import S3FileSystem
@@ -1044,12 +1044,18 @@ def connect(schema_name: str = "default", **kwargs: Any) -> Connection[Any]:
     Args:
         schema_name: The schema name.
         **kwargs: More connection arguments. Without ``work_group``, the
-            connection uses ``ENV.default_work_group``.
+            connection uses ``ENV.default_work_group`` and, unless
+            ``engine_version`` is given, Athena engine version 3 for all of its
+            queries, so that it sends no ``GetWorkGroup`` request. Parallel CI
+            jobs exceed the rate limit of that request. A test of the engine
+            lookup gives ``work_group``.
 
     Returns:
         The connection.
     """
-    kwargs.setdefault("work_group", ENV.default_work_group)
+    if "work_group" not in kwargs:
+        kwargs["work_group"] = ENV.default_work_group
+        kwargs.setdefault("engine_version", ATHENA_ENGINE_VERSION_3)
     return pyathena.connect(schema_name=schema_name, **kwargs)
 
 
@@ -1059,12 +1065,18 @@ async def connect_aio(schema_name: str = "default", **kwargs: Any) -> AioConnect
     Args:
         schema_name: The schema name.
         **kwargs: More connection arguments. Without ``work_group``, the
-            connection uses ``ENV.default_work_group``.
+            connection uses ``ENV.default_work_group`` and, unless
+            ``engine_version`` is given, Athena engine version 3 for all of its
+            queries, so that it sends no ``GetWorkGroup`` request. Parallel CI
+            jobs exceed the rate limit of that request. A test of the engine
+            lookup gives ``work_group``.
 
     Returns:
         The connection.
     """
-    kwargs.setdefault("work_group", ENV.default_work_group)
+    if "work_group" not in kwargs:
+        kwargs["work_group"] = ENV.default_work_group
+        kwargs.setdefault("engine_version", ATHENA_ENGINE_VERSION_3)
     return await pyathena.aio_connect(schema_name=schema_name, **kwargs)
 
 
@@ -1103,13 +1115,17 @@ def _engine_url(driver: str, options: dict[str, Any]) -> URL:
             that the URL query encodes, such as ``"col_1,col_2"``.
 
     Returns:
-        The URL of ``ENV.schema``, with the options added to its query.
+        The URL of ``ENV.schema``, with the options added to its query. Without
+        ``work_group`` and ``engine_version``, it gives Athena engine version 3,
+        as ``connect()`` does.
 
     Raises:
         TypeError: If an option is not in ``ENGINE_OPTIONS``.
     """
     if unknown := sorted(options.keys() - ENGINE_OPTIONS):
         raise TypeError(f"Unknown engine options: {', '.join(unknown)}")
+    if "work_group" not in options:
+        options = {"engine_version": ATHENA_ENGINE_VERSION_3, **options}
     url = make_url(
         SQLALCHEMY_CONNECTION_STRING.format(
             region_name=ENV.region_name,
