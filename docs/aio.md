@@ -480,11 +480,13 @@ async with await fs.open_async("s3://my-bucket/data/file.bin", "rb") as f:
   close in a task that is handling its own cancellation, such as one in a `finally`
   block of the cancelled task, does not raise that error, so that the cancellation
   propagates. A commit that fails aborts the upload; leaving the block with an
-  exception afterward does not abort it again, also if that abort failed. An interrupt
-  while the commit is being queued, such as a repeated Ctrl+C under `asyncio.run()`,
-  closes the file without committing it and aborts its multipart upload, if any. A
-  further interrupt during that cleanup can leave the multipart upload incomplete; the
-  close still does not wait forever.
+  exception afterward does not abort it again, also if that abort failed.
+- An interrupt while the commit is being queued, such as a repeated Ctrl+C under
+  `asyncio.run()`, closes the file. If the commit has not started, it is cancelled: the
+  written data is not committed, and the multipart upload, if any, is aborted. If it has
+  started, the close waits for it to end, and the object is written unless the commit
+  fails. A further interrupt during that cleanup can leave the multipart upload
+  incomplete; the close still does not wait forever.
 - Closing a file, or leaving its `async with` block, waits for its range reads, commit,
   and abort, also if the task is cancelled, and raises the cancellation after they end.
 - Closing the file, its final `flush(force=True)`, and leaving its `async with` block

@@ -4711,11 +4711,13 @@ class S3FileSystem(AbstractFileSystem):
         Writes data up to the block size with a single PutObject request
         instead of the inherited ``open()`` + ``write()`` path. Larger data
         and writes inside an fsspec transaction go through the buffered
-        path, which uploads the data as a parallel multipart upload and
-        keeps the deferred-commit semantics of transactions. A write that
-        fails on that path leaves the existing object unchanged. Both paths
-        write the key as written, also one that ends in a slash, such as
-        ``dir/`` for ``s3://bucket/dir/`` and ``/`` for ``s3://bucket//``,
+        path, which uploads data of the block size or more as a parallel
+        multipart upload, and smaller data with a single PutObject request.
+        Inside a transaction, the completion of the multipart upload or the
+        PutObject request is deferred until the transaction commits. A write
+        that fails on that path leaves the existing object unchanged. Both
+        paths write the key as written, also one that ends in a slash, such
+        as ``dir/`` for ``s3://bucket/dir/`` and ``/`` for ``s3://bucket//``,
         while ``open()`` writes the key without the trailing slashes.
 
         Args:
@@ -5545,7 +5547,9 @@ class S3FileSystem(AbstractFileSystem):
                 the size of the object, updated with the number of bytes that
                 each write of the destination takes. A write that takes fewer
                 bytes than it is given is called again with the rest, and one
-                that takes none raises ``OSError``.
+                that returns 0 raises ``OSError``. One that returns None
+                counts as having taken all of them, so a non-blocking raw
+                file is not supported.
             outfile: A file-like object to write to instead of ``lpath``.
             **kwargs: The arguments of ``open()``, such as ``block_size``,
                 ``max_workers``, ``version_id``, and ``s3_additional_kwargs``,
@@ -6112,7 +6116,9 @@ class S3FileSystem(AbstractFileSystem):
         ``bucket/a/dir?versionId=v1`` for the key ``a/dir?versionId=v1/x``.
         A path that ends in slashes is invalidated both with and without
         them, since lookups strip them while a key such as ``dir//`` is
-        listed in the directory ``bucket/dir/``. A path string is read by
+        listed in the directory ``bucket/dir/``. The slashes after a version
+        ID are part of the ID instead: ``bucket/key?versionId=v1/``
+        invalidates the version ``v1/``, not ``v1``. A path string is read by
         this grammar without being parsed, so that a name that a listing
         returns, such as ``bucket/?versionId=v1`` of the key ``?versionId=v1``,
         raises nothing; a path that starts with two protocols raises
