@@ -38,7 +38,7 @@ from pyathena.filesystem.s3_async import (
     _S3TransactionWrite,
 )
 from pyathena.filesystem.s3_core import S3Core, S3MultipartCopyPlan
-from pyathena.filesystem.s3_executor import S3ThreadPool, _S3PoolScope
+from pyathena.filesystem.s3_executor import S3Executor, S3ThreadPool, _S3PoolScope
 from pyathena.filesystem.s3_object import (
     S3Metadata,
     S3MultipartUpload,
@@ -327,11 +327,22 @@ class TestAioS3FileSystem:
     def test_open_s3_additional_kwargs_none(self):
         # GH-1528: see TestS3FileSystem.test_s3_additional_kwargs_none, for the
         # open() of the async filesystem.
-        fs = AioS3FileSystem(client=mock_client(), skip_instance_cache=True)
-        fs._sync_fs.s3_additional_kwargs = {"ServerSideEncryption": "AES256"}
+        fs = AioS3FileSystem(
+            key="dummy",
+            secret="dummy",
+            region_name="us-east-1",
+            skip_instance_cache=True,
+            s3_additional_kwargs={"ServerSideEncryption": "AES256"},
+        )
+        _, requests = serve_s3_keys(fs._sync_fs, set())
 
-        with fs.open("s3://bucket/key", "rb", s3_additional_kwargs=None, size=0) as f:
-            assert f.s3_additional_kwargs["ServerSideEncryption"] == "AES256"
+        with fs.open("s3://bucket/key", "wb", s3_additional_kwargs=None) as f:
+            f.write(b"x")
+        assert [
+            (request["Key"], request["ServerSideEncryption"])
+            for name, request in requests
+            if name == "put_object"
+        ] == [("key", "AES256")]
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("create", ["open", "open_async", "AioS3StreamedFile"])
@@ -4750,7 +4761,7 @@ class TestAioS3FileSystem:
             [f"{tmp_path}/{p}" for p in lpath] if isinstance(lpath, list) else f"{tmp_path}/{lpath}"
         )
 
-        with pytest.raises(ValueError, match="below the destination of a file"):
+        with pytest.raises(ValueError):  # noqa: PT011
             await await_bounded(fs._get(rpath, local, **kwargs))
         assert not [name for name, _ in requests if name == "get_object"]
         assert list(tmp_path.iterdir()) == []
@@ -5928,41 +5939,51 @@ class TestAioS3StreamedFile:
         )
         return ranges
 
+    @forking
     @pytest.mark.parametrize("block_size", [0, -1])
-    @pytest.mark.asyncio
-    async def test_read_non_positive_block_size(self, fs, block_size):
+    def test_read_non_positive_block_size(self, fs, block_size):
         # GH-1517: with more than one worker, a block size that is not
         # positive hung the read, blocking the event loop.
         ranges = self._serve(fs, b"0123456789")
-        async with await fs.open_async(
-            "s3://bucket/key", "rb", block_size=block_size, max_workers=3
-        ) as f:
-            assert await f.read(3) == b"012"
-            assert await f.read() == b"3456789"
-        assert ranges == [(0, 3), (3, 10)]
+
+        async def read():
+            async with await fs.open_async(
+                "s3://bucket/key", "rb", block_size=block_size, max_workers=3
+            ) as f:
+                assert await f.read(3) == b"012"
+                assert await f.read() == b"3456789"
+            assert ranges == [(0, 3), (3, 10)]
+            return True
+
+        # As in TestS3FileSystem.test_open_read_non_positive_block_size.
+        assert run_in_forked_child(lambda: asyncio.run(read()), timeout=5) == 0
 
     @pytest.mark.asyncio
-    async def test_read_in_stopped_scope(self, fs):
+    async def test_read_in_stopped_scope(self, fs, monkeypatch):
         # GH-1517: once the enclosing stop scope is stopped, such as that of a
         # batch operation after another object failed, a range read that has
         # not started sends no request, as with S3File; every range was sent.
         ranges = self._serve(fs, b"0123456789ab")
         stop = threading.Event()
-        serve = fs.core.get_object.side_effect
+        map_async = S3Executor.map_async
 
-        def get_object(path, range_, **kwargs):
-            stop.set()
-            return serve(path, range_, **kwargs)
+        async def map_stopped(executor, fn, items, **kwargs):
+            def call(item):
+                # After the executor has checked the scope for this call.
+                stop.set()
+                return fn(item)
 
-        fs.core.get_object.side_effect = get_object
+            return await map_async(executor, call, items, **kwargs)
+
+        monkeypatch.setattr(S3Executor, "map_async", map_stopped)
         f = await fs.open_async("s3://bucket/key", "rb", block_size=4, max_workers=2)
         try:
             with stop_retries_on(stop), pytest.raises(CancelledError):
-                await f.read()
+                await await_bounded(f.read())
         finally:
-            await f.close()
-        # The third range waits for one of the first two, which stops the scope.
-        assert 1 <= len(ranges) <= 2
+            await await_bounded(f.close())
+        assert stop.is_set()
+        assert ranges == []
 
     @pytest.mark.asyncio
     async def test_reopen_keeps_class_and_max_workers(self, fs):

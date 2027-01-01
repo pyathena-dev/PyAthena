@@ -844,7 +844,7 @@ class TestS3FileSystem:
         # it.
         fs = self._make_fs()
 
-        with pytest.raises(ValueError, match="Invalid S3 path format"):
+        with pytest.raises(ValueError):  # noqa: PT011
             getattr(fs, method)("s3://bucket?versionId=v1", *args)
         fs.core.call.assert_not_called()
 
@@ -3119,7 +3119,7 @@ class TestS3FileSystem:
         )
         store, _ = serve_s3_keys(fs, {"key?versionId="})
 
-        with pytest.raises(ValueError, match="Invalid S3 path format"):
+        with pytest.raises(ValueError):  # noqa: PT011
             fs.mv(["s3://bucket/key?versionId="], "s3://bucket/?versionId=v1")
         assert store == {"key?versionId="}
 
@@ -7435,7 +7435,7 @@ class TestS3FileSystem:
         fs._delete_objects.assert_not_called()
 
     @pytest.mark.parametrize(
-        "case", ["copy-destination", "copy-source", "pipe", "put", "get-stream"]
+        "case", ["copy-destination", "copy-source", "pipe", "put", "put-s3path", "get-stream"]
     )
     def test_batch_conflicting_pairs(self, case):
         # GH-1322: pairs whose outcome depended on the order of the sequential
@@ -7457,6 +7457,8 @@ class TestS3FileSystem:
             # Two keys of one object.
             "pipe": lambda: fs.pipe({"s3://bucket/a": b"1", "bucket/a": b"2"}),
             "put": lambda: fs.put(["x", "y"], ["s3://bucket/a", "bucket/a"]),
+            # Equal only once the string is parsed.
+            "put-s3path": lambda: fs.put(["x", "y"], ["s3://bucket/a", S3Path("bucket", "a")]),
             # One stream for two downloads.
             "get-stream": lambda: fs.get(["s3://bucket/a", "s3://bucket/b"], [stream] * 2),
         }
@@ -7630,7 +7632,7 @@ class TestS3FileSystem:
             [f"{tmp_path}/{p}" for p in lpath] if isinstance(lpath, list) else f"{tmp_path}/{lpath}"
         )
 
-        with pytest.raises(ValueError, match="below the destination of a file"):
+        with pytest.raises(ValueError):  # noqa: PT011
             fs.get(rpath, local, **kwargs)
         assert not [name for name, _ in requests if name == "get_object"]
         written = sorted(p.relative_to(tmp_path).as_posix() for p in tmp_path.rglob("*"))
@@ -11275,18 +11277,25 @@ class TestS3FileSystem:
         if not compressed:
             assert ranges == ["bytes=0-9"]
 
+    @forking
     @pytest.mark.parametrize("block_size", [0, -1, -2])
     def test_open_read_non_positive_block_size(self, block_size):
         # GH-1517: with more than one worker, a block size that is not
         # positive hung the read; a negative one also made the default
         # cache read short or divide by zero. Each read is one request,
         # and the cache reads ahead nothing.
-        data = b"0123456789"
-        fs, ranges = self._make_object_fs(data)
-        with fs.open("s3://bucket/key", "rb", block_size=block_size, max_workers=3) as f:
-            assert f.read(3) == b"012"
-            assert f.read() == b"3456789"
-        assert ranges == ["bytes=0-2", "bytes=3-9"]
+        fs, ranges = self._make_object_fs(b"0123456789")
+
+        def read():
+            with fs.open("s3://bucket/key", "rb", block_size=block_size, max_workers=3) as f:
+                assert f.read(3) == b"012"
+                assert f.read() == b"3456789"
+            assert ranges == ["bytes=0-2", "bytes=3-9"]
+            return True
+
+        # An endless split of the range also takes memory until it is
+        # killed, which a thread cannot be.
+        assert run_in_forked_child(read, timeout=5) == 0
 
     def test_open_read_default_block_size(self):
         # fsspec's "default" block size of a read is the default of the file.

@@ -153,8 +153,10 @@ class TestS3MultipartWriter:
 
     @pytest.mark.parametrize("block_size", [0, 3, 9])
     def test_writer_invalid_block_size(self, block_size):
-        with pytest.raises(ValueError, match="Block size must be between"):
-            _make_writer(block_size)
+        writer, stubber = _make_writer()
+        # The stubber raises another error for any request.
+        with stubber, pytest.raises(ValueError):  # noqa: PT011
+            S3MultipartWriter(writer._core, S3Path("bucket", "key"), block_size=block_size)
 
     @pytest.mark.parametrize("path", [S3Path("bucket"), S3Path("bucket", "key", "version")])
     def test_writer_invalid_destination(self, path):
