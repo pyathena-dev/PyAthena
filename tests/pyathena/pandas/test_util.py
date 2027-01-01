@@ -1029,9 +1029,8 @@ def test_to_sql_quotes_ddl():
         f"DROP TABLE {table}",
         f"ALTER TABLE {table}\n"
         'ADD IF NOT EXISTS PARTITION (`p``k` = "O\'Brien") '
-        "LOCATION 's3://bucket/data/p`k=O\\'Brien/'",
-        f"ALTER TABLE {table}\n"
-        "ADD IF NOT EXISTS PARTITION (`p``k` = 'a\n  b') "
+        "LOCATION 's3://bucket/data/p`k=O\\'Brien/'\n"
+        "PARTITION (`p``k` = 'a\n  b') "
         "LOCATION 's3://bucket/data/p`k=a\\n  b/'",
     ]
     assert sorted(value for kind, value in requests if kind == "upload") == [
@@ -1205,15 +1204,46 @@ def test_to_sql_partitions_keep_groups_that_compare_equal():
         ("data/p=0.0/", {"index": [0], "col": [2]}),
         ("data/p=nan/", {"index": [2], "col": [1]}),
     ]
-    assert sorted(
-        value.split("PARTITION ")[-1]
-        for kind, value in requests
-        if kind == "query" and value.startswith("ALTER")
-    ) == [
+    (add_partitions,) = [value for _, value in requests if value.startswith("ALTER")]
+    assert sorted(clause.strip() for clause in add_partitions.split("PARTITION ")[1:]) == [
         "(`p` = '-0.0') LOCATION 's3://bucket/data/p=-0.0/'",
         "(`p` = '0.0') LOCATION 's3://bucket/data/p=0.0/'",
         "(`p` = 'nan') LOCATION 's3://bucket/data/p=nan/'",
     ]
+
+
+def _add_partition_statements(values, name="t"):
+    df = pd.DataFrame({"col": np.int64(range(len(values))), "p": values})
+    requests = []
+    _record_to_sql(df, name, "default", requests, partitions=["p"], if_exists="append")
+    return [value for _, value in requests if value.startswith("ALTER")]
+
+
+def test_to_sql_splits_add_partitions_by_query_bytes():
+    values = [f"{i:03}{'あ' * 300}" for i in range(300)]
+    statements = _add_partition_statements(values)
+    # One statement would be short enough in characters, but not in bytes.
+    assert sum(len(statement) for statement in statements) < 262144
+    assert len(statements) > 1
+    header = "ALTER TABLE `default`.`t`\nADD IF NOT EXISTS "
+    clauses = []
+    for statement in statements:
+        assert len(statement.encode()) <= 262144
+        assert statement.startswith(header)
+        clauses.extend(statement.removeprefix(header).split("\n"))
+    assert clauses == [
+        f"PARTITION (`p` = '{value}') LOCATION 's3://bucket/data/p={value}/'" for value in values
+    ]
+
+
+def test_to_sql_fills_add_partitions_to_query_limit():
+    values = [f"{i:03}{'あ' * 300}" for i in range(100)]
+    (statement,) = _add_partition_statements(values)
+    # The length of the table name brings the statement to exactly the limit.
+    name = "t" * (1 + 262144 - len(statement.encode()))
+    (statement,) = _add_partition_statements(values, name)
+    assert len(statement.encode()) == 262144
+    assert len(_add_partition_statements(values, name + "t")) == 2
 
 
 def test_to_sql_invalid_args(offline_connection):
