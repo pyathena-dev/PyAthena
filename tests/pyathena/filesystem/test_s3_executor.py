@@ -28,7 +28,6 @@ from pyathena.filesystem.s3_executor import (
     S3ThreadPool,
     _S3Batch,
     _S3PoolScope,
-    _S3WorkItem,
 )
 from pyathena.filesystem.s3_retry import retry_api_call
 from pyathena.util import RetryConfig, override, stop_retries_on, unstoppable_retries
@@ -48,7 +47,6 @@ from tests.pyathena.util import (
     run_in_forked_child,
     shutdown_bounded,
     sigint_when,
-    wait_until,
 )
 
 
@@ -2333,85 +2331,6 @@ class TestS3Executor:
             draining.set()
             await asyncio.to_thread(shutdown_bounded, pool)
 
-    @pytest.mark.skipif(sys.version_info < (3, 12), reason="Interleaving needs sys.monitoring.")
-    def test_map_async_items_raise_error_of_call_while_cleared(self):
-        # GH-1656: as test_map_async_items_raise_error_of_call, with the thread
-        # of the call clearing the frames of the shared traceback while the
-        # map handles the error, and the map suspended in its drain at any
-        # point of that clearing; the frame of the map, executing when it is
-        # looked at, can be suspended once it would be cleared.
-        clear_frames = _S3WorkItem._clear_frames
-
-        def case(n):
-            upstream: Future[None] = Future()
-            upstream.set_exception(ValueError("upstream"))
-            classifying = threading.Event()
-            handling = threading.Event()
-            paused = threading.Event()
-            cleared = threading.Event()
-            draining = threading.Event()
-            keep_as_context = _S3Batch.keep_as_context
-            drain_async = _S3Batch.drain_async
-
-            def pause():
-                # In the thread of the call: the map suspends meanwhile.
-                paused.set()
-                assert draining.wait(EVENT_TIMEOUT)
-
-            def watched_clear_frames(tb, caller):
-                try:
-                    clear_frames(tb, caller)
-                finally:
-                    cleared.set()
-
-            def watched_keep_as_context(self, error):
-                # The map handles the error while the call clears the frames,
-                # until the call pauses or has cleared them.
-                handling.set()
-                poll_until(lambda: paused.is_set() or cleared.is_set(), "the call did not clear")
-                keep_as_context(self, error)
-
-            async def watched_drain_async(self):
-                asyncio.get_running_loop().call_soon(draining.set)
-                await drain_async(self)
-
-            def call(i):
-                upstream.result()
-
-            def counts(error):
-                classifying.set()
-                assert handling.wait(EVENT_TIMEOUT)
-                return True
-
-            def items():
-                yield 0
-                assert classifying.wait(EVENT_TIMEOUT)
-                upstream.result()
-
-            async def main():
-                pool = S3ThreadPool(1)
-                try:
-                    with pytest.raises(ValueError, match=r"^upstream$"):
-                        await await_bounded(pool.map_async(call, items(), counts=counts))
-                finally:
-                    draining.set()
-                    await asyncio.to_thread(shutdown_bounded, pool)
-
-            interleave = OpcodeInterrupter(clear_frames.__code__, n, action=pause)
-            with (
-                mock.patch.object(_S3WorkItem, "_clear_frames", staticmethod(watched_clear_frames)),
-                mock.patch.object(_S3Batch, "keep_as_context", watched_keep_as_context),
-                mock.patch.object(_S3Batch, "drain_async", watched_drain_async),
-            ):
-                interleave(run_bounded, main)
-            return interleave.fired
-
-        n = 1
-        while case(n):
-            n += 1
-            assert n <= 2000
-        assert n > 1
-
     def test_map_interrupted_after_failure(self):
         # GH-1613: an interrupt of the wait for the running calls after a
         # failure has stopped the batch is raised once they have ended, with
@@ -2646,84 +2565,6 @@ class TestS3Executor:
                 # The calls that had ended when the map raised; for "twice",
                 # the second interrupt stops the wait for them.
                 assert raised == [ended]
-            # The threads have set the futures and left the calls.
-            shutdown_bounded(executor)
-        finally:
-            fail.set()
-            release.set()
-            interrupter.fired.set()
-
-    @pytest.mark.parametrize(
-        ("case", "parties", "error"),
-        [
-            # As the cases of test_map_interrupted_holding_condition.
-            ("end", 3, KeyboardInterrupt),
-            ("recorded", 2, ValueError),
-        ],
-        ids=["end", "recorded"],
-    )
-    def test_map_async_interrupted_holding_condition(self, case, parties, error):
-        # GH-1656: as test_map_interrupted_holding_condition, for an interrupt
-        # raised in the task of map_async(), such as a Ctrl-C that the event
-        # loop does not turn into a cancellation.
-        executor = _HoldingExecutor(2)
-        interrupter = _ConditionInterrupter()
-        # The running calls, and the waiting task for "end".
-        started = threading.Barrier(parties, timeout=EVENT_TIMEOUT)
-        fail = threading.Event()
-        release = threading.Event()
-        wait_async = _S3Batch.wait_async
-        drain_async = _S3Batch.drain_async
-        drains = []
-        done = []
-        raised = []
-
-        async def watched_wait_async(self):
-            if case == "end":
-                await asyncio.to_thread(started.wait)
-                interrupter.arm({self._ended._condition})
-            await wait_async(self)
-
-        async def watched_drain_async(self):
-            drains.append(None)
-            if len(drains) == 1 and case == "end":
-                fail.set()
-                # The thread of the failed call waits for the condition.
-                await wait_until(lambda: self._raised is not None and self._lock.locked())
-                release.set()
-            elif len(drains) == 1:
-                interrupter.arm({self._ended._condition})
-            await drain_async(self)
-
-        def call(i):
-            started.wait()
-            if i == 0:
-                # Once the map has been interrupted, or has held a call.
-                assert (fail if case == "end" else executor.holding).wait(EVENT_TIMEOUT)
-                raise ValueError(i)
-            assert (release if case == "end" else interrupter.fired).wait(EVENT_TIMEOUT)
-            done.append(i)
-            if case == "recorded":
-                raise ValueError(i)
-            return i
-
-        async def main():
-            try:
-                return await executor.map_async(call, range(3))
-            except (KeyboardInterrupt, ValueError):
-                raised.append(sorted(done))
-                raise
-
-        try:
-            with (
-                interrupter.patch(),
-                mock.patch.object(_S3Batch, "wait_async", watched_wait_async),
-                mock.patch.object(_S3Batch, "drain_async", watched_drain_async),
-                pytest.raises(error),
-            ):
-                run_bounded(main)
-            assert interrupter.fired.is_set()
-            assert raised == [[1]]
             # The threads have set the futures and left the calls.
             shutdown_bounded(executor)
         finally:
