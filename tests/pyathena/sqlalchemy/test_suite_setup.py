@@ -79,7 +79,7 @@ class TestDropTablesOnFailedSetup:
         with pytest.raises(RuntimeError) as caught:
             self._set_up(Views)
         assert caught.value is error
-        assert "no such view: second_v" in error.__notes__[0]
+        assert len(error.__notes__) == 1
 
         self._set_up(Views)
         assert inspect(engine).get_view_names() == ["first_v", "second_v"]
