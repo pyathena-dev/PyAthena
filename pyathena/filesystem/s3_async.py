@@ -3659,16 +3659,17 @@ class AioS3StreamedFile(AbstractAsyncStreamedFile):
 
         The commit is reserved before it is queued, so that a cancellation
         of the waiting task, also while the commit waits for a thread, does
-        not abort it. If an interrupt stops the queuing, the reservation is
-        withdrawn unless the commit has taken it, and the file is closed
-        without committing it, so that the multipart upload is aborted
-        instead of left incomplete. See :meth:`_complete_upload`.
+        not abort it. If an interrupt stops the queuing before the commit has
+        started, the reservation is withdrawn, and the file is closed without
+        committing it, so that the multipart upload is aborted instead of left
+        incomplete. A commit that has started runs to its end, which the
+        closing of the file waits for. See :meth:`_complete_upload`.
 
         Raises:
             BaseException: The error of a request of the write that failed
                 before the commit is reserved, or an error that stopped the
-                queuing of the commit, after which the file is closed without
-                committing it.
+                queuing of the commit, raised once the file is closed, without
+                committing it unless the commit had started.
         """
         session = cast(S3WriteSession, self._session)
         # Tracked before it is queued, so that close() also waits for a

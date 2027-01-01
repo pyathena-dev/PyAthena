@@ -224,8 +224,10 @@ range that a thread of the request pool has just read until its call returns. Wi
 `compression`, a block size that is not positive reads an object in one range and holds
 it whole. A
 destination whose `write()` takes part of the data is given the rest again, and the
-callback counts what each write takes; a `write()` that takes nothing fails the download
-with `OSError`. `cache_type`
+callback counts what each write takes; a `write()` that returns 0 fails the download
+with `OSError`. A `write()` that returns `None` counts as having taken all of the data,
+so a non-blocking raw file, whose `write()` returns `None` when it would block, is not
+supported as a destination. `cache_type`
 and `cache_options` do not apply: no data cache reads the object. The range reads are
 conditional on the ETag, and the version, if any, of the object looked up when the
 download starts, which can come from the listing cache, as with `open` below: an object
@@ -242,6 +244,8 @@ block size (5 MiB by default); larger data is uploaded as a parallel multipart u
 through the buffered file path. Inside an
 [fsspec transaction](https://filesystem-spec.readthedocs.io/en/latest/features.html#transactions),
 writes are deferred until the transaction commits and are discarded on rollback.
+There, data of exactly the block size is also uploaded as a multipart upload, which the
+commit completes.
 With the `compression` argument (a codec of fsspec, or `"infer"` from the extension of
 the path), `pipe`/`pipe_file` compress the data before uploading it, and the sizes in
 this section apply to the compressed data.

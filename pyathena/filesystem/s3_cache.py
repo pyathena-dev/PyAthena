@@ -1408,7 +1408,8 @@ class S3ListingCache:
         the key ``a/dir?versionId=v1/x``. A path that ends in slashes is
         invalidated both with and without them, since lookups strip them
         while a key such as ``dir//`` is listed in the directory
-        ``bucket/dir/``.
+        ``bucket/dir/``. The slashes after a version ID are part of the
+        ID instead, and stay in ``name``.
 
         Args:
             name: The path without the protocol and its trailing slashes.
