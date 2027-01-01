@@ -176,6 +176,8 @@ class TestCursor:
             cursor.execute("SELECT 1")
             assert cursor.effective_engine_version == ATHENA_DUCKDB
 
+    # An explicit work group, so that connect() leaves the engine to GetWorkGroup.
+    @pytest.mark.parametrize("cursor", [{"work_group": ENV.work_group}], indirect=["cursor"])
     def test_work_group_engine_profile(self, cursor, caplog):
         # The test workgroup runs on Athena engine version 3, which GetWorkGroup
         # reports; without the fallback warning, the version is not assumed.
@@ -229,7 +231,10 @@ class TestCursor:
         assert cursor.fetchall() == [(i,) for i in range(10000)]
 
     # Cache hits are asserted in ENV.work_group: the default work group runs most test
-    # queries, which can push earlier executions out of the cache_size window.
+    # queries, which can push earlier executions out of the cache_size window. Parallel
+    # jobs can also run more than 100 queries in a work group between two executions. The
+    # search stops at the page with the hit, so a hit within the latest 100 executions
+    # costs the same requests with a larger cache_size.
     @pytest.mark.parametrize("cursor", [{"work_group": ENV.work_group}], indirect=["cursor"])
     def test_cache_size(self, cursor):
         # To test caching, we need to make sure the query is unique, otherwise
@@ -242,7 +247,7 @@ class TestCursor:
         cursor.execute(query)
         second_query_id = cursor.query_id
 
-        cursor.execute(query, cache_size=100)
+        cursor.execute(query, cache_size=1000)
         third_query_id = cursor.query_id
 
         # Make sure default behavior is no caching, i.e. same query has
@@ -260,7 +265,7 @@ class TestCursor:
         cursor.execute("SELECT %(now)s as date", {"now": now})
         second_query_id = cursor.query_id
 
-        cursor.execute("SELECT %(now)s as date", {"now": now}, cache_size=100)
+        cursor.execute("SELECT %(now)s as date", {"now": now}, cache_size=1000)
         third_query_id = cursor.query_id
 
         assert first_query_id != second_query_id
@@ -2447,7 +2452,8 @@ class TestCursorAthenaDuckDB:
             first_query_id = cursor.query_id
             assert cursor.fetchall() == [(1, token)]
 
-            cursor.execute(query, cache_size=100)
+            # Parallel jobs can run more than 100 queries in the work group meanwhile.
+            cursor.execute(query, cache_size=1000)
 
             assert cursor.query_id == first_query_id
             assert cursor.fetchall() == [(1, token)]

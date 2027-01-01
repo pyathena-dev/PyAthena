@@ -75,6 +75,8 @@ Some fixtures use the `primary` SQL workgroup by default; if it is unavailable o
 AWS_ATHENA_DEFAULT_WORKGROUP=your-sql-workgroup
 ```
 
+Most tests in this workgroup request Athena engine version 3 explicitly, so the workgroup must accept it.
+
 In a git worktree, `just worktree-env` links the main checkout's gitignored `.env`.
 The link alone does not load its variables; use `uv run --env-file .env` as shown below.
 
