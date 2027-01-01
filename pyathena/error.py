@@ -11,6 +11,7 @@ __all__ = [
     "DataError",
     "DatabaseError",
     "Error",
+    "IntegrityError",
     "InterfaceError",
     "InternalError",
     "NotSupportedError",
