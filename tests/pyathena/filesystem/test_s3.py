@@ -11818,15 +11818,12 @@ class TestS3FileSystem:
         # GH-1332 (F5): a second interrupt at any point of the cleanup after
         # an interrupt of the wait, whose error then keeps the first as its
         # context, also frees the data of the ranges that were read. The
-        # frame of the wait keeps the futures, as concurrent.futures.wait()
-        # does.
+        # frame of the wait keeps the future that it waits for.
         entered = threading.Event()
 
-        def interrupted_wait(futures, **kwargs):
-            # A set of its own, as concurrent.futures.wait() makes.
+        def interrupted_wait_for(future):
             entered.set()
-            held = set(futures)
-            wait(held)
+            future.exception(timeout=EVENT_TIMEOUT)
             raise KeyboardInterrupt
 
         def case(interrupt):
@@ -11847,7 +11844,7 @@ class TestS3FileSystem:
             fs.core.get_object = get_object
             f = fs.open("s3://bucket/key", "rb", cache_type="none", block_size=16, max_workers=4)
             try:
-                with mock.patch("pyathena.filesystem.s3_executor.wait", interrupted_wait):
+                with mock.patch.object(_S3Batch, "_wait_for", staticmethod(interrupted_wait_for)):
                     try:
                         interrupt(f._fetch_range, 0, 64)
                         error = interrupt.error
@@ -11935,17 +11932,16 @@ class TestS3FileSystem:
 
         fs.core.get_object = get_object
 
-        def interrupted_wait(futures, **kwargs):
-            # As the wait of concurrent.futures, whose frame keeps the futures
-            # in a set, interrupted once the reads have finished.
+        def interrupted_wait_for(future):
+            # Interrupted once the reads have finished, while its frame keeps
+            # the future that it waits for.
             entered.set()
-            futures = set(futures)
-            assert not wait(futures, timeout=EVENT_TIMEOUT).not_done
+            future.exception(timeout=EVENT_TIMEOUT)
             raise KeyboardInterrupt
 
         f = fs.open("s3://bucket/key", "rb", cache_type="none", block_size=16, max_workers=4)
         with (
-            mock.patch("pyathena.filesystem.s3_executor.wait", interrupted_wait),
+            mock.patch.object(_S3Batch, "_wait_for", staticmethod(interrupted_wait_for)),
             pytest.raises(KeyboardInterrupt) as info,
         ):
             f.read()
