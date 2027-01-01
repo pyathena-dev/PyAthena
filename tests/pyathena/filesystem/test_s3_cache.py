@@ -189,6 +189,15 @@ class TestS3ListingCache:
         assert (cache.get_lookup(path, {}) is not None) is cached
         assert (cache.get_listing("b/d", "/") is not None) is cached
 
+    def test_get_entry_of_listing(self):
+        cache = S3ListingCache(DirCache())
+        # A key that is both an object and a key prefix is the object, also
+        # when the listing continues with the prefix on a later page.
+        cache.listed("b", "/", [_file("k"), _directory("k")])
+        assert cache.get_entry(S3Path("b", "k")) == _file("k")
+        # Listings describe the current versions, not whether another exists.
+        assert cache.get_entry(S3Path("b", "k", "v1")) is None
+
     def test_get_entry_prefers_lookup(self):
         # The lookup knows more of the object, such as its version.
         cache = self._filled()

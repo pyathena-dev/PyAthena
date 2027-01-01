@@ -664,8 +664,8 @@ The changes that the filesystem makes remove the cached entries that they affect
 copying, moving or deleting an object, or replacing its metadata with `setxattr`, removes
 the lookups of the object and the listings of the directories above it, also when the
 request fails; creating or deleting a bucket removes the entries of the bucket and the
-bucket listing. A response of S3 that contradicts cached entries, such as a listing that
-shows another size of an object, or a missing object, removes those entries.
+bucket listing. A lookup, or a listing of a whole directory, that S3 answers differently
+from cached entries, such as with another size of an object, removes those entries.
 
 A change that another client or another filesystem instance makes is not seen while a cached
 entry answers, until the entry expires or is removed. To see it, pass `refresh=True` to
