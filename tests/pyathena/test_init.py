@@ -13,19 +13,19 @@ import pyathena
 @pytest.mark.parametrize(
     ("name", "base"),
     [
-        ("Warning", "Exception"),
-        ("Error", "Exception"),
-        ("InterfaceError", "Error"),
-        ("DatabaseError", "Error"),
-        ("DataError", "DatabaseError"),
-        ("OperationalError", "DatabaseError"),
-        ("IntegrityError", "DatabaseError"),
-        ("InternalError", "DatabaseError"),
-        ("ProgrammingError", "DatabaseError"),
-        ("NotSupportedError", "DatabaseError"),
+        ("Warning", Exception),
+        ("Error", Exception),
+        ("InterfaceError", pyathena.Error),
+        ("DatabaseError", pyathena.Error),
+        ("DataError", pyathena.DatabaseError),
+        ("OperationalError", pyathena.DatabaseError),
+        ("IntegrityError", pyathena.DatabaseError),
+        ("InternalError", pyathena.DatabaseError),
+        ("ProgrammingError", pyathena.DatabaseError),
+        ("NotSupportedError", pyathena.DatabaseError),
     ],
 )
 def test_exceptions(name, base):
     # GH-1733: PEP 249 requires the module to have each exception, with this
     # inheritance; IntegrityError was missing.
-    assert [cls.__name__ for cls in getattr(pyathena, name).__bases__] == [base]
+    assert getattr(pyathena, name).__bases__ == (base,)
