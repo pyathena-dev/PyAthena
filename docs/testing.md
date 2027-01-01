@@ -377,6 +377,9 @@ aws --region us-west-2 cloudformation create-stack \
     ParameterKey=DuckDBS3WorkGroupName,ParameterValue=pyathena-test-duckdb-s3
 ```
 
+Set `AWS_ATHENA_SPARK_WORKGROUP` to the workgroup of `SparkWorkGroupName`.
+The workgroup of `Spark35WorkGroupName` runs Apache Spark version 3.5, which does not support the calculations that the Spark cursors start; no test uses it yet.
+
 If the account already has the GitHub OIDC provider, supply its ARN as the `OIDCProviderArn` parameter.
 The stack does not grant your local identity access automatically, and additional account-level service configuration may be needed for the features you test.
 The staging bucket uses CloudFormation `DeletionPolicy: Retain`, so deleting the stack does not remove it; account for that in cleanup and before reusing its name in a new stack.

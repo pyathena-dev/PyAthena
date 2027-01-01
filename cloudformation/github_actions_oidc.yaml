@@ -312,22 +312,10 @@ Resources:
             Statement:
               - Effect: Allow
                 Action: [
-                  "glue:CreateDatabase",
-                  "glue:DeleteDatabase",
                   "glue:GetDatabase",
                   "glue:GetDatabases",
-                  "glue:UpdateDatabase",
-                  "glue:CreateTable",
-                  "glue:DeleteTable",
-                  "glue:BatchDeleteTable",
-                  "glue:UpdateTable",
                   "glue:GetTable",
                   "glue:GetTables",
-                  "glue:BatchCreatePartition",
-                  "glue:CreatePartition",
-                  "glue:DeletePartition",
-                  "glue:BatchDeletePartition",
-                  "glue:UpdatePartition",
                   "glue:GetPartition",
                   "glue:GetPartitions",
                   "glue:BatchGetPartition"
@@ -347,7 +335,8 @@ Resources:
                   "s3:GetObject"
                 ]
                 Resource: [
-                  !Sub "arn:aws:s3:::${BucketName}*"
+                  !Sub "arn:aws:s3:::${BucketName}",
+                  !Sub "arn:aws:s3:::${BucketName}/*"
                 ]
         - PolicyName: cloudwatch-log-access
           PolicyDocument:
