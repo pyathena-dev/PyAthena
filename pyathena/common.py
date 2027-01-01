@@ -66,7 +66,7 @@ _INTERRUPT_CHECK_INTERVAL = 0.1
 _DEFAULT_CATALOG = "awsdatacatalog"
 # The SubstatementType of the executions whose results the client-side cache
 # reuses; Athena reports it for SELECT, WITH ... SELECT, and VALUES.
-_REUSABLE_SUBSTATEMENT_TYPE = "SELECT"
+_REUSABLE_SUBSTATEMENT_TYPE = AthenaQueryExecution.SUBSTATEMENT_TYPE_SELECT
 
 OnPollCallback = Callable[[AthenaQueryExecution | AthenaCalculationExecutionStatus], None]
 """Type of the optional ``on_poll`` callback.

@@ -295,6 +295,21 @@ def test_file_result_set_reads_rows_from_selected_source(
 
 
 @pytest.mark.parametrize("cursor_class", _FILE_CURSORS)
+@pytest.mark.parametrize("substatement_type", ["UPDATE", "DELETE", "MERGE", "VACUUM_TABLE"])
+def test_file_result_set_skips_result_file_of_statements_without_rows(
+    cursor_class, substatement_type
+):
+    conn = _connection()
+    cursor = conn.cursor(cursor_class)
+    with _answered(conn, _OUTPUT_LOCATION, statement_types=("DML", substatement_type)) as requests:
+        cursor.execute("SELECT 1", result_fetcher="S3")
+        assert _fetched_values(cursor) == []
+    # The stubbed result file is empty, so the rows cannot tell whether it was read;
+    # the requests do: neither the result file nor GetQueryResults is read for rows.
+    assert _row_source(requests) is None
+
+
+@pytest.mark.parametrize("cursor_class", _FILE_CURSORS)
 def test_get_query_results_reads_ddl_result_with_txt_output(cursor_class):
     # The rows from GetQueryResults are read as CSV, not as the tab-separated .txt file.
     conn = _connection()
