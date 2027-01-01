@@ -43,9 +43,11 @@ class DropTablesOnFailedSetup:
             try:
                 cls._tables_metadata.drop_all(cls.bind)  # type: ignore[attr-defined]
             except Exception as drop_error:
-                # The suite drops all its views without IF EXISTS before the tables,
-                # so this fails when a view was not created. The views created before
-                # it are dropped by then, which lets a rerun create all of them.
+                # The suite drops its views without IF EXISTS before the tables, so
+                # this fails when a view was not created. The views created before it
+                # are dropped by then, which lets a rerun create all of them. The
+                # tables stay; they are complete, since the suite has views only on
+                # Athena engine version 3, where CREATE TABLE includes the comments.
                 error.add_note(f"Dropping the tables also failed: {drop_error!r}")
             raise
 
