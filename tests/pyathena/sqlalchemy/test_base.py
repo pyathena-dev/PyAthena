@@ -1108,18 +1108,24 @@ class TestAthenaDialect:
             "?s3_staging_dir=s3%3A%2F%2Furl-bucket%2F",
             connect_args={"location": "s3://args-location/"},
         )
+        # Kept open until the checkout ends: the dialect drops the arguments
+        # of a connection that has been collected.
+        others = []
 
         @sqlalchemy.event.listens_for(engine.pool, "first_connect")
         def connect_another(dbapi_connection, connection_record):
             _, arguments = engine.dialect.create_connect_args(engine.url)
-            engine.dialect.connect(**arguments, location="s3://other-location/").close()
+            others.append(engine.dialect.connect(**arguments, location="s3://other-location/"))
 
         table = Table("events", MetaData(), Column("id", types.Integer))
         try:
             with engine.connect():
                 pass
+            assert len(others) == 1
             ddl = str(CreateTable(table).compile(engine))
         finally:
+            for other in others:
+                other.close()
             engine.dispose()
         assert "LOCATION 's3://args-location/shared/events/'" in ddl
 
