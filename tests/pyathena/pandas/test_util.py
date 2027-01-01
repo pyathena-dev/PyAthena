@@ -5,6 +5,7 @@ from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from datetime import UTC, date, datetime
 from decimal import Decimal
 from functools import partial
+from itertools import pairwise
 from multiprocessing import get_context
 from unittest.mock import patch
 
@@ -1231,6 +1232,10 @@ def test_to_sql_splits_add_partitions_by_query_bytes():
         assert len(statement.encode()) <= 262144
         assert statement.startswith(header)
         clauses.extend(statement.removeprefix(header).split("\n"))
+    # No statement has room for the first clause of the next one.
+    for statement, following in pairwise(statements):
+        clause = following.removeprefix(header).split("\n")[0]
+        assert len(f"{statement}\n{clause}".encode()) > 262144
     assert clauses == [
         f"PARTITION (`p` = '{value}') LOCATION 's3://bucket/data/p={value}/'" for value in values
     ]
