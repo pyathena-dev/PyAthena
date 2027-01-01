@@ -306,10 +306,12 @@ class PandasCursor(WithFetch):
 
         Chunking behavior:
 
-        - If chunksize is explicitly set, uses that value
-        - If auto_optimize_chunksize=True and chunksize=None, automatically determines
-          optimal chunksize based on file size
-        - If auto_optimize_chunksize=False and chunksize=None, yields entire DataFrame
+        - If chunksize is set, yields chunks of that many rows. An UNLOAD result is
+          yielded whole if ``execute()`` was given ``pandas.read_parquet()`` options
+          that do not allow reading it in chunks, such as ``use_threads``.
+        - If auto_optimize_chunksize=True and chunksize=None, a CSV result is read in
+          chunks of a size that depends on the file size, if the file is large.
+        - Otherwise, yields the entire DataFrame.
 
         Yields:
             DataFrame: Individual chunks of the result set when chunking is enabled,

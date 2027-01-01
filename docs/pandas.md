@@ -524,7 +524,7 @@ Use `iter_chunks()`, `fetchone()`, or `fetchmany()` to read a large result one c
 
 **Priority of chunksize settings:**
 
-1. **Explicit chunksize** (highest priority): Always respected
+1. **Explicit chunksize** (highest priority): Used instead of an automatic one
 2. **auto_optimize_chunksize=True**: Automatic determination for large files
 3. **auto_optimize_chunksize=False** (default): No chunking, load entire DataFrame
 

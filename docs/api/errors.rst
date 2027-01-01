@@ -69,3 +69,4 @@ Operational Errors
 
 .. autoclass:: pyathena.error.NotSupportedError
    :members:
+   :show-inheritance:
