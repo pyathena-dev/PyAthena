@@ -244,6 +244,8 @@ block size (5 MiB by default); larger data is uploaded as a parallel multipart u
 through the buffered file path. Inside an
 [fsspec transaction](https://filesystem-spec.readthedocs.io/en/latest/features.html#transactions),
 writes are deferred until the transaction commits and are discarded on rollback.
+There, data of exactly the block size is also uploaded as a multipart upload, which the
+commit completes.
 With the `compression` argument (a codec of fsspec, or `"infer"` from the extension of
 the path), `pipe`/`pipe_file` compress the data before uploading it, and the sizes in
 this section apply to the compressed data.
