@@ -602,7 +602,7 @@ class TestS3FileSystem:
         assert fs.isdir("s3://mine")
         fs.core.call.assert_not_called()
 
-    @pytest.mark.parametrize("path", ["", "/", "s3://"])
+    @pytest.mark.parametrize("path", ["", "/", "s3://", S3Object.root().to_path()])
     def test_info_root(self, path):
         fs = self._make_fs()
 
@@ -3485,11 +3485,6 @@ class TestS3FileSystem:
                 id="commit",
             ),
             pytest.param(lambda fs: fs.rm_file("s3://bucket/d/key"), [], id="rm_file"),
-            # GH-1524: also the key "/", whose path fsspec normalizes to that
-            # of the bucket.
-            pytest.param(lambda fs: fs.touch("s3://bucket//"), [], id="touch_slash"),
-            pytest.param(lambda fs: fs.pipe_file("s3://bucket//", b"a"), [], id="pipe_file_slash"),
-            pytest.param(lambda fs: fs.rm_file("s3://bucket//"), [], id="rm_file_slash"),
             pytest.param(lambda fs: fs.rm("s3://bucket/d/key"), [], id="rm"),
             pytest.param(lambda fs: fs.setxattr("s3://bucket/d/key", a="1"), [], id="setxattr"),
             pytest.param(
@@ -3537,11 +3532,20 @@ class TestS3FileSystem:
                 ],
                 id="pipe_file_key_with_query",
             ),
+            # The key "/", whose path fsspec normalizes to that of the bucket.
+            *(
+                pytest.param(write, [S3Path("bucket", "/")], [S3Path("bucket")], id=f"{name}_slash")
+                for name, write in {
+                    "touch": lambda fs: fs.touch("s3://bucket//"),
+                    "pipe_file": lambda fs: fs.pipe_file("s3://bucket//", b"a"),
+                    "rm_file": lambda fs: fs.rm_file("s3://bucket//"),
+                }.items()
+            ),
         ],
     )
-    def test_write_keeps_lookups_of_keys_named_like_versions(self, write, evicted, kept):
+    def test_write_evicts_only_lookups_of_written_object(self, write, evicted, kept):
         # GH-1524: a write evicts the lookups of the object that its request
-        # names, not those of the keys whose names read as a version of it.
+        # names, not those of the other paths that its path string can name.
         fs = self._make_fs()
         requests = self._record_requests(fs)
         self._cache(fs, *(("lookup", path) for path in evicted + kept))

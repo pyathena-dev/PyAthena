@@ -1015,8 +1015,8 @@ class S3ListingCache:
         The lookups of the path are removed, with and without lookup
         parameters. A missing object also removes the cached listings of the
         directories above it that list it as a file, but not a listing that
-        lists a directory of the same name, since its absence says nothing
-        about the keys below its name and ``/``. A missing explicit version
+        lists only a directory of the same name, since its absence says
+        nothing about the keys below its name and ``/``. A missing explicit version
         removes, instead of listings, the cached lookups of the object that
         name that version as its current one, such as those of a
         version-aware filesystem.

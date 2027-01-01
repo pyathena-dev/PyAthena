@@ -643,10 +643,9 @@ The filesystem caches what it learns from S3 about paths:
 from these entries without a request where they can. The cached listing of a directory that
 `ls` made also answers the lookups of the paths directly in the directory, and shows that a
 key it does not list does not exist; the recursive listing that `find` made answers only
-`find` and the methods that use it. Empty listings, missing paths, and the listings of
-`find` with a `prefix` are not cached. Lookups with request parameters such as
-`SSECustomerKey` or `ExpectedBucketOwner` are cached apart; see the description of `info`
-and `exists` above.
+`find` and the methods that use it. Empty directory listings and missing paths are not
+cached. Lookups with request parameters such as `SSECustomerKey` or `ExpectedBucketOwner`
+are cached apart; see the description of `info` and `exists` above.
 
 Cached entries do not expire by default. These arguments of `S3FileSystem` and
 `AioS3FileSystem` configure the cache:
@@ -654,8 +653,8 @@ Cached entries do not expire by default. These arguments of `S3FileSystem` and
 - `use_listings_cache`: `False` caches nothing; `True` by default.
 - `listings_expiry_time`: the time in seconds after which an entry is no longer used;
   `None`, no expiry, by default.
-- `max_paths`: limits the cache to the entries stored or read last, `max_paths` + 1 of them;
-  `None`, no limit, by default.
+- `max_paths`: an entry is used only while it is among the `max_paths` + 1 entries stored or
+  read last; `None`, no limit, by default. It does not bound the memory of the cache.
 
 ```python
 fs = S3FileSystem(listings_expiry_time=60)
@@ -670,8 +669,8 @@ shows another size of an object, or a missing object, removes those entries.
 
 A change that another client or another filesystem instance makes is not seen while a cached
 entry answers, until the entry expires or is removed. To see it, pass `refresh=True` to
-`ls`, `find`, `walk`, `glob`, `du`, `info` or `exists`, which sends the requests and caches
-their results, or remove the entries with `invalidate_cache`:
+`ls`, `find`, `walk`, `glob`, `info` or `exists`, which requests the given path again, or
+remove the entries with `invalidate_cache`:
 
 ```python
 fs.ls("s3://YOUR_S3_BUCKET/path/to/", refresh=True)

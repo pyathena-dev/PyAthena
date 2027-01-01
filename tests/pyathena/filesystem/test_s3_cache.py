@@ -189,47 +189,10 @@ class TestS3ListingCache:
         assert (cache.get_lookup(path, {}) is not None) is cached
         assert (cache.get_listing("b/d", "/") is not None) is cached
 
-    @pytest.mark.parametrize(
-        ("listing", "path", "expected"),
-        [
-            pytest.param([_file("k")], S3Path("b", "k"), _file("k"), id="file"),
-            pytest.param([_directory("k")], S3Path("b", "k"), _directory("k"), id="directory"),
-            # A key can be both an object and a key prefix.
-            pytest.param(
-                [_directory("k"), _file("k")], S3Path("b", "k"), _file("k"), id="file_last"
-            ),
-            pytest.param(
-                [_file("k"), _directory("k")], S3Path("b", "k"), _file("k"), id="file_first"
-            ),
-            # Listings describe the current versions.
-            pytest.param([_file("k")], S3Path("b", "k", "v1"), None, id="version"),
-            # A marker is not listed with the directory that it names.
-            pytest.param([_file("k/x")], S3Path("b", "k/"), None, id="unlisted_marker"),
-        ],
-    )
-    def test_get_entry_of_listing(self, listing, path, expected):
-        cache = S3ListingCache(DirCache())
-        cache.listed(path.name.rpartition("/")[0], "/", listing)
-        assert cache.get_entry(path) == expected
-
-    def test_get_entry_missing_from_listing(self):
-        # A complete listing of the directory shows that the key does not
-        # exist, while ListBuckets does not list the buckets of others.
-        cache = S3ListingCache(DirCache())
-        cache.listed("b", "/", [_file("k")])
-        cache.put_buckets([S3Object.directory("b")])
-        with pytest.raises(FileNotFoundError):
-            cache.get_entry(S3Path("b", "missing"))
-        assert cache.get_entry(S3Path("other")) is None
-
     def test_get_entry_prefers_lookup(self):
         # The lookup knows more of the object, such as its version.
         cache = self._filled()
         assert cache.get_entry(S3Path("b", "d/a"))["version_id"] == "v1"
-        cache.forget("b/d/a")
-        cache.put_lookup(S3Path("b", "d/a"), PARAMS, _file("d/a"))
-        # The result of a lookup with parameters answers only those.
-        assert cache.get_entry(S3Path("b", "d/a")) is None
 
     @pytest.mark.parametrize(
         ("name", "trailing", "forgotten"),

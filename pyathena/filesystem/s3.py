@@ -2364,13 +2364,15 @@ class S3FileSystem(AbstractFileSystem):
             path: The path, an ``os.PathLike``, or an ``S3Path``.
 
         Returns:
-            The path, or None for the root (``""``, ``"/"`` or ``"s3://"``).
+            The path, or None for the root (``""``, ``"/"`` or ``"s3://"``, or
+            the ``S3Path`` without a bucket that :meth:`S3Object.to_path`
+            returns for the entry of the root).
 
         Raises:
             ValueError: If the path is not a valid S3 path.
         """
         if isinstance(path, S3Path):
-            return path
+            return path if path.bucket else None
         name = cls._strip_protocol(path)
         # The root marker of a subclass, such as "/", is the root too.
         return S3Path.parse(name, ()) if name not in ("", "/") else None
