@@ -43,6 +43,7 @@ _logger = logging.getLogger(__name__)
 _SPARK_DISALLOWED_CHARS = re.compile("[ ,;{}()\n\t=]")
 
 # The longest query string that Athena accepts, in bytes of UTF-8.
+# https://docs.aws.amazon.com/athena/latest/ug/service-limits.html
 _MAX_QUERY_BYTES = 262_144
 
 
