@@ -941,7 +941,7 @@ as described under Keys that look like version paths:
 | --- | --- | --- |
 | Single-object methods: `cat_file`, `get_file`, `pipe_file`, `put_file`, `rm_file`, `touch`, `cp_file` (source and destination), `sign`, `metadata`, `getxattr`, `setxattr`, `get_tags`, `put_tags`, and a non-recursive `chmod` | The key `dir/`, such as a folder marker | The key `/` |
 | Lookups and listings: `info`, `exists`, `isfile`, `isdir`, `size`, `checksum`, `created`, `modified`, `open`, `ls`, `find`, `walk`, `du`, `tree`, `mkdir`, and `rmdir` | `dir`: `info` describes the object `dir` if it exists, and otherwise the directory `dir`; `isfile` and `open` take only the object `dir`; the listings list the directory `dir`, and `ls` returns the object `dir`, if it exists, when no key starts with `dir/` | The bucket |
-| Batch methods: `cat`, `rm`, `copy`, `mv`, `get`, `put`, `pipe`, `expand_path`, `glob`, and a recursive `chmod` | As in fsspec: a source that the method expands is `dir`, as for the lookups, and a single destination of `copy`, `mv`, `get`, or `put` is the directory `dir`; a source in a list paired with a list of destinations is the key `dir/`, as below | The bucket, except in the lists of `copy`, `mv`, and `get` described below, where it is the key `/` |
+| Batch methods: `cat`, `rm`, `copy`, `mv`, `get`, `put`, `pipe`, `expand_path`, `glob`, and a recursive `chmod` | As in fsspec: a source that the method expands is `dir`, as for the lookups, and a single destination of `copy`, `mv`, `get`, or `put` is the directory `dir`; a source in a list paired with a list of destinations is the key `dir/`, and so is a destination of `put` in a list paired with a list of local files, as below | The bucket, except in the lists of `copy`, `mv`, `get`, and `put` described below, where it is the key `/` |
 
 The lookups and listings normalize paths as fsspec does, dropping the trailing slashes
 (except the slashes that end a version ID, as described under Versioning). An object
@@ -954,11 +954,13 @@ entry, and `copy`, `mv`, and `get` with lists of both sources and destinations c
 download it at its key as written, as `cp_file` and `get_file` do, and `copy` and `mv`
 write each destination given in a list, and paired with an object, at its key as written:
 `get(["s3://YOUR_S3_BUCKET/dir/"], ["out"])` downloads the folder marker `dir/`, and
-`get(["s3://YOUR_S3_BUCKET/dir"], ["out"])` the object `dir`. `cat_file` sizes a range
-that needs the size of the object, such as one with a negative `end`, by the key as
-written. `get_file` creates a local directory only when no object has the key as
-written and the path is a directory: `get_file` of `dir/` downloads a folder marker
-`dir/`.
+`get(["s3://YOUR_S3_BUCKET/dir"], ["out"])` the object `dir`. `put` with lists of both
+local files and destinations writes each destination at its key as written, as `put_file`
+does: `put(["local-file"], ["s3://YOUR_S3_BUCKET/dir/"])` writes the object `dir/`.
+`cat_file` sizes a range that needs the size of the object, such as one with a negative
+`end`, by the key as written. `get_file` creates a local directory only when no object
+has the key as written and the path is a directory: `get_file` of `dir/` downloads a
+folder marker `dir/`.
 
 A single source string of `copy`, `mv`, or `get` that ends in a slash, such as
 `s3://YOUR_S3_BUCKET/src/`, names the contents of the directory `src`, as in fsspec.

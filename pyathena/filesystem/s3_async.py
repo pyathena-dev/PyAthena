@@ -1258,7 +1258,9 @@ class AioS3FileSystem(AsyncFileSystem):
             lpath: Local source path, glob pattern, or list of them, as
                 strings or ``os.PathLike`` objects.
             rpath: S3 destination path, or list of paths when ``lpath`` is a
-                list, as strings or ``os.PathLike`` objects.
+                list, each of which is the key as written, as in
+                :meth:`S3FileSystem.put`, as strings or ``os.PathLike``
+                objects.
             recursive: Whether to copy the directories with their contents.
             callback: Progress callback.
             batch_size: Number of uploads to run at the same time, as in

@@ -5210,7 +5210,8 @@ class S3FileSystem(AbstractFileSystem):
         Args:
             lpath: Local source path, glob pattern, or list of them.
             rpath: S3 destination path, or list of paths when ``lpath`` is a
-                list.
+                list, each of which is the key as written, as ``put_file()``
+                writes it, also one that ends in a slash.
             recursive: Whether to copy the directories with their contents.
             callback: Progress callback, advanced by one as each upload
                 ends, also a failed one; the local directories, which upload
@@ -5278,10 +5279,14 @@ class S3FileSystem(AbstractFileSystem):
         named, e.g., ``x?versionId=v1`` is written to that key instead of
         naming a version. An ``S3Path`` ``rpath`` is the object of its key as
         written, or, if it is a directory, the directory of its key without
-        the trailing slashes, below which the files are named. Any other
-        destination, such as a string ``rpath`` itself, one of a list of
-        destinations, or that of a local directory, is a string without the
-        protocol, as the other batch methods pass their paths on.
+        the trailing slashes, below which the files are named. A destination
+        of a list paired with a list of local paths is passed on as given, so
+        that ``put_file()`` writes its key as written, also one that ends in a
+        slash, as paired ``copy()`` and ``mv()`` write theirs. Any other
+        destination, such as a string ``rpath`` itself, a string of a list of
+        destinations paired with an expanded source, or that of an expanded
+        local directory, is a string without the protocol and the trailing
+        slashes, as fsspec's ``put()`` strips it.
 
         Args:
             lpath: Local source path, glob pattern, or list of them.
@@ -5294,8 +5299,8 @@ class S3FileSystem(AbstractFileSystem):
 
         Returns:
             The local paths, including the directories of a recursive copy,
-            with their destinations without the protocol, and those of the
-            local files among them, which ``put_file()`` uploads.
+            with their destinations, and those of the local files among them,
+            which ``put_file()`` uploads.
 
         Raises:
             ValueError: If two files have the same destination, the
@@ -5305,10 +5310,7 @@ class S3FileSystem(AbstractFileSystem):
                 writes nothing, is not checked.
         """
         if isinstance(lpath, list) and isinstance(rpath, list):
-            pairs: list[tuple[str, str | S3Path]] = [
-                (lp, rp if isinstance(rp, S3Path) else self._strip_protocol(rp))
-                for lp, rp in zip(lpath, rpath, strict=False)
-            ]
+            pairs: list[tuple[str, str | S3Path]] = list(zip(lpath, rpath, strict=False))
             directories = [os.path.isdir(lp) for lp, _ in pairs]
         else:
             source_is_str = isinstance(lpath, str)
