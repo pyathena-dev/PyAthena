@@ -17,7 +17,8 @@ Connection
 ----------
 
 .. automodule:: pyathena
-   :members: connect
+   :members:
+   :exclude-members: aio_connect
 
 .. autoclass:: pyathena.connection.Connection
    :members:

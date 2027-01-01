@@ -17,47 +17,56 @@ Exception Hierarchy
 --------------------
 
 .. automodule:: pyathena.error
-   :members:
-   :show-inheritance:
+   :no-members:
 
 Base Exceptions
 ---------------
 
 .. autoclass:: pyathena.error.Error
    :members:
+   :show-inheritance:
 
 .. autoclass:: pyathena.error.Warning
    :members:
+   :show-inheritance:
 
 Interface Errors
 -----------------
 
 .. autoclass:: pyathena.error.InterfaceError
    :members:
+   :show-inheritance:
 
 .. autoclass:: pyathena.error.DatabaseError
    :members:
+   :show-inheritance:
 
 Data Errors
 -----------
 
 .. autoclass:: pyathena.error.DataError
    :members:
+   :show-inheritance:
 
 .. autoclass:: pyathena.error.IntegrityError
    :members:
+   :show-inheritance:
 
 .. autoclass:: pyathena.error.InternalError
    :members:
+   :show-inheritance:
 
 Operational Errors
 ------------------
 
 .. autoclass:: pyathena.error.OperationalError
    :members:
+   :show-inheritance:
 
 .. autoclass:: pyathena.error.ProgrammingError
    :members:
+   :show-inheritance:
 
 .. autoclass:: pyathena.error.NotSupportedError
    :members:
+   :show-inheritance:

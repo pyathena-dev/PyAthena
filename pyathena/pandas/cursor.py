@@ -305,10 +305,15 @@ class PandasCursor(WithFetch):
         too large to fit in memory as a single DataFrame.
 
         Chunking behavior:
-        - If chunksize is explicitly set, uses that value
-        - If auto_optimize_chunksize=True and chunksize=None, automatically determines
-          optimal chunksize based on file size
-        - If auto_optimize_chunksize=False and chunksize=None, yields entire DataFrame
+
+        - If chunksize is set, yields chunks of that many rows, except for a result
+          read from ``GetQueryResults`` and an UNLOAD result read with options that
+          do not allow chunks, such as ``use_threads``, which are yielded whole. See
+          :meth:`AthenaPandasResultSet.iter_chunks()
+          <pyathena.pandas.result_set.AthenaPandasResultSet.iter_chunks>`.
+        - If auto_optimize_chunksize=True and chunksize=None, a CSV result is read in
+          chunks of a size that depends on the file size, if the file is large.
+        - Otherwise, yields the entire DataFrame.
 
         Yields:
             DataFrame: Individual chunks of the result set when chunking is enabled,
@@ -319,24 +324,24 @@ class PandasCursor(WithFetch):
                 the iteration starts, or its result set is closed during the
                 iteration, such as by another query of the cursor.
 
-        Examples:
-            # Explicit chunksize
-            cursor = connection.cursor(PandasCursor, chunksize=50000)
-            cursor.execute("SELECT * FROM large_table")
-            for chunk in cursor.iter_chunks():
-                process_chunk(chunk)
-
-            # Auto-optimization enabled
-            cursor = connection.cursor(PandasCursor, auto_optimize_chunksize=True)
-            cursor.execute("SELECT * FROM large_table")
-            for chunk in cursor.iter_chunks():
-                process_chunk(chunk)  # Chunks determined automatically for large files
-
-            # No chunking (default behavior)
-            cursor = connection.cursor(PandasCursor)
-            cursor.execute("SELECT * FROM large_table")
-            for chunk in cursor.iter_chunks():
-                process_chunk(chunk)  # Single DataFrame regardless of size
+        Example:
+            >>> # Explicit chunksize
+            >>> cursor = connection.cursor(PandasCursor, chunksize=50000)
+            >>> cursor.execute("SELECT * FROM large_table")
+            >>> for chunk in cursor.iter_chunks():
+            ...     process_chunk(chunk)
+            >>>
+            >>> # Auto-optimization enabled
+            >>> cursor = connection.cursor(PandasCursor, auto_optimize_chunksize=True)
+            >>> cursor.execute("SELECT * FROM large_table")
+            >>> for chunk in cursor.iter_chunks():
+            ...     process_chunk(chunk)  # Chunks determined automatically for large files
+            >>>
+            >>> # No chunking (default behavior)
+            >>> cursor = connection.cursor(PandasCursor)
+            >>> cursor.execute("SELECT * FROM large_table")
+            >>> for chunk in cursor.iter_chunks():
+            ...     process_chunk(chunk)  # Single DataFrame regardless of size
         """
         if not self.has_result_set:
             raise ProgrammingError("No result set.")

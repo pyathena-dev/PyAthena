@@ -120,7 +120,8 @@ uv run --env-file .env pytest -n 1 tests/pyathena/test_cursor.py -v
 mise install          # one-time: installs rumdl
 just docs lint        # check
 just docs format      # auto-fix what's possible
-just docs build       # build the Sphinx site under docs/_build/html
+just docs check       # build the working tree's docs and fail on Sphinx warnings
+just docs build       # build the Sphinx site (master and releases) under docs/_build/html
 ```
 
 ## Architecture — Key Design Decisions

@@ -142,7 +142,7 @@ _test-sqla-duckdb:
 tox:
     uvx tox@{{TOX_VERSION}} -c pyproject.toml run
 
-# Docs: just docs (build|lint|format)
+# Docs: just docs (build|check|lint|format)
 docs target="help":
     @just _docs-{{ if target =~ "^-" { "help" } else { target } }}
 
@@ -151,6 +151,7 @@ _docs-help:
     @echo ""
     @echo "Targets:"
     @echo "  build   Build the Sphinx documentation site (docs/_build/html)"
+    @echo "  check   Build the checked-out tree (docs/_build/current) and fail on warnings"
     @echo "  lint    Lint Markdown with rumdl"
     @echo "  format  Auto-fix Markdown with rumdl"
 
@@ -160,6 +161,10 @@ _docs-build:
     cp docs/_root/404.html docs/_build/html/404.html
     echo 'pyathena.dev' > docs/_build/html/CNAME
     touch docs/_build/html/.nojekyll
+
+# sphinx-multiversion builds master and the release tags, not the checked-out tree
+_docs-check:
+    uv run sphinx-build --fresh-env --fail-on-warning --keep-going -b html docs docs/_build/current
 
 _docs-lint:
     mise exec -- rumdl check
