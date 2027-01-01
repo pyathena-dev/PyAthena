@@ -4002,6 +4002,22 @@ class TestS3FileSystem:
         assert fs.find("s3://bucket") == ["bucket/d/a", "bucket/d/b"]
         assert requests == []
 
+    def test_prefix_found_of_slash_key_keeps_listing(self):
+        # GH-1524: the key "/" names the directory "bucket/" of the keys that
+        # start with "/", so its lookup keeps the listing of that directory.
+        fs = self._make_fs()
+        contents = {"KeyCount": 1, "Contents": [{"Key": "/x", "Size": 1}]}
+        requests = self._record_requests(
+            fs, exists=False, responses={"list_objects_v2": lambda request: contents}
+        )
+        path = S3Path("bucket", "/")
+
+        assert fs.ls(path) == ["bucket//x"]
+        assert fs.info(path)["type"] == S3ObjectType.S3_OBJECT_TYPE_DIRECTORY
+        requests.clear()
+        assert fs.ls(path) == ["bucket//x"]
+        assert requests == []
+
     def test_prefix_found_empty_of_slash_key_evicts_listing(self):
         # GH-1525: the directory of the key "/", which a listing names
         # "bucket/", is found empty as other directories are.

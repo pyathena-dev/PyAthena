@@ -1468,19 +1468,15 @@ class S3FileSystem(AbstractFileSystem):
         # parameters use only the HeadObject cache of that version and those
         # parameters.
         if not refresh and not version_id and not lookup_kwargs and use_listings:
-            cache = self._listing_cache.get_entry(path)
-            if cache is not None:
-                if (
-                    self.version_aware
-                    and cache.get("type") == S3ObjectType.S3_OBJECT_TYPE_FILE
-                    and not cache.get("version_id")
-                ):
-                    # A version-aware lookup needs the version to pin;
-                    # treat a version-less cached entry (e.g., populated
-                    # by a listing) as stale and head the object again.
-                    refresh = True
-                else:
-                    return cache
+            entry = self._listing_cache.get_entry(path)
+            # A version-aware lookup needs the version to pin, so a file
+            # cached without one, such as a listed one, is looked up again.
+            if entry is not None and not (
+                self.version_aware
+                and entry.get("type") == S3ObjectType.S3_OBJECT_TYPE_FILE
+                and not entry.get("version_id")
+            ):
+                return entry
         return self._request_info(path, refresh, lookup_kwargs)
 
     def _request_info(
@@ -1538,8 +1534,7 @@ class S3FileSystem(AbstractFileSystem):
                 max_keys=1,
                 **self.core.operation_params("list_objects_v2", lookup_kwargs),
             )
-        directory_key = path.key.rstrip("/") if path.key else None
-        directory = S3Object.directory(path.bucket, directory_key)
+        directory = S3Object.directory_of(path)
         # The page lists the directory as _ls_prefix() does, and lists all
         # of it unless it is truncated.
         listed = [
@@ -1552,15 +1547,8 @@ class S3FileSystem(AbstractFileSystem):
         )
         if (page.key_count or 0) > 0 or listed:
             # Nothing caches the key prefix, and the cached listing of the
-            # parent may predate it. A key that ends in a slash, such as dir/,
-            # names the directory dir, which the listing of the parent of dir
-            # holds, not the listing of dir itself.
-            self._listing_cache.directory_found(
-                S3Path(path.bucket, directory_key) if directory_key else path,
-                directory.name,
-                listed,
-                complete,
-            )
+            # parent may predate it.
+            self._listing_cache.directory_found(directory.name, listed, complete)
             return directory
         if complete:
             # The probe lists the prefix of the directory, which has no keys.
@@ -2770,15 +2758,13 @@ class S3FileSystem(AbstractFileSystem):
         lookup_kwargs = self._lookup_params(kwargs, s3_path)
         # The cached listings are made with the filesystem's own parameters.
         use_listings = not refresh and not lookup_kwargs and listed
-        if s3_path.key:
-            try:
-                if use_listings and self._listing_cache.get_entry(s3_path) is not None:
-                    return True
+        try:
+            if use_listings and self._listing_cache.get_entry(s3_path) is not None:
+                return True
+            if s3_path.key:
                 return bool(self._request_info(s3_path, refresh, lookup_kwargs))
-            except FileNotFoundError:
-                return False
-        if use_listings and self._listing_cache.get_entry(s3_path) is not None:
-            return True
+        except FileNotFoundError:
+            return False
         try:
             file = self._head_bucket(s3_path.bucket, refresh=refresh, lookup_kwargs=lookup_kwargs)
         except PermissionError:

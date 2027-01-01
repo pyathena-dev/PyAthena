@@ -640,11 +640,13 @@ The filesystem caches what it learns from S3 about paths:
 - the lookups of objects (HeadObject) and buckets (HeadBucket).
 
 `ls`, `find`, `walk`, `glob`, `du`, `info`, `exists`, `isfile`, `isdir` and `open` answer
-from these entries without a request where they can. A cached listing also answers the
-lookups of the paths directly in its directory, and shows that a key it does not list does
-not exist. Empty listings, missing paths, and the listings of `find` with a `prefix` are not
-cached. Lookups with request parameters such as `SSECustomerKey` or `ExpectedBucketOwner`
-are cached apart; see the description of `info` and `exists` above.
+from these entries without a request where they can. The cached listing of a directory that
+`ls` made also answers the lookups of the paths directly in the directory, and shows that a
+key it does not list does not exist; the recursive listing that `find` made answers only
+`find` and the methods that use it. Empty listings, missing paths, and the listings of
+`find` with a `prefix` are not cached. Lookups with request parameters such as
+`SSECustomerKey` or `ExpectedBucketOwner` are cached apart; see the description of `info`
+and `exists` above.
 
 Cached entries do not expire by default. These arguments of `S3FileSystem` and
 `AioS3FileSystem` configure the cache:

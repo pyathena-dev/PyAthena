@@ -419,15 +419,15 @@ class _FoundDirectory(_Observation):
 
     __slots__ = ("_files", "entries")
 
-    def __init__(self, name: str, entries: list[S3Object] | None = None) -> None:
+    def __init__(self, name: str, entries: list[S3Object]) -> None:
         """Create the observation.
 
         Args:
             name: The name of the directory.
-            entries: The entries that the probe listed below it, if any.
+            entries: The entries that the probe listed below it.
         """
         super().__init__(name)
-        self.entries = entries or []
+        self.entries = entries
         self._files = {
             e["name"]: e
             for e in self.entries
@@ -501,14 +501,14 @@ class _Listed(_Observation):
         # The listings above, its own listings, which the listing replaces,
         # and the lookups and listings below the listed directory. The
         # lookups of explicit versions are not compared.
+        lookups_key = S3ListingCache._LOOKUPS_KEY
         keys: list[Any] = [*self._listings_above(), (self.name, "/"), (self.name, "")]
         if not self.below:
             # The lookups of the listed files, which take no scan.
-            lookups_key = S3ListingCache._LOOKUPS_KEY
             for name in self.index.files:
                 keys.extend((name, (name, lookups_key)))
             return keys
-        prefix, lookups_key = self.prefix, S3ListingCache._LOOKUPS_KEY
+        prefix = self.prefix
         for key in list(stored):
             if isinstance(key, str):
                 below = key.startswith(prefix)
@@ -645,9 +645,8 @@ class S3ListingCache:
     overlapping requests, an older one can stay cached until it is
     invalidated, a later result contradicts it, or it expires. The probe of
     ``info()`` compares only the listings of the directory and those above
-    it, also the listing that holds the path as it was given, and the
-    lookups of the files that it lists, not the other entries below the
-    directory (see :meth:`directory_found`).
+    it, and the lookups of the files that it lists, not the other entries
+    below the directory (see :meth:`directory_found`).
 
     Attributes:
         dircache: The ``DirCache`` that stores the entries, which the
@@ -681,26 +680,23 @@ class S3ListingCache:
         self._registry: weakref.WeakValueDictionary[str | tuple[str, str, str], _Lookups] = (
             weakref.WeakValueDictionary()
         )
-        # A token of the last invalidation of each bucket that has been
-        # invalidated, by bucket name ("" for the bucket listing), and one of
-        # the last clear() (see generation()). Tokens are compared by
-        # identity, so that one never comes back.
-        # The tokens of the invalidated buckets; the dictionary, which
-        # clear() replaces, is the generation of every bucket.
+        # A token of the last invalidation of each invalidated bucket, by
+        # bucket name ("" for the bucket listing), compared by identity, so
+        # that one never comes back. clear() replaces the dictionary, whose
+        # identity is part of every generation (see generation()).
         self._invalidations: dict[str, object] = {}
 
     def generation(self, bucket: str) -> tuple[object, object]:
         """Return the generation of the cached entries of a bucket, taken before a request.
 
-        It changes with every invalidation of the bucket through the cache,
-        by :meth:`written`, :meth:`forget`, :meth:`forget_path` or
-        :meth:`clear`, also when nothing was cached, before the entries are
-        removed. A result passed with the generation
-        taken before its request (``since``) is not cached if it has changed,
-        since the write may have followed the answer to the request; it still
-        removes the entries that it contradicts. Results of S3 do not change
-        it, so the order of overlapping requests is not kept (see the class
-        docstring).
+        It changes with every invalidation of the bucket through the cache, by
+        :meth:`written`, :meth:`forget`, :meth:`forget_path` or :meth:`clear`,
+        also when nothing was cached, before the entries are removed. A result
+        passed with the generation taken before its request (``since``) is not
+        cached if it has changed, since the write may have followed the answer
+        to the request; it still removes the entries that it contradicts.
+        Results of S3 do not change it, so the order of overlapping requests is
+        not kept (see the class docstring).
 
         Args:
             bucket: The name of the bucket, or ``""`` for the bucket listing.
@@ -1052,15 +1048,12 @@ class S3ListingCache:
         if buckets and any(b.name == bucket for b in buckets):
             self._evict("")
 
-    def directory_found(
-        self, path: S3Path, name: str, entries: list[S3Object], complete: bool
-    ) -> None:
+    def directory_found(self, name: str, entries: list[S3Object], complete: bool) -> None:
         """Remove the cached entries that a path found to be a directory contradicts.
 
         For the probe of ``info()``, a single page of the keys below the path.
-        The listing that would hold the path is removed unless it lists the
-        directory, and the listings of the directories above it unless they
-        show it: one with the delimiter ``/`` lists the directory that leads
+        The listings of the directories above it are removed unless they show
+        it: one with the delimiter ``/`` lists the directory that leads
         to it, and a recursive one lists a key below it, and the entries that
         the probe listed, files as they are. The other entries cached below
         the directory are not compared, since each probe would scan the cache
@@ -1070,7 +1063,6 @@ class S3ListingCache:
         recursive listing. Nothing is cached.
 
         Args:
-            path: The path that was found to be a key prefix.
             name: The name of the directory that the path was found to be.
             entries: The entries that the probe listed directly below the
                 directory: files, and directories named after common
@@ -1079,10 +1071,6 @@ class S3ListingCache:
                 which is then compared as a listing with the delimiter
                 ``/`` is.
         """
-        key = self._parent_listing_key(path)
-        listing = self._stored(self.dircache).get(key)
-        if listing is not None and name not in _Listing.index_of(listing).directories:
-            self._evict(key)
         observation: _Observation
         if complete:
             observation = _Listed(name, "/", _Listing(entries), below=False)
@@ -1102,7 +1090,7 @@ class S3ListingCache:
         """
         self._evict_contradicted(_Listed(name, "/", _Listing([]), below=False))
 
-    def _evict_contradicted(self, observation: _Observation) -> bool:
+    def _evict_contradicted(self, observation: _Observation) -> None:
         """Remove the cached entries that a fresh result contradicts.
 
         The entries that the result may describe (see
@@ -1111,12 +1099,8 @@ class S3ListingCache:
 
         Args:
             observation: What the fresh result shows.
-
-        Returns:
-            True if an entry was removed.
         """
         stored = self._stored(self.dircache)
-        evicted = False
         for key in observation.keys(stored):
             value = stored.get(key)
             if value is None:
@@ -1129,13 +1113,10 @@ class S3ListingCache:
                         value.get(lookup_id) is entry
                     ):
                         value.pop(lookup_id, None)
-                        evicted = True
                 if not value:
                     self._evict_lookups_with_parameters(key[0])
             elif self._contradicts(observation, key, value):
                 self._evict(key)
-                evicted = True
-        return evicted
 
     def _contradicts(self, observation: _Observation, key: Any, value: Any) -> bool:
         """Tell whether a fresh result contradicts a cached entry.

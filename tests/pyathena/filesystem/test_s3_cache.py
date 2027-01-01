@@ -132,14 +132,12 @@ class TestS3ListingCache:
                 id="listed_empty",
             ),
             pytest.param(
-                lambda c: c.directory_found(
-                    S3Path("b", "d/s"), "b/d/s", [_file("d/s/x")], complete=True
-                ),
+                lambda c: c.directory_found("b/d/s", [_file("d/s/x")], complete=True),
                 set(),
                 id="directory_found_listed",
             ),
             pytest.param(
-                lambda c: c.directory_found(S3Path("b", "d/n"), "b/d/n", [], complete=False),
+                lambda c: c.directory_found("b/d/n", [], complete=False),
                 {"listing b/d", "recursive b/d"},
                 id="directory_found_unlisted",
             ),
@@ -163,14 +161,6 @@ class TestS3ListingCache:
         assert self._evicted(cache) == set()
         observe(cache)
         assert self._evicted(cache) == evicted
-
-    def test_directory_found_by_slashes(self):
-        # The key "/" names the directory of the bucket, whose name lies not
-        # below the listing that holds the key.
-        cache = S3ListingCache(DirCache())
-        cache.listed("b/", "/", [_file("/x")])
-        cache.directory_found(S3Path("b", "/"), "b", [], complete=False)
-        assert cache.get_listing("b/", "/") is None
 
     @pytest.mark.parametrize(
         ("observe", "cached"),
