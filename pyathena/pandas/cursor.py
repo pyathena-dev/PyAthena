@@ -306,9 +306,11 @@ class PandasCursor(WithFetch):
 
         Chunking behavior:
 
-        - If chunksize is set, yields chunks of that many rows. An UNLOAD result is
-          yielded whole if ``execute()`` was given ``pandas.read_parquet()`` options
-          that do not allow reading it in chunks, such as ``use_threads``.
+        - If chunksize is set, yields chunks of that many rows, except for a result
+          read from ``GetQueryResults`` and an UNLOAD result read with options that
+          do not allow chunks, such as ``use_threads``, which are yielded whole. See
+          :meth:`AthenaPandasResultSet.iter_chunks()
+          <pyathena.pandas.result_set.AthenaPandasResultSet.iter_chunks>`.
         - If auto_optimize_chunksize=True and chunksize=None, a CSV result is read in
           chunks of a size that depends on the file size, if the file is large.
         - Otherwise, yields the entire DataFrame.
