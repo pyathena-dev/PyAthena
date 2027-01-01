@@ -333,6 +333,7 @@ class TestCursor:
                         "QueryExecutionId": f"query_id_{schema}",
                         "Query": query,
                         "StatementType": AthenaQueryExecution.STATEMENT_TYPE_DML,
+                        "SubstatementType": "SELECT",
                         "QueryExecutionContext": {"Database": schema},
                         "Status": {
                             "State": AthenaQueryExecution.STATE_SUCCEEDED,
@@ -380,6 +381,7 @@ class TestCursor:
                         "QueryExecutionId": f"query_id_{catalog}",
                         "Query": query,
                         "StatementType": AthenaQueryExecution.STATEMENT_TYPE_DML,
+                        "SubstatementType": "SELECT",
                         "QueryExecutionContext": {"Database": schema, "Catalog": catalog},
                         "Status": {
                             "State": AthenaQueryExecution.STATE_SUCCEEDED,
@@ -432,6 +434,45 @@ class TestCursor:
         )
 
     @pytest.mark.parametrize(
+        ("expired_query", "statement_type", "substatement_type"),
+        [
+            ("INSERT INTO t SELECT 1", "DML", "INSERT"),
+            ("DROP TABLE t", "DDL", "DROP_TABLE"),
+            ("SHOW TABLES", "UTILITY", "SHOW_TABLES"),
+            ("SELECT 1", None, None),
+        ],
+        ids=["insert", "drop_table", "show_tables", "no_types"],
+    )
+    def test_cache_search_stops_at_expired_execution_of_any_type(
+        self, expired_query, statement_type, substatement_type
+    ):
+        """GH-1625: an expired execution ends the search whether or not it can be reused."""
+        query = "SELECT * FROM one_row"
+        now = datetime.now(UTC)
+        page_size = Cursor.LIST_QUERY_EXECUTIONS_MAX_RESULTS
+        expired = succeeded_query_execution_data(
+            "expired",
+            expired_query,
+            now - timedelta(hours=2),
+            statement_type=statement_type,
+            substatement_type=substatement_type,
+        )
+        executions = [
+            *(
+                succeeded_query_execution_data(f"other_{i}", "SELECT 1", now)
+                for i in range(page_size - 1)
+            ),
+            expired,
+            # A search that went on to the second page would return this match.
+            succeeded_query_execution_data("next_page", query, now),
+        ]
+        history = QueryExecutionHistory(executions)
+        cursor = cache_search_cursor(Cursor, history)
+
+        assert cursor._find_previous_query_id(query, None, cache_expiration_time=3600) is None
+        assert len(history.list_requests) == 1
+
+    @pytest.mark.parametrize(
         ("position", "expected"),
         [(59, "match"), (60, None)],
         ids=["last_searched", "after_cache_size"],
@@ -463,6 +504,55 @@ class TestCursor:
 
         with patch.object(Cursor, "_list_query_executions", return_value=(None, page)):
             assert cursor._find_previous_query_id(query, None, cache_size=10) == "latest"
+
+    # The first five are the types that Athena engine version 3 reports for these
+    # statements; the last two leave out one of them.
+    @pytest.mark.parametrize(
+        ("query", "statement_type", "substatement_type", "expected"),
+        [
+            ("VALUES 1", "DML", "SELECT", "earlier"),
+            ("INSERT INTO t SELECT 2", "DML", "INSERT", None),
+            ("UNLOAD (SELECT 1) TO 's3://bucket/path/'", "DML", "UNLOAD", None),
+            ("EXPLAIN SELECT 1", "DML", "EXPLAIN", None),
+            ("CREATE TABLE t AS SELECT 1", "DDL", "CREATE_TABLE_AS_SELECT", None),
+            ("SELECT 1", "DML", None, None),
+            ("SELECT 1", None, "SELECT", "earlier"),
+        ],
+        ids=[
+            "values",
+            "insert",
+            "unload",
+            "explain",
+            "ctas",
+            "no_substatement_type",
+            "no_statement_type",
+        ],
+    )
+    def test_cache_reuses_only_select(self, query, statement_type, substatement_type, expected):
+        """GH-1625: Athena reports INSERT INTO and UNLOAD, which write, as DML too."""
+        execution = succeeded_query_execution_data(
+            "earlier",
+            query,
+            datetime.now(UTC),
+            statement_type=statement_type,
+            substatement_type=substatement_type,
+        )
+        cursor = cache_search_cursor(Cursor, QueryExecutionHistory([execution]))
+
+        assert cursor._find_previous_query_id(query, None, cache_size=10) == expected
+
+    @pytest.mark.parametrize("cursor", [{"work_group": ENV.work_group}], indirect=["cursor"])
+    def test_cache_size_runs_insert_again(self, cursor, empty_table):
+        """GH-1625: a repeated INSERT INTO with cache_size writes its rows again."""
+        query = f"INSERT INTO {empty_table} (a, b) VALUES (1, 'a')"
+        cursor.execute(query)
+        first_query_id = cursor.query_id
+
+        cursor.execute(query, cache_size=100)
+
+        assert cursor.query_id != first_query_id
+        cursor.execute(f"SELECT COUNT(*) FROM {empty_table}")
+        assert cursor.fetchall() == [(2,)]
 
     @pytest.mark.parametrize(
         "cursor",

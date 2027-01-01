@@ -838,32 +838,45 @@ def throttle_metadata_api(
     return calls
 
 
-def succeeded_query_execution_data(query_id, query, completion_date_time, schema="this_schema"):
-    """Build a succeeded DML query execution as ``BatchGetQueryExecution`` returns it.
+def succeeded_query_execution_data(
+    query_id,
+    query,
+    completion_date_time,
+    schema="this_schema",
+    statement_type=AthenaQueryExecution.STATEMENT_TYPE_DML,
+    substatement_type="SELECT",
+):
+    """Build a succeeded query execution as ``BatchGetQueryExecution`` returns it.
 
     Args:
         query_id: The query execution ID.
         query: The query string.
         completion_date_time: The completion time.
         schema: The database the query ran against.
+        statement_type: The ``StatementType``, or None to leave it out.
+        substatement_type: The ``SubstatementType``, or None to leave it out.
 
     Returns:
         The ``QueryExecution`` dictionary.
     """
-    return {
+    execution = {
         "QueryExecutionId": query_id,
         "Query": query,
-        "StatementType": AthenaQueryExecution.STATEMENT_TYPE_DML,
         "QueryExecutionContext": {"Database": schema},
         "Status": {
             "State": AthenaQueryExecution.STATE_SUCCEEDED,
             "CompletionDateTime": completion_date_time,
         },
     }
+    if statement_type is not None:
+        execution["StatementType"] = statement_type
+    if substatement_type is not None:
+        execution["SubstatementType"] = substatement_type
+    return execution
 
 
 def succeeded_query_execution(query_id, query, completion_date_time, schema="this_schema"):
-    """Build a succeeded DML query execution, as the result cache search lists it.
+    """Build a succeeded SELECT query execution, as the result cache search lists it.
 
     Args:
         query_id: The query execution ID.
