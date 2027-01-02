@@ -8,6 +8,7 @@
 import asyncio
 import threading
 import uuid
+import warnings
 from unittest.mock import MagicMock, PropertyMock, patch
 
 import pytest
@@ -147,6 +148,14 @@ class TestSparkBaseCursor:
         with pytest.raises(OperationalError):
             cursor.get_std_out()
         body.close.assert_called_once_with()
+
+    def test_init_deprecation_error_starts_no_session(self):
+        connection = _connection()
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", DeprecationWarning)
+            with pytest.raises(DeprecationWarning, match="SparkConnectSession"):
+                _init_cursor(SparkCursor, connection)
+        connection.client.start_session.assert_not_called()
 
     def test_wait_for_idle_session_waits_until_idle(self):
         connection = _connection()

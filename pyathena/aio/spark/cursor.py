@@ -22,8 +22,12 @@ from pyathena.model import (
     AthenaCalculationExecutionStatus,
     AthenaQueryExecution,
 )
-from pyathena.spark.common import SparkBaseCursor, WithCalculationExecution
-from pyathena.util import override
+from pyathena.spark.common import (
+    SPARK_CURSOR_DEPRECATION,
+    SparkBaseCursor,
+    WithCalculationExecution,
+)
+from pyathena.util import override, warn_deprecated
 
 if TYPE_CHECKING:
     from pyathena.connection import Connection
@@ -52,6 +56,10 @@ class AioSparkCursor(SparkBaseCursor, WithCalculationExecution):
         ...     cursor = await AioSparkCursor.create(conn)
         ...     await cursor.execute("spark.sql('SELECT 1').show()")
         ...     print(await cursor.get_std_out())
+
+    Note:
+        Deprecated, and will be removed in PyAthena 6.0.0; use
+        :class:`~pyathena.spark.session.SparkConnectSession` instead.
     """
 
     @classmethod
@@ -76,6 +84,9 @@ class AioSparkCursor(SparkBaseCursor, WithCalculationExecution):
             OperationalError: If the supplied session does not exist, or the
                 session cannot be started or does not become idle.
         """
+        # The warning that __init__ issues too is attributed to the thread that builds the
+        # cursor, and Python's default filters hide it there.
+        warn_deprecated(SPARK_CURSOR_DEPRECATION)
         return await create_in_thread(
             functools.partial(connection.cursor, cls, **kwargs),
             # The blocking close of the base class, for a cursor that nobody awaits.

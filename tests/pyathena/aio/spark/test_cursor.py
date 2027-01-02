@@ -466,6 +466,15 @@ class TestAioSparkCursor:
         assert cursor.calculation_id == "calculation-id"
         assert cursor.state == AthenaCalculationExecutionStatus.STATE_COMPLETED
 
+    async def test_create_deprecated(self):
+        # Python shows the warning only when it is attributed to the caller, not to the
+        # thread that creates the cursor.
+        conn = MagicMock()
+        conn.cursor.return_value = MagicMock()
+        with pytest.warns(DeprecationWarning, match="SparkConnectSession") as record:
+            await AioSparkCursor.create(conn)
+        assert [w.filename for w in record] == [__file__]
+
     async def test_create(self):
         """GH-1208: create() builds the cursor with the connection's cursor() (no AWS)."""
         conn = placeholder_connection(AioConnection)

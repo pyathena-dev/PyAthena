@@ -352,15 +352,15 @@ See {ref}`aio-s3fs-cursor`.
 
 ## SparkCursor
 
-See {ref}`spark-cursor`.
+Deprecated. See {ref}`spark-cursor`.
 
 ## AsyncSparkCursor
 
-See {ref}`async-spark-cursor`.
+Deprecated. See {ref}`async-spark-cursor`.
 
 ## AioSparkCursor
 
-See {ref}`aio-spark-cursor`.
+Deprecated. See {ref}`aio-spark-cursor`.
 
 For detailed API documentation of all cursor classes and their methods,
 see the {ref}`api` section.
