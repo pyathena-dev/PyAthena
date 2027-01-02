@@ -99,7 +99,7 @@ AWS_ATHENA_SPARK35_WORKGROUP=your-spark-35-workgroup
 
 ### Athena DuckDB
 
-Tests on Athena DuckDB use a workgroup whose engine is DuckDB with managed query result storage, and another one with an S3 output location:
+Tests on Athena DuckDB use a workgroup whose engine is DuckDB with managed query result storage, and another one with an S3 output location that does not override client-side settings:
 
 ```ini
 AWS_ATHENA_DUCKDB_WORKGROUP=your-duckdb-workgroup

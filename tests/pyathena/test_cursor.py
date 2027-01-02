@@ -2524,9 +2524,10 @@ class TestCursorAthenaDuckDB:
 
     @requires_duckdb
     def test_execute_result_location_rejected(self):
+        """GH-1751: Athena rejects a location where the results are managed."""
         with (
             _duckdb_cursor(ENV.duckdb_work_group) as cursor,
-            pytest.raises(ProgrammingError, match="result location"),
+            pytest.raises(DatabaseError, match="cannot be set together"),
         ):
             cursor.execute("SELECT 1", s3_staging_dir=ENV.s3_staging_dir)
         assert cursor.query_id is None

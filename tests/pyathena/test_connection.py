@@ -1055,6 +1055,14 @@ class TestEngineAwareRequests:
         )
         assert request["ResultConfiguration"] == expected
 
+    def test_encryption_with_connection_location(self):
+        cursor = placeholder_connection(encryption_option="SSE_KMS", kms_key="key").cursor()
+        request = cursor._build_start_query_execution_request("SELECT 1", engine=ENGINE_VERSION_3)
+        assert request["ResultConfiguration"] == {
+            "OutputLocation": "s3://bucket/path/",
+            "EncryptionConfiguration": {"EncryptionOption": "SSE_KMS", "KmsKey": "key"},
+        }
+
     def test_kms_key_without_encryption_option_on_duckdb(self):
         # Athena has no key without an option, and the key is not dropped silently.
         cursor = placeholder_connection(kms_key="key").cursor()

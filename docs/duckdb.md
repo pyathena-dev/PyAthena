@@ -65,7 +65,7 @@ Choose the workgroup on the connection or the cursor rather than per query with 
 ## Query results on Athena DuckDB
 
 Athena DuckDB writes the results of a query to managed query results or to an output location in S3, as its workgroup is configured.
-PyAthena sends these settings to Athena DuckDB:
+With the built-in profile of the engine, PyAthena handles the settings of a connection, cursor, or query as follows:
 
 | Setting | Behavior |
 |---|---|

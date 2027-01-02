@@ -114,7 +114,8 @@ def connect(**kwargs) -> Connection[Any]:
             using workgroups or if the workgroup doesn't have a result location.
             Pass an empty string to explicitly disable S3 staging and skip
             the ``AWS_ATHENA_S3_STAGING_DIR`` environment variable fallback
-            (required for workgroups with managed query result storage).
+            (required for workgroups with managed query result storage on
+            Athena engine version 3 when that variable is set).
         region_name: AWS region name. If not specified, uses the default region
             from your AWS configuration.
         schema_name: Athena database/schema name. Defaults to "default".

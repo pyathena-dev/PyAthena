@@ -101,8 +101,8 @@ class AioBaseCursor(BaseCursor):
             asyncio.CancelledError: If the task is cancelled while starting the
                 query; see ``_start_execution()``.
             ProgrammingError: If the query is empty, the result fetcher cannot
-                serve the query, the engine rejects a request option, or the
-                formatter rejects the query or its parameters. Other exceptions
+                serve the query, a ``kms_key`` lacks its ``encryption_option``, or
+                the formatter rejects the query or its parameters. Other exceptions
                 of the formatter, such as ``KeyError`` for a missing parameter,
                 propagate.
             NotSupportedError: If the engine does not support the unload option
@@ -146,7 +146,8 @@ class AioBaseCursor(BaseCursor):
         Raises:
             asyncio.CancelledError: If the task is cancelled while starting the
                 query; see ``_start_execution()``.
-            ProgrammingError: If the engine rejects a request option.
+            ProgrammingError: If a ``kms_key`` lacks its ``encryption_option``; see
+                ``_build_start_query_execution_request()``.
             NotSupportedError: If the engine has no execution parameters.
             DatabaseError: If the ``StartQueryExecution`` request fails.
         """
