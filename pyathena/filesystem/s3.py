@@ -3509,20 +3509,20 @@ class S3FileSystem(AbstractFileSystem):
         """
         bucket_names: dict[str, str] = {}
         if isinstance(path1, (str, S3Path)) and isinstance(path2, (str, S3Path)):
-            # mv() leaves a path moved onto itself in place, before a
-            # directory would be moved into itself.
-            bucket_names = self._access_point_buckets([(path1, path2)], True)
-            source, destination = (
-                replace(path, bucket=bucket_names.get(path.bucket, path.bucket))
-                for path in (S3Path.of(path1), S3Path.of(path2))
-            )
+            source, destination = S3Path.of(path1), S3Path.of(path2)
+            key = source.key or ""
             # A trailing slash or a glob pattern of a string is literal in the
             # key of an S3Path.
-            differs = type(path1) is not type(path2) and (
-                str(source.key).endswith("/") or has_magic(str(source.key))
-            )
-            if source == destination and not differs:
-                return []
+            if type(path1) is type(path2) or not (key.endswith("/") or has_magic(key)):
+                # mv() leaves a path moved onto itself in place, before a
+                # directory would be moved into itself.
+                bucket_names = self._access_point_buckets([(path1, path2)], True)
+                source, destination = (
+                    replace(path, bucket=bucket_names.get(path.bucket, path.bucket))
+                    for path in (source, destination)
+                )
+                if source == destination:
+                    return []
         pairing = S3PathPairing(path1, path2, recursive=recursive, maxdepth=maxdepth)
         pairs = self._copy_pairs(pairing)
         bucket_names = self._access_point_buckets(pairs, True, bucket_names)

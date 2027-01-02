@@ -7191,6 +7191,26 @@ class TestS3FileSystem:
         assert store == keys
         assert self._moves(fs) == ([], [])
 
+    @pytest.mark.parametrize("bucket", ["bucket", "ap-s3alias"])
+    @pytest.mark.parametrize(
+        ("path1", "key", "keys", "copied"),
+        [
+            # The string names the key "a", or the keys that match the pattern.
+            ("s3://bucket/a/", "a/", {"a"}, {"a": "a/"}),
+            ("s3://bucket/d/*", "d/*", {"d/a", "d/b"}, {"d/a": "d/*/a", "d/b": "d/*/b"}),
+        ],
+    )
+    def test_mv_string_to_literal_key_of_the_same_text(self, path1, key, keys, copied, bucket):
+        fs = self._make_fs()
+        # HeadBucket, which would raise KeyError, is not needed.
+        self._serve_access_points(fs, keys, {})
+
+        fs.mv(path1, S3Path(bucket, key))
+
+        copies, deletes = self._moves(fs)
+        assert {source["Key"]: dest for source, dest in copies} == copied
+        assert sorted(o["Key"] for objects in deletes for o in objects) == sorted(copied)
+
     @pytest.mark.parametrize(
         ("path1", "path2", "buckets", "copied"),
         [
