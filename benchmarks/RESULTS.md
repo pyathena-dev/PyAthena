@@ -22,12 +22,15 @@ Compare entries only when they used the same instance type, architecture, and sc
 | 2026-10-19 | `9e99caa8` | 4.2.0 (tagged on `baee716c`, which differs only in one test file), filesystem suite | `c8gn.2xlarge` (arm64), one host | Spot | small, medium, large, xlarge (objects) | [2026-10-19-9e99caa8-filesystem](history/2026-10-19-9e99caa8-filesystem.md) |
 | 2026-10-23 | `7b20b499` | unreleased (after 4.2.1), filesystem and objects suites against s3fs | `c8gn.2xlarge` (arm64), one host | Spot | small, medium, large, xlarge (single objects); medium (object set) | [2026-10-23-7b20b499-filesystem](history/2026-10-23-7b20b499-filesystem.md) |
 | 2026-11-15 | `1d9e5039` | unreleased (after 4.2.1), filesystem and objects suites against s3fs, with Python 3.15 and 3.15t | `c8gn.2xlarge` (arm64), one host | Spot | small, medium, large, xlarge (single objects); medium (object set) | [2026-11-15-1d9e5039-filesystem](history/2026-11-15-1d9e5039-filesystem.md) |
-| 2027-01-02 | `e6b37ea2` | unreleased (after 5.0.1), result retrieval on Athena DuckDB and version 3 | `r7g.2xlarge` (arm64), fleet of 12 | Spot | medium, large, xlarge | [2027-01-02-e6b37ea2](history/2027-01-02-e6b37ea2.md) |
+| 2027-01-02 | `e6b37ea2` | unreleased (after 5.0.1), result retrieval on Athena DuckDB (preview) and version 3 | `r7g.2xlarge` (arm64), fleet of 12 | Spot | medium, large, xlarge | [2027-01-02-e6b37ea2](history/2027-01-02-e6b37ea2.md) |
 | 2027-01-02 | `e6b37ea2` | unreleased (after 5.0.1), filesystem and objects suites | `c8gn.2xlarge` (arm64), one host | Spot | small, medium, large (single objects); medium (object set) | [2027-01-02-e6b37ea2-filesystem](history/2027-01-02-e6b37ea2-filesystem.md) |
 
 ## Recommendations
 
 ### Athena DuckDB
+
+Athena DuckDB was in preview when these numbers were measured.
+They check the performance of PyAthena's own result reading and are not meant as a published benchmark of Athena DuckDB; the generally available service can perform differently.
 
 These recommendations come from the run of `e6b37ea2` on `r7g.2xlarge` hosts.
 The times are client result times, from the completion of the query until the result is read; the run is not a benchmark of query execution.
