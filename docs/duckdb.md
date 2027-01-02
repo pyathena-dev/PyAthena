@@ -101,7 +101,6 @@ Athena DuckDB needs the permissions that version 3 needs, and these depending on
 The following Athena DuckDB behaviors differ from Athena engine version 3 for PyAthena users:
 
 - **One statement per query.** Athena DuckDB rejects a request with more than one statement. PyAthena sends the query as given and does not split it on semicolons.
-- **No execution parameters.** Athena DuckDB rejects `ExecutionParameters`, so the `qmark` paramstyle with parameters raises `NotSupportedError` before the query starts. A `qmark` query without parameters runs. Use the default `pyformat` paramstyle ({ref}`duckdb-parameters`).
 - **No UNLOAD.** The `unload=True` option of the Arrow, pandas, and Polars cursors raises `NotSupportedError` before the query starts, whatever the statement. Other configuration errors can raise `ProgrammingError` first, such as a cursor without the `s3_staging_dir` that the option requires.
 - **ENUM results.** A query whose result has an `ENUM` column fails with managed query results.
 
@@ -111,7 +110,7 @@ The SQLAlchemy dialect has its own limitations on Athena DuckDB, such as views o
 
 ## Query parameters
 
-Athena DuckDB has no execution parameters, so PyAthena formats `pyformat` parameters as SQL literals on the client, with the formatter of the query's engine: `DefaultParameterFormatter` on Athena engine version 3 and `DuckDBParameterFormatter` on Athena DuckDB.
+PyAthena formats `pyformat` parameters as SQL literals on the client, with the formatter of the query's engine: `DefaultParameterFormatter` on Athena engine version 3 and `DuckDBParameterFormatter` on Athena DuckDB.
 They differ as follows:
 
 | Python value | Athena engine version 3 | Athena DuckDB |
@@ -127,6 +126,9 @@ They differ as follows:
 Other values, such as `None`, `bool`, `int`, `date`, and `bytes`, are formatted the same way.
 A `Decimal` keeps its precision on Athena DuckDB because a `DECIMAL '...'` literal there is a `DECIMAL(18,3)`, which would round `1.2345` to `1.235`.
 A finite `float` in a `%(name)s` placeholder is written as its `repr()` on both engines; Athena DuckDB reads such a literal without an exponent as a `DECIMAL`, and with one as a `DOUBLE`.
+
+With the `qmark` paramstyle, PyAthena sends the parameters as the query's execution parameters without formatting them, so each one is a string with the SQL text of a DuckDB constant, such as `"'a string'"`, `"10"`, or `"DATE '2026-10-01'"` ({ref}`parameterized-queries`).
+Athena describes the accepted values and placeholders in [Use parameterized and saved queries](https://docs.aws.amazon.com/athena/latest/ug/duckdb-parameterized-queries.html).
 
 When the connection assumes Athena engine version 3 ({ref}`duckdb-engine-selection`), the queries use the version 3 formatter even on an Athena DuckDB workgroup; `engine_version` avoids this.
 

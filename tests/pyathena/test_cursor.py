@@ -2503,10 +2503,14 @@ class TestCursorAthenaDuckDB:
             assert cursor.fetchall() == [(expected_type, expected_text)]
 
     @requires_duckdb
-    def test_execute_qmark_parameters_rejected(self):
-        with _duckdb_cursor(ENV.duckdb_work_group) as cursor, pytest.raises(NotSupportedError):
-            cursor.execute("SELECT ?", ["'1'"], paramstyle="qmark")
-        assert cursor.query_id is None
+    def test_execute_qmark_parameters(self):
+        with _duckdb_cursor(ENV.duckdb_work_group) as cursor:
+            cursor.execute(
+                "SELECT ? AS s, ? AS i, ? AS d, ? AS n",
+                ["'it''s'", "10", "DATE '2026-10-01'", "NULL"],
+                paramstyle="qmark",
+            )
+            assert cursor.fetchall() == [("it's", 10, date(2026, 10, 1), None)]
 
     @requires_duckdb
     def test_execute_result_location_rejected(self):

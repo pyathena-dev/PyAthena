@@ -347,10 +347,12 @@ Cast such a column to `TIMESTAMP(3)` to write it with millisecond precision:
 SELECT CAST(%(param)s AS TIMESTAMP(3)) AS col_timestamp
 ```
 
+(parameterized-queries)=
+
 ### Use parameterized queries
 
 If you want to use Athena's parameterized queries, you can do so by changing the `paramstyle` to `qmark` as follows.
-Athena DuckDB has no parameterized queries, so a `qmark` query with parameters raises `NotSupportedError` there ({ref}`duckdb-limitations`).
+This works on Athena engine version 3 and on Athena DuckDB.
 
 ```python
 import pyathena
