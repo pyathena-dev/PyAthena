@@ -383,8 +383,7 @@ class _AthenaChannelBuilder(ChannelBuilder):  # type: ignore[misc, unused-ignore
     Attributes:
         IDLE_TIMEOUT: How long a connection without requests is kept. The network can
             drop an idle connection without notice, and a request sent on it then
-            waits for the TCP timeout, about 16 minutes on Linux. AWS Network Load
-            Balancers and NAT gateways drop one after 350 seconds by default.
+            waits for the TCP timeout, about 16 minutes on Linux.
     """
 
     IDLE_TIMEOUT = timedelta(minutes=4)
