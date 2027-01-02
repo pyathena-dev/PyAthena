@@ -134,7 +134,7 @@ All cursor types must implement: `execute()`, `fetchone()`, `fetchmany()`, `fetc
 
 ### Cursor Module Pattern
 
-Each cursor type lives in its own subpackage. `pandas/`, `arrow/`, `polars/`, and `s3fs/` share a structure: `cursor.py`, `async_cursor.py`, `converter.py`, `result_set.py`. `spark/` has `cursor.py`, `async_cursor.py`, and `common.py`. When adding features, consider impact on all cursor types.
+The default cursors are `cursor.py` and `async_cursor.py` directly under `pyathena/`. Each other cursor type has its own subpackage: `pandas/`, `arrow/`, `polars/`, and `s3fs/` share a structure of `cursor.py`, `async_cursor.py`, `converter.py`, and `result_set.py`, and `spark/` has `cursor.py`, `async_cursor.py`, and `common.py`. The asyncio cursors live under `aio/`: the default one in `aio/cursor.py`, and each other type in `aio/<type>/cursor.py`. When adding features, consider impact on all cursor types.
 
 ### Filesystem (fsspec) Compatibility
 

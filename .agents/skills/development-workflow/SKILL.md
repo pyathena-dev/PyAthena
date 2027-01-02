@@ -46,7 +46,7 @@ A finding is valid when it shows one of these:
 
 - Data that supported use loses, corrupts, or writes to or deletes from the wrong place, however rare the case.
 - A wrong result or failure that ordinary use of a supported feature reaches.
-- A false or obsolete statement in the documentation, docstrings, comments, or PR description.
+- A false or obsolete statement in the documentation, docstrings, comments, commit messages, or PR description.
 - A behavior that the PR adds, changes, or restores and that no test protects, where [Choose what to test](../../../docs/testing.md#choose-what-to-test) calls for one.
 - A requirement of this workflow that the PR does not meet, such as a missing or unexpected difference in the [differential check](#check-shared-behavior-differentially).
 
