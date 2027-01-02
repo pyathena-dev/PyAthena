@@ -7155,6 +7155,7 @@ class TestS3FileSystem:
             ("s3://ap-s3alias/a", "s3://bucket/a"),
             ("s3://ap-s3alias/a", "s3://ap2-s3alias/a"),
             ("s3://bucket/a?versionId=null", "s3://ap-s3alias/a"),
+            ("s3://bucket/a?versionId=v1", "s3://ap-s3alias/a?versionId=v1"),
             ("s3://bucket--usw2-az1--x-s3/a", "s3://ap--usw2-az1--xa-s3/a"),
         ],
     )
@@ -7178,13 +7179,14 @@ class TestS3FileSystem:
         assert store == {"a"}
         assert self._moves(fs) == ([], [])
 
-    def test_mv_directory_onto_itself_through_access_point(self):
+    @pytest.mark.parametrize("path2", ["s3://ap-s3alias/d", S3Path("bucket", "d")])
+    def test_mv_directory_onto_itself_in_another_form(self, path2):
         # It was moved into itself, over the object that is there.
         fs = self._make_fs()
         keys = {"d/a", "d/b", "d/d/a"}
         store = self._serve_access_points(fs, keys, {"ap-s3alias": "arn:aws:s3:::bucket"})
 
-        fs.mv("s3://bucket/d", "s3://ap-s3alias/d", recursive=True, maxdepth=1)
+        fs.mv("s3://bucket/d", path2, recursive=True, maxdepth=1)
 
         assert store == keys
         assert self._moves(fs) == ([], [])

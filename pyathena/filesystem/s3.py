@@ -3516,7 +3516,12 @@ class S3FileSystem(AbstractFileSystem):
                 replace(path, bucket=bucket_names.get(path.bucket, path.bucket))
                 for path in (S3Path.of(path1), S3Path.of(path2))
             )
-            if bucket_names and source == destination:
+            # A trailing slash or a glob pattern of a string is literal in the
+            # key of an S3Path.
+            differs = type(path1) is not type(path2) and (
+                str(source.key).endswith("/") or has_magic(str(source.key))
+            )
+            if source == destination and not differs:
                 return []
         pairing = S3PathPairing(path1, path2, recursive=recursive, maxdepth=maxdepth)
         pairs = self._copy_pairs(pairing)
