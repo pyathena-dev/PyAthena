@@ -624,3 +624,43 @@ def test_filesystem_suites_run_without_the_dataframe_backends():
     subprocess.run(
         [sys.executable, "-c", code], cwd=Path(__file__).resolve().parents[1], check=True
     )
+
+
+def test_duckdb_trials_name_their_workgroup_and_mark_their_sql(monkeypatch, tmp_path, run_stubs):
+    monkeypatch.setattr(
+        "pyathena_bench.runner.validate_manifest",
+        lambda *args: {
+            "ScratchDatabase": "scratch",
+            "Bucket": "out",
+            "Results": "s3://out/",
+            "DuckDBWorkGroup": "managed",
+            "DuckDBS3WorkGroup": "s3",
+        },
+    )
+    payloads = []
+    monkeypatch.setattr(
+        "pyathena_bench.runner.supervise",
+        lambda payload, events, settings: payloads.append(payload) or {"status": "ok"},
+    )
+    cases = [
+        Case("pandas", transport=transport, output="native", engine=engine)
+        for engine, transport in (
+            ("v3", "csv"),
+            ("duckdb", "csv"),
+            ("duckdb", "api"),
+            ("duckdb", "stream"),
+            ("duckdb", "auto"),
+        )
+    ]
+    settings = replace(Settings(), warmups=0, repetitions=1)
+    assert run(settings, RUN_MANIFEST, cases, ["small"], tmp_path / "run")
+    assert [p["workgroup"] for p in payloads] == ["pyathena", "s3", *["managed"] * 3]
+    v3, *duckdb = payloads
+    assert "marker" not in v3
+    assert "/*" not in v3["sql"]
+    assert v3["output"].endswith(f"/trials/{v3['trial']}/")
+    for payload in duckdb:
+        marker = f"pyathena-bench {RUN_MANIFEST['run_id']}/{payload['trial']}"
+        assert payload["marker"] == marker
+        assert payload["sql"] == f"{v3['sql']} /* {marker} */"
+        assert payload["output"] == ""

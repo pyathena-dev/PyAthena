@@ -284,3 +284,30 @@ class TestReport:
         with (tmp_path / "summary.csv").open() as stream:
             row = next(csv.DictReader(stream))
         assert (row["successful_trials"], row["failed_trials"]) == ("1", "1")
+
+
+def test_summary_shows_the_fetcher_requests_and_stream_of_duckdb_trials():
+    trials = [
+        {
+            "case_id": "case",
+            "case": {"engine": "duckdb"},
+            "scale": "small",
+            "status": "ok",
+            "queries": [{"total_seconds": 1, "result_fetcher": "GetQueryResultStream"}],
+            "athena": [{"statistics": {"DpuConsumedInMillis": dpu}}],
+            "successful_queries_per_second": 1,
+            "rss_peak_bytes": 1,
+            "max_threads": 1,
+            "api_calls": {"GetQueryResults": 1, "GetQueryResultStream": 1 + resumed},
+            "stream": {"bytes": 300, "resumed": resumed},
+            "stream_batches": {"count": 3, "rows": 50, "max_rows": rows, "max_bytes": 10 * rows},
+        }
+        for resumed, rows, dpu in ((0, 20, 100), (2, 30, 300))
+    ]
+    [row] = summarize(trials)
+    assert (row["engine"], row["result_fetcher"]) == ("duckdb", "GetQueryResultStream")
+    assert row["median_get_query_results_calls"] == 1
+    assert (row["median_stream_bytes"], row["resumed_streams"]) == (300, 2)
+    assert row["median_stream_batches"] == 3
+    assert (row["max_batch_rows"], row["max_batch_bytes"]) == (30, 300)
+    assert row["median_athena_DpuConsumedInMillis"] == 200

@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import contextlib
 import http.client
+import itertools
 import json
 import logging
 import os
@@ -35,9 +36,6 @@ from pyathena_bench.cases import Case, matrix
 from pyathena_bench.config import Settings
 from pyathena_bench.report import read_records, read_trial_starts, read_trials, report
 
-# Row cursors page through GetQueryResults, which has an account-wide request-rate quota;
-# so does read_sql_query() through the REST driver.
-API_FAMILIES = {"cursor", "dict", "sqla_rest"}
 QUEUE_ROOT = "fleet"
 # An instance tag with the value "true" keeps a host running after its worker exits.
 KEEP_HOST_TAG = "KeepHost"
@@ -117,10 +115,10 @@ def api_pages(case: Case, rows: int) -> int:
         Page count summed over the trial's concurrent queries; 0 for cases that
         do not page through the API.
     """
-    if case.family not in API_FAMILIES:
+    if case.page_rows is None:
         return 0
     # The first page of a SELECT result also carries the column labels.
-    return -(-(rows + 1) // case.arraysize) * case.concurrency
+    return -(-(rows + 1) // case.page_rows) * case.concurrency
 
 
 def job_order(job: dict[str, Any]) -> tuple[bool, int, int]:
@@ -165,10 +163,11 @@ def expand_jobs(
     split_pages: int | None = None,
     explicit_trials: bool = False,
     environment: str | None = None,
+    engines: Iterable[str] = ("v3",),
 ) -> list[dict[str, Any]]:
     """Split a selection into independent ``run`` invocations.
 
-    A job covers one suite, scale, shape, family, API, transport, and output
+    A job covers one engine, suite, scale, shape, family, API, transport, and output
     kind, and additionally one arraysize for row output. With a chunk size
     filter, each job runs and names the chunk sizes of its group's cases. Jobs that page through
     GetQueryResults are marked with the number of simultaneous paging queries
@@ -193,6 +192,8 @@ def expand_jobs(
             ``API_ENVIRONMENTS`` run in that API's environment instead, except
             in one of ``FILESYSTEM_ENVIRONMENTS``, which has every API of the
             filesystem and objects suites.
+        engines: Names of the engines to expand; the jobs of ``duckdb`` have it
+            in their IDs.
 
     Returns:
         Job dictionaries ordered with API-heavy jobs first and longer jobs earlier.
@@ -215,19 +216,22 @@ def expand_jobs(
                 # Weighed as rows that take about as long as transferring the bytes:
                 # 100,000 rows and 1 GB each take seconds.
                 rows //= 10_000
-            for shape in shapes:
+            for engine, shape in itertools.product(engines, shapes):
                 groups: dict[tuple[Any, ...], list[Case]] = {}
-                for case in filters.select(matrix(settings, suite, shape)):
+                for case in filters.select(matrix(settings, suite, shape, engine)):
                     arraysize = case.arraysize if case.output == "rows" else None
                     key = (case.family, case.api, case.transport, case.output, arraysize)
                     groups.setdefault(key, []).append(case)
                 for (family, api, transport, output, arraysize), cases in groups.items():
-                    base = f"{suite}-{scale}-{shape}-{family}-{api}-{transport}-{output}"
+                    prefix = suite if engine == "v3" else f"{suite}-{engine}"
+                    base = f"{prefix}-{scale}-{shape}-{family}-{api}-{transport}-{output}"
                     args = [
                         "--suite", suite, "--scale", scale, "--shape", shape,
                         "--family", family, "--api", api, "--transport", transport,
                         "--output-kind", output,
                     ]  # fmt: skip
+                    if engine != "v3":
+                        args += ["--engine", engine]
                     if arraysize is not None:
                         base += f"-a{arraysize}"
                         args += ["--arraysize", str(arraysize)]
@@ -768,7 +772,9 @@ def run_job(
                 os.killpg(process.pid, signal.SIGKILL)
 
 
-def trial_evidence(output: Path) -> tuple[set[str], tuple[str, ...]]:
+def trial_evidence(
+    output: Path,
+) -> tuple[set[str], tuple[str, ...], tuple[tuple[str, str], ...]]:
     """Collect the queries of a job's trials that may still be active.
 
     A trial recorded as successful ran its queries to completion. Any other
@@ -782,8 +788,10 @@ def trial_evidence(output: Path) -> tuple[set[str], tuple[str, ...]]:
 
     Returns:
         The query IDs that trials not recorded as successful reported, in
-        events or in their records, and the S3 output prefixes of those
-        trials; both are empty if the job wrote no events or checkpoint.
+        events or in their records, the S3 output prefixes of those trials,
+        and, for those on Athena DuckDB, which have no output prefix, the
+        workgroup and the SQL marker of each; all are empty if the job wrote no
+        events or checkpoint.
     """
     records = read_trials(output)
     succeeded = {t.get("trial") for t in records if t.get("status") == "ok"}
@@ -795,12 +803,10 @@ def trial_evidence(output: Path) -> tuple[set[str], tuple[str, ...]]:
     for record in records:
         if record.get("trial") not in succeeded:
             ids.update(record.get("query_ids", []))
-    prefixes = {
-        e["output"]
-        for e in read_trial_starts(output)
-        if e.get("output") and e.get("trial") not in succeeded
-    }
-    return ids, tuple(sorted(prefixes))
+    starts = [e for e in read_trial_starts(output) if e.get("trial") not in succeeded]
+    prefixes = {e["output"] for e in starts if e.get("output")}
+    markers = {(e["workgroup"], e["marker"]) for e in starts if e.get("marker")}
+    return ids, tuple(sorted(prefixes)), tuple(sorted(markers))
 
 
 def is_throttling(error: BaseException) -> bool:
@@ -823,11 +829,11 @@ def quiesce(settings: Settings, output: Path) -> list[str]:
 
     The reported queries of trials not recorded as successful are stopped
     first. Then the workgroup history is scanned for queries that write under
-    those trials' output prefixes, which covers queries whose IDs were never
-    reported before a trial process stopped; without such a trial, nothing is
-    scanned. A failed scan does not skip the status checks of the queries
-    known so far. Each Athena request is retried up to ``QUIESCE_RETRIES``
-    times.
+    those trials' output prefixes, or that have their markers on Athena
+    DuckDB, which covers queries whose IDs were never reported before a trial
+    process stopped; without such a trial, nothing is scanned. A failed scan
+    does not skip the status checks of the queries known so far. Each Athena
+    request is retried up to ``QUIESCE_RETRIES`` times.
 
     Args:
         settings: Configuration with the AWS region, workgroup, and timeouts.
@@ -843,7 +849,7 @@ def quiesce(settings: Settings, output: Path) -> list[str]:
             (see :func:`is_throttling`) and nothing else kept the queries from
             being confirmed as stopped; every known query was asked to stop.
     """
-    reported, prefixes = trial_evidence(output)
+    reported, prefixes, markers = trial_evidence(output)
     athena = client(session(settings), "athena", max_retries=QUIESCE_RETRIES)
     stop_errors: dict[str, str] = {}
     # Queries left unconfirmed by throttled requests; they are not polled.
@@ -862,9 +868,12 @@ def quiesce(settings: Settings, output: Path) -> list[str]:
     stop(reported)
     found: set[str] = set()
     scan_error: Exception | None = None
-    if prefixes:
+    if prefixes or markers:
         try:
-            active_queries(athena, settings.workgroup, prefixes, found)
+            if prefixes:
+                active_queries(athena, settings.workgroup, prefixes, found)
+            for workgroup, marker in markers:
+                active_queries(athena, workgroup, (), found, marker)
         except Exception as exc:
             # Queries found before a failed scan are still stopped and checked.
             scan_error = exc

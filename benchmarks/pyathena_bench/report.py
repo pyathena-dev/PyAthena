@@ -70,6 +70,9 @@ def summarize(trials: list[dict[str, Any]]) -> list[dict[str, Any]]:
             "QueryQueueTimeInMillis",
             "TotalExecutionTimeInMillis",
             "DataScannedInBytes",
+            # The usage of Athena DuckDB, when the service reports it.
+            "DpuCount",
+            "DpuConsumedInMillis",
         ):
             phases[f"median_athena_{key}"] = percentile(
                 [
@@ -80,6 +83,14 @@ def summarize(trials: list[dict[str, Any]]) -> list[dict[str, Any]]:
                 ],
                 0.5,
             )
+        batches = [t["stream_batches"] for t in good if t.get("stream_batches")]
+        streams = [t["stream"] for t in good if t.get("stream")]
+        fetchers = {
+            q["result_fetcher"]
+            for t in good
+            for q in t.get("queries", [])
+            if q.get("result_fetcher")
+        }
         reasons = set()
         for trial in group:
             if trial["status"] == "ok":
@@ -108,6 +119,8 @@ def summarize(trials: list[dict[str, Any]]) -> list[dict[str, Any]]:
             {
                 "scale": scale,
                 "case": case_id,
+                "engine": next((t["case"].get("engine") for t in group if "case" in t), None),
+                "result_fetcher": ", ".join(sorted(fetchers)) or None,
                 "successful_trials": len(good),
                 "failed_trials": sum(
                     t["status"] not in {"ok", "unsupported"} and not t.get("superseded")
@@ -158,6 +171,15 @@ def summarize(trials: list[dict[str, Any]]) -> list[dict[str, Any]]:
                     (t["output_files"]["max_bytes"] for t in good if "output_files" in t),
                     default=None,
                 ),
+                "median_get_query_results_calls": percentile(
+                    [t["api_calls"].get("GetQueryResults", 0) for t in good if "api_calls" in t],
+                    0.5,
+                ),
+                "median_stream_bytes": percentile([s["bytes"] for s in streams], 0.5),
+                "resumed_streams": sum(s["resumed"] for s in streams) if streams else None,
+                "median_stream_batches": percentile([b["count"] for b in batches], 0.5),
+                "max_batch_rows": max((b["max_rows"] for b in batches), default=None),
+                "max_batch_bytes": max((b["max_bytes"] for b in batches), default=None),
                 "notes": "; ".join(sorted(reasons)),
             }
         )
@@ -296,14 +318,20 @@ def report(directory: Path) -> None:
         "Output files: the most Parquet files an UNLOAD or CTAS trial wrote, and the largest.",
         "Throughput: the bytes of a filesystem or objects transfer per total time, in MiB/s.",
         "Objects/s: the objects of an objects operation per total time.",
+        "Fetcher: the result fetcher that the PyAthena cursors used.",
+        "Stream: the bytes of GetQueryResultStream, the requests of all trials that resumed it,",
+        "the record batches of a trial, and the most rows of one batch.",
+        "DPU: the median DpuConsumedInMillis of Athena.",
         "CPU: the process CPU time, user and system, of a filesystem or objects operation.",
         "",
         "| Scale | Case | OK | Fail | Warmup fail | Unsupported | Total (s) | "
         "Client result (s) | Init (s) | Throughput (MiB/s) | Objects/s | CPU (s) | Peak RSS (B) | "
         "RSS increase (B) | Peak temp dir (B) | Output files | Largest file (B) | Peak threads | "
-        "Notes |",
+        "Fetcher | GetQueryResults calls | Stream (B) | Resumed | Batches | Batch rows | "
+        "DPU (ms) | Notes |",
         "| --- | --- | ---: | ---: | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: "
-        "| ---: | ---: | ---: | ---: | ---: | --- |",
+        "| ---: | ---: | ---: | ---: | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: "
+        "| --- |",
     ]
     for row in rows:
         values = [
@@ -327,6 +355,13 @@ def report(directory: Path) -> None:
                 "max_output_files",
                 "max_output_file_bytes",
                 "peak_threads",
+                "result_fetcher",
+                "median_get_query_results_calls",
+                "median_stream_bytes",
+                "resumed_streams",
+                "median_stream_batches",
+                "max_batch_rows",
+                "median_athena_DpuConsumedInMillis",
                 "notes",
             )
         ]

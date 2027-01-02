@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import argparse
+import itertools
 import json
 import logging
 import sys
@@ -32,15 +33,15 @@ from pyathena_bench.aws import (
 )
 from pyathena_bench.cases import (
     ALL_FAMILIES,
+    ENGINES,
     FILESYSTEM_OPERATIONS,
     OBJECTS_OPERATIONS,
     SHAPES,
     SUITES,
     matrix,
 )
-from pyathena_bench.config import Settings, read_json
+from pyathena_bench.config import ENGINE_TRANSPORTS, Settings, read_json
 from pyathena_bench.fleet import (
-    API_FAMILIES,
     ENVIRONMENTS,
     Filters,
     Queue,
@@ -94,6 +95,7 @@ def parser() -> argparse.ArgumentParser:
         if name == "jobs":
             command.add_argument("--suite", choices=SUITES, nargs="+", required=True)
             command.add_argument("--shape", choices=SHAPES, nargs="+", default=["flat"])
+            command.add_argument("--engine", choices=ENGINES, nargs="+", default=["v3"])
             command.add_argument(
                 "--split-pages",
                 type=int,
@@ -108,6 +110,7 @@ def parser() -> argparse.ArgumentParser:
         else:
             command.add_argument("--suite", choices=SUITES, required=True)
             command.add_argument("--shape", choices=SHAPES, default="flat")
+            command.add_argument("--engine", choices=ENGINES, default="v3")
         command.add_argument("--warmups", type=int, help="Override the configured warmups")
         command.add_argument("--repetitions", type=int, help="Override the configured repetitions")
         command.add_argument("--scale", nargs="+", required=True)
@@ -117,10 +120,19 @@ def parser() -> argparse.ArgumentParser:
         )
         command.add_argument(
             "--transport",
-            # The two suites share the get, put, and copy operation names.
-            choices=("csv", "unload", "ctas", *{*FILESYSTEM_OPERATIONS, *OBJECTS_OPERATIONS}),
+            # The engines share csv, and the two suites the get, put, and copy operations.
+            choices=tuple(
+                dict.fromkeys(
+                    (
+                        *itertools.chain(*ENGINE_TRANSPORTS.values()),
+                        *FILESYSTEM_OPERATIONS,
+                        *OBJECTS_OPERATIONS,
+                    )
+                )
+            ),
             nargs="+",
-            help="Result transports, or the operations of the filesystem and objects suites",
+            help="Result transports of the engine, or the operations of the filesystem and "
+            "objects suites",
         )
         command.add_argument("--output-kind", choices=("rows", "native", "bytes", "objects"))
         command.add_argument("--arraysize", type=int, nargs="+")
@@ -319,15 +331,16 @@ def main(argv: list[str] | None = None) -> int:
             args.split_pages,
             explicit_trials=bool(overrides),
             environment=args.environment,
+            engines=args.engine,
         )
         sys.stdout.write(json.dumps(jobs, indent=1) + "\n")
     elif args.command in {"plan", "run"}:
-        cases = filters.select(matrix(settings, args.suite, args.shape))
+        cases = filters.select(matrix(settings, args.suite, args.shape, args.engine))
         if not cases:
             raise ValueError("No cases match the selected filters")
         if args.command == "plan":
             page_size = min(
-                (c.arraysize for c in cases if c.family in API_FAMILIES and c.suite != "init"),
+                (c.page_rows for c in cases if c.page_rows and c.suite != "init"),
                 default=0,
             )
             sys.stdout.write(
@@ -340,7 +353,7 @@ def main(argv: list[str] | None = None) -> int:
                         * (settings.warmups + settings.repetitions),
                         "cases": [{"id": c.id, **asdict(c)} for c in cases],
                         "warnings": [
-                            f"{scale}: arraysize {page_size} needs >= "
+                            f"{scale}: a page size of {page_size} needs >= "
                             f"{(settings.scales[scale] + page_size - 1) // page_size} "
                             "GetQueryResults pages per query; use a pilot to choose timeout_seconds"
                             for scale in scales

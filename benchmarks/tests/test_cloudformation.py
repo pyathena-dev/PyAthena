@@ -206,3 +206,36 @@ def test_hosts_start_the_queue_worker_and_expose_their_tags():
         ) in user_data
     assert template["Parameters"]["FilesystemPythonVersion"]["Default"].startswith("3.15.")
     assert template["Parameters"]["QueueName"]["Default"] == ""
+
+
+def test_duckdb_workgroups_are_deleted_with_the_stack_and_granted_to_the_hosts():
+    template, errors = decode(
+        str(Path(__file__).resolve().parents[1] / "cloudformation/benchmark.yaml")
+    )
+    assert not errors
+    configurations = {}
+    for name in ("DuckDBWorkGroup", "DuckDBS3WorkGroup"):
+        assert template["Outputs"][name]["Value"] == {"Ref": name}
+        group = template["Resources"][name]["Properties"]
+        # A workgroup with query history is deleted only with this option.
+        assert group["RecursiveDeleteOption"] is True
+        configurations[name] = group["WorkGroupConfiguration"]
+        assert configurations[name]["EngineVersion"] == {"SelectedEngineVersion": "DuckDB"}
+    managed, s3 = configurations.values()
+    assert managed["ManagedQueryResultsConfiguration"] == {"Enabled": True}
+    assert "ResultConfiguration" not in managed
+    # Below the results location, where the hosts can write.
+    condition, *results = template["Outputs"]["Results"]["Value"]["Fn::If"]
+    assert s3["ResultConfiguration"]["OutputLocation"] == {
+        "Fn::If": [condition, *({"Fn::Sub": f"{r['Fn::Sub']}duckdb/"} for r in results)]
+    }
+    statements = template["Resources"]["Role"]["Properties"]["Policies"][0]["PolicyDocument"][
+        "Statement"
+    ]
+    [statement] = [s for s in statements if "athena:StartQueryExecution" in s.get("Action", [])]
+    assert "athena:GetQueryResultStream" in statement["Action"]
+    assert [r["Fn::Sub"].rpartition("/")[2] for r in statement["Resource"]] == [
+        "${WorkGroup}",
+        "${DuckDBWorkGroup}",
+        "${DuckDBS3WorkGroup}",
+    ]

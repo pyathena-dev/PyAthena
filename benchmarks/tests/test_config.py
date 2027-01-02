@@ -6,11 +6,12 @@
 # SPDX-License-Identifier: MIT
 
 import json
+import re
 from dataclasses import replace
 
 import pytest
 from pyathena_bench.__main__ import main
-from pyathena_bench.cases import SQLALCHEMY_FAMILIES, matrix
+from pyathena_bench.cases import SHAPES, SQLALCHEMY_FAMILIES, SUITES, matrix
 from pyathena_bench.config import Settings, identifier, select_sql
 
 
@@ -301,4 +302,89 @@ def test_plan_page_warning_uses_smallest_selected_arraysize(tmp_path, capsys, fa
     if family == "arrow":
         assert warnings == []
     else:
-        assert "arraysize 100 needs >= 100000" in warnings[0]
+        assert "page size of 100 needs >= 100000" in warnings[0]
+
+
+class TestDuckDBMatrix:
+    def test_case_ids_are_unique_and_version_3_ids_name_no_engine(self):
+        v3, duckdb = (
+            [c for suite in SUITES for shape in SHAPES for c in matrix(Settings(), suite, shape, e)]
+            for e in ("v3", "duckdb")
+        )
+        ids = [c.id for c in v3 + duckdb]
+        assert len(set(ids)) == len(ids)
+        assert not [c.id for c in v3 if "duckdb" in c.id]
+        # The IDs that the recorded runs use.
+        assert {
+            "single-pandas-sync-csv-native-a1000-c0-flat-n1",
+            "single-cursor-sync-csv-rows-a100-c0-nested-n1",
+        } <= set(ids)
+        assert "single-duckdb-pandas-sync-stream-native-a1000-c10000-flat-n1" in ids
+
+    @pytest.mark.parametrize("shape", ["flat", "nested", "temporal"])
+    def test_synchronous_cursors_run_every_result_fetcher_that_they_read(self, shape):
+        cases = matrix(Settings(), "single", shape, "duckdb")
+        assert {(c.api, c.shape, c.engine) for c in cases} == {("sync", shape, "duckdb")}
+        fetchers = {}
+        for case in cases:
+            fetchers.setdefault(case.family, {})[case.transport] = (
+                case.requested_fetcher,
+                case.result_fetcher,
+            )
+        stream = {
+            "api": ("GetQueryResults", "GetQueryResults"),
+            "stream": ("GetQueryResultStream", "GetQueryResultStream"),
+            "auto": ("auto", "GetQueryResultStream"),
+        }
+        s3 = {"csv": ("S3", "S3")}
+        assert fetchers == {
+            "cursor": stream,
+            "dict": stream,
+            "s3fs": s3,
+            "pandas": {**s3, **stream},
+            "arrow": {**s3, **stream},
+            "polars": {**s3, **stream},
+        }
+
+    def test_chunks_cover_only_the_reads_that_apply_them(self):
+        cases = matrix(Settings(), "single", "flat", "duckdb")
+        assert {(c.family, c.transport) for c in cases if c.chunksize} == {
+            (family, transport)
+            for family in ("pandas", "polars")
+            for transport in ("csv", "stream")
+        }
+
+    def test_other_suites_and_json_have_no_cases(self):
+        for suite in ("concurrent", "init", "filesystem", "objects"):
+            assert matrix(Settings(), suite, "flat", "duckdb") == []
+        assert matrix(Settings(), "single", "json", "duckdb") == []
+
+
+def test_version_3_cases_force_the_fetcher_of_their_cursor():
+    cases = [c for s in ("single", "concurrent", "init") for c in matrix(Settings(), s, "flat")]
+    assert {(c.family, c.requested_fetcher) for c in cases} == {
+        **dict.fromkeys(("cursor", "dict", "sqla_rest"), "GetQueryResults"),
+        **dict.fromkeys(("s3fs", "pandas", "arrow", "polars"), "S3"),
+        **dict.fromkeys(("sqla_s3fs", "sqla_pandas", "sqla_arrow", "sqla_polars"), "S3"),
+        "wrangler": None,
+    }.items()
+
+
+def test_duckdb_projection_differs_only_for_temporal_columns():
+    for shape in ("flat", "nested"):
+        assert select_sql("db", "t", shape, "stream", "duckdb") == select_sql(
+            "db", "t", shape, "csv"
+        )
+    temporal = select_sql("db", "t", "temporal", "stream", "duckdb")
+    assert "from_unixtime" not in temporal
+    version_3 = select_sql("db", "t", "temporal", "csv")
+    assert re.findall(r" AS (\w+)(?:,| FROM)", temporal) == (
+        re.findall(r" AS (\w+)(?:,| FROM)", version_3)
+    )
+    for shape, transport, engine in (
+        ("json", "csv", "duckdb"),
+        ("flat", "unload", "duckdb"),
+        ("flat", "stream", "v3"),
+    ):
+        with pytest.raises(ValueError, match="Unknown"):
+            select_sql("db", "t", shape, transport, engine)

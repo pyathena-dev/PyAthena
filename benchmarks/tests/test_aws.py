@@ -14,6 +14,7 @@ from pyathena_bench.aws import (
     active_queries,
     cleanup,
     client,
+    preflight,
     prepare,
     prepare_object_sets,
     prepare_objects,
@@ -37,6 +38,8 @@ RESOURCES = {
     "SourceDatabase": "pyathena_benchmark",
     "SourceTable": "pypi_file_downloads",
     "WorkGroup": "pyathena",
+    "DuckDBWorkGroup": "bench-duckdb",
+    "DuckDBS3WorkGroup": "bench-duckdb-s3",
     "AutoScalingGroup": "fleet-test",
     "Results": "s3://temporary/",
 }
@@ -355,9 +358,10 @@ class TestCleanup:
             def get_paginator(self, operation):
                 def pages(**kwargs):
                     actions.append((operation, kwargs))
+                    count = 51 if kwargs.get("WorkGroup") == "pyathena" else 0
                     return {
                         "list_query_executions": [
-                            {"QueryExecutionIds": [str(i) for i in range(51)]}
+                            {"QueryExecutionIds": [str(i) for i in range(count)]}
                         ],
                         "get_tables": [
                             {
@@ -489,6 +493,7 @@ def test_cleanup_covers_a_separate_results_location(aws_metadata, monkeypatch, t
             def pages(**kwargs):
                 actions.append((operation, kwargs))
                 return {
+                    "list_query_executions": [{"QueryExecutionIds": []}],
                     "get_tables": [{"TableList": []}],
                     "list_multipart_uploads": [{}],
                     "list_objects_v2": [{}],
@@ -613,3 +618,112 @@ def test_stack_resources_require_the_results_output(monkeypatch):
 def test_run_locations(results, expected):
     locations = run_locations({**RESOURCES, "Results": results}, RUN)
     assert locations == {"scratch": f"s3://temporary/runs/{RUN}/", "results": expected}
+
+
+def workgroup(engine, **configuration):
+    version = {"EffectiveEngineVersion": engine}
+    return {"State": "ENABLED", "Configuration": {"EngineVersion": version, **configuration}}
+
+
+class TestDuckDBWorkGroups:
+    @pytest.fixture
+    def groups(self, aws_metadata, monkeypatch):
+        """The workgroups by name that a fake Athena client returns to preflight()."""
+        managed = {"ManagedQueryResultsConfiguration": {"Enabled": True}}
+        location = {"ResultConfiguration": {"OutputLocation": "s3://temporary/duckdb/"}}
+        groups = {
+            "pyathena": workgroup("Athena engine version 3"),
+            "bench-duckdb": workgroup("DuckDB", **managed),
+            "bench-duckdb-s3": workgroup("DuckDB", **location),
+        }
+        source = {
+            "StorageDescriptor": {"Location": "s3://input/data/"},
+            "PartitionKeys": [{"Name": "download_date", "Type": "string"}],
+        }
+        fake = SimpleNamespace(
+            get_table=lambda **kwargs: {"Table": source},
+            get_partition=lambda **kwargs: {"Partition": source},
+            get_work_group=lambda **kwargs: {"WorkGroup": groups[kwargs["WorkGroup"]]},
+        )
+        monkeypatch.setattr("pyathena_bench.aws.client", lambda *args: fake)
+        return groups
+
+    def test_preflight_accepts_the_workgroups_of_the_stack(self, groups):
+        assert preflight(Settings(), "stack") == RESOURCES
+
+    @pytest.mark.parametrize(
+        ("name", "replacement", "message"),
+        [
+            ("bench-duckdb", workgroup("Athena engine version 3"), "must be enabled and run"),
+            ("bench-duckdb", workgroup("DuckDB"), "managed storage"),
+            (
+                "bench-duckdb-s3",
+                workgroup("DuckDB", ResultConfiguration={"OutputLocation": "s3://other/"}),
+                "s3://temporary/duckdb/",
+            ),
+        ],
+    )
+    def test_preflight_rejects_another_engine_or_result_location(
+        self, groups, name, replacement, message
+    ):
+        groups[name] = replacement
+        with pytest.raises(ValueError, match=message):
+            preflight(Settings(), "stack")
+
+    @pytest.mark.parametrize("trials_only", [False, True])
+    def test_cleanup_finds_the_queries_and_results_of_the_run_by_their_sql(
+        self, aws_metadata, monkeypatch, tmp_path, trials_only
+    ):
+        def query(query_id, group, run, state):
+            location = f"s3://temporary/duckdb/{query_id}.csv" if group.endswith("s3") else None
+            return {
+                "QueryExecutionId": query_id,
+                "WorkGroup": group,
+                "Query": f"SELECT 1 /* pyathena-bench {run}/t */",
+                "Status": {"State": state},
+                "ResultConfiguration": {"OutputLocation": location} if location else {},
+            }
+
+        history = {
+            "pyathena": [],
+            "bench-duckdb": [query("managed", "bench-duckdb", RUN, "RUNNING")],
+            "bench-duckdb-s3": [
+                query("done", "bench-duckdb-s3", RUN, "SUCCEEDED"),
+                query("foreign", "bench-duckdb-s3", "b" * 32, "RUNNING"),
+            ],
+        }
+        queries = {q["QueryExecutionId"]: q for group in history.values() for q in group}
+        keys = ["duckdb/done.csv", "duckdb/done.csv.metadata", "duckdb/foreign.csv"]
+        deleted = []
+
+        class Fake:
+            def get_paginator(self, operation):
+                def pages(**kwargs):
+                    if operation == "list_query_executions":
+                        ids = [q["QueryExecutionId"] for q in history[kwargs["WorkGroup"]]]
+                        return [{"QueryExecutionIds": ids}]
+                    if operation == "list_objects_v2":
+                        found = [k for k in keys if k.startswith(kwargs["Prefix"])]
+                        return [{"Contents": [{"Key": k} for k in found]}]
+                    return [{"TableList": []}]
+
+                return SimpleNamespace(paginate=pages)
+
+            def batch_get_query_execution(self, **kwargs):
+                return {"QueryExecutions": [queries[i] for i in kwargs["QueryExecutionIds"]]}
+
+            def get_query_execution(self, **kwargs):
+                return {"QueryExecution": queries[kwargs["QueryExecutionId"]]}
+
+            def stop_query_execution(self, **kwargs):
+                queries[kwargs["QueryExecutionId"]]["Status"]["State"] = "CANCELLED"
+
+            def delete_objects(self, **kwargs):
+                deleted.extend(o["Key"] for o in kwargs["Delete"]["Objects"])
+                return {}
+
+        monkeypatch.setattr("pyathena_bench.aws.client", lambda *args: Fake())
+        cleanup(Settings(), manifest(), tmp_path / "manifest.json", trials_only=trials_only)
+        states = {query_id: q["Status"]["State"] for query_id, q in queries.items()}
+        assert states == {"managed": "CANCELLED", "done": "SUCCEEDED", "foreign": "RUNNING"}
+        assert deleted == ["duckdb/done.csv", "duckdb/done.csv.metadata"]

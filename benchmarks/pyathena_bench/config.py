@@ -50,6 +50,16 @@ TEMPORAL_COLUMNS = (
     f"from_unixtime({_SECONDS}, '+09:00') AS event_time_offset, "
     f"CAST(from_unixtime({_SECONDS}) AS time(3)) AS event_clock"
 )
+# The same columns on Athena DuckDB, whose one type with a time zone holds instants
+# without their zone, so its three columns read as the same TIMESTAMPTZ values.
+DUCKDB_TEMPORAL_COLUMNS = (
+    f'{FLAT_COLUMNS}, make_timestamp("timestamp") AS event_time, '
+    'CAST(make_timestamp("timestamp") AS DATE) AS event_date, '
+    'make_timestamptz("timestamp") AS event_time_utc, '
+    'make_timestamptz("timestamp") AS event_time_zone, '
+    'make_timestamptz("timestamp") AS event_time_offset, '
+    'CAST(make_timestamp("timestamp") AS TIME) AS event_clock'
+)
 
 
 def identifier(value: str) -> str:
@@ -58,6 +68,14 @@ def identifier(value: str) -> str:
         raise ValueError(f"Invalid identifier: {value!r}")
     return value
 
+
+# The transports of each engine's results. On Athena engine version 3, "csv" stands for
+# every read of a plain query, also for the cursors that page through GetQueryResults; on
+# Athena DuckDB, a transport names the result fetcher (see cases.DUCKDB_FETCHERS).
+ENGINE_TRANSPORTS = {
+    "v3": ("csv", "unload", "ctas"),
+    "duckdb": ("csv", "api", "stream", "auto"),
+}
 
 # The botocore checksum settings of an S3 client and their values.
 CHECKSUM_SETTINGS = ("request_checksum_calculation", "response_checksum_validation")
@@ -219,34 +237,37 @@ class Settings:
         )
 
 
-def select_sql(database: str, table: str, shape: str, transport: str) -> str:
+def select_sql(database: str, table: str, shape: str, transport: str, engine: str = "v3") -> str:
     """Return the measured query of a shape over a snapshot table.
 
     Args:
         database: Database of the snapshot.
         table: Snapshot table.
         shape: ``flat``, ``nested``, ``json``, or ``temporal``.
-        transport: ``csv``, ``unload``, or ``ctas``. The ``temporal`` shape
-            projects only the columns that Parquet can hold for ``unload`` and
-            ``ctas``.
+        transport: ``csv``, ``unload``, or ``ctas`` on Athena engine version 3,
+            and ``csv``, ``api``, ``stream``, or ``auto`` on Athena DuckDB. The
+            ``temporal`` shape projects only the columns that Parquet can hold
+            for ``unload`` and ``ctas``.
+        engine: ``v3`` or ``duckdb``, whose SQL differs for the ``temporal``
+            shape; Athena DuckDB has no ``json`` shape.
 
     Returns:
         The SELECT statement without a ``LIMIT``.
 
     Raises:
-        ValueError: If the shape or transport is unknown.
+        ValueError: If the shape or transport is unknown for the engine.
     """
     columns = {
         "flat": FLAT_COLUMNS,
         "nested": NESTED_COLUMNS,
         "json": JSON_COLUMNS,
-        "temporal": TEMPORAL_COLUMNS,
+        "temporal": TEMPORAL_COLUMNS if engine == "v3" else DUCKDB_TEMPORAL_COLUMNS,
     }.get(shape)
-    if columns is None:
+    if columns is None or (engine == "duckdb" and shape == "json"):
         raise ValueError(f"Unknown shape: {shape}")
-    if transport not in {"csv", "unload", "ctas"}:
+    if transport not in ENGINE_TRANSPORTS[engine]:
         raise ValueError(f"Unknown transport: {transport}")
-    if shape == "temporal" and transport != "csv":
+    if shape == "temporal" and transport in {"unload", "ctas"}:
         columns = PARQUET_TEMPORAL_COLUMNS
     return f'SELECT {columns} FROM "{identifier(database)}"."{identifier(table)}"'
 
