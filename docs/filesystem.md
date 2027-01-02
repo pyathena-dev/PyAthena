@@ -899,6 +899,19 @@ The opt-in S3 versioning integration tests create dedicated temporary buckets an
 check unversioned, enabled, and suspended states. See [Testing](testing.md) for the
 command and required test permissions.
 
+### Moves and copies through access points
+
+An access point alias, which ends with `-s3alias`, is another name of a bucket.
+`mv()` and `copy()` compare the paths of the bucket and of its access points as the same
+objects: an object moved onto itself through the other name stays in place, and
+conflicting paths raise `ValueError` before anything is copied.
+
+For this, they look up the bucket of an access point with `HeadBucket`, which requires
+`s3:ListBucket`, when a destination has the same key as another path under another
+bucket name and one of the two names is an access point. A copy compares a destination
+only with the paths of the other objects that it copies. If the lookup fails or returns
+no bucket, the operation raises before anything is copied.
+
 ## Path addressing
 
 ### Protocols
@@ -1467,6 +1480,10 @@ as `versioning_enabled_buckets` to both `conflict_candidates()` and `move_pairs(
 Pass a collection of bucket names, such as a set, rather than a single string.
 The default empty collection treats null versions as their keys, as in unversioned
 or suspended buckets. The model makes no AWS requests.
+
+For paths that name one bucket by several names, such as its own and that of an access
+point, the caller passes the bucket of each access point as `bucket_names`, a mapping of
+the name of the access point to that of the bucket, to the same methods.
 
 ```python
 from pyathena.filesystem.s3_path_pairing import S3PathPairing

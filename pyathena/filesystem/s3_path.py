@@ -348,6 +348,15 @@ class S3Path:
         return self.bucket.endswith(("--x-s3", "--xa-s3"))
 
     @property
+    def is_access_point(self) -> bool:
+        """Whether the bucket is an access point, whose name is another name of its bucket.
+
+        True for an access point alias, for an access point of a directory
+        bucket, and for an ARN.
+        """
+        return self.bucket.startswith("arn:") or self.bucket.endswith(("-s3alias", "--xa-s3"))
+
+    @property
     def name(self) -> str:
         """The path without a scheme or version, in ``bucket/key`` form, or the bucket."""
         return f"{self.bucket}/{self.key}" if self.key else self.bucket

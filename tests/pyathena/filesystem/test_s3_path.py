@@ -225,6 +225,19 @@ class TestS3Path:
         assert path.is_directory_bucket is expected
 
     @pytest.mark.parametrize(
+        ("path", "expected"),
+        [
+            (S3Path("ap-abc-s3alias", "key"), True),
+            (S3Path("ap--usw2-az1--xa-s3"), True),
+            (S3Path("arn:aws:s3:us-east-1:111122223333:accesspoint/ap", "key"), True),
+            (S3Path("bucket", "key-s3alias"), False),
+            (S3Path("bucket--usw2-az1--x-s3"), False),
+        ],
+    )
+    def test_is_access_point(self, path, expected):
+        assert path.is_access_point is expected
+
+    @pytest.mark.parametrize(
         ("path", "name", "string", "uri"),
         [
             (S3Path("bucket"), "bucket", "bucket", "s3://bucket"),
