@@ -101,6 +101,11 @@ class S3MultipartCopyPlan:
             copy, without the fields that the directives copy from the
             source, for the core that sends the requests of the plan, which
             adds those that each operation accepts.
+        source_metadata: The HeadObject result of the source, whose ``path``
+            is the source as it was given, without a version that only
+            HeadObject reported. None if the plan was not built by
+            :meth:`S3Core.plan_multipart_copy`. It is left out of the
+            representation and of comparisons.
     """
 
     source: S3Path
@@ -117,6 +122,9 @@ class S3MultipartCopyPlan:
     annotations: tuple[str, ...] = ()
     fits_single_request: bool = False
     request_kwargs: Mapping[str, Any] = field(default_factory=dict, repr=False)
+    # Left out of comparisons, since S3Metadata compares only the user-defined
+    # metadata.
+    source_metadata: S3Metadata | None = field(default=None, repr=False, compare=False)
 
 
 # The parameters of a copy that authorize the access to its source, and their
@@ -1289,6 +1297,7 @@ class S3Core:
                 size=head.content_length,
                 fits_single_request=True,
                 request_kwargs=dict(self._request_kwargs),
+                source_metadata=head,
             )
 
         request = dict(params)
@@ -1355,6 +1364,7 @@ class S3Core:
             abort_params=self.operation_params("abort_multipart_upload", params),
             annotations=annotations,
             request_kwargs=defaults,
+            source_metadata=head,
         )
 
     def list_object_annotations(self, path: S3Path, **params) -> list[str]:
