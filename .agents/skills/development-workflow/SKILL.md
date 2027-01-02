@@ -88,7 +88,8 @@ Prefer existing fixtures and integration classes; do not build a parallel mock f
 | Dependency, packaging, or CI configuration | Affected build/install checks and supported Python/dependency combinations from `pyproject.toml`, `uv.lock`, and CI |
 
 The `tests/pyathena/` directory includes AWS integration tests; `just test offline` runs its tests that need no AWS without credentials, and `-m aws` with a path selects the AWS tests that a change affects.
-Before a live AWS run or CI retry, inspect active Test workflows with `gh run list --workflow test.yaml` and check known local test runs.
+Before a live AWS run or CI retry, inspect active Test and Release workflows with `gh run list --workflow test.yaml` and `gh run list --workflow release.yaml`, and check known local test runs.
+The Release workflow runs every AWS suite; a Test run of a Draft PR runs only the offline checks and does not use AWS.
 Separate worktrees do not isolate AWS accounts, quotas, or shared test resources.
 In the maintainer's AWS account, at most two runs that use AWS may overlap, counting local runs, CI runs, and full suites alike; when two are already running, wait for one to finish.
 Marking a PR Ready counts as starting a run when its changed files select AWS jobs.
