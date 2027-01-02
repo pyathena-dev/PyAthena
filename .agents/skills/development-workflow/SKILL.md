@@ -92,8 +92,8 @@ Before a live AWS run or CI retry, inspect active Test and Release workflows wit
 The Release workflow runs every AWS suite; a Test run that a `pull_request` event started for a Draft PR runs only the offline checks, while a dispatched run uses AWS.
 Separate worktrees do not isolate AWS accounts, quotas, or shared test resources.
 In the maintainer's AWS account, at most two test runs that use AWS may overlap, counting local runs, CI runs, and full suites alike; when two are already running, wait for one to finish.
-Marking a PR Ready counts as starting a run when its changed files select AWS jobs.
-In any other account, do not overlap runs, as [the testing guide](../../../docs/testing.md) says.
+Marking a PR Ready counts as starting a run when it starts AWS jobs.
+In any other account, follow [the testing guide](../../../docs/testing.md), which says not to overlap test runs that share AWS resources or quota.
 Use targeted `-n 1` runs while iterating, and complete the required suite coverage before Ready.
 Use `just worktree-env` and `uv run --env-file .env pytest ...` to load the worktree environment without printing credentials.
 For a full recipe, use `uv run --env-file .env just test sqla` (or `sqla-async`); linking `.env` alone does not export its variables to `just`.
