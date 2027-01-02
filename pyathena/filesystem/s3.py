@@ -1083,8 +1083,8 @@ class S3FileSystem(AbstractFileSystem):
 
         Args:
             path: The bucket or key path to list.
-            prefix: Key prefix to filter by, relative to the path. A prefixed
-                listing is neither read from nor written to the cache.
+            prefix: Key prefix to filter by, relative to the path, as in
+                :meth:`_ls_prefix`.
             delimiter: Delimiter to group keys by; ``""`` lists recursively.
             refresh: If True, bypass the cache and list from S3.
 
@@ -1107,8 +1107,11 @@ class S3FileSystem(AbstractFileSystem):
     ) -> list[S3Object]:
         """List the objects and common prefixes under the key prefix of a directory.
 
-        A complete, non-empty listing of the directory is cached with the
+        A complete, non-empty listing of a directory is cached with the
         name of the directory and the delimiter, and an empty one evicts it.
+        A prefix that ends in the delimiter ``/`` lists one directory
+        completely, such as ``sub/`` the directory ``sub`` below the given
+        one, and its listing is cached as that of the directory it lists.
         A listing that finds the bucket missing evicts every entry cached
         of the bucket (see :meth:`_evicting_stale`). ``invalidate_cache``
         drops it when the path or a path under it is invalidated.
@@ -1123,8 +1126,9 @@ class S3FileSystem(AbstractFileSystem):
             directory: The bucket or directory to list, as a listing or
                 :meth:`S3Object.directory` returns it.
             prefix: Key prefix to filter by, relative to the directory. A
-                prefixed listing is neither read from nor written to the
-                cache.
+                prefixed listing is never answered from the cache, and one
+                whose prefix does not end in ``/`` lists a range of keys and
+                is not cached.
             delimiter: Delimiter to group keys by; ``""`` lists recursively.
             refresh: If True, bypass the cache and list from S3.
 
@@ -1132,28 +1136,34 @@ class S3FileSystem(AbstractFileSystem):
             The listed directories and files.
         """
         bucket = directory.bucket
-        use_cache = not prefix
-        name = directory.name
-        cached = (
-            self._listing_cache.get_listing(name, delimiter) if use_cache and not refresh else None
-        )
-        if cached is not None:
-            return cached
+        listed_prefix = directory.listing_prefix() + prefix
+        # The directory that the request lists completely, if any.
+        listed: S3Object | None = directory
+        if prefix:
+            listed = (
+                S3Object.directory(bucket, listed_prefix[:-1])
+                if listed_prefix.endswith("/")
+                else None
+            )
+        elif not refresh:
+            cached = self._listing_cache.get_listing(directory.name, delimiter)
+            if cached is not None:
+                return cached
 
         files: list[S3Object] = []
         since = self._listing_cache.generation(bucket)
         with self._evicting_stale(S3Path(bucket)):
             for page in self.core.list_objects(
                 bucket,
-                prefix=directory.listing_prefix() + prefix,
+                prefix=listed_prefix,
                 delimiter=delimiter,
             ):
                 files.extend(
                     S3Object.directory(bucket, c.prefix[:-1]) for c in page.common_prefixes
                 )
                 files.extend(S3Object.from_summary(o) for o in page.objects)
-        if use_cache:
-            self._listing_cache.put_listing(name, delimiter, files, since)
+        if listed is not None:
+            self._listing_cache.put_listing(listed.name, delimiter, files, since)
         return files
 
     def ls(
@@ -4441,7 +4451,9 @@ class S3FileSystem(AbstractFileSystem):
         annotations of the destination that it commits are attempted, and
         the stop is then raised. If HeadObject reports a
         size that fits in a single CopyObject request, the reported version is
-        copied with CopyObject instead.
+        copied with CopyObject instead. Before the copy is sent, the HeadObject
+        result of the plan is cached as a lookup of the source, and evicts the
+        entries that it contradicts.
 
         Args:
             source: Source S3 path, with the version ID to copy, if any.
@@ -4459,7 +4471,17 @@ class S3FileSystem(AbstractFileSystem):
         max_workers = max_workers if max_workers else self.max_workers
         # Its lookups are not sent by a stopped copy either.
         raise_if_stopped(f"copy {source.uri} to {destination.uri}")
+        since = self._listing_cache.generation(source.bucket)
         plan = self.core.plan_multipart_copy(source, destination, block_size, **kwargs)
+        if plan.source_metadata is not None:
+            # Cached under the path as looked up: plan.source can have the
+            # version that HeadObject reported, which is another entry.
+            self._listing_cache.put_lookup(
+                source,
+                self._lookup_params(self.core.copy_source_params(kwargs), source),
+                S3Object.from_metadata(plan.source_metadata),
+                since,
+            )
         # The requests of the plan are sent with its defaults, which already
         # applied the directives, instead of those of the core.
         core = self.core.with_request_kwargs(plan.request_kwargs)

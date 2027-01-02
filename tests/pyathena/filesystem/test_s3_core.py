@@ -2011,6 +2011,8 @@ class TestS3Core:
             size=size,
             fits_single_request=True,
         )
+        assert plan.source_metadata.path == S3Path("bucket", "src")
+        assert plan.source_metadata.content_length == size
 
     def test_plan_multipart_copy_without_size(self):
         core, stubber = _make_core()

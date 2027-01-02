@@ -643,9 +643,11 @@ The filesystem caches what it learns from S3 about paths:
 from these entries without a request where they can. The cached listing of a directory that
 `ls` made also answers the lookups of the paths directly in the directory, and shows that a
 key it does not list does not exist; the recursive listing that `find` made answers only
-`find` and the methods that use it. Empty directory listings and missing paths are not
-cached. Lookups with request parameters such as `SSECustomerKey` or `ExpectedBucketOwner`
-are cached apart; see the description of `info` and `exists` above.
+`find` and the methods that use it. `find` with a `prefix` always requests its listing; it
+caches the listing only if the prefix ends in `/`, as that of the directory it lists. Empty
+directory listings and missing paths are not cached. Lookups with request parameters such as
+`SSECustomerKey` or `ExpectedBucketOwner` are cached apart; see the description of `info`
+and `exists` above.
 
 Cached entries do not expire by default. These arguments of `S3FileSystem` and
 `AioS3FileSystem` configure the cache:
@@ -664,8 +666,9 @@ The changes that the filesystem makes remove the cached entries that they affect
 copying, moving or deleting an object, or replacing its metadata with `setxattr`, removes
 the lookups of the object and the listings of the directories above it, also when the
 request fails; creating or deleting a bucket removes the entries of the bucket and the
-bucket listing. A lookup, or a listing of a whole directory, that S3 answers differently
-from cached entries, such as with another size of an object, removes those entries.
+bucket listing. A lookup, including that of the source of a multipart copy, or a listing of
+a whole directory, that S3 answers differently from cached entries, such as with another
+size of an object, removes those entries.
 
 A change that another client or another filesystem instance makes is not seen while a cached
 entry answers, until the entry expires or is removed. To see it, pass `refresh=True` to
@@ -1374,7 +1377,8 @@ that the multipart upload writes the metadata, tags and annotations that CopyObj
 would. It sends HeadObject, then GetObjectTagging and ListObjectAnnotations unless the
 directives or the source exclude them, and writes nothing. If HeadObject reports a size
 that fits in one CopyObject request, nothing else is read, and the plan's
-`fits_single_request` says to copy with `copy_object()` instead.
+`fits_single_request` says to copy with `copy_object()` instead. The plan's
+`source_metadata` is the HeadObject result.
 `copy_object_annotation()` copies one annotation onto the destination after the upload
 completes, with GetObjectAnnotation and PutObjectAnnotation. As with `get_object()`, the
 payload is closed after the read, and a failure to read it raises the botocore exception

@@ -1704,6 +1704,86 @@ class TestS3FileSystem:
             fs.cp_file("s3://src/key", "s3://dst/new")
         assert self._cached(fs, entries + others) == others
 
+    @pytest.mark.parametrize(
+        "size",
+        [4, S3Core.MULTIPART_UPLOAD_MAX_PART_SIZE + 2],
+        ids=["single_request", "multipart"],
+    )
+    @pytest.mark.parametrize(
+        ("copy_kwargs", "lookup_kwargs"),
+        [
+            ({}, {}),
+            # The parameters of the copy source are those of its lookup.
+            ({"ExpectedSourceBucketOwner": "1" * 12}, {"ExpectedBucketOwner": "1" * 12}),
+        ],
+        ids=["plain", "parameters"],
+    )
+    @pytest.mark.parametrize("version_id", [None, "v2"])
+    def test_multipart_copy_caches_lookup_of_its_source(
+        self, size, copy_kwargs, lookup_kwargs, version_id
+    ):
+        # GH-1639: the HeadObject of a multipart copy is a fresh lookup of the
+        # source, which another client has overwritten since it was cached.
+        # It answers the lookups of the path as given, also if the plan pins
+        # the version that HeadObject reported, and evicts the listing that
+        # shows the old object.
+        fs = self._make_fs()
+        current = {"ContentLength": S3Core.MULTIPART_UPLOAD_MAX_PART_SIZE + 1, "ETag": '"old"'}
+        requests = self._record_requests(
+            fs,
+            responses={
+                "head_object": lambda request: dict(current),
+                "list_objects_v2": lambda request: {
+                    "Contents": [
+                        {"Key": "src", "Size": current["ContentLength"], "ETag": current["ETag"]}
+                    ]
+                },
+            },
+        )
+        fs.ls("s3://bucket")
+        fs.info("s3://bucket/src", **lookup_kwargs)
+        current.update({"ContentLength": size, "ETag": '"new"'})
+        if version_id:
+            current["VersionId"] = version_id
+
+        fs.cp_file(
+            "s3://bucket/src",
+            "s3://other/dst",
+            MetadataDirective="REPLACE",
+            TaggingDirective="REPLACE",
+            AnnotationDirective="EXCLUDE",
+            **copy_kwargs,
+        )
+        requests.clear()
+        info = fs.info("s3://bucket/src", **lookup_kwargs)
+        assert (info.size, info.etag, info.version_id) == (size, '"new"', version_id)
+        assert requests == []
+        assert [f.size for f in fs.ls("s3://bucket", detail=True)] == [size]
+
+    def test_multipart_copy_lookup_overtaken_by_a_write_is_not_cached(self):
+        # GH-1639: the source is written through the filesystem while the copy
+        # is planned, so the result of its HeadObject may predate the write.
+        fs = self._make_fs()
+        size = S3Core.MULTIPART_UPLOAD_MAX_PART_SIZE + 1
+        sent = []
+
+        def head_object(request):
+            sent.append(request)
+            if len(sent) == 2:
+                # The HeadObject of the plan.
+                fs.pipe_file("s3://bucket/src", b"new")
+            return {"ContentLength": size if len(sent) <= 2 else 3, "ETag": '"e"'}
+
+        self._record_requests(fs, responses={"head_object": head_object})
+        fs.cp_file(
+            "s3://bucket/src",
+            "s3://other/dst",
+            MetadataDirective="REPLACE",
+            TaggingDirective="REPLACE",
+            AnnotationDirective="EXCLUDE",
+        )
+        assert fs.info("s3://bucket/src").size == 3
+
     def test_copy_failing_on_missing_upload_keeps_source_cache(self):
         # NoSuchUpload, of a multipart copy whose upload was aborted, says
         # nothing about the source, whose cached entry stays.
@@ -3731,6 +3811,68 @@ class TestS3FileSystem:
         else:
             info = fs.info(path, **lookup_kwargs)
             assert (info.size, info.etag) == objects[key]
+
+    @pytest.mark.parametrize("maxdepth", [None, 2], ids=["recursive", "levels"])
+    @pytest.mark.parametrize(
+        ("path", "prefix", "directory"),
+        [
+            ("s3://bucket", "dir/", "dir"),
+            ("s3://bucket/dir", "sub/", "dir/sub"),
+            # A directory of an empty segment is named as listings name it.
+            ("s3://bucket/dir", "/", "dir/"),
+            ("s3://bucket", "/", ""),
+        ],
+    )
+    def test_find_with_directory_prefix_is_listing_of_it(self, path, prefix, directory, maxdepth):
+        # GH-1639: a prefix that ends in a slash lists one directory
+        # completely, so the fresh listing evicts the lookups that it
+        # contradicts, and is cached as the listing of that directory.
+        fs = self._make_fs()
+        changed, deleted = f"{directory}/a", f"{directory}/b"
+        objects = {changed: (1, '"a"'), deleted: (1, '"b"')}
+        requests = self._record_requests(fs, responses=self._store_responses(objects))
+        for key in (changed, deleted):
+            fs.info(S3Path("bucket", key), **self.LOOKUP_KWARGS)
+        objects[changed] = (4, '"a2"')
+        del objects[deleted]
+
+        assert fs.find(path, prefix=prefix, maxdepth=maxdepth) == [f"bucket/{changed}"]
+        assert fs.info(S3Path("bucket", changed), **self.LOOKUP_KWARGS).size == 4
+        assert not fs.exists(S3Path("bucket", deleted), **self.LOOKUP_KWARGS)
+
+        listing = fs._listing_cache.get_listing(f"bucket/{directory}", "/" if maxdepth else "")
+        assert [f.size for f in listing] == [4]
+        # A prefixed listing is not answered from the cache.
+        requests.clear()
+        fs.find(path, prefix=prefix, maxdepth=maxdepth)
+        assert [name for name, _ in requests] == ["list_objects_v2"]
+
+    def test_find_with_directory_prefix_found_empty_evicts_listings(self):
+        # GH-1639: an empty listing of a prefix that ends in a slash shows the
+        # directory gone.
+        fs = self._make_fs()
+        objects = {"dir/a": (1, '"a"'), "top": (1, '"t"')}
+        self._record_requests(fs, responses=self._store_responses(objects))
+        assert fs.ls("s3://bucket/dir") == ["bucket/dir/a"]
+        assert fs.ls("s3://bucket") == ["bucket/dir", "bucket/top"]
+        del objects["dir/a"]
+
+        assert fs.find("s3://bucket", prefix="dir/") == []
+        assert fs.ls("s3://bucket") == ["bucket/top"]
+        assert not fs.exists("s3://bucket/dir/a")
+
+    def test_find_with_key_prefix_keeps_cached_entries(self):
+        # GH-1639: a prefix that does not end in a slash lists a range of
+        # keys, which is the listing of no directory.
+        fs = self._make_fs()
+        objects = {"dir/a": (1, '"a"'), "dir/b": (1, '"b"')}
+        requests = self._record_requests(fs, responses=self._store_responses(objects))
+        fs.find("s3://bucket/dir")
+        assert fs.find("s3://bucket", prefix="dir/a") == ["bucket/dir/a"]
+
+        requests.clear()
+        assert fs.find("s3://bucket/dir") == ["bucket/dir/a", "bucket/dir/b"]
+        assert requests == []
 
     def test_fresh_listing_keeps_lookups_that_agree(self):
         fs = self._make_fs()
