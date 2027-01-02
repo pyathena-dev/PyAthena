@@ -71,7 +71,7 @@ with SparkConnectSession(conn, session_id="YOUR_SESSION_ID") as session:
 
 Each SparkConnectSession has its own PySpark session, also when several of them use one Athena session.
 
-SparkConnectSession renews the authentication token of the connection before it expires, also during an operation that runs longer than the token is valid.
+SparkConnectSession renews the authentication token of the connection when it sends a request and the token is about to expire or has expired, also during an operation that runs longer than the token is valid.
 
 ### Engine configuration
 
