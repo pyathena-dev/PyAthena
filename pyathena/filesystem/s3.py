@@ -936,8 +936,8 @@ class S3FileSystem(AbstractFileSystem):
 
         A listing of objects (ListObjectsV2) does not check a customer-provided
         key, and the bucket listing (ListBuckets) does not check
-        ``ExpectedBucketOwner``, so a lookup that gives one of these answers
-        only from the lookups of the path, also when the value is the
+        ``ExpectedBucketOwner``, so a lookup that gives one of these takes no
+        object or bucket from the listings, also when the value is the
         filesystem's own.
 
         Args:
