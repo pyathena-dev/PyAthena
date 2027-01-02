@@ -11,6 +11,19 @@ SPDX-License-Identifier: MIT
 
 # Spark
 
+(spark-engine-v3-end-of-life)=
+
+## End of life of PySpark engine version 3
+
+`SparkCursor`, `AsyncSparkCursor` and `AioSparkCursor` work only with workgroups that use PySpark engine version 3, which reaches end of life on April 1, 2027.
+After that date, these workgroups can no longer run sessions or calculations, and new ones cannot be created.
+
+The cursors do not work with Apache Spark version 3.5 workgroups, which do not support the Athena Calculation APIs.
+A calculation started in such a workgroup can fail with the message `Not authorized to make this request.`, which does not name the engine version.
+PyAthena does not provide an API for Apache Spark version 3.5 yet; [issue #1301](https://github.com/pyathena-dev/PyAthena/issues/1301) tracks it.
+
+To move your workgroups and code to Apache Spark version 3.5, see [Migrating to Amazon Athena Apache Spark version 3.5](https://docs.aws.amazon.com/athena/latest/ug/notebooks-spark-migration-v3-to-v35.html) in the Athena documentation.
+
 (spark-cursor)=
 
 ## SparkCursor
@@ -18,7 +31,7 @@ SPDX-License-Identifier: MIT
 SparkCursor can run Spark applications in Athena.
 This cursor does not follow the [DB API 2.0 (PEP 249)](https://www.python.org/dev/peps/pep-0249/). It does not support result set iteration.
 
-To use this cursor, you must [create a Spark enabled workgroup in Athena](https://docs.aws.amazon.com/athena/latest/ug/notebooks-spark-getting-started.html) and use that workgroup.
+To use this cursor, you must [create a Spark enabled workgroup in Athena](https://docs.aws.amazon.com/athena/latest/ug/notebooks-spark-getting-started.html) with PySpark engine version 3 and use that workgroup.
 
 You can use the SparkCursor by specifying the `cursor_class`
 with the connect method or connection object.
