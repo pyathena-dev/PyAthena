@@ -34,10 +34,10 @@ The times are client result times, from the completion of the query until the re
 
 | Need | Use | Measured |
 | --- | --- | --- |
-| Any result, by default | A workgroup with managed query results, whose results PyAthena reads from `GetQueryResultStream` | 10 million flat rows in 4.29 to 5.63 seconds with ArrowCursor, PandasCursor, or PolarsCursor, against 3.74 to 34.46 seconds from a CSV result in S3, whose queries used about 60 times the DPU-seconds |
+| Any result, by default | A workgroup with managed query results, PyArrow 22.0.0 or later, and the `athena:GetQueryResultStream` permission, with which every cursor but the S3FS ones reads `GetQueryResultStream` by default; see [the Athena DuckDB guide](../docs/duckdb.md) | 10 million flat rows in 4.29 to 5.63 seconds with ArrowCursor, PandasCursor, or PolarsCursor, against 3.74 to 34.46 seconds from a CSV result in S3, whose queries used about 60 times the DPU-seconds |
 | A pandas DataFrame with nested columns | PandasCursor with `dtype_backend="pyarrow"` | 10 million nested rows in 7.55 seconds and 5,728 MiB, against 58.44 seconds and 20,161 MiB with the default dtypes |
 | Bounded memory | `chunksize` with PandasCursor or PolarsCursor | 10 million rows at 433 to 505 MiB with 10,000-row chunks, against 3,751 to 20,161 MiB without chunks |
-| Python rows | Cursor with the stream; S3FSCursor if the results must be in S3 | 10 million flat rows in 8.45 seconds at 450 MiB with Cursor, and in 297 seconds at 331 MiB with S3FSCursor |
+| Python rows | Cursor with the stream; for CSV results in S3, ArrowCursor for speed or S3FSCursor for constant memory | 10 million flat rows in 8.45 seconds at 450 MiB with Cursor and the stream; from CSV, in 9.90 seconds at 4,125 MiB with ArrowCursor and 297 seconds at 331 MiB with S3FSCursor |
 
 ### Athena engine version 3 and S3
 
