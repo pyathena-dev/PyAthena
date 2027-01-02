@@ -26,7 +26,7 @@ from botocore.exceptions import ClientError
 
 from pyathena.engine import ATHENA_DUCKDB, ATHENA_ENGINE_VERSION_3
 from pyathena.util import parse_output_location
-from pyathena_bench.config import Settings, identifier, select_sql, write_json
+from pyathena_bench.config import DPU_STATISTICS, Settings, identifier, select_sql, write_json
 from pyathena_bench.objects import delete_objects
 
 
@@ -672,6 +672,31 @@ def find_queries(
         raise RuntimeError(f"Could not inspect query history: {unprocessed}")
 
 
+def query_usage(athena: Any, query_ids: list[str]) -> dict[str, dict[str, float]]:
+    """Read the DPU usage of completed Athena DuckDB queries.
+
+    Args:
+        athena: Athena client.
+        query_ids: Queries to read.
+
+    Returns:
+        The DPU statistics by query ID, without the queries whose usage Athena
+        has not published or whose history is gone.
+    """
+    usage = {}
+    for offset in range(0, len(query_ids), 50):
+        response = athena.batch_get_query_execution(
+            QueryExecutionIds=query_ids[offset : offset + 50]
+        )
+        for query in response.get("QueryExecutions", []):
+            statistics = query.get("Statistics", {})
+            if "DpuConsumedInMillis" in statistics:
+                usage[query["QueryExecutionId"]] = {
+                    key: statistics[key] for key in DPU_STATISTICS if key in statistics
+                }
+    return usage
+
+
 def is_active(query: dict[str, Any]) -> bool:
     """Return whether a ``QueryExecution`` is queued or running."""
     return query["Status"]["State"] in {"RUNNING", "QUEUED"}
@@ -784,23 +809,27 @@ def cleanup(
     for table in tables:
         glue.delete_table(DatabaseName=resources["ScratchDatabase"], Name=table)
     s3 = client(session_, "s3")
-    locations = [f"{root}trials/" if trials_only else root for root in roots]
+    # The starts of the names to delete below each location; an empty one matches all.
+    locations = {f"{root}trials/" if trials_only else root: ("",) for root in roots}
     # Athena names a query's result file, and the files next to it, after the query.
-    locations += [
-        f"{duckdb_results(resources)}{query_id}"
-        for query_id, query in sorted(duckdb.items())
+    # One listing of all of them takes far fewer requests than one for each query.
+    if names := tuple(
+        query_id
+        for query_id, query in duckdb.items()
         if query["WorkGroup"] == resources["DuckDBS3WorkGroup"]
-    ]
-    for location in locations:
+    ):
+        locations[duckdb_results(resources)] = names
+    for location, names in locations.items():
         bucket, prefix = parse_output_location(location)
         for page in s3.get_paginator("list_multipart_uploads").paginate(
             Bucket=bucket, Prefix=prefix
         ):
             for upload in page.get("Uploads", []):
-                s3.abort_multipart_upload(
-                    Bucket=bucket, Key=upload["Key"], UploadId=upload["UploadId"]
-                )
-        delete_objects(s3, location)
+                if upload["Key"].startswith(names, len(prefix)):
+                    s3.abort_multipart_upload(
+                        Bucket=bucket, Key=upload["Key"], UploadId=upload["UploadId"]
+                    )
+        delete_objects(s3, location, names)
     if not trials_only:
         manifest["cleaned"] = True
     write_json(path, manifest)

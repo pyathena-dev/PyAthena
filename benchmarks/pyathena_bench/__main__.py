@@ -26,6 +26,7 @@ from pyathena_bench.aws import (
     prepare_fixtures,
     prepare_object_sets,
     prepare_objects,
+    query_usage,
     run_locations,
     session,
     split_location,
@@ -55,7 +56,7 @@ from pyathena_bench.fleet import (
     suspend_rebalance,
     work,
 )
-from pyathena_bench.report import report
+from pyathena_bench.report import add_usage, report, unmetered_queries
 from pyathena_bench.runner import completed_trials, run, s3_checkpoint
 
 
@@ -203,6 +204,10 @@ def parser() -> argparse.ArgumentParser:
         "report", help="Generate CSV and Markdown from local measurements"
     )
     summary.add_argument("directory", type=Path)
+    usage = commands.add_parser(
+        "usage", help="Add the DPU usage of Athena DuckDB queries to local measurements"
+    )
+    usage.add_argument("directories", type=Path, nargs="+")
     clean = commands.add_parser(
         "cleanup", help="Preview or delete one manifest's temporary resources"
     )
@@ -247,6 +252,17 @@ def main(argv: list[str] | None = None) -> int:
             prepare_objects(settings, manifest, args.manifest, args.filesystem_scale)
         if args.objects_scale:
             prepare_object_sets(settings, manifest, args.manifest, args.objects_scale)
+    elif args.command == "usage":
+        queries = {directory: unmetered_queries(directory) for directory in args.directories}
+        found = query_usage(
+            client(session(settings), "athena"), list(itertools.chain(*queries.values()))
+        )
+        for directory, ids in queries.items():
+            if added := {query_id: found[query_id] for query_id in ids if query_id in found}:
+                add_usage(directory, added)
+        missing = sum(query_id not in found for ids in queries.values() for query_id in ids)
+        sys.stdout.write(json.dumps({"added": len(found), "missing": missing}) + "\n")
+        return 1 if missing else 0
     elif args.command == "cleanup":
         manifest = read_json(args.manifest)
         resources = validate_manifest(settings, manifest)

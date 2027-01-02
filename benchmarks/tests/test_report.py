@@ -9,6 +9,7 @@ import csv
 import json
 
 import pytest
+from pyathena_bench.__main__ import main
 from pyathena_bench.report import report, summarize
 
 
@@ -324,3 +325,64 @@ def test_summary_shows_the_fetcher_requests_and_stream_of_duckdb_trials():
     assert row["median_stream_batches"] == 3
     assert (row["max_batch_rows"], row["max_batch_bytes"]) == (30, 300)
     assert row["median_athena_DpuConsumedInMillis"] == 200
+
+
+def test_usage_adds_the_dpu_statistics_that_athena_publishes_later(tmp_path, monkeypatch, capsys):
+    config = tmp_path / "config.toml"
+    config.write_text("[scales]\nsmall = 10000\n")
+    job = tmp_path / "job"
+    attempts = {
+        "attempt-1": [("a", "duckdb", "ok"), ("failed", "duckdb", "error")],
+        "attempt-2": [("b", "duckdb", "ok"), ("v3", "v3", "ok")],
+    }
+    for attempt, trials in attempts.items():
+        (job / attempt).mkdir(parents=True)
+        records = [
+            {
+                "trial": query_id,
+                "case_id": engine,
+                "case": {"engine": engine, "suite": "single"},
+                "scale": "small",
+                "repetition": index + 2 * int(attempt[-1]),
+                "status": status,
+                "queries": [{"status": status, "total_seconds": 1}],
+                "athena": [{"query_id": query_id, "statistics": {"DataScannedInBytes": 5}}],
+                "successful_queries_per_second": 1,
+                "rss_peak_bytes": 1,
+                "max_threads": 1,
+            }
+            for index, (query_id, engine, status) in enumerate(trials)
+        ]
+        (job / attempt / "trials.jsonl").write_text("".join(json.dumps(r) + "\n" for r in records))
+    published = {"a": 100}
+    requested = []
+
+    class Athena:
+        def batch_get_query_execution(self, **kwargs):
+            requested.append(kwargs["QueryExecutionIds"])
+            return {
+                "QueryExecutions": [
+                    {
+                        "QueryExecutionId": i,
+                        "Statistics": {
+                            "DataScannedInBytes": 5,
+                            **({"DpuConsumedInMillis": published[i]} if i in published else {}),
+                        },
+                    }
+                    for i in kwargs["QueryExecutionIds"]
+                ]
+            }
+
+    monkeypatch.setattr("pyathena_bench.__main__.client", lambda *args: Athena())
+    monkeypatch.setattr("pyathena_bench.__main__.session", lambda *args: None)
+    command = ["--config", str(config), "usage", str(job)]
+    assert main(command) == 1
+    assert json.loads(capsys.readouterr().out) == {"added": 1, "missing": 1}
+    published["b"] = 300
+    assert main(command) == 0
+    assert requested == [["a", "b"], ["b"]]
+    with (job / "summary.csv").open() as stream:
+        rows = {row["case"]: row for row in csv.DictReader(stream)}
+    assert rows["duckdb"]["median_athena_DpuConsumedInMillis"] == "200.0"
+    assert rows["duckdb"]["median_athena_DataScannedInBytes"] == "5.0"
+    assert rows["v3"]["median_athena_DpuConsumedInMillis"] == ""

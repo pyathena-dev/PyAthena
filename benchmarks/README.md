@@ -386,7 +386,7 @@ Athena result reuse and library query caches are disabled.
 | `cpu_seconds` | Process CPU time, user and system, of a filesystem transfer or an objects operation |
 | `post_completion_setup_seconds` | First observed successful Athena status through result readiness, when available |
 | `init_seconds` | ResultSet construction in the initialization suite |
-| Athena statistics | Server execution, queue time, scanned bytes, DPU usage where Athena reports it, and engine version from SDK responses |
+| Athena statistics | Server execution, queue time, scanned bytes, and engine version from SDK responses, with the DPU usage of Athena DuckDB after the `usage` command |
 | `api_calls` | HTTP requests to Athena by operation, including retries |
 | `stream` | Bytes of the `GetQueryResultStream` responses, and the requests that resumed an interrupted one |
 | `stream_batches` | Record batches decoded from the stream, their rows, and the most rows and bytes of one batch |
@@ -687,6 +687,16 @@ Regenerate reports after interruption with:
 uv run --no-sync python -m pyathena_bench report results/single-small
 ```
 
+Athena [publishes the DPU usage](https://docs.aws.amazon.com/athena/latest/ug/duckdb-usage-and-costs.html) of a query on Athena DuckDB minutes after the query completes, so the trials do not record it.
+Add it to the output directories, or to the recovered job directories of a fleet, before deleting the stack:
+
+```bash
+uv run --env-file ../.env --locked python -m pyathena_bench usage results/recovered/fleet/large-1/results/*
+```
+
+`usage` reads the queries of the successful Athena DuckDB trials that have no usage yet, writes it to `usage.json` in each directory, and regenerates the directory's report.
+It exits with 1 while Athena has not published the usage of some queries; run it again after a few minutes.
+
 Report recovery ignores an incomplete final JSONL record with a warning and marks started trials without a final record as incomplete.
 For a fleet job directory, `report results/recovered/fleet/<name>/results/<job>` merges the trials of its `attempt-<n>` subdirectories.
 Malformed records elsewhere remain errors.
@@ -725,7 +735,7 @@ uv run --env-file ../.env --locked aws ec2 describe-instances \
   --filters "Name=tag:aws:autoscaling:groupName,Values=$BENCHMARK_GROUP" > results/recovered/instances.json
 ```
 
-Verify the downloaded files before proceeding.
+Verify the downloaded files before proceeding, and add the DPU usage of Athena DuckDB with the `usage` command; see [Reports and recovery](#reports-and-recovery).
 For every preparation manifest, preview and then clean that run using its original configuration; a queued manifest is `results/recovered/fleet/<name>/manifest.json`:
 
 ```bash

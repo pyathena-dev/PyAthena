@@ -17,6 +17,8 @@ from collections import defaultdict
 from pathlib import Path
 from typing import Any
 
+from pyathena_bench.config import DPU_STATISTICS
+
 
 def percentile(values: list[float], fraction: float) -> float | None:
     if not values:
@@ -70,9 +72,8 @@ def summarize(trials: list[dict[str, Any]]) -> list[dict[str, Any]]:
             "QueryQueueTimeInMillis",
             "TotalExecutionTimeInMillis",
             "DataScannedInBytes",
-            # The usage of Athena DuckDB, when the service reports it.
-            "DpuCount",
-            "DpuConsumedInMillis",
+            # The usage of Athena DuckDB, read after the run; see unmetered_queries().
+            *DPU_STATISTICS,
         ):
             phases[f"median_athena_{key}"] = percentile(
                 [
@@ -213,6 +214,9 @@ def read_records(path: Path) -> list[dict[str, Any]]:
 # A fleet attempt's per-trial records in S3, written between trials; see runner.run().
 CHECKPOINT = "checkpoint"
 
+# The DPU statistics of an output directory's queries by query ID, from the usage command.
+USAGE = "usage.json"
+
 
 def trial_key(trial: dict[str, Any]) -> tuple[str, str, int | None]:
     """Return the scale, case, and repetition that identify a trial across attempts.
@@ -300,7 +304,49 @@ def collect_trials(directory: Path) -> list[dict[str, Any]]:
             if trial_key(trial) in succeeded:
                 trial = {**trial, "superseded": True}
         merged.append(trial)
+    usage_path = directory / USAGE
+    usage = json.loads(usage_path.read_text()) if usage_path.exists() else {}
+    for trial in merged:
+        for query in trial.get("athena", []):
+            query["statistics"] = {
+                **query.get("statistics", {}),
+                **usage.get(query.get("query_id"), {}),
+            }
     return merged
+
+
+def unmetered_queries(directory: Path) -> list[str]:
+    """Return the queries whose DPU usage an output directory misses.
+
+    Athena publishes the usage of a query on Athena DuckDB minutes after the
+    query completes, so the statistics that a trial records do not have it.
+
+    Args:
+        directory: Output directory of a run, or a job directory with attempts.
+
+    Returns:
+        IDs of the Athena DuckDB queries of the successful trials without the usage.
+    """
+    return [
+        query["query_id"]
+        for trial in collect_trials(directory)
+        if trial["status"] == "ok" and trial["case"]["engine"] == "duckdb"
+        for query in trial.get("athena", [])
+        if "DpuConsumedInMillis" not in query["statistics"]
+    ]
+
+
+def add_usage(directory: Path, usage: dict[str, dict[str, float]]) -> None:
+    """Add DPU usage to an output directory and regenerate its report.
+
+    Args:
+        directory: Output directory of a run, or a job directory with attempts.
+        usage: DPU statistics by query ID.
+    """
+    path = directory / USAGE
+    known = json.loads(path.read_text()) if path.exists() else {}
+    path.write_text(json.dumps({**known, **usage}, indent=1) + "\n")
+    report(directory)
 
 
 def report(directory: Path) -> None:
@@ -329,7 +375,7 @@ def report(directory: Path) -> None:
         "Fetcher: the result fetcher that the PyAthena cursors used.",
         "Stream: the bytes of GetQueryResultStream, the requests of all trials that resumed it,",
         "the record batches of a trial, and the most rows of one batch.",
-        "DPU: the median DpuConsumedInMillis of Athena.",
+        "DPU: the median DpuConsumedInMillis of Athena, which the usage command adds.",
         "CPU: the process CPU time, user and system, of a filesystem or objects operation.",
         "",
         "| Scale | Case | OK | Fail | Warmup fail | Unsupported | Total (s) | "

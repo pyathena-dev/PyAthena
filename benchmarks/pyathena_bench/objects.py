@@ -195,19 +195,25 @@ def list_objects(s3: Any, prefix: str) -> tuple[int, int]:
     return count, total
 
 
-def delete_objects(s3: Any, prefix: str) -> None:
-    """Delete the objects below a prefix in requests of 1,000 keys.
+def delete_objects(s3: Any, prefix: str, names: tuple[str, ...] = ("",)) -> None:
+    """Delete the objects below a prefix in requests of up to 1,000 keys.
 
     Args:
         s3: boto3 S3 client.
         prefix: ``s3://`` prefix.
+        names: Starts of the key after the prefix, one of which a deleted object
+            has; every object by default.
 
     Raises:
         RuntimeError: If a request reports keys it did not delete.
     """
     bucket, key = parse_output_location(prefix)
     for page in s3.get_paginator("list_objects_v2").paginate(Bucket=bucket, Prefix=key):
-        keys = [{"Key": item["Key"]} for item in page.get("Contents", [])]
+        keys = [
+            {"Key": item["Key"]}
+            for item in page.get("Contents", [])
+            if item["Key"].startswith(names, len(key))
+        ]
         if keys:
             response = s3.delete_objects(Bucket=bucket, Delete={"Objects": keys, "Quiet": True})
             if response.get("Errors"):
