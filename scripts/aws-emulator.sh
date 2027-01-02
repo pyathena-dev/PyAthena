@@ -18,7 +18,6 @@
 
 set -euo pipefail
 
-IMAGE=pyathena-aws-emulator
 PORT=9297
 
 if (( $# == 0 )); then
@@ -28,10 +27,12 @@ fi
 
 # CI sets PYATHENA_AWS_EMULATOR_BUILT when it has loaded the image from its cache.
 # A build argument without a value takes that of the environment, if it is set.
+# The run uses the ID of the image, because another run can move the tag.
+image=pyathena-aws-emulator
 if [[ -z "${PYATHENA_AWS_EMULATOR_BUILT:-}" ]]; then
-    docker build --quiet --tag "$IMAGE" \
+    image=$(docker build --quiet --tag "$image" \
         --build-arg EMULATOR_VERSION --build-arg EMULATOR_SHA256 \
-        - < "${BASH_SOURCE[0]%.sh}.Dockerfile" > /dev/null
+        - < "${BASH_SOURCE[0]%.sh}.Dockerfile")
 fi
 
 settings=$(mktemp -d)
@@ -51,7 +52,7 @@ trap 'exit 143' TERM
 # and the cleanup waits for it. The emulator keeps the objects in memory.
 set -m
 docker run --detach --name "$container" --memory=4g --publish "127.0.0.1::$PORT" \
-    "$IMAGE" --port "$PORT" > /dev/null &
+    "$image" --port "$PORT" > /dev/null &
 set +m
 wait $!
 address=$(docker port "$container" "$PORT/tcp" | head -n 1)
