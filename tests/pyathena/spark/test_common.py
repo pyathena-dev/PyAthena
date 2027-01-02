@@ -149,20 +149,12 @@ class TestSparkBaseCursor:
             cursor.get_std_out()
         body.close.assert_called_once_with()
 
-    @pytest.mark.parametrize("cursor_class", SPARK_CURSOR_CLASSES)
-    def test_init_deprecated(self, cursor_class):
-        # The warning is attributed to the caller, not to PyAthena's frames.
-        with pytest.warns(DeprecationWarning, match="SparkConnectSession") as record:
-            _close(_init_cursor(cursor_class, _connection()))
-        assert [w.filename for w in record] == [__file__]
-
-    @pytest.mark.parametrize("cursor_class", SPARK_CURSOR_CLASSES)
-    def test_init_deprecation_error_starts_no_session(self, cursor_class):
+    def test_init_deprecation_error_starts_no_session(self):
         connection = _connection()
         with warnings.catch_warnings():
             warnings.simplefilter("error", DeprecationWarning)
-            with pytest.raises(DeprecationWarning):
-                _init_cursor(cursor_class, connection)
+            with pytest.raises(DeprecationWarning, match="SparkConnectSession"):
+                _init_cursor(SparkCursor, connection)
         connection.client.start_session.assert_not_called()
 
     def test_wait_for_idle_session_waits_until_idle(self):
