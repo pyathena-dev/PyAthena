@@ -243,6 +243,7 @@ class TestSparkConnectSession:
                 renew.set()
             renewing_request.result(10)
         assert server.tokens == ["first", "second"]
+        assert connection.client.get_session_endpoint.call_count == 2
 
     def test_expired_token_is_renewed_once(self, connection, server):
         def renewal():
