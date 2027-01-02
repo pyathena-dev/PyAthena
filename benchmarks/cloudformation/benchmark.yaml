@@ -237,7 +237,7 @@ Resources:
           - - pyathena_bench
             - !Join ['', !Split ['-', !Select [2, !Split ['/', !Ref AWS::StackId]]]]
         Description: Temporary benchmark inputs and Wrangler CTAS tables
-  # Athena DuckDB accepts no output location per query, so each place of the results has a
+  # The queries on Athena DuckDB name no output location, so each place of the results has a
   # workgroup; with their query history, they are deleted with the stack.
   DuckDBWorkGroup:
     Type: AWS::Athena::WorkGroup

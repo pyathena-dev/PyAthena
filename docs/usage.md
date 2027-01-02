@@ -541,7 +541,7 @@ Queries on Athena DuckDB are reused by the same rule.
 The cache is not used for a `qmark` query with parameters.
 With `unload=True` on the pandas, Arrow, and Polars cursors, a query that is wrapped in `UNLOAD` is never reused.
 
-The S3 staging directory is not checked, so it's possible that the location of the results is not in your provided `s3_staging_dir`.
+The S3 staging directory and the encryption settings are not checked, so it's possible that the results are not in your provided `s3_staging_dir`, or not encrypted with your `encryption_option` and `kms_key`.
 
 ## Federated passthrough queries
 

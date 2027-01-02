@@ -1055,12 +1055,23 @@ class TestEngineAwareRequests:
         )
         assert request["ResultConfiguration"] == expected
 
-    def test_encryption_with_connection_location(self):
-        cursor = placeholder_connection(encryption_option="SSE_KMS", kms_key="key").cursor()
+    @pytest.mark.parametrize(
+        ("kwargs", "encryption"),
+        [
+            ({"encryption_option": "SSE_S3"}, {"EncryptionOption": "SSE_S3"}),
+            (
+                {"encryption_option": "SSE_KMS", "kms_key": "key"},
+                {"EncryptionOption": "SSE_KMS", "KmsKey": "key"},
+            ),
+        ],
+        ids=["SSE_S3", "SSE_KMS"],
+    )
+    def test_encryption_with_connection_location(self, kwargs, encryption):
+        cursor = placeholder_connection(**kwargs).cursor()
         request = cursor._build_start_query_execution_request("SELECT 1", engine=ENGINE_VERSION_3)
         assert request["ResultConfiguration"] == {
             "OutputLocation": "s3://bucket/path/",
-            "EncryptionConfiguration": {"EncryptionOption": "SSE_KMS", "KmsKey": "key"},
+            "EncryptionConfiguration": encryption,
         }
 
     def test_kms_key_without_encryption_option_on_duckdb(self):
