@@ -368,10 +368,17 @@ aws --region us-west-2 cloudformation create-stack \
     ParameterKey=S3TablesBucketName,ParameterValue=YOUR_UNIQUE_TABLE_BUCKET \
     ParameterKey=RoleName,ParameterValue=pyathena-test-ci \
     ParameterKey=SparkRoleName,ParameterValue=pyathena-test-spark \
+    ParameterKey=Spark35RoleName,ParameterValue=pyathena-test-spark35 \
     ParameterKey=WorkGroupName,ParameterValue=pyathena-test \
     ParameterKey=SparkWorkGroupName,ParameterValue=pyathena-test-spark \
-    ParameterKey=ManagedWorkGroupName,ParameterValue=pyathena-test-managed
+    ParameterKey=Spark35WorkGroupName,ParameterValue=pyathena-test-spark35 \
+    ParameterKey=ManagedWorkGroupName,ParameterValue=pyathena-test-managed \
+    ParameterKey=DuckDBWorkGroupName,ParameterValue=pyathena-test-duckdb \
+    ParameterKey=DuckDBS3WorkGroupName,ParameterValue=pyathena-test-duckdb-s3
 ```
+
+Set `AWS_ATHENA_SPARK_WORKGROUP` to the workgroup of `SparkWorkGroupName`.
+The workgroup of `Spark35WorkGroupName` runs Apache Spark version 3.5, which does not support the calculations that the Spark cursors start; no test uses it yet.
 
 If the account already has the GitHub OIDC provider, supply its ARN as the `OIDCProviderArn` parameter.
 The stack does not grant your local identity access automatically, and additional account-level service configuration may be needed for the features you test.

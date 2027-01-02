@@ -9,6 +9,10 @@ Parameters:
   SparkRoleName:
     Type: String
     Default: "pyathena-spark"
+  Spark35RoleName:
+    Type: String
+    Default: "pyathena-spark35"
+    Description: Execution role of the Apache Spark version 3.5 workgroup.
   BucketName:
     Type: String
   WorkGroupName:
@@ -17,6 +21,10 @@ Parameters:
   SparkWorkGroupName:
     Type: String
     Default: "pyathena-spark"
+  Spark35WorkGroupName:
+    Type: String
+    Default: "pyathena-spark35"
+    Description: Workgroup on Apache Spark version 3.5, which runs code over Spark Connect.
   ManagedWorkGroupName:
     Type: String
     Default: "pyathena-managed"
@@ -266,6 +274,92 @@ Resources:
                 Resource: [
                   !Sub "arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:*"
                 ]
+  Spark35Role:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "${Spark35RoleName}"
+      AssumeRolePolicyDocument:
+        Statement:
+          - Effect: Allow
+            Action: sts:AssumeRole
+            Principal:
+              Service: "athena.amazonaws.com"
+            Condition:
+              StringEquals:
+                "aws:SourceAccount": !Sub "${AWS::AccountId}"
+              ArnLike:
+                "aws:SourceArn": !Sub "arn:aws:athena:${AWS::Region}:${AWS::AccountId}:workgroup/${Spark35WorkGroupName}"
+      Policies:
+        - PolicyName: athena-access
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: [
+                  "athena:GetWorkGroup",
+                  "athena:TerminateSession",
+                  "athena:GetSession",
+                  "athena:GetSessionStatus",
+                  "athena:GetSessionEndpoint",
+                  "athena:ListSessions"
+                ]
+                Resource: [
+                  !Sub "arn:aws:athena:${AWS::Region}:${AWS::AccountId}:workgroup/${Spark35WorkGroupName}"
+                ]
+        - PolicyName: glue-access
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: [
+                  "glue:GetDatabase",
+                  "glue:GetDatabases",
+                  "glue:GetTable",
+                  "glue:GetTables",
+                  "glue:GetPartition",
+                  "glue:GetPartitions",
+                  "glue:BatchGetPartition"
+                ]
+                Resource: [
+                  "*"
+                ]
+        - PolicyName: s3-access
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: [
+                  "s3:PutObject",
+                  "s3:ListBucket",
+                  "s3:DeleteObject",
+                  "s3:GetObject"
+                ]
+                Resource: [
+                  !Sub "arn:aws:s3:::${BucketName}",
+                  !Sub "arn:aws:s3:::${BucketName}/*"
+                ]
+        - PolicyName: cloudwatch-log-access
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: [
+                  "logs:CreateLogStream",
+                  "logs:DescribeLogStreams",
+                  "logs:CreateLogGroup",
+                  "logs:PutLogEvents"
+                ]
+                Resource: [
+                  !Sub "arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws-athena:*",
+                  !Sub "arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws-athena*:log-stream:*"
+                ]
+              - Effect: Allow
+                Action: [
+                  "logs:DescribeLogGroups"
+                ]
+                Resource: [
+                  !Sub "arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:*"
+                ]
 
   WorkGroup:
     Type: AWS::Athena::WorkGroup
@@ -295,6 +389,26 @@ Resources:
         ResultConfiguration:
           OutputLocation: !Sub "s3://${BucketName}/workgroup=${SparkWorkGroupName}/"
         ExecutionRole: !GetAtt SparkRole.Arn
+
+  # Apache Spark version 3.5 does not use ResultConfiguration.
+  Spark35WorkGroup:
+    Type: AWS::Athena::WorkGroup
+    Properties:
+      Name: !Sub "${Spark35WorkGroupName}"
+      State: ENABLED
+      WorkGroupConfiguration:
+        EnforceWorkGroupConfiguration: false
+        PublishCloudWatchMetricsEnabled: false
+        RequesterPaysEnabled: false
+        EngineVersion:
+          SelectedEngineVersion: "Apache Spark version 3.5"
+        ExecutionRole: !GetAtt Spark35Role.Arn
+        EngineConfiguration:
+          Classifications:
+            - Name: spark-defaults
+              Properties:
+                # Bounds the cost of the tests; the engine's default is 59.
+                spark.dynamicAllocation.maxExecutors: "1"
 
   ManagedWorkGroup:
     Type: AWS::Athena::WorkGroup
