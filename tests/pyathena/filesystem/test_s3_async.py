@@ -244,7 +244,7 @@ class TestAioS3FileSystem:
             return {}
 
         fs.core.call = mock.MagicMock(side_effect=call)
-        cache.listed(f"{bucket}/dir", "/", listing)
+        cache.put_listing(f"{bucket}/dir", "/", listing)
         evictions = []
 
         async def write():
@@ -254,7 +254,7 @@ class TestAioS3FileSystem:
                 await file.write(b"abcdefgh")
                 await file.flush()
                 evictions.append(cache.get_listing(f"{bucket}/dir", "/") is None)
-                cache.listed(f"{bucket}/dir", "/", listing)
+                cache.put_listing(f"{bucket}/dir", "/", listing)
                 raise RuntimeError("write failed")
 
         async def write_and_fail():
@@ -5151,9 +5151,9 @@ class TestAioS3FileSystem:
         )
         cache = sync_fs._listing_cache
         # Listings that agree with each other (GH-1525).
-        cache.listed("bucket/dir", "/", [file, S3Object.directory("bucket", "dir/sub")])
-        cache.listed("bucket/dir", "", [file, sub_file])
-        cache.listed("bucket/dir/sub", "/", [sub_file])
+        cache.put_listing("bucket/dir", "/", [file, S3Object.directory("bucket", "dir/sub")])
+        cache.put_listing("bucket/dir", "", [file, sub_file])
+        cache.put_listing("bucket/dir/sub", "/", [sub_file])
         expected = copy.deepcopy(file)
 
         async def entries():
@@ -5188,8 +5188,8 @@ class TestAioS3FileSystem:
         # A listing of another prefix fails, which the walk yields empty.
         sync_fs.core.call = mock.MagicMock(side_effect=FileNotFoundError)
         cache = sync_fs._listing_cache
-        cache.listed("bucket/dir", "/", [S3Object.directory("bucket", "dir/sub")])
-        cache.listed(
+        cache.put_listing("bucket/dir", "/", [S3Object.directory("bucket", "dir/sub")])
+        cache.put_listing(
             "bucket/dir/sub",
             "/",
             [

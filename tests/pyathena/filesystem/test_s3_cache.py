@@ -53,16 +53,16 @@ class TestS3ListingCache:
         cache = S3ListingCache(DirCache())
         a = _file("d/a", version_id="v1")
         cache.put_buckets([S3Object.directory("b"), S3Object.directory("b2")])
-        cache.listed("b", "/", [_directory("d")])
-        cache.listed("b/d", "/", [_directory("d/s"), _file("d/a")])
-        cache.listed("b/d", "", [_file("d/a"), _file("d/s/x")])
-        cache.listed("b/d/s", "/", [_file("d/s/x")])
+        cache.put_listing("b", "/", [_directory("d")])
+        cache.put_listing("b/d", "/", [_directory("d/s"), _file("d/a")])
+        cache.put_listing("b/d", "", [_file("d/a"), _file("d/s/x")])
+        cache.put_listing("b/d/s", "/", [_file("d/s/x")])
         cache.put_lookup(S3Path("b"), {}, S3Object.directory("b"))
         cache.put_lookup(S3Path("b", "d/a"), {}, a)
         cache.put_lookup(S3Path("b", "d/a"), PARAMS, a)
         cache.put_lookup(S3Path("b", "d/a", "v1"), {}, a)
         cache.put_lookup(S3Path("b", "d/s/x"), {}, _file("d/s/x"))
-        cache.listed("b2/d", "/", [_file("d/a", "b2")])
+        cache.put_listing("b2/d", "/", [_file("d/a", "b2")])
         cache.put_lookup(S3Path("b2", "d/a"), {}, _file("d/a", "b2"))
         return cache
 
@@ -73,53 +73,57 @@ class TestS3ListingCache:
         ("observe", "evicted"),
         [
             pytest.param(
-                lambda c: c.written(S3Path("b", "d/a")),
+                lambda c: c.invalidate_written(S3Path("b", "d/a")),
                 {"listing b", "listing b/d", "recursive b/d", "lookup a", "params a"},
                 id="written_key",
             ),
             pytest.param(
-                lambda c: c.written(S3Path("b", "d/a", "v1")),
+                lambda c: c.invalidate_written(S3Path("b", "d/a", "v1")),
                 {"listing b", "listing b/d", "recursive b/d", "lookup a", "params a", "version a"},
                 id="written_version",
             ),
             pytest.param(
-                lambda c: c.written(S3Path("b")),
+                lambda c: c.invalidate_written(S3Path("b")),
                 set(ENTRIES) - {"listing b2/d", "lookup b2"},
                 id="written_bucket",
             ),
             pytest.param(
-                lambda c: c.object_missing(S3Path("b", "d/a")),
+                lambda c: c.evict_missing_object(S3Path("b", "d/a")),
                 {"listing b/d", "recursive b/d", "lookup a", "params a"},
-                id="object_missing",
+                id="missing_object",
             ),
             # The absence of an object says nothing of the keys below its name.
             pytest.param(
-                lambda c: c.object_missing(S3Path("b", "d/s")), set(), id="object_missing_directory"
-            ),
-            pytest.param(
-                lambda c: c.object_missing(S3Path("b", "d/a", "v1")),
-                {"lookup a", "params a", "version a"},
-                id="object_missing_current_version",
-            ),
-            pytest.param(
-                lambda c: c.object_missing(S3Path("b", "d/a", "v0")),
+                lambda c: c.evict_missing_object(S3Path("b", "d/s")),
                 set(),
-                id="object_missing_other_version",
+                id="missing_object_directory",
             ),
             pytest.param(
-                lambda c: c.bucket_missing("b"),
+                lambda c: c.evict_missing_object(S3Path("b", "d/a", "v1")),
+                {"lookup a", "params a", "version a"},
+                id="missing_object_current_version",
+            ),
+            pytest.param(
+                lambda c: c.evict_missing_object(S3Path("b", "d/a", "v0")),
+                set(),
+                id="missing_object_other_version",
+            ),
+            pytest.param(
+                lambda c: c.evict_missing_bucket("b"),
                 set(ENTRIES) - {"listing b2/d", "lookup b2"},
-                id="bucket_missing",
+                id="missing_bucket",
             ),
             # ListBuckets lists only the buckets that the caller owns.
-            pytest.param(lambda c: c.bucket_missing("b3"), set(), id="bucket_missing_unlisted"),
             pytest.param(
-                lambda c: c.listed("b/d", "/", [_directory("d/s"), _file("d/a", size=2)]),
+                lambda c: c.evict_missing_bucket("b3"), set(), id="missing_bucket_unlisted"
+            ),
+            pytest.param(
+                lambda c: c.put_listing("b/d", "/", [_directory("d/s"), _file("d/a", size=2)]),
                 {"recursive b/d", "lookup a", "params a"},
                 id="listed_changed",
             ),
             pytest.param(
-                lambda c: c.listed("b/d", "/", []),
+                lambda c: c.put_listing("b/d", "/", []),
                 {
                     "listing b",
                     "listing b/d",
@@ -132,28 +136,38 @@ class TestS3ListingCache:
                 id="listed_empty",
             ),
             pytest.param(
-                lambda c: c.directory_found("b/d/s", [_file("d/s/x")], complete=True),
+                lambda c: c.evict_contradicted_by_directory(
+                    "b/d/s", [_file("d/s/x")], complete=True
+                ),
                 set(),
                 id="directory_found_listed",
             ),
             pytest.param(
-                lambda c: c.directory_found("b/d/n", [], complete=False),
+                lambda c: c.evict_contradicted_by_directory("b/d/n", [], complete=False),
                 {"listing b/d", "recursive b/d"},
                 id="directory_found_unlisted",
             ),
             # The lookups below the directory are not compared.
             pytest.param(
-                lambda c: c.prefix_empty("b/d/s"),
+                lambda c: c.evict_empty_prefix("b/d/s"),
                 {"listing b/d", "recursive b/d", "listing b/d/s"},
-                id="prefix_empty",
+                id="empty_prefix",
             ),
-            pytest.param(lambda c: c.prefix_empty("b/d/n"), set(), id="prefix_empty_unlisted"),
+            pytest.param(
+                lambda c: c.evict_empty_prefix("b/d/n"), set(), id="empty_prefix_unlisted"
+            ),
             # A bucket invalidated by the caller keeps what lies below it.
             pytest.param(
-                lambda c: c.forget_path(S3Path("b")), {"listing b", "lookup b"}, id="forget_path"
+                lambda c: c.invalidate_path(S3Path("b")),
+                {"listing b", "lookup b"},
+                id="invalidate_path",
             ),
-            pytest.param(lambda c: c.forget("b"), {"listing b", "lookup b"}, id="forget_bucket"),
-            pytest.param(lambda c: c.forget(""), {"buckets"}, id="forget_root"),
+            pytest.param(
+                lambda c: c.invalidate_name("b"),
+                {"listing b", "lookup b"},
+                id="invalidate_name_bucket",
+            ),
+            pytest.param(lambda c: c.invalidate_name(""), {"buckets"}, id="invalidate_name_root"),
         ],
     )
     def test_observation_evicts(self, observe, evicted):
@@ -165,16 +179,22 @@ class TestS3ListingCache:
     @pytest.mark.parametrize(
         ("observe", "cached"),
         [
-            pytest.param(lambda c: c.written(S3Path("b", "other")), False, id="written"),
-            pytest.param(lambda c: c.written(S3Path("b")), False, id="written_bucket"),
-            pytest.param(lambda c: c.forget("b/other"), False, id="forget"),
-            pytest.param(lambda c: c.forget_path(S3Path("b", "other")), False, id="forget_path"),
+            pytest.param(lambda c: c.invalidate_written(S3Path("b", "other")), False, id="written"),
+            pytest.param(lambda c: c.invalidate_written(S3Path("b")), False, id="written_bucket"),
+            pytest.param(lambda c: c.invalidate_name("b/other"), False, id="invalidate_name"),
+            pytest.param(
+                lambda c: c.invalidate_path(S3Path("b", "other")), False, id="invalidate_path"
+            ),
             pytest.param(lambda c: c.clear(), False, id="clear"),
-            pytest.param(lambda c: c.written(S3Path("b2", "other")), True, id="other_bucket"),
+            pytest.param(
+                lambda c: c.invalidate_written(S3Path("b2", "other")), True, id="other_bucket"
+            ),
             # A result of S3 is no change of the bucket by this filesystem.
-            pytest.param(lambda c: c.object_missing(S3Path("b", "other")), True, id="missing"),
-            pytest.param(lambda c: c.bucket_missing("b"), True, id="bucket_missing"),
-            pytest.param(lambda c: c.prefix_empty("b/other"), True, id="prefix_empty"),
+            pytest.param(
+                lambda c: c.evict_missing_object(S3Path("b", "other")), True, id="missing"
+            ),
+            pytest.param(lambda c: c.evict_missing_bucket("b"), True, id="missing_bucket"),
+            pytest.param(lambda c: c.evict_empty_prefix("b/other"), True, id="empty_prefix"),
         ],
     )
     def test_result_requested_before_observation(self, observe, cached):
@@ -185,7 +205,7 @@ class TestS3ListingCache:
         since = cache.generation("b")
         observe(cache)
         cache.put_lookup(path, {}, _file("d/a"), since)
-        cache.listed("b/d", "/", [_file("d/a")], since)
+        cache.put_listing("b/d", "/", [_file("d/a")], since)
         assert (cache.get_lookup(path, {}) is not None) is cached
         assert (cache.get_listing("b/d", "/") is not None) is cached
 
@@ -193,7 +213,7 @@ class TestS3ListingCache:
         cache = S3ListingCache(DirCache())
         # A key that is both an object and a key prefix is the object, also
         # when the listing continues with the prefix on a later page.
-        cache.listed("b", "/", [_file("k"), _directory("k")])
+        cache.put_listing("b", "/", [_file("k"), _directory("k")])
         assert cache.get_entry(S3Path("b", "k")) == _file("k")
         # Listings describe the current versions, not whether another exists.
         assert cache.get_entry(S3Path("b", "k", "v1")) is None
@@ -226,5 +246,5 @@ class TestS3ListingCache:
         kept = [S3Path("b", "k", "v2"), S3Path("b", "other")]
         for path in forgotten + kept:
             cache.put_lookup(path, {}, _file(path.key, version_id=path.version_id))
-        cache.forget(name, trailing)
+        cache.invalidate_name(name, trailing)
         assert [p for p in forgotten + kept if cache.get_lookup(p, {})] == kept

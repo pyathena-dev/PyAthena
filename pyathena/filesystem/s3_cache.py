@@ -636,6 +636,11 @@ class S3ListingCache:
     before it, even if a lookup that was running stores the dictionary
     again.
 
+    The ``invalidate`` methods remove the entries that a change makes stale,
+    and change the generation of the bucket (see :meth:`generation`). The
+    ``evict`` methods remove the entries that a result of S3 contradicts, and
+    do not change it.
+
     The cache adds no lock. A result whose request started before an
     invalidation of its bucket through the cache (see :meth:`generation`)
     does not stay cached if the invalidation changes the generation before
@@ -646,7 +651,7 @@ class S3ListingCache:
     invalidated, a later result contradicts it, or it expires. The probe of
     ``info()`` compares only the listings of the directory and those above
     it, and the lookups of the files that it lists, not the other entries
-    below the directory (see :meth:`directory_found`).
+    below the directory (see :meth:`evict_contradicted_by_directory`).
 
     Attributes:
         dircache: The ``DirCache`` that stores the entries, which the
@@ -690,13 +695,13 @@ class S3ListingCache:
         """Return the generation of the cached entries of a bucket, taken before a request.
 
         It changes with every invalidation of the bucket through the cache, by
-        :meth:`written`, :meth:`forget`, :meth:`forget_path` or :meth:`clear`,
-        also when nothing was cached, before the entries are removed. A result
-        passed with the generation taken before its request (``since``) is not
-        cached if it has changed, since the write may have followed the answer
-        to the request; it still removes the entries that it contradicts.
-        Results of S3 do not change it, so the order of overlapping requests is
-        not kept (see the class docstring).
+        an ``invalidate`` method or :meth:`clear`, also when nothing was
+        cached, before the entries are removed. A result passed with the
+        generation taken before its request (``since``) is not cached if it has
+        changed, since the write may have followed the answer to the request;
+        it still removes the entries that it contradicts. Results of S3 do not
+        change it, so the order of overlapping requests is not kept (see the
+        class docstring).
 
         Args:
             bucket: The name of the bucket, or ``""`` for the bucket listing.
@@ -1009,7 +1014,7 @@ class S3ListingCache:
             return None
         return cast("_Lookups", lookups)
 
-    def object_missing(self, path: S3Path) -> None:
+    def evict_missing_object(self, path: S3Path) -> None:
         """Remove the cached entries that an object found missing makes stale.
 
         The lookups of the path are removed, with and without lookup
@@ -1032,13 +1037,13 @@ class S3ListingCache:
             observation = _MissingObject(path.name)
         self._evict_contradicted(observation)
 
-    def bucket_missing(self, bucket: str) -> None:
+    def evict_missing_bucket(self, bucket: str) -> None:
         """Remove the cached entries that a bucket found missing makes stale.
 
         Every entry of the bucket and below it is removed. The bucket listing
         is removed only if it lists the bucket, since it lists only the
         buckets that the caller owns. Like other results of S3, and unlike
-        :meth:`written`, this does not change the generation.
+        :meth:`invalidate_written`, this does not change the generation.
 
         Args:
             bucket: The name of the bucket.
@@ -1048,7 +1053,9 @@ class S3ListingCache:
         if buckets and any(b.name == bucket for b in buckets):
             self._evict("")
 
-    def directory_found(self, name: str, entries: list[S3Object], complete: bool) -> None:
+    def evict_contradicted_by_directory(
+        self, name: str, entries: list[S3Object], complete: bool
+    ) -> None:
         """Remove the cached entries that a path found to be a directory contradicts.
 
         For the probe of ``info()``, a single page of the keys below the path.
@@ -1078,12 +1085,13 @@ class S3ListingCache:
             observation = _FoundDirectory(name, entries)
         self._evict_contradicted(observation)
 
-    def prefix_empty(self, name: str) -> None:
+    def evict_empty_prefix(self, name: str) -> None:
         """Remove the cached entries that a key prefix found to have no keys contradicts.
 
-        For the probe of ``info()``, as :meth:`directory_found`: the listings
-        of the directory and of those above it are compared, and the other
-        entries cached below it are not.
+        For the probe of ``info()``, as
+        :meth:`evict_contradicted_by_directory`: the listings of the
+        directory and of those above it are compared, and the other entries
+        cached below it are not.
 
         Args:
             name: The name of the directory that the probe looked for.
@@ -1203,11 +1211,11 @@ class S3ListingCache:
         else:
             self._evict("")
 
-    def written(self, path: S3Path) -> None:
+    def invalidate_written(self, path: S3Path) -> None:
         """Remove the cached entries that a write makes stale, also one whose outcome is unknown.
 
         A written, copied or deleted object, or version of one, removes what
-        :meth:`forget_path` removes: the lookups of the path, and the
+        :meth:`invalidate_path` removes: the lookups of the path, and the
         listings and the lookups of the directories above it. A bucket that
         has been created or deleted holds none of the entries cached below
         it, so it removes every entry of the bucket, also the dictionaries of
@@ -1218,13 +1226,13 @@ class S3ListingCache:
             path: The path of the bucket or the object.
         """
         if path.key:
-            self.forget_path(path)
+            self.invalidate_path(path)
             return
         self._invalidating(path.bucket)
-        self._forget_buckets()
+        self._invalidate_buckets()
         self._evict_entries_of(path.bucket)
 
-    def _forget_buckets(self) -> None:
+    def _invalidate_buckets(self) -> None:
         """Invalidate the cached bucket listing."""
         self._invalidating("")
         self._evict("")
@@ -1280,7 +1288,7 @@ class S3ListingCache:
         """
         return cast("list[S3Object] | None", self._get(self.dircache, (name, delimiter)))
 
-    def listed(
+    def put_listing(
         self,
         name: str,
         delimiter: str,
@@ -1369,10 +1377,11 @@ class S3ListingCache:
         self._registry.clear()
         self.dircache.clear()
 
-    def forget(self, name: str, trailing: int = 0) -> None:
+    def invalidate_name(self, name: str, trailing: int = 0) -> None:
         """Remove the cached entries of a path string and of the directories above it.
 
-        For the public ``invalidate_cache()``; a write calls :meth:`written`.
+        For the public ``invalidate_cache()``; a write calls
+        :meth:`invalidate_written`.
 
         The bucket listing is removed only by the root, ``""``, and the lookup
         of a bucket only by the bucket path. A path with a
@@ -1396,7 +1405,7 @@ class S3ListingCache:
                 with.
         """
         if not name:
-            self._forget_buckets()
+            self._invalidate_buckets()
             return
         self._invalidating(self._bucket_of(name))
         for spelling in (name, name + "/" * trailing) if trailing else (name,):
@@ -1406,22 +1415,22 @@ class S3ListingCache:
                 # is read only after a key, so that of a bucket path, such as
                 # the listed name bucket/?versionId=v1 of a key at the root,
                 # is part of the name.
-                self._invalidate_name(spelling)
+                self._evict_name(spelling)
                 continue
             # The lookup of the version, the keys that end in the query in
             # each spelling that names the version, and the object path
             # without the version.
             self._evict_lookup((base, self._VERSION_KEY, version_id))
             for query in S3Path.VERSION_QUERY_NAMES:
-                self._invalidate_name(f"{base}?{query}={version_id}")
-            self._invalidate_name(base)
+                self._evict_name(f"{base}?{query}={version_id}")
+            self._evict_name(base)
 
-    def forget_path(self, path: S3Path) -> None:
+    def invalidate_path(self, path: S3Path) -> None:
         """Remove the cached entries of a path and of the directories above it.
 
-        Unlike :meth:`written`, a bucket path removes only the lookups and the
-        listings of the bucket itself, not the entries cached below it or the
-        bucket listing. A path with a version removes the lookup of that
+        Unlike :meth:`invalidate_written`, a bucket path removes only the
+        lookups and the listings of the bucket itself, not the entries cached
+        below it or the bucket listing. A path with a version removes the lookup of that
         version, and then the entries of its key. The lookup of the bucket is
         removed only for the bucket itself, since writing an object does not
         change it.
@@ -1432,9 +1441,9 @@ class S3ListingCache:
         self._invalidating(path.bucket)
         if path.version_id:
             self._evict_lookup(self._lookup_key(path))
-        self._invalidate_name(path.name)
+        self._evict_name(path.name)
 
-    def _invalidate_name(self, name: str) -> None:
+    def _evict_name(self, name: str) -> None:
         """Remove the cached entries of a name and of the directories above it.
 
         The names of the directories are cut at their last slash without
