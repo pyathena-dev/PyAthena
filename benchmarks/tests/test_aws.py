@@ -6,10 +6,12 @@
 # SPDX-License-Identifier: MIT
 
 import copy
+import json
 from types import SimpleNamespace
 
 import pytest
 from botocore.exceptions import ClientError
+from pyathena_bench.__main__ import main
 from pyathena_bench.aws import (
     active_queries,
     cleanup,
@@ -690,6 +692,20 @@ class TestDuckDBWorkGroups:
         with pytest.raises(ValueError, match=message):
             preflight(Settings(), "stack")
 
+    def test_cleanup_preview_names_the_results_outside_the_prefixes_of_the_run(
+        self, aws_metadata, monkeypatch, tmp_path, capsys
+    ):
+        config = tmp_path / "config.toml"
+        config.write_text("[scales]\nsmall = 10000\n")
+        path = tmp_path / "manifest.json"
+        path.write_text(json.dumps(manifest()))
+        monkeypatch.setattr(
+            "pyathena_bench.__main__.cleanup", lambda *args, **kwargs: pytest.fail("executed")
+        )
+        assert main(["--config", str(config), "cleanup", "--manifest", str(path)]) == 0
+        preview = json.loads(capsys.readouterr().out)
+        assert preview["duckdb_results"].startswith("s3://temporary/duckdb/<")
+
     @pytest.mark.parametrize("trials_only", [False, True])
     def test_cleanup_finds_the_queries_and_results_of_the_run_by_their_sql(
         self, aws_metadata, monkeypatch, tmp_path, trials_only
@@ -715,7 +731,12 @@ class TestDuckDBWorkGroups:
             ],
         }
         queries = {q["QueryExecutionId"]: q for group in history.values() for q in group}
-        keys = ["duckdb/done.csv", "duckdb/done.csv.metadata", "duckdb/foreign.csv"]
+        keys = [
+            "duckdb/done.csv",
+            "duckdb/done.csv.metadata",
+            "duckdb/stopped.csv",
+            "duckdb/foreign.csv",
+        ]
         parts = ["duckdb/stopped.csv", "duckdb/foreign.csv"]
         deleted = []
         aborted = []
@@ -762,4 +783,4 @@ class TestDuckDBWorkGroups:
             "foreign": "RUNNING",
         }
         assert aborted == ["duckdb/stopped.csv"]
-        assert deleted == ["duckdb/done.csv", "duckdb/done.csv.metadata"]
+        assert deleted == ["duckdb/done.csv", "duckdb/done.csv.metadata", "duckdb/stopped.csv"]

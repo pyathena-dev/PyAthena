@@ -99,6 +99,7 @@ def test_observer_keeps_first_completion_and_query_id():
             "QueryExecutionId": "q",
             "Status": {"State": "SUCCEEDED"},
             "Statistics": {"DataScannedInBytes": 123},
+            "ResultConfiguration": {"OutputLocation": "s3://out/q.csv"},
         }
     }
     observer.polled(response)
@@ -106,6 +107,7 @@ def test_observer_keeps_first_completion_and_query_id():
     assert [e["event"] for e in events] == ["query", "athena"]
     assert events[0]["output"] == "s3://out/"
     assert events[1]["statistics"]["DataScannedInBytes"] == 123
+    assert events[1]["output"] == "s3://out/q.csv"
 
 
 class TestRunner:

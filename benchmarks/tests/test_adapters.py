@@ -456,6 +456,7 @@ class TestAdapter:
         result = await run_adapter(adapter, "SELECT id", 1, fixture)
         assert result["status"] == "ok", result
         assert result["queries"][0]["rows"] == 1
+        assert result["queries"][0]["result_fetcher"] == case.result_fetcher
         assert 0 <= result["queries"][0]["init_seconds"] <= result["queries"][0]["total_seconds"]
 
     async def test_thread_pandas_passes_reader_workers_to_real_cursor(self, monkeypatch):
