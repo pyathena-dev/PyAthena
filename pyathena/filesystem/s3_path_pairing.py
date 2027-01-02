@@ -10,8 +10,8 @@
 from __future__ import annotations
 
 from collections import Counter
-from collections.abc import Collection, Sequence
-from dataclasses import dataclass
+from collections.abc import Collection, Mapping, Sequence
+from dataclasses import dataclass, replace
 from typing import Any, cast
 
 from fsspec.implementations.local import trailing_sep
@@ -451,6 +451,7 @@ class S3PathPairing:
         pairs: Sequence[tuple[str | S3Path, str | S3Path]],
         *,
         versioning_enabled_buckets: Collection[str] = (),
+        bucket_names: Mapping[str, str] | None = None,
     ) -> list[str | S3Path]:
         """Return the sources of a move or a copy whose conflicts depend on an object at their key.
 
@@ -470,6 +471,11 @@ class S3PathPairing:
                 Their ``null`` versions are distinct from their unversioned
                 keys. Use the same collection for :meth:`move_pairs` or
                 :meth:`check_copy_pairs`.
+            bucket_names: The bucket of each access point in the pairs, by
+                the name of the access point, so that a path through the
+                access point and the path of the bucket compare as one.
+                Use the same mapping for :meth:`move_pairs` or
+                :meth:`check_copy_pairs`.
 
         Returns:
             The sources without a version whose destination conflicts, one
@@ -482,8 +488,8 @@ class S3PathPairing:
             TypeError: If ``versioning_enabled_buckets`` is a string.
         """
         return [
-            pair.source if isinstance(pair.path1, S3Path) else str(pair.source)
-            for pair in self._moves(pairs, versioning_enabled_buckets)[2]
+            pair.path1 if isinstance(pair.path1, S3Path) else str(S3Path.of(pair.path1))
+            for pair in self._moves(pairs, versioning_enabled_buckets, bucket_names)[2]
         ]
 
     def move_pairs(
@@ -492,6 +498,7 @@ class S3PathPairing:
         missing: Collection[str | S3Path] | None = None,
         *,
         versioning_enabled_buckets: Collection[str] = (),
+        bucket_names: Mapping[str, str] | None = None,
     ) -> list[tuple[str | S3Path, str | S3Path]]:
         """Check the pairs of a move and leave out the sources that stay in place.
 
@@ -505,6 +512,10 @@ class S3PathPairing:
             versioning_enabled_buckets: Buckets whose versioning is enabled.
                 Their ``null`` versions are distinct from their unversioned
                 keys. Use the same collection for :meth:`conflict_candidates`.
+            bucket_names: The bucket of each access point in the pairs, by
+                the name of the access point, so that a path through the
+                access point and the path of the bucket compare as one.
+                Use the same mapping for :meth:`conflict_candidates`.
 
         Returns:
             The pairs, except those whose destination is the source itself or,
@@ -519,7 +530,7 @@ class S3PathPairing:
             TypeError: If ``missing`` is a string instead of a collection.
                 Also if ``versioning_enabled_buckets`` is a string.
         """
-        named = self._check(pairs, missing, versioning_enabled_buckets, "move")
+        named = self._check(pairs, missing, versioning_enabled_buckets, bucket_names, "move")
         return [(pair.path1, pair.path2) for pair in named if pair.source != pair.destination]
 
     def check_copy_pairs(
@@ -528,6 +539,7 @@ class S3PathPairing:
         missing: Collection[str | S3Path] | None = None,
         *,
         versioning_enabled_buckets: Collection[str] = (),
+        bucket_names: Mapping[str, str] | None = None,
     ) -> None:
         """Check the pairs of a copy whose objects are copied in parallel.
 
@@ -546,6 +558,10 @@ class S3PathPairing:
                 objects; needed when there are candidates.
             versioning_enabled_buckets: Buckets whose versioning is enabled.
                 Use the same collection for :meth:`conflict_candidates`.
+            bucket_names: The bucket of each access point in the pairs, by
+                the name of the access point, so that a path through the
+                access point and the path of the bucket compare as one.
+                Use the same mapping for :meth:`conflict_candidates`.
 
         Raises:
             ValueError: If two sources have the same destination, or a
@@ -555,13 +571,14 @@ class S3PathPairing:
             TypeError: If ``missing`` is a string instead of a collection.
                 Also if ``versioning_enabled_buckets`` is a string.
         """
-        self._check(pairs, missing, versioning_enabled_buckets, "copy")
+        self._check(pairs, missing, versioning_enabled_buckets, bucket_names, "copy")
 
     def _check(
         self,
         pairs: Sequence[tuple[str | S3Path, str | S3Path]],
         missing: Collection[str | S3Path] | None,
         versioning_enabled_buckets: Collection[str],
+        bucket_names: Mapping[str, str] | None,
         operation: str,
     ) -> list[_NamedPair]:
         """Raise for the conflicts of a move or a copy.
@@ -570,6 +587,7 @@ class S3PathPairing:
             pairs: The sources and destinations.
             missing: The conflict candidates without an object at their key.
             versioning_enabled_buckets: Buckets whose versioning is enabled.
+            bucket_names: The bucket of each access point, by its name.
             operation: ``"move"`` or ``"copy"``, for the error messages.
 
         Returns:
@@ -583,12 +601,14 @@ class S3PathPairing:
         """
         if isinstance(missing, str):
             raise TypeError("missing is a collection of paths, not a path.")
-        named, sources, candidates = self._moves(pairs, versioning_enabled_buckets)
+        named, sources, candidates = self._moves(pairs, versioning_enabled_buckets, bucket_names)
         if missing is None and candidates:
             raise ValueError("missing is needed to check the pairs.")
         # A source without an object at its key, such as a directory, writes
         # no destination.
-        skipped = {S3Path.of(path).target_for(versioning_enabled_buckets) for path in missing or ()}
+        skipped = {
+            self._target(path, versioning_enabled_buckets, bucket_names) for path in missing or ()
+        }
         # A path with a version always names an object, so it writes its
         # destination even when the key has no current object.
         writers = Counter(
@@ -673,15 +693,39 @@ class S3PathPairing:
         return cls.ends_with_separator(name)
 
     @staticmethod
+    def _target(
+        path: str | S3Path,
+        versioning_enabled_buckets: Collection[str],
+        bucket_names: Mapping[str, str] | None,
+    ) -> S3Path:
+        """Return what a path of a move or a copy names, in the bucket itself.
+
+        Args:
+            path: The path.
+            versioning_enabled_buckets: Buckets whose versioning is enabled.
+            bucket_names: The bucket of each access point, by its name.
+
+        Returns:
+            The target of the path (see :meth:`S3Path.target_for`).
+        """
+        s3_path = S3Path.of(path)
+        if bucket_names and s3_path.bucket in bucket_names:
+            s3_path = replace(s3_path, bucket=bucket_names[s3_path.bucket])
+        return s3_path.target_for(versioning_enabled_buckets)
+
+    @classmethod
     def _moves(
+        cls,
         pairs: Sequence[tuple[str | S3Path, str | S3Path]],
         versioning_enabled_buckets: Collection[str] = (),
+        bucket_names: Mapping[str, str] | None = None,
     ) -> tuple[list[_NamedPair], set[S3Path], list[_NamedPair]]:
         """Compare the paths of a move or a copy by what they name.
 
         Args:
             pairs: The sources and destinations of the move or the copy.
             versioning_enabled_buckets: Buckets whose versioning is enabled.
+            bucket_names: The bucket of each access point, by its name.
 
         Returns:
             Each pair with whether its source has a version and the targets
@@ -698,14 +742,13 @@ class S3PathPairing:
             )
         named = []
         for p1, p2 in pairs:
-            source_path = S3Path.of(p1)
             named.append(
                 _NamedPair(
                     p1,
                     p2,
-                    bool(source_path.version_id),
-                    source_path.target_for(versioning_enabled_buckets),
-                    S3Path.of(p2).target_for(versioning_enabled_buckets),
+                    bool(S3Path.of(p1).version_id),
+                    cls._target(p1, versioning_enabled_buckets, bucket_names),
+                    cls._target(p2, versioning_enabled_buckets, bucket_names),
                 )
             )
         # The sources left in place count too; a copy onto one overwrites it.
@@ -729,7 +772,7 @@ class _NamedPair:
         path1: The source, as given in the pairs.
         path2: The destination, as given in the pairs.
         versioned: Whether the source has a version.
-        source: The target of the source (see :meth:`S3Path.target_for`).
+        source: The target of the source (see :meth:`S3PathPairing._target`).
         destination: The target of the destination.
     """
 

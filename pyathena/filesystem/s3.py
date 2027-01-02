@@ -17,7 +17,7 @@ import warnings
 from collections.abc import Callable, Collection, Generator, Iterable, Iterator, Mapping
 from concurrent.futures import CancelledError
 from copy import deepcopy
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from glob import has_magic
 from io import (
@@ -3386,6 +3386,14 @@ class S3FileSystem(AbstractFileSystem):
         A source without a version whose destination conflicts with another
         pair is looked up with HeadObject during the planning too.
 
+        A bucket and its access points are names of the same objects. If a
+        destination has the key of a source or of another destination under
+        another bucket name, and one of the two names is an access point, the
+        bucket of the access point is looked up with HeadBucket, and both
+        paths are compared in it. HeadBucket requires ``s3:ListBucket``, or
+        ``s3express:CreateSession`` for an access point of a directory
+        bucket. A version other than ``null`` is distinct from its key.
+
         The files are copied in parallel as ``copy()`` copies them, and are
         deleted once every copy has succeeded; nothing is deleted after a
         failed copy. A source without a version ID is copied with
@@ -3424,7 +3432,8 @@ class S3FileSystem(AbstractFileSystem):
                 is paired, which is raised before anything is copied.
             FileNotFoundError: If a source does not exist, once the running
                 copies have ended; nothing is deleted.
-            OSError: If bucket versioning cannot be read, or, once every
+            OSError: If bucket versioning or the bucket of an access point
+                cannot be read, before anything is copied, or, once every
                 deletion has ended, if S3 did not delete a source, such as
                 one that another object replaced after its copy
                 (``PreconditionFailed``), which is kept.
@@ -3495,20 +3504,96 @@ class S3FileSystem(AbstractFileSystem):
 
         Raises:
             ValueError: If the move has conflicting paths.
-            OSError: If bucket versioning cannot be read.
+            OSError: If bucket versioning or the bucket of an access point
+                cannot be read.
         """
+        bucket_names: dict[str, str] = {}
+        if isinstance(path1, (str, S3Path)) and isinstance(path2, (str, S3Path)):
+            source, destination = S3Path.of(path1), S3Path.of(path2)
+            key = source.key or ""
+            # A trailing slash or a glob pattern of a string is literal in the
+            # key of an S3Path.
+            if type(path1) is type(path2) or not (key.endswith("/") or has_magic(key)):
+                # mv() leaves a path moved onto itself in place, before a
+                # directory would be moved into itself.
+                bucket_names = self._access_point_buckets([(path1, path2)], True)
+                source, destination = (
+                    replace(path, bucket=bucket_names.get(path.bucket, path.bucket))
+                    for path in (source, destination)
+                )
+                if source == destination:
+                    return []
         pairing = S3PathPairing(path1, path2, recursive=recursive, maxdepth=maxdepth)
         pairs = self._copy_pairs(pairing)
-        missing, versioned_buckets = self._conflict_lookups(pairing, pairs, source_params)
-        return pairing.move_pairs(
-            pairs, missing=missing, versioning_enabled_buckets=versioned_buckets
+        bucket_names = self._access_point_buckets(pairs, True, bucket_names)
+        missing, versioned_buckets = self._conflict_lookups(
+            pairing, pairs, source_params, bucket_names
         )
+        return pairing.move_pairs(
+            pairs,
+            missing=missing,
+            versioning_enabled_buckets=versioned_buckets,
+            bucket_names=bucket_names,
+        )
+
+    def _access_point_buckets(
+        self,
+        pairs: list[tuple[str | S3Path, str | S3Path]],
+        move: bool,
+        known: Mapping[str, str] | None = None,
+    ) -> dict[str, str]:
+        """Look up the buckets of the access points whose paths may name the same object as others.
+
+        A bucket and its access points are names of the same objects. An
+        access point is looked up with HeadBucket if one of its paths has the
+        key and the version of a destination, or is that destination, and the
+        pairs name them under several bucket names.
+
+        Args:
+            pairs: The pairs of a move or a copy.
+            move: Whether the pairs are moved. The copy of an object onto
+                itself is no conflict, so a copy needs no lookup for a key
+                that only one pair names.
+            known: The buckets of access points that were looked up before.
+
+        Returns:
+            The name of the bucket by the name of each access point that was
+            looked up, now or before.
+
+        Raises:
+            OSError: If HeadBucket fails, or does not return the bucket.
+        """
+        buckets = dict(known or {})
+        named = [(S3Path.of(p1).target, S3Path.of(p2).target) for p1, p2 in pairs]
+        if not any(path.is_access_point for pair in named for path in pair):
+            return buckets
+        # The bucket names and the pairs of each key and version.
+        objects: dict[tuple[str | None, str | None], tuple[set[S3Path], set[int]]] = {}
+        for i, pair in enumerate(named):
+            for path in pair:
+                paths, indexes = objects.setdefault((path.key, path.version_id), (set(), set()))
+                paths.add(path)
+                indexes.add(i)
+        names: set[str] = set()
+        for _, destination in named:
+            paths, indexes = objects[destination.key, destination.version_id]
+            if len(paths) > 1 and (move or len(indexes) > 1):
+                names.update(path.bucket for path in paths if path.is_access_point)
+        for name in sorted(names - buckets.keys()):
+            arn = self.core.head_bucket(name).bucket_arn or ""
+            # arn:aws:s3:::name, or arn:aws:s3express:region:account:bucket/name.
+            bucket = arn.rpartition(":")[2].removeprefix("bucket/")
+            if not bucket or "/" in bucket:
+                raise OSError(f"Cannot tell which bucket the access point {name} belongs to.")
+            buckets[name] = bucket
+        return buckets
 
     def _conflict_lookups(
         self,
         pairing: S3PathPairing,
         pairs: list[tuple[str | S3Path, str | S3Path]],
         source_params: Mapping[str, Any] | None = None,
+        bucket_names: Mapping[str, str] | None = None,
     ) -> tuple[set[str | S3Path], set[str]]:
         """Look up what the conflict checks of a move or a copy need.
 
@@ -3520,6 +3605,8 @@ class S3FileSystem(AbstractFileSystem):
             source_params: The parameters of the requests that read the
                 sources (see :meth:`S3Core.copy_source_params`), sent with
                 the lookups of the sources.
+            bucket_names: The bucket of each access point, by its name (see
+                :meth:`_access_point_buckets`).
 
         Returns:
             The conflict candidates with no object at their key, and the
@@ -3529,7 +3616,12 @@ class S3FileSystem(AbstractFileSystem):
         Raises:
             OSError: If bucket versioning cannot be read.
         """
-        paths = {S3Path.of(p) for pair in pairs for p in pair}
+        names = bucket_names or {}
+        paths = {
+            replace(path, bucket=names.get(path.bucket, path.bucket))
+            for pair in pairs
+            for path in map(S3Path.of, pair)
+        }
         unversioned = {p.name for p in paths if not p.version_id}
         buckets = {
             p.bucket
@@ -3543,7 +3635,7 @@ class S3FileSystem(AbstractFileSystem):
         missing = {
             source
             for source in pairing.conflict_candidates(
-                pairs, versioning_enabled_buckets=versioned_buckets
+                pairs, versioning_enabled_buckets=versioned_buckets, bucket_names=bucket_names
             )
             if self._head_object(S3Path.of(source), lookup_kwargs=lookup_kwargs) is None
         }
@@ -3636,14 +3728,21 @@ class S3FileSystem(AbstractFileSystem):
 
         Raises:
             ValueError: If the copy has conflicting paths.
-            OSError: If bucket versioning cannot be read.
+            OSError: If bucket versioning or the bucket of an access point
+                cannot be read.
         """
         pairing = S3PathPairing(path1, path2, recursive=recursive, maxdepth=maxdepth)
         pairs = self._copy_pairs(pairing)
         if pairs:
-            missing, versioned_buckets = self._conflict_lookups(pairing, pairs, source_params)
+            bucket_names = self._access_point_buckets(pairs, False)
+            missing, versioned_buckets = self._conflict_lookups(
+                pairing, pairs, source_params, bucket_names
+            )
             pairing.check_copy_pairs(
-                pairs, missing=missing, versioning_enabled_buckets=versioned_buckets
+                pairs,
+                missing=missing,
+                versioning_enabled_buckets=versioned_buckets,
+                bucket_names=bucket_names,
             )
         return pairs
 
@@ -3697,7 +3796,8 @@ class S3FileSystem(AbstractFileSystem):
                 if ``block_size`` or ``max_workers`` is invalid (see
                 :meth:`cp_file`) and a source is paired, which is raised
                 before anything is copied.
-            OSError: If bucket versioning cannot be read for the checks.
+            OSError: If bucket versioning or the bucket of an access point
+                (see :meth:`mv`) cannot be read for the checks.
         """
         paired = isinstance(path1, (list, tuple)) and isinstance(path2, (list, tuple))
         path1, path2 = self._batch_paths(path1, paired), self._batch_paths(path2, paired)

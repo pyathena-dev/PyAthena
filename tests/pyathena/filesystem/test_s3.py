@@ -7130,6 +7130,187 @@ class TestS3FileSystem:
         assert store == expected
         assert self._moves(fs)[1] == []
 
+    @staticmethod
+    def _serve_access_points(fs, keys, buckets, versioning=None):
+        # Serve the keys as _serve_keys() does, and HeadBucket from the BucketArn of each
+        # access point in the buckets dict, or raise the exception there.
+        store = TestS3FileSystem._serve_keys(fs, keys, versioning)
+        serve = fs.core.call.side_effect
+
+        def call(method, **kwargs):
+            if method is fs.core.client.head_bucket:
+                arn = buckets[kwargs["Bucket"]]
+                if isinstance(arn, BaseException):
+                    raise arn
+                return {"BucketArn": arn} if arn else {}
+            return serve(method, **kwargs)
+
+        fs.core.call.side_effect = call
+        return store
+
+    @pytest.mark.parametrize(
+        ("path1", "path2"),
+        [
+            ("s3://bucket/a", "s3://ap-s3alias/a"),
+            ("s3://ap-s3alias/a", "s3://bucket/a"),
+            ("s3://ap-s3alias/a", "s3://ap2-s3alias/a"),
+            ("s3://bucket/a?versionId=null", "s3://ap-s3alias/a"),
+            ("s3://bucket/a?versionId=v1", "s3://ap-s3alias/a?versionId=v1"),
+            ("s3://bucket--usw2-az1--x-s3/a", "s3://ap--usw2-az1--xa-s3/a"),
+        ],
+    )
+    def test_mv_onto_itself_through_access_point(self, path1, path2):
+        # GH-1763: the copy onto the same object was followed by its deletion.
+        fs = self._make_fs()
+        store = self._serve_access_points(
+            fs,
+            {"a"},
+            {
+                "ap-s3alias": "arn:aws:s3:::bucket",
+                "ap2-s3alias": "arn:aws:s3:::bucket",
+                "ap--usw2-az1--xa-s3": (
+                    "arn:aws:s3express:us-west-2:111122223333:bucket/bucket--usw2-az1--x-s3"
+                ),
+            },
+        )
+
+        fs.mv(path1, path2, MetadataDirective="REPLACE")
+
+        assert store == {"a"}
+        assert self._moves(fs) == ([], [])
+
+    @pytest.mark.parametrize("path2", ["s3://ap-s3alias/d", S3Path("bucket", "d")])
+    def test_mv_directory_onto_itself_in_another_form(self, path2):
+        # It was moved into itself, over the object that is there.
+        fs = self._make_fs()
+        keys = {"d/a", "d/b", "d/d/a"}
+        store = self._serve_access_points(fs, keys, {"ap-s3alias": "arn:aws:s3:::bucket"})
+
+        fs.mv("s3://bucket/d", path2, recursive=True, maxdepth=1)
+
+        assert store == keys
+        assert self._moves(fs) == ([], [])
+
+    @pytest.mark.parametrize("bucket", ["bucket", "ap-s3alias"])
+    @pytest.mark.parametrize(
+        ("path1", "key", "keys", "copied"),
+        [
+            # The string names the key "a", or the keys that match the pattern.
+            ("s3://bucket/a/", "a/", {"a"}, {"a": "a/"}),
+            ("s3://bucket/d/*", "d/*", {"d/a", "d/b"}, {"d/a": "d/*/a", "d/b": "d/*/b"}),
+        ],
+    )
+    def test_mv_string_to_literal_key_of_the_same_text(self, path1, key, keys, copied, bucket):
+        fs = self._make_fs()
+        # HeadBucket, which would raise KeyError, is not needed.
+        self._serve_access_points(fs, keys, {})
+
+        fs.mv(path1, S3Path(bucket, key))
+
+        copies, deletes = self._moves(fs)
+        assert {source["Key"]: dest for source, dest in copies} == copied
+        assert sorted(o["Key"] for objects in deletes for o in objects) == sorted(copied)
+
+    @pytest.mark.parametrize(
+        ("path1", "path2", "buckets", "copied"),
+        [
+            # No lookup, which would raise KeyError, for a single object.
+            (["s3://ap-s3alias/a"], ["s3://bucket/a"], {}, ["a"]),
+            # Another copy of the object does not conflict with its copy in place.
+            (
+                ["s3://ap-s3alias/a", "s3://bucket/a"],
+                ["s3://bucket/a", "s3://bucket/b"],
+                {"ap-s3alias": "arn:aws:s3:::bucket"},
+                ["a", "b"],
+            ),
+        ],
+    )
+    def test_copy_in_place_through_access_point(self, path1, path2, buckets, copied):
+        fs = self._make_fs()
+        self._serve_access_points(fs, {"a"}, buckets)
+
+        fs.copy(path1, path2, MetadataDirective="REPLACE")
+
+        assert [key for _, key in self._moves(fs)[0]] == copied
+
+    @pytest.mark.parametrize("method", ["mv", "copy"])
+    @pytest.mark.parametrize(
+        "path2",
+        [
+            # Onto another source, and onto the destination of another source.
+            ["s3://ap-s3alias/b", "s3://bucket/c"],
+            ["s3://ap-s3alias/z", "s3://bucket/z"],
+        ],
+    )
+    def test_conflict_through_access_point(self, method, path2):
+        fs = self._make_fs()
+        store = self._serve_access_points(fs, {"a", "b"}, {"ap-s3alias": "arn:aws:s3:::bucket"})
+
+        with pytest.raises(ValueError):  # noqa: PT011
+            getattr(fs, method)(["s3://bucket/a", "s3://bucket/b"], path2)
+        assert store == {"a", "b"}
+        assert self._moves(fs) == ([], [])
+
+    @pytest.mark.parametrize(
+        ("bucket", "error"),
+        [
+            (None, OSError),
+            ("arn:aws:s3:us-east-1:111122223333:accesspoint/ap", OSError),
+            (PermissionError("Forbidden"), PermissionError),
+        ],
+        ids=["absent", "not-a-bucket", "denied"],
+    )
+    def test_mv_access_point_of_unknown_bucket(self, bucket, error):
+        fs = self._make_fs()
+        store = self._serve_access_points(fs, {"a"}, {"ap-s3alias": bucket})
+
+        with pytest.raises(error):
+            fs.mv("s3://bucket/a", "s3://ap-s3alias/a")
+        assert store == {"a"}
+        assert self._moves(fs) == ([], [])
+
+    @pytest.mark.parametrize(
+        ("path1", "path2", "buckets"),
+        [
+            # The access point of another bucket.
+            ("s3://bucket/a", "s3://ap-s3alias/a", {"ap-s3alias": "arn:aws:s3:::other"}),
+            # No lookup, which would raise KeyError, without a shared key or an
+            # access point, or for a version, which is distinct from its key.
+            ("s3://bucket/a?versionId=v1", "s3://ap-s3alias/a", {}),
+            ("s3://bucket/a", "s3://ap-s3alias/b", {}),
+            ("s3://bucket/a", "s3://other/a", {}),
+        ],
+    )
+    def test_mv_to_another_object_through_access_point(self, path1, path2, buckets):
+        fs = self._make_fs()
+        self._serve_access_points(fs, {"a"}, buckets)
+
+        fs.mv(path1, path2)
+
+        copies, deletes = self._moves(fs)
+        assert len(copies) == 1
+        assert [[o["Key"] for o in objects] for objects in deletes] == [["a"]]
+
+    @pytest.mark.parametrize(
+        ("status", "deletes"),
+        [
+            # The version is moved onto its key, as with one name.
+            ("Enabled", [[{"Key": "a", "VersionId": "null"}]]),
+            ("Suspended", []),
+        ],
+    )
+    def test_mv_null_version_reads_versioning_of_the_bucket(self, status, deletes):
+        # An access point does not support GetBucketVersioning.
+        fs = self._make_fs()
+        self._serve_access_points(
+            fs, {"a"}, {"ap-s3alias": "arn:aws:s3:::bucket"}, versioning={"bucket": status}
+        )
+
+        fs.mv("s3://ap-s3alias/a?versionId=null", "s3://bucket/a")
+
+        assert self._moves(fs)[1] == deletes
+        assert len(self._moves(fs)[0]) == len(deletes)
+
     def test_question_mark_keys(self):
         # GH-979: keys containing "?" are keys, not version ID queries.
         fs = self._make_fs()
