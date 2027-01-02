@@ -236,9 +236,11 @@ replaced during the download fails it with `OSError`, unless the download reads 
 other than `null`, which a replacement does not change. An `IfMatch` given is sent
 instead. A
 failed download leaves the part written so far in the local file, as fsspec's
-`get_file` does. With `compression`, the object is decompressed into the destination,
-read in order through a block cache, which reads ahead of the decompressor; a block size
-that is not positive takes the filesystem's.
+`get_file` does; one that fails before its first data has been read, such as that of an
+object that the caller may not read, leaves an existing local file as it was. With
+`compression`, the object is decompressed into the destination, read in order through a
+block cache, which reads ahead of the decompressor; a block size that is not positive
+takes the filesystem's.
 
 Writes with `pipe`/`pipe_file` issue a single PutObject request for data up to the
 block size (5 MiB by default); larger data is uploaded as a parallel multipart upload

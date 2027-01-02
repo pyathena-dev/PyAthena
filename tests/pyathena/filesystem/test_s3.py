@@ -11463,6 +11463,31 @@ class TestS3FileSystem:
             "bytes=8-9": True,
         }
 
+    @pytest.mark.parametrize("compression", [None, "gzip"])
+    @pytest.mark.parametrize("max_workers", [1, 2])
+    def test_get_file_denied_read_keeps_local_file(self, tmp_path, max_workers, compression):
+        # GH-1764: an object that the caller may list but not read, whose
+        # lookup a cached listing answers, truncated the existing local file.
+        fs, _ = self._make_object_fs(b"0123456789")
+        fs.core.client.get_object.side_effect = botocore.exceptions.ClientError(
+            {
+                "Error": {"Code": "AccessDenied", "Message": "Access Denied"},
+                "ResponseMetadata": {"HTTPStatusCode": 403},
+            },
+            "GetObject",
+        )
+        lpath = tmp_path / "key"
+        lpath.write_bytes(b"existing")
+        with pytest.raises(PermissionError):
+            fs.get_file(
+                "s3://bucket/key",
+                str(lpath),
+                block_size=4,
+                max_workers=max_workers,
+                compression=compression,
+            )
+        assert lpath.read_bytes() == b"existing"
+
     def test_get_reads_batch_size_single_ranges_at_once(self, tmp_path):
         # GH-1764: the downloads of one range at a time do not wait for the
         # request pool, so batch_size alone limits them, as those of cat().
@@ -16075,7 +16100,7 @@ class TestS3File:
         outfile = io.BytesIO()
         # Closed, so that no unclosed file is left to a later collection.
         with f:
-            f._download(outfile, Callback())
+            f._download(lambda: outfile, Callback())
 
         assert outfile.getvalue() == b"aaaa"
         assert [
