@@ -199,6 +199,9 @@ napoleon_type_aliases = None
 napoleon_attr_annotations = True
 
 # Autodoc settings
+# The documentation builds do not install the spark extra.
+autodoc_mock_imports = ["grpc", "pyspark"]
+
 autodoc_default_options = {
     "members": True,
     "member-order": "bysource",

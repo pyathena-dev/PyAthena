@@ -43,13 +43,14 @@ $ pip install PyAthena
 
 Extra packages:
 
-| Package       | Install command                         | Version  |
-|---------------|-----------------------------------------|----------|
-| SQLAlchemy    | `pip install PyAthena[SQLAlchemy]`      | >=2.0.52 |
-| AioSQLAlchemy | `pip install PyAthena[AioSQLAlchemy]`   | >=2.0.52 |
-| pandas        | `pip install PyAthena[Pandas]`          | >=3.0.0  |
-| Arrow         | `pip install PyAthena[Arrow]`           | >=22.0.0 |
-| Polars        | `pip install PyAthena[Polars]`          | >=1.39.0 |
+| Package       | Install command                         | Version      |
+|---------------|-----------------------------------------|--------------|
+| SQLAlchemy    | `pip install PyAthena[SQLAlchemy]`      | >=2.0.52     |
+| AioSQLAlchemy | `pip install PyAthena[AioSQLAlchemy]`   | >=2.0.52     |
+| pandas        | `pip install PyAthena[Pandas]`          | >=3.0.0      |
+| Arrow         | `pip install PyAthena[Arrow]`           | >=22.0.0     |
+| Polars        | `pip install PyAthena[Polars]`          | >=1.39.0     |
+| PySpark       | `pip install PyAthena[Spark]`           | >=3.5.6,<3.6 |
 
 ## Usage
 

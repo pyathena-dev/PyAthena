@@ -48,6 +48,7 @@ jobs:
       AWS_ATHENA_S3_STAGING_DIR: s3://laughingman7743-pyathena/github/
       AWS_ATHENA_WORKGROUP: pyathena
       AWS_ATHENA_SPARK_WORKGROUP: pyathena-spark
+      AWS_ATHENA_SPARK35_WORKGROUP: pyathena-spark35
       AWS_ATHENA_MANAGED_WORKGROUP: pyathena-managed
       # Athena DuckDB workgroups.
       AWS_ATHENA_DUCKDB_WORKGROUP: pyathena-duckdb

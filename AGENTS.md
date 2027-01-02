@@ -75,6 +75,9 @@ AWS_ATHENA_WORKGROUP=<workgroup>
 AWS_ATHENA_SPARK_WORKGROUP=<spark-workgroup>
 ```
 
+The test of `SparkConnectSession` on AWS uses `AWS_ATHENA_SPARK35_WORKGROUP` (Apache Spark version 3.5) and skips without it.
+Its offline tests need the `spark` extra (`uv sync --group dev --extra spark`) and skip without it.
+
 Tests on Athena DuckDB use `AWS_ATHENA_DUCKDB_WORKGROUP` (managed query results) and `AWS_ATHENA_DUCKDB_S3_WORKGROUP` (an S3 output location); each test skips without the one it needs, but `just test sqla-duckdb` and the tox environments `py*-sqla_duckdb` require the first.
 
 In a git worktree, run `just worktree-env` once to link the main checkout's
@@ -134,7 +137,7 @@ All cursor types must implement: `execute()`, `fetchone()`, `fetchmany()`, `fetc
 
 ### Cursor Module Pattern
 
-The default cursors are `cursor.py` and `async_cursor.py` directly under `pyathena/`. Each other cursor type has its own subpackage: `pandas/`, `arrow/`, `polars/`, and `s3fs/` share a structure of `cursor.py`, `async_cursor.py`, `converter.py`, and `result_set.py`, and `spark/` has `cursor.py`, `async_cursor.py`, and `common.py`. The asyncio cursors live under `aio/`: the default one in `aio/cursor.py`, and each other type in `aio/<type>/cursor.py`. When adding features, consider impact on all cursor types.
+The default cursors are `cursor.py` and `async_cursor.py` directly under `pyathena/`. Each other cursor type has its own subpackage: `pandas/`, `arrow/`, `polars/`, and `s3fs/` share a structure of `cursor.py`, `async_cursor.py`, `converter.py`, and `result_set.py`, and `spark/` has `cursor.py`, `async_cursor.py`, `common.py`, and `session.py`, which is not a cursor. The asyncio cursors live under `aio/`: the default one in `aio/cursor.py`, and each other type in `aio/<type>/cursor.py`. When adding features, consider impact on all cursor types.
 
 ### Filesystem (fsspec) Compatibility
 

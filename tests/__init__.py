@@ -29,6 +29,9 @@ class Env:
         assert self.spark_work_group, (
             "Required environment variable `AWS_ATHENA_SPARK_WORKGROUP` not found."
         )
+        # Athena for Apache Spark version 3.5 workgroup; the test of
+        # SparkConnectSession that uses AWS skips when it is unset.
+        self.spark35_work_group = os.getenv("AWS_ATHENA_SPARK35_WORKGROUP")
         self.default_work_group = os.getenv("AWS_ATHENA_DEFAULT_WORKGROUP", "primary")
         self.managed_work_group = os.getenv("AWS_ATHENA_MANAGED_WORKGROUP")
         # Athena DuckDB workgroups, with managed query results and with an S3

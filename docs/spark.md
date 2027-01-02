@@ -20,9 +20,86 @@ After that date, these workgroups can no longer run sessions or calculations, an
 
 The cursors do not work with Apache Spark version 3.5 workgroups, which do not support the Athena Calculation APIs.
 A calculation started in such a workgroup can fail with the message `Not authorized to make this request.`, which does not name the engine version.
-PyAthena does not provide an API for Apache Spark version 3.5 yet; [issue #1301](https://github.com/pyathena-dev/PyAthena/issues/1301) tracks it.
+Use {ref}`SparkConnectSession <spark-connect-session>` with Apache Spark version 3.5 workgroups.
 
 To move your workgroups and code to Apache Spark version 3.5, see [Migrating to Amazon Athena Apache Spark version 3.5](https://docs.aws.amazon.com/athena/latest/ug/notebooks-spark-migration-v3-to-v35.html) in the Athena documentation.
+
+(spark-connect-session)=
+
+## SparkConnectSession
+
+SparkConnectSession runs Spark code in an Athena workgroup that uses Apache Spark version 3.5.
+It starts an Athena session and connects a PySpark `SparkSession` to it over [Spark Connect](https://docs.aws.amazon.com/athena/latest/ug/notebooks-spark-connect.html).
+It is not a cursor and does not follow the [DB API 2.0 (PEP 249)](https://www.python.org/dev/peps/pep-0249/).
+
+Install the `spark` extra, which includes PySpark 3.5:
+
+```bash
+pip install PyAthena[Spark]
+```
+
+```python
+from pyathena import connect
+from pyathena.spark.session import SparkConnectSession
+
+conn = connect(region_name="us-west-2",
+               work_group="YOUR_SPARK_35_WORKGROUP")
+with SparkConnectSession(conn) as session:
+    spark = session.spark
+    spark.sql("SELECT * FROM your_database.your_table LIMIT 10").show()
+    df = spark.range(10).toPandas()
+```
+
+The code runs in your Python process, and PySpark sends its DataFrame and SQL operations to Athena.
+Spark Connect has no `SparkContext`, RDDs, broadcast variables, or access to the JVM.
+Python UDFs run on the server with Python 3.11, and PySpark rejects them from another minor version of Python.
+
+### Sessions
+
+Creating a SparkConnectSession starts a new Athena session and waits until it is ready.
+The `close` method, which the `with` block calls, disconnects and terminates that session.
+If the creation fails or a `KeyboardInterrupt` interrupts it, the session that it started is terminated on a best-effort basis before the error propagates.
+If terminating the session fails, the `close` method raises `OperationalError`, and calling it again retries the termination.
+
+To use an existing session, specify its ID with `session_id`.
+The `close` method disconnects from such a session and leaves it running.
+
+```python
+with SparkConnectSession(conn, session_id="YOUR_SESSION_ID") as session:
+    ...
+```
+
+Each SparkConnectSession has its own PySpark session, also when several of them use one Athena session.
+
+SparkConnectSession renews the authentication token of the connection when it sends a request and the token is about to expire or has expired, also during an operation that runs longer than the token is valid.
+
+### Engine configuration
+
+The `engine_configuration` argument is the [EngineConfiguration](https://docs.aws.amazon.com/athena/latest/APIReference/API_EngineConfiguration.html) of the `StartSession` API and is sent unchanged.
+Apache Spark version 3.5 takes Spark properties in `Classifications`, and does not accept the DPU sizes and `SparkProperties` that the cursors use.
+
+The number of executors, and with it the cost of a session, is limited by `spark.dynamicAllocation.maxExecutors`, whose default is 59:
+
+```python
+with SparkConnectSession(conn,
+                         session_idle_timeout_minutes=10,
+                         engine_configuration={
+                             "Classifications": [
+                                 {
+                                     "Name": "spark-defaults",
+                                     "Properties": {
+                                         "spark.dynamicAllocation.maxExecutors": "4",
+                                     },
+                                 },
+                             ],
+                         }) as session:
+    ...
+```
+
+### Limitations
+
+- Creating a SparkConnectSession sets the `SPARK_CONNECT_MODE_ENABLED` environment variable, as PySpark does for remote sessions. PySpark then does not create a `SparkContext` in the same process.
+- There is no asynchronous variant, because the Spark Connect client of PySpark is synchronous.
 
 (spark-cursor)=
 
