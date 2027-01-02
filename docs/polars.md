@@ -22,7 +22,7 @@ A query whose rows are read from `GetQueryResultStream` raises `ProgrammingError
 Column types for a CSV result are given as `schema_overrides`, which replaces PyAthena's column types.
 Polars' deprecated alias `dtypes` is not supported: a CSV result read with it fails with an error.
 `pl.read_csv()` reads the CSV result with PyArrow when `use_pyarrow=True` is given with `schema_overrides=None`, which replaces PyAthena's column types, and Polars' other conditions for it hold.
-That read raises an error or returns wrong values when a quoted value containing a newline crosses one of PyArrow's read blocks.
+With Polars versions before 2.2.0, that read raises an error or returns wrong values when a quoted value containing a newline crosses one of PyArrow's read blocks.
 The default Polars CSV reader reads such values.
 
 You can use the PolarsCursor by specifying the `cursor_class`
