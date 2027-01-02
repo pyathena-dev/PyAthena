@@ -45,13 +45,15 @@ Verify each finding of a self-review or an independent review against the code, 
 A finding is valid when it shows one of these:
 
 - Data that supported use loses, corrupts, or writes to or deletes from the wrong place, however rare the case.
-- A wrong result or failure that ordinary use of a supported feature reaches.
+- A wrong result, failure, resource leak, or clear slowdown that ordinary use of a supported feature reaches.
+- Credentials or other private data that the change exposes.
 - A false or obsolete statement in the documentation, docstrings, comments, commit messages, or PR description.
 - A behavior that the PR adds, changes, or restores and that no test protects, where [Choose what to test](../../../docs/testing.md#choose-what-to-test) calls for one.
-- A requirement of this workflow that the PR does not meet, such as a missing or unexpected difference in the [differential check](#check-shared-behavior-differentially).
+- A requirement of this workflow or a rule in `AGENTS.md` that the PR does not meet, such as a missing or unexpected difference in the [differential check](#check-shared-behavior-differentially).
 
 Reject any other finding, such as one that the code disproves, that needs unsupported use, or that only contrived input reaches without harm to data.
 Record the reason in the review record; do not repair it or open an issue for it.
+An optional simplification is not a defect: apply it within the scope of the PR or leave it, and it does not keep the review open.
 The number of review passes is not fixed: review is complete when a pass returns no valid finding, even if it returns findings that are rejected.
 
 ## Resolve found defects
