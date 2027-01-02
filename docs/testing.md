@@ -208,6 +208,13 @@ just test emulator
 ```
 
 The recipe removes the AWS settings as `just test offline` does, and [scripts/aws-emulator.sh](https://github.com/pyathena-dev/PyAthena/blob/master/scripts/aws-emulator.sh) then builds an image of a pinned release, starts the emulator with telemetry off, runs the tests with the access key that the emulator generates, and removes the container.
+[scripts/aws-emulator.Dockerfile](https://github.com/pyathena-dev/PyAthena/blob/master/scripts/aws-emulator.Dockerfile) pins the release.
+To try another one, give its version and the SHA-256 of its RPM package for your architecture:
+
+```bash
+EMULATOR_VERSION=<version> EMULATOR_SHA256=<sha256> just test emulator
+```
+
 boto3 reaches only the emulator: `AWS_ENDPOINT_URL` names it, and the proxy settings send the requests to any other host to a name that does not resolve.
 
 Some tests differ from a run on AWS:
@@ -373,7 +380,7 @@ The Release workflow runs the same suites on every supported Python version for 
 If they fail, nothing is published, and the documentation leaves out the tag because it only lists tags with a GitHub release; delete the tag, fix the failure, and push the tag again.
 
 The AWS Emulator workflow runs `just test emulator` on the newest supported Python version, without AWS credentials, for pull requests that change related files, including Drafts and external forks.
-The related files are `pyathena/filesystem/`, its tests, the Python modules directly under `pyathena/`, `tests/`, and `tests/pyathena/`, `tests/resources/`, `pyproject.toml`, `uv.lock`, `justfile`, `scripts/aws-emulator.sh`, and the workflow itself.
+The related files are `pyathena/filesystem/`, its tests, the Python modules directly under `pyathena/`, `tests/`, and `tests/pyathena/`, `tests/resources/`, `pyproject.toml`, `uv.lock`, `justfile`, `scripts/aws-emulator.sh` and its Dockerfile, and the workflow itself.
 It also runs when such a change reaches `master`, which keeps the image of the emulator in the cache that pull requests read.
 The AWS suites and the Release workflow do not wait for it.
 
