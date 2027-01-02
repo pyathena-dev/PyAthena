@@ -97,8 +97,8 @@ def run_locations(resources: dict[str, str], run_id: str) -> dict[str, str]:
 def duckdb_results(resources: dict[str, str]) -> str:
     """Return the output location of the stack's Athena DuckDB workgroup with S3 results.
 
-    Athena DuckDB accepts no output location per query, so the results of every
-    run are directly below this prefix.
+    The queries on Athena DuckDB name no output location of their own, so the
+    results of every run are directly below this prefix.
 
     Args:
         resources: Stack resources from :func:`stack_resources`.

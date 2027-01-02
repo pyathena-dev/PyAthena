@@ -516,15 +516,16 @@ class BaseCursor(metaclass=ABCMeta):
 
         The execution context names the catalog only when it is not
         ``AwsDataCatalog`` (case-insensitive), the catalog that Athena uses when
-        the context names none. On an engine that rejects a
-        ``ResultConfiguration``, such as Athena DuckDB, the connection's result
-        location is left out; the results then go where the workgroup sends
-        them, encrypted as the workgroup's managed results are.
+        the context names none. The result location of the connection or cursor
+        is left out on an engine whose profile does not have
+        ``accepts_result_configuration``, such as Athena DuckDB. A location given
+        for the query and the encryption options are sent on every engine.
 
         Args:
             query: The query string.
             work_group: The work group, or None for the cursor's.
-            s3_staging_dir: The output location, or None for the cursor's.
+            s3_staging_dir: The output location, or None for the cursor's, where
+                the engine's profile has it sent.
             result_reuse_enable: Whether Athena may reuse a previous result, or
                 None for the cursor's setting.
             result_reuse_minutes: The maximum age of a reused result, or None
@@ -538,27 +539,24 @@ class BaseCursor(metaclass=ABCMeta):
         Raises:
             NotSupportedError: If ``execution_parameters`` are given for an engine
                 whose profile does not accept them.
-            ProgrammingError: If ``s3_staging_dir`` is given, or the cursor sets an
-                encryption option, for an engine that rejects a
-                ``ResultConfiguration``. The encryption is not dropped silently.
+            ProgrammingError: If the cursor has a ``kms_key`` without an
+                ``encryption_option`` and the engine's profile does not have
+                ``accepts_result_configuration``. The key is not dropped silently.
         """
         if execution_parameters and not engine.accepts_execution_parameters:
             raise NotSupportedError(
                 f"{engine.name} does not support execution parameters (paramstyle "
                 "'qmark'); use the default 'pyformat' paramstyle."
             )
-        if not engine.accepts_result_configuration:
-            if s3_staging_dir:
-                raise ProgrammingError(
-                    f"{engine.name} does not accept a result location for a query; "
-                    "it writes the results where the workgroup sends them."
-                )
-            if self._encryption_option or self._kms_key:
-                raise ProgrammingError(
-                    f"{engine.name} does not accept the encryption of a query's results; "
-                    "the workgroup's managed query results are encrypted. Remove "
-                    "encryption_option and kms_key, or set the encryption on the workgroup."
-                )
+        if (
+            self._kms_key
+            and not self._encryption_option
+            and not engine.accepts_result_configuration
+        ):
+            raise ProgrammingError(
+                "kms_key requires an encryption_option, such as 'SSE_KMS'; Athena accepts no "
+                "key without one."
+            )
         request: dict[str, Any] = {
             "QueryString": query,
             "QueryExecutionContext": {},
@@ -568,10 +566,11 @@ class BaseCursor(metaclass=ABCMeta):
         if (self._catalog_name or _DEFAULT_CATALOG).lower() != _DEFAULT_CATALOG:
             request["QueryExecutionContext"].update({"Catalog": self._catalog_name})
         result_configuration: dict[str, Any] = {}
-        if self._s3_staging_dir or s3_staging_dir:
-            result_configuration["OutputLocation"] = (
-                s3_staging_dir if s3_staging_dir else self._s3_staging_dir
-            )
+        output_location = s3_staging_dir
+        if not output_location and engine.accepts_result_configuration:
+            output_location = self._s3_staging_dir
+        if output_location:
+            result_configuration["OutputLocation"] = output_location
         if self._work_group or work_group:
             request.update({"WorkGroup": work_group if work_group else self._work_group})
         if self._encryption_option:
@@ -581,7 +580,7 @@ class BaseCursor(metaclass=ABCMeta):
             if self._kms_key:
                 enc_conf.update({"KmsKey": self._kms_key})
             result_configuration["EncryptionConfiguration"] = enc_conf
-        if result_configuration and engine.accepts_result_configuration:
+        if result_configuration:
             request["ResultConfiguration"] = result_configuration
         if self._result_reuse_enable or result_reuse_enable:
             reuse_conf = {
@@ -1660,8 +1659,8 @@ class BaseCursor(metaclass=ABCMeta):
             KeyboardInterrupt: If interrupted while starting the query; see
                 ``_start_execution()``.
             ProgrammingError: If the query is empty, the result fetcher cannot
-                serve the query, the engine rejects a request option, or the
-                formatter rejects the query or its parameters. Other exceptions
+                serve the query, the formatter rejects the query or its parameters,
+                or as ``_build_start_query_execution_request()`` describes. Other exceptions
                 of the formatter, such as ``KeyError`` for a missing parameter,
                 propagate.
             NotSupportedError: If the engine does not support the unload option
@@ -1695,8 +1694,7 @@ class BaseCursor(metaclass=ABCMeta):
             The request parameters.
 
         Raises:
-            ProgrammingError: If the engine rejects a request option; see
-                ``_build_start_query_execution_request()``.
+            ProgrammingError: See ``_build_start_query_execution_request()``.
             NotSupportedError: If the engine has no execution parameters.
         """
         _logger.debug(query)
@@ -1736,7 +1734,7 @@ class BaseCursor(metaclass=ABCMeta):
         Raises:
             KeyboardInterrupt: If interrupted while starting the query; see
                 ``_start_execution()``.
-            ProgrammingError: If the engine rejects a request option.
+            ProgrammingError: See ``_build_start_query_execution_request()``.
             NotSupportedError: If the engine has no execution parameters.
             DatabaseError: If the ``StartQueryExecution`` request fails.
         """

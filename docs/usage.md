@@ -115,7 +115,7 @@ cursor.execute("SELECT * FROM one_row")
 print(cursor.fetchall())
 ```
 
-On an Athena engine version 3 workgroup, if the ``AWS_ATHENA_S3_STAGING_DIR`` environment variable is set, pass ``s3_staging_dir=""``
+For queries on Athena engine version 3, if the ``AWS_ATHENA_S3_STAGING_DIR`` environment variable is set, pass ``s3_staging_dir=""``
 to explicitly disable the fallback. Otherwise the API will reject the request because
 ``ResultConfiguration`` and ``ManagedQueryResultsConfiguration`` cannot be set together.
 On Athena DuckDB, PyAthena leaves the result location of the connection and the cursor out of the request ({ref}`duckdb-results`).
@@ -541,7 +541,7 @@ Queries on Athena DuckDB are reused by the same rule.
 The cache is not used for a `qmark` query with parameters.
 With `unload=True` on the pandas, Arrow, and Polars cursors, a query that is wrapped in `UNLOAD` is never reused.
 
-The S3 staging directory is not checked, so it's possible that the location of the results is not in your provided `s3_staging_dir`.
+The S3 staging directory and the encryption settings are not checked, so it's possible that the results are not in your provided `s3_staging_dir`, or not encrypted with your `encryption_option` and `kms_key`.
 
 ## Federated passthrough queries
 

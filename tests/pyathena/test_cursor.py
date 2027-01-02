@@ -2436,6 +2436,16 @@ class TestCursorAthenaDuckDB:
             assert cursor.output_location.startswith(base.rstrip("/") + "/")
             assert len(cursor.fetchall()) == 1
 
+    @requires_duckdb_s3
+    def test_execute_with_result_configuration(self):
+        """GH-1751: The location and encryption of the request apply to the results."""
+        location = f"{ENV.s3_staging_dir}test_duckdb_result_configuration/"
+        with _duckdb_cursor(ENV.duckdb_s3_work_group, encryption_option="SSE_S3") as cursor:
+            cursor.execute("SELECT 1 AS a", s3_staging_dir=location)
+            assert cursor.output_location == f"{location}{cursor.query_id}.csv"
+            assert cursor.encryption_option == "SSE_S3"
+            assert cursor.fetchall() == [(1,)]
+
     @pytest.mark.parametrize(
         "work_group",
         [
@@ -2514,9 +2524,10 @@ class TestCursorAthenaDuckDB:
 
     @requires_duckdb
     def test_execute_result_location_rejected(self):
+        """GH-1751: Athena rejects a location where the results are managed."""
         with (
             _duckdb_cursor(ENV.duckdb_work_group) as cursor,
-            pytest.raises(ProgrammingError, match="result location"),
+            pytest.raises(DatabaseError, match="cannot be set together"),
         ):
             cursor.execute("SELECT 1", s3_staging_dir=ENV.s3_staging_dir)
         assert cursor.query_id is None

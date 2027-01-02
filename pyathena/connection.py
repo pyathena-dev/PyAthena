@@ -124,10 +124,10 @@ class Connection(Generic[ConnectionCursor]):
 
     Note:
         Either s3_staging_dir or work_group must be specified. If using a
-        workgroup, it must have a result location configured unless
-        s3_staging_dir is also provided. For workgroups with managed query
-        result storage, pass ``s3_staging_dir=""`` to skip the environment
-        variable fallback.
+        workgroup, it must have a result location or managed query result
+        storage configured unless s3_staging_dir is also provided. For workgroups with managed query
+        result storage on Athena engine version 3, pass ``s3_staging_dir=""``
+        to skip the environment variable fallback.
     """
 
     _ENV_S3_STAGING_DIR: str = "AWS_ATHENA_S3_STAGING_DIR"
@@ -279,12 +279,13 @@ class Connection(Generic[ConnectionCursor]):
 
         Args:
             s3_staging_dir: S3 location to store query results. Required if not
-                using workgroups or if workgroup doesn't have result location.
+                using workgroups or if the workgroup has neither a result location
+                nor managed query result storage.
                 None uses the ``AWS_ATHENA_S3_STAGING_DIR`` environment variable.
                 Pass an empty string to explicitly disable S3 staging and skip
                 the ``AWS_ATHENA_S3_STAGING_DIR`` environment variable fallback.
-                This is required when connecting to a workgroup with managed
-                query result storage enabled.
+                This is required for a workgroup with managed query result
+                storage on Athena engine version 3 when that variable is set.
             region_name: AWS region name. Uses default region if not specified.
             schema_name: Default database/schema name. Defaults to "default".
             catalog_name: Data catalog name. Defaults to "awsdatacatalog". A
@@ -381,10 +382,10 @@ class Connection(Generic[ConnectionCursor]):
             checked only when the corresponding argument is omitted or None.
             An explicit empty string disables that fallback and becomes None.
 
-            When using a workgroup with managed query result storage, pass
-            ``s3_staging_dir=""`` to prevent the environment variable fallback
-            from sending a ``ResultConfiguration`` that conflicts with
-            ``ManagedQueryResultsConfiguration``.
+            When using a workgroup with managed query result storage on Athena
+            engine version 3, pass ``s3_staging_dir=""`` to prevent the
+            environment variable fallback from sending a ``ResultConfiguration``
+            that conflicts with ``ManagedQueryResultsConfiguration``.
         """
         self._kwargs = {
             **kwargs,
