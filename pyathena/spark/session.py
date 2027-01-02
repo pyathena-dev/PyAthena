@@ -378,7 +378,16 @@ class _AuthTokenPlugin(grpc.AuthMetadataPlugin):
 
 
 class _AthenaChannelBuilder(ChannelBuilder):  # type: ignore[misc, unused-ignore]
-    """Builds the gRPC channel to the endpoint of an Athena session."""
+    """Builds the gRPC channel to the endpoint of an Athena session.
+
+    Attributes:
+        IDLE_TIMEOUT: How long a connection without requests is kept. The network can
+            drop an idle connection without notice, and a request sent on it then
+            waits for the TCP timeout, about 16 minutes on Linux. AWS Network Load
+            Balancers and NAT gateways drop one after 350 seconds by default.
+    """
+
+    IDLE_TIMEOUT = timedelta(minutes=4)
 
     def __init__(self, endpoint_url: str, auth_plugin: grpc.AuthMetadataPlugin) -> None:
         """Initialize the builder.
@@ -388,7 +397,12 @@ class _AthenaChannelBuilder(ChannelBuilder):  # type: ignore[misc, unused-ignore
             auth_plugin: Authenticates each request.
         """
         url = urlsplit(endpoint_url)
-        super().__init__(f"sc://{url.hostname}:{url.port or 443}/;use_ssl=true")
+        super().__init__(
+            f"sc://{url.hostname}:{url.port or 443}/;use_ssl=true",
+            channelOptions=[
+                ("grpc.client_idle_timeout_ms", self.IDLE_TIMEOUT // timedelta(milliseconds=1))
+            ],
+        )
         self._auth_plugin = auth_plugin
 
     @override  # type: ignore[misc, unused-ignore]

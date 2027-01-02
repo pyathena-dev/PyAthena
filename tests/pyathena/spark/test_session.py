@@ -28,7 +28,7 @@ import pyspark.sql.connect.proto as pb2
 import pyspark.sql.connect.proto.base_pb2_grpc as pb2_grpc
 from pyspark.sql import functions as F  # noqa: N812
 
-from pyathena.spark.session import SparkConnectSession
+from pyathena.spark.session import SparkConnectSession, _AthenaChannelBuilder
 
 
 def _error(operation, code="InvalidRequestException"):
@@ -70,10 +70,12 @@ def server(monkeypatch):
     local = grpc.LocalConnectionType.UDS
     secure_channel = grpc.secure_channel
     targets = []
+    channels = []
 
     def connect_locally(target, credentials, options=None):
         targets.append(target)
-        return secure_channel(address, credentials, options)
+        channels.append(secure_channel(address, credentials, options))
+        return channels[-1]
 
     monkeypatch.setattr(grpc, "secure_channel", connect_locally)
     monkeypatch.setattr(
@@ -85,6 +87,7 @@ def server(monkeypatch):
 
     servicer = _SparkConnectServer()
     servicer.targets = targets
+    servicer.channels = channels
     grpc_server = grpc.server(futures.ThreadPoolExecutor(2))
     pb2_grpc.add_SparkConnectServiceServicer_to_server(servicer, grpc_server)
     grpc_server.add_secure_port(address, grpc.local_server_credentials(local))
@@ -271,6 +274,23 @@ class TestSparkConnectSession:
             _ = session.spark.version
             _ = session.spark.version
         assert server.tokens == ["first", "second"]
+
+    def test_unused_connection_is_closed(self, connection, server, monkeypatch):
+        """A request after a pause opens a new connection, as the network may drop the old one."""
+        monkeypatch.setattr(_AthenaChannelBuilder, "IDLE_TIMEOUT", timedelta(seconds=1))
+        idle = threading.Event()
+        states = []
+
+        def on_state(state):
+            states.append(state)
+            if state is grpc.ChannelConnectivity.IDLE and grpc.ChannelConnectivity.READY in states:
+                idle.set()
+
+        with SparkConnectSession(connection) as session:
+            server.channels[0].subscribe(on_state)
+            _ = session.spark.version
+            assert idle.wait(10)
+            assert session.spark.version == "3.5.6-amzn-1"
 
     @pytest.mark.skipif(not ENV.spark35_work_group, reason="No spark35_work_group configured")
     def test_athena(self, aws_test_schema, monkeypatch):
