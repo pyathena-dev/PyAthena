@@ -7131,10 +7131,10 @@ class TestS3FileSystem:
         assert self._moves(fs)[1] == []
 
     @staticmethod
-    def _serve_access_points(fs, keys, buckets):
+    def _serve_access_points(fs, keys, buckets, versioning=None):
         # Serve the keys as _serve_keys() does, and HeadBucket from the BucketArn of each
         # access point in the buckets dict, or raise the exception there.
-        store = TestS3FileSystem._serve_keys(fs, keys)
+        store = TestS3FileSystem._serve_keys(fs, keys, versioning)
         serve = fs.core.call.side_effect
 
         def call(method, **kwargs):
@@ -7291,18 +7291,25 @@ class TestS3FileSystem:
         assert len(copies) == 1
         assert [[o["Key"] for o in objects] for objects in deletes] == [["a"]]
 
-    def test_mv_null_version_reads_versioning_of_the_bucket(self):
+    @pytest.mark.parametrize(
+        ("status", "deletes"),
+        [
+            # The version is moved onto its key, as with one name.
+            ("Enabled", [[{"Key": "a", "VersionId": "null"}]]),
+            ("Suspended", []),
+        ],
+    )
+    def test_mv_null_version_reads_versioning_of_the_bucket(self, status, deletes):
         # An access point does not support GetBucketVersioning.
         fs = self._make_fs()
-        self._serve_access_points(fs, {"a"}, {"ap-s3alias": "arn:aws:s3:::bucket"})
+        self._serve_access_points(
+            fs, {"a"}, {"ap-s3alias": "arn:aws:s3:::bucket"}, versioning={"bucket": status}
+        )
 
         fs.mv("s3://ap-s3alias/a?versionId=null", "s3://bucket/a")
 
-        assert [
-            c.kwargs
-            for c in fs.core.call.call_args_list
-            if c.args[0] is fs.core.client.get_bucket_versioning
-        ] == [{"Bucket": "bucket"}]
+        assert self._moves(fs)[1] == deletes
+        assert len(self._moves(fs)[0]) == len(deletes)
 
     def test_question_mark_keys(self):
         # GH-979: keys containing "?" are keys, not version ID queries.
