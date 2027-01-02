@@ -15,6 +15,7 @@ from __future__ import annotations
 import contextlib
 import logging
 import os
+import threading
 import time
 import uuid
 from collections.abc import Callable
@@ -338,6 +339,7 @@ class _AuthTokenPlugin(grpc.AuthMetadataPlugin):
         """
         self._endpoint = endpoint
         self._get_session_endpoint = get_session_endpoint
+        self._renewal_lock = threading.Lock()
 
     def __call__(
         self, context: grpc.AuthMetadataContext, callback: grpc.AuthMetadataPluginCallback
@@ -348,16 +350,31 @@ class _AuthTokenPlugin(grpc.AuthMetadataPlugin):
             context: The request to authenticate.
             callback: Receives the metadata.
         """
-        # gRPC calls this from its own threads. Concurrent renewals are harmless,
-        # because a new token does not invalidate the earlier ones.
-        expiration = self._endpoint["AuthTokenExpirationTime"]
-        if expiration - datetime.now(UTC) < self.RENEWAL_MARGIN:
-            # After a failure, which is logged, the current token is sent: it may still
-            # be valid, and the endpoint rejects it otherwise. PySpark would retry an
-            # error raised here for minutes.
-            with contextlib.suppress(OperationalError):
-                self._endpoint = self._get_session_endpoint()
+        # gRPC calls this on a thread of its own for each request, and PySpark sends
+        # several requests at once. One of them renews the token; the others send the
+        # current one, and wait for the renewal only if it has expired.
+        remaining = self._remaining()
+        if remaining < self.RENEWAL_MARGIN and self._renewal_lock.acquire(
+            blocking=remaining <= timedelta(0)
+        ):
+            try:
+                if self._remaining() < self.RENEWAL_MARGIN:
+                    self._endpoint = self._get_session_endpoint()
+            except OperationalError:
+                # Already logged. The current token may still be valid, and the endpoint
+                # rejects it otherwise. PySpark would retry an error raised here for minutes.
+                pass
+            finally:
+                self._renewal_lock.release()
         callback(((self.HEADER, self._endpoint["AuthToken"]),), None)
+
+    def _remaining(self) -> timedelta:
+        """Return how long the current token is still valid.
+
+        Returns:
+            The time until its expiration, negative after it.
+        """
+        return cast(datetime, self._endpoint["AuthTokenExpirationTime"]) - datetime.now(UTC)
 
 
 class _AthenaChannelBuilder(ChannelBuilder):  # type: ignore[misc, unused-ignore]

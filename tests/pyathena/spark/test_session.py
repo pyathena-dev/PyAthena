@@ -6,6 +6,9 @@
 # SPDX-License-Identifier: MIT
 
 import contextlib
+import tempfile
+import threading
+import time
 from concurrent import futures
 from datetime import UTC, datetime, timedelta
 from unittest.mock import MagicMock
@@ -55,13 +58,15 @@ class _SparkConnectServer(pb2_grpc.SparkConnectServiceServicer):
 
 
 @pytest.fixture
-def server(tmp_path, monkeypatch):
+def server(monkeypatch):
     """A Spark Connect server in this process, which every channel connects to.
 
     The channels use a Unix socket with local credentials instead of TLS, and keep
     the call credentials of the code under test.
     """
-    address = f"unix:{tmp_path}/s"
+    # pytest's temporary paths can exceed the length limit of a socket path on macOS.
+    directory = tempfile.TemporaryDirectory(dir="/tmp")
+    address = f"unix:{directory.name}/s"
     local = grpc.LocalConnectionType.UDS
     secure_channel = grpc.secure_channel
     targets = []
@@ -86,6 +91,7 @@ def server(tmp_path, monkeypatch):
     grpc_server.start()
     yield servicer
     grpc_server.stop(None).wait()
+    directory.cleanup()
 
 
 @pytest.fixture
@@ -192,7 +198,8 @@ class TestSparkConnectSession:
         client.terminate_session.side_effect = _error("TerminateSession")
         with pytest.raises(expected) as e:
             SparkConnectSession(connection, session_id=session_id)
-        assert "TerminateSession" not in str(e.value)
+        operation = getattr(e.value.__cause__, "operation_name", None)
+        assert operation != "TerminateSession"
         assert client.terminate_session.call_count == (0 if session_id else 1)
 
     def test_failed_termination_can_be_retried(self, connection, server):
@@ -215,6 +222,42 @@ class TestSparkConnectSession:
             _ = session.spark.version
             _ = session.spark.version
         assert server.tokens == ["second", "second"]
+
+    def test_requests_during_a_renewal_send_the_current_token(self, connection, server):
+        renewing = threading.Event()
+        renew = threading.Event()
+
+        def renewal():
+            renewing.set()
+            assert renew.wait(10)
+            return _endpoint("second", timedelta(minutes=29))
+
+        endpoints = iter([lambda: _endpoint("first", timedelta(minutes=1)), renewal])
+        connection.client.get_session_endpoint.side_effect = lambda **_: next(endpoints)()
+        with SparkConnectSession(connection) as session, futures.ThreadPoolExecutor(1) as pool:
+            renewing_request = pool.submit(lambda: session.spark.version)
+            try:
+                assert renewing.wait(10)
+                _ = session.spark.version
+            finally:
+                renew.set()
+            renewing_request.result(10)
+        assert server.tokens == ["first", "second"]
+
+    def test_expired_token_is_renewed_once(self, connection, server):
+        def renewal():
+            time.sleep(0.3)  # The other requests arrive during the renewal.
+            return _endpoint("second", timedelta(minutes=29))
+
+        get_session_endpoint = connection.client.get_session_endpoint
+        endpoints = iter([lambda: _endpoint("first", timedelta(0)), renewal])
+        get_session_endpoint.side_effect = lambda **_: next(endpoints)()
+        with SparkConnectSession(connection) as session, futures.ThreadPoolExecutor(4) as pool:
+            requests = [pool.submit(lambda: session.spark.version) for _ in range(4)]
+            for request in requests:
+                request.result(10)
+        assert server.tokens == ["second"] * 4
+        assert get_session_endpoint.call_count == 2
 
     def test_failed_renewal_keeps_the_token(self, connection, server):
         client = connection.client
