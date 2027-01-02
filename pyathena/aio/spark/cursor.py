@@ -84,7 +84,8 @@ class AioSparkCursor(SparkBaseCursor, WithCalculationExecution):
             OperationalError: If the supplied session does not exist, or the
                 session cannot be started or does not become idle.
         """
-        # The warning of __init__ is attributed to the thread, where Python hides it.
+        # The warning that __init__ issues too is attributed to the thread that builds the
+        # cursor, and Python's default filters hide it there.
         warn_deprecated(SPARK_CURSOR_DEPRECATION)
         return await create_in_thread(
             functools.partial(connection.cursor, cls, **kwargs),

@@ -148,7 +148,7 @@ The arguments and methods of the cursors correspond to these of SparkConnectSess
 | `notebook_version` | None |
 | `terminate_session_on_close` | None; `close()` terminates only a session that it started |
 | `execute()` | PySpark operations on `session.spark` |
-| `get_std_out()` and `get_std_error()` | None; the output appears in your program, and PySpark raises errors as exceptions |
+| `get_std_out()` and `get_std_error()` | None; `show()` and `print()` in your code write to the output of your program, and PySpark raises errors as exceptions |
 | `execute()` of AsyncSparkCursor and AioSparkCursor | None; run the code that uses SparkConnectSession in a thread, for example with `asyncio.to_thread()` |
 
 (spark-cursor)=
