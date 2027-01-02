@@ -708,7 +708,7 @@ Whether a table can store a type is left to Athena.
 ### CREATE TABLE AS on Athena DuckDB
 
 On Athena DuckDB, the [`awsathena_properties`](#create-table-as) option takes the property names of its [CREATE TABLE](https://docs.aws.amazon.com/athena/latest/ug/duckdb-statement-create-table.html) statement.
-`type` and `location` are required there, and PyAthena adds neither:
+Athena DuckDB requires `type` and, except in an S3 Tables catalog, `location`; PyAthena adds neither:
 
 ```python
 ctas = CreateTableAs(
