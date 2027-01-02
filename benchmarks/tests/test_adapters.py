@@ -44,7 +44,8 @@ from pyathena.s3fs.cursor import S3FSCursor
 
 
 class Rows:
-    def __init__(self):
+    def __init__(self, result_fetcher="GetQueryResults"):
+        self._result_fetcher = result_fetcher
         self.remaining = 5
         self.closed = False
 
@@ -455,6 +456,7 @@ class TestAdapter:
         result = await run_adapter(adapter, "SELECT id", 1, fixture)
         assert result["status"] == "ok", result
         assert result["queries"][0]["rows"] == 1
+        assert result["queries"][0]["result_fetcher"] == case.result_fetcher
         assert 0 <= result["queries"][0]["init_seconds"] <= result["queries"][0]["total_seconds"]
 
     async def test_thread_pandas_passes_reader_workers_to_real_cursor(self, monkeypatch):
@@ -477,7 +479,7 @@ class TestAdapter:
 
             def resultset(**kwargs):
                 captured.append(kwargs["max_workers"])
-                return Rows()
+                return Rows(kwargs["result_fetcher"])
 
             monkeypatch.setattr(cursor, "_result_set_class", resultset)
             result = await measure_query(adapter, cursor, "SELECT id", 5)

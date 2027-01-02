@@ -99,6 +99,7 @@ def test_observer_keeps_first_completion_and_query_id():
             "QueryExecutionId": "q",
             "Status": {"State": "SUCCEEDED"},
             "Statistics": {"DataScannedInBytes": 123},
+            "ResultConfiguration": {"OutputLocation": "s3://out/q.csv"},
         }
     }
     observer.polled(response)
@@ -106,6 +107,7 @@ def test_observer_keeps_first_completion_and_query_id():
     assert [e["event"] for e in events] == ["query", "athena"]
     assert events[0]["output"] == "s3://out/"
     assert events[1]["statistics"]["DataScannedInBytes"] == 123
+    assert events[1]["output"] == "s3://out/q.csv"
 
 
 class TestRunner:
@@ -526,24 +528,8 @@ class TestResume:
         assert caplog.text.count("Could not write the checkpoint") == 2
 
 
-class TrialPipe:
-    """The child's end of the pipe; the parent starts the measurement at once."""
-
-    def __init__(self):
-        self.events = []
-
-    def send(self, value):
-        self.events.append(value)
-
-    def recv(self):
-        return None
-
-    def close(self):
-        pass
-
-
 @pytest.mark.parametrize("suite", ["filesystem", "objects"])
-def test_trial_of_a_filesystem_suite_needs_no_adapters(suite, monkeypatch):
+def test_trial_of_a_filesystem_suite_needs_no_adapters(suite, monkeypatch, trial_pipe):
     # GH-1324: the filesystem environments have no adapters. The trial records the
     # GIL after its measurement, whose imports can enable it on a free-threaded build.
     gil = [False]
@@ -572,23 +558,21 @@ def test_trial_of_a_filesystem_suite_needs_no_adapters(suite, monkeypatch):
         "object_set": {},
         "temp_dir": "/unused",
     }
-    pipe = TrialPipe()
-    worker(pipe, payload)
-    result = pipe.events[-1]["result"]
+    worker(trial_pipe, payload)
+    result = trial_pipe.events[-1]["result"]
     assert result["status"] == "ok"
     assert result["gil_enabled"] is True
 
 
-def test_trial_of_an_athena_suite_needs_the_adapters(monkeypatch):
+def test_trial_of_an_athena_suite_needs_the_adapters(monkeypatch, trial_pipe):
     monkeypatch.setattr("pyathena_bench.runner.adapters", None)
     monkeypatch.setattr(
         "pyathena_bench.runner.session",
         lambda settings: SimpleNamespace(events=SimpleNamespace(register=lambda *args: None)),
     )
     case = Case("rest")
-    pipe = TrialPipe()
-    worker(pipe, {"settings": asdict(Settings()), "case": asdict(case)})
-    result = pipe.events[-1]["result"]
+    worker(trial_pipe, {"settings": asdict(Settings()), "case": asdict(case)})
+    result = trial_pipe.events[-1]["result"]
     assert result["status"] == "error"
     assert "DataFrame backends" in result["error"]
 
@@ -624,3 +608,43 @@ def test_filesystem_suites_run_without_the_dataframe_backends():
     subprocess.run(
         [sys.executable, "-c", code], cwd=Path(__file__).resolve().parents[1], check=True
     )
+
+
+def test_duckdb_trials_name_their_workgroup_and_mark_their_sql(monkeypatch, tmp_path, run_stubs):
+    monkeypatch.setattr(
+        "pyathena_bench.runner.validate_manifest",
+        lambda *args: {
+            "ScratchDatabase": "scratch",
+            "Bucket": "out",
+            "Results": "s3://out/",
+            "DuckDBWorkGroup": "managed",
+            "DuckDBS3WorkGroup": "s3",
+        },
+    )
+    payloads = []
+    monkeypatch.setattr(
+        "pyathena_bench.runner.supervise",
+        lambda payload, events, settings: payloads.append(payload) or {"status": "ok"},
+    )
+    cases = [
+        Case("pandas", transport=transport, output="native", engine=engine)
+        for engine, transport in (
+            ("v3", "csv"),
+            ("duckdb", "csv"),
+            ("duckdb", "api"),
+            ("duckdb", "stream"),
+            ("duckdb", "auto"),
+        )
+    ]
+    settings = replace(Settings(), warmups=0, repetitions=1)
+    assert run(settings, RUN_MANIFEST, cases, ["small"], tmp_path / "run")
+    assert [p["workgroup"] for p in payloads] == ["pyathena", "s3", *["managed"] * 3]
+    v3, *duckdb = payloads
+    assert "marker" not in v3
+    assert "/*" not in v3["sql"]
+    assert v3["output"].endswith(f"/trials/{v3['trial']}/")
+    for payload in duckdb:
+        marker = f"pyathena-bench {RUN_MANIFEST['run_id']}/{payload['trial']}"
+        assert payload["marker"] == marker
+        assert payload["sql"] == f"{v3['sql']} /* {marker} */"
+        assert payload["output"] == ""

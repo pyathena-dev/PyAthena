@@ -15,6 +15,7 @@ import re
 import time
 import uuid
 import warnings
+from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
@@ -23,8 +24,10 @@ import boto3
 from botocore.config import Config
 from botocore.exceptions import ClientError
 
+from pyathena.engine import ATHENA_DUCKDB, ATHENA_ENGINE_VERSION_3
 from pyathena.util import parse_output_location
 from pyathena_bench.config import Settings, identifier, select_sql, write_json
+from pyathena_bench.objects import delete_objects
 
 
 def session(settings: Settings) -> Any:
@@ -91,6 +94,38 @@ def run_locations(resources: dict[str, str], run_id: str) -> dict[str, str]:
     }
 
 
+def duckdb_results(resources: dict[str, str]) -> str:
+    """Return the output location of the stack's Athena DuckDB workgroup with S3 results.
+
+    Athena DuckDB accepts no output location per query, so the results of every
+    run are directly below this prefix.
+
+    Args:
+        resources: Stack resources from :func:`stack_resources`.
+
+    Returns:
+        The ``s3://`` prefix, ending with a slash.
+    """
+    return f"{resources['Results']}duckdb/"
+
+
+def query_marker(run_id: str, trial: str = "") -> str:
+    """Return the text that the SQL of a trial on Athena DuckDB has in a comment.
+
+    It tells which run and trial started a query, as the output location does on
+    Athena engine version 3.
+
+    Args:
+        run_id: Run ID of the manifest.
+        trial: Trial ID; without it, the text starts the marker of every trial of
+            the run.
+
+    Returns:
+        The text.
+    """
+    return f"pyathena-bench {run_id}/{trial}"
+
+
 def stack_resources(session_: Any, stack: str) -> dict[str, str]:
     data = client(session_, "cloudformation").describe_stacks(StackName=stack)["Stacks"][0]
     tags = {item["Key"]: item["Value"] for item in data.get("Tags", [])}
@@ -105,6 +140,8 @@ def stack_resources(session_: Any, stack: str) -> dict[str, str]:
         "SourceDatabase",
         "SourceTable",
         "WorkGroup",
+        "DuckDBWorkGroup",
+        "DuckDBS3WorkGroup",
         "AutoScalingGroup",
         "Results",
     }
@@ -132,6 +169,7 @@ def preflight(settings: Settings, stack: str) -> dict[str, str]:
     ):
         if resources[key] != value:
             raise ValueError(f"Configuration does not match stack {key}")
+    athena = client(session_, "athena")
     glue = client(session_, "glue")
     table = glue.get_table(DatabaseName=settings.database, Name=settings.table)["Table"]
     expected = f"s3://{resources['SourceBucket']}/{resources['SourcePrefix'].strip('/')}"
@@ -146,12 +184,28 @@ def preflight(settings: Settings, stack: str) -> dict[str, str]:
             raise ValueError("Source location is outside the stack's read-only grant")
     if table.get("PartitionKeys") != [{"Name": "download_date", "Type": "string"}]:
         raise ValueError("Expected only a download_date string partition")
-    workgroup = client(session_, "athena").get_work_group(WorkGroup=settings.workgroup)["WorkGroup"]
+    workgroup = athena.get_work_group(WorkGroup=settings.workgroup)["WorkGroup"]
     configuration = workgroup["Configuration"]
     if workgroup["State"] != "ENABLED" or configuration.get("EnforceWorkGroupConfiguration"):
         raise ValueError("Workgroup must be enabled and allow a dedicated output location")
+    engine = configuration.get("EngineVersion", {}).get("EffectiveEngineVersion")
+    if engine != ATHENA_ENGINE_VERSION_3:
+        raise ValueError(f"Workgroup must run {ATHENA_ENGINE_VERSION_3}, not {engine}")
     if configuration.get("ManagedQueryResultsConfiguration", {}).get("Enabled"):
         raise ValueError("Benchmarks require S3 query results")
+    for key, location in (
+        ("DuckDBWorkGroup", None),
+        ("DuckDBS3WorkGroup", duckdb_results(resources)),
+    ):
+        workgroup = athena.get_work_group(WorkGroup=resources[key])["WorkGroup"]
+        configuration = workgroup["Configuration"]
+        engine = configuration.get("EngineVersion", {}).get("EffectiveEngineVersion")
+        if workgroup["State"] != "ENABLED" or engine != ATHENA_DUCKDB:
+            raise ValueError(f"{key} must be enabled and run {ATHENA_DUCKDB}, not {engine}")
+        managed = configuration.get("ManagedQueryResultsConfiguration", {}).get("Enabled", False)
+        output = configuration.get("ResultConfiguration", {}).get("OutputLocation")
+        if managed is not (location is None) or (location is not None and output != location):
+            raise ValueError(f"{key} must write its results to {location or 'managed storage'}")
     return resources
 
 
@@ -565,10 +619,13 @@ def cancel_queries(settings: Settings, query_ids: set[str]) -> list[str]:
     return errors
 
 
-def active_queries(
-    athena: Any, workgroup: str, prefixes: tuple[str, ...], ids: set[str] | None = None
-) -> set[str]:
-    """Find queued or running queries whose output location starts with a prefix.
+def find_queries(
+    athena: Any,
+    workgroup: str,
+    prefixes: tuple[str, ...] = (),
+    markers: tuple[str, ...] = (),
+) -> Iterator[dict[str, Any]]:
+    """Find the queries of a workgroup by their output location or SQL.
 
     This scans the workgroup's live history, so it also finds queries whose
     IDs were never reported by the process that started them.
@@ -576,20 +633,18 @@ def active_queries(
     Args:
         athena: Athena client.
         workgroup: Workgroup whose history is scanned.
-        prefixes: S3 output location prefixes to match.
-        ids: Set that receives each match as it is found, so that the matches
-            found before an error remain available; a new set by default.
+        prefixes: S3 output location prefixes, one of which a match has.
+        markers: Texts from :func:`query_marker`, one of which the SQL of a match
+            has instead of an output location with a prefix.
 
-    Returns:
-        IDs of matching queries that are still queued or running.
+    Yields:
+        The ``QueryExecution`` of each match, those found before an error included.
 
     Raises:
         RuntimeError: If part of the history cannot be inspected; this is
             raised after the rest of the history was scanned, or instead of
             the error of a later request.
     """
-    if ids is None:
-        ids = set()
     unprocessed: list[dict[str, Any]] = []
     try:
         for page in athena.get_paginator("list_query_executions").paginate(WorkGroup=workgroup):
@@ -600,14 +655,12 @@ def active_queries(
                 )
                 unprocessed += batch.get("UnprocessedQueryExecutionIds", [])
                 for query in batch.get("QueryExecutions", []):
-                    if (
-                        query.get("WorkGroup") == workgroup
-                        and query.get("ResultConfiguration", {})
-                        .get("OutputLocation", "")
-                        .startswith(prefixes)
-                        and query["Status"]["State"] in {"RUNNING", "QUEUED"}
+                    output = query.get("ResultConfiguration", {}).get("OutputLocation", "")
+                    if query.get("WorkGroup") == workgroup and (
+                        output.startswith(prefixes)
+                        or any(marker in query.get("Query", "") for marker in markers)
                     ):
-                        ids.add(query["QueryExecutionId"])
+                        yield query
     except Exception as exc:
         if not unprocessed:
             raise
@@ -617,6 +670,41 @@ def active_queries(
         ) from exc
     if unprocessed:
         raise RuntimeError(f"Could not inspect query history: {unprocessed}")
+
+
+def is_active(query: dict[str, Any]) -> bool:
+    """Return whether a ``QueryExecution`` is queued or running."""
+    return query["Status"]["State"] in {"RUNNING", "QUEUED"}
+
+
+def active_queries(
+    athena: Any,
+    workgroup: str,
+    prefixes: tuple[str, ...],
+    ids: set[str] | None = None,
+    markers: tuple[str, ...] = (),
+) -> set[str]:
+    """Find the queued or running queries that :func:`find_queries` matches.
+
+    Args:
+        athena: Athena client.
+        workgroup: Workgroup whose history is scanned.
+        prefixes: S3 output location prefixes to match.
+        ids: Set that receives the matches, also those found before an error; a
+            new set by default.
+        markers: SQL texts to match.
+
+    Returns:
+        IDs of matching queries that are still queued or running.
+
+    Raises:
+        RuntimeError: If part of the history cannot be inspected.
+    """
+    if ids is None:
+        ids = set()
+    for query in find_queries(athena, workgroup, prefixes, markers):
+        if is_active(query):
+            ids.add(query["QueryExecutionId"])
     return ids
 
 
@@ -627,13 +715,14 @@ def cleanup(
 
     The run's objects are under ``runs/<run_id>/`` in the scratch bucket
     (inputs and fixtures) and in the stack's results location (trial outputs);
-    both are cleaned.
+    both are cleaned. The queries of trials on Athena DuckDB are found by the
+    marker of the run in their SQL, in the query history that Athena keeps for
+    45 days, and their result files by the query IDs.
     """
     resources = validate_manifest(settings, manifest)
     session_ = session(settings)
     run_id = manifest["run_id"]
     roots = tuple(sorted(set(run_locations(resources, run_id).values())))
-    locations = [split_location(root) for root in roots]
     athena = client(session_, "athena")
     # Discover queries whose worker died before returning its query ID.
     # The query prefix is checked against live Athena output metadata.
@@ -656,17 +745,21 @@ def cleanup(
             "ResultConfiguration", {}
         ).get("OutputLocation", "").startswith(roots):
             raise ValueError("Manifest contains a query outside this run")
-        if query["Status"]["State"] in {"RUNNING", "QUEUED"}:
+        if is_active(query):
             ids.add(entry["query_id"])
     ids |= active_queries(athena, settings.workgroup, roots)
+    duckdb = {
+        query["QueryExecutionId"]: query
+        for key in ("DuckDBWorkGroup", "DuckDBS3WorkGroup")
+        for query in find_queries(athena, resources[key], markers=(query_marker(run_id),))
+    }
+    ids |= {query_id for query_id, query in duckdb.items() if is_active(query)}
     errors = cancel_queries(settings, ids)
     if errors:
         raise RuntimeError("Could not cancel queries: " + "; ".join(errors))
     deadline = time.monotonic() + settings.timeout_seconds
     for query_id in ids:
-        while athena.get_query_execution(QueryExecutionId=query_id)["QueryExecution"]["Status"][
-            "State"
-        ] in {"RUNNING", "QUEUED"}:
+        while is_active(athena.get_query_execution(QueryExecutionId=query_id)["QueryExecution"]):
             if time.monotonic() >= deadline:
                 raise TimeoutError("Wait for query cancellation before cleanup")
             time.sleep(settings.poll_interval)
@@ -691,8 +784,15 @@ def cleanup(
     for table in tables:
         glue.delete_table(DatabaseName=resources["ScratchDatabase"], Name=table)
     s3 = client(session_, "s3")
-    for bucket, root in locations:
-        prefix = root + "trials/" if trials_only else root
+    locations = [f"{root}trials/" if trials_only else root for root in roots]
+    # Athena names a query's result file, and the files next to it, after the query.
+    locations += [
+        f"{duckdb_results(resources)}{query_id}"
+        for query_id, query in sorted(duckdb.items())
+        if query["WorkGroup"] == resources["DuckDBS3WorkGroup"]
+    ]
+    for location in locations:
+        bucket, prefix = parse_output_location(location)
         for page in s3.get_paginator("list_multipart_uploads").paginate(
             Bucket=bucket, Prefix=prefix
         ):
@@ -700,12 +800,7 @@ def cleanup(
                 s3.abort_multipart_upload(
                     Bucket=bucket, Key=upload["Key"], UploadId=upload["UploadId"]
                 )
-        for page in s3.get_paginator("list_objects_v2").paginate(Bucket=bucket, Prefix=prefix):
-            objects = [{"Key": obj["Key"]} for obj in page.get("Contents", [])]
-            if objects:
-                response = s3.delete_objects(Bucket=bucket, Delete={"Objects": objects})
-                if response.get("Errors"):
-                    raise RuntimeError(str(response["Errors"]))
+        delete_objects(s3, location)
     if not trials_only:
         manifest["cleaned"] = True
     write_json(path, manifest)

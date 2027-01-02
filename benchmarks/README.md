@@ -33,6 +33,7 @@ The nested workload preserves those structures.
 The json workload adds `CAST(details AS JSON) AS details_json` to the flat projection; it covers native pandas and Wrangler reads in the single-query suite, with their UNLOAD and CTAS reads marked unsupported, because Parquet cannot hold the `json` type.
 The temporal workload adds columns derived from `"timestamp"` with `from_unixtime()` to the flat projection: `event_time` (`timestamp(3)`), `event_date` (`date`), `event_time_utc`, `event_time_zone`, and `event_time_offset` (`timestamp(3) with time zone` in `UTC`, `Asia/Tokyo`, and `+09:00`), and `event_clock` (`time(3)`).
 It covers every family in the single-query suite; its UNLOAD and CTAS reads add only `event_time` and `event_date`, because UNLOAD and CTAS cannot write `time` or `with time zone` types.
+On Athena DuckDB, the temporal workload has the same columns as `TIMESTAMP`, `DATE`, `TIMESTAMPTZ`, and `TIME` values, at microsecond instead of millisecond precision; its one type with a time zone holds no zone, so the three zone columns read as the same values.
 No workload converts every library's output into a common Python object representation.
 
 ## Dependencies and local checks
@@ -124,7 +125,8 @@ The group replaces an interrupted Spot Instance; with `QueueName` set, the repla
 `environment.json` does not record the instance type or purchase option; a worker started with `--terminate-host` records both under `hosts/` in its queue, and the recovered `instances.json` lists the hosts that still exist.
 The AMI parameter resolves the current AL2023 image at deployment; record the resulting AMI when comparing environments.
 Source bucket access is read-only and restricted to the configured prefix.
-The instances can write only to the scratch bucket and database and to the results location below, and can query the specified existing workgroup.
+The instances can write only to the scratch bucket and database and to the results location below, and can query the specified existing workgroup and the stack's two Athena DuckDB workgroups.
+The template creates these workgroups, `<stack name>-duckdb` with managed query results and `<stack name>-duckdb-s3`, which writes its results below `duckdb/` in the results location, and deletes them with the stack, their query history included.
 The supplied template assumes ordinary IAM access and SSE-S3 source objects; Lake Formation restrictions or a customer-managed KMS key require corresponding grants before execution.
 
 The fleet queues, reports, and Athena trial outputs go to the stack's results location, the `Results` stack output.
@@ -172,7 +174,7 @@ uv run --no-sync python -m pyathena_bench prepare \
 ```
 
 `preflight` only reads metadata.
-It checks the live stack identity, source location and partition, and whether the workgroup permits a dedicated S3 output location.
+It checks the live stack identity, source location and partition, whether the workgroup runs engine version 3 and permits a dedicated S3 output location, and the engine and result location of the Athena DuckDB workgroups.
 `prepare` submits CTAS and count queries and incurs Athena and S3 usage.
 Select additional scales in the initial preparation command when needed.
 Each preparation needs a new manifest filename; failed preparation leaves a manifest for cleanup.
@@ -226,6 +228,39 @@ The initialization suite prepares completed CSV and UNLOAD query results once, o
 It compares direct synchronous ResultSet construction with `asyncio.to_thread()` construction using the same stored output.
 Construction can include S3 I/O and conversion; the difference is not a measurement of pure scheduler overhead.
 It validates the full row count after construction, outside `init_seconds`.
+
+### Athena DuckDB
+
+`--engine duckdb` selects the cases of Athena DuckDB in `plan`, `run`, and `jobs`, where `jobs` accepts several engines; the default, `v3`, is Athena engine version 3.
+Case and job IDs name the engine only for Athena DuckDB, such as `single-duckdb-pandas-sync-stream-native-a1000-c0-flat-n1`, so the IDs of version 3 are those of the earlier runs.
+Every PyAthena connection names its engine with `engine_version`, and every cursor its `result_fetcher`, on both engines, so that no case looks up the engine or chooses the fetcher by itself, except the `auto` cases.
+
+The cases are the synchronous cursors in the single-query suite, with the flat, nested, and temporal workloads; `--transport` selects how the rows are read:
+
+| Transport | Result fetcher | Workgroup | Cursors |
+| --- | --- | --- | --- |
+| `csv` | `S3`, the CSV result file | S3 output location | S3FS, pandas, Arrow, Polars |
+| `api` | `GetQueryResults` | Managed query results | Cursor, DictCursor, pandas, Arrow, Polars |
+| `stream` | `GetQueryResultStream` | Managed query results | Cursor, DictCursor, pandas, Arrow, Polars |
+| `auto` | `auto`, which must choose `GetQueryResultStream` | Managed query results | Cursor, DictCursor, pandas, Arrow, Polars |
+
+Chunk sizes apply to the pandas and Polars reads of `csv` and `stream`.
+Athena DuckDB has no UNLOAD, and the harness does not run Wrangler, `pandas.read_sql_query()`, or the json workload on it.
+Each trial records the fetcher that its cursor used, and a trial whose cursor used another one than the table lists fails, for example an `auto` trial whose stream request was denied.
+SQLAlchemy cases also force the fetcher of their driver, but record none, because `pandas.read_sql_query()` does not expose the cursor.
+
+Both engines read the same snapshots, which version 3 prepares.
+Athena DuckDB accepts no output location per query, so the SQL of each trial ends with a comment that names the run and the trial, `/* pyathena-bench <run_id>/<trial> */`, by which `cleanup` and the fleet workers find the queries of a run or of a stopped trial.
+
+Compare the engines within one run, for example at one scale:
+
+```bash
+uv run --no-sync python -m pyathena_bench jobs --suite single --scale large --shape flat nested \
+  --engine v3 duckdb --api sync --transport csv unload api stream --arraysize 1000 \
+  --family cursor s3fs pandas arrow polars > results/jobs-engines.json
+uv run --no-sync python -m pyathena_bench jobs --suite single --scale small \
+  --engine duckdb --transport auto > results/jobs-auto.json
+```
 
 ### Filesystem suite
 
@@ -351,7 +386,10 @@ Athena result reuse and library query caches are disabled.
 | `cpu_seconds` | Process CPU time, user and system, of a filesystem transfer or an objects operation |
 | `post_completion_setup_seconds` | First observed successful Athena status through result readiness, when available |
 | `init_seconds` | ResultSet construction in the initialization suite |
-| Athena statistics | Server execution, queue time, scanned bytes, and engine version from SDK responses |
+| Athena statistics | Server execution, queue time, scanned bytes, DPU usage where Athena reports it, and engine version from SDK responses |
+| `api_calls` | HTTP requests to Athena by operation, including retries |
+| `stream` | Bytes of the `GetQueryResultStream` responses, and the requests that resumed an interrupted one |
+| `stream_batches` | Record batches decoded from the stream, their rows, and the most rows and bytes of one batch |
 | RSS samples | Externally sampled resident memory, including setup and validation; 50 ms by default |
 | Process high-water RSS | OS high-water value, including imports and process startup |
 | Event-loop lag | Delay beyond the heartbeat interval; 10 ms interval by default |
@@ -428,11 +466,12 @@ Each host runs one worker, and each worker runs one orchestrator at a time, so t
 
 Athena executes queries from different hosts independently, but API request rates are account-wide.
 Cursor and DictCursor row retrieval calls GetQueryResults for every page, including the initialization suite's row-count validation, about 5 to 10 pages per second per query in the recorded runs; check the account's GetQueryResults rate in Service Quotas (100 calls per second in the tested account).
+The DataFrame cursors with the `api` transport on Athena DuckDB do so too, in pages of 1,000 rows whatever their arraysize is.
 `jobs` marks these jobs as API-heavy with an estimated page count and the number of simultaneous paging queries, which is the concurrency level for the concurrent suite.
 `worker --api-slots` bounds the simultaneous paging queries across the fleet (10 by default): a job takes one slot per paging query, and a worker refuses to start if any job needs more slots than that.
 While an API-heavy job waits for slots, workers do not start later API-heavy jobs; other jobs run on every free host.
 
-`jobs` splits a selection into one `run` invocation per suite, scale, shape, family, API, transport, and output kind, and per arraysize for row output.
+`jobs` splits a selection into one `run` invocation per engine, suite, scale, shape, family, API, transport, and output kind, and per arraysize for row output.
 It orders API-heavy jobs first and longer jobs earlier.
 With `--split-pages`, a job whose single trial needs at least that many pages becomes one job per measured repetition without a warmup, so those repetitions run on different hosts.
 `run` accepts the matching `--arraysize`, `--warmups`, and `--repetitions` options.
@@ -565,7 +604,7 @@ A trial whose start checkpoint could not be written does not run, because the ne
 After a job, the worker uploads the attempt's output directory and its log to `logs/`, renews its claim conditionally to confirm that it still owns the job, writes `job-summary.csv` and `job-summary.md` from every attempt into its attempt directory, and then creates `done/<job>` with the exit code, attempt, host, times, and the summary's attempt directory under `summary`.
 A failed trial stops only its own job; `status` lists jobs with a non-zero exit code or a report error, the claims of running jobs, and the slots in use, each with its host, attempt, and whether its lease has expired.
 After a failed job, the worker stops the queries that the job's trials reported, except those of trials recorded as successful.
-Then it stops every queued or running query in the workgroup that writes under the output prefixes of those trials, which also covers queries whose IDs were never reported before a trial process stopped; this scans the workgroup's query history, and is skipped when every started trial succeeded.
+Then it stops every queued or running query in the workgroup that writes under the output prefixes of those trials, or on Athena DuckDB names them in its SQL, which also covers queries whose IDs were never reported before a trial process stopped; this scans the workgroup's query history, and is skipped when every started trial succeeded.
 It waits until they stop before claiming another job.
 Each of these Athena requests is retried up to 10 times, compared with 5 elsewhere, and each retry waits with jittered exponential backoff of up to 20 seconds.
 A history scan that fails does not skip the status checks of the queries already found.
@@ -696,7 +735,9 @@ uv run --env-file ../.env --locked python -m pyathena_bench cleanup \
   --manifest results/recovered/fleet/large-1/manifest.json --execute
 ```
 
+Run `cleanup` from the revision that deployed the stack and prepared the manifest: another revision can require other stack outputs, and a stack updated after the preparation no longer matches the manifest.
 Cleanup checks the live stack identity, cancels and waits for matching active queries, removes run-prefixed scratch tables, aborts matching multipart uploads, and removes the run's prefix `runs/<run_id>/` in the scratch bucket and in the results location.
+The queries of Athena DuckDB are matched by the run that their SQL names, and `cleanup`, also with `--trials-only`, deletes the result files, `duckdb/<query_id>*`, and aborts the multipart uploads of those that the workgroup's query history still lists, which Athena keeps for 45 days.
 History discovery uses [batches of up to 50 query IDs](https://docs.aws.amazon.com/athena/latest/APIReference/API_BatchGetQueryExecution.html); completed queries need no cancellation calls.
 Unavailable recorded query metadata produces a warning and falls back to scanning live history; errors inspecting that history stop cleanup before deletion.
 The transfer copy under `reports/` remains until the final stack teardown.

@@ -11,9 +11,12 @@ from __future__ import annotations
 
 import asyncio
 import time
+from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any
+from unittest.mock import patch
 
 import awswrangler as wr
 import pandas as pd
@@ -45,7 +48,8 @@ from pyathena.result_set import AthenaDictResultSet, AthenaResultSet
 from pyathena.s3fs.async_cursor import AsyncS3FSCursor
 from pyathena.s3fs.cursor import S3FSCursor
 from pyathena.s3fs.result_set import AthenaS3FSResultSet
-from pyathena_bench.cases import SQLALCHEMY_FAMILIES, Case
+from pyathena.stream.transport import ResultStream
+from pyathena_bench.cases import ENGINES, SQLALCHEMY_FAMILIES, Case
 from pyathena_bench.config import Settings
 from pyathena_bench.sampling import heartbeat
 
@@ -152,6 +156,30 @@ async def consume_aio(cursor: Any, case: Case) -> int:
         del batch
 
 
+@contextmanager
+def record_batches() -> Iterator[dict[str, int]]:
+    """Count the record batches that the result streams of this process decode.
+
+    Yields:
+        The number of batches and of their rows, and the most rows and bytes of
+        one batch, updated as the batches are read.
+    """
+    sizes = {"count": 0, "rows": 0, "max_rows": 0, "max_bytes": 0}
+    read_next_batch = ResultStream.read_next_batch
+
+    def read(stream: ResultStream) -> pa.RecordBatch | None:
+        batch = read_next_batch(stream)
+        if batch is not None:
+            sizes["count"] += 1
+            sizes["rows"] += batch.num_rows
+            sizes["max_rows"] = max(sizes["max_rows"], batch.num_rows)
+            sizes["max_bytes"] = max(sizes["max_bytes"], batch.nbytes)
+        return batch
+
+    with patch.object(ResultStream, "read_next_batch", read):
+        yield sizes
+
+
 @dataclass
 class Adapter:
     settings: Settings
@@ -160,19 +188,23 @@ class Adapter:
     database: str
     output: str
     temp_table: str
+    # The workgroup of the queries; the configured one if None.
+    workgroup: str | None = None
 
     def connection_kwargs(self) -> dict[str, Any]:
         """Return the ``pyathena.connect()`` arguments shared by every PyAthena case.
 
         Returns:
-            The connection arguments, with Athena result reuse disabled.
+            The connection arguments, with Athena result reuse disabled. The
+            engine is always named, so that no case looks it up.
         """
         return {
             "session": self.session,
             "region_name": self.settings.region,
             "schema_name": self.database,
-            "work_group": self.settings.workgroup,
+            "work_group": self.workgroup or self.settings.workgroup,
             "s3_staging_dir": self.output,
+            "engine_version": ENGINES[self.case.engine],
             "poll_interval": self.settings.poll_interval,
             "result_reuse_enable": False,
             "config": Config(
@@ -199,7 +231,10 @@ class Adapter:
             The keyword arguments that the family's cursor accepts.
         """
         case = self.case
-        kwargs: dict[str, Any] = {"arraysize": case.arraysize}
+        kwargs: dict[str, Any] = {
+            "arraysize": case.arraysize,
+            "result_fetcher": case.requested_fetcher,
+        }
         if case.api == "thread":
             kwargs["max_workers"] = self.settings.executor_workers
         if family in {"pandas", "polars"}:
@@ -295,6 +330,7 @@ class Adapter:
             "query_execution": AthenaQueryExecution(fixture["response"]),
             "arraysize": case.arraysize,
             "retry_config": connection.retry_config,
+            "result_fetcher": case.requested_fetcher,
         }
         if case.family in {"pandas", "arrow", "polars"}:
             kwargs.update(
@@ -310,7 +346,7 @@ class Adapter:
 async def measure_query(adapter: Adapter, cursor: Any, sql: str, expected: int) -> dict[str, Any]:
     start = time.perf_counter()
     case = adapter.case
-    result = None
+    result = result_set = None
     try:
         if case.family == "wrangler" or case.family in SQLALCHEMY_FAMILIES:
             # The "cursor" of a SQLAlchemy case is its connection, opened during setup.
@@ -326,25 +362,38 @@ async def measure_query(adapter: Adapter, cursor: Any, sql: str, expected: int) 
             query_id, future = await asyncio.to_thread(
                 cursor.execute, sql, **adapter.execute_kwargs()
             )
-            result = await asyncio.wrap_future(future)
+            result = result_set = await asyncio.wrap_future(future)
             ready = time.perf_counter()
             count = await asyncio.to_thread(consume, result, case)
         elif case.api == "aio":
             await cursor.execute(sql, **adapter.execute_kwargs())
             ready = time.perf_counter()
             query_id = cursor.query_id
+            result_set = cursor.result_set
             count = await consume_aio(cursor, case)
         else:
             cursor.execute(sql, **adapter.execute_kwargs())
             ready = time.perf_counter()
             query_id = cursor.query_id
-            count = consume(cursor.result_set, case)
+            result_set = cursor.result_set
+            count = consume(result_set, case)
         end = time.perf_counter()
+        # Wrangler and SQLAlchemy return no result set of a PyAthena cursor.
+        fetcher = None if result_set is None else result_set._result_fetcher
+        if result_set is not None and fetcher != case.result_fetcher:
+            return {
+                "status": "error",
+                "error": f"Expected the result fetcher {case.result_fetcher}, got {fetcher}",
+                "query_id": query_id,
+                "result_fetcher": fetcher,
+                "total_seconds": end - start,
+            }
         return {
             "status": "ok" if count == expected else "row_count_mismatch",
             "rows": count,
             "expected_rows": expected,
             "query_id": query_id,
+            "result_fetcher": fetcher,
             "execute_seconds": ready - start,
             "consume_seconds": end - ready,
             "total_seconds": end - start,
@@ -388,6 +437,7 @@ async def run_adapter(
         stop = asyncio.Event()
         monitor = asyncio.create_task(heartbeat(adapter.settings.heartbeat_interval, stop, samples))
         await asyncio.sleep(0)
+        batches: dict[str, int] = {}
         start = time.perf_counter()
         if case.suite == "init":
             if fixture is None:
@@ -406,25 +456,30 @@ async def run_adapter(
                     "status": "ok" if count == expected else "row_count_mismatch",
                     "rows": count,
                     "expected_rows": expected,
+                    "result_fetcher": result._result_fetcher,
                     "init_seconds": ready - start,
                     "total_seconds": time.perf_counter() - start,
                     "query_id": fixture["response"]["QueryExecution"]["QueryExecutionId"],
                 }
             ]
         else:
-            queries = await asyncio.gather(
-                *(
-                    measure_query(
-                        adapter,
-                        cursors[i] if case.api == "aio" else (cursors[0] if cursors else None),
-                        sql,
-                        expected,
+            with record_batches() as batches:
+                queries = await asyncio.gather(
+                    *(
+                        measure_query(
+                            adapter,
+                            cursors[i] if case.api == "aio" else (cursors[0] if cursors else None),
+                            sql,
+                            expected,
+                        )
+                        for i in range(case.concurrency)
                     )
-                    for i in range(case.concurrency)
                 )
-            )
         elapsed = time.perf_counter() - start
         return {
+            **(
+                {"stream_batches": batches} if case.result_fetcher == "GetQueryResultStream" else {}
+            ),
             "status": "ok" if all(q["status"] == "ok" for q in queries) else "error",
             "setup_seconds": setup_seconds,
             "batch_seconds": elapsed,

@@ -237,8 +237,44 @@ Resources:
           - - pyathena_bench
             - !Join ['', !Split ['-', !Select [2, !Split ['/', !Ref AWS::StackId]]]]
         Description: Temporary benchmark inputs and Wrangler CTAS tables
+  # Athena DuckDB accepts no output location per query, so each place of the results has a
+  # workgroup; with their query history, they are deleted with the stack.
+  DuckDBWorkGroup:
+    Type: AWS::Athena::WorkGroup
+    Properties:
+      Name: !Sub '${AWS::StackName}-duckdb'
+      State: ENABLED
+      RecursiveDeleteOption: true
+      WorkGroupConfiguration:
+        EnforceWorkGroupConfiguration: false
+        PublishCloudWatchMetricsEnabled: false
+        EngineVersion:
+          SelectedEngineVersion: DuckDB
+        ManagedQueryResultsConfiguration:
+          Enabled: true
+  DuckDBS3WorkGroup:
+    Type: AWS::Athena::WorkGroup
+    Properties:
+      Name: !Sub '${AWS::StackName}-duckdb-s3'
+      State: ENABLED
+      RecursiveDeleteOption: true
+      WorkGroupConfiguration:
+        EnforceWorkGroupConfiguration: false
+        PublishCloudWatchMetricsEnabled: false
+        EngineVersion:
+          SelectedEngineVersion: DuckDB
+        ResultConfiguration:
+          OutputLocation: !If
+            - HasResultsBucket
+            - !Sub s3://${ResultsBucket}/${ResultsPrefix}/${AWS::StackName}/duckdb/
+            - !Sub s3://${Bucket}/duckdb/
   Role:
     Type: AWS::IAM::Role
+    Metadata:
+      cfn-lint:
+        config:
+          # The linter's list of actions does not have athena:GetQueryResultStream yet.
+          ignore_checks: [W3037]
     Properties:
       AssumeRolePolicyDocument:
         Version: '2012-10-17'
@@ -270,8 +306,11 @@ Resources:
                     autoscaling:ResourceTag/aws:cloudformation:stack-id: !Ref AWS::StackId
               - Effect: Allow
                 Action: [athena:StartQueryExecution, athena:GetQueryExecution, athena:BatchGetQueryExecution, athena:GetQueryResults,
-                         athena:StopQueryExecution, athena:ListQueryExecutions, athena:GetWorkGroup]
-                Resource: !Sub arn:${AWS::Partition}:athena:${AWS::Region}:${AWS::AccountId}:workgroup/${WorkGroup}
+                         athena:GetQueryResultStream, athena:StopQueryExecution, athena:ListQueryExecutions, athena:GetWorkGroup]
+                Resource:
+                  - !Sub arn:${AWS::Partition}:athena:${AWS::Region}:${AWS::AccountId}:workgroup/${WorkGroup}
+                  - !Sub arn:${AWS::Partition}:athena:${AWS::Region}:${AWS::AccountId}:workgroup/${DuckDBWorkGroup}
+                  - !Sub arn:${AWS::Partition}:athena:${AWS::Region}:${AWS::AccountId}:workgroup/${DuckDBS3WorkGroup}
               - Effect: Allow
                 Action: [athena:GetDataCatalog, athena:GetTableMetadata]
                 Resource: !Sub arn:${AWS::Partition}:athena:${AWS::Region}:${AWS::AccountId}:datacatalog/AwsDataCatalog
@@ -458,3 +497,7 @@ Outputs:
     Value: !Ref SourceTable
   WorkGroup:
     Value: !Ref WorkGroup
+  DuckDBWorkGroup:
+    Value: !Ref DuckDBWorkGroup
+  DuckDBS3WorkGroup:
+    Value: !Ref DuckDBS3WorkGroup

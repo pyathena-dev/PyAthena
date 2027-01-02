@@ -11,7 +11,10 @@ from __future__ import annotations
 
 from dataclasses import dataclass, replace
 
+from pyathena.common import CursorIterator
+from pyathena.engine import ATHENA_DUCKDB, ATHENA_ENGINE_VERSION_3
 from pyathena.filesystem.s3_core import S3Core
+from pyathena.result_fetcher import ResultFetcher
 from pyathena_bench.config import Settings
 
 FAMILIES = ("cursor", "dict", "s3fs", "pandas", "arrow", "polars")
@@ -45,6 +48,23 @@ SINGLE_COPY_THRESHOLDS = {
 # transport is the operation and its scale the object count.
 OBJECTS_OPERATIONS = ("cat", "get", "put", "pipe", "copy", "rm", "find", "info")
 ALL_FAMILIES = (*FAMILIES, "wrangler", *SQLALCHEMY_FAMILIES, FILESYSTEM_FAMILY)
+# The families whose rows come from GetQueryResults pages of ``arraysize`` rows on Athena
+# engine version 3, whose request rate has an account-wide quota.
+API_FAMILIES = ("cursor", "dict", "sqla_rest")
+# The rows of each GetQueryResults page of the other families' cursors, which read every
+# page before the first fetch.
+API_PAGE_ROWS = CursorIterator.DEFAULT_FETCH_SIZE
+# The engines by the name that the command line and the IDs use.
+ENGINES = {"v3": ATHENA_ENGINE_VERSION_3, "duckdb": ATHENA_DUCKDB}
+# The result fetcher that serves each transport on Athena DuckDB. "csv" runs in the
+# workgroup with an S3 output location, and the others in the one with managed query
+# results, where the cursors that read the stream choose it with "auto".
+DUCKDB_FETCHERS: dict[str, ResultFetcher] = {
+    "csv": "S3",
+    "api": "GetQueryResults",
+    "stream": "GetQueryResultStream",
+    "auto": "GetQueryResultStream",
+}
 SUITES = ("single", "concurrent", "init", "filesystem", "objects")
 SHAPES = ("flat", "nested", "json", "temporal")
 
@@ -69,6 +89,32 @@ class Case:
     pool_connections: int | None = None
     # The named botocore Config options of the filesystem suite's S3 clients.
     client: str = "default"
+    # A name in ENGINES.
+    engine: str = "v3"
+
+    @property
+    def result_fetcher(self) -> ResultFetcher | None:
+        """The result fetcher that the case's PyAthena cursors read the rows with.
+
+        None for the cases that run no PyAthena query.
+        """
+        if self.family in {"wrangler", FILESYSTEM_FAMILY}:
+            return None
+        if self.engine == "duckdb":
+            return DUCKDB_FETCHERS[self.transport]
+        return "GetQueryResults" if self.family in API_FAMILIES else "S3"
+
+    @property
+    def requested_fetcher(self) -> ResultFetcher | None:
+        """The ``result_fetcher`` option of the case's cursors, forced except for ``auto``."""
+        return "auto" if self.transport == "auto" else self.result_fetcher
+
+    @property
+    def page_rows(self) -> int | None:
+        """The rows per GetQueryResults page, or None if the case does not page through it."""
+        if self.result_fetcher != "GetQueryResults":
+            return None
+        return self.arraysize if self.family in API_FAMILIES else API_PAGE_ROWS
 
     @property
     def id(self) -> str:
@@ -81,8 +127,9 @@ class Case:
         if self.suite == "objects":
             return f"{self.suite}-{self.family}-{self.api}-{self.transport}-n{self.max_workers}"
         backend = f"-{self.dtype_backend}" if self.dtype_backend else ""
+        engine = "" if self.engine == "v3" else f"{self.engine}-"
         return (
-            f"{self.suite}-{self.family}-{self.api}-{self.transport}-{self.output}-"
+            f"{self.suite}-{engine}{self.family}-{self.api}-{self.transport}-{self.output}-"
             f"a{self.arraysize}-c{self.chunksize or 0}{backend}-{self.shape}-n{self.concurrency}"
         )
 
@@ -111,7 +158,69 @@ class Case:
         return self.unsupported
 
 
-def matrix(settings: Settings, suite: str, shape: str) -> list[Case]:
+def duckdb_matrix(settings: Settings, suite: str, shape: str) -> list[Case]:
+    """Return the cases of Athena DuckDB, the synchronous cursors by result fetcher.
+
+    The cursors run in the single-query suite with the ``flat``, ``nested``, and
+    ``temporal`` shapes. ``chunksize`` applies to the pandas and Polars reads of
+    the result file and of the stream; their reads of GetQueryResults ignore it.
+    One ``auto`` case per family checks that the default chooses the stream.
+
+    Args:
+        settings: Configuration with the arraysizes and chunk sizes.
+        suite: Suite name.
+        shape: Shape name.
+
+    Returns:
+        The cases in a stable order, none for the other suites and shapes.
+    """
+    if suite != "single" or shape == "json":
+        return []
+    cases: list[Case] = []
+    for family in FAMILIES:
+        frames = family in RESULT_FILE_FAMILIES
+        # The S3FS cursor does not read the stream, and the row cursors no result file.
+        transports = {
+            "cursor": ("api", "stream"),
+            "dict": ("api", "stream"),
+            "s3fs": ("csv",),
+        }.get(family, ("csv", "api", "stream"))
+        for transport in transports:
+            cases.extend(
+                Case(family, transport=transport, arraysize=a, shape=shape, engine="duckdb")
+                for a in settings.arraysizes
+            )
+            if not frames:
+                continue
+            chunks: list[int | None] = [None]
+            if family != "arrow" and transport != "api":
+                chunks += settings.chunksizes
+            # As for the Parquet files of an UNLOAD, whose Arrow types the stream has too.
+            backends: tuple[str | None, ...] = (
+                (None, "pyarrow") if family == "pandas" and transport == "stream" else (None,)
+            )
+            cases.extend(
+                Case(
+                    family,
+                    transport=transport,
+                    output="native",
+                    chunksize=chunk,
+                    shape=shape,
+                    dtype_backend=backend,
+                    engine="duckdb",
+                )
+                for chunk in chunks
+                for backend in backends
+            )
+        if family != "s3fs":
+            output = "native" if frames else "rows"
+            cases.append(
+                Case(family, transport="auto", output=output, shape=shape, engine="duckdb")
+            )
+    return cases
+
+
+def matrix(settings: Settings, suite: str, shape: str, engine: str = "v3") -> list[Case]:
     """Return every case of a suite and result shape, including unsupported ones.
 
     The ``json`` shape adds a ``json`` column to the flat projection and covers
@@ -138,15 +247,18 @@ def matrix(settings: Settings, suite: str, shape: str) -> list[Case]:
             objects suite's concurrency.
         suite: ``single``, ``concurrent``, ``init``, ``filesystem``, or ``objects``.
         shape: ``flat``, ``nested``, ``json``, or ``temporal``.
+        engine: ``v3``, or ``duckdb`` for the cases of :func:`duckdb_matrix`.
 
     Returns:
         The cases in a stable order.
 
     Raises:
-        ValueError: If the suite or shape is unknown.
+        ValueError: If the suite, shape, or engine is unknown.
     """
-    if suite not in SUITES or shape not in SHAPES:
-        raise ValueError("Unknown suite or shape")
+    if suite not in SUITES or shape not in SHAPES or engine not in ENGINES:
+        raise ValueError("Unknown suite, shape, or engine")
+    if engine == "duckdb":
+        return duckdb_matrix(settings, suite, shape)
     if suite == "filesystem":
         if shape != "flat":
             return []

@@ -25,6 +25,7 @@ import tempfile
 import threading
 import time
 import uuid
+from collections import Counter
 from collections.abc import Callable
 from dataclasses import asdict
 from multiprocessing.connection import Connection
@@ -37,6 +38,7 @@ from pyathena.util import parse_output_location
 from pyathena_bench.aws import (
     cancel_queries,
     client,
+    query_marker,
     run_locations,
     session,
     split_location,
@@ -80,6 +82,10 @@ class Observer:
         self.pipe = pipe
         self.lock = threading.Lock()
         self.completed: dict[str, dict[str, Any]] = {}
+        # The HTTP requests to Athena by operation, retries included.
+        self.api_calls: Counter[str] = Counter()
+        # The bytes of the result streams, and the requests that resumed one.
+        self.stream = {"bytes": 0, "resumed": 0}
 
     def send(self, event: dict[str, Any]) -> None:
         with self.lock:
@@ -117,11 +123,29 @@ class Observer:
                     "query_id": query_id,
                     "observed_complete_at": time.perf_counter(),
                     "state": query["Status"]["State"],
+                    "output": query.get("ResultConfiguration", {}).get("OutputLocation"),
                     "statistics": query.get("Statistics", {}),
                     "engine": query.get("EngineVersion", {}),
                 }
                 self.completed[query_id] = item
                 self.pipe.send(item)
+
+    def sent(self, event_name: str, **kwargs: Any) -> None:
+        with self.lock:
+            self.api_calls[event_name.rpartition(".")[2]] += 1
+
+    def before_stream(self, params: dict[str, Any], context: dict[str, Any], **kwargs: Any) -> None:
+        context["benchmark_resumed"] = "Range" in params
+
+    def streamed(self, parsed: dict[str, Any], context: dict[str, Any], **kwargs: Any) -> None:
+        metadata = parsed.get("ResponseMetadata", {})
+        if metadata.get("HTTPStatusCode", 500) >= 300:
+            return
+        with self.lock:
+            if context.get("benchmark_resumed"):
+                self.stream["resumed"] += 1
+            else:
+                self.stream["bytes"] += int(metadata["HTTPHeaders"].get("content-length", 0))
 
     def register(self, session_: Any) -> None:
         session_.events.register(
@@ -129,6 +153,11 @@ class Observer:
         )
         session_.events.register("after-call.athena.StartQueryExecution", self.started)
         session_.events.register("after-call.athena.GetQueryExecution", self.polled)
+        session_.events.register("before-send.athena", self.sent)
+        session_.events.register(
+            "before-parameter-build.athena.GetQueryResultStream", self.before_stream
+        )
+        session_.events.register("after-call.athena.GetQueryResultStream", self.streamed)
 
 
 def worker(pipe: Connection, payload: dict[str, Any]) -> None:
@@ -169,6 +198,7 @@ def worker(pipe: Connection, payload: dict[str, Any]) -> None:
                 payload["database"],
                 payload["output"],
                 payload["temp_table"],
+                payload["workgroup"],
             )
             measurement = adapters.run_adapter(
                 adapter, payload["sql"], payload["expected_rows"], payload.get("fixture")
@@ -177,6 +207,10 @@ def worker(pipe: Connection, payload: dict[str, Any]) -> None:
         pipe.recv()
         result = asyncio.run(measurement)
         result["athena"] = list(observer.completed.values())
+        if case.suite not in {"filesystem", "objects"}:
+            result["api_calls"] = dict(observer.api_calls)
+        if case.result_fetcher == "GetQueryResultStream":
+            result["stream"] = observer.stream
         # Read after the measurement, which imports the filesystem's libraries.
         result["gil_enabled"] = gil_enabled()
         for query in result["queries"]:
@@ -574,16 +608,36 @@ def run(
                         destination=f"{locations['scratch']}trials/{trial}/",
                     )
                 else:
+                    sql = select_sql(
+                        resources["ScratchDatabase"],
+                        manifest["scales"][scale]["table"],
+                        case.shape,
+                        case.transport,
+                        case.engine,
+                    )
+                    if case.engine == "duckdb":
+                        # The workgroup sets the output location, so the SQL names the trial.
+                        marker = query_marker(manifest["run_id"], trial)
+                        key = (
+                            "DuckDBS3WorkGroup"
+                            if case.result_fetcher == "S3"
+                            else "DuckDBWorkGroup"
+                        )
+                        payload.update(
+                            workgroup=resources[key],
+                            marker=marker,
+                            output="",
+                            sql=f"{sql} /* {marker} */",
+                        )
+                    else:
+                        payload.update(
+                            workgroup=settings.workgroup,
+                            output=f"{locations['results']}trials/{trial}/",
+                            sql=sql,
+                        )
                     payload.update(
                         database=resources["ScratchDatabase"],
-                        output=f"{locations['results']}trials/{trial}/",
                         temp_table=f"b_{manifest['run_id']}_{trial}",
-                        sql=select_sql(
-                            resources["ScratchDatabase"],
-                            manifest["scales"][scale]["table"],
-                            case.shape,
-                            case.transport,
-                        ),
                         expected_rows=manifest["scales"][scale]["rows"],
                         fixture=manifest["fixtures"].get(f"{scale}-{case.shape}-{case.transport}"),
                     )

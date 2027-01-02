@@ -736,8 +736,8 @@ class TestQueueSafety:
         )
         # A trial process killed while writing leaves an incomplete final record.
         with pytest.warns(UserWarning, match="incomplete final record"):
-            assert trial_evidence(tmp_path) == ({"a"}, ("s3://b/runs/r/trials/t1/",))
-        assert trial_evidence(tmp_path / "missing") == (set(), ())
+            assert trial_evidence(tmp_path) == ({"a"}, ("s3://b/runs/r/trials/t1/",), {})
+        assert trial_evidence(tmp_path / "missing") == (set(), (), {})
 
     def test_jobs_of_a_missing_environment_stop_the_worker_before_claiming(
         self, tmp_path, monkeypatch
@@ -1866,3 +1866,55 @@ class TestWorkerCommand:
         assert main([*argv, "--name", "q", "--wait"]) == 0
         [queue] = queues
         assert (queue.bucket, queue.prefix) == ("bucket", "p/stack/fleet/q/")
+
+
+class TestDuckDB:
+    def test_jobs_name_the_engine_and_hold_slots_by_result_fetcher(self):
+        settings = Settings(scales={"medium": 100_000}, chunksizes=[10_000])
+        filters = Filters(family=["cursor", "pandas"], api=["sync"])
+        args = (settings, ["single"], ["medium"], ["flat"], filters)
+        v3 = expand_jobs(*args)
+        both = {j["id"]: j for j in expand_jobs(*args, engines=["v3", "duckdb"])}
+        assert all(both[j["id"]] == j and "--engine" not in j["args"] for j in v3)
+        duckdb = {i: j for i, j in both.items() if i.startswith("single-duckdb-medium-flat-")}
+        assert len(duckdb) == len(both) - len(v3)
+        assert all("--engine duckdb" in " ".join(j["args"]) for j in duckdb.values())
+        # Every cursor that pages through GetQueryResults holds a slot, and only those.
+        assert {i for i, j in duckdb.items() if j["api_heavy"]} == {
+            i for i in duckdb if "-api-" in i
+        }
+        assert all(j["api_weight"] == ("-api-" in i) for i, j in duckdb.items())
+        trials = settings.warmups + settings.repetitions
+        # The DataFrame cursors read pages of 1,000 rows whatever their arraysize is.
+        assert duckdb["single-duckdb-medium-flat-pandas-sync-api-rows-a100"]["pages"] == (
+            101 * trials
+        )
+        assert duckdb["single-duckdb-medium-flat-cursor-sync-api-rows-a100"]["pages"] == (
+            1001 * trials
+        )
+
+    def test_unreported_queries_are_found_by_the_marker_of_their_trial(
+        self, tmp_path, monkeypatch, use_athena
+    ):
+        start = {"event": "trial_start", "workgroup": "duckdb", "output": ""}
+        write_events(
+            tmp_path,
+            {**start, "trial": "failed", "marker": "pyathena-bench r/failed"},
+            {**start, "trial": "killed", "marker": "pyathena-bench r/killed"},
+            {**start, "trial": "done", "marker": "pyathena-bench r/done"},
+        )
+        (tmp_path / "trials.jsonl").write_text(json.dumps({"trial": "done", "status": "ok"}) + "\n")
+        scans = []
+
+        def scan(client_, workgroup, prefixes, ids, markers=()):
+            scans.append((workgroup, prefixes, markers))
+            ids.add("unreported")
+            return ids
+
+        athena = FakeAthena({"unreported": "RUNNING"})
+        use_athena(athena)
+        monkeypatch.setattr("pyathena_bench.fleet.active_queries", scan)
+        assert quiesce(Settings(poll_interval=0.01), tmp_path) == []
+        # One scan of the workgroup's history for all trials.
+        assert scans == [("duckdb", (), ("pyathena-bench r/failed", "pyathena-bench r/killed"))]
+        assert athena.stopped == ["unreported"]
