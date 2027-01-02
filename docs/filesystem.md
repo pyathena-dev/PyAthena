@@ -128,8 +128,8 @@ smaller of `batch_size` and the number of paired paths (for `put`, of the local 
 so that a batch keeps about `max_workers` requests in the request pool and as many parts
 in memory; a smaller positive `max_workers` given to the method is kept. A single paired
 path keeps the filesystem's `max_workers` by default. `cat`, `cat_ranges`, and a small `pipe` send their
-single request from the transfer's thread, so a `batch_size` larger than `max_workers`
-sends that many requests at once.
+single request from the transfer's thread, and so does a `get` that reads one range at a
+time, so a `batch_size` larger than `max_workers` sends that many requests at once.
 As with fsspec's `AsyncFileSystem`, the mapping of `pipe` may be any object other than a
 string with an `items()` method, such as a `dict` or a `types.MappingProxyType`, and the
 starts and ends of `cat_ranges` may be lists, tuples, or other sequences with one offset
@@ -218,7 +218,8 @@ needs `s3:GetObject` on the source in addition to `s3:DeleteObject`.
 
 `get` and `get_file` download each object in waves of parallel range reads of the block
 size: at most `max_workers` ranges at a time, and no more than the request pool runs at
-once. The ranges of a wave are written in order before the next wave is read, so a
+once. A wave of one range, such as that of an object no larger than a block, is read in
+the thread of the download instead of the request pool. The ranges of a wave are written in order before the next wave is read, so a
 download holds at most one wave of data, `max_workers` × the block size, apart from a
 range that a thread of the request pool has just read until its call returns. Without
 `compression`, a block size that is not positive reads an object in one range and holds

@@ -8243,7 +8243,8 @@ class S3File(AbstractBufferedFile):
         at most ``max_workers`` ranges at a time, but no more than the request
         pool of the filesystem runs at once, since the others would only wait
         with their bodies held. Each wave is read with :meth:`S3Executor.map()
-        <pyathena.filesystem.s3_executor.S3Executor.map>`, and its bodies are
+        <pyathena.filesystem.s3_executor.S3Executor.map>`, or in the calling
+        thread if it has only one range, and its bodies are
         written in order, each dropped once written, before the next wave is
         read, so that the download holds at most one wave of bodies; a thread
         of the pool that has just returned a body drops it when its call
@@ -8252,9 +8253,10 @@ class S3File(AbstractBufferedFile):
         stop came is not written. Each body is written as
         :meth:`_write_all` writes it.
 
-        A failure or an interrupt while a wave is read is raised as
-        :meth:`S3Executor.map()` raises it. One while its bodies are written,
-        including a failure of the write or of the callback, drops the bodies
+        A failure or an interrupt while a wave of several ranges is read is
+        raised as :meth:`S3Executor.map()` raises it. One while a single range
+        is read or the bodies of a wave are written, including a failure of
+        the write or of the callback, drops the bodies
         first, also from the completed frames of its traceback (see
         :meth:`S3MapResult.release()
         <pyathena.filesystem.s3_executor.S3MapResult.release>`).
@@ -8279,13 +8281,19 @@ class S3File(AbstractBufferedFile):
         mapped: S3MapResult[bytes] | None = None
         try:
             for wave_start in range(0, size, wave):
+                ranges = target.read_ranges(wave_start, wave_start + wave, block, window)
+                # Each wave is read with the parameters as they are now.
+                read = functools.partial(target.read_range, self.fs, self._request_core())
                 # Assigned within the try block, so that an interrupt right
                 # after the wave was read still drops its bodies.
-                mapped = self._executor.map(
-                    # Each wave is read with the parameters as they are now.
-                    functools.partial(target.read_range, self.fs, self._request_core()),
-                    target.read_ranges(wave_start, wave_start + wave, block, window),
-                )
+                if len(ranges) > 1:
+                    mapped = self._executor.map(read, ranges)
+                else:
+                    # In the calling thread, as _fetch_range() reads it, which
+                    # would only wait for a thread of the pool. Assigned before
+                    # the read, whose failure is then released as well.
+                    mapped = S3MapResult([], None)
+                    mapped.results.append(read(ranges[0]))
                 bodies = mapped.results
                 for i in range(len(bodies)):
                     self._write_all(outfile, cast(bytes, bodies[i]), callback)

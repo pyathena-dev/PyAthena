@@ -11441,6 +11441,28 @@ class TestS3FileSystem:
         assert observed == [part for wave in waves for part in (wave, len(wave))]
         assert callback.size == callback.value == 10
 
+    def test_get_file_reads_a_single_range_in_the_calling_thread(self):
+        # GH-1764: a wave of one range was read in a thread of the request
+        # pool, for which the calling thread only waited.
+        fs, _ = self._make_object_fs(b"0123456789")
+        threads = {}
+        get_object = fs.core.client.get_object.side_effect
+
+        def record(**request):
+            threads[request["Range"]] = threading.current_thread()
+            return get_object(**request)
+
+        fs.core.client.get_object.side_effect = record
+        outfile = io.BytesIO()
+        fs.get_file("s3://bucket/key", outfile=outfile, block_size=4, max_workers=2)
+        assert outfile.getvalue() == b"0123456789"
+        caller = threading.current_thread()
+        assert {range_: thread is caller for range_, thread in threads.items()} == {
+            "bytes=0-3": False,
+            "bytes=4-7": False,
+            "bytes=8-9": True,
+        }
+
     @pytest.mark.parametrize("data", [b"", b"012", b"01234567", b"0123456789"])
     def test_get_file_contents(self, tmp_path, data):
         # GH-1323: an empty object, less than a block, an exact multiple of
@@ -11691,11 +11713,13 @@ class TestS3FileSystem:
             gc.enable()
         assert held == [(8, 10)]
 
-    @pytest.mark.parametrize("failure", ["write", "wrapped_write", "callback", "interrupt"])
-    def test_get_file_failure_while_writing_keeps_no_bodies(self, failure):
-        # GH-1323 (F5): a failure while the bodies of a wave are written,
-        # including one that a write wraps in another error, keeps none of
-        # them in the traceback.
+    # GH-1764: also of a wave of one range, read in the calling thread.
+    @pytest.mark.parametrize("max_workers", [1, 2])
+    @pytest.mark.parametrize("failure", ["read", "write", "wrapped_write", "callback", "interrupt"])
+    def test_get_file_failure_keeps_no_bodies(self, failure, max_workers):
+        # GH-1323 (F5): a failure while the bodies of a wave are read or
+        # written, including one that a write wraps in another error, keeps
+        # none of them in the traceback.
         fs, _ = self._make_object_fs(b"0123456789")
         refs = []
 
@@ -11708,6 +11732,8 @@ class TestS3FileSystem:
         def read(path, range_, **kwargs):
             body = Body(get_object(path, range_, **kwargs))
             refs.append(weakref.ref(body))
+            if failure == "read" and len(refs) == max_workers:
+                raise OSError("failed")
             return body
 
         fs.core.get_object = read
@@ -11741,10 +11767,10 @@ class TestS3FileSystem:
                     outfile=Outfile(),
                     callback=Failing(),
                     block_size=4,
-                    max_workers=2,
+                    max_workers=max_workers,
                 )
             assert info.value.__traceback__ is not None
-            assert len(refs) == 2
+            assert len(refs) == max_workers
             assert all(ref() is None for ref in refs)
         finally:
             gc.enable()
