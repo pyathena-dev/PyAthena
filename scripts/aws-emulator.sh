@@ -12,7 +12,7 @@
 #
 #   scripts/aws-emulator.sh COMMAND [ARGUMENT...]
 #
-# `just test emulator` runs it in an environment without AWS settings. The
+# AWS_DEFAULT_REGION must be set. `just test emulator` runs it in an environment without AWS settings. The
 # proxy settings below then stop the clients that read them, such as boto3,
 # from reaching any other host.
 
@@ -50,17 +50,24 @@ ENTRYPOINT ["aws-emulator"]
 DOCKERFILE
 
 settings=$(mktemp -d)
-container=
+container=pyathena-aws-emulator-${settings##*.}
 cleanup() {
-    if [[ -n "$container" ]]; then docker rm --force "$container" > /dev/null; fi
     rm -rf "$settings"
+    wait
+    docker rm --force "$container" > /dev/null || true
 }
 trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-# The emulator keeps the objects in memory.
-container=$(docker run --detach --memory=4g --publish "127.0.0.1::$PORT" "$IMAGE" --port "$PORT")
+# Ctrl-C must not interrupt docker while it creates the container, which could
+# then appear after the cleanup. Job control gives docker its own process group,
+# and the cleanup waits for it. The emulator keeps the objects in memory.
+set -m
+docker run --detach --name "$container" --memory=4g --publish "127.0.0.1::$PORT" \
+    "$IMAGE" --port "$PORT" > /dev/null &
+set +m
+wait $!
 address=$(docker port "$container" "$PORT/tcp" | head -n 1)
 
 # The emulator generates a certificate and an access key at each start. Copy

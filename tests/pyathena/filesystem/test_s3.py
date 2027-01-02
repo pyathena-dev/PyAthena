@@ -14824,10 +14824,18 @@ class TestS3FileSystemLargeObject:
         self._assert_large_object(fs, path)
         assert not fs.exists(source)
 
+    @pytest.mark.parametrize("fs", [S3FileSystem], indirect=True)
     def test_append(self, fs, path, large_object):
         fs.cp_file(large_object, path)
         with fs.open(path, "ab") as f:
             f.write(b"appended")
+        self._assert_large_object(fs, path, tail=b"appended")
+
+    @pytest.mark.parametrize("fs", [AioS3FileSystem], indirect=True)
+    async def test_open_async_append(self, fs, path, large_object):
+        fs.cp_file(large_object, path)
+        async with await fs.open_async(path, "ab") as f:
+            await f.write(b"appended")
         self._assert_large_object(fs, path, tail=b"appended")
 
 
