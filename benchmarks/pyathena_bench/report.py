@@ -119,7 +119,15 @@ def summarize(trials: list[dict[str, Any]]) -> list[dict[str, Any]]:
             {
                 "scale": scale,
                 "case": case_id,
-                "engine": next((t["case"].get("engine") for t in group if "case" in t), None),
+                # The filesystem and objects suites query no engine.
+                "engine": next(
+                    (
+                        t["case"].get("engine")
+                        for t in group
+                        if "case" in t and t["case"].get("suite") not in {"filesystem", "objects"}
+                    ),
+                    None,
+                ),
                 "result_fetcher": ", ".join(sorted(fetchers)) or None,
                 "successful_trials": len(good),
                 "failed_trials": sum(

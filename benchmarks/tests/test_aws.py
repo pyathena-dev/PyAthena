@@ -551,6 +551,25 @@ def test_active_queries_scans_past_unprocessed_ids_before_raising():
     assert found == {"match", "later"}
 
 
+def test_active_queries_finds_the_trials_of_the_markers():
+    queries = [
+        {
+            "QueryExecutionId": trial,
+            "WorkGroup": "duckdb",
+            "Query": f"SELECT 1 /* pyathena-bench run/{trial} */",
+            "Status": {"State": state},
+        }
+        for trial, state in (("a", "RUNNING"), ("b", "QUEUED"), ("c", "RUNNING"), ("d", "FAILED"))
+    ]
+    pages = [{"QueryExecutionIds": [q["QueryExecutionId"] for q in queries]}]
+    athena = SimpleNamespace(
+        get_paginator=lambda operation: SimpleNamespace(paginate=lambda **kwargs: pages),
+        batch_get_query_execution=lambda **kwargs: {"QueryExecutions": queries},
+    )
+    markers = tuple(f"pyathena-bench run/{trial}" for trial in "abd")
+    assert active_queries(athena, "duckdb", (), markers=markers) == {"a", "b"}
+
+
 def test_active_queries_keeps_unprocessed_ids_when_a_later_request_fails():
     pages = [{"QueryExecutionIds": ["x"]}, {"QueryExecutionIds": ["later"]}]
 
@@ -654,6 +673,7 @@ class TestDuckDBWorkGroups:
     @pytest.mark.parametrize(
         ("name", "replacement", "message"),
         [
+            ("pyathena", workgroup("DuckDB"), "must run Athena engine version 3"),
             ("bench-duckdb", workgroup("Athena engine version 3"), "must be enabled and run"),
             ("bench-duckdb", workgroup("DuckDB"), "managed storage"),
             (
@@ -689,12 +709,16 @@ class TestDuckDBWorkGroups:
             "bench-duckdb": [query("managed", "bench-duckdb", RUN, "RUNNING")],
             "bench-duckdb-s3": [
                 query("done", "bench-duckdb-s3", RUN, "SUCCEEDED"),
+                # Queued when it was listed, so without the name of its result file.
+                {**query("stopped", "bench-duckdb-s3", RUN, "QUEUED"), "ResultConfiguration": {}},
                 query("foreign", "bench-duckdb-s3", "b" * 32, "RUNNING"),
             ],
         }
         queries = {q["QueryExecutionId"]: q for group in history.values() for q in group}
         keys = ["duckdb/done.csv", "duckdb/done.csv.metadata", "duckdb/foreign.csv"]
+        parts = ["duckdb/stopped.csv", "duckdb/foreign.csv"]
         deleted = []
+        aborted = []
 
         class Fake:
             def get_paginator(self, operation):
@@ -702,6 +726,9 @@ class TestDuckDBWorkGroups:
                     if operation == "list_query_executions":
                         ids = [q["QueryExecutionId"] for q in history[kwargs["WorkGroup"]]]
                         return [{"QueryExecutionIds": ids}]
+                    if operation == "list_multipart_uploads":
+                        found = [k for k in parts if k.startswith(kwargs["Prefix"])]
+                        return [{"Uploads": [{"Key": k, "UploadId": k} for k in found]}]
                     if operation == "list_objects_v2":
                         found = [k for k in keys if k.startswith(kwargs["Prefix"])]
                         return [{"Contents": [{"Key": k} for k in found]}]
@@ -718,6 +745,9 @@ class TestDuckDBWorkGroups:
             def stop_query_execution(self, **kwargs):
                 queries[kwargs["QueryExecutionId"]]["Status"]["State"] = "CANCELLED"
 
+            def abort_multipart_upload(self, **kwargs):
+                aborted.append(kwargs["Key"])
+
             def delete_objects(self, **kwargs):
                 deleted.extend(o["Key"] for o in kwargs["Delete"]["Objects"])
                 return {}
@@ -725,5 +755,11 @@ class TestDuckDBWorkGroups:
         monkeypatch.setattr("pyathena_bench.aws.client", lambda *args: Fake())
         cleanup(Settings(), manifest(), tmp_path / "manifest.json", trials_only=trials_only)
         states = {query_id: q["Status"]["State"] for query_id, q in queries.items()}
-        assert states == {"managed": "CANCELLED", "done": "SUCCEEDED", "foreign": "RUNNING"}
+        assert states == {
+            "managed": "CANCELLED",
+            "done": "SUCCEEDED",
+            "stopped": "CANCELLED",
+            "foreign": "RUNNING",
+        }
+        assert aborted == ["duckdb/stopped.csv"]
         assert deleted == ["duckdb/done.csv", "duckdb/done.csv.metadata"]

@@ -381,6 +381,8 @@ def test_duckdb_projection_differs_only_for_temporal_columns():
     assert re.findall(r" AS (\w+)(?:,| FROM)", temporal) == (
         re.findall(r" AS (\w+)(?:,| FROM)", version_3)
     )
+    zones = re.findall(r"(\S+) AS event_time_(?:utc|zone|offset)", temporal)
+    assert zones == ['make_timestamptz("timestamp")'] * 3
     for shape, transport, engine in (
         ("json", "csv", "duckdb"),
         ("flat", "unload", "duckdb"),

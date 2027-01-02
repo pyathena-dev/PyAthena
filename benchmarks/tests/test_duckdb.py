@@ -184,6 +184,14 @@ def test_a_resumed_stream_is_counted_once_in_its_bytes(run_trial):
     assert result["api_calls"]["GetQueryResultStream"] == 2
 
 
+def test_a_denied_stream_case_reads_no_rows_another_way(run_trial):
+    result = run_trial(Case("cursor", transport="stream", engine="duckdb"), FakeAthena(deny=True))
+    assert result["status"] == "error"
+    assert "AccessDeniedException" in result["queries"][0]["error"]
+    # The request for the metadata only.
+    assert result["api_calls"]["GetQueryResults"] == 1
+
+
 def test_an_auto_case_that_falls_back_is_an_error(run_trial):
     result = run_trial(Case("cursor", transport="auto", engine="duckdb"), FakeAthena(deny=True))
     assert result["status"] == "error"

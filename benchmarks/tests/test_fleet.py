@@ -1883,6 +1883,7 @@ class TestDuckDB:
         assert {i for i, j in duckdb.items() if j["api_heavy"]} == {
             i for i in duckdb if "-api-" in i
         }
+        assert all(j["api_weight"] == ("-api-" in i) for i, j in duckdb.items())
         trials = settings.warmups + settings.repetitions
         # The DataFrame cursors read pages of 1,000 rows whatever their arraysize is.
         assert duckdb["single-duckdb-medium-flat-pandas-sync-api-rows-a100"]["pages"] == (

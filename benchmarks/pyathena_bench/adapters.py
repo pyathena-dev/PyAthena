@@ -385,6 +385,7 @@ async def measure_query(adapter: Adapter, cursor: Any, sql: str, expected: int) 
                 "status": "error",
                 "error": f"Expected the result fetcher {case.result_fetcher}, got {fetcher}",
                 "query_id": query_id,
+                "result_fetcher": fetcher,
                 "total_seconds": end - start,
             }
         return {
@@ -455,6 +456,7 @@ async def run_adapter(
                     "status": "ok" if count == expected else "row_count_mismatch",
                     "rows": count,
                     "expected_rows": expected,
+                    "result_fetcher": result._result_fetcher,
                     "init_seconds": ready - start,
                     "total_seconds": time.perf_counter() - start,
                     "query_id": fixture["response"]["QueryExecution"]["QueryExecutionId"],

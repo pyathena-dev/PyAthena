@@ -20,6 +20,7 @@ from pathlib import Path
 from pyathena_bench.aws import (
     cleanup,
     client,
+    duckdb_results,
     preflight,
     prepare,
     prepare_fixtures,
@@ -265,6 +266,9 @@ def main(argv: list[str] | None = None) -> int:
                             set(run_locations(resources, manifest["run_id"]).values())
                         )
                     ],
+                    "duckdb_results": (
+                        f"{duckdb_results(resources)}<ID of a query that names the run>*"
+                    ),
                     "preserve_inputs_and_fixtures": args.trials_only,
                 },
                 indent=2,

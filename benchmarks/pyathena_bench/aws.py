@@ -24,7 +24,7 @@ import boto3
 from botocore.config import Config
 from botocore.exceptions import ClientError
 
-from pyathena.engine import ATHENA_DUCKDB
+from pyathena.engine import ATHENA_DUCKDB, ATHENA_ENGINE_VERSION_3
 from pyathena.util import parse_output_location
 from pyathena_bench.config import Settings, identifier, select_sql, write_json
 from pyathena_bench.objects import delete_objects
@@ -188,6 +188,9 @@ def preflight(settings: Settings, stack: str) -> dict[str, str]:
     configuration = workgroup["Configuration"]
     if workgroup["State"] != "ENABLED" or configuration.get("EnforceWorkGroupConfiguration"):
         raise ValueError("Workgroup must be enabled and allow a dedicated output location")
+    engine = configuration.get("EngineVersion", {}).get("EffectiveEngineVersion")
+    if engine != ATHENA_ENGINE_VERSION_3:
+        raise ValueError(f"Workgroup must run {ATHENA_ENGINE_VERSION_3}, not {engine}")
     if configuration.get("ManagedQueryResultsConfiguration", {}).get("Enabled"):
         raise ValueError("Benchmarks require S3 query results")
     for key, location in (
@@ -713,14 +716,13 @@ def cleanup(
     The run's objects are under ``runs/<run_id>/`` in the scratch bucket
     (inputs and fixtures) and in the stack's results location (trial outputs);
     both are cleaned. The queries of trials on Athena DuckDB are found by the
-    marker of the run in their SQL, and their result files by the output
-    locations in the query history, which Athena keeps for 45 days.
+    marker of the run in their SQL, in the query history that Athena keeps for
+    45 days, and their result files by the query IDs.
     """
     resources = validate_manifest(settings, manifest)
     session_ = session(settings)
     run_id = manifest["run_id"]
     roots = tuple(sorted(set(run_locations(resources, run_id).values())))
-    locations = [split_location(root) for root in roots]
     athena = client(session_, "athena")
     # Discover queries whose worker died before returning its query ID.
     # The query prefix is checked against live Athena output metadata.
@@ -782,8 +784,15 @@ def cleanup(
     for table in tables:
         glue.delete_table(DatabaseName=resources["ScratchDatabase"], Name=table)
     s3 = client(session_, "s3")
-    for bucket, root in locations:
-        prefix = root + "trials/" if trials_only else root
+    locations = [f"{root}trials/" if trials_only else root for root in roots]
+    # Athena names a query's result file, and the files next to it, after the query.
+    locations += [
+        f"{duckdb_results(resources)}{query_id}"
+        for query_id, query in sorted(duckdb.items())
+        if query["WorkGroup"] == resources["DuckDBS3WorkGroup"]
+    ]
+    for location in locations:
+        bucket, prefix = parse_output_location(location)
         for page in s3.get_paginator("list_multipart_uploads").paginate(
             Bucket=bucket, Prefix=prefix
         ):
@@ -791,13 +800,7 @@ def cleanup(
                 s3.abort_multipart_upload(
                     Bucket=bucket, Key=upload["Key"], UploadId=upload["UploadId"]
                 )
-        delete_objects(s3, f"s3://{bucket}/{prefix}")
-    for query_id, query in duckdb.items():
-        output = query.get("ResultConfiguration", {}).get("OutputLocation", "")
-        # Managed query results have no output location and expire by themselves.
-        if output.startswith(duckdb_results(resources)) and query_id in output:
-            # The result file and the files named after it, such as its metadata.
-            delete_objects(s3, output[: output.index(query_id) + len(query_id)])
+        delete_objects(s3, location)
     if not trials_only:
         manifest["cleaned"] = True
     write_json(path, manifest)

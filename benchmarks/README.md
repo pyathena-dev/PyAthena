@@ -174,7 +174,7 @@ uv run --no-sync python -m pyathena_bench prepare \
 ```
 
 `preflight` only reads metadata.
-It checks the live stack identity, source location and partition, whether the workgroup permits a dedicated S3 output location, and the engine and result location of the Athena DuckDB workgroups.
+It checks the live stack identity, source location and partition, whether the workgroup runs engine version 3 and permits a dedicated S3 output location, and the engine and result location of the Athena DuckDB workgroups.
 `prepare` submits CTAS and count queries and incurs Athena and S3 usage.
 Select additional scales in the initial preparation command when needed.
 Each preparation needs a new manifest filename; failed preparation leaves a manifest for cleanup.
@@ -247,6 +247,7 @@ The cases are the synchronous cursors in the single-query suite, with the flat, 
 Chunk sizes apply to the pandas and Polars reads of `csv` and `stream`.
 Athena DuckDB has no UNLOAD, and the harness does not run Wrangler, `pandas.read_sql_query()`, or the json workload on it.
 Each trial records the fetcher that its cursor used, and a trial whose cursor used another one than the table lists fails, for example an `auto` trial whose stream request was denied.
+SQLAlchemy cases also force the fetcher of their driver, but record none, because `pandas.read_sql_query()` does not expose the cursor.
 
 Both engines read the same snapshots, which version 3 prepares.
 Athena DuckDB accepts no output location per query, so the SQL of each trial ends with a comment that names the run and the trial, `/* pyathena-bench <run_id>/<trial> */`, by which `cleanup` and the fleet workers find the queries of a run or of a stopped trial.
@@ -736,7 +737,7 @@ uv run --env-file ../.env --locked python -m pyathena_bench cleanup \
 
 Run `cleanup` from the revision that deployed the stack and prepared the manifest: another revision can require other stack outputs, and a stack updated after the preparation no longer matches the manifest.
 Cleanup checks the live stack identity, cancels and waits for matching active queries, removes run-prefixed scratch tables, aborts matching multipart uploads, and removes the run's prefix `runs/<run_id>/` in the scratch bucket and in the results location.
-The queries of Athena DuckDB are matched by the run that their SQL names, and `cleanup`, also with `--trials-only`, deletes the result files of those that the workgroup's query history still lists, which Athena keeps for 45 days.
+The queries of Athena DuckDB are matched by the run that their SQL names, and `cleanup`, also with `--trials-only`, deletes the result files, `duckdb/<query_id>*`, and aborts the multipart uploads of those that the workgroup's query history still lists, which Athena keeps for 45 days.
 History discovery uses [batches of up to 50 query IDs](https://docs.aws.amazon.com/athena/latest/APIReference/API_BatchGetQueryExecution.html); completed queries need no cancellation calls.
 Unavailable recorded query metadata produces a warning and falls back to scanning live history; errors inspecting that history stop cleanup before deletion.
 The transfer copy under `reports/` remains until the final stack teardown.

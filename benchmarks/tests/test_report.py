@@ -286,6 +286,19 @@ class TestReport:
         assert (row["successful_trials"], row["failed_trials"]) == ("1", "1")
 
 
+def test_summary_names_an_engine_only_for_queries():
+    base = {"scale": "small", "status": "unsupported", "reason": "x"}
+    trials = [
+        {**base, "case_id": suite, "case": {"suite": suite, "engine": "v3"}}
+        for suite in ("single", "filesystem", "objects")
+    ]
+    assert {r["case"]: r["engine"] for r in summarize(trials)} == {
+        "single": "v3",
+        "filesystem": None,
+        "objects": None,
+    }
+
+
 def test_summary_shows_the_fetcher_requests_and_stream_of_duckdb_trials():
     trials = [
         {

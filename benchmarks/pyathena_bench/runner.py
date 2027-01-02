@@ -123,6 +123,7 @@ class Observer:
                     "query_id": query_id,
                     "observed_complete_at": time.perf_counter(),
                     "state": query["Status"]["State"],
+                    "output": query.get("ResultConfiguration", {}).get("OutputLocation"),
                     "statistics": query.get("Statistics", {}),
                     "engine": query.get("EngineVersion", {}),
                 }
