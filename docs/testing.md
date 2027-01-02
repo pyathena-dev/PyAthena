@@ -196,6 +196,31 @@ just test offline-sqla 2.1.9   # a given release
 
 uv resolves a series from `pyproject.toml`, and the recipe prints the SQLAlchemy version that it runs.
 
+(testing-emulator)=
+
+### Run the filesystem tests on AWS Emulator
+
+`just test emulator` runs the tests under `tests/pyathena/filesystem/` that carry the `aws` mark on a local [AWS Emulator](https://github.com/aws/aws-emulator), without AWS credentials or charges.
+It needs Docker:
+
+```bash
+just test emulator
+```
+
+The recipe removes the AWS settings as `just test offline` does, and [scripts/aws-emulator.sh](https://github.com/pyathena-dev/PyAthena/blob/master/scripts/aws-emulator.sh) then builds an image of a pinned release, starts the emulator with telemetry off, runs the tests with the access key that the emulator generates, and removes the container.
+boto3 reaches only the emulator: `AWS_ENDPOINT_URL` names it, and the proxy settings send the requests to any other host to a name that does not resolve.
+
+Some tests differ from a run on AWS:
+
+- The session creates no database or table, which the filesystem tests do not use.
+- The [null-version moves](#s3-null-version-moves) run without the 15-minute wait.
+- `TestS3FileSystemLargeObject` runs only there, because its objects cost money on AWS.
+  It checks the parts and the completed object of a multipart upload, and `cp_file()`, `mv()`, and appends of an object over 5 GiB, which it composes from server-side copies of a small upload: the emulator refuses a request body over 16 MiB and keeps about 1 GiB of uploaded data.
+
+Use it while you change the filesystem, before the run on AWS.
+It does not replace that run: the emulator can differ from S3, and performance and throttling are not comparable.
+The cursor and SQLAlchemy tests do not run there, because its Athena fails many of their queries and returns other values for some.
+
 ### S3 null-version moves
 
 The null-version move regression tests create three dedicated temporary buckets:
@@ -224,6 +249,7 @@ test session permissions. The fixture deletes all versions and delete markers,
 then removes its buckets, including when a test fails. An interrupted process may
 leave buckets behind; remove only the buckets created by that run.
 
+`just test emulator` runs the same cases without AWS.
 Ordinary CI does not enable these tests. Its state-specific mock regression tests
 and existing AWS suite still run; report the opt-in results separately.
 
@@ -345,6 +371,11 @@ gh workflow run test.yaml --ref <branch> -f python-versions=3.11,3.14
 
 The Release workflow runs the same suites on every supported Python version for the tagged commit before building, and publishes nothing unless all of them pass.
 If they fail, nothing is published, and the documentation leaves out the tag because it only lists tags with a GitHub release; delete the tag, fix the failure, and push the tag again.
+
+The AWS Emulator workflow runs `just test emulator` on the newest supported Python version, without AWS credentials, for pull requests that change related files, including Drafts and external forks.
+The related files are `pyathena/filesystem/`, its tests, the Python modules directly under `pyathena/`, `tests/`, and `tests/pyathena/`, `tests/resources/`, `pyproject.toml`, `uv.lock`, `justfile`, `scripts/aws-emulator.sh`, and the workflow itself.
+It also runs when such a change reaches `master`, which keeps the image of the emulator in the cache that pull requests read.
+The AWS suites and the Release workflow do not wait for it.
 
 Project policy excludes external-fork pull requests from AWS integration CI.
 Maintainers do not approve those jobs as a substitute for contributor testing.

@@ -29,8 +29,8 @@ Keep unrelated worktrees and changes intact.
 4. Complete [self-review](../self-review/SKILL.md), then [self-review-round-two](../self-review-round-two/SKILL.md), fixing verified findings and validating affected behavior.
 5. Collect [independent-review](../independent-review/SKILL.md).
    Repairs pass through both self-review perspectives and an independent follow-up, until a pass returns no [valid finding](#judge-review-findings).
-6. Draft PRs run only the offline checks; `gh pr ready` starts the AWS jobs.
-   Before it, confirm the published head matches the reviewed head, the offline checks have completed successfully, and the PR has no merge conflict.
+6. Draft PRs run only the offline checks and, for the filesystem, the AWS Emulator workflow; `gh pr ready` starts the AWS jobs.
+   Before it, confirm the published head matches the reviewed head, these checks have completed successfully, and the PR has no merge conflict.
    After it, check the current PR with `gh pr view` and `gh pr checks`, and confirm all applicable checks have completed successfully.
    If an AWS job fails, return the PR to Draft with `gh pr ready --undo` until the failure is resolved.
    To obtain AWS results while the PR is still Draft, dispatch the Test workflow on its branch.
@@ -88,6 +88,7 @@ Prefer existing fixtures and integration classes; do not build a parallel mock f
 | Dependency, packaging, or CI configuration | Affected build/install checks and supported Python/dependency combinations from `pyproject.toml`, `uv.lock`, and CI |
 
 The `tests/pyathena/` directory includes AWS integration tests; `just test offline` runs its tests that need no AWS without credentials, and `-m aws` with a path selects the AWS tests that a change affects.
+`just test emulator` runs those of the filesystem on a local AWS Emulator without charges; it does not replace the run on AWS.
 Before a live AWS run or CI retry, inspect active Test and Release workflows with `gh run list --workflow test.yaml` and `gh run list --workflow release.yaml`, and check known local test runs.
 The Release workflow runs every AWS suite; a Test run that a `pull_request` event started for a Draft PR runs only the offline checks, while a dispatched run uses AWS.
 Separate worktrees do not isolate AWS accounts, quotas, or shared test resources.

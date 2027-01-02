@@ -45,7 +45,8 @@ def versioning_buckets(aws_test_schema):
 
         # AWS recommends waiting 15 minutes after first enabling versioning
         # before writing. Both versioned buckets propagate during this wait.
-        deadline = time.monotonic() + 15 * 60
+        # AWS Emulator applies the change at once.
+        deadline = time.monotonic() + (0 if ENV.emulator else 15 * 60)
         while (remaining := deadline - time.monotonic()) > 0:
             time.sleep(min(30, remaining))
         for status in ("Enabled", "Suspended"):

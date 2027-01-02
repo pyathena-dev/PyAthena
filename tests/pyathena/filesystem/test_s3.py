@@ -59,6 +59,7 @@ from pyathena.filesystem.s3 import (
     S3FileTarget,
     _handed_over_closes,
 )
+from pyathena.filesystem.s3_async import AioS3FileSystem
 from pyathena.filesystem.s3_core import S3Core, S3DeleteBatch, S3MultipartCopyPlan
 from pyathena.filesystem.s3_errors import S3ClientError
 from pyathena.filesystem.s3_executor import S3Executor, S3ThreadPool, _S3Batch, _S3PoolScope
@@ -13693,7 +13694,8 @@ class TestS3FileSystem:
         with pytest.raises(FileNotFoundError):
             fs.info(file)
 
-        now = datetime.now(UTC)
+        # LastModified is in whole seconds.
+        now = datetime.now(UTC).replace(microsecond=0)
         fs.pipe(file, b"a")
         s3_path = S3Path.parse(file)
         fs.invalidate_cache()
@@ -14712,6 +14714,129 @@ class TestS3FileSystem:
 
             actual = pandas.read_csv(path)
             pandas.testing.assert_frame_equal(actual, df)
+
+
+@pytest.mark.skipif(
+    not ENV.emulator, reason="Large objects cost money on AWS; run `just test emulator`."
+)
+class TestS3FileSystemLargeObject:
+    """Multipart uploads and objects over 5 GiB, on AWS Emulator only (GH-1759).
+
+    The emulator refuses request bodies over 16 MiB and keeps about 1 GiB of
+    uploaded data, which server-side copies do not count toward.
+    """
+
+    # Larger than one CopyObject or UploadPartCopy can copy (5 GiB).
+    LARGE_SIZE = 5 * 2**30 + 2**20
+
+    @pytest.fixture(params=[S3FileSystem, AioS3FileSystem])
+    def fs(self, request, aws_test_schema):
+        with contextlib.closing(connect()) as conn:
+            yield s3_filesystem(conn, request.param, skip_instance_cache=True)
+
+    @pytest.fixture
+    def path(self):
+        return (
+            f"s3://{ENV.s3_staging_bucket}/{ENV.s3_staging_key}{ENV.schema}/"
+            f"filesystem/large_object/{uuid.uuid4()}"
+        )
+
+    @pytest.fixture(scope="class")
+    def large_object(self, aws_test_schema):
+        """Compose an object of ``LARGE_SIZE`` bytes from copies of one upload.
+
+        Each MiB of the upload starts with its index, and the last MiB of the
+        object is ``T``.
+        The upload is small because every pytest-xdist worker makes its own,
+        and together they must fit in the emulator.
+
+        Returns:
+            The object's path.
+        """
+        client = boto3.client("s3")
+        bucket = ENV.s3_staging_bucket
+        prefix = f"{ENV.s3_staging_key}{ENV.schema}/filesystem/large_object"
+        seed, key = f"{prefix}/seed", f"{prefix}/source"
+        fs = S3FileSystem(skip_instance_cache=True)
+        fs.pipe_file(
+            f"s3://{bucket}/{seed}",
+            b"".join(i.to_bytes(8, "big").ljust(2**20, b"\0") for i in range(32)),
+        )
+        upload_id = client.create_multipart_upload(Bucket=bucket, Key=key)["UploadId"]
+        upload = {"Bucket": bucket, "Key": key, "UploadId": upload_id}
+        etags = [
+            client.upload_part_copy(
+                **upload, PartNumber=number, CopySource={"Bucket": bucket, "Key": seed}
+            )["CopyPartResult"]["ETag"]
+            for number in range(1, 161)
+        ]
+        etags.append(client.upload_part(**upload, PartNumber=161, Body=b"T" * 2**20)["ETag"])
+        client.complete_multipart_upload(
+            **upload,
+            MultipartUpload={
+                "Parts": [{"PartNumber": i, "ETag": etag} for i, etag in enumerate(etags, 1)]
+            },
+        )
+        return f"s3://{bucket}/{key}"
+
+    def _assert_large_object(self, fs, path, tail=b""):
+        fs.invalidate_cache()
+        assert fs.info(path)["size"] == self.LARGE_SIZE + len(tail)
+        # The first and last MiB of a seed, and those around the middle and
+        # the 5 GiB boundary, where the parts of a copy can meet.
+        for index in (0, 31, 32, 2559, 2560, 2561, 5119):
+            offset = index * 2**20
+            assert fs.cat_file(path, start=offset, end=offset + 8) == (index % 32).to_bytes(
+                8, "big"
+            )
+        offset = 5 * 2**30
+        assert fs.cat_file(path, start=offset - 4, end=offset + 4) == b"\0" * 4 + b"T" * 4
+        assert fs.cat_file(path, start=self.LARGE_SIZE - 4) == b"T" * 4 + tail
+
+    def test_put_file_parts(self, fs, path, tmp_path):
+        block_size = 8 * 2**20
+        data = os.urandom(16 * block_size + 6 * 2**20)
+        source, destination = tmp_path / "source", tmp_path / "destination"
+        source.write_bytes(data)
+
+        fs.put_file(str(source), path, block_size=block_size)
+
+        client = boto3.client("s3")
+        s3_path = S3Path.parse(path)
+        for number in range(1, 18):
+            part = client.get_object(Bucket=s3_path.bucket, Key=s3_path.key, PartNumber=number)
+            assert part["PartsCount"] == 17
+            with part["Body"] as body:
+                assert body.read() == data[(number - 1) * block_size : number * block_size]
+        assert not fs.list_multipart_uploads(path)
+        fs.get_file(path, str(destination))
+        assert destination.read_bytes() == data
+
+    def test_cp_file(self, fs, path, large_object):
+        fs.cp_file(large_object, path)
+        self._assert_large_object(fs, path)
+        assert not fs.list_multipart_uploads(path)
+
+    def test_mv(self, fs, path, large_object):
+        source = f"{path}-source"
+        fs.cp_file(large_object, source)
+        fs.mv(source, path)
+        self._assert_large_object(fs, path)
+        assert not fs.exists(source)
+
+    @pytest.mark.parametrize("fs", [S3FileSystem], indirect=True)
+    def test_append(self, fs, path, large_object):
+        fs.cp_file(large_object, path)
+        with fs.open(path, "ab") as f:
+            f.write(b"appended")
+        self._assert_large_object(fs, path, tail=b"appended")
+
+    @pytest.mark.parametrize("fs", [AioS3FileSystem], indirect=True)
+    async def test_open_async_append(self, fs, path, large_object):
+        fs.cp_file(large_object, path)
+        async with await fs.open_async(path, "ab") as f:
+            await f.write(b"appended")
+        self._assert_large_object(fs, path, tail=b"appended")
 
 
 class TestS3FileTarget:
