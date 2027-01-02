@@ -372,6 +372,9 @@ gh workflow run test.yaml --ref <branch> -f python-versions=3.11,3.14
 The Release workflow runs the same suites on every supported Python version for the tagged commit before building, and publishes nothing unless all of them pass.
 If they fail, nothing is published, and the documentation leaves out the tag because it only lists tags with a GitHub release; delete the tag, fix the failure, and push the tag again.
 
+The AWS Emulator workflow runs `just test emulator` on the newest supported Python version, without AWS credentials, for pull requests that change the filesystem, its tests, or the files that they share with others, including Drafts and external forks.
+The AWS suites and the Release workflow do not wait for it.
+
 Project policy excludes external-fork pull requests from AWS integration CI.
 Maintainers do not approve those jobs as a substitute for contributor testing.
 Checks without AWS access may still run on a fork pull request.

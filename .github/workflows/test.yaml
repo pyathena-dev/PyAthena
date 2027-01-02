@@ -215,8 +215,8 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           REQUESTED_VERSIONS: ${{ inputs.python-versions }}
           # Every supported version, oldest first; keep in sync with the
-          # pyproject.toml classifiers, the offline job's version, and the
-          # offline-sqla job's matrix.
+          # pyproject.toml classifiers, the offline job's version, the
+          # offline-sqla job's matrix, and the version in emulator.yaml.
           PYTHON_VERSIONS: '["3.11", "3.12", "3.13", "3.14", "3.15"]'
         run: |
           case "$EVENT_NAME" in

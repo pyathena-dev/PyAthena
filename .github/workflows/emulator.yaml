@@ -1,0 +1,57 @@
+# Copyright 2027 The PyAthena authors
+#
+# Licensed under the MIT License.
+# See LICENSE or https://opensource.org/licenses/MIT.
+#
+# SPDX-License-Identifier: MIT
+
+name: AWS Emulator
+
+# The filesystem tests that use AWS, on a local AWS Emulator, with no AWS
+# credentials. Draft and external-fork pull requests run them too. This is
+# separate from the Test workflow, so that a failure of the emulator or of its
+# download stops neither the AWS suites nor a release.
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/emulator.yaml'
+      - 'justfile'
+      - 'pyathena/*.py'
+      - 'pyathena/filesystem/**'
+      - 'pyproject.toml'
+      - 'scripts/aws-emulator.sh'
+      - 'tests/*.py'
+      - 'tests/pyathena/*.py'
+      - 'tests/pyathena/filesystem/**'
+      - 'tests/resources/**'
+      - 'uv.lock'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  emulator:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7.6.0
+        with:
+          python-version: '3.15'
+          enable-cache: true
+      # As in test.yaml, uv's Python 3.13+ cannot compile Python.h.
+      - uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
+        with:
+          python-version: '3.15'
+      - uses: taiki-e/install-action@7a79fe8c3a13344501c80d99cae481c1c9085912 # v2.81.10
+        with:
+          tool: just
+      - run: just test emulator
