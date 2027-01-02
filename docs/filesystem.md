@@ -125,11 +125,11 @@ and with `-1`, it is the filesystem's `max_workers`. The transfers of a batch ru
 threads of their own. With several transfers at once, each object sends at most
 `max(1, max_workers // n)` range reads, parts, or part copies at once, `n` being the
 smaller of `batch_size` and the number of paired paths (for `put`, of the local files),
-so that a batch runs about `max_workers` requests at once and keeps as many parts
-in memory; a smaller positive `max_workers` given to the method is kept. A single paired
+so that the transfers share the filesystem's `max_workers`; a smaller positive `max_workers` given to the method is kept. A single paired
 path keeps the filesystem's `max_workers` by default. `cat`, `cat_ranges`, and a small `pipe` send their
-single request from the transfer's thread, and so does a `get` that reads one range at a
-time, so a `batch_size` larger than `max_workers` sends that many requests at once.
+single request from the transfer's thread, and a `get` that reads one range at a time
+sends each request from it, so with `S3FileSystem` a `batch_size` larger than
+`max_workers` sends that many requests at once.
 As with fsspec's `AsyncFileSystem`, the mapping of `pipe` may be any object other than a
 string with an `items()` method, such as a `dict` or a `types.MappingProxyType`, and the
 starts and ends of `cat_ranges` may be lists, tuples, or other sequences with one offset

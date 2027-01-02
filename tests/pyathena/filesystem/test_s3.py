@@ -11467,6 +11467,7 @@ class TestS3FileSystem:
         # GH-1764: the downloads of one range at a time do not wait for the
         # request pool, so batch_size alone limits them, as those of cat().
         fs, _ = self._make_object_fs(b"data")
+        fs.max_workers = 1
         fs._request_pool = S3ThreadPool(1)
         both_reading = threading.Barrier(2, timeout=EVENT_TIMEOUT)
         get_object = fs.core.client.get_object.side_effect

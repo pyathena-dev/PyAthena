@@ -3026,11 +3026,10 @@ class S3FileSystem(AbstractFileSystem):
         """Return the arguments of the per-object calls of a batch operation.
 
         With several calls at once, each object gets ``max_workers //
-        concurrency`` parallel requests, at least one, so that a batch runs
-        about ``max_workers`` requests at once, or one for each call if the
-        calls are more. A ``max_workers`` of the caller is capped at that;
-        None or 0 takes it, also for a single call, which then gets the
-        ``max_workers`` of the filesystem.
+        concurrency`` parallel requests, at least one, so that the calls
+        share the ``max_workers`` of the filesystem. A ``max_workers`` of the
+        caller is capped at that; None or 0 takes it, also for a single call,
+        which then gets the ``max_workers`` of the filesystem.
 
         Args:
             concurrency: The number of calls that run at once.
@@ -3056,10 +3055,9 @@ class S3FileSystem(AbstractFileSystem):
     ) -> S3MapResult[T]:
         """Run the per-object calls of a batch operation.
 
-        The calls are composite: each one sends requests of its object, and
-        can wait for some of them in the request pool. They run in threads of
-        a pool of their own, at most ``concurrency`` at once, and never in
-        the request pool. A single
+        The calls are composite: one can wait for requests of its object in
+        the request pool. They run in threads of a pool of their own, at most
+        ``concurrency`` at once, and never in the request pool. A single
         item runs in the calling thread, as the map would: not once an
         enclosing stop scope has stopped, and a ``CancelledError`` always
         counts. See :meth:`S3Executor.map()
