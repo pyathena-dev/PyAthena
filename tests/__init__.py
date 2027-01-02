@@ -38,6 +38,8 @@ class Env:
         # result location; the DuckDB tests skip when they are unset.
         self.duckdb_work_group = os.getenv("AWS_ATHENA_DUCKDB_WORKGROUP")
         self.duckdb_s3_work_group = os.getenv("AWS_ATHENA_DUCKDB_S3_WORKGROUP")
+        # Set by scripts/aws-emulator.sh: AWS_ENDPOINT_URL is a local emulator.
+        self.emulator = os.getenv("PYATHENA_TEST_AWS_EMULATOR") == "1"
         self.schema = "pyathena_test_" + "".join(
             random.choices(string.ascii_lowercase + string.digits, k=10)
         )

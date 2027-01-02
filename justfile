@@ -41,7 +41,7 @@ lint: license-headers
 license-headers:
     uv run python scripts/check_license_headers.py
 
-# Run tests: just test (pyathena|offline|offline-sqla SERIES|VERSION|sqla|sqla-async|sqla-duckdb)
+# Run tests: just test (pyathena|offline|emulator|offline-sqla SERIES|VERSION|sqla|sqla-async|sqla-duckdb)
 test *args:
     #!/usr/bin/env bash
     set -euo pipefail
@@ -65,6 +65,7 @@ _test-help:
     @echo "Targets:"
     @echo "  pyathena    Run the PyAthena tests, including AWS integration tests (runs lint first)"
     @echo "  offline     Run the PyAthena tests that need no AWS, with no AWS credentials"
+    @echo "  emulator    Run the filesystem tests that use AWS on AWS Emulator in Docker"
     @echo "  offline-sqla SERIES|VERSION"
     @echo "              Run the SQLAlchemy tests that need no AWS and collect the compliance"
     @echo "              suites on the latest release of a series, such as 2.0, or a version"
@@ -102,6 +103,11 @@ _offline *command:
 
 _test-offline:
     @just _offline uv run --no-sync --no-env-file pytest -n auto -p no:rerunfailures -m "not aws" tests/pyathena/
+
+# The filesystem tests that use AWS, on a local AWS Emulator. _offline removes
+# the AWS settings, and the script sets those of the emulator.
+_test-emulator:
+    @just _offline scripts/aws-emulator.sh uv run --no-sync --no-env-file pytest -n 6 -p no:rerunfailures -m aws tests/pyathena/filesystem/
 
 # The SQLAlchemy tests that need no AWS, and the collection of the compliance
 # suites (which imports them without contacting AWS), on another SQLAlchemy:

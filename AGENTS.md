@@ -57,6 +57,7 @@ just lint   # Python lint, format check, mypy, CloudFormation validation, and li
 ```bash
 # Run `just lint` first; of these recipes, only `just test pyathena` runs it for you
 just test offline     # PyAthena tests that need no AWS, with no AWS credentials or .env
+just test emulator    # Filesystem tests that use AWS, on a local AWS Emulator in Docker
 just test offline-sqla 2.0     # SQLAlchemy tests that need no AWS on the latest 2.0 release (also 2.1, or a version)
 just test pyathena    # PyAthena tests, including AWS integration (runs lint first)
 just test sqla        # SQLAlchemy compliance suite
@@ -64,7 +65,7 @@ just test sqla-async  # SQLAlchemy async compliance suite
 just test sqla-duckdb # SQLAlchemy compliance suite on Athena DuckDB
 ```
 
-Run `just test offline` first; it needs no AWS credentials, and the testing guide's [offline section](docs/testing.md#run-the-tests-that-need-no-aws) describes its guard. When a change affects a request to AWS or how a result from AWS is read, also run the affected `aws` tests (`-m aws` with a path) against AWS.
+Run `just test offline` first; it needs no AWS credentials, and the testing guide's [offline section](docs/testing.md#run-the-tests-that-need-no-aws) describes its guard. When a change affects a request to AWS or how a result from AWS is read, also run the affected `aws` tests (`-m aws` with a path) against AWS. For a filesystem change, run `just test emulator` before them; it needs Docker, costs nothing, and does not replace the run on AWS.
 
 Tests that use AWS require AWS environment variables. Use a `.env` file (gitignored):
 

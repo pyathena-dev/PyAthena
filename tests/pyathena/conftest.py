@@ -85,6 +85,9 @@ def aws_test_schema(request):
     earlier one fails. The setup runs at most once in a session, and a failed
     setup is not tried again.
 
+    On AWS Emulator (``just test emulator``), only the data is uploaded: the
+    filesystem tests, which are the only ones that run there, use no table.
+
     Args:
         request: The fixture request.
 
@@ -105,10 +108,11 @@ def aws_test_schema(request):
             cleanup.callback(_delete_s3tables_namespace)
             cleanup.callback(_delete_data)
             _upload_data()
-            cleanup.callback(_drop_database)
-            with contextlib.closing(connect()) as conn, conn.cursor() as cursor:
-                _create_database(cursor)
-                _create_tables(cursor)
+            if not ENV.emulator:
+                cleanup.callback(_drop_database)
+                with contextlib.closing(connect()) as conn, conn.cursor() as cursor:
+                    _create_database(cursor)
+                    _create_tables(cursor)
         except Exception as e:
             stash[_SETUP_ERROR] = e
             raise
