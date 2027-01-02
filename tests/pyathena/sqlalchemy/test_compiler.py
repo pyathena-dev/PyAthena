@@ -104,6 +104,7 @@ DIFFICULT_PARAMETER_NAMES = [
 # SQLAlchemy 2.1 adds CreateView and Select.into(), and makes the private
 # _DropView of SQLAlchemy 2.0 public as DropView.
 CreateView = getattr(sa_schema, "CreateView", None)
+CreateTableAs = getattr(sa_schema, "CreateTableAs", None)
 DropView = getattr(sa_schema, "DropView", None) or sql_ddl._DropView
 requires_create_view = pytest.mark.skipif(
     CreateView is None, reason="CreateView and Select.into() require SQLAlchemy 2.1"
@@ -1693,6 +1694,58 @@ class TestAthenaDDLCompiler:
         assert sql.strip() == f"DROP VIEW {expected}"
 
     @requires_create_view
+    def test_ctas_properties(self):
+        source = Table("source", MetaData(), Column("id", Integer), Column("dt", String))
+        ctas = CreateTableAs(
+            select(source.c.id, source.c.dt),
+            "copy",
+            awsathena_properties={
+                "format": "TEXTFILE",
+                "field_delimiter": "'",
+                "external_location": "s3://bucket/a%b\\c/",
+                "is_external": True,
+                "bucket_count": 3,
+                "bucketed_by": ("id",),
+                "partitioned_by": ["dt"],
+            },
+        )
+        engine, calls = recording_engine()
+        with engine.connect() as conn:
+            conn.execute(ctas)
+        ((_, operation, parameters),) = calls
+        # Trino literals: a quote is doubled and a backslash is not escaped.
+        assert DefaultParameterFormatter().format(operation, parameters).strip() == (
+            "CREATE TABLE copy WITH (format = 'TEXTFILE', field_delimiter = '''', "
+            "external_location = 's3://bucket/a%b\\c/', is_external = true, bucket_count = 3, "
+            "bucketed_by = ARRAY['id'], partitioned_by = ARRAY['dt']) "
+            "AS SELECT source.id, source.dt \nFROM source"
+        )
+
+    @requires_create_view
+    def test_ctas_properties_set_after_into(self):
+        metadata = MetaData()
+        source = Table("source", MetaData(), Column("id", Integer))
+        ctas = select(source.c.id).into("copy", metadata=metadata)
+        ctas.dialect_kwargs["awsathena_properties"] = {
+            "table_type": "ICEBERG",
+            "is_external": False,
+        }
+        engine, calls = recording_engine()
+        metadata.create_all(engine, checkfirst=False)
+        ((_, sql, _),) = calls
+        assert sql.strip().startswith(
+            "CREATE TABLE copy WITH (table_type = 'ICEBERG', is_external = false) AS SELECT"
+        )
+
+    @requires_create_view
+    @pytest.mark.parametrize("value", [None, 1.5, ["dt", None]])
+    def test_ctas_property_of_unsupported_type_raises(self, value):
+        source = Table("source", MetaData(), Column("id", Integer))
+        ctas = CreateTableAs(select(source.c.id), "copy", awsathena_properties={"format": value})
+        with pytest.raises(exc.CompileError, match="CREATE TABLE AS property `format`"):
+            ctas.compile(dialect=AthenaDialect())
+
+    @requires_create_view
     def test_trino_ddl_applies_schema_translate_map(self):
         engine, calls = recording_engine()
         source = Table("source", MetaData(schema="src"), Column("id", Integer))
@@ -2875,6 +2928,24 @@ class TestAthenaDuckDBDDLCompiler:
             exc.CompileError, match=f"does not support the table options `{option}`"
         ):
             CreateTable(table).compile(engine)
+
+    @requires_create_view
+    def test_ctas_properties(self):
+        source = Table("source", MetaData(), Column("id", Integer))
+        ctas = CreateTableAs(
+            select(source.c.id),
+            "copy",
+            awsathena_properties={
+                "type": "ICEBERG",
+                "location": "s3://bucket/copy/",
+                "format-version": "2",
+                "overwrite": True,
+            },
+        )
+        assert str(ctas.compile(_duckdb_engine())).strip() == (
+            "CREATE TABLE copy WITH ('type' = 'ICEBERG', 'location' = 's3://bucket/copy/', "
+            "'format-version' = '2', 'overwrite' = true) AS SELECT source.id \nFROM source"
+        )
 
     def test_create_all_sets_comments(self):
         engine, calls = recording_engine(
