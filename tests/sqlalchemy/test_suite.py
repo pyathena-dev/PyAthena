@@ -70,6 +70,7 @@ from pyathena.sqlalchemy.types import (
     AthenaStruct,
     AthenaTimestamp,
 )
+from tests.sqlalchemy.mixins import DropTablesOnFailedSetup, InsertFixtureRowsOnce
 
 
 def _raw_connection(connection):
@@ -109,35 +110,6 @@ del JoinTest  # noqa: F821
 del TimeMicrosecondsTest  # noqa: F821
 del TimeTest  # noqa: F821
 del UuidTest  # noqa: F821
-
-
-class _InsertFixtureRowsOnce:
-    """Insert a compliance class's fixture rows once instead of around every test.
-
-    SQLAlchemy's ``TablesTest`` inserts the fixture rows before each test and
-    deletes them after it; on Athena each of those statements is an Iceberg
-    commit. Mix this into classes whose tests only read their fixture rows.
-    """
-
-    run_inserts = "once"
-    run_deletes = None
-
-    @classmethod
-    def _setup_once_inserts(cls):
-        """Insert the fixture rows, dropping the class's tables if that fails.
-
-        SQLAlchemy registers the class teardown that drops the tables only after
-        the inserts succeed. A table left behind would break a later class on the
-        same worker that defines a table of the same name differently.
-
-        Raises:
-            BaseException: Whatever the inserts raised, after the tables are dropped.
-        """
-        try:
-            super()._setup_once_inserts()  # type: ignore[misc]
-        except BaseException:
-            cls._teardown_once_metadata_bind()  # type: ignore[attr-defined]
-            raise
 
 
 class BinaryTest(_BinaryTest):
@@ -892,7 +864,7 @@ class SimpleUpdateDeleteTest(_SimpleUpdateDeleteTest):
         eq_(connection.execute(t.select().order_by(t.c.id)).fetchall(), expected)
 
 
-class ComponentReflectionTest(_ComponentReflectionTest):
+class ComponentReflectionTest(DropTablesOnFailedSetup, _ComponentReflectionTest):
     # Upstream expects the views of define_views() without requiring views.
     test_get_view_names = sa_testing.requires.views(_ComponentReflectionTest.test_get_view_names)
 
@@ -1126,7 +1098,7 @@ class LongNameBlowoutTest(_LongNameBlowoutTest):
                 assert overlap == reflected_name
 
 
-class HasTableTest(_HasTableTest):
+class HasTableTest(DropTablesOnFailedSetup, _HasTableTest):
     @classmethod
     def define_views(cls, metadata):
         # Upstream calls this whenever the view_reflection requirement exists,
@@ -1368,7 +1340,7 @@ class InsertBehaviorTest(_InsertBehaviorTest):
         pass
 
 
-class FetchLimitOffsetTest(_InsertFixtureRowsOnce, _FetchLimitOffsetTest):
+class FetchLimitOffsetTest(InsertFixtureRowsOnce, _FetchLimitOffsetTest):
     @pytest.mark.skip("Athena does not support expressions in the offset clause.")
     def test_simple_limit_expr_offset(self, connection):
         pass
@@ -1390,17 +1362,17 @@ class FetchLimitOffsetTest(_InsertFixtureRowsOnce, _FetchLimitOffsetTest):
         pass
 
 
-class CollateTest(_InsertFixtureRowsOnce, _CollateTest):
+class CollateTest(InsertFixtureRowsOnce, _CollateTest):
     pass
 
 
-class CompoundSelectTest(_InsertFixtureRowsOnce, _CompoundSelectTest):
+class CompoundSelectTest(InsertFixtureRowsOnce, _CompoundSelectTest):
     pass
 
 
 if hasattr(sa_suite, "NameDenormalizeTest"):  # SQLAlchemy 2.1 and later
 
-    class NameDenormalizeTest(_InsertFixtureRowsOnce, sa_suite.NameDenormalizeTest):
+    class NameDenormalizeTest(InsertFixtureRowsOnce, sa_suite.NameDenormalizeTest):
         @functools.wraps(sa_suite.NameDenormalizeTest.test_cols_driver_cols)
         def test_cols_driver_cols(self, **kwargs):
             # SQLAlchemy's variations also pass exclusion arguments. Athena
@@ -1416,36 +1388,36 @@ if hasattr(sa_suite, "DeprecatedCompoundSelectTest"):
     # SQLAlchemy 2.1 removed this test class.
 
     class DeprecatedCompoundSelectTest(
-        _InsertFixtureRowsOnce, sa_suite.DeprecatedCompoundSelectTest
+        InsertFixtureRowsOnce, sa_suite.DeprecatedCompoundSelectTest
     ):
         pass
 
 
-class ExistsTest(_InsertFixtureRowsOnce, _ExistsTest):
+class ExistsTest(InsertFixtureRowsOnce, _ExistsTest):
     pass
 
 
-class ExpandingBoundInTest(_InsertFixtureRowsOnce, _ExpandingBoundInTest):
+class ExpandingBoundInTest(InsertFixtureRowsOnce, _ExpandingBoundInTest):
     pass
 
 
-class OrderByLabelTest(_InsertFixtureRowsOnce, _OrderByLabelTest):
+class OrderByLabelTest(InsertFixtureRowsOnce, _OrderByLabelTest):
     pass
 
 
-class PostCompileParamsTest(_InsertFixtureRowsOnce, _PostCompileParamsTest):
+class PostCompileParamsTest(InsertFixtureRowsOnce, _PostCompileParamsTest):
     pass
 
 
-class RowFetchTest(_InsertFixtureRowsOnce, _RowFetchTest):
+class RowFetchTest(InsertFixtureRowsOnce, _RowFetchTest):
     pass
 
 
-class SameNamedSchemaTableTest(_InsertFixtureRowsOnce, _SameNamedSchemaTableTest):
+class SameNamedSchemaTableTest(InsertFixtureRowsOnce, _SameNamedSchemaTableTest):
     pass
 
 
-class WindowFunctionTest(_InsertFixtureRowsOnce, _WindowFunctionTest):
+class WindowFunctionTest(InsertFixtureRowsOnce, _WindowFunctionTest):
     pass
 
 
