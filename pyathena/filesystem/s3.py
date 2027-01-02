@@ -4524,13 +4524,13 @@ class S3FileSystem(AbstractFileSystem):
                     session.submit_copy(part_number, plan.source, range_)
                 completed = cast(S3CompleteMultipartUpload, session.commit())
             except BaseException as e:
+                # The error that made the copy fail is raised, not a failure
+                # of the abort.
+                session.abort_or_log()
                 if S3ClientError.is_copy_source_precondition_failed(e):
                     # Replaced since the HeadObject of the plan, whose result
                     # is cached.
                     self._listing_cache.invalidate_path(source)
-                # The error that made the copy fail is raised, not a failure
-                # of the abort.
-                session.abort_or_log()
                 raise
         finally:
             executor.shutdown(wait=False)
