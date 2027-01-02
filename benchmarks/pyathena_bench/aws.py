@@ -15,6 +15,7 @@ import re
 import time
 import uuid
 import warnings
+from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
@@ -26,6 +27,7 @@ from botocore.exceptions import ClientError
 from pyathena.engine import ATHENA_DUCKDB
 from pyathena.util import parse_output_location
 from pyathena_bench.config import Settings, identifier, select_sql, write_json
+from pyathena_bench.objects import delete_objects
 
 
 def session(settings: Settings) -> Any:
@@ -617,10 +619,9 @@ def cancel_queries(settings: Settings, query_ids: set[str]) -> list[str]:
 def find_queries(
     athena: Any,
     workgroup: str,
-    found: dict[str, dict[str, Any]],
     prefixes: tuple[str, ...] = (),
-    marker: str | None = None,
-) -> None:
+    markers: tuple[str, ...] = (),
+) -> Iterator[dict[str, Any]]:
     """Find the queries of a workgroup by their output location or SQL.
 
     This scans the workgroup's live history, so it also finds queries whose
@@ -629,11 +630,12 @@ def find_queries(
     Args:
         athena: Athena client.
         workgroup: Workgroup whose history is scanned.
-        found: Receives the ``QueryExecution`` of each match by its ID as it is
-            found, so that the matches found before an error remain available.
         prefixes: S3 output location prefixes, one of which a match has.
-        marker: Text from :func:`query_marker` that the SQL of a match has,
-            instead of an output location with a prefix.
+        markers: Texts from :func:`query_marker`, one of which the SQL of a match
+            has instead of an output location with a prefix.
+
+    Yields:
+        The ``QueryExecution`` of each match, those found before an error included.
 
     Raises:
         RuntimeError: If part of the history cannot be inspected; this is
@@ -653,9 +655,9 @@ def find_queries(
                     output = query.get("ResultConfiguration", {}).get("OutputLocation", "")
                     if query.get("WorkGroup") == workgroup and (
                         output.startswith(prefixes)
-                        or (marker is not None and marker in query.get("Query", ""))
+                        or any(marker in query.get("Query", "") for marker in markers)
                     ):
-                        found[query["QueryExecutionId"]] = query
+                        yield query
     except Exception as exc:
         if not unprocessed:
             raise
@@ -677,7 +679,7 @@ def active_queries(
     workgroup: str,
     prefixes: tuple[str, ...],
     ids: set[str] | None = None,
-    marker: str | None = None,
+    markers: tuple[str, ...] = (),
 ) -> set[str]:
     """Find the queued or running queries that :func:`find_queries` matches.
 
@@ -687,7 +689,7 @@ def active_queries(
         prefixes: S3 output location prefixes to match.
         ids: Set that receives the matches, also those found before an error; a
             new set by default.
-        marker: SQL text to match.
+        markers: SQL texts to match.
 
     Returns:
         IDs of matching queries that are still queued or running.
@@ -697,31 +699,10 @@ def active_queries(
     """
     if ids is None:
         ids = set()
-    found: dict[str, dict[str, Any]] = {}
-    try:
-        find_queries(athena, workgroup, found, prefixes, marker)
-    finally:
-        ids.update(query_id for query_id, query in found.items() if is_active(query))
+    for query in find_queries(athena, workgroup, prefixes, markers):
+        if is_active(query):
+            ids.add(query["QueryExecutionId"])
     return ids
-
-
-def delete_objects(s3: Any, bucket: str, prefix: str) -> None:
-    """Delete the objects below a key prefix.
-
-    Args:
-        s3: boto3 S3 client.
-        bucket: Bucket name.
-        prefix: Key prefix.
-
-    Raises:
-        RuntimeError: If S3 reports an object that it did not delete.
-    """
-    for page in s3.get_paginator("list_objects_v2").paginate(Bucket=bucket, Prefix=prefix):
-        objects = [{"Key": obj["Key"]} for obj in page.get("Contents", [])]
-        if objects:
-            response = s3.delete_objects(Bucket=bucket, Delete={"Objects": objects})
-            if response.get("Errors"):
-                raise RuntimeError(str(response["Errors"]))
 
 
 def cleanup(
@@ -762,21 +743,21 @@ def cleanup(
             "ResultConfiguration", {}
         ).get("OutputLocation", "").startswith(roots):
             raise ValueError("Manifest contains a query outside this run")
-        if query["Status"]["State"] in {"RUNNING", "QUEUED"}:
+        if is_active(query):
             ids.add(entry["query_id"])
     ids |= active_queries(athena, settings.workgroup, roots)
-    duckdb: dict[str, dict[str, Any]] = {}
-    for key in ("DuckDBWorkGroup", "DuckDBS3WorkGroup"):
-        find_queries(athena, resources[key], duckdb, marker=query_marker(run_id))
+    duckdb = {
+        query["QueryExecutionId"]: query
+        for key in ("DuckDBWorkGroup", "DuckDBS3WorkGroup")
+        for query in find_queries(athena, resources[key], markers=(query_marker(run_id),))
+    }
     ids |= {query_id for query_id, query in duckdb.items() if is_active(query)}
     errors = cancel_queries(settings, ids)
     if errors:
         raise RuntimeError("Could not cancel queries: " + "; ".join(errors))
     deadline = time.monotonic() + settings.timeout_seconds
     for query_id in ids:
-        while athena.get_query_execution(QueryExecutionId=query_id)["QueryExecution"]["Status"][
-            "State"
-        ] in {"RUNNING", "QUEUED"}:
+        while is_active(athena.get_query_execution(QueryExecutionId=query_id)["QueryExecution"]):
             if time.monotonic() >= deadline:
                 raise TimeoutError("Wait for query cancellation before cleanup")
             time.sleep(settings.poll_interval)
@@ -810,14 +791,13 @@ def cleanup(
                 s3.abort_multipart_upload(
                     Bucket=bucket, Key=upload["Key"], UploadId=upload["UploadId"]
                 )
-        delete_objects(s3, bucket, prefix)
+        delete_objects(s3, f"s3://{bucket}/{prefix}")
     for query_id, query in duckdb.items():
         output = query.get("ResultConfiguration", {}).get("OutputLocation", "")
         # Managed query results have no output location and expire by themselves.
         if output.startswith(duckdb_results(resources)) and query_id in output:
             # The result file and the files named after it, such as its metadata.
-            bucket, key = parse_output_location(output)
-            delete_objects(s3, bucket, key[: key.index(query_id) + len(query_id)])
+            delete_objects(s3, output[: output.index(query_id) + len(query_id)])
     if not trials_only:
         manifest["cleaned"] = True
     write_json(path, manifest)

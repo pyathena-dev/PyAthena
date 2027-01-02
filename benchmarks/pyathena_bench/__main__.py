@@ -121,14 +121,12 @@ def parser() -> argparse.ArgumentParser:
         command.add_argument(
             "--transport",
             # The engines share csv, and the two suites the get, put, and copy operations.
-            choices=tuple(
-                dict.fromkeys(
-                    (
-                        *itertools.chain(*ENGINE_TRANSPORTS.values()),
-                        *FILESYSTEM_OPERATIONS,
-                        *OBJECTS_OPERATIONS,
-                    )
-                )
+            choices=sorted(
+                {
+                    *itertools.chain(*ENGINE_TRANSPORTS.values()),
+                    *FILESYSTEM_OPERATIONS,
+                    *OBJECTS_OPERATIONS,
+                }
             ),
             nargs="+",
             help="Result transports of the engine, or the operations of the filesystem and "

@@ -103,24 +103,8 @@ class FakeAthena:
         return {**page, "NextToken": str(end)} if end < len(rows) else page
 
 
-class Pipe:
-    """The child's end of the trial's pipe."""
-
-    def __init__(self):
-        self.events = []
-
-    def send(self, event):
-        self.events.append(event)
-
-    def recv(self):
-        return "go"
-
-    def close(self):
-        pass
-
-
 @pytest.fixture
-def run_trial(monkeypatch):
+def run_trial(monkeypatch, trial_pipe):
     """Return a function that runs a trial's worker in this process."""
     # A connection without an output location must not take one from the environment.
     monkeypatch.setenv("AWS_ATHENA_S3_STAGING_DIR", "s3://environment/")
@@ -142,9 +126,8 @@ def run_trial(monkeypatch):
             "sql": "SELECT id FROM t /* pyathena-bench r/t */",
             "expected_rows": ROWS,
         }
-        pipe = Pipe()
-        worker(pipe, payload)
-        return pipe.events[-1]["result"]
+        worker(trial_pipe, payload)
+        return trial_pipe.events[-1]["result"]
 
     return run
 

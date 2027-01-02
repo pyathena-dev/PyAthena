@@ -617,7 +617,11 @@ def run(
                     if case.engine == "duckdb":
                         # The workgroup sets the output location, so the SQL names the trial.
                         marker = query_marker(manifest["run_id"], trial)
-                        key = "DuckDBS3WorkGroup" if case.transport == "csv" else "DuckDBWorkGroup"
+                        key = (
+                            "DuckDBS3WorkGroup"
+                            if case.result_fetcher == "S3"
+                            else "DuckDBWorkGroup"
+                        )
                         payload.update(
                             workgroup=resources[key],
                             marker=marker,

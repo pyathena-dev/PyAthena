@@ -44,7 +44,8 @@ from pyathena.s3fs.cursor import S3FSCursor
 
 
 class Rows:
-    def __init__(self):
+    def __init__(self, result_fetcher="GetQueryResults"):
+        self._result_fetcher = result_fetcher
         self.remaining = 5
         self.closed = False
 
@@ -477,7 +478,7 @@ class TestAdapter:
 
             def resultset(**kwargs):
                 captured.append(kwargs["max_workers"])
-                return Rows()
+                return Rows(kwargs["result_fetcher"])
 
             monkeypatch.setattr(cursor, "_result_set_class", resultset)
             result = await measure_query(adapter, cursor, "SELECT id", 5)

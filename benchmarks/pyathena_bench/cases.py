@@ -11,6 +11,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, replace
 
+from pyathena.common import CursorIterator
 from pyathena.engine import ATHENA_DUCKDB, ATHENA_ENGINE_VERSION_3
 from pyathena.filesystem.s3_core import S3Core
 from pyathena.result_fetcher import ResultFetcher
@@ -52,7 +53,7 @@ ALL_FAMILIES = (*FAMILIES, "wrangler", *SQLALCHEMY_FAMILIES, FILESYSTEM_FAMILY)
 API_FAMILIES = ("cursor", "dict", "sqla_rest")
 # The rows of each GetQueryResults page of the other families' cursors, which read every
 # page before the first fetch.
-API_PAGE_ROWS = 1000
+API_PAGE_ROWS = CursorIterator.DEFAULT_FETCH_SIZE
 # The engines by the name that the command line and the IDs use.
 ENGINES = {"v3": ATHENA_ENGINE_VERSION_3, "duckdb": ATHENA_DUCKDB}
 # The result fetcher that serves each transport on Athena DuckDB. "csv" runs in the

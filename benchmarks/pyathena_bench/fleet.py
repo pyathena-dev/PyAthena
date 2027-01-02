@@ -774,7 +774,7 @@ def run_job(
 
 def trial_evidence(
     output: Path,
-) -> tuple[set[str], tuple[str, ...], tuple[tuple[str, str], ...]]:
+) -> tuple[set[str], tuple[str, ...], dict[str, tuple[str, ...]]]:
     """Collect the queries of a job's trials that may still be active.
 
     A trial recorded as successful ran its queries to completion. Any other
@@ -789,9 +789,8 @@ def trial_evidence(
     Returns:
         The query IDs that trials not recorded as successful reported, in
         events or in their records, the S3 output prefixes of those trials,
-        and, for those on Athena DuckDB, which have no output prefix, the
-        workgroup and the SQL marker of each; all are empty if the job wrote no
-        events or checkpoint.
+        and the SQL markers by workgroup of those on Athena DuckDB, which have
+        no output prefix; all are empty if the job wrote no events or checkpoint.
     """
     records = read_trials(output)
     succeeded = {t.get("trial") for t in records if t.get("status") == "ok"}
@@ -805,8 +804,11 @@ def trial_evidence(
             ids.update(record.get("query_ids", []))
     starts = [e for e in read_trial_starts(output) if e.get("trial") not in succeeded]
     prefixes = {e["output"] for e in starts if e.get("output")}
-    markers = {(e["workgroup"], e["marker"]) for e in starts if e.get("marker")}
-    return ids, tuple(sorted(prefixes)), tuple(sorted(markers))
+    markers: dict[str, tuple[str, ...]] = {}
+    for event in starts:
+        if event.get("marker"):
+            markers[event["workgroup"]] = (*markers.get(event["workgroup"], ()), event["marker"])
+    return ids, tuple(sorted(prefixes)), markers
 
 
 def is_throttling(error: BaseException) -> bool:
@@ -872,8 +874,8 @@ def quiesce(settings: Settings, output: Path) -> list[str]:
         try:
             if prefixes:
                 active_queries(athena, settings.workgroup, prefixes, found)
-            for workgroup, marker in markers:
-                active_queries(athena, workgroup, (), found, marker)
+            for workgroup, texts in markers.items():
+                active_queries(athena, workgroup, (), found, texts)
         except Exception as exc:
             # Queries found before a failed scan are still stopped and checked.
             scan_error = exc

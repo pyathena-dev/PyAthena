@@ -526,24 +526,8 @@ class TestResume:
         assert caplog.text.count("Could not write the checkpoint") == 2
 
 
-class TrialPipe:
-    """The child's end of the pipe; the parent starts the measurement at once."""
-
-    def __init__(self):
-        self.events = []
-
-    def send(self, value):
-        self.events.append(value)
-
-    def recv(self):
-        return None
-
-    def close(self):
-        pass
-
-
 @pytest.mark.parametrize("suite", ["filesystem", "objects"])
-def test_trial_of_a_filesystem_suite_needs_no_adapters(suite, monkeypatch):
+def test_trial_of_a_filesystem_suite_needs_no_adapters(suite, monkeypatch, trial_pipe):
     # GH-1324: the filesystem environments have no adapters. The trial records the
     # GIL after its measurement, whose imports can enable it on a free-threaded build.
     gil = [False]
@@ -572,23 +556,21 @@ def test_trial_of_a_filesystem_suite_needs_no_adapters(suite, monkeypatch):
         "object_set": {},
         "temp_dir": "/unused",
     }
-    pipe = TrialPipe()
-    worker(pipe, payload)
-    result = pipe.events[-1]["result"]
+    worker(trial_pipe, payload)
+    result = trial_pipe.events[-1]["result"]
     assert result["status"] == "ok"
     assert result["gil_enabled"] is True
 
 
-def test_trial_of_an_athena_suite_needs_the_adapters(monkeypatch):
+def test_trial_of_an_athena_suite_needs_the_adapters(monkeypatch, trial_pipe):
     monkeypatch.setattr("pyathena_bench.runner.adapters", None)
     monkeypatch.setattr(
         "pyathena_bench.runner.session",
         lambda settings: SimpleNamespace(events=SimpleNamespace(register=lambda *args: None)),
     )
     case = Case("rest")
-    pipe = TrialPipe()
-    worker(pipe, {"settings": asdict(Settings()), "case": asdict(case)})
-    result = pipe.events[-1]["result"]
+    worker(trial_pipe, {"settings": asdict(Settings()), "case": asdict(case)})
+    result = trial_pipe.events[-1]["result"]
     assert result["status"] == "error"
     assert "DataFrame backends" in result["error"]
 

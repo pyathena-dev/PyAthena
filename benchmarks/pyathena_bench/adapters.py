@@ -13,7 +13,7 @@ import asyncio
 import time
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any
 from unittest.mock import patch
@@ -378,9 +378,9 @@ async def measure_query(adapter: Adapter, cursor: Any, sql: str, expected: int) 
             result_set = cursor.result_set
             count = consume(result_set, case)
         end = time.perf_counter()
-        # None for the results that libraries other than PyAthena's cursors return.
-        fetcher = getattr(result_set, "_result_fetcher", None)
-        if fetcher not in (None, case.result_fetcher):
+        # Wrangler and SQLAlchemy return no result set of a PyAthena cursor.
+        fetcher = None if result_set is None else result_set._result_fetcher
+        if result_set is not None and fetcher != case.result_fetcher:
             return {
                 "status": "error",
                 "error": f"Expected the result fetcher {case.result_fetcher}, got {fetcher}",
@@ -436,11 +436,7 @@ async def run_adapter(
         stop = asyncio.Event()
         monitor = asyncio.create_task(heartbeat(adapter.settings.heartbeat_interval, stop, samples))
         await asyncio.sleep(0)
-        batches: dict[str, int] | None = None
-        # Only the cases that read the stream carry the recorder.
-        recorder = (
-            record_batches() if case.result_fetcher == "GetQueryResultStream" else nullcontext(None)
-        )
+        batches: dict[str, int] = {}
         start = time.perf_counter()
         if case.suite == "init":
             if fixture is None:
@@ -465,7 +461,7 @@ async def run_adapter(
                 }
             ]
         else:
-            with recorder as batches:
+            with record_batches() as batches:
                 queries = await asyncio.gather(
                     *(
                         measure_query(
@@ -479,7 +475,9 @@ async def run_adapter(
                 )
         elapsed = time.perf_counter() - start
         return {
-            **({"stream_batches": batches} if batches is not None else {}),
+            **(
+                {"stream_batches": batches} if case.result_fetcher == "GetQueryResultStream" else {}
+            ),
             "status": "ok" if all(q["status"] == "ok" for q in queries) else "error",
             "setup_seconds": setup_seconds,
             "batch_seconds": elapsed,

@@ -33,7 +33,7 @@ The nested workload preserves those structures.
 The json workload adds `CAST(details AS JSON) AS details_json` to the flat projection; it covers native pandas and Wrangler reads in the single-query suite, with their UNLOAD and CTAS reads marked unsupported, because Parquet cannot hold the `json` type.
 The temporal workload adds columns derived from `"timestamp"` with `from_unixtime()` to the flat projection: `event_time` (`timestamp(3)`), `event_date` (`date`), `event_time_utc`, `event_time_zone`, and `event_time_offset` (`timestamp(3) with time zone` in `UTC`, `Asia/Tokyo`, and `+09:00`), and `event_clock` (`time(3)`).
 It covers every family in the single-query suite; its UNLOAD and CTAS reads add only `event_time` and `event_date`, because UNLOAD and CTAS cannot write `time` or `with time zone` types.
-On Athena DuckDB, the temporal workload has the same columns as `TIMESTAMP`, `DATE`, `TIMESTAMPTZ`, and `TIME` values; its one type with a time zone holds no zone, so the three zone columns read as the same values.
+On Athena DuckDB, the temporal workload has the same columns as `TIMESTAMP`, `DATE`, `TIMESTAMPTZ`, and `TIME` values, at microsecond instead of millisecond precision; its one type with a time zone holds no zone, so the three zone columns read as the same values.
 No workload converts every library's output into a common Python object representation.
 
 ## Dependencies and local checks
@@ -734,6 +734,7 @@ uv run --env-file ../.env --locked python -m pyathena_bench cleanup \
   --manifest results/recovered/fleet/large-1/manifest.json --execute
 ```
 
+Run `cleanup` from the revision that deployed the stack and prepared the manifest: another revision can require other stack outputs, and a stack updated after the preparation no longer matches the manifest.
 Cleanup checks the live stack identity, cancels and waits for matching active queries, removes run-prefixed scratch tables, aborts matching multipart uploads, and removes the run's prefix `runs/<run_id>/` in the scratch bucket and in the results location.
 The queries of Athena DuckDB are matched by the run that their SQL names, and `cleanup`, also with `--trials-only`, deletes the result files of those that the workgroup's query history still lists, which Athena keeps for 45 days.
 History discovery uses [batches of up to 50 query IDs](https://docs.aws.amazon.com/athena/latest/APIReference/API_BatchGetQueryExecution.html); completed queries need no cancellation calls.

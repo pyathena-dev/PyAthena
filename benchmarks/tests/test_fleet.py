@@ -736,8 +736,8 @@ class TestQueueSafety:
         )
         # A trial process killed while writing leaves an incomplete final record.
         with pytest.warns(UserWarning, match="incomplete final record"):
-            assert trial_evidence(tmp_path) == ({"a"}, ("s3://b/runs/r/trials/t1/",), ())
-        assert trial_evidence(tmp_path / "missing") == (set(), (), ())
+            assert trial_evidence(tmp_path) == ({"a"}, ("s3://b/runs/r/trials/t1/",), {})
+        assert trial_evidence(tmp_path / "missing") == (set(), (), {})
 
     def test_jobs_of_a_missing_environment_stop_the_worker_before_claiming(
         self, tmp_path, monkeypatch
@@ -1899,13 +1899,14 @@ class TestDuckDB:
         write_events(
             tmp_path,
             {**start, "trial": "failed", "marker": "pyathena-bench r/failed"},
+            {**start, "trial": "killed", "marker": "pyathena-bench r/killed"},
             {**start, "trial": "done", "marker": "pyathena-bench r/done"},
         )
         (tmp_path / "trials.jsonl").write_text(json.dumps({"trial": "done", "status": "ok"}) + "\n")
         scans = []
 
-        def scan(client_, workgroup, prefixes, ids, marker=None):
-            scans.append((workgroup, prefixes, marker))
+        def scan(client_, workgroup, prefixes, ids, markers=()):
+            scans.append((workgroup, prefixes, markers))
             ids.add("unreported")
             return ids
 
@@ -1913,5 +1914,6 @@ class TestDuckDB:
         use_athena(athena)
         monkeypatch.setattr("pyathena_bench.fleet.active_queries", scan)
         assert quiesce(Settings(poll_interval=0.01), tmp_path) == []
-        assert scans == [("duckdb", (), "pyathena-bench r/failed")]
+        # One scan of the workgroup's history for all trials.
+        assert scans == [("duckdb", (), ("pyathena-bench r/failed", "pyathena-bench r/killed"))]
         assert athena.stopped == ["unreported"]
