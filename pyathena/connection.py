@@ -124,8 +124,8 @@ class Connection(Generic[ConnectionCursor]):
 
     Note:
         Either s3_staging_dir or work_group must be specified. If using a
-        workgroup, it must have a result location configured unless
-        s3_staging_dir is also provided. For workgroups with managed query
+        workgroup, it must have a result location or managed query result
+        storage configured unless s3_staging_dir is also provided. For workgroups with managed query
         result storage on Athena engine version 3, pass ``s3_staging_dir=""``
         to skip the environment variable fallback.
     """
@@ -279,7 +279,8 @@ class Connection(Generic[ConnectionCursor]):
 
         Args:
             s3_staging_dir: S3 location to store query results. Required if not
-                using workgroups or if workgroup doesn't have result location.
+                using workgroups or if the workgroup has neither a result location
+                nor managed query result storage.
                 None uses the ``AWS_ATHENA_S3_STAGING_DIR`` environment variable.
                 Pass an empty string to explicitly disable S3 staging and skip
                 the ``AWS_ATHENA_S3_STAGING_DIR`` environment variable fallback.

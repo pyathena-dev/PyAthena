@@ -115,7 +115,7 @@ cursor.execute("SELECT * FROM one_row")
 print(cursor.fetchall())
 ```
 
-On an Athena engine version 3 workgroup, if the ``AWS_ATHENA_S3_STAGING_DIR`` environment variable is set, pass ``s3_staging_dir=""``
+For queries on Athena engine version 3, if the ``AWS_ATHENA_S3_STAGING_DIR`` environment variable is set, pass ``s3_staging_dir=""``
 to explicitly disable the fallback. Otherwise the API will reject the request because
 ``ResultConfiguration`` and ``ManagedQueryResultsConfiguration`` cannot be set together.
 On Athena DuckDB, PyAthena leaves the result location of the connection and the cursor out of the request ({ref}`duckdb-results`).

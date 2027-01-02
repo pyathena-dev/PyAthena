@@ -71,7 +71,7 @@ With the built-in profile of the engine, PyAthena handles the settings of a conn
 |---|---|
 | `s3_staging_dir` of the connection or the cursor, including `AWS_ATHENA_S3_STAGING_DIR` | Left out of the request |
 | A non-empty `execute(s3_staging_dir=...)` | Sent as the output location of the query |
-| `encryption_option`, with its `kms_key` | Sent with every query, whether or not the query has an output location |
+| `encryption_option`, with its `kms_key` | Sent with each query that PyAthena starts, whether or not the query has an output location |
 | `kms_key` without `encryption_option` | Raises `ProgrammingError` at `execute()` |
 
 How Athena uses the settings that are sent depends on the workgroup, as the [Athena User Guide](https://docs.aws.amazon.com/athena/latest/ug/duckdb-query-results-storage.html) describes:
@@ -80,6 +80,7 @@ How Athena uses the settings that are sent depends on the workgroup, as the [Ath
 - A workgroup with managed query results rejects the query, and `execute()` raises `DatabaseError` with the message `ManagedQueryResultsConfiguration and ResultConfiguration cannot be set together`. Remove `execute(s3_staging_dir=...)`, `encryption_option`, and `kms_key` there; managed query results are encrypted by the workgroup's configuration.
 
 Athena DuckDB accepts `SSE_S3` and `SSE_KMS`, and rejects `CSE_KMS`.
+With `cache_size` or `cache_expiration_time`, a reused query sends no request, so none of these settings apply to it.
 The settings apply to the result files of a query, not to the files that `COPY ... TO` and `CREATE TABLE ... AS` write to the location in their SQL.
 
 The `s3_staging_dir` of the connection and the cursor is left out so that one connection can run queries on both engines, and on workgroups with managed query results.

@@ -111,7 +111,8 @@ def connect(**kwargs) -> Connection[Any]:
 
     Args:
         s3_staging_dir: S3 location to store query results. Required if not
-            using workgroups or if the workgroup doesn't have a result location.
+            using workgroups or if the workgroup has neither a result location nor
+            managed query result storage.
             Pass an empty string to explicitly disable S3 staging and skip
             the ``AWS_ATHENA_S3_STAGING_DIR`` environment variable fallback
             (required for workgroups with managed query result storage on
