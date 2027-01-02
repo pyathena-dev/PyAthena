@@ -58,7 +58,7 @@ The number of review passes is not fixed: review is complete when a pass returns
 
 During PR delivery, resolve a bug or problem found while working, including a [valid finding](#judge-review-findings) of a review, instead of only recording it.
 First check whether an issue already tracks it, and comment what you found there; when another session works on that issue, leave the fix to that session.
-Fix it in the current PR when it lies in the code path that the PR changes, or in the PR's documentation, tests, or description, and its fix needs no new design decision.
+Fix it in the current PR when it lies in the code path that the PR changes, or in the PR's documentation, tests, commit messages, or description, and its fix needs no new design decision.
 Otherwise, use the tracking issue or open one, and fix it in the same session through its own PR, unless the user defers it.
 Reach agreement on the approach first where [the contribution guide](../../../docs/contributing.md) requires it.
 When the current PR is not correct without that fix, keep the current PR Draft until the fix is in the current PR or in the branch it merges into.
