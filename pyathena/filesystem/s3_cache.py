@@ -1319,7 +1319,7 @@ class S3ListingCache:
             self._store(key, listing, bucket, since)
 
     def get_entry(self, path: S3Path) -> S3Object | None:
-        """Get the cached entry of a path: its lookup, or its entry in the listing that holds it.
+        """Get the cached entry of a path: its lookup, or its entry in a listing that holds it.
 
         Args:
             path: The path of the bucket or the object.
@@ -1328,7 +1328,10 @@ class S3ListingCache:
             The cached lookup of the path without lookup parameters, or else
             the entry of the cached parent listing named as the path, a file
             before a directory, since a key can be both an object and a key
-            prefix. None if no cached entry describes the path. A listing of
+            prefix. Without a cached parent listing, the file named as the
+            path in the nearest cached recursive listing of a directory above
+            it, which does not tell that a path is missing or a directory.
+            None if no cached entry describes the path. A listing of
             the path itself is not used, because it cannot tell whether an
             object of the same name exists. A path with a version uses only
             its own lookup, because listings describe the current versions.
@@ -1345,9 +1348,15 @@ class S3ListingCache:
         if path.version_id:
             return None
         listing = self._get(dircache, self._parent_listing_key(path))
-        if listing is None:
-            return None
         name = path.name
+        if listing is None:
+            above = name
+            while "/" in above:
+                above = above.rpartition("/")[0]
+                recursive = self._get(dircache, (above, ""))
+                if recursive is not None:
+                    return _Listing.index_of(recursive).files.get(name)
+            return None
         directory = None
         for entry in listing:
             if entry["name"] == name:

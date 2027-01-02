@@ -642,8 +642,11 @@ The filesystem caches what it learns from S3 about paths:
 `ls`, `find`, `walk`, `glob`, `du`, `info`, `exists`, `isfile`, `isdir` and `open` answer
 from these entries without a request where they can. The cached listing of a directory that
 `ls` made also answers the lookups of the paths directly in the directory, and shows that a
-key it does not list does not exist; the recursive listing that `find` made answers only
-`find` and the methods that use it. A listing that `find` makes with a `prefix` is never
+key it does not list does not exist. The recursive listing that `find`, or a `get`, `cp` or `mv`
+with `recursive=True`, made answers `find` and the methods that use it, and the lookups of the
+objects that it lists, unless the listing of their own directory is cached; a path that it
+does not list is looked up. A cached listing of a path also shows that the path is a
+directory if HeadObject finds no object of that name. A listing that `find` makes with a `prefix` is never
 answered from the cache, and is cached only if the prefix ends in `/`, as that of the
 directory it lists. Empty directory listings and missing paths are not cached. Lookups with
 request parameters such as `SSECustomerKey` or `ExpectedBucketOwner` are cached apart; see

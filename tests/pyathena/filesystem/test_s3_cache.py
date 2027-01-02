@@ -217,6 +217,17 @@ class TestS3ListingCache:
         # Listings describe the current versions, not whether another exists.
         assert cache.get_entry(S3Path("b", "k", "v1")) is None
 
+    def test_get_entry_of_recursive_listing(self):
+        # GH-1765: a recursive listing answers only for the files it lists.
+        cache = S3ListingCache(DirCache())
+        cache.put_listing("b/d", "", [_file("d/a"), _file("d/s/x")])
+        assert cache.get_entry(S3Path("b", "d/a")) == _file("d/a")
+        assert cache.get_entry(S3Path("b", "d/s/x")) == _file("d/s/x")
+        assert cache.get_entry(S3Path("b", "d/s/x", "v1")) is None
+        # A directory, or a missing file, is looked up.
+        assert cache.get_entry(S3Path("b", "d/s")) is None
+        assert cache.get_entry(S3Path("b", "d/none")) is None
+
     def test_get_entry_prefers_lookup(self):
         # The lookup knows more of the object, such as its version.
         cache = self._filled()
