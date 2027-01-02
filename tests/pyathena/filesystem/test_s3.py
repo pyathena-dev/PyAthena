@@ -11463,6 +11463,23 @@ class TestS3FileSystem:
             "bytes=8-9": True,
         }
 
+    def test_get_reads_batch_size_single_ranges_at_once(self, tmp_path):
+        # GH-1764: the downloads of one range at a time do not wait for the
+        # request pool, so batch_size alone limits them, as those of cat().
+        fs, _ = self._make_object_fs(b"data")
+        fs._request_pool = S3ThreadPool(1)
+        both_reading = threading.Barrier(2, timeout=EVENT_TIMEOUT)
+        get_object = fs.core.client.get_object.side_effect
+
+        def wait_for_both(**request):
+            both_reading.wait()
+            return get_object(**request)
+
+        fs.core.client.get_object.side_effect = wait_for_both
+        lpaths = [tmp_path / "a", tmp_path / "b"]
+        fs.get(["s3://bucket/a", "s3://bucket/b"], [str(p) for p in lpaths], batch_size=2)
+        assert [p.read_bytes() for p in lpaths] == [b"data", b"data"]
+
     @pytest.mark.parametrize("data", [b"", b"012", b"01234567", b"0123456789"])
     def test_get_file_contents(self, tmp_path, data):
         # GH-1323: an empty object, less than a block, an exact multiple of

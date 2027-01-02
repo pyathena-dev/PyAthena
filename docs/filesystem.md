@@ -125,7 +125,7 @@ and with `-1`, it is the filesystem's `max_workers`. The transfers of a batch ru
 threads of their own. With several transfers at once, each object sends at most
 `max(1, max_workers // n)` range reads, parts, or part copies at once, `n` being the
 smaller of `batch_size` and the number of paired paths (for `put`, of the local files),
-so that a batch keeps about `max_workers` requests in the request pool and as many parts
+so that a batch runs about `max_workers` requests at once and keeps as many parts
 in memory; a smaller positive `max_workers` given to the method is kept. A single paired
 path keeps the filesystem's `max_workers` by default. `cat`, `cat_ranges`, and a small `pipe` send their
 single request from the transfer's thread, and so does a `get` that reads one range at a
