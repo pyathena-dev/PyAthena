@@ -3026,10 +3026,10 @@ class S3FileSystem(AbstractFileSystem):
         """Return the arguments of the per-object calls of a batch operation.
 
         With several calls at once, each object gets ``max_workers //
-        concurrency`` parallel requests, at least one, so that a batch keeps
-        about ``max_workers`` requests in the request pool. A ``max_workers``
-        of the caller is capped at that; None or 0 takes it, also for a
-        single call, which then gets the ``max_workers`` of the filesystem.
+        concurrency`` parallel requests, at least one, so that the calls
+        share the ``max_workers`` of the filesystem. A ``max_workers`` of the
+        caller is capped at that; None or 0 takes it, also for a single call,
+        which then gets the ``max_workers`` of the filesystem.
 
         Args:
             concurrency: The number of calls that run at once.
@@ -3055,7 +3055,7 @@ class S3FileSystem(AbstractFileSystem):
     ) -> S3MapResult[T]:
         """Run the per-object calls of a batch operation.
 
-        The calls are composite: each one waits for requests of its object in
+        The calls are composite: one can wait for requests of its object in
         the request pool. They run in threads of a pool of their own, at most
         ``concurrency`` at once, and never in the request pool. A single
         item runs in the calling thread, as the map would: not once an
@@ -5545,7 +5545,8 @@ class S3FileSystem(AbstractFileSystem):
         other than ``null``, which a replacement does not change. An
         ``IfMatch`` given is sent instead. A failed
         download leaves the part written so far in a local file ``lpath``,
-        as fsspec's ``AbstractFileSystem.get_file()`` does.
+        as fsspec's ``AbstractFileSystem.get_file()`` does; one that fails
+        before its first data has been read leaves the local file as it was.
 
         As with fsspec's ``AbstractFileSystem.get_file()``, a directory
         ``rpath`` creates the local directory ``lpath``, and the parent
@@ -5608,19 +5609,41 @@ class S3FileSystem(AbstractFileSystem):
             if codec is not None:
                 # As fsspec's open() wraps the file, but closed with it.
                 reader = stack.enter_context(compr[codec](remote, mode="r"))
-            if outfile is None:
+
+            def open_outfile() -> Any:
+                """Open the destination, once the first data, if any, has been read.
+
+                An object with data that cannot be read then leaves an
+                existing local file as it is, also when a cached listing
+                answered its lookup, and so does a download stopped while
+                that data was read. An object of size 0 is not read.
+
+                Returns:
+                    The writable file-like object.
+
+                Raises:
+                    concurrent.futures.CancelledError: If an enclosing stop
+                        scope has been stopped.
+                """
+                raise_if_stopped(f"write {s3_path.uri}")
+                if outfile is not None:
+                    return outfile
                 # Not abspath(), which would resolve ".." before symlinks.
                 if parent := os.path.dirname(lpath):
                     os.makedirs(parent, exist_ok=True)
-                outfile = stack.enter_context(open(lpath, "wb"))
+                return stack.enter_context(open(lpath, "wb"))
+
             if reader is None:
                 callback.set_size(remote.size)
-                remote._download(outfile, callback)
+                remote._download(open_outfile, callback)
                 return
             # The size of the decompressed data is unknown.
             callback.set_size(None)
-            while data := reader.read(remote.blocksize):
-                remote._write_all(outfile, data, callback)
+            data = reader.read(remote.blocksize)
+            destination = open_outfile()
+            while data:
+                remote._write_all(destination, data, callback)
+                data = reader.read(remote.blocksize)
 
     def checksum(self, path: str | os.PathLike[str] | S3Path, **kwargs):
         """Get checksum for S3 object or directory.
@@ -8235,7 +8258,7 @@ class S3File(AbstractBufferedFile):
             return b"".join(cast(list[bytes], self._executor.map(read, ranges).results))
         return read(ranges[0])
 
-    def _download(self, outfile: Any, callback: Callback) -> None:
+    def _download(self, open_outfile: Callable[[], Any], callback: Callback) -> None:
         """Write the whole object into a writable file with parallel range reads.
 
         The object is read in waves of ranges of the block size, or in one
@@ -8243,7 +8266,8 @@ class S3File(AbstractBufferedFile):
         at most ``max_workers`` ranges at a time, but no more than the request
         pool of the filesystem runs at once, since the others would only wait
         with their bodies held. Each wave is read with :meth:`S3Executor.map()
-        <pyathena.filesystem.s3_executor.S3Executor.map>`, and its bodies are
+        <pyathena.filesystem.s3_executor.S3Executor.map>`, or in the calling
+        thread if it has only one range, and its bodies are
         written in order, each dropped once written, before the next wave is
         read, so that the download holds at most one wave of bodies; a thread
         of the pool that has just returned a body drops it when its call
@@ -8252,22 +8276,25 @@ class S3File(AbstractBufferedFile):
         stop came is not written. Each body is written as
         :meth:`_write_all` writes it.
 
-        A failure or an interrupt while a wave is read is raised as
-        :meth:`S3Executor.map()` raises it. One while its bodies are written,
-        including a failure of the write or of the callback, drops the bodies
+        A failure or an interrupt while a wave of several ranges is read is
+        raised as :meth:`S3Executor.map()` raises it. One while a single range
+        is read or the bodies of a wave are written, including a failure of
+        the write or of the callback, drops the bodies
         first, also from the completed frames of its traceback (see
         :meth:`S3MapResult.release()
         <pyathena.filesystem.s3_executor.S3MapResult.release>`).
 
         Args:
-            outfile: The writable file-like object.
+            open_outfile: Returns the writable file-like object. It is called
+                once, after the first wave has been read, or without a read
+                for an empty object.
             callback: Progress callback, updated with the number of bytes of
                 each write.
 
         Raises:
             concurrent.futures.CancelledError: If an enclosing stop scope has
                 been stopped.
-            OSError: If ``outfile`` writes no byte of a body.
+            OSError: If the file-like object writes no byte of a body.
         """
         target = self._target
         size = cast(int, self.size)
@@ -8277,15 +8304,25 @@ class S3File(AbstractBufferedFile):
         window = min(self.max_workers, self.fs._request_pool.max_workers)
         wave = window * block
         mapped: S3MapResult[bytes] | None = None
+        if not size:
+            open_outfile()
         try:
             for wave_start in range(0, size, wave):
+                ranges = target.read_ranges(wave_start, wave_start + wave, block, window)
+                # Each wave is read with the parameters as they are now.
+                read = functools.partial(target.read_range, self.fs, self._request_core())
                 # Assigned within the try block, so that an interrupt right
                 # after the wave was read still drops its bodies.
-                mapped = self._executor.map(
-                    # Each wave is read with the parameters as they are now.
-                    functools.partial(target.read_range, self.fs, self._request_core()),
-                    target.read_ranges(wave_start, wave_start + wave, block, window),
-                )
+                if len(ranges) > 1:
+                    mapped = self._executor.map(read, ranges)
+                else:
+                    # In the calling thread, as _fetch_range() reads it, which
+                    # would only wait for a thread of the pool. Assigned before
+                    # the read, whose failure is then released as well.
+                    mapped = S3MapResult([], None)
+                    mapped.results.append(read(ranges[0]))
+                if not wave_start:
+                    outfile = open_outfile()
                 bodies = mapped.results
                 for i in range(len(bodies)):
                     self._write_all(outfile, cast(bytes, bodies[i]), callback)
