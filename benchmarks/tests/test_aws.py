@@ -740,10 +740,12 @@ class TestDuckDBWorkGroups:
         parts = ["duckdb/stopped.csv", "duckdb/foreign.csv"]
         deleted = []
         aborted = []
+        listed = []
 
         class Fake:
             def get_paginator(self, operation):
                 def pages(**kwargs):
+                    listed.append((operation, kwargs.get("Prefix")))
                     if operation == "list_query_executions":
                         ids = [q["QueryExecutionId"] for q in history[kwargs["WorkGroup"]]]
                         return [{"QueryExecutionIds": ids}]
@@ -784,3 +786,5 @@ class TestDuckDBWorkGroups:
         }
         assert aborted == ["duckdb/stopped.csv"]
         assert deleted == ["duckdb/done.csv", "duckdb/done.csv.metadata", "duckdb/stopped.csv"]
+        # One listing finds the files of every query.
+        assert [p for o, p in listed if o == "list_objects_v2" and "duckdb" in p] == ["duckdb/"]

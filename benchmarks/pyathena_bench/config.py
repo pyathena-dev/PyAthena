@@ -77,6 +77,9 @@ ENGINE_TRANSPORTS = {
     "duckdb": ("csv", "api", "stream", "auto"),
 }
 
+# The usage statistics of an Athena DuckDB query, which Athena publishes minutes after it completes.
+DPU_STATISTICS = ("DpuCount", "DpuConsumedInMillis")
+
 # The botocore checksum settings of an S3 client and their values.
 CHECKSUM_SETTINGS = ("request_checksum_calculation", "response_checksum_validation")
 CHECKSUM_VALUES = ("when_supported", "when_required")
