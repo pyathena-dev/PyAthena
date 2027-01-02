@@ -277,7 +277,7 @@ class AthenaDialect(DefaultDialect):
         ``awsathena+rest://{access_key}:{secret_key}@athena.{region}.amazonaws.com/{schema}``
 
     Query Parameters:
-        - s3_staging_dir: S3 location for query results (required)
+        - s3_staging_dir: S3 location for query results (required without work_group)
         - work_group: Athena workgroup name
         - catalog_name: Data catalog name (default: AwsDataCatalog)
         - poll_interval: Query status polling interval in seconds

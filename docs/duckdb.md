@@ -54,6 +54,7 @@ A query waits for the request and its retries, which follow the `retry_config` o
 The queries of a connection on a workgroup whose engine is being looked up wait for that lookup; when it ends without an answer, each of them sends its own request in turn.
 
 An assumed version 3 on a workgroup that runs Athena DuckDB sends the requests of version 3, which Athena DuckDB rejects or reads differently (see {ref}`duckdb-results` and {ref}`duckdb-parameters`).
+They include the `s3_staging_dir` of the connection or the cursor, so the results go there if the workgroup has an output location and does not override client-side settings, and the query is rejected if the workgroup has managed query results.
 Set `engine_version` where the identity cannot call `GetWorkGroup`; it also saves the request.
 
 With `engine_version`, every query of the connection runs on that engine, so use one connection per engine to run queries on both.
@@ -80,7 +81,7 @@ How Athena uses the settings that are sent depends on the workgroup, as the [Ath
 - A workgroup with managed query results rejects the query, and `execute()` raises `DatabaseError` with the message `ManagedQueryResultsConfiguration and ResultConfiguration cannot be set together`. Remove `execute(s3_staging_dir=...)`, `encryption_option`, and `kms_key` there; managed query results are encrypted by the workgroup's configuration.
 
 Athena DuckDB accepts `SSE_S3` and `SSE_KMS`, and rejects `CSE_KMS`.
-With `cache_size` or `cache_expiration_time`, a reused query sends no request, so none of these settings apply to it.
+When `cache_size` or `cache_expiration_time` finds a query to reuse, no new query starts, so its results keep their location and encryption.
 The settings apply to the result files of a query, not to the files that `COPY ... TO` and `CREATE TABLE ... AS` write to the location in their SQL.
 
 The `s3_staging_dir` of the connection and the cursor is left out so that one connection can run queries on both engines, and on workgroups with managed query results.
