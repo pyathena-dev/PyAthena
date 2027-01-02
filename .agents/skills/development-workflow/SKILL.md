@@ -90,7 +90,10 @@ Prefer existing fixtures and integration classes; do not build a parallel mock f
 The `tests/pyathena/` directory includes AWS integration tests; `just test offline` runs its tests that need no AWS without credentials, and `-m aws` with a path selects the AWS tests that a change affects.
 Before a live AWS run or CI retry, inspect active Test workflows with `gh run list --workflow test.yaml` and check known local test runs.
 Separate worktrees do not isolate AWS accounts, quotas, or shared test resources.
-When runs overlap, serialize live validation and use targeted `-n 1` runs while iterating; complete the required suite coverage before Ready.
+In the maintainer's AWS account, at most two runs that use AWS may overlap, counting local runs, CI runs, and full suites alike; when two are already running, wait for one to finish.
+Marking a PR Ready counts as starting a run when its changed files select AWS jobs.
+In any other account, do not overlap runs, as [the testing guide](../../../docs/testing.md) says.
+Use targeted `-n 1` runs while iterating, and complete the required suite coverage before Ready.
 Use `just worktree-env` and `uv run --env-file .env pytest ...` to load the worktree environment without printing credentials.
 For a full recipe, use `uv run --env-file .env just test sqla` (or `sqla-async`); linking `.env` alone does not export its variables to `just`.
 Do not cancel someone else's run or increase retry limits merely to obtain green CI.
