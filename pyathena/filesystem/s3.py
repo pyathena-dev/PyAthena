@@ -5614,11 +5614,17 @@ class S3FileSystem(AbstractFileSystem):
                 """Open the destination, once the first data has been read.
 
                 An object that cannot be read then leaves an existing local
-                file as it is, also when a cached listing answered its lookup.
+                file as it is, also when a cached listing answered its lookup,
+                and so does a download stopped while that data was read.
 
                 Returns:
                     The writable file-like object.
+
+                Raises:
+                    concurrent.futures.CancelledError: If an enclosing stop
+                        scope has been stopped.
                 """
+                raise_if_stopped(f"write {s3_path.uri}")
                 if outfile is not None:
                     return outfile
                 # Not abspath(), which would resolve ".." before symlinks.

@@ -11488,6 +11488,25 @@ class TestS3FileSystem:
             )
         assert lpath.read_bytes() == b"existing"
 
+    @pytest.mark.parametrize("compression", [None, "gzip"])
+    def test_get_file_stopped_during_first_read_keeps_local_file(self, tmp_path, compression):
+        # GH-1764: a download that its batch stops while the first data is
+        # read writes nothing, so it does not truncate the local file either.
+        fs, _ = self._make_object_fs(gzip.compress(b"data"))
+        get_object = fs.core.client.get_object.side_effect
+        stopped = threading.Event()
+
+        def stop(**request):
+            stopped.set()
+            return get_object(**request)
+
+        fs.core.client.get_object.side_effect = stop
+        lpath = tmp_path / "key"
+        lpath.write_bytes(b"existing")
+        with stop_retries_on(stopped), pytest.raises(CancelledError):
+            fs.get_file("s3://bucket/key", str(lpath), compression=compression)
+        assert lpath.read_bytes() == b"existing"
+
     def test_get_reads_batch_size_single_ranges_at_once(self, tmp_path):
         # GH-1764: the downloads of one range at a time do not wait for the
         # request pool, so batch_size alone limits them, as those of cat().

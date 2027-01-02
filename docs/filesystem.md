@@ -240,7 +240,7 @@ failed download leaves the part written so far in the local file, as fsspec's
 object that the caller may not read, leaves an existing local file as it was. With
 `compression`, the object is decompressed into the destination, read in order through a
 block cache, which reads ahead of the decompressor; a block size that is not positive
-takes the filesystem's.
+takes the filesystem's, or 5 MiB if that is not positive either.
 
 Writes with `pipe`/`pipe_file` issue a single PutObject request for data up to the
 block size (5 MiB by default); larger data is uploaded as a parallel multipart upload
