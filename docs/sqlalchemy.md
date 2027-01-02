@@ -504,6 +504,49 @@ If you want to limit the column options to specific table names only, specify th
 awsathena+rest://:@athena.us-west-2.amazonaws.com:443/default?partition=table1.column1%2Ctable1.column2&cluster=table2.column1%2Ctable2.column2&...
 ```
 
+(create-table-as)=
+
+### CREATE TABLE AS
+
+SQLAlchemy 2.1 builds `CREATE TABLE ... AS SELECT` (CTAS) with `CreateTableAs`, which `Select.into()` returns.
+The `awsathena_properties` option of `CreateTableAs` is a dict of the table properties in its `WITH (...)` clause:
+
+```python
+from sqlalchemy import CreateTableAs, select
+
+ctas = CreateTableAs(
+    select(events.c.id, events.c.name, events.c.dt),
+    "events_copy",
+    awsathena_properties={
+        "format": "PARQUET",
+        "external_location": "s3://YOUR_S3_BUCKET/path/to/events_copy/",
+        "partitioned_by": ["dt"],
+    },
+)
+conn.execute(ctas)
+```
+
+```sql
+CREATE TABLE events_copy WITH (format = 'PARQUET', external_location = 's3://YOUR_S3_BUCKET/path/to/events_copy/', partitioned_by = ARRAY['dt']) AS SELECT events.id, events.name, events.dt
+FROM events
+```
+
+`Select.into()` takes no dialect options, so set the option on the statement that it returns:
+
+```python
+ctas = select(events.c.id).into("events_copy")
+ctas.dialect_kwargs["awsathena_properties"] = {"format": "PARQUET"}
+```
+
+SQLAlchemy checks the option name when it is passed to `CreateTableAs`, but not when it is set through `dialect_kwargs`.
+
+- The property names are those of Athena's [CREATE TABLE AS](https://docs.aws.amazon.com/athena/latest/ug/create-table-as.html), not those of the [table options](#table-options).
+- A string becomes a string literal, a boolean `true` or `false`, an integer a number, and a list or tuple of them an `ARRAY[...]`. A value of another type raises `CompileError`.
+- The table options of the connection string, such as `location` and `tblproperties`, do not apply to CTAS.
+
+With SQLAlchemy 2.0, issue a CTAS as raw SQL via `text()`.
+For Athena DuckDB, see {ref}`sqlalchemy-duckdb-ctas`.
+
 (amazon-s3-tables)=
 
 ## Amazon S3 Tables
@@ -555,15 +598,17 @@ TBLPROPERTIES (
 ```
 
 All Iceberg partition transforms (`year`, `month`, `day`, `hour`, `bucket`, `truncate`) are supported, the same as
-for other Iceberg tables. With SQLAlchemy 2.1, `Select.into()` builds a CTAS (`CREATE TABLE ... AS SELECT`) statement,
-but PyAthena renders no `WITH (...)` table properties for it. Issue a CTAS that needs table properties as raw SQL via
-`text()`. Managed Iceberg CTAS requires `is_external = false`:
+for other Iceberg tables.
+
+With SQLAlchemy 2.1, `Select.into()` builds a CTAS into an S3 table.
+Its [table properties](#create-table-as) need `is_external` set to `False`:
 
 ```python
-conn.execute(text(
-    'CREATE TABLE "my_namespace"."some_table" '
-    "WITH (table_type = 'ICEBERG', is_external = false) AS SELECT 1 AS id"
-))
+from sqlalchemy import literal, select
+
+ctas = select(literal(1).label("id")).into("some_table", schema="my_namespace")
+ctas.dialect_kwargs["awsathena_properties"] = {"table_type": "ICEBERG", "is_external": False}
+conn.execute(ctas)
 ```
 
 (sqlalchemy-duckdb)=
@@ -657,6 +702,32 @@ Column types and `CAST` types use DuckDB's type syntax:
 | `Interval` | `INTERVAL` |
 
 Whether a table can store a type is left to Athena.
+
+(sqlalchemy-duckdb-ctas)=
+
+### CREATE TABLE AS on Athena DuckDB
+
+On Athena DuckDB, the [`awsathena_properties`](#create-table-as) option takes the property names of its [CREATE TABLE](https://docs.aws.amazon.com/athena/latest/ug/duckdb-statement-create-table.html) statement.
+`type` and `location` are required there, and PyAthena adds neither:
+
+```python
+ctas = CreateTableAs(
+    select(events.c.id, events.c.name),
+    "events_copy",
+    awsathena_properties={
+        "type": "ICEBERG",
+        "location": "s3://YOUR_S3_BUCKET/path/to/events_copy/",
+        "format-version": "2",
+    },
+)
+```
+
+```sql
+CREATE TABLE events_copy WITH ('type' = 'ICEBERG', 'location' = 's3://YOUR_S3_BUCKET/path/to/events_copy/', 'format-version' = '2') AS SELECT events.id, events.name
+FROM events
+```
+
+`PARTITIONED BY` is a clause of its own on Athena DuckDB, which the option does not render; issue a partitioned CTAS as raw SQL via `text()`.
 
 ### Reflection
 

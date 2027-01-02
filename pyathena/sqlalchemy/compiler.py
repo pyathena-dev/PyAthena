@@ -1780,6 +1780,85 @@ class AthenaDDLCompiler(DDLCompiler):
             literal = literal.replace("%", "%%")
         return literal
 
+    def _literal(self, value: str) -> str:
+        """Return ``value`` as a string literal for Trino or DuckDB.
+
+        ``_escape_string_literal()`` writes the literals of the statements that
+        Athena parses with Hive.
+
+        Args:
+            value: The string to quote.
+
+        Returns:
+            The quoted string literal, with percent signs doubled for the
+            ``pyformat`` parameter style.
+        """
+        return self.sql_compiler.render_literal_value(value, types.String())
+
+    def _get_ctas_property_name(self, name: str) -> str:
+        """Return the name of a CREATE TABLE AS property as SQL.
+
+        Args:
+            name: The property name.
+
+        Returns:
+            The name as an identifier, quoted only when it needs quotes.
+        """
+        return self.preparer.quote(name)
+
+    def _get_ctas_property_value(self, name: str, value: Any) -> str:
+        """Return the value of a CREATE TABLE AS property as SQL.
+
+        Args:
+            name: The property name, for the error message.
+            value: A string, a boolean, an integer, or a list or tuple of them.
+
+        Returns:
+            The value as a literal; a list or tuple as ``ARRAY[...]``.
+
+        Raises:
+            CompileError: If the value has another type.
+        """
+        if isinstance(value, bool):
+            return "true" if value else "false"
+        if isinstance(value, int):
+            return str(value)
+        if isinstance(value, str):
+            return self._literal(value)
+        if isinstance(value, (list, tuple)):
+            items = ", ".join(self._get_ctas_property_value(name, item) for item in value)
+            return f"ARRAY[{items}]"
+        raise exc.CompileError(
+            f"The CREATE TABLE AS property `{name}` must be a string, a boolean, an integer, "
+            f"or a list or tuple of them, not {type(value).__name__}"
+        )
+
+    # Not marked with @override, because SQLAlchemy 2.0 has no such method.
+    def create_table_select_suffixes(self, element: Any, type_: str, **kw: Any) -> str:
+        """Return the WITH clause of CREATE TABLE AS.
+
+        SQLAlchemy 2.1 renders the result between the table name and ``AS``.
+
+        Args:
+            element: The ``CreateTableAs`` or ``CreateView`` to compile.
+            type_: ``create_table_as`` for a ``CreateTableAs``.
+            **kw: Compiler keyword arguments.
+
+        Returns:
+            The ``awsathena_properties`` option as ``WITH (...)``, or an empty
+            string without properties or for a view.
+        """
+        if type_ != "create_table_as":
+            return ""
+        properties = element.dialect_options["awsathena"]["properties"]
+        if not properties:
+            return ""
+        entries = ", ".join(
+            f"{self._get_ctas_property_name(name)} = {self._get_ctas_property_value(name, value)}"
+            for name, value in properties.items()
+        )
+        return f"WITH ({entries})"
+
     def _get_comment_specification(self, comment: str) -> str:
         return f"COMMENT {self._escape_string_literal(comment)}"
 
@@ -2837,6 +2916,11 @@ class AthenaDuckDBDDLCompiler(AthenaDDLCompiler):
         self._preparer = value
 
     @override
+    def _get_ctas_property_name(self, name: str) -> str:
+        # As a string literal, which a name such as format-version needs.
+        return self._literal(name)
+
+    @override
     def get_column_specification(self, column: Column[Any], **kwargs) -> str:
         type_ = self.dialect.type_compiler_instance.process(column.type, type_expression=column)
         return f"{self.preparer.format_column(column)} {type_}"
@@ -2927,9 +3011,6 @@ class AthenaDuckDBDDLCompiler(AthenaDDLCompiler):
                 f"Athena DuckDB does not support the table options {', '.join(unsupported)} "
                 f"(in table '{table.description}')"
             )
-
-    def _literal(self, value: str) -> str:
-        return self.sql_compiler.render_literal_value(value, types.String())
 
     @override
     def visit_create_table(self, create: CreateTable, **kwargs) -> str:

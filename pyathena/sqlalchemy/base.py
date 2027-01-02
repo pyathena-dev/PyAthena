@@ -101,6 +101,9 @@ if TYPE_CHECKING:
 
 _logger = logging.getLogger(__name__)
 
+# SQLAlchemy 2.1 adds CreateTableAs, which Select.into() returns.
+_CreateTableAs: Any = getattr(schema, "CreateTableAs", None)
+
 
 ischema_names: dict[str, type[Any]] = {
     "boolean": types.BOOLEAN,
@@ -380,6 +383,7 @@ class AthenaDialect(DefaultDialect):
                 "cluster": False,
             },
         ),
+        *([(_CreateTableAs, {"properties": None})] if _CreateTableAs is not None else []),
     ]
 
     colspecs: dict[type[Any], type[Any]] = {  # noqa: RUF012
