@@ -2827,7 +2827,7 @@ class S3FileSystem(AbstractFileSystem):
                 )
         finally:
             # Also after a failure, which may have deleted the object.
-            self._listing_cache.invalidate_written(s3_path)
+            self._listing_cache.invalidate_path(s3_path)
 
     def rm(self, path, recursive=False, maxdepth=None, batch_size=None, **kwargs) -> None:
         """Delete objects with DeleteObjects requests.
@@ -3168,7 +3168,7 @@ class S3FileSystem(AbstractFileSystem):
                 return self.core.delete_objects(batch, **kwargs)
         finally:
             for path in batch.objects:
-                self._listing_cache.invalidate_written(path)
+                self._listing_cache.invalidate_path(path)
 
     def mkdir(
         self, path: str | os.PathLike[str] | S3Path, create_parents: bool = True, **kwargs
@@ -3235,7 +3235,7 @@ class S3FileSystem(AbstractFileSystem):
                 region_name=kwargs.pop("region_name", None),
                 **self.core.operation_params("create_bucket", kwargs),
             )
-            self._listing_cache.invalidate_written(S3Path(s3_path.bucket))
+            self._listing_cache.invalidate_bucket(s3_path.bucket)
         else:
             # exists() has already confirmed the bucket does not exist,
             # and it is not requested to be created.
@@ -3302,9 +3302,9 @@ class S3FileSystem(AbstractFileSystem):
             self.core.delete_bucket(s3_path.bucket)
         except FileNotFoundError:
             # NoSuchBucket: the entries cached of the bucket are stale too.
-            self._listing_cache.invalidate_written(s3_path)
+            self._listing_cache.invalidate_bucket(s3_path.bucket)
             raise
-        self._listing_cache.invalidate_written(s3_path)
+        self._listing_cache.invalidate_bucket(s3_path.bucket)
 
     def touch(
         self, path: str | os.PathLike[str] | S3Path, truncate: bool = True, **kwargs
@@ -3355,7 +3355,7 @@ class S3FileSystem(AbstractFileSystem):
         finally:
             # Also after a failure, which may have written the object, and
             # after a 412, which shows that the object exists.
-            self._listing_cache.invalidate_written(s3_path)
+            self._listing_cache.invalidate_path(s3_path)
 
     def mv(self, path1, path2, recursive=False, maxdepth=None, batch_size=None, **kwargs) -> None:
         """Move files from one S3 location to another.
@@ -4318,7 +4318,7 @@ class S3FileSystem(AbstractFileSystem):
                         if not condition or not S3ClientError.is_copy_source_precondition_failed(e):
                             raise
                         # The entry of the condition is stale.
-                        self._listing_cache.invalidate_written(source)
+                        self._listing_cache.invalidate_path(source)
                         if not retry:
                             raise
                         # A stopped copy does not look the source up again.
@@ -4335,7 +4335,7 @@ class S3FileSystem(AbstractFileSystem):
         finally:
             # A multipart copy that fails to copy an annotation has already
             # written the destination.
-            self._listing_cache.invalidate_written(destination)
+            self._listing_cache.invalidate_path(destination)
         if not matched:
             return source, None
         # The ETag that the copy was bound to, or, with the caller's
@@ -4862,7 +4862,7 @@ class S3FileSystem(AbstractFileSystem):
         finally:
             # Also after a failure, which may have written the object, and
             # after a 412, which shows that an object exists.
-            self._listing_cache.invalidate_written(s3_path)
+            self._listing_cache.invalidate_path(s3_path)
 
     def cat(self, path, recursive=False, on_error="raise", batch_size=None, **kwargs):
         """Read the contents of one or more paths.
@@ -5778,7 +5778,7 @@ class S3FileSystem(AbstractFileSystem):
                 self.core.replace_object_metadata(s3_path, head, metadata, **copy_kwargs)
         finally:
             # Also after a failure, which may have rewritten the object.
-            self._listing_cache.invalidate_written(s3_path)
+            self._listing_cache.invalidate_path(s3_path)
 
     def get_tags(self, path: str | os.PathLike[str] | S3Path) -> dict[str, str]:
         """Retrieve the tag key/values for the given path.
@@ -6057,7 +6057,7 @@ class S3FileSystem(AbstractFileSystem):
                 has been sent, whatever its outcome.
         """
         if path.is_directory_bucket:
-            self._listing_cache.invalidate_written(path)
+            self._listing_cache.invalidate_path(path)
 
     def created(self, path: str | os.PathLike[str] | S3Path) -> datetime | None:
         """Return the creation time of the path.
@@ -6138,12 +6138,12 @@ class S3FileSystem(AbstractFileSystem):
     def _invalidate(self, path: S3Path) -> None:
         """Remove the cached entries that a write of an object makes stale.
 
-        For the files of the filesystem; see :meth:`S3ListingCache.invalidate_written`.
+        For the files of the filesystem; see :meth:`S3ListingCache.invalidate_path`.
 
         Args:
             path: The path of the object.
         """
-        self._listing_cache.invalidate_written(path)
+        self._listing_cache.invalidate_path(path)
 
     @contextlib.contextmanager
     def _evicting_stale(
@@ -6181,7 +6181,7 @@ class S3FileSystem(AbstractFileSystem):
                 raise
             code = response.code
             if if_match_from_lookup and code == "PreconditionFailed":
-                self._listing_cache.invalidate_written(path)
+                self._listing_cache.invalidate_path(path)
             elif code == "NoSuchBucket":
                 if response.bucket_name:
                     buckets = {response.bucket_name}

@@ -1043,7 +1043,7 @@ class S3ListingCache:
         Every entry of the bucket and below it is removed. The bucket listing
         is removed only if it lists the bucket, since it lists only the
         buckets that the caller owns. Like other results of S3, and unlike
-        :meth:`invalidate_written`, this does not change the generation.
+        :meth:`invalidate_bucket`, this does not change the generation.
 
         Args:
             bucket: The name of the bucket.
@@ -1211,26 +1211,21 @@ class S3ListingCache:
         else:
             self._evict("")
 
-    def invalidate_written(self, path: S3Path) -> None:
-        """Remove the cached entries that a write makes stale, also one whose outcome is unknown.
+    def invalidate_bucket(self, bucket: str) -> None:
+        """Remove the cached entries of a bucket that has been created or deleted.
 
-        A written, copied or deleted object, or version of one, removes what
-        :meth:`invalidate_path` removes: the lookups of the path, and the
-        listings and the lookups of the directories above it. A bucket that
-        has been created or deleted holds none of the entries cached below
-        it, so it removes every entry of the bucket, also the dictionaries of
-        lookups with parameters whose ``DirCache`` entry has expired or been
-        evicted, and the bucket listing.
+        The bucket holds none of the entries cached below it, so every entry
+        of the bucket is removed, also the dictionaries of lookups with
+        parameters whose ``DirCache`` entry has expired or been evicted, and
+        the bucket listing. :meth:`invalidate_path` of the bucket path
+        removes only the entries of the bucket itself.
 
         Args:
-            path: The path of the bucket or the object.
+            bucket: The name of the bucket.
         """
-        if path.key:
-            self.invalidate_path(path)
-            return
-        self._invalidating(path.bucket)
+        self._invalidating(bucket)
         self._invalidate_buckets()
-        self._evict_entries_of(path.bucket)
+        self._evict_entries_of(bucket)
 
     def _invalidate_buckets(self) -> None:
         """Invalidate the cached bucket listing."""
@@ -1380,8 +1375,8 @@ class S3ListingCache:
     def invalidate_name(self, name: str, trailing: int = 0) -> None:
         """Remove the cached entries of a path string and of the directories above it.
 
-        For the public ``invalidate_cache()``; a write calls
-        :meth:`invalidate_written`.
+        For the public ``invalidate_cache()`` of a string; a change of an
+        object calls :meth:`invalidate_path`.
 
         The bucket listing is removed only by the root, ``""``, and the lookup
         of a bucket only by the bucket path. A path with a
@@ -1428,12 +1423,16 @@ class S3ListingCache:
     def invalidate_path(self, path: S3Path) -> None:
         """Remove the cached entries of a path and of the directories above it.
 
-        Unlike :meth:`invalidate_written`, a bucket path removes only the
-        lookups and the listings of the bucket itself, not the entries cached
-        below it or the bucket listing. A path with a version removes the lookup of that
-        version, and then the entries of its key. The lookup of the bucket is
-        removed only for the bucket itself, since writing an object does not
-        change it.
+        For a written, copied or deleted object, or version of one, also if
+        the outcome of the request is unknown, and for the public
+        ``invalidate_cache()`` of an ``S3Path``. The lookups of the path, and
+        the listings and the lookups of the directories above it are removed.
+        A path with a version removes the lookup of that version, and then
+        the entries of its key. The lookup of the bucket is removed only for
+        the bucket itself, since writing an object does not change it. A
+        bucket path removes only the lookups and the listings of the bucket
+        itself; :meth:`invalidate_bucket` also removes the entries cached
+        below it and the bucket listing.
 
         Args:
             path: The path of the bucket or the object.

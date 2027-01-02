@@ -73,19 +73,19 @@ class TestS3ListingCache:
         ("observe", "evicted"),
         [
             pytest.param(
-                lambda c: c.invalidate_written(S3Path("b", "d/a")),
+                lambda c: c.invalidate_path(S3Path("b", "d/a")),
                 {"listing b", "listing b/d", "recursive b/d", "lookup a", "params a"},
-                id="written_key",
+                id="invalidate_path_key",
             ),
             pytest.param(
-                lambda c: c.invalidate_written(S3Path("b", "d/a", "v1")),
+                lambda c: c.invalidate_path(S3Path("b", "d/a", "v1")),
                 {"listing b", "listing b/d", "recursive b/d", "lookup a", "params a", "version a"},
-                id="written_version",
+                id="invalidate_path_version",
             ),
             pytest.param(
-                lambda c: c.invalidate_written(S3Path("b")),
+                lambda c: c.invalidate_bucket("b"),
                 set(ENTRIES) - {"listing b2/d", "lookup b2"},
-                id="written_bucket",
+                id="invalidate_bucket",
             ),
             pytest.param(
                 lambda c: c.evict_missing_object(S3Path("b", "d/a")),
@@ -160,7 +160,7 @@ class TestS3ListingCache:
             pytest.param(
                 lambda c: c.invalidate_path(S3Path("b")),
                 {"listing b", "lookup b"},
-                id="invalidate_path",
+                id="invalidate_path_bucket",
             ),
             pytest.param(
                 lambda c: c.invalidate_name("b"),
@@ -179,15 +179,14 @@ class TestS3ListingCache:
     @pytest.mark.parametrize(
         ("observe", "cached"),
         [
-            pytest.param(lambda c: c.invalidate_written(S3Path("b", "other")), False, id="written"),
-            pytest.param(lambda c: c.invalidate_written(S3Path("b")), False, id="written_bucket"),
+            pytest.param(lambda c: c.invalidate_bucket("b"), False, id="invalidate_bucket"),
             pytest.param(lambda c: c.invalidate_name("b/other"), False, id="invalidate_name"),
             pytest.param(
                 lambda c: c.invalidate_path(S3Path("b", "other")), False, id="invalidate_path"
             ),
             pytest.param(lambda c: c.clear(), False, id="clear"),
             pytest.param(
-                lambda c: c.invalidate_written(S3Path("b2", "other")), True, id="other_bucket"
+                lambda c: c.invalidate_path(S3Path("b2", "other")), True, id="other_bucket"
             ),
             # A result of S3 is no change of the bucket by this filesystem.
             pytest.param(

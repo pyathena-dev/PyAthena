@@ -4606,7 +4606,7 @@ class TestS3FileSystem:
         requests.clear()
         fs.info(path)
         assert requests == []
-        fs._listing_cache.invalidate_written(S3Path(arn))
+        fs._listing_cache.invalidate_bucket(arn)
         requests.clear()
         fs.info(path)
         assert [name for name, _ in requests] == ["head_object"]
