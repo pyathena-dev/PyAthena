@@ -537,7 +537,7 @@ class BaseCursor(metaclass=ABCMeta):
 
         Raises:
             NotSupportedError: If ``execution_parameters`` are given for an engine
-                without them, such as Athena DuckDB.
+                whose profile does not accept them.
             ProgrammingError: If ``s3_staging_dir`` is given, or the cursor sets an
                 encryption option, for an engine that rejects a
                 ``ResultConfiguration``. The encryption is not dropped silently.

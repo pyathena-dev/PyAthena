@@ -56,7 +56,7 @@ ENGINE_VERSION_3 = EngineProfile(
 )
 ENGINE_DUCKDB = EngineProfile(
     name=ATHENA_DUCKDB,
-    accepts_execution_parameters=False,
+    accepts_execution_parameters=True,
     accepts_result_configuration=False,
     supports_unload=False,
     supports_result_stream=True,

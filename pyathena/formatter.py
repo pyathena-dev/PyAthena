@@ -968,8 +968,7 @@ def _get_duckdb_escaper(operation: str) -> Callable[[str], str]:
 class DuckDBParameterFormatter(Formatter):
     """Formatter of SQL parameters for the Athena DuckDB engine.
 
-    It formats the ``pyformat`` parameters as DuckDB literals, because the
-    engine rejects ``ExecutionParameters``. Strings always have their single
+    It formats the ``pyformat`` parameters as DuckDB literals. Strings always have their single
     quotes doubled, as DuckDB has no Hive DDL statements that use backslash
     escaping. The other values differ from ``DefaultParameterFormatter`` as
     follows:

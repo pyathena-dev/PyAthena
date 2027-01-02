@@ -1036,17 +1036,22 @@ class TestEngineAwareRequests:
                 "SELECT 1", s3_staging_dir="s3://bucket/other/", engine=ENGINE_DUCKDB
             )
 
-    def test_qmark_parameters(self):
+    @pytest.mark.parametrize("engine", [ENGINE_VERSION_3, ENGINE_DUCKDB], ids=lambda e: e.name)
+    def test_qmark_parameters(self, engine):
         cursor = placeholder_connection().cursor()
         request = cursor._build_start_query_execution_request(
-            "SELECT ?", execution_parameters=["1"], engine=ENGINE_VERSION_3
+            "SELECT ?", execution_parameters=["1"], engine=engine
         )
         assert request["ExecutionParameters"] == ["1"]
+
+    def test_qmark_parameters_rejected_by_profile(self):
+        cursor = placeholder_connection().cursor()
+        engine = replace(ENGINE_DUCKDB, accepts_execution_parameters=False)
         # A qmark query without parameters sends no ExecutionParameters.
-        cursor._build_start_query_execution_request("SELECT 1", engine=ENGINE_DUCKDB)
+        cursor._build_start_query_execution_request("SELECT 1", engine=engine)
         with pytest.raises(NotSupportedError, match="execution parameters"):
             cursor._build_start_query_execution_request(
-                "SELECT ?", execution_parameters=["1"], engine=ENGINE_DUCKDB
+                "SELECT ?", execution_parameters=["1"], engine=engine
             )
 
     def test_unload_rejected_on_duckdb(self):
