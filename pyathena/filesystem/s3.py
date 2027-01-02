@@ -1386,9 +1386,10 @@ class S3FileSystem(AbstractFileSystem):
         that its operation accepts, over those of the filesystem
         (``request_kwargs``). A lookup whose parameters are then the
         filesystem's own uses the cached results of lookups without them,
-        and the cached listings unless it gives the ``SSECustomer*``
-        parameters of a key or the ``ExpectedBucketOwner`` of a bucket, which
-        the listings do not check; one with other values uses only
+        and the cached listings, which do not check the ``SSECustomer*``
+        parameters of a key or the ``ExpectedBucketOwner`` of a bucket: a
+        lookup that gives them takes no object or bucket from the listings,
+        only that a path without an object is a directory; one with other values uses only
         the cached HeadObject or HeadBucket results of lookups with the same
         values. HeadBucket sends, and is cached by, only
         ``ExpectedBucketOwner``.

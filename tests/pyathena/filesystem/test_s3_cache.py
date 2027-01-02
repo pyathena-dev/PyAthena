@@ -227,6 +227,13 @@ class TestS3ListingCache:
         # A directory, or a missing file, is looked up.
         assert cache.get_entry(S3Path("b", "d/s")) is None
         assert cache.get_entry(S3Path("b", "d/none")) is None
+        # The listing of the parent, and then the nearest recursive listing,
+        # are used first.
+        nearest, parent = _file("d/s/x"), _file("d/s/x")
+        cache.put_listing("b/d/s", "", [nearest])
+        assert cache.get_entry(S3Path("b", "d/s/x")) is nearest
+        cache.put_listing("b/d/s", "/", [parent])
+        assert cache.get_entry(S3Path("b", "d/s/x")) is parent
 
     def test_get_entry_prefers_lookup(self):
         # The lookup knows more of the object, such as its version.

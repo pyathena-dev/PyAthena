@@ -526,8 +526,8 @@ find a source to be a directory, and the existence checks of `"xb"`, `mode="crea
 `touch(truncate=False)`, send these parameters of the file or the write. A lookup
 whose parameters, over those of `s3_additional_kwargs` and `requester_pays`, are the
 filesystem's own uses the cached results of lookups without them. It also uses the cached
-listings, except that a lookup that gives the `SSECustomer*` parameters does not use the
-listings of objects, which do not check a customer-provided key, and a bucket lookup that
+listings, except that a lookup that gives the `SSECustomer*` parameters takes no object
+from the listings, which do not check a customer-provided key, and a bucket lookup that
 gives `ExpectedBucketOwner` does not use the bucket listing (ListBuckets), which does not
 check it.
 A lookup with other values uses only the cached results of lookups with the same values,
