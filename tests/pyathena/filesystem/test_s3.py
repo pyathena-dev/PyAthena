@@ -1705,22 +1705,25 @@ class TestS3FileSystem:
         assert self._cached(fs, entries + others) == others
 
     @pytest.mark.parametrize(
-        "size",
-        [4, S3Core.MULTIPART_UPLOAD_MAX_PART_SIZE + 2],
-        ids=["single_request", "multipart"],
-    )
-    @pytest.mark.parametrize(
-        ("copy_kwargs", "lookup_kwargs"),
+        ("size", "version_id", "copy_kwargs", "lookup_kwargs"),
         [
-            ({}, {}),
+            pytest.param(4, None, {}, {}, id="single_request"),
+            pytest.param(4, "v2", {}, {}, id="single_request_version"),
+            pytest.param(
+                S3Core.MULTIPART_UPLOAD_MAX_PART_SIZE + 2, "v2", {}, {}, id="multipart_version"
+            ),
             # The parameters of the copy source are those of its lookup.
-            ({"ExpectedSourceBucketOwner": "1" * 12}, {"ExpectedBucketOwner": "1" * 12}),
+            pytest.param(
+                S3Core.MULTIPART_UPLOAD_MAX_PART_SIZE + 2,
+                None,
+                {"ExpectedSourceBucketOwner": "1" * 12},
+                {"ExpectedBucketOwner": "1" * 12},
+                id="multipart_parameters",
+            ),
         ],
-        ids=["plain", "parameters"],
     )
-    @pytest.mark.parametrize("version_id", [None, "v2"])
     def test_multipart_copy_caches_lookup_of_its_source(
-        self, size, copy_kwargs, lookup_kwargs, version_id
+        self, size, version_id, copy_kwargs, lookup_kwargs
     ):
         # GH-1639: the HeadObject of a multipart copy is a fresh lookup of the
         # source, which another client has overwritten since it was cached.

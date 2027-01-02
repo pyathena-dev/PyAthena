@@ -1137,15 +1137,11 @@ class S3FileSystem(AbstractFileSystem):
         """
         bucket = directory.bucket
         listed_prefix = directory.listing_prefix() + prefix
-        # The directory that the request lists completely, if any.
-        listed: S3Object | None = directory
-        if prefix:
-            listed = (
-                S3Object.directory(bucket, listed_prefix[:-1])
-                if listed_prefix.endswith("/")
-                else None
-            )
-        elif not refresh:
+        lists_directory = not prefix or prefix.endswith("/")
+        if prefix and lists_directory:
+            # The directory that the request lists completely.
+            directory = S3Object.directory(bucket, listed_prefix[:-1])
+        elif not prefix and not refresh:
             cached = self._listing_cache.get_listing(directory.name, delimiter)
             if cached is not None:
                 return cached
@@ -1162,8 +1158,8 @@ class S3FileSystem(AbstractFileSystem):
                     S3Object.directory(bucket, c.prefix[:-1]) for c in page.common_prefixes
                 )
                 files.extend(S3Object.from_summary(o) for o in page.objects)
-        if listed is not None:
-            self._listing_cache.put_listing(listed.name, delimiter, files, since)
+        if lists_directory:
+            self._listing_cache.put_listing(directory.name, delimiter, files, since)
         return files
 
     def ls(
