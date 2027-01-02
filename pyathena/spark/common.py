@@ -27,9 +27,22 @@ from pyathena.model import (
     AthenaQueryExecution,
     AthenaSessionStatus,
 )
-from pyathena.util import override, parse_output_location, retry_api_call, unstoppable_retries
+from pyathena.util import (
+    override,
+    parse_output_location,
+    retry_api_call,
+    unstoppable_retries,
+    warn_deprecated,
+)
 
 _logger = logging.getLogger(__name__)
+
+SPARK_CURSOR_DEPRECATION = (
+    "SparkCursor, AsyncSparkCursor, and AioSparkCursor are deprecated and will be removed in "
+    "PyAthena 6.0.0. They work only with PySpark engine version 3, which reaches end of life on "
+    "April 1, 2027. Use pyathena.spark.session.SparkConnectSession with an Apache Spark "
+    "version 3.5 workgroup instead."
+)
 
 
 class SparkBaseCursor(BaseCursor, metaclass=ABCMeta):
@@ -55,6 +68,7 @@ class SparkBaseCursor(BaseCursor, metaclass=ABCMeta):
     Note:
         This is an abstract base class used by concrete Spark cursor implementations
         like SparkCursor and AsyncSparkCursor. It should not be instantiated directly.
+        These cursors are deprecated; creating one issues a ``DeprecationWarning``.
     """
 
     def __init__(
@@ -90,6 +104,8 @@ class SparkBaseCursor(BaseCursor, metaclass=ABCMeta):
             OperationalError: If the supplied session does not exist, or the
                 session cannot be started or does not become idle.
         """
+        # Before the session, which a warning turned into an error would leave running.
+        warn_deprecated(SPARK_CURSOR_DEPRECATION)
         super().__init__(**kwargs)
         self._engine_configuration = (
             engine_configuration

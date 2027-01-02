@@ -69,7 +69,9 @@ class AsyncSparkCursor(SparkBaseCursor):
         ...     print(output)
 
     Note:
-        Requires an Athena workgroup configured for Spark calculations.
+        Deprecated, and will be removed in PyAthena 6.0.0; use
+        :class:`~pyathena.spark.session.SparkConnectSession` instead.
+        Requires an Athena workgroup with PySpark engine version 3.
         Spark sessions have associated costs and idle timeout settings.
         The cursor manages a thread pool for asynchronous operations.
     """

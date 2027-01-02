@@ -22,6 +22,9 @@ The cursors do not work with Apache Spark version 3.5 workgroups, which do not s
 A calculation started in such a workgroup can fail with the message `Not authorized to make this request.`, which does not name the engine version.
 Use {ref}`SparkConnectSession <spark-connect-session>` with Apache Spark version 3.5 workgroups.
 
+The cursors are deprecated: creating one issues a `DeprecationWarning`, and PyAthena 6.0.0 removes them.
+{ref}`spark-cursor-migration` describes how to replace them.
+
 To move your workgroups and code to Apache Spark version 3.5, see [Migrating to Amazon Athena Apache Spark version 3.5](https://docs.aws.amazon.com/athena/latest/ug/notebooks-spark-migration-v3-to-v35.html) in the Athena documentation.
 
 (spark-connect-session)=
@@ -73,6 +76,8 @@ Each SparkConnectSession has its own PySpark session, also when several of them 
 
 SparkConnectSession renews the authentication token of the connection when it sends a request and the token is about to expire or has expired, also during an operation that runs longer than the token is valid.
 
+(spark-connect-engine-configuration)=
+
 ### Engine configuration
 
 The `engine_configuration` argument is the [EngineConfiguration](https://docs.aws.amazon.com/athena/latest/APIReference/API_EngineConfiguration.html) of the `StartSession` API and is sent unchanged.
@@ -101,9 +106,58 @@ with SparkConnectSession(conn,
 - Creating a SparkConnectSession sets the `SPARK_CONNECT_MODE_ENABLED` environment variable, as PySpark does for remote sessions. PySpark then does not create a `SparkContext` in the same process.
 - There is no asynchronous variant, because the Spark Connect client of PySpark is synchronous.
 
+(spark-cursor-migration)=
+
+### Migrating from the Spark cursors
+
+A Spark cursor sends a block of code as a string, which runs on the driver in Athena, and reads the text that it prints.
+With SparkConnectSession, the code is part of your program:
+
+```python
+# Before
+from pyathena import connect
+from pyathena.spark.cursor import SparkCursor
+
+conn = connect(work_group="YOUR_SPARK_WORKGROUP", cursor_class=SparkCursor)
+with conn.cursor() as cursor:
+    cursor.execute("""spark.sql("SELECT * FROM your_database.your_table").show()""")
+    print(cursor.get_std_out())
+```
+
+```python
+# After
+from pyathena import connect
+from pyathena.spark.session import SparkConnectSession
+
+conn = connect(work_group="YOUR_SPARK_35_WORKGROUP")
+with SparkConnectSession(conn) as session:
+    session.spark.sql("SELECT * FROM your_database.your_table").show()
+```
+
+1. Create a workgroup with Apache Spark version 3.5, and allow your IAM identity the `athena:GetSessionEndpoint` action in it.
+2. Install the `spark` extra.
+3. Move the code from the strings into your program, and use `session.spark` in place of `spark`. Code outside DataFrame and SQL operations, such as `print()` or `open()`, now runs on your machine.
+4. Replace code that uses `SparkContext` or RDDs, which Spark Connect does not have.
+
+The arguments and methods of the cursors correspond to these of SparkConnectSession:
+
+| Spark cursor | SparkConnectSession |
+|--------------|---------------------|
+| `session_id`, `description`, `session_idle_timeout_minutes` | The same arguments |
+| `engine_configuration` | The same argument with other contents; see {ref}`spark-connect-engine-configuration` |
+| `notebook_version` | None |
+| `terminate_session_on_close` | None; `close()` terminates only a session that it started |
+| `execute()` | PySpark operations on `session.spark` |
+| `get_std_out()` and `get_std_error()` | None; the output appears in your program, and PySpark raises errors as exceptions |
+| `execute()` of AsyncSparkCursor and AioSparkCursor | None; run the code that uses SparkConnectSession in a thread, for example with `asyncio.to_thread()` |
+
 (spark-cursor)=
 
 ## SparkCursor
+
+```{deprecated} 5.2.0
+Use {ref}`SparkConnectSession <spark-cursor-migration>` instead.
+```
 
 SparkCursor can run Spark applications in Athena.
 This cursor does not follow the [DB API 2.0 (PEP 249)](https://www.python.org/dev/peps/pep-0249/). It does not support result set iteration.
@@ -403,6 +457,10 @@ Athena returns the earlier calculation for a reused token, even when the code di
 
 ## AsyncSparkCursor
 
+```{deprecated} 5.2.0
+Use {ref}`SparkConnectSession <spark-cursor-migration>` instead.
+```
+
 AsyncSparkCursor is an asynchronous Spark cursor that, like AsyncCursor, returns [future objects](https://docs.python.org/3/library/concurrent.futures.html#future-objects).
 
 You can use the AsyncSparkCursor by specifying the `cursor_class`
@@ -540,6 +598,10 @@ which can be `COMPLETED` if the calculation was not canceled.
 (aio-spark-cursor)=
 
 ## AioSparkCursor
+
+```{deprecated} 5.2.0
+Use {ref}`SparkConnectSession <spark-cursor-migration>` instead.
+```
 
 AioSparkCursor is a native asyncio cursor for executing PySpark code on Athena.
 Unlike AsyncSparkCursor which uses `concurrent.futures`, this cursor uses
