@@ -304,8 +304,7 @@ def collect_trials(directory: Path) -> list[dict[str, Any]]:
             if trial_key(trial) in succeeded:
                 trial = {**trial, "superseded": True}
         merged.append(trial)
-    usage_path = directory / USAGE
-    usage = json.loads(usage_path.read_text()) if usage_path.exists() else {}
+    usage = {k: v for source in sources for k, v in read_usage(source).items()}
     for trial in merged:
         for query in trial.get("athena", []):
             query["statistics"] = {
@@ -313,6 +312,12 @@ def collect_trials(directory: Path) -> list[dict[str, Any]]:
                 **usage.get(query.get("query_id"), {}),
             }
     return merged
+
+
+def read_usage(directory: Path) -> dict[str, dict[str, float]]:
+    """Read the DPU statistics by query ID that the usage command stored in a directory."""
+    path = directory / USAGE
+    return json.loads(path.read_text()) if path.exists() else {}
 
 
 def unmetered_queries(directory: Path) -> list[str]:
@@ -341,11 +346,14 @@ def add_usage(directory: Path, usage: dict[str, dict[str, float]]) -> None:
 
     Args:
         directory: Output directory of a run, or a job directory with attempts.
-        usage: DPU statistics by query ID.
+        usage: DPU statistics by query ID; without any, only the report is regenerated.
+
+    Raises:
+        ValueError: If the directory has no trials.
     """
-    path = directory / USAGE
-    known = json.loads(path.read_text()) if path.exists() else {}
-    path.write_text(json.dumps({**known, **usage}, indent=1) + "\n")
+    if usage:
+        merged = {**read_usage(directory), **usage}
+        (directory / USAGE).write_text(json.dumps(merged, indent=1) + "\n")
     report(directory)
 
 

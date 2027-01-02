@@ -694,8 +694,8 @@ Add it to the output directories, or to the recovered job directories of a fleet
 uv run --env-file ../.env --locked python -m pyathena_bench usage results/recovered/fleet/large-1/results/*
 ```
 
-`usage` reads the queries of the successful Athena DuckDB trials that have no usage yet, writes it to `usage.json` in each directory, and regenerates the directory's report.
-It exits with 1 while Athena has not published the usage of some queries; run it again after a few minutes.
+`usage` reads the queries of the successful Athena DuckDB trials that have no usage yet, writes it to `usage.json` in each directory, and regenerates the report of every directory.
+It exits with 1 while the usage of some queries is missing; run it again after a few minutes, unless a warning names queries that Athena could not read.
 
 Report recovery ignores an incomplete final JSONL record with a warning and marks started trials without a final record as incomplete.
 For a fleet job directory, `report results/recovered/fleet/<name>/results/<job>` merges the trials of its `attempt-<n>` subdirectories.

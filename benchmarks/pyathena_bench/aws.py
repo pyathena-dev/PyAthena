@@ -681,13 +681,16 @@ def query_usage(athena: Any, query_ids: list[str]) -> dict[str, dict[str, float]
 
     Returns:
         The DPU statistics by query ID, without the queries whose usage Athena
-        has not published or whose history is gone.
+        has not published, and without those that Athena could not read, which
+        a warning names.
     """
     usage = {}
     for offset in range(0, len(query_ids), 50):
         response = athena.batch_get_query_execution(
             QueryExecutionIds=query_ids[offset : offset + 50]
         )
+        if unprocessed := response.get("UnprocessedQueryExecutionIds"):
+            warnings.warn(f"Could not read queries: {unprocessed}", stacklevel=2)
         for query in response.get("QueryExecutions", []):
             statistics = query.get("Statistics", {})
             if "DpuConsumedInMillis" in statistics:

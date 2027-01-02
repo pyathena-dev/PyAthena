@@ -258,8 +258,7 @@ def main(argv: list[str] | None = None) -> int:
             client(session(settings), "athena"), list(itertools.chain(*queries.values()))
         )
         for directory, ids in queries.items():
-            if added := {query_id: found[query_id] for query_id in ids if query_id in found}:
-                add_usage(directory, added)
+            add_usage(directory, {i: found[i] for i in ids if i in found})
         missing = sum(query_id not in found for ids in queries.values() for query_id in ids)
         sys.stdout.write(json.dumps({"added": len(found), "missing": missing}) + "\n")
         return 1 if missing else 0

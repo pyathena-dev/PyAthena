@@ -7,9 +7,11 @@
 
 import csv
 import json
+from types import SimpleNamespace
 
 import pytest
 from pyathena_bench.__main__ import main
+from pyathena_bench.aws import query_usage
 from pyathena_bench.report import report, summarize
 
 
@@ -354,7 +356,7 @@ def test_usage_adds_the_dpu_statistics_that_athena_publishes_later(tmp_path, mon
             for index, (query_id, engine, status) in enumerate(trials)
         ]
         (job / attempt / "trials.jsonl").write_text("".join(json.dumps(r) + "\n" for r in records))
-    published = {"a": 100}
+    published = {}
     requested = []
 
     class Athena:
@@ -375,14 +377,31 @@ def test_usage_adds_the_dpu_statistics_that_athena_publishes_later(tmp_path, mon
 
     monkeypatch.setattr("pyathena_bench.__main__.client", lambda *args: Athena())
     monkeypatch.setattr("pyathena_bench.__main__.session", lambda *args: None)
-    command = ["--config", str(config), "usage", str(job)]
-    assert main(command) == 1
-    assert json.loads(capsys.readouterr().out) == {"added": 1, "missing": 1}
-    published["b"] = 300
-    assert main(command) == 0
-    assert requested == [["a", "b"], ["b"]]
+    command = ["--config", str(config), "usage"]
+    assert main([*command, str(job)]) == 1
+    assert json.loads(capsys.readouterr().out) == {"added": 0, "missing": 2}
+    published.update(a=100, b=300)
+    # The job's report also has the usage that was added to one of its attempts.
+    assert main([*command, str(job / "attempt-1")]) == 0
+    (job / "summary.csv").unlink()
+    assert main([*command, str(job)]) == 0
+    assert requested == [["a", "b"], ["a"], ["b"]]
     with (job / "summary.csv").open() as stream:
         rows = {row["case"]: row for row in csv.DictReader(stream)}
     assert rows["duckdb"]["median_athena_DpuConsumedInMillis"] == "200.0"
     assert rows["duckdb"]["median_athena_DataScannedInBytes"] == "5.0"
     assert rows["v3"]["median_athena_DpuConsumedInMillis"] == ""
+    # A report that an interrupted command left out is generated without a request.
+    (job / "summary.csv").unlink()
+    assert main([*command, str(job)]) == 0
+    assert (job / "summary.csv").exists()
+    assert len(requested) == 3
+    with pytest.raises(ValueError, match="No trials"):
+        main([*command, str(tmp_path / "results-*")])
+
+
+def test_usage_names_the_queries_that_athena_could_not_read():
+    response = {"UnprocessedQueryExecutionIds": [{"QueryExecutionId": "gone"}]}
+    athena = SimpleNamespace(batch_get_query_execution=lambda **kwargs: response)
+    with pytest.warns(UserWarning, match="gone"):
+        assert query_usage(athena, ["gone"]) == {}
