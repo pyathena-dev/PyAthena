@@ -601,7 +601,7 @@ All Iceberg partition transforms (`year`, `month`, `day`, `hour`, `bucket`, `tru
 for other Iceberg tables.
 
 With SQLAlchemy 2.1, `Select.into()` builds a CTAS into an S3 table.
-Its [table properties](#create-table-as) need `is_external` set to `False`:
+When its [table properties](#create-table-as) set `table_type` to `ICEBERG`, they also need `is_external` set to `False`:
 
 ```python
 from sqlalchemy import literal, select
