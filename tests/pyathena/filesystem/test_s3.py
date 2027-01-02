@@ -7155,18 +7155,61 @@ class TestS3FileSystem:
             ("s3://ap-s3alias/a", "s3://bucket/a"),
             ("s3://ap-s3alias/a", "s3://ap2-s3alias/a"),
             ("s3://bucket/a?versionId=null", "s3://ap-s3alias/a"),
+            ("s3://bucket--usw2-az1--x-s3/a", "s3://ap--usw2-az1--xa-s3/a"),
         ],
     )
     def test_mv_onto_itself_through_access_point(self, path1, path2):
         # GH-1763: the copy onto the same object was followed by its deletion.
         fs = self._make_fs()
-        arn = "arn:aws:s3:::bucket"
-        store = self._serve_access_points(fs, {"a"}, {"ap-s3alias": arn, "ap2-s3alias": arn})
+        store = self._serve_access_points(
+            fs,
+            {"a"},
+            {
+                "ap-s3alias": "arn:aws:s3:::bucket",
+                "ap2-s3alias": "arn:aws:s3:::bucket",
+                "ap--usw2-az1--xa-s3": (
+                    "arn:aws:s3express:us-west-2:111122223333:bucket/bucket--usw2-az1--x-s3"
+                ),
+            },
+        )
 
         fs.mv(path1, path2, MetadataDirective="REPLACE")
 
         assert store == {"a"}
         assert self._moves(fs) == ([], [])
+
+    def test_mv_directory_onto_itself_through_access_point(self):
+        # It was moved into itself, over the object that is there.
+        fs = self._make_fs()
+        keys = {"d/a", "d/b", "d/d/a"}
+        store = self._serve_access_points(fs, keys, {"ap-s3alias": "arn:aws:s3:::bucket"})
+
+        fs.mv("s3://bucket/d", "s3://ap-s3alias/d", recursive=True, maxdepth=1)
+
+        assert store == keys
+        assert self._moves(fs) == ([], [])
+
+    @pytest.mark.parametrize(
+        ("path1", "path2", "buckets", "copied"),
+        [
+            # No lookup, which would raise KeyError, for a single object.
+            (["s3://ap-s3alias/a"], ["s3://bucket/a"], {}, ["a"]),
+            # Another copy of the object does not conflict with its copy in place.
+            (
+                ["s3://ap-s3alias/a", "s3://bucket/a"],
+                ["s3://bucket/a", "s3://bucket/b"],
+                {"ap-s3alias": "arn:aws:s3:::bucket"},
+                ["a", "b"],
+            ),
+        ],
+    )
+    def test_copy_in_place_through_access_point(self, path1, path2, buckets, copied):
+        fs = self._make_fs()
+        self._serve_access_points(fs, {"a"}, buckets)
+
+        fs.copy(path1, path2, MetadataDirective="REPLACE")
+
+        assert [key for _, key in self._moves(fs)[0]] == copied
 
     @pytest.mark.parametrize("method", ["mv", "copy"])
     @pytest.mark.parametrize(

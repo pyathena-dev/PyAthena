@@ -3392,7 +3392,7 @@ class S3FileSystem(AbstractFileSystem):
         bucket of the access point is looked up with HeadBucket, and both
         paths are compared in it. HeadBucket requires ``s3:ListBucket``, or
         ``s3express:CreateSession`` for an access point of a directory
-        bucket. A source with a version other than ``null`` needs no lookup.
+        bucket. A version other than ``null`` is distinct from its key.
 
         The files are copied in parallel as ``copy()`` copies them, and are
         deleted once every copy has succeeded; nothing is deleted after a
@@ -3507,9 +3507,20 @@ class S3FileSystem(AbstractFileSystem):
             OSError: If bucket versioning or the bucket of an access point
                 cannot be read.
         """
+        bucket_names: dict[str, str] = {}
+        if isinstance(path1, (str, S3Path)) and isinstance(path2, (str, S3Path)):
+            # mv() leaves a path moved onto itself in place, before a
+            # directory would be moved into itself.
+            bucket_names = self._access_point_buckets([(path1, path2)], True)
+            source, destination = (
+                replace(path, bucket=bucket_names.get(path.bucket, path.bucket))
+                for path in (S3Path.of(path1), S3Path.of(path2))
+            )
+            if bucket_names and source == destination:
+                return []
         pairing = S3PathPairing(path1, path2, recursive=recursive, maxdepth=maxdepth)
         pairs = self._copy_pairs(pairing)
-        bucket_names = self._access_point_buckets(pairs, True)
+        bucket_names = self._access_point_buckets(pairs, True, bucket_names)
         missing, versioned_buckets = self._conflict_lookups(
             pairing, pairs, source_params, bucket_names
         )
@@ -3521,49 +3532,49 @@ class S3FileSystem(AbstractFileSystem):
         )
 
     def _access_point_buckets(
-        self, pairs: list[tuple[str | S3Path, str | S3Path]], move: bool
+        self,
+        pairs: list[tuple[str | S3Path, str | S3Path]],
+        move: bool,
+        known: Mapping[str, str] | None = None,
     ) -> dict[str, str]:
         """Look up the buckets of the access points whose paths may name the same object as others.
 
         A bucket and its access points are names of the same objects. An
-        access point is looked up with HeadBucket if the destination of a
-        pair has its key under another bucket name in another pair or, for a
-        move, as the source of the pair, and one of the two names is that of
-        the access point. A path with a version other than ``null`` names
-        no other object of the pairs and needs no lookup.
+        access point is looked up with HeadBucket if one of its paths has the
+        key and the version of a destination, or is that destination, and the
+        pairs name them under several bucket names.
 
         Args:
             pairs: The pairs of a move or a copy.
             move: Whether the pairs are moved. The copy of an object onto
-                itself is no conflict, so a copy compares only the paths of
-                different pairs.
+                itself is no conflict, so a copy needs no lookup for a key
+                that only one pair names.
+            known: The buckets of access points that were looked up before.
 
         Returns:
             The name of the bucket by the name of each access point that was
-            looked up.
+            looked up, now or before.
 
         Raises:
             OSError: If HeadBucket fails, or does not return the bucket.
         """
-        named = [(S3Path.of(p1), S3Path.of(p2)) for p1, p2 in pairs]
+        buckets = dict(known or {})
+        named = [(S3Path.of(p1).target, S3Path.of(p2).target) for p1, p2 in pairs]
         if not any(path.is_access_point for pair in named for path in pair):
-            return {}
-        by_key: dict[str | None, list[tuple[int, S3Path]]] = {}
+            return buckets
+        # The bucket names and the pairs of each key and version.
+        objects: dict[tuple[str | None, str | None], tuple[set[S3Path], set[int]]] = {}
         for i, pair in enumerate(named):
             for path in pair:
-                # Another version is a distinct object in any bucket.
-                if path.version_id in (None, "null"):
-                    by_key.setdefault(path.key, []).append((i, path))
-        names = {
-            path.bucket
-            for i, (_, destination) in enumerate(named)
-            for j, other in by_key.get(destination.key, ())
-            if other.bucket != destination.bucket and (move or i != j)
-            for path in (destination, other)
-            if path.is_access_point
-        }
-        buckets = {}
-        for name in sorted(names):
+                paths, indexes = objects.setdefault((path.key, path.version_id), (set(), set()))
+                paths.add(path)
+                indexes.add(i)
+        names: set[str] = set()
+        for _, destination in named:
+            paths, indexes = objects[destination.key, destination.version_id]
+            if len(paths) > 1 and (move or len(indexes) > 1):
+                names.update(path.bucket for path in paths if path.is_access_point)
+        for name in sorted(names - buckets.keys()):
             arn = self.core.head_bucket(name).bucket_arn or ""
             # arn:aws:s3:::name, or arn:aws:s3express:region:account:bucket/name.
             bucket = arn.rpartition(":")[2].removeprefix("bucket/")
