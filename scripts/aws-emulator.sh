@@ -12,9 +12,9 @@
 #
 #   scripts/aws-emulator.sh COMMAND [ARGUMENT...]
 #
-# AWS_DEFAULT_REGION must be set. `just test emulator` runs it in an environment without AWS settings. The
-# proxy settings below then stop the clients that read them, such as boto3,
-# from reaching any other host.
+# AWS_DEFAULT_REGION must be set. `just test emulator` runs it in an
+# environment without AWS settings. The proxy settings below then stop the
+# clients that read them, such as boto3, from reaching any other host.
 
 set -euo pipefail
 
@@ -52,6 +52,7 @@ DOCKERFILE
 settings=$(mktemp -d)
 container=pyathena-aws-emulator-${settings##*.}
 cleanup() {
+    trap '' INT TERM
     rm -rf "$settings"
     wait
     docker rm --force "$container" > /dev/null || true
