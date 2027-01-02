@@ -481,6 +481,20 @@ class TestS3PathPairing:
         with pytest.raises(ValueError, match=match):
             _pairing(pairs).move_pairs(pairs, missing=set())
 
+    def test_move_pairs_directory_through_access_point(self):
+        # GH-1763: the candidates keep the name that they are looked up by,
+        # and a missing one is the same path under either name.
+        pairs = [("s3://ap-s3alias/d", "s3://bucket/e"), ("s3://bucket/x", "s3://ap-s3alias/e")]
+        names = {"ap-s3alias": "bucket"}
+        pairing = _pairing(pairs)
+
+        assert pairing.conflict_candidates(pairs, bucket_names=names) == [
+            "ap-s3alias/d",
+            "bucket/x",
+        ]
+        for missing in ("ap-s3alias/d", "bucket/d"):
+            assert pairing.move_pairs(pairs, missing={missing}, bucket_names=names) == pairs
+
     def test_move_pairs_directory_without_object(self):
         # A source without a version may be a directory, with or without
         # another source below it; one without an object at its key is not

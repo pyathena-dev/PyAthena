@@ -901,16 +901,19 @@ command and required test permissions.
 
 ### Moves and copies through access points
 
-An access point alias, which ends with `-s3alias`, is another name of a bucket.
+An access point alias, which ends with `-s3alias`, is another name of a bucket, and so
+is the name of an access point of a directory bucket, which ends with `--xa-s3`.
 `mv()` and `copy()` compare the paths of the bucket and of its access points as the same
 objects: an object moved onto itself through the other name stays in place, and
 conflicting paths raise `ValueError` before anything is copied.
 
-For this, they look up the bucket of an access point with `HeadBucket`, which requires
-`s3:ListBucket`, when a destination has the same key as another path under another
-bucket name and one of the two names is an access point. A copy compares a destination
-only with the paths of the other objects that it copies. If the lookup fails or returns
-no bucket, the operation raises before anything is copied.
+For this, they look up the bucket of an access point with `HeadBucket` when a
+destination has the same key as another path under another bucket name and one of the
+two names is an access point. The lookup requires `s3:ListBucket`, or
+`s3express:CreateSession` for an access point of a directory bucket. A copy compares a
+destination only with the paths of the other objects that it copies, and a source with
+a version ID other than `null` needs no lookup. If the lookup fails or returns no
+bucket, the operation raises before anything is copied.
 
 ## Path addressing
 

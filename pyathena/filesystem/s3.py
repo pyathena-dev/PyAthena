@@ -3388,9 +3388,11 @@ class S3FileSystem(AbstractFileSystem):
 
         A bucket and its access points are names of the same objects. If a
         destination has the key of a source or of another destination under
-        another bucket name, and one of the two names is an access point
-        alias, the bucket of the access point is looked up with HeadBucket,
-        which requires ``s3:ListBucket``, and both paths are compared in it.
+        another bucket name, and one of the two names is an access point, the
+        bucket of the access point is looked up with HeadBucket, and both
+        paths are compared in it. HeadBucket requires ``s3:ListBucket``, or
+        ``s3express:CreateSession`` for an access point of a directory
+        bucket. A source with a version other than ``null`` needs no lookup.
 
         The files are copied in parallel as ``copy()`` copies them, and are
         deleted once every copy has succeeded; nothing is deleted after a
@@ -3527,7 +3529,8 @@ class S3FileSystem(AbstractFileSystem):
         access point is looked up with HeadBucket if the destination of a
         pair has its key under another bucket name in another pair or, for a
         move, as the source of the pair, and one of the two names is that of
-        the access point.
+        the access point. A path with a version other than ``null`` names
+        no other object of the pairs and needs no lookup.
 
         Args:
             pairs: The pairs of a move or a copy.
@@ -3548,11 +3551,13 @@ class S3FileSystem(AbstractFileSystem):
         by_key: dict[str | None, list[tuple[int, S3Path]]] = {}
         for i, pair in enumerate(named):
             for path in pair:
-                by_key.setdefault(path.key, []).append((i, path))
+                # Another version is a distinct object in any bucket.
+                if path.version_id in (None, "null"):
+                    by_key.setdefault(path.key, []).append((i, path))
         names = {
             path.bucket
             for i, (_, destination) in enumerate(named)
-            for j, other in by_key[destination.key]
+            for j, other in by_key.get(destination.key, ())
             if other.bucket != destination.bucket and (move or i != j)
             for path in (destination, other)
             if path.is_access_point

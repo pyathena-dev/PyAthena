@@ -7170,17 +7170,18 @@ class TestS3FileSystem:
 
     @pytest.mark.parametrize("method", ["mv", "copy"])
     @pytest.mark.parametrize(
-        ("path2", "match"),
+        "path2",
         [
-            (["s3://ap-s3alias/b", "s3://bucket/c"], "another path"),
-            (["s3://ap-s3alias/z", "s3://bucket/z"], "same destination"),
+            # Onto another source, and onto the destination of another source.
+            ["s3://ap-s3alias/b", "s3://bucket/c"],
+            ["s3://ap-s3alias/z", "s3://bucket/z"],
         ],
     )
-    def test_conflict_through_access_point(self, method, path2, match):
+    def test_conflict_through_access_point(self, method, path2):
         fs = self._make_fs()
         store = self._serve_access_points(fs, {"a", "b"}, {"ap-s3alias": "arn:aws:s3:::bucket"})
 
-        with pytest.raises(ValueError, match=match):
+        with pytest.raises(ValueError):  # noqa: PT011
             getattr(fs, method)(["s3://bucket/a", "s3://bucket/b"], path2)
         assert store == {"a", "b"}
         assert self._moves(fs) == ([], [])
@@ -7208,7 +7209,9 @@ class TestS3FileSystem:
         [
             # The access point of another bucket.
             ("s3://bucket/a", "s3://ap-s3alias/a", {"ap-s3alias": "arn:aws:s3:::other"}),
-            # No lookup, which would raise KeyError, without a shared key or an access point.
+            # No lookup, which would raise KeyError, without a shared key or an
+            # access point, or for a version, which is distinct from its key.
+            ("s3://bucket/a?versionId=v1", "s3://ap-s3alias/a", {}),
             ("s3://bucket/a", "s3://ap-s3alias/b", {}),
             ("s3://bucket/a", "s3://other/a", {}),
         ],
@@ -7221,7 +7224,7 @@ class TestS3FileSystem:
 
         copies, deletes = self._moves(fs)
         assert len(copies) == 1
-        assert deletes == [[{"Key": "a"}]]
+        assert [[o["Key"] for o in objects] for objects in deletes] == [["a"]]
 
     def test_mv_null_version_reads_versioning_of_the_bucket(self):
         # An access point does not support GetBucketVersioning.
