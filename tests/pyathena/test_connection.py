@@ -1009,7 +1009,7 @@ class TestEngineAwareRequests:
         ("engine", "expected"), [(ENGINE_VERSION_3, True), (ENGINE_DUCKDB, False)]
     )
     def test_result_configuration(self, engine, expected):
-        # The connection's result location is sent only to an engine that accepts it.
+        # The connection's result location is sent only where the profile has it sent.
         request = (
             placeholder_connection()
             .cursor()
@@ -1017,24 +1017,49 @@ class TestEngineAwareRequests:
         )
         assert ("ResultConfiguration" in request) is expected
 
-    @pytest.mark.parametrize(
-        "kwargs",
-        [{"encryption_option": "SSE_S3"}, {"encryption_option": "SSE_KMS", "kms_key": "key"}],
-    )
-    def test_encryption_rejected_on_duckdb(self, kwargs):
-        # An encryption option is not dropped silently where it cannot be sent.
-        cursor = placeholder_connection(**kwargs).cursor()
-        request = cursor._build_start_query_execution_request("SELECT 1", engine=ENGINE_VERSION_3)
-        assert "EncryptionConfiguration" in request["ResultConfiguration"]
-        with pytest.raises(ProgrammingError, match="encryption"):
-            cursor._build_start_query_execution_request("SELECT 1", engine=ENGINE_DUCKDB)
+    def test_result_configuration_opt_in_on_duckdb(self):
+        """GH-1751: A replaced profile sends the connection's location to Athena DuckDB."""
+        engine = replace(ENGINE_DUCKDB, accepts_result_configuration=True)
+        request = (
+            placeholder_connection()
+            .cursor()
+            ._build_start_query_execution_request("SELECT 1", engine=engine)
+        )
+        assert request["ResultConfiguration"] == {"OutputLocation": "s3://bucket/path/"}
 
-    def test_result_location_rejected_on_duckdb(self):
-        cursor = placeholder_connection().cursor()
-        with pytest.raises(ProgrammingError, match="result location"):
-            cursor._build_start_query_execution_request(
-                "SELECT 1", s3_staging_dir="s3://bucket/other/", engine=ENGINE_DUCKDB
-            )
+    @pytest.mark.parametrize(
+        ("kwargs", "s3_staging_dir", "expected"),
+        [
+            ({}, "s3://bucket/other/", {"OutputLocation": "s3://bucket/other/"}),
+            (
+                {"encryption_option": "SSE_S3"},
+                None,
+                {"EncryptionConfiguration": {"EncryptionOption": "SSE_S3"}},
+            ),
+            (
+                {"encryption_option": "SSE_KMS", "kms_key": "key"},
+                "s3://bucket/other/",
+                {
+                    "OutputLocation": "s3://bucket/other/",
+                    "EncryptionConfiguration": {"EncryptionOption": "SSE_KMS", "KmsKey": "key"},
+                },
+            ),
+        ],
+        ids=["location", "encryption", "location-encryption"],
+    )
+    def test_explicit_result_configuration_on_duckdb(self, kwargs, s3_staging_dir, expected):
+        """GH-1751: The query's location and the encryption are sent to Athena DuckDB."""
+        cursor = placeholder_connection(**kwargs).cursor()
+        request = cursor._build_start_query_execution_request(
+            "SELECT 1", s3_staging_dir=s3_staging_dir, engine=ENGINE_DUCKDB
+        )
+        assert request["ResultConfiguration"] == expected
+
+    def test_kms_key_without_encryption_option_on_duckdb(self):
+        # Athena has no key without an option, and the key is not dropped silently.
+        cursor = placeholder_connection(kms_key="key").cursor()
+        with pytest.raises(ProgrammingError, match="encryption_option"):
+            cursor._build_start_query_execution_request("SELECT 1", engine=ENGINE_DUCKDB)
 
     @pytest.mark.parametrize("engine", [ENGINE_VERSION_3, ENGINE_DUCKDB], ids=lambda e: e.name)
     def test_qmark_parameters(self, engine):

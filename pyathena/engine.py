@@ -26,8 +26,10 @@ class EngineProfile:
             is case-sensitive.
         accepts_execution_parameters: Whether the engine accepts
             ``ExecutionParameters``, which the ``qmark`` paramstyle sends.
-        accepts_result_configuration: Whether the engine accepts a
-            ``ResultConfiguration`` in the request.
+        accepts_result_configuration: Whether the ``s3_staging_dir`` of the
+            connection or cursor is sent as the result location of the engine's
+            queries. The ``s3_staging_dir`` of ``execute()`` and an
+            ``encryption_option`` are sent whatever its value is.
         supports_unload: Whether the engine runs ``UNLOAD`` statements.
         supports_result_stream: Whether ``GetQueryResultStream`` serves the
             results of the engine's queries with managed query results.

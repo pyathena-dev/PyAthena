@@ -64,23 +64,44 @@ Choose the workgroup on the connection or the cursor rather than per query with 
 
 ## Query results on Athena DuckDB
 
-Athena DuckDB writes the results of a query where its workgroup sends them: to managed query results, or to the workgroup's output location.
-A query cannot choose a result location or its encryption, so on Athena DuckDB:
+Athena DuckDB writes the results of a query to managed query results or to an output location in S3, as its workgroup is configured.
+PyAthena sends these settings to Athena DuckDB:
 
 | Setting | Behavior |
 |---|---|
 | `s3_staging_dir` of the connection or the cursor, including `AWS_ATHENA_S3_STAGING_DIR` | Left out of the request |
-| A non-empty `execute(s3_staging_dir=...)` | Raises `ProgrammingError` |
-| `encryption_option` or `kms_key` | Raises `ProgrammingError` at `execute()`, so that the requested encryption is not dropped silently |
+| A non-empty `execute(s3_staging_dir=...)` | Sent as the output location of the query |
+| `encryption_option`, with its `kms_key` | Sent with every query, whether or not the query has an output location |
+| `kms_key` without `encryption_option` | Raises `ProgrammingError` at `execute()` |
 
-The connection and cursor settings are left out rather than rejected, so one connection with an `s3_staging_dir` can run queries on both engines.
-Encrypt the results of an Athena DuckDB workgroup through the workgroup's configuration.
+How Athena uses the settings that are sent depends on the workgroup, as the [Athena User Guide](https://docs.aws.amazon.com/athena/latest/ug/duckdb-query-results-storage.html) describes:
+
+- A workgroup with an output location uses the values of the request, unless the workgroup overrides client-side settings. Without an output location in the request, the results go to the workgroup's location with the encryption of the request.
+- A workgroup with managed query results rejects the query, and `execute()` raises `DatabaseError` with the message `ManagedQueryResultsConfiguration and ResultConfiguration cannot be set together`. Remove `execute(s3_staging_dir=...)`, `encryption_option`, and `kms_key` there; managed query results are encrypted by the workgroup's configuration.
+
+Athena DuckDB accepts `SSE_S3` and `SSE_KMS`, and rejects `CSE_KMS`.
+The settings apply to the result files of a query, not to the files that `COPY ... TO` and `CREATE TABLE ... AS` write to the location in their SQL.
+
+The `s3_staging_dir` of the connection and the cursor is left out so that one connection can run queries on both engines, and on workgroups with managed query results.
+To send it to Athena DuckDB too, replace the engine's profile; the workgroups of the connection's Athena DuckDB queries then need an output location instead of managed query results:
+
+```python
+from dataclasses import replace
+
+from pyathena import connect
+from pyathena.engine import ENGINE_DUCKDB
+
+conn = connect(work_group="YOUR_WORK_GROUP",
+               s3_staging_dir="s3://YOUR_S3_BUCKET/path/to/",
+               region_name="us-west-2",
+               engine_profiles=[replace(ENGINE_DUCKDB, accepts_result_configuration=True)])
+```
 
 Managed query results have no output location that the cursors could read a result file from.
 With the default `result_fetcher="auto"`, the cursors that read the stream, all but the S3FS cursors, read them from `GetQueryResultStream` when the connection's profile of the engine has `supports_result_stream`, as the built-in profile does ({ref}`duckdb-custom-formatters` shows how `engine_profiles` replaces it), and PyArrow 22.0.0 or later is installed.
 Otherwise the cursors read them from `GetQueryResults`, as for a version 3 workgroup with {ref}`managed query result storage <managed-query-result-storage>` ({ref}`result-fetchers`).
 The stream rejects the cursor settings that apply only to `GetQueryResults`, such as a custom `converter` ({ref}`result-fetchers-stream-settings`).
-When the workgroup has an output location, Athena DuckDB writes a CSV result file there, and the cursors that read result files read it as on version 3.
+When the workgroup has an output location, Athena DuckDB writes a CSV result file there or to the location of the request, and the cursors that read result files read it as on version 3.
 
 (duckdb-iam)=
 
