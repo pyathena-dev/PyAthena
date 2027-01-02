@@ -1726,11 +1726,16 @@ class TestAthenaDDLCompiler:
         metadata = MetaData()
         source = Table("source", MetaData(), Column("id", Integer))
         ctas = select(source.c.id).into("copy", metadata=metadata)
-        ctas.dialect_kwargs["awsathena_properties"] = {"table_type": "ICEBERG"}
+        ctas.dialect_kwargs["awsathena_properties"] = {
+            "table_type": "ICEBERG",
+            "is_external": False,
+        }
         engine, calls = recording_engine()
         metadata.create_all(engine, checkfirst=False)
         ((_, sql, _),) = calls
-        assert sql.strip().startswith("CREATE TABLE copy WITH (table_type = 'ICEBERG') AS SELECT")
+        assert sql.strip().startswith(
+            "CREATE TABLE copy WITH (table_type = 'ICEBERG', is_external = false) AS SELECT"
+        )
 
     @requires_create_view
     @pytest.mark.parametrize("value", [None, 1.5, ["dt", None]])

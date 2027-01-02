@@ -1822,7 +1822,7 @@ class AthenaDDLCompiler(DDLCompiler):
         if isinstance(value, bool):
             return "true" if value else "false"
         if isinstance(value, int):
-            return str(value)
+            return str(int(value))
         if isinstance(value, str):
             return self._literal(value)
         if isinstance(value, (list, tuple)):
