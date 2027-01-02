@@ -936,8 +936,8 @@ class S3FileSystem(AbstractFileSystem):
 
         A listing of objects (ListObjectsV2) does not check a customer-provided
         key, and the bucket listing (ListBuckets) does not check
-        ``ExpectedBucketOwner``, so a lookup that gives one of these answers
-        only from the lookups of the path, also when the value is the
+        ``ExpectedBucketOwner``, so a lookup that gives one of these takes no
+        object or bucket from the listings, also when the value is the
         filesystem's own.
 
         Args:
@@ -1358,11 +1358,15 @@ class S3FileSystem(AbstractFileSystem):
         it does not exist, except for an ``S3Path`` whose key ends in a slash,
         such as the folder marker ``dir/``, which is listed in the listing of
         ``dir`` and is looked up when it is missing from it.
+        Without a cached listing of its parent, the entry of an object in the
+        nearest cached recursive listing above it, such as that of ``find()``,
+        is returned; a path that is missing from it is looked up.
         The cached bucket listing holds only the buckets that the caller owns,
         so a bucket missing from it is looked up with HeadBucket.
         Otherwise, a key path is looked up with HeadObject and, if no object
         exists, with a ListObjectsV2 request (``Delimiter="/"``,
-        ``MaxKeys=1``) that checks whether it is a key prefix; a bucket path
+        ``MaxKeys=1``) that checks whether it is a key prefix, unless a cached
+        listing of the path shows that it is one; a bucket path
         is looked up with HeadBucket. A result removes the cached entries
         that it contradicts (see :class:`S3ListingCache`): an object found
         missing removes the cached listings that list it as a file, an
@@ -1382,9 +1386,10 @@ class S3FileSystem(AbstractFileSystem):
         that its operation accepts, over those of the filesystem
         (``request_kwargs``). A lookup whose parameters are then the
         filesystem's own uses the cached results of lookups without them,
-        and the cached listings unless it gives the ``SSECustomer*``
-        parameters of a key or the ``ExpectedBucketOwner`` of a bucket, which
-        the listings do not check; one with other values uses only
+        and the cached listings, which do not check the ``SSECustomer*``
+        parameters of a key or the ``ExpectedBucketOwner`` of a bucket: a
+        lookup that gives them takes no object or bucket from the listings,
+        only that a path without an object is a directory; one with other values uses only
         the cached HeadObject or HeadBucket results of lookups with the same
         values. HeadBucket sends, and is cached by, only
         ``ExpectedBucketOwner``.
@@ -1493,7 +1498,8 @@ class S3FileSystem(AbstractFileSystem):
         The part of :meth:`_path_info` after the cached entry of the path
         (see :meth:`S3ListingCache.get_entry`): the lookup of the path, which
         uses the cached lookup made with the same parameters, and then the
-        probe for keys below it.
+        probe for keys below it, unless a cached listing of the path, which
+        is never empty, shows them.
 
         Args:
             path: The path, with the version to look up, if any.
@@ -1508,6 +1514,7 @@ class S3FileSystem(AbstractFileSystem):
             FileNotFoundError: If the path does not exist.
         """
         version_id = path.version_id
+        use_listings = not refresh and not lookup_kwargs
         if path.key:
             object_info = None
             if self.version_aware and not version_id and not refresh:
@@ -1532,6 +1539,11 @@ class S3FileSystem(AbstractFileSystem):
 
         # A stopped lookup does not list the keys below the path either.
         raise_if_stopped(f"look up {path.uri}")
+        directory = S3Object.directory_of(path)
+        if use_listings and any(
+            self._listing_cache.get_listing(directory.name, delimiter) for delimiter in ("/", "")
+        ):
+            return directory
         with self._evicting_stale(S3Path(path.bucket)):
             page = self.core.list_objects_page(
                 path.bucket,
@@ -1540,7 +1552,6 @@ class S3FileSystem(AbstractFileSystem):
                 max_keys=1,
                 **self.core.operation_params("list_objects_v2", lookup_kwargs),
             )
-        directory = S3Object.directory_of(path)
         # The page lists the directory as _ls_prefix() does, and lists all
         # of it unless it is truncated.
         listed = [

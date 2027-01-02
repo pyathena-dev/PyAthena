@@ -2858,6 +2858,51 @@ class TestS3FileSystem:
         assert s3_copy_targets(requests) == copied
         assert store == stored
 
+    @pytest.mark.parametrize(
+        ("method", "sent"),
+        [
+            ("get", [("get_object", "src/a"), ("get_object", "src/b")]),
+            ("copy", [("copy_object", "dst/a"), ("copy_object", "dst/b")]),
+        ],
+    )
+    def test_recursive_transfer_looks_up_no_listed_object(self, tmp_path, method, sent):
+        # GH-1765: a recursive transfer looked up each object that it had just
+        # listed, and listed the source again to look it up.
+        fs = S3FileSystem(
+            key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
+        )
+        _, requests = serve_s3_keys(fs, {"src/a", "src/b"})
+        destination = str(tmp_path / "out") if method == "get" else "s3://other/dst"
+        getattr(fs, method)("s3://bucket/src/", destination, recursive=True)
+        assert sorted((name, r.get("Key", r.get("Prefix"))) for name, r in requests) == sorted(
+            [
+                ("list_objects_v2", "src/"),
+                # Whether an object has the name of the directory.
+                ("head_object", "src"),
+                *sent,
+            ]
+        )
+
+    @pytest.mark.parametrize("list_directory", ["ls", "find"])
+    def test_info_of_listed_directory_lists_it_once(self, list_directory):
+        # GH-1765: info() listed a directory whose listing is cached again.
+        fs = S3FileSystem(
+            key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
+        )
+        _, requests = serve_s3_keys(fs, {"dir/a"})
+        getattr(fs, list_directory)("s3://bucket/dir")
+        requests.clear()
+        assert fs.info("s3://bucket/dir")["type"] == "directory"
+        assert [(name, r.get("Key", r.get("Prefix"))) for name, r in requests] == [
+            ("head_object", "dir")
+        ]
+        requests.clear()
+        assert fs.info("s3://bucket/dir", refresh=True)["type"] == "directory"
+        assert [(name, r.get("Key", r.get("Prefix"))) for name, r in requests] == [
+            ("head_object", "dir"),
+            ("list_objects_v2", "dir/"),
+        ]
+
     def test_get_downloads_listed_keys(self, tmp_path):
         # GH-1403: get() downloads each key that a listing returns by its
         # bucket and key to a local path named after the key as it is, and
