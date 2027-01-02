@@ -29,7 +29,9 @@ if (( $# == 0 )); then
     exit 2
 fi
 
-# AWS publishes packages, but no image.
+# AWS publishes packages, but no image. CI sets PYATHENA_AWS_EMULATOR_BUILT when
+# it has loaded the image that this script built from its cache.
+if [[ -z "${PYATHENA_AWS_EMULATOR_BUILT:-}" ]]; then
 docker build --quiet --tag "$IMAGE" \
     --build-arg "VERSION=$VERSION" \
     --build-arg "SHA256_X86_64=$SHA256_X86_64" \
@@ -48,6 +50,7 @@ USER 1000
 ENV HOME=/tmp EMULATOR_BIND_ADDRESS=0.0.0.0 EMULATOR_TELEMETRY=off
 ENTRYPOINT ["aws-emulator"]
 DOCKERFILE
+fi
 
 settings=$(mktemp -d)
 container=pyathena-aws-emulator-${settings##*.}

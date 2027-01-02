@@ -373,7 +373,8 @@ The Release workflow runs the same suites on every supported Python version for 
 If they fail, nothing is published, and the documentation leaves out the tag because it only lists tags with a GitHub release; delete the tag, fix the failure, and push the tag again.
 
 The AWS Emulator workflow runs `just test emulator` on the newest supported Python version, without AWS credentials, for pull requests that change related files, including Drafts and external forks.
-The related files are `pyathena/filesystem/`, its tests, the modules directly under `pyathena/`, the shared test fixtures, `pyproject.toml`, `uv.lock`, `justfile`, `scripts/aws-emulator.sh`, and the workflow itself.
+The related files are `pyathena/filesystem/`, its tests, the Python modules directly under `pyathena/`, `tests/`, and `tests/pyathena/`, `tests/resources/`, `pyproject.toml`, `uv.lock`, `justfile`, `scripts/aws-emulator.sh`, and the workflow itself.
+It also runs when such a change reaches `master`, which keeps the image of the emulator in the cache that pull requests read.
 The AWS suites and the Release workflow do not wait for it.
 
 Project policy excludes external-fork pull requests from AWS integration CI.

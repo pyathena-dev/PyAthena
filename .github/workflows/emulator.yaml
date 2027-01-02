@@ -13,7 +13,7 @@ name: AWS Emulator
 # download stops neither the AWS suites nor a release.
 on:
   pull_request:
-    paths:
+    paths: &paths
       - '.github/workflows/emulator.yaml'
       - 'justfile'
       - 'pyathena/*.py'
@@ -25,6 +25,11 @@ on:
       - 'tests/pyathena/filesystem/**'
       - 'tests/resources/**'
       - 'uv.lock'
+  # Keeps the image in the cache of the default branch, which every pull
+  # request can read.
+  push:
+    branches: [master]
+    paths: *paths
   workflow_dispatch:
 
 permissions:
@@ -54,4 +59,22 @@ jobs:
       - uses: taiki-e/install-action@7a79fe8c3a13344501c80d99cae481c1c9085912 # v2.81.10
         with:
           tool: just
+      # Building the image downloads the emulator. Pull requests only read the
+      # cache: each would save a copy that no other can read.
+      - id: image
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/aws-emulator.tar
+          key: aws-emulator-${{ runner.arch }}-${{ hashFiles('scripts/aws-emulator.sh') }}
+      - if: steps.image.outputs.cache-hit == 'true'
+        run: |
+          docker load --input "$RUNNER_TEMP/aws-emulator.tar"
+          echo PYATHENA_AWS_EMULATOR_BUILT=1 >> "$GITHUB_ENV"
       - run: just test emulator
+      - if: steps.image.outputs.cache-hit != 'true' && github.event_name != 'pull_request'
+        run: docker save --output "$RUNNER_TEMP/aws-emulator.tar" "$(docker image ls --format "{{.Repository}}:{{.Tag}}" pyathena-aws-emulator)"
+      - if: steps.image.outputs.cache-hit != 'true' && github.event_name != 'pull_request'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/aws-emulator.tar
+          key: ${{ steps.image.outputs.cache-primary-key }}
