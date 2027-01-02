@@ -5611,11 +5611,12 @@ class S3FileSystem(AbstractFileSystem):
                 reader = stack.enter_context(compr[codec](remote, mode="r"))
 
             def open_outfile() -> Any:
-                """Open the destination, once the first data has been read.
+                """Open the destination, once the first data, if any, has been read.
 
-                An object that cannot be read then leaves an existing local
-                file as it is, also when a cached listing answered its lookup,
-                and so does a download stopped while that data was read.
+                An object with data that cannot be read then leaves an
+                existing local file as it is, also when a cached listing
+                answered its lookup, and so does a download stopped while
+                that data was read. An object of size 0 is not read.
 
                 Returns:
                     The writable file-like object.
@@ -8285,7 +8286,8 @@ class S3File(AbstractBufferedFile):
 
         Args:
             open_outfile: Returns the writable file-like object. It is called
-                once, after the first wave has been read.
+                once, after the first wave has been read, or without a read
+                for an empty object.
             callback: Progress callback, updated with the number of bytes of
                 each write.
 
