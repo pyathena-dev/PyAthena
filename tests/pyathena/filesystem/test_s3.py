@@ -321,7 +321,7 @@ class TestS3FileSystem:
 
             def __del__(self):
                 self.fs.invalidate_cache("s3://bucket/key")
-                remaining.append(len(self.fs.dircache))
+                remaining.append(self.fs._listing_cache.get_lookup(S3Path("bucket", "key"), {}))
 
         fs = self._make_fs()
         self._cache(fs, ("lookup", S3Path("bucket", "key")))
@@ -334,7 +334,7 @@ class TestS3FileSystem:
         finally:
             if enabled:
                 gc.enable()
-        assert remaining == [0]
+        assert remaining == [None]
 
     @pytest.mark.usefixtures("isolated_aws_config")
     def test_get_client_compatible_with_s3fs(self):
@@ -602,7 +602,7 @@ class TestS3FileSystem:
         assert fs.isdir("s3://mine")
         fs.core.call.assert_not_called()
 
-    @pytest.mark.parametrize("path", ["", "/", "s3://"])
+    @pytest.mark.parametrize("path", ["", "/", "s3://", S3Object.root().to_path()])
     def test_info_root(self, path):
         fs = self._make_fs()
 
@@ -2018,7 +2018,6 @@ class TestS3FileSystem:
             for delimiter in ("/", "")
         ]
         assert self._cached(fs, listings) == []
-        assert len(fs.dircache) == 1
         assert fs._listing_cache.get_lookup(S3Path("bucket", "key"), {}) is None
         assert fs._listing_cache.get_lookup(S3Path("bucket", "key", "v2"), {}) is not None
 
@@ -3517,6 +3516,52 @@ class TestS3FileSystem:
         assert [name for name, _ in requests] == expected
 
     @pytest.mark.parametrize(
+        ("write", "evicted", "kept"),
+        [
+            pytest.param(
+                lambda fs: fs.rm_file("s3://bucket/d/key?versionId=v1"),
+                [S3Path("bucket", "d/key", "v1"), S3Path("bucket", "d/key")],
+                [S3Path("bucket", "d/key?versionId=v1"), S3Path("bucket", "d/key?version_id=v1")],
+                id="rm_file_version",
+            ),
+            pytest.param(
+                lambda fs: fs.pipe_file(S3Path("bucket", "d/key?versionId=v1"), b"a"),
+                [S3Path("bucket", "d/key?versionId=v1")],
+                [
+                    S3Path("bucket", "d/key"),
+                    S3Path("bucket", "d/key", "v1"),
+                    S3Path("bucket", "d/key?version_id=v1"),
+                ],
+                id="pipe_file_key_with_query",
+            ),
+            # The key "/", whose path fsspec normalizes to that of the bucket.
+            *(
+                pytest.param(write, [S3Path("bucket", "/")], [S3Path("bucket")], id=f"{name}_slash")
+                for name, write in {
+                    "touch": lambda fs: fs.touch("s3://bucket//"),
+                    "pipe_file": lambda fs: fs.pipe_file("s3://bucket//", b"a"),
+                    "rm_file": lambda fs: fs.rm_file("s3://bucket//"),
+                }.items()
+            ),
+        ],
+    )
+    def test_write_evicts_only_lookups_of_written_object(self, write, evicted, kept):
+        # GH-1524: a write evicts the lookups of the object that its request
+        # names, not those of the other paths that its path string can name.
+        fs = self._make_fs()
+        requests = self._record_requests(fs)
+        self._cache(fs, *(("lookup", path) for path in evicted + kept))
+
+        write(fs)
+        requests.clear()
+        for path in kept:
+            fs.info(path)
+        assert requests == []
+        for path in evicted:
+            fs.info(path)
+        assert [name for name, _ in requests] == ["head_object"] * len(evicted)
+
+    @pytest.mark.parametrize(
         ("path", "listed", "kept"),
         [
             pytest.param(
@@ -3961,6 +4006,22 @@ class TestS3FileSystem:
         fs.info("s3://bucket/d", refresh=True)
         requests.clear()
         assert fs.find("s3://bucket") == ["bucket/d/a", "bucket/d/b"]
+        assert requests == []
+
+    def test_prefix_found_of_slash_key_keeps_listing(self):
+        # GH-1524: the key "/" names the directory "bucket/" of the keys that
+        # start with "/", so its lookup keeps the listing of that directory.
+        fs = self._make_fs()
+        contents = {"KeyCount": 1, "Contents": [{"Key": "/x", "Size": 1}]}
+        requests = self._record_requests(
+            fs, exists=False, responses={"list_objects_v2": lambda request: contents}
+        )
+        path = S3Path("bucket", "/")
+
+        assert fs.ls(path) == ["bucket//x"]
+        assert fs.info(path)["type"] == S3ObjectType.S3_OBJECT_TYPE_DIRECTORY
+        requests.clear()
+        assert fs.ls(path) == ["bucket//x"]
         assert requests == []
 
     def test_prefix_found_empty_of_slash_key_evicts_listing(self):
@@ -4545,7 +4606,7 @@ class TestS3FileSystem:
         requests.clear()
         fs.info(path)
         assert requests == []
-        fs._listing_cache.evict_bucket(arn)
+        fs._listing_cache.invalidate_bucket(arn)
         requests.clear()
         fs.info(path)
         assert [name for name, _ in requests] == ["head_object"]
@@ -4595,7 +4656,6 @@ class TestS3FileSystem:
         fs.allow_bucket_deletion = True
         fs.core.client.meta.region_name = "us-east-1"
         fs.core.call.side_effect = responses
-        fs.invalidate_cache = mock.MagicMock(wraps=fs.invalidate_cache)
         key = S3Path("bucket", "dir/key")
         version = S3Path("bucket", "dir/key", "v1")
         bucket_entries = [
@@ -4621,11 +4681,6 @@ class TestS3FileSystem:
             getattr(fs, method)("s3://bucket")
         expected = other_entries if evicted else bucket_entries + other_entries
         assert self._cached(fs, bucket_entries + other_entries) == expected
-        # An override of invalidate_cache() sees the bucket that this
-        # filesystem created or deleted.
-        assert fs.invalidate_cache.call_args_list == (
-            [mock.call("bucket")] if error is None else []
-        )
 
     def test_rmdir_bucket_deletion_disabled(self):
         # Bucket deletion is disabled by default.
@@ -9034,25 +9089,6 @@ class TestS3FileSystem:
         with pytest.raises(FileExistsError):
             create()
 
-    def test_pipe_file_invalidates_through_public_method(self):
-        # GH-1511: the single-request write invalidates the cache through
-        # invalidate_cache(), as a file does when it closes, so that a
-        # subclass that overrides it sees the write.
-        invalidated = []
-
-        class Recording(S3FileSystem):
-            def invalidate_cache(self, path=None):
-                invalidated.append(path)
-                super().invalidate_cache(path)
-
-        fs = Recording(
-            key="dummy", secret="dummy", region_name="us-east-1", skip_instance_cache=True
-        )
-        serve_s3_keys(fs, set())
-
-        fs.pipe_file("s3://bucket/dir/", b"a")
-        assert "bucket/dir/" in invalidated
-
     @pytest.mark.parametrize(("source", "data"), [("dir", b"payload"), ("dir/", b"marker")])
     def test_get_paired_source_as_written(self, tmp_path, source, data):
         # GH-1511: a source in a list paired with a list of destinations is
@@ -10691,8 +10727,7 @@ class TestS3FileSystem:
         fs = self._make_fs()
         fs.core.call.side_effect = [
             {"ContentLength": 2, "ETag": '"e"'},
-            FileNotFoundError("key"),
-            {"KeyCount": 0},
+            *([FileNotFoundError("key"), {"KeyCount": 0}] * 2),
         ]
         path = "s3://bucket/key"
 
@@ -10700,7 +10735,6 @@ class TestS3FileSystem:
         with pytest.raises(FileNotFoundError):
             fs.info(path, refresh=True, **self.LOOKUP_KWARGS)
 
-        assert fs.dircache == {}
         assert fs.core.call.call_args.kwargs == {
             "Bucket": "bucket",
             "Prefix": "key/",
@@ -10709,6 +10743,10 @@ class TestS3FileSystem:
             "ExpectedBucketOwner": "111122223333",
             "RequestPayer": "requester",
         }
+        # The next lookup sends its requests again.
+        with pytest.raises(FileNotFoundError):
+            fs.info(path, **self.LOOKUP_KWARGS)
+        assert fs.core.call.call_count == 5
 
     def test_exists_bucket_lookup_parameters(self):
         # GH-1004: a bucket lookup with parameters uses neither the cached
