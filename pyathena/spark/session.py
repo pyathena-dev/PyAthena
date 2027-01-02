@@ -49,7 +49,7 @@ class SparkConnectSession:
     started; a session given with ``session_id`` is left running.
 
     The authentication token of the connection is renewed while the object is in
-    use. An operation that Athena ends because its token expired fails.
+    use, also during an operation that runs longer than the token is valid.
 
     Creating the object sets the ``SPARK_CONNECT_MODE_ENABLED`` environment
     variable, as PySpark does for a remote session, so that

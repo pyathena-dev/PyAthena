@@ -71,6 +71,8 @@ with SparkConnectSession(conn, session_id="YOUR_SESSION_ID") as session:
 
 Each SparkConnectSession has its own PySpark session, also when several of them use one Athena session.
 
+SparkConnectSession renews the authentication token of the connection before it expires, also during an operation that runs longer than the token is valid.
+
 ### Engine configuration
 
 The `engine_configuration` argument is the [EngineConfiguration](https://docs.aws.amazon.com/athena/latest/APIReference/API_EngineConfiguration.html) of the `StartSession` API and is sent unchanged.
@@ -96,7 +98,6 @@ with SparkConnectSession(conn,
 
 ### Limitations
 
-- SparkConnectSession renews the authentication token of the connection before it expires. An operation that Athena ends because its token expired fails, and PySpark does not retry it ([SPARK-57425](https://issues.apache.org/jira/browse/SPARK-57425)).
 - Creating a SparkConnectSession sets the `SPARK_CONNECT_MODE_ENABLED` environment variable, as PySpark does for remote sessions. PySpark then does not create a `SparkContext` in the same process.
 - There is no asynchronous variant, because the Spark Connect client of PySpark is synchronous.
 
