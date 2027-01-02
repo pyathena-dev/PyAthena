@@ -28,7 +28,7 @@ Keep unrelated worktrees and changes intact.
    Pass multiline text through a temporary file with `--body-file`.
 4. Complete [self-review](../self-review/SKILL.md), then [self-review-round-two](../self-review-round-two/SKILL.md), fixing verified findings and validating affected behavior.
 5. Collect [independent-review](../independent-review/SKILL.md).
-   Repairs pass through both self-review perspectives and an independent follow-up before completion.
+   Repairs pass through both self-review perspectives and an independent follow-up, until a pass returns no [valid finding](#judge-review-findings).
 6. Draft PRs run only the offline checks; `gh pr ready` starts the AWS jobs.
    Before it, confirm the published head matches the reviewed head, the offline checks have completed successfully, and the PR has no merge conflict.
    After it, check the current PR with `gh pr view` and `gh pr checks`, and confirm all applicable checks have completed successfully.
@@ -39,9 +39,24 @@ Keep unrelated worktrees and changes intact.
    Keep the PR Draft while required review or validation remains incomplete, unless the user explicitly changes that requirement.
    Merging requires the user's instruction.
 
+## Judge review findings
+
+Verify each finding of a self-review or an independent review against the code, then judge whether it is valid.
+A finding is valid when it shows one of these:
+
+- Data that supported use loses, corrupts, or writes to or deletes from the wrong place, however rare the case.
+- A wrong result or failure that ordinary use of a supported feature reaches.
+- A false or obsolete statement in the documentation, docstrings, comments, or PR description.
+- A behavior that the PR adds, changes, or restores and that no test protects, where [Choose what to test](../../../docs/testing.md#choose-what-to-test) calls for one.
+- A requirement of this workflow that the PR does not meet, such as a missing or unexpected difference in the [differential check](#check-shared-behavior-differentially).
+
+Reject any other finding, such as one that the code disproves, that needs unsupported use, or that only contrived input reaches without harm to data.
+Record the reason in the review record; do not repair it or open an issue for it.
+The number of review passes is not fixed: review is complete when a pass returns no valid finding, even if it returns findings that are rejected.
+
 ## Resolve found defects
 
-During PR delivery, resolve a bug or problem found while working, including one that a review reports, instead of only recording it.
+During PR delivery, resolve a bug or problem found while working, including a [valid finding](#judge-review-findings) of a review, instead of only recording it.
 First check whether an issue already tracks it, and comment what you found there; when another session works on that issue, leave the fix to that session.
 Fix it in the current PR when it lies in the code path that the PR changes, or in the PR's documentation, tests, or description, and its fix needs no new design decision.
 Otherwise, use the tracking issue or open one, and fix it in the same session through its own PR, unless the user defers it.
@@ -112,7 +127,7 @@ Do not substitute a tree diff between rebased heads or reset a branch to a movin
 When rewriting a published branch is necessary, verify the expected remote head and use an explicit `--force-with-lease=<ref>:<expected-sha>`.
 
 Record each round separately: perspective, full base/head SHAs, covered surfaces, `CLEAN` or `FINDINGS`, concrete scenarios with `file:line`, repairs, and the deferrals that the user decided.
-`CLEAN` means no actionable findings within the stated scope, not that unrun tests passed.
+`CLEAN` means no valid findings within the stated scope, not that unrun tests passed.
 Publish review records as inline comments on relevant diff lines through `gh api repos/OWNER/REPO/pulls/NUMBER/reviews`, using a `comments` array and an empty review body.
 Use `event: COMMENT`, not approval of your own PR, and store the JSON request in a temporary file passed with `--input`.
 For a clean round, anchor its evidence to a relevant changed line.
