@@ -18,10 +18,6 @@
 
 set -euo pipefail
 
-VERSION=1.0.1632
-SHA256_X86_64=b385f102280eb952d962291e187396dfa9ec0cd92ef3951eda2a9722d492a1fa
-SHA256_AARCH64=4e24eb72a4d10f12662bebb1bee79156273cf178f080f2cdcf4b032ad6494c87
-IMAGE=pyathena-aws-emulator:$VERSION
 PORT=9297
 
 if (( $# == 0 )); then
@@ -29,27 +25,14 @@ if (( $# == 0 )); then
     exit 2
 fi
 
-# AWS publishes packages, but no image. CI sets PYATHENA_AWS_EMULATOR_BUILT when
-# it has loaded the image that this script built from its cache.
+# CI sets PYATHENA_AWS_EMULATOR_BUILT when it has loaded the image from its cache.
+# A build argument without a value takes that of the environment, if it is set.
+# The run uses the ID of the image, because another run can move the tag.
+image=pyathena-aws-emulator
 if [[ -z "${PYATHENA_AWS_EMULATOR_BUILT:-}" ]]; then
-docker build --quiet --tag "$IMAGE" \
-    --build-arg "VERSION=$VERSION" \
-    --build-arg "SHA256_X86_64=$SHA256_X86_64" \
-    --build-arg "SHA256_AARCH64=$SHA256_AARCH64" \
-    - > /dev/null <<'DOCKERFILE'
-FROM public.ecr.aws/amazonlinux/amazonlinux:2023-minimal
-ARG VERSION SHA256_X86_64 SHA256_AARCH64
-RUN set -e; \
-    arch=$(uname -m); \
-    case "$arch" in x86_64) sum=$SHA256_X86_64 ;; *) sum=$SHA256_AARCH64 ;; esac; \
-    curl -fsSL -o /tmp/emulator.rpm "https://downloads.aws.com/aws-emulator/packages/aws-emulator/LTS/aws-emulator-$VERSION-1-$arch.rpm"; \
-    echo "$sum  /tmp/emulator.rpm" | sha256sum -c -; \
-    rpm -i /tmp/emulator.rpm; \
-    rm /tmp/emulator.rpm
-USER 1000
-ENV HOME=/tmp EMULATOR_BIND_ADDRESS=0.0.0.0 EMULATOR_TELEMETRY=off
-ENTRYPOINT ["aws-emulator"]
-DOCKERFILE
+    image=$(docker build --quiet --tag "$image" \
+        --build-arg EMULATOR_VERSION --build-arg EMULATOR_SHA256 \
+        - < "${BASH_SOURCE[0]%.sh}.Dockerfile")
 fi
 
 settings=$(mktemp -d)
@@ -69,7 +52,7 @@ trap 'exit 143' TERM
 # and the cleanup waits for it. The emulator keeps the objects in memory.
 set -m
 docker run --detach --name "$container" --memory=4g --publish "127.0.0.1::$PORT" \
-    "$IMAGE" --port "$PORT" > /dev/null &
+    "$image" --port "$PORT" > /dev/null &
 set +m
 wait $!
 address=$(docker port "$container" "$PORT/tcp" | head -n 1)
