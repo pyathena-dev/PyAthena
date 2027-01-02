@@ -1763,6 +1763,43 @@ class TestS3FileSystem:
         assert requests == []
         assert [f.size for f in fs.ls("s3://bucket", detail=True)] == [size]
 
+    @pytest.mark.parametrize(
+        ("size", "failing", "copy_kwargs"),
+        [
+            pytest.param(
+                S3Core.MULTIPART_UPLOAD_MAX_PART_SIZE + 2, "upload_part_copy", {}, id="multipart"
+            ),
+            # Only a condition of the caller fails a single CopyObject request.
+            pytest.param(4, "copy_object", {"CopySourceIfMatch": '"e"'}, id="single_request"),
+        ],
+    )
+    def test_multipart_copy_of_replaced_source_evicts_its_lookup(self, size, failing, copy_kwargs):
+        # GH-1639: another client replaces the source after the HeadObject of
+        # the plan, whose cached result the failed copy contradicts.
+        fs = self._make_fs()
+        current = {"ContentLength": S3Core.MULTIPART_UPLOAD_MAX_PART_SIZE + 1, "ETag": '"e"'}
+
+        def replaced(request):
+            current.update({"ContentLength": 3, "ETag": '"new"'})
+            raise s3_client_error("PreconditionFailed", 412, "x-amz-copy-source-If-Match")
+
+        self._record_requests(
+            fs, responses={"head_object": lambda request: dict(current), failing: replaced}
+        )
+        fs.info("s3://bucket/src")
+        current["ContentLength"] = size
+
+        with pytest.raises(OSError, match="The message of the error"):
+            fs.cp_file(
+                "s3://bucket/src",
+                "s3://other/dst",
+                MetadataDirective="REPLACE",
+                TaggingDirective="REPLACE",
+                AnnotationDirective="EXCLUDE",
+                **copy_kwargs,
+            )
+        assert fs.info("s3://bucket/src").etag == '"new"'
+
     def test_multipart_copy_lookup_overtaken_by_a_write_is_not_cached(self):
         # GH-1639: the source is written through the filesystem while the copy
         # is planned, so the result of its HeadObject may predate the write.
@@ -3861,8 +3898,10 @@ class TestS3FileSystem:
         del objects["dir/a"]
 
         assert fs.find("s3://bucket", prefix="dir/") == []
-        assert fs.ls("s3://bucket") == ["bucket/top"]
+        # Checked first, before another request can evict the listing of the
+        # directory.
         assert not fs.exists("s3://bucket/dir/a")
+        assert fs.ls("s3://bucket") == ["bucket/top"]
 
     def test_find_with_key_prefix_keeps_cached_entries(self):
         # GH-1639: a prefix that does not end in a slash lists a range of

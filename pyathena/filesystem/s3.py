@@ -4449,7 +4449,8 @@ class S3FileSystem(AbstractFileSystem):
         size that fits in a single CopyObject request, the reported version is
         copied with CopyObject instead. Before the copy is sent, the HeadObject
         result of the plan is cached as a lookup of the source, and evicts the
-        entries that it contradicts.
+        entries that it contradicts. If a copy request then finds the source
+        replaced, the cached entries of the source are invalidated.
 
         Args:
             source: Source S3 path, with the version ID to copy, if any.
@@ -4486,7 +4487,12 @@ class S3FileSystem(AbstractFileSystem):
             # listing, was larger than the copied version, which fits in a
             # single CopyObject request.
             raise_if_stopped(f"copy {plan.source.uri} to {plan.destination.uri}")
-            core.copy_object(plan.source, plan.destination, **kwargs)
+            try:
+                core.copy_object(plan.source, plan.destination, **kwargs)
+            except OSError as e:
+                if S3ClientError.is_copy_source_precondition_failed(e):
+                    self._listing_cache.invalidate_path(source)
+                raise
             return
         # The requests run on the executor, so that an interrupt lets the
         # running ones finish and the upload be aborted. It is shut down
@@ -4517,7 +4523,11 @@ class S3FileSystem(AbstractFileSystem):
                     session.wait_ready()
                     session.submit_copy(part_number, plan.source, range_)
                 completed = cast(S3CompleteMultipartUpload, session.commit())
-            except BaseException:
+            except BaseException as e:
+                if S3ClientError.is_copy_source_precondition_failed(e):
+                    # Replaced since the HeadObject of the plan, whose result
+                    # is cached.
+                    self._listing_cache.invalidate_path(source)
                 # The error that made the copy fail is raised, not a failure
                 # of the abort.
                 session.abort_or_log()
