@@ -14747,6 +14747,8 @@ class TestS3FileSystemLargeObject:
 
         Each MiB of the upload starts with its index, and the last MiB of the
         object is ``T``.
+        The upload is small because every pytest-xdist worker makes its own,
+        and together they must fit in the emulator.
 
         Returns:
             The object's path.
@@ -14758,7 +14760,7 @@ class TestS3FileSystemLargeObject:
         fs = S3FileSystem(skip_instance_cache=True)
         fs.pipe_file(
             f"s3://{bucket}/{seed}",
-            b"".join(i.to_bytes(8, "big").ljust(2**20, b"\0") for i in range(128)),
+            b"".join(i.to_bytes(8, "big").ljust(2**20, b"\0") for i in range(32)),
         )
         upload_id = client.create_multipart_upload(Bucket=bucket, Key=key)["UploadId"]
         upload = {"Bucket": bucket, "Key": key, "UploadId": upload_id}
@@ -14766,9 +14768,9 @@ class TestS3FileSystemLargeObject:
             client.upload_part_copy(
                 **upload, PartNumber=number, CopySource={"Bucket": bucket, "Key": seed}
             )["CopyPartResult"]["ETag"]
-            for number in range(1, 41)
+            for number in range(1, 161)
         ]
-        etags.append(client.upload_part(**upload, PartNumber=41, Body=b"T" * 2**20)["ETag"])
+        etags.append(client.upload_part(**upload, PartNumber=161, Body=b"T" * 2**20)["ETag"])
         client.complete_multipart_upload(
             **upload,
             MultipartUpload={
@@ -14782,9 +14784,9 @@ class TestS3FileSystemLargeObject:
         assert fs.info(path)["size"] == self.LARGE_SIZE + len(tail)
         # The first and last MiB of a seed, and those around the middle and
         # the 5 GiB boundary, where the parts of a copy can meet.
-        for index in (0, 127, 128, 2559, 2560, 2561, 5119):
+        for index in (0, 31, 32, 2559, 2560, 2561, 5119):
             offset = index * 2**20
-            assert fs.cat_file(path, start=offset, end=offset + 8) == (index % 128).to_bytes(
+            assert fs.cat_file(path, start=offset, end=offset + 8) == (index % 32).to_bytes(
                 8, "big"
             )
         offset = 5 * 2**30

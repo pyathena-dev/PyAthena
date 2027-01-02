@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Copyright 2026 The PyAthena authors
+# Copyright 2027 The PyAthena authors
 #
 # Licensed under the MIT License.
 # See LICENSE or https://opensource.org/licenses/MIT.

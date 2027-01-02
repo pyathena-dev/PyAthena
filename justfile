@@ -76,8 +76,9 @@ _test-help:
 _test-pyathena: lint
     uv run pytest -n 8 {{PYTEST_RERUN}} --cov pyathena --cov-report html --cov-report term tests/pyathena/
 
-# Run a command with no AWS settings, for the tests that need no AWS. Sync the
-# environment first, as uv run does, with the developer's settings. Then unset
+# Run a command with no AWS settings, for the tests that need no AWS and those
+# on AWS Emulator. Sync the environment first, as uv run does, with the
+# developer's settings. Then unset
 # every AWS and fsspec setting and HTTP_PROXY, HTTPS_PROXY, and ALL_PROXY in
 # either case, set NO_PROXY and no_proxy to '*', and give the four settings that
 # tests/__init__.py requires placeholder values. A request made by accident
