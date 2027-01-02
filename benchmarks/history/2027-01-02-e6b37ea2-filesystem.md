@@ -43,7 +43,7 @@ The [cursor run](2027-01-02-e6b37ea2.md) of the same commit ran at the same time
 2. **Batch uploads and copies ran faster, at a median of 1.15 to 1.19 times for `put`, `pipe`, and `copy`.**
    `cat`, `get`, `info`, `rm`, and `find` had medians of 1.02 to 1.07.
    The runs used different hosts, days, and versions of boto3, so the difference is not attributed to PyAthena's changes.
-3. **Nine cases ran below 0.9 times the earlier throughput, without a common operation, API, or Python version.**
+3. **Nine cases ran below 0.9 times the earlier throughput before rounding, without a common operation, API, or Python version.**
    Most of them are transfers of one object of 64 or 256 MiB, which take about a second or less.
 4. **Free-threaded Python kept its advantage at concurrency 40.**
    `cat`, `get`, and `info` ran at 2.15 to 2.68 times their throughput on Python 3.15 with the GIL.
