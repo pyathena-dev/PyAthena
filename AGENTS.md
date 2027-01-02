@@ -75,6 +75,9 @@ AWS_ATHENA_WORKGROUP=<workgroup>
 AWS_ATHENA_SPARK_WORKGROUP=<spark-workgroup>
 ```
 
+The test of `SparkConnectSession` on AWS uses `AWS_ATHENA_SPARK35_WORKGROUP` (Apache Spark version 3.5) and skips without it.
+Its offline tests need the `spark` extra (`uv sync --group dev --extra spark`) and skip without it.
+
 Tests on Athena DuckDB use `AWS_ATHENA_DUCKDB_WORKGROUP` (managed query results) and `AWS_ATHENA_DUCKDB_S3_WORKGROUP` (an S3 output location); each test skips without the one it needs, but `just test sqla-duckdb` and the tox environments `py*-sqla_duckdb` require the first.
 
 In a git worktree, run `just worktree-env` once to link the main checkout's

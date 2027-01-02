@@ -11,7 +11,13 @@
 Spark Integration
 =================
 
-This section covers Apache Spark-specific cursors and execution management.
+This section covers Apache Spark-specific sessions, cursors, and execution management.
+
+Spark Connect Sessions
+----------------------
+
+.. autoclass:: pyathena.spark.session.SparkConnectSession
+   :members:
 
 Spark Cursors
 -------------

@@ -86,6 +86,19 @@ arrow = [
 polars = [
     "polars>=1.39.0",
 ]
+# Athena's Apache Spark version 3.5 works with PySpark 3.5 clients only. The Spark
+# Connect requirements are listed here instead of pyspark[connect], which requires
+# numpy<2. PySpark 3.5 imports distutils, which setuptools provides on Python 3.12
+# and later.
+spark = [
+    "pyspark>=3.5.6,<3.6",
+    "grpcio>=1.56.0",
+    "grpcio-status>=1.56.0",
+    "googleapis-common-protos>=1.56.4",
+    "pandas>=3.0.0",
+    "pyarrow>=22.0.0",
+    "setuptools; python_version >= '3.12'",
+]
 
 [dependency-groups]
 dev = [
@@ -315,7 +328,8 @@ allowlist_externals =
     uvx
     just
 commands =
-    uv sync --group dev
+    pyathena: uv sync --group dev --extra spark
+    !pyathena: uv sync --group dev
     pyathena: just test pyathena
     sqla: just test sqla
     sqla_async: just test sqla-async

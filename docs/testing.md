@@ -21,11 +21,12 @@ Use a Python version supported by `pyproject.toml` and install [uv](https://docs
 From the repository root, install the development dependencies and check the code:
 
 ```bash
-uv sync --group dev
+uv sync --group dev --extra spark
 just format
 just lint
 ```
 
+The `spark` extra installs PySpark, a download of about 300 MB; without it, the tests of `SparkConnectSession` skip.
 Run `just lint` before tests, including when invoking pytest directly.
 For documentation checks, use Python 3.13 or later; the `dev` dependency group installs the documentation tools only on those versions.
 Install the tools pinned in `.mise.toml`, including Python 3.14, with [mise](https://mise.jdx.dev/), and select that Python for uv with `UV_PYTHON`; `uv run` then recreates an environment that uses an earlier Python:
@@ -86,6 +87,14 @@ Tests of managed query result storage need a workgroup with managed storage enab
 
 ```ini
 AWS_ATHENA_MANAGED_WORKGROUP=your-managed-workgroup
+```
+
+### Apache Spark version 3.5
+
+The test of `SparkConnectSession` on AWS uses a workgroup with Apache Spark version 3.5, and skips when this variable is absent:
+
+```ini
+AWS_ATHENA_SPARK35_WORKGROUP=your-spark-35-workgroup
 ```
 
 ### Athena DuckDB
@@ -377,8 +386,8 @@ aws --region us-west-2 cloudformation create-stack \
     ParameterKey=DuckDBS3WorkGroupName,ParameterValue=pyathena-test-duckdb-s3
 ```
 
-Set `AWS_ATHENA_SPARK_WORKGROUP` to the workgroup of `SparkWorkGroupName`.
-The workgroup of `Spark35WorkGroupName` runs Apache Spark version 3.5, which does not support the calculations that the Spark cursors start; no test uses it yet.
+Set `AWS_ATHENA_SPARK_WORKGROUP` to the workgroup of `SparkWorkGroupName`, and `AWS_ATHENA_SPARK35_WORKGROUP` to that of `Spark35WorkGroupName`.
+The workgroup of `Spark35WorkGroupName` runs Apache Spark version 3.5, which does not support the calculations that the Spark cursors start.
 
 If the account already has the GitHub OIDC provider, supply its ARN as the `OIDCProviderArn` parameter.
 The stack does not grant your local identity access automatically, and additional account-level service configuration may be needed for the features you test.

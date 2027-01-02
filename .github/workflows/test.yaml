@@ -88,6 +88,8 @@ jobs:
       - uses: taiki-e/install-action@7a79fe8c3a13344501c80d99cae481c1c9085912 # v2.81.10
         with:
           tool: just
+      # The tests of the spark extra skip without it, and `uv run` keeps it.
+      - run: uv sync --group dev --extra spark
       - run: just test offline
 
   # The SQLAlchemy tests that need no AWS, and the collection of the compliance
