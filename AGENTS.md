@@ -25,7 +25,7 @@ Preserve existing and upstream copyright notices; do not apply the new original-
 - Use a dedicated worktree for each PR and follow the repository's PR template.
 - For PR delivery, follow [development-workflow](.agents/skills/development-workflow/SKILL.md): create the draft, complete two distinct self-reviews, collect an independent review, then mark the PR Ready to start its AWS CI and confirm the result.
 - Run [self-review](.agents/skills/self-review/SKILL.md) for behavior and implementation, then [self-review-round-two](.agents/skills/self-review-round-two/SKILL.md) for compatibility, operational consequences, and factual claims.
-- Follow [independent-review](.agents/skills/independent-review/SKILL.md) after both rounds; Codex-authored changes use Claude Code `claude-fable-5-1`, profile `max`, effort `high`, never Enterprise.
+- Follow [independent-review](.agents/skills/independent-review/SKILL.md) after both rounds; Codex reviews Claude-authored changes, and Claude Code (`claude-opus-5-6`, profile `max`, effort `high`, never Enterprise) reviews Codex-authored ones.
 - Post new review records inline on relevant diff lines using the GitHub review API's `comments` array with an empty review body; record repairs with the review-comment reply API.
 - Use `gh` for GitHub operations, and write commits, PR text, and review comments in English.
 - A commit that an agent wrote or helped write names the model and its version in a `Co-authored-by`, `Generated-by`, or `Assisted-by` trailer, never a bare `AI` or a tool name; a squash copies those trailers into its message ([AI-assisted contributions](docs/contributing.md#ai-assisted-contributions)).
@@ -55,7 +55,7 @@ just lint   # Python lint, format check, mypy, CloudFormation validation, and li
 ### Testing
 
 ```bash
-# ALWAYS run `just lint` first — tests will fail if lint doesn't pass
+# Run `just lint` first; of these recipes, only `just test pyathena` runs it for you
 just test offline     # PyAthena tests that need no AWS, with no AWS credentials or .env
 just test offline-sqla 2.0     # SQLAlchemy tests that need no AWS on the latest 2.0 release (also 2.1, or a version)
 just test pyathena    # PyAthena tests, including AWS integration (runs lint first)
@@ -134,7 +134,7 @@ All cursor types must implement: `execute()`, `fetchone()`, `fetchmany()`, `fetc
 
 ### Cursor Module Pattern
 
-Each cursor type lives in its own subpackage (`pandas/`, `arrow/`, `polars/`, `s3fs/`, `spark/`) with a consistent structure: `cursor.py`, `async_cursor.py`, `converter.py`, `result_set.py`. When adding features, consider impact on all cursor types.
+Each cursor type lives in its own subpackage. `pandas/`, `arrow/`, `polars/`, and `s3fs/` share a structure: `cursor.py`, `async_cursor.py`, `converter.py`, `result_set.py`. `spark/` has `cursor.py`, `async_cursor.py`, and `common.py`. When adding features, consider impact on all cursor types.
 
 ### Filesystem (fsspec) Compatibility
 
