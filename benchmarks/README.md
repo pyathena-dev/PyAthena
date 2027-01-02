@@ -250,7 +250,7 @@ Each trial records the fetcher that its cursor used, and a trial whose cursor us
 SQLAlchemy cases also force the fetcher of their driver, but record none, because `pandas.read_sql_query()` does not expose the cursor.
 
 Both engines read the same snapshots, which version 3 prepares.
-Athena DuckDB accepts no output location per query, so the SQL of each trial ends with a comment that names the run and the trial, `/* pyathena-bench <run_id>/<trial> */`, by which `cleanup` and the fleet workers find the queries of a run or of a stopped trial.
+The harness gives a query on Athena DuckDB no output location of its own, so the SQL of each trial ends with a comment that names the run and the trial, `/* pyathena-bench <run_id>/<trial> */`, by which `cleanup` and the fleet workers find the queries of a run or of a stopped trial.
 
 Compare the engines within one run, for example at one scale:
 
